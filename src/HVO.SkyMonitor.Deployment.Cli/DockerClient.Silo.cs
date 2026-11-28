@@ -220,6 +220,19 @@ internal sealed partial class DockerClient
         }
     }
 
+    internal async Task RequireIsolatedSiloAsync(string containerName, string imageId, string dataRoot, CancellationToken cancellationToken)
+    {
+        var raw = await RunDockerAsync(["container", "inspect", containerName], cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(raw.StandardOutput);
+        var container = document.RootElement[0];
+        var host = container.GetProperty("HostConfig");
+        if (host.GetProperty("NetworkMode").GetString() != "none" ||
+            host.GetProperty("PublishAllPorts").GetBoolean() || container.GetProperty("Image").GetString() != imageId ||
+            !container.GetProperty("Mounts").EnumerateArray().Any(mount =>
+                mount.GetProperty("Destination").GetString() == "/data" && mount.GetProperty("Source").GetString() == dataRoot))
+            throw InstallerException.Refused("The restored Silo is not isolated on its verified image and data root.");
+    }
+
     /// <summary>Reads the Silo container's runtime shape, or null when it does not exist. Changes nothing.</summary>
     public async Task<SiloContainerObservation?> ObserveSiloContainerAsync(string containerName, CancellationToken cancellationToken)
     {

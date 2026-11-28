@@ -135,7 +135,7 @@ internal sealed record SiloOrphanCandidate(SiloExactLocator Locator, string Sha2
 /// Non-rebuildable publication state (<c>hvo.cameraagent.silo.publication-state/1</c>). Staged work and orphan
 /// cleanup live here, apart from published revisions, and the instance backup covers it.
 /// </summary>
-internal sealed class SiloPublicationState(string path, SiloStorageBinding binding, TimeProvider clock) : ISiloWriterRecords
+internal sealed partial class SiloPublicationState(string path, SiloStorageBinding binding, TimeProvider clock) : ISiloWriterRecords
 {
     internal const int ApplicationId = 0x48535053; // "HSPS"
 
@@ -590,6 +590,14 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
                 : throw new SiloConflictException("silo.revision-conflict",
                     $"Group revision {draft.GroupId}/{draft.RevisionId} is already staged with different content.");
         }
+        await InsertStagedDraftAsync(connection, transaction, draft, draftJson, draftSha256, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async ValueTask InsertStagedDraftAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SiloGroupDraft draft, string draftJson, string draftSha256, CancellationToken cancellationToken)
+    {
         foreach (var member in draft.Members)
         {
             var other = await ScalarStringAsync(connection, transaction, """
@@ -619,8 +627,6 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
                 ("$artifact", member.ArtifactId), ("$artifactRevision", member.ArtifactRevision), ("$sha", member.Sha256),
                 ("$length", member.Length), ("$facts", member.Facts().Sha256()), ("$token", member.SourceToken)).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return true;
     }
 
     public async ValueTask<SiloStagedGroup?> ReadGroupAsync(string groupId, string revisionId, CancellationToken cancellationToken)

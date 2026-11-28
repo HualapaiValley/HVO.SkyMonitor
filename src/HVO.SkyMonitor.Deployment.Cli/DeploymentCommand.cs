@@ -132,6 +132,16 @@ internal sealed record SiloCommandRequest(
 
     public string? WitnessDirectory { get; init; }
 
+    public string? ArchiveAdminCredentialFile { get; init; }
+
+    public string? FormerReplicationCredentialFile { get; init; }
+
+    public string? ReplacementReplicationCredentialFile { get; init; }
+
+    public string? ArchiveReceiptFile { get; init; }
+
+    public string? ArchiveReceiptSha256 { get; init; }
+
     public void Validate()
     {
         if (InstanceId is null) throw new InstallUsageException("--instance-id is required.");
@@ -152,6 +162,16 @@ internal sealed record SiloCommandRequest(
         if (Kind == SiloCommandKind.ActivateRecovery &&
             (!SiloBackupPoint.Digest(RetirementSha256) || RetirementDirectory is null || !Path.IsPathFullyQualified(RetirementDirectory)))
             throw new InstallUsageException("Activation requires --retirement-sha256 and an absolute --retirement-directory path.");
+        if ((ArchiveAdminCredentialFile is null) != (FormerReplicationCredentialFile is null) ||
+            ArchiveAdminCredentialFile is not null &&
+            (!Path.IsPathFullyQualified(ArchiveAdminCredentialFile) || !Path.IsPathFullyQualified(FormerReplicationCredentialFile!)))
+            throw new InstallUsageException("Archive fencing requires absolute archive administrator and former replication credential file paths.");
+        if (Kind == SiloCommandKind.ActivateRecovery &&
+            (ArchiveAdminCredentialFile is null
+                ? ReplacementReplicationCredentialFile is not null || ArchiveReceiptFile is not null || ArchiveReceiptSha256 is not null
+                : ReplacementReplicationCredentialFile is null || !Path.IsPathFullyQualified(ReplacementReplicationCredentialFile) ||
+                  ArchiveReceiptFile is null || !Path.IsPathFullyQualified(ArchiveReceiptFile) || !SiloBackupPoint.Digest(ArchiveReceiptSha256)))
+            throw new InstallUsageException("Archive activation requires the replacement replication credential and archive receipt files, and the independent archive receipt SHA-256.");
     }
 }
 

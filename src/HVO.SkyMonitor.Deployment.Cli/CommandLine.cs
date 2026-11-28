@@ -104,11 +104,14 @@ internal static class CommandLine
             ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id"], ["--json"]),
         new(["cameraagent", "silo-retire-primary"], null,
             "Fence the installed Silo writer and record its final authority for the authorized recovery target.",
-            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory"], ["--json"]),
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory",
+                "--archive-admin-credential-file", "--former-replication-credential-file"], ["--json"]),
         new(["cameraagent", "silo-activate-recovery"], null,
             "Verify and activate a staged Silo backup behind an installer-owned admission pause.",
             ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
-                "--retirement-directory", "--retirement-sha256", "--witness-directory"], ["--json"]),
+                "--retirement-directory", "--retirement-sha256", "--witness-directory", "--archive-admin-credential-file",
+                "--former-replication-credential-file", "--replacement-replication-credential-file", "--archive-receipt-file",
+                "--archive-receipt-sha256"], ["--json"]),
         new(["cameraagent", "reset-state"], null,
             "Delete an uninstalled instance's local runtime state, keeping its configuration.",
             StateResetValueOptions, StateResetFlags),
@@ -464,9 +467,12 @@ internal static class CommandLine
                 SiloCommandKind.VerifyBackup => ["--instance-id", "--product-root", "--backup", "--receipt-sha256"],
                 SiloCommandKind.StageRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id"],
                 SiloCommandKind.RetirePrimary =>
-                    ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory"],
+                    ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory",
+                        "--archive-admin-credential-file", "--former-replication-credential-file"],
                 SiloCommandKind.ActivateRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
-                    "--retirement-directory", "--retirement-sha256", "--witness-directory"],
+                    "--retirement-directory", "--retirement-sha256", "--witness-directory", "--archive-admin-credential-file",
+                    "--former-replication-credential-file", "--replacement-replication-credential-file", "--archive-receipt-file",
+                    "--archive-receipt-sha256"],
                 _ => ["--instance-id", "--product-root"]
             });
             var silo = new SiloCommandRequest(
@@ -482,7 +488,12 @@ internal static class CommandLine
                 TargetDaemonId = Get(values, "--target-daemon-id"),
                 RetirementDirectory = Get(values, "--retirement-directory"),
                 RetirementSha256 = Get(values, "--retirement-sha256"),
-                WitnessDirectory = Get(values, "--witness-directory")
+                WitnessDirectory = Get(values, "--witness-directory"),
+                ArchiveAdminCredentialFile = Get(values, "--archive-admin-credential-file"),
+                FormerReplicationCredentialFile = Get(values, "--former-replication-credential-file"),
+                ReplacementReplicationCredentialFile = Get(values, "--replacement-replication-credential-file"),
+                ArchiveReceiptFile = Get(values, "--archive-receipt-file"),
+                ArchiveReceiptSha256 = Get(values, "--archive-receipt-sha256")
             };
             silo.Validate();
             return silo;

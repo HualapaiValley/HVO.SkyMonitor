@@ -459,6 +459,106 @@ networks:
             """;
     }
 
+    internal static string ReadReplicationTargetsScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            targets="$(mcli replicate status 'root/{{bucket}}' --json 2>/dev/null)" || fail 'replication-target-unreadable'
+            printf '{"outcome":"replication-targets","targets":"%s"}\n' "$(printf '%s' "$targets" | base64 -w0)"
+            """;
+    }
+
+    internal static string DisableArchiveRuleScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            mcli replicate update 'root/{{bucket}}' --id hvo-independent-archive-v1 --state disable >/dev/null 2>&1 ||
+              fail 'replication-disable-failed'
+            printf '{"outcome":"disabled"}\n'
+            """;
+    }
+
+    internal static string ClearArchiveRuleScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            mcli replicate rm 'root/{{bucket}}' --all --force >/dev/null 2>&1 || fail 'replication-removal-failed'
+            printf '{"outcome":"cleared"}\n'
+            """;
+    }
+
+    internal static string ProveArchiveCredentialRevokedScript(Uri endpoint, string access, string secret, string formerKey, bool revoke)
+    {
+        var action = revoke ? $$"""
+            mcli admin user disable archive '{{formerKey}}' >/dev/null 2>&1 || fail 'archive-user-disable-failed'
+            """ : string.Empty;
+        return ArchiveControlPrelude(endpoint, access, secret) + $$"""
+            {{action}}
+            user="$(mcli admin user info archive '{{formerKey}}' --json 2>/dev/null)" || fail 'archive-user-unreadable'
+            printf '{"outcome":"archive-user","user":"%s"}\n' "$(printf '%s' "$user" | base64 -w0)"
+            """;
+    }
+
+    internal static string ReadArchiveRoleScript(Uri endpoint, string admin, string adminSecret, string key, string policy, string bucket) =>
+        ArchiveControlPrelude(endpoint, admin, adminSecret) + $$"""
+            user="$(mcli admin user info archive '{{key}}' --json 2>/dev/null)" || fail 'archive-user-unreadable'
+            policy="$(mcli admin policy info archive '{{policy}}' --json 2>/dev/null)" || fail 'archive-policy-unreadable'
+            rules="$(mcli replicate export 'archive/{{bucket}}' --json 2>/dev/null)" || fail 'archive-rules-unreadable'
+            printf '{"outcome":"archive-role","user":"%s","policy":"%s","rules":"%s"}\n' \
+              "$(printf '%s' "$user" | base64 -w0)" "$(printf '%s' "$policy" | base64 -w0)" "$(printf '%s' "$rules" | base64 -w0)"
+            """;
+
+    internal static string EnableArchiveRuleScript(string sourceBucket, string targetBucket, Uri endpoint,
+        string admin, string adminSecret, string key, string secret, string policy, bool install)
+    {
+        RequireBucket(sourceBucket);
+        var targetAlias = CredentialedArchiveAlias(endpoint, key, secret);
+        var add = install ? $$"""
+            mcli replicate add 'root/{{sourceBucket}}' --id hvo-independent-archive-v1 --priority 1 \
+              --remote-bucket 'replica/{{targetBucket}}' --replicate existing-objects --disable-proxy --path on --disable \
+              >/dev/null 2>&1 || fail 'replication-add-failed'
+            """ : string.Empty;
+        return ArchiveControlPrelude(endpoint, admin, adminSecret) + $$"""
+            export MC_HOST_replica="$(printf '%s' '{{targetAlias}}' | base64 -d)"
+            mcli admin policy attach archive '{{policy}}' --user '{{key}}' >/dev/null 2>&1 || fail 'archive-policy-attach-failed'
+            {{add}}
+            mcli replicate update 'root/{{sourceBucket}}' --id hvo-independent-archive-v1 --priority 1 \
+              --remote-bucket 'replica/{{targetBucket}}' --replicate existing-objects --proxy disable --sync disable --path on \
+              --state enable >/dev/null 2>&1 || fail 'replication-enable-failed'
+            printf '{"outcome":"enabled"}\n'
+            """;
+    }
+
+    internal static string ArchiveResyncScript(string bucket, string archiveTargetArn) =>
+        ScriptPrelude + $$"""
+            mcli replicate resync start 'root/{{bucket}}' --remote-bucket '{{archiveTargetArn}}' >/dev/null 2>&1 ||
+              fail 'replication-resync-failed'
+            printf '{"outcome":"resync"}\n'
+            """;
+
+    internal static string ArchiveVersionsScript(Uri endpoint, string admin, string secret, string bucket) =>
+        ArchiveControlPrelude(endpoint, admin, secret) + $$"""
+            mcli ls --versions --recursive --json 'archive/{{bucket}}' 2>/dev/null | head -c 16777217
+            """;
+
+    internal static string ArchiveVersionHashesScript(Uri endpoint, string admin, string secret, string bucket,
+        IReadOnlyList<SiloBackupVersion> versions)
+    {
+        return ArchiveControlPrelude(endpoint, admin, secret) + string.Join('\n', versions.Select(version =>
+            $"mcli cat --version-id '{version.VersionId}' 'archive/{bucket}/{version.Key}' 2>/dev/null | sha256sum | cut -d ' ' -f 1"));
+    }
+
+    private static string ArchiveControlPrelude(Uri endpoint, string access, string secret) => ScriptPrelude + $$"""
+        export MC_HOST_archive="$(printf '%s' '{{CredentialedArchiveAlias(endpoint, access, secret)}}' | base64 -d)"
+        unset MC_INSECURE MC_DEBUG MC_RESOLVE HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+        mkdir -p "$MC_CONFIG_DIR/certs/CAs"
+        cp /run/hvo-silo/certs/CAs/archive.pem "$MC_CONFIG_DIR/certs/CAs/archive.pem"
+
+        """;
+
+    private static string CredentialedArchiveAlias(Uri endpoint, string access, string secret) =>
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(new UriBuilder(endpoint) { UserName = access, Password = secret }.Uri.AbsoluteUri));
+
     internal static string RevokeWriterScript(string accessKey)
     {
         RequireCandidateKeys([accessKey]);

@@ -18,7 +18,11 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private sealed record SiloRetirementIntent(Guid InstanceId, Guid BackupOperationId, string ReceiptSha256,
         string BindingId, int Generation, string SourceDaemonId, string TargetDaemonId, string WriterAccessKey,
-        string ApplicationContainerId, int ApplicationProcessId, string SiloContainerId, int SiloProcessId, string WitnessDirectory);
+        string ApplicationContainerId, int ApplicationProcessId, string SiloContainerId, int SiloProcessId, string WitnessDirectory,
+        SiloArchiveRetirement? Archive = null);
+
+    private sealed record SiloArchiveRetirement(string StoreId, string Bucket, string Endpoint, string AuthoritySha256,
+        string FormerReplicationKey);
 
     private sealed record SiloRetirementProof(SiloRetirementIntent Intent, DateTimeOffset RetiredUtc,
         IReadOnlyList<StateCounterFloor> Floors, IReadOnlyList<StateSnapshotDatabase> SurvivingStores,
@@ -57,6 +61,9 @@ internal sealed partial class CameraAgentLifecycleManager
         paths = paths.WithCatalog(manifest.Catalog.CatalogId);
         var result = await ReadResultAsync(paths.ResultPath, cancellationToken, allowSiloLayout: true).ConfigureAwait(false);
         EnsureCorrelated(paths, receipt.InstanceId, manifest, result, allowTransactionalDrift: false);
+        var archive = await ReadArchiveRetirementAsync(request, paths, silo, cancellationToken).ConfigureAwait(false);
+        if (receipt.Silo.HasArchive != (archive is not null))
+            throw InstallerException.Refused("The installed archive differs from the sealed backup profile.");
         await CheckDaemonAsync().ConfigureAwait(false);
         var compose = ComposeFrom(paths, manifest, result);
         var siloName = SiloRuntimeProfile.ContainerNameFor(receipt.InstanceId);
@@ -70,14 +77,12 @@ internal sealed partial class CameraAgentLifecycleManager
             if (intent.InstanceId != receipt.InstanceId || intent.BackupOperationId != receipt.OperationId ||
                 intent.ReceiptSha256 != request.ReceiptSha256 || intent.BindingId != silo.StorageBindingId ||
                 intent.Generation != silo.WriterGeneration || intent.SourceDaemonId != manifest.DockerDaemon.Id ||
-                intent.TargetDaemonId != request.TargetDaemonId || intent.WitnessDirectory != witness)
+                intent.TargetDaemonId != request.TargetDaemonId || intent.WitnessDirectory != witness || intent.Archive != archive)
                 throw InstallerException.Refused("The pending retirement names a different recovery target.");
         }
 
         if (intent is null)
         {
-            if (silo.Archive is not null)
-                throw InstallerException.Refused("Retirement of an archive-enabled writer requires verified archive credential revocation.");
             await ValidateComposeAuthorityAsync(docker, compose, manifest, cancellationToken).ConfigureAwait(false);
             var verification = await SiloInstallation.VerifyAsync(docker, paths, receipt.InstanceId, silo, manifest.Image, cancellationToken)
                 .ConfigureAwait(false);
@@ -86,7 +91,14 @@ internal sealed partial class CameraAgentLifecycleManager
             if (application is not { Running: true, ContainerId: { } appId, ProcessId: > 0 } ||
                 storage is not { Running: true, ContainerId: { } siloId, ProcessId: > 0 })
                 throw InstallerException.Refused("The source writer and Silo process are not both identifiable.");
-            await RequireReplicationHeldAsync(docker, siloId, silo.Bucket, cancellationToken).ConfigureAwait(false);
+            if (archive is null)
+                await RequireReplicationHeldAsync(docker, siloId, silo.Bucket, cancellationToken).ConfigureAwait(false);
+            else
+            {
+                await RequireQualifiedArchiveRuleAsync(docker, siloId, silo.Bucket, archive, enabled: true, cancellationToken)
+                    .ConfigureAwait(false);
+                await ProveArchiveAccessAsync(request, paths, archive, revoked: false, cancellationToken).ConfigureAwait(false);
+            }
             await SiloBootstrapStore.ProveRetirementWritersAsync(
                 script => docker.ExecSiloScriptAsync(siloId, script, cancellationToken), silo.Bucket,
                 verification.WriterAccessKeyId, mayBeRevoked: false, cancellationToken).ConfigureAwait(false);
@@ -96,7 +108,7 @@ internal sealed partial class CameraAgentLifecycleManager
             await CreateLifecycleClient(result.Url, null).PauseAndDrainAsync(receipt.OperationId, token, cancellationToken).ConfigureAwait(false);
             intent = new(receipt.InstanceId, receipt.OperationId, request.ReceiptSha256!, silo.StorageBindingId,
                 silo.WriterGeneration, manifest.DockerDaemon.Id, request.TargetDaemonId!, verification.WriterAccessKeyId,
-                appId, application.ProcessId.Value, siloId, storage.ProcessId.Value, witness);
+                appId, application.ProcessId.Value, siloId, storage.ProcessId.Value, witness, archive);
             SafeFileSystem.CreateOwnerDirectory(directory);
             WriteRecoveryFile(preparedPath, intent);
             SafeFileSystem.FlushDirectoryChain(directory, paths.ProductRoot);
@@ -110,6 +122,8 @@ internal sealed partial class CameraAgentLifecycleManager
             if (previous.Intent != intent)
                 throw InstallerException.Refused("The completed retirement differs from its prepared authority.");
             await VerifyRetiredAsync().ConfigureAwait(false);
+            if (archive is not null)
+                await ProveArchiveAccessAsync(request, paths, archive, revoked: true, cancellationToken).ConfigureAwait(false);
             return await ReportAsync(previous).ConfigureAwait(false);
         }
 
@@ -119,7 +133,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var stores = new List<StateSnapshotDatabase>();
         var counterStores = floors.Select(static floor => floor.Store)
             .Where(static store => store != "raw/journal/raw-ingress.db");
-        foreach (var relative in RecoveryProviderStores.Concat(counterStores).Distinct(StringComparer.Ordinal))
+        var archiveStores = archive is null ? Array.Empty<string>() : [SiloPublicationDatabase];
+        foreach (var relative in RecoveryProviderStores.Concat(counterStores).Concat(archiveStores).Distinct(StringComparer.Ordinal))
         {
             var source = CameraAgentStateSnapshot.StorePath(paths.StateRoot, relative);
             if (!File.Exists(source)) continue;
@@ -141,6 +156,9 @@ internal sealed partial class CameraAgentLifecycleManager
 
         if ((await docker.InspectContainerAsync(intent.SiloContainerId, cancellationToken).ConfigureAwait(false)).Running)
         {
+            if (archive is not null)
+                await RetireArchiveRuleAsync(request, docker, intent.SiloContainerId, paths, silo.Bucket, archive, cancellationToken)
+                    .ConfigureAwait(false);
             await RequireReplicationHeldAsync(docker, intent.SiloContainerId, silo.Bucket, cancellationToken).ConfigureAwait(false);
             await SiloBootstrapStore.ProveRetirementWritersAsync(
                 script => docker.ExecSiloScriptAsync(intent.SiloContainerId, script, cancellationToken), silo.Bucket,
@@ -244,7 +262,7 @@ internal sealed partial class CameraAgentLifecycleManager
                     operationId = intent.BackupOperationId,
                     target = intent.SourceDaemonId,
                     openingSha256 = opening,
-                    members = LocalRecoveryWitnessMembers
+                    members = intent.Archive is null ? LocalRecoveryWitnessMembers : ["backup-target", intent.Archive.StoreId]
                 });
                 File.Move(temporary, path, overwrite: false);
                 NativeLinux.FlushDirectory(witness);

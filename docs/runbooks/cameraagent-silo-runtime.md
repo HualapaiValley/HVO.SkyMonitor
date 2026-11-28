@@ -235,7 +235,7 @@ binding from the installed Silo record. Allocate a permanent archive store ID of
 The setup checks the server pairing and versioning, writes the archive binding marker on the empty bucket, and
 installs bucket-scoped stock Silo policies. The replication user can receive replicas and tags. Explicit denies
 exclude delete markers, exact version deletes, replicated deletes, lifecycle changes, holds, and retention
-changes. Archive binding and expiry evidence are writable only by archive administration. CameraAgent uses the
+changes. Archive binding, expiry evidence and generation witnesses are writable only by archive administration. CameraAgent uses the
 separate reader user. The tool verifies the rule, target, and credential scope after setup and on rerun. Rule
 readback must show asynchronous one-way existing-object replication, both delete options disabled, replica
 metadata modification sync disabled, and proxy reads disabled.
@@ -802,7 +802,7 @@ sealed backup pair and receipt so staging can be retried. A stage is separate fr
 only establishes the backup cutoff. Record any independently evidenced admissions later than that cutoff
 as the recovery gap.
 
-### Activate a local-only recovery
+### Retire the writer and activate the replacement
 
 Prepare the approved catalog versions and the exact images from the backup on the replacement daemon. The replacement
 uses the same runtime UID, GID, CPU architecture, binding address, and port. Its instance directory must be empty.
@@ -840,8 +840,40 @@ pause, provider holds, and expiry hold are in force. A receipt with newer surviv
 Check the cutoff and gap before sending the separate first resume. Rerun activation with the same inputs after
 interruption. Keep both sets of evidence and the live witness directory while recovery is in progress.
 
-Keep archive-enabled backups staged offline pending verified archive remapping and replication handover. The old
-archive versions and receipts remain separate recovery evidence.
+### Take over an archive-enabled instance
+
+Keep the sealed backup and its independent digest, and retain the authenticated lifecycle archive status's
+`verifiedCutoff` receipt as a separate owner-only JSON file. Record its SHA-256 independently. A newer receipt
+from the same writer generation can extend the sealed SQLite cutoff. An older matching receipt verifies archive
+history while the sealed backup provides the newer local cutoff. Keep the configured archive identity, TLS
+origin and authority reachable from the source, replacement and maintenance host.
+
+On the archive, provision a fresh enabled replication user with no groups or attached policies. Keep the
+archive administrator, former replication credential and replacement replication credential in separate owner-only
+files, each containing the access key and secret on two lines. Continue to use the installed scoped reader for
+receipt verification. Use the retirement and activation commands above with these additional options.
+
+| Command | Additional options |
+| --- | --- |
+| `silo-retire-primary` | `--archive-admin-credential-file "$ARCHIVE_ADMIN"` and `--former-replication-credential-file "$FORMER_REPLICA"` |
+| `silo-activate-recovery` | Both retirement options, plus `--replacement-replication-credential-file "$REPLACEMENT_REPLICA"`, `--archive-receipt-file "$ARCHIVE_RECEIPT"`, and `--archive-receipt-sha256 "$ARCHIVE_RECEIPT_SHA256"` |
+
+Retirement binds the actual former replication key to the sealed receipt and authorized daemon. It disables
+the native rule, verifies the archive rejects the retired user, and retains the retired writer's SQLite operation
+evidence alongside its counter floors and provider state. Keep the archived receipts and exact versions under
+archive-owner retention throughout the operation.
+
+The replacement starts the copied Silo volume with networking disabled to clear the saved rule. It verifies the
+archive receipt and journal chain against the sealed cutoff and retired commit evidence, intakes verified copies at
+their original stock Silo version IDs, and records exact locator remaps. A live witness on the independent archive
+must agree with the external backup witness before the new generation opens. The activation report preserves
+archive prefix uncertainty and the complete-publication frontier separately from the replacement writer's head.
+
+Only then does the installer attach the qualified bucket-scoped policy to the new user and enable one-way,
+non-delete replication. Activation checks the retained archive's exact version census and SHA-256 hashes,
+including the receipt objects, and verifies that the replacement's opening replicated under its exact version ID.
+Check `archiveReplicationVerified` and `archiveAuthority` in the `resume-ready` report. Run `silo-verify`
+and authorize `first-resume` separately. Expiry stays held for the operator's review of retained holds and gaps.
 
 ## Stock image replacement on the retained data root
 

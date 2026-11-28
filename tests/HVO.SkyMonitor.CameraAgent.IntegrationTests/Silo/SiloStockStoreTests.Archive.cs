@@ -443,7 +443,7 @@ public sealed partial class SiloStockStoreTests
                 { BucketName = bucket, Key = version.Key, VersionId = id }, token)).ConfigureAwait(false);
         }
 
-        foreach (var key in new[] { SiloArchiveStore.MarkerKey, "meta/archive-expiry/forbidden.json" })
+        foreach (var key in new[] { SiloArchiveStore.MarkerKey, "meta/archive-expiry/forbidden.json", "meta/recovery-witness/forbidden.json" })
             await DeniedAsync(() => replica.PutObjectAsync(new PutObjectRequest
             { BucketName = bucket, Key = key, ContentBody = "forbidden" }, token)).ConfigureAwait(false);
         await DeniedAsync(() => reader.PutObjectAsync(new PutObjectRequest

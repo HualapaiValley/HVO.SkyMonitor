@@ -45,6 +45,58 @@ public sealed partial class SiloStockStoreTests
         await CheckStockVersionsAsync(container, client, store, descriptor, accessKey, secretKey, token).ConfigureAwait(false);
     }
 
+    [TestMethod]
+    [TestCategory("Integration")]
+    public async Task StockSiloRecoveryIntakePreservesTheSourceVersionAndRejectsDamagedEvidence()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(3));
+        var token = deadline.Token;
+        var access = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
+        var secret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
+        var sourceContainer = BuildStockContainer(access, secret, "on");
+        await using var sourceLease = sourceContainer.ConfigureAwait(false);
+        var targetContainer = BuildStockContainer(access, secret, "on");
+        await using var targetLease = targetContainer.ConfigureAwait(false);
+        await Task.WhenAll(sourceContainer.StartAsync(token), targetContainer.StartAsync(token)).ConfigureAwait(false);
+        using var sourceClient = SiloS3ObjectStore.CreateClient(Endpoint(sourceContainer), access, secret);
+        using var targetClient = SiloS3ObjectStore.CreateClient(Endpoint(targetContainer), access, secret);
+        await Task.WhenAll(CreateVersionedBucketAsync(sourceClient, Bucket, token),
+            CreateVersionedBucketAsync(targetClient, Bucket, token)).ConfigureAwait(false);
+        var source = new SiloS3ObjectStore(sourceClient,
+            new("source-fixture", Bucket, SiloStoreClass.Archive, SiloRetrieval.Online, PersistenceQualified: true), TimeSpan.FromSeconds(10));
+        var target = new SiloS3ObjectStore(targetClient,
+            new("target-fixture", Bucket, SiloStoreClass.Local, SiloRetrieval.Online, PersistenceQualified: true), TimeSpan.FromSeconds(10));
+        var bytes = "sealed exact replica bytes"u8.ToArray();
+        var sha = SiloHash.Sha256(bytes);
+        var binding = SiloHash.Sha256("fixture-binding"u8);
+        var clock = TimeProvider.System;
+        var proof = await SiloCreateOnly.PutVerifiedAsync(source, Key, bytes.Length, sha, SiloCreateOnly.FromBytes(bytes),
+            "fixture", binding, clock, afterPut: null, token).ConfigureAwait(false);
+        var exact = new SiloExactLocator(source.Descriptor.StoreId, Bucket, Key, proof.VersionId);
+        using var intake = new SiloReplicaIntake(Endpoint(targetContainer), access, secret);
+        var scratch = Path.GetTempPath();
+        await Assert.ThrowsExactlyAsync<SiloConflictException>(() => intake.RestoreAsync(source, exact, target, bytes.Length,
+            SiloHash.Sha256("wrong"u8), binding, scratch, clock, token).AsTask()).ConfigureAwait(false);
+        Assert.IsNull(await target.LocateCurrentVersionAsync(Key, token).ConfigureAwait(false));
+        var restored = await intake.RestoreAsync(source, exact, target, bytes.Length, sha, binding, scratch, clock, token)
+            .ConfigureAwait(false);
+        Assert.AreEqual(exact.VersionId, restored.VersionId);
+        Assert.AreEqual(target.Descriptor.StoreId, restored.StoreId);
+        Assert.AreEqual(restored, await intake.RestoreAsync(source, exact, target, bytes.Length, sha, binding, scratch, clock, token)
+            .ConfigureAwait(false));
+        var versions = await targetClient.ListVersionsAsync(new ListVersionsRequest { BucketName = Bucket, Prefix = Key }, token)
+            .ConfigureAwait(false);
+        Assert.AreEqual(restored.VersionId, versions.Versions.Single().VersionId);
+        var read = await targetClient.GetObjectMetadataAsync(new GetObjectMetadataRequest
+        {
+            BucketName = Bucket,
+            Key = Key,
+            VersionId = restored.VersionId
+        }, token).ConfigureAwait(false);
+        Assert.AreEqual("REPLICA", read.ReplicationStatus?.Value);
+    }
+
     private static IContainer BuildStockContainer(string accessKey, string secretKey, string sync,
         INetwork? network = null, string? certificateDirectory = null, string? dataRoot = null, string? user = null,
         string? entrypoint = null)

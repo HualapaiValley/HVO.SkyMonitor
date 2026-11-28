@@ -23,13 +23,23 @@ public static class SiloRecoveryInitializer
         using var installed = new SiloInstalledStore(settings);
         var state = new SiloPublicationState(root.PublicationDatabasePath, binding, clock);
         using var writer = new SiloJournalWriter(state, root.Spool, installed.Store, binding, clock);
-        var set = new SiloGenerationWitnesses(binding, Guid.Parse(binding.InstanceId),
-            [new SiloBackupGenerationLedger("backup-target", PhysicalRoot.Open(WitnessMount))]);
+        var witnessRoot = PhysicalRoot.Open(WitnessMount);
+        var instanceId = Guid.Parse(binding.InstanceId);
+        var backupLedger = new SiloBackupGenerationLedger("backup-target", witnessRoot);
+        using var archive = await SiloArchiveTakeover.OpenAsync(configuration, settings, clock, cancellationToken).ConfigureAwait(false);
+        if (archive is not null)
+            await archive.BindGenesisAsync(instanceId, witnessRoot, clock, cancellationToken).ConfigureAwait(false);
+        var set = new SiloGenerationWitnesses(binding, instanceId,
+            archive is null ? [backupLedger] : [backupLedger, archive.Ledger(instanceId, clock)]);
         var observed = await set.ReadAsync(cancellationToken).ConfigureAwait(false);
         var genesis = await state.ReadCommittedSegmentAsync(new(1, 1), cancellationToken).ConfigureAwait(false);
         if (genesis is null || !observed.Complete.Any(record => record.Generation == 1 && record.OpeningSha256 == genesis.Sha256))
             throw new InvalidDataException("The recovery witness ledger has no proved initial binding.");
         var head = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
+        var promotion = archive is null ? null :
+            await archive.PromoteAsync(root, binding, installed.Store, state, observed, clock, cancellationToken).ConfigureAwait(false);
+        if (promotion is not null)
+            head = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
         var pending = await state.ReadPendingAsync(cancellationToken).ConfigureAwait(false);
         if (pending is not null)
         {
@@ -78,6 +88,13 @@ public static class SiloRecoveryInitializer
         }
         if (head.WriterGeneration != evidence.Highest)
             throw new InvalidDataException("A later generation was reserved. This replacement may not start.");
+        if (promotion is not null)
+        {
+            var batch = 0;
+            foreach (var records in promotion.Remaps.Chunk(128))
+                await writer.AppendAsync(records, FormattableString.Invariant($"archive-recovery-remap:{operationId:D}:{batch++}"),
+                    cancellationToken).ConfigureAwait(false);
+        }
         await ReconcileRetentionAsync().ConfigureAwait(false);
         _ = await writer.AppendAsync([(policy with { ExpiryHeld = true }).ToRecord()], RetentionOperation(operationId), cancellationToken)
             .ConfigureAwait(false);
@@ -90,7 +107,9 @@ public static class SiloRecoveryInitializer
             outcome = "opened",
             generation = head.WriterGeneration,
             authoritySha256 = proof,
-            rebuilt.Authority
+            rebuilt.Authority,
+            ArchiveAuthority = promotion?.Authority,
+            ArchiveRemaps = promotion?.Remaps.Count
         };
 
         async ValueTask ReconcileRetentionAsync()

@@ -9,7 +9,8 @@ namespace HVO.SkyMonitor.Deployment;
 internal sealed partial class CameraAgentLifecycleManager
 {
     private sealed record SiloActivationIntent(string ReceiptSha256, string RetirementSha256, string TargetDaemonId,
-        string WitnessDirectory, Guid PauseId, DateTimeOffset StartedUtc);
+        string WitnessDirectory, Guid PauseId, DateTimeOffset StartedUtc, string? ArchiveReceiptSha256 = null,
+        string? ReplacementReplicationKey = null);
 
     private sealed record SiloActivationCredential(string Access, string Secret);
 
@@ -25,8 +26,6 @@ internal sealed partial class CameraAgentLifecycleManager
                 await CaptureArchivedRecordAsync(captured, entry, data, token).ConfigureAwait(false);
             }).ConfigureAwait(false);
         var point = receipt.Silo!;
-        if (point.HasArchive)
-            throw InstallerException.Refused("Archive-backed activation requires verified archive remaps and replication fencing.");
         var retirementRoot = Path.GetFullPath(request.RetirementDirectory!);
         var retired = await ReadRecoveryFileAsync<SiloRetirementProof>(Path.Combine(retirementRoot, RetirementProofFile),
             cancellationToken, request.RetirementSha256).ConfigureAwait(false);
@@ -35,6 +34,12 @@ internal sealed partial class CameraAgentLifecycleManager
             old.ReceiptSha256 != request.ReceiptSha256 || old.BindingId != point.BindingId ||
             old.Generation != point.Generation || old.TargetDaemonId != request.TargetDaemonId)
             throw InstallerException.Refused("The independently authenticated retirement does not authorize this backup and target.");
+        if (point.HasArchive != (request.ArchiveReceiptFile is not null) || point.HasArchive != (old.Archive is not null))
+            throw InstallerException.Refused("Archive activation requires the corresponding verified retirement and independent archive receipt.");
+        var archiveReceipt = old.Archive is null ? null :
+            await ReadTakeoverArchiveReceiptAsync(request, point, old.Archive, cancellationToken).ConfigureAwait(false);
+        var newReplicaKey = request.ReplacementReplicationCredentialFile is { } replicaFile
+            ? SiloArchiveProbe.ReadCredential(replicaFile).AccessKey : null;
         var daemon = await RequireTargetAsync().ConfigureAwait(false);
         var retainedManifest = await ArchivedRecordAsync(captured, InstanceManifestEntry,
             DeploymentJsonContext.Default.InstanceManifest, cancellationToken).ConfigureAwait(false);
@@ -65,9 +70,11 @@ internal sealed partial class CameraAgentLifecycleManager
         var intentPath = Path.Combine(stage, "activation.json");
         var intent = File.Exists(intentPath)
             ? await ReadRecoveryFileAsync<SiloActivationIntent>(intentPath, cancellationToken).ConfigureAwait(false)
-            : new(request.ReceiptSha256!, request.RetirementSha256!, daemon.Id, witness, Guid.NewGuid(), DateTimeOffset.UtcNow);
+            : new(request.ReceiptSha256!, request.RetirementSha256!, daemon.Id, witness, Guid.NewGuid(), DateTimeOffset.UtcNow,
+                request.ArchiveReceiptSha256, newReplicaKey);
         if (intent.ReceiptSha256 != request.ReceiptSha256 || intent.RetirementSha256 != request.RetirementSha256 ||
-            intent.TargetDaemonId != daemon.Id || intent.WitnessDirectory != witness)
+            intent.TargetDaemonId != daemon.Id || intent.WitnessDirectory != witness ||
+            intent.ArchiveReceiptSha256 != request.ArchiveReceiptSha256 || intent.ReplacementReplicationKey != newReplicaKey)
             throw InstallerException.Refused("This staged activation already binds different recovery authority.");
 
         if (Directory.Exists(stagedInstance))
@@ -136,6 +143,9 @@ internal sealed partial class CameraAgentLifecycleManager
             PasswordFile = passwordFile
         };
         var compose = ComposeFrom(paths, manifest, result);
+        var takeover = await ReadArchiveRetirementAsync(request, paths, retainedSilo, cancellationToken).ConfigureAwait(false);
+        if (takeover != old.Archive)
+            throw InstallerException.Refused("The restored archive binding differs from the retired replication authority.");
         var application = await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false);
         var openedPath = Path.Combine(stage, "opened.json");
         if (!File.Exists(openedPath) && application.Exists)
@@ -167,6 +177,13 @@ internal sealed partial class CameraAgentLifecycleManager
             retainedSilo.ImagePlatformDigest, retainedSilo.ImageRelease, retainedSilo.ImageRevision);
         await RequireTargetAsync().ConfigureAwait(false);
         await docker.EnsureSiloDataRootExclusiveAsync(dataRoot, siloName, cancellationToken).ConfigureAwait(false);
+        var replicationIntentPath = Path.Combine(stage, "replication-intent.json");
+        if (takeover is not null)
+        {
+            await ProveArchiveAccessAsync(request, paths, takeover, revoked: true, cancellationToken).ConfigureAwait(false);
+            await ClearFrozenArchiveRuleAsync(docker, compose, stage, siloName, dataRoot, siloImage.ImageId, retainedSilo.Bucket,
+                cancellationToken).ConfigureAwait(false);
+        }
         if (!application.Exists)
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                 ["up", "--detach", "--no-deps", SiloRuntimeProfile.ServiceName], cancellationToken).ConfigureAwait(false);
@@ -174,7 +191,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var storage = await SiloInstallation.VerifyContainerAsync(docker, receipt.InstanceId, siloName, dataRoot, siloImage,
             expectApplication: application.Running, cancellationToken).ConfigureAwait(false);
         var storageId = storage.ContainerId!;
-        await RequireReplicationHeldAsync(docker, storageId, retainedSilo.Bucket, cancellationToken).ConfigureAwait(false);
+        if (takeover is null || !File.Exists(replicationIntentPath))
+            await RequireReplicationHeldAsync(docker, storageId, retainedSilo.Bucket, cancellationToken).ConfigureAwait(false);
 
         var credentialPath = Path.Combine(stage, "writer.json");
         var preparedInventoryPath = Path.Combine(stage, "inventory-verified.json");
@@ -212,10 +230,22 @@ internal sealed partial class CameraAgentLifecycleManager
             var secretDirectory = Path.Combine(paths.ConfigRoot, "secrets");
             SafeFileSystem.WriteTextAtomic(Path.Combine(secretDirectory, SiloRuntimeProfile.WriterAccessKeySetting), credential.Access);
             SafeFileSystem.WriteTextAtomic(Path.Combine(secretDirectory, SiloRuntimeProfile.WriterSecretKeySetting), credential.Secret);
-            var opened = await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
-                ["run", "--rm", "--no-deps", "--no-TTY", "--volume", $"{witness}:/run/hvo-silo-witness",
-                    "cameraagent", "--hvo-open-recovery-generation", receipt.OperationId.ToString("D"), daemon.Id,
-                    retainedSilo.WriterGeneration.ToString(CultureInfo.InvariantCulture)], cancellationToken).ConfigureAwait(false);
+            var command = new List<string> { "run", "--rm", "--no-deps", "--no-TTY", "--volume", $"{witness}:/run/hvo-silo-witness" };
+            var input = archiveReceipt is null ? null : await StageArchiveTakeoverInputAsync(request, paths, stage, retirementRoot,
+                retired, point, archiveReceipt, cancellationToken).ConfigureAwait(false);
+            if (input is not null) command.AddRange(["--volume", $"{input}:/run/hvo-silo-takeover:ro"]);
+            command.AddRange(["cameraagent", "--hvo-open-recovery-generation", receipt.OperationId.ToString("D"), daemon.Id,
+                retainedSilo.WriterGeneration.ToString(CultureInfo.InvariantCulture)]);
+            ProcessResult opened;
+            try
+            {
+                opened = await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, command,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (input is not null) ClearArchiveTakeoverSecrets(input);
+            }
             opening = JsonNode.Parse(SiloRuntimeProfile.ParseScriptResult(opened, "opened", "recovery generation").GetRawText())!.AsObject();
             WriteRecoveryFile(openedPath, opening);
         }
@@ -236,6 +266,9 @@ internal sealed partial class CameraAgentLifecycleManager
             FenceSha256 = fence.GetProperty("sha256").GetString()!
         };
         manifest = manifest with { Silo = replacement };
+        if (takeover is not null)
+            await ResumeVerifiedArchiveAsync(request, docker, storageId, paths, retainedSilo.Bucket, stage, generation,
+                takeover, intent, cancellationToken).ConfigureAwait(false);
         if (!application.Exists)
         {
             var settings = Path.Combine(paths.ConfigRoot, "secrets");
@@ -278,6 +311,12 @@ internal sealed partial class CameraAgentLifecycleManager
         report["observedAdmissionGapMs"] = retired.LastAdmissionUtc is { } last
             ? Math.Max(0, (last - point.CutoffUtc).TotalMilliseconds) : 0;
         report["verifiedJournal"] = opening["authority"]?.DeepClone();
+        if (takeover is not null)
+        {
+            report["archiveAuthority"] = opening["archiveAuthority"]?.DeepClone();
+            report["archiveRemaps"] = opening["archiveRemaps"]?.DeepClone();
+            report["archiveReplicationVerified"] = true;
+        }
         report["activationDurationMs"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         WriteRecoveryFile(completePath, report);
         await CompleteInstallationAsync().ConfigureAwait(false);
@@ -399,6 +438,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var counterStores = floors.Select(static floor => floor.Store).ToHashSet(StringComparer.Ordinal);
         foreach (var store in retired.SurvivingStores)
         {
+            if (retired.Intent.Archive is not null && store.RelativePath == SiloPublicationDatabase) continue;
             var isProvider = RecoveryProviderStores.Contains(store.RelativePath, StringComparer.Ordinal);
             if ((!isProvider && !counterStores.Contains(store.RelativePath)) ||
                 store.SnapshotFile is not { } name || Path.GetFileName(name) != name ||
