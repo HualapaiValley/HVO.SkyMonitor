@@ -210,6 +210,11 @@ internal static class CommandLine
         ["--witness-directory"] = ("<path>", "The instance's live writer witness directory on independent storage."),
         ["--retirement-directory"] = ("<path>", "The owner-only retirement evidence produced by the previous writer's installer."),
         ["--retirement-sha256"] = ("<sha256>", "The retirement digest retained independently when the former primary was fenced."),
+        ["--archive-admin-credential-file"] = ("<path>", "Owner-only archive administrator credential file for fencing and generation witnesses."),
+        ["--former-replication-credential-file"] = ("<path>", "Owner-only credential file for the retired source's native replication user."),
+        ["--replacement-replication-credential-file"] = ("<path>", "Owner-only credential file for the fresh replacement replication user."),
+        ["--archive-receipt-file"] = ("<path>", "Independently retained JSON receipt from the bound archive's verified cutoff."),
+        ["--archive-receipt-sha256"] = ("<sha256>", "SHA-256 retained independently for the archive receipt file."),
         ["--no-download"] = (null, "Pull nothing: the image must already be on this host or in an offline archive."),
     };
 
