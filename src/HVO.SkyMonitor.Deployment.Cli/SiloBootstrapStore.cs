@@ -65,13 +65,25 @@ internal static class SiloBootstrapStore
             for (var index = 0; index < infos.Length; index++)
             {
                 var key = inventory.AccessKeys[index];
-                var expected = key == formerWriter ? generation - 1 : generation;
-                if (!IsOwnWriter(Decode(infos[index].GetString()), key, bucket, expected, rootUser))
+                var info = Decode(infos[index].GetString());
+                var expected = key == formerWriter ? InitialWriterKeyGeneration(info, generation - 1) : generation;
+                if (expected == 0 || !IsOwnWriter(info, key, bucket, expected, rootUser))
                     throw Refused("recovery-store-holds-foreign-writer");
             }
         }
         return Created(await execute(SiloRuntimeProfile.ApplyBootstrapScript(
             bucket, generation, Sha256(inventory), inventory.AccessKeys, "none", inventory.AccessKeys)).ConfigureAwait(false));
+    }
+
+    // A partial witness reservation can consume a generation before the new key is used.
+    // The verified checkpoint still identifies its exact key, even if that key's label names a lower generation.
+    private static int InitialWriterKeyGeneration(string info, int maximum)
+    {
+        const string prefix = "hvo-writer-g";
+        return Object(info) is { } row && Text(row, "name") is { } name && name.StartsWith(prefix, StringComparison.Ordinal) &&
+               int.TryParse(name.AsSpan(prefix.Length), System.Globalization.NumberStyles.None,
+                   System.Globalization.CultureInfo.InvariantCulture, out var generation) && generation > 0 && generation <= maximum
+            ? generation : 0;
     }
 
     internal static async Task ProveRetirementWritersAsync(Func<string, Task<ProcessResult>> execute, string bucket, string writer,

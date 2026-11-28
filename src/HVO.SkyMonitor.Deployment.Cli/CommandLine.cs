@@ -203,7 +203,10 @@ internal static class CommandLine
         ["--acknowledge-plaintext-http"] = (null, "Accept plain HTTP on a --bind-address other than loopback."),
         ["--backup"] = ("<archive>", "Name of the committed backup in the owner backup vault."),
         ["--receipt-sha256"] = ("<sha256>", "Receipt digest retained independently when the Silo backup committed."),
-        ["--target-daemon-id"] = ("<id>", "Authorized local Docker daemon ID for offline Silo recovery staging."),
+        ["--target-daemon-id"] = ("<id>", "Authorized Docker daemon ID for the replacement Silo instance."),
+        ["--witness-directory"] = ("<path>", "The instance's live writer witness directory on independent storage."),
+        ["--retirement-directory"] = ("<path>", "The owner-only retirement evidence produced by the previous writer's installer."),
+        ["--retirement-sha256"] = ("<sha256>", "The retirement digest retained independently when the former primary was fenced."),
         ["--no-download"] = (null, "Pull nothing: the image must already be on this host or in an offline archive."),
     };
 
