@@ -301,6 +301,25 @@ public sealed partial class SiloStockStoreTests
                 await ReadArchiveVersionIdsAsync(archiveAdmin, archiveBucket, display.Manifest.Key, token).ConfigureAwait(false));
             TestContext.WriteLine(FormattableString.Invariant(
                 $"archive_index_and_exact_reopen_ms={recoveryTime:F1} sealed_checkpoint={older.Head} archive_verified={recovered.Authority.PrefixEnd} unknown_suffix=true"));
+
+            // The newer receipt and its suffix still verify after loss of an earlier journal version.
+            // An incomplete rebuild must leave the last verified catalog in place.
+            var genesis = await checkpoint.ReadCommittedSegmentAsync(new(1, 1), token).ConfigureAwait(false);
+            Assert.IsNotNull(genesis);
+            var exactGenesis = archive.SegmentLocator(genesis);
+            await archiveAdmin.DeleteObjectAsync(new DeleteObjectRequest
+            {
+                BucketName = exactGenesis.Bucket,
+                Key = exactGenesis.Key,
+                VersionId = exactGenesis.VersionId
+            }, token).ConfigureAwait(false);
+            var refusedRecovery = await Assert.ThrowsExactlyAsync<SiloConflictException>(() =>
+                SiloArchiveRecovery.RebuildThroughReceiptAsync(recoveryRoot, binding, recoveryStores, archive,
+                    SiloNoAuthorityEvidence.Instance, SiloNoAuthorityEvidence.Instance, older, verified, clock, token).AsTask())
+                .ConfigureAwait(false);
+            Assert.AreEqual("silo.archive-recovery-diverged", refusedRecovery.Code);
+            Assert.AreEqual(expected, (await rebuilt.ReadAuthorityAsync(token).ConfigureAwait(false)).PrefixEnd);
+            Assert.IsFalse(File.Exists(SiloCatalogFiles.Replacement(recoveryRoot.IndexDatabasePath)));
         }
 
         using var replacement = new ServiceCollection().BuildServiceProvider();

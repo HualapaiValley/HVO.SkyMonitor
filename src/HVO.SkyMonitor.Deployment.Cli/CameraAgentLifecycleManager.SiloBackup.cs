@@ -18,7 +18,15 @@ internal sealed partial class CameraAgentLifecycleManager
         if (manifest.Silo is null)
             return application;
         const string directory = "raw/.silo";
-        IReadOnlyList<string> local = [.. application, SiloPublicationDatabase, "raw/.silo/catalog-index.db"];
+        IReadOnlyList<string> local =
+        [
+            .. application,
+            CameraAgentStateLayout.OrbitalElementsStore,
+            CameraAgentStateLayout.SpaceWeatherStore,
+            CameraAgentStateLayout.CalibrationFamiliesStore,
+            SiloPublicationDatabase,
+            "raw/.silo/catalog-index.db"
+        ];
         var root = CameraAgentStateSnapshot.StorePath(paths.StateRoot, directory);
         SafeFileSystem.EnsureSafeExistingAncestors(root);
         if (!Directory.Exists(root))
@@ -62,11 +70,15 @@ internal sealed partial class CameraAgentLifecycleManager
             RequireReceiptMatchesArchive(receipt, manifest, digest, length);
             var retained = await ReadManifestAsync(Path.Combine(instance, "instance-manifest.json"), cancellationToken, allowSiloLayout: true)
                 .ConfigureAwait(false);
-            if (retained.InstanceId != receipt.InstanceId || retained.Silo?.StorageBindingId != receipt.Silo!.BindingId ||
+            if (retained.InstanceId != receipt.InstanceId || retained.Silo is not { } silo ||
+                silo.StorageBindingId != receipt.Silo!.BindingId ||
                 !File.Exists(Path.Combine(instance, "silo", ".minio.sys", "format.json")))
                 throw InstallerException.Refused("The sealed backup does not contain its bound stock Silo volume and instance.");
             await RestoreStagedDatabasesAsync(temporary, instance, receipt.InstanceId, manifest.StateSnapshot, cancellationToken)
                 .ConfigureAwait(false);
+            var extractedPoint = ReadSiloBackupPoint(Path.Combine(instance, "state"), silo, manifest.Silo!.Versions, receipt.Silo.CutoffUtc);
+            if (extractedPoint != receipt.Silo)
+                throw InstallerException.Refused("The staged admission ledger and Silo checkpoint do not match the authenticated cutoff.");
             await RequireAuthorizedDaemonAsync().ConfigureAwait(false);
             var report = SiloBackupReport(receipt, request.ReceiptSha256!);
             report["state"] = "restoring";
@@ -260,16 +272,16 @@ internal sealed partial class CameraAgentLifecycleManager
     }
 
     private static SiloBackupPoint ReadSiloBackupPoint(
-        InstallationPaths paths, SiloInstallationIdentity silo, IReadOnlyList<SiloBackupVersion> versions, DateTimeOffset cutoff)
+        string stateRoot, SiloInstallationIdentity silo, IReadOnlyList<SiloBackupVersion> versions, DateTimeOffset cutoff)
     {
-        using var state = OpenColdDatabase(paths.StateRoot, SiloPublicationDatabase);
+        using var state = OpenColdDatabase(stateRoot, SiloPublicationDatabase);
         using var head = state.CreateCommand();
         head.CommandText = "SELECT writer_generation, generation, sequence, sha256, version_id FROM journal_head WHERE head_key = 1";
         using var reader = head.ExecuteReader();
         if (!reader.Read() || reader.GetInt64(0) != silo.WriterGeneration || reader.IsDBNull(3) || reader.IsDBNull(4))
             throw new InstallerException("The stopped application has no committed head for its installed Silo writer.");
 
-        using var raw = OpenColdDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
+        using var raw = OpenColdDatabase(stateRoot, "raw/journal/raw-ingress.db");
         using var admissions = raw.CreateCommand();
         admissions.CommandText = "SELECT MAX(durable_ingress_unix_ms), COALESCE(MAX(capture_sequence), 0) FROM raw_captures";
         using var admitted = admissions.ExecuteReader();

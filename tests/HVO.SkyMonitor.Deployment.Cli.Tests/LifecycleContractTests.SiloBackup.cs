@@ -14,6 +14,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("valid")]
     [DataRow("wrong-receipt")]
     [DataRow("wrong-daemon")]
+    [DataRow("wrong-cutoff")]
     [DataRow("truncated")]
     [DataRow("interrupted")]
     public async Task SiloRecoveryStagesOnlyWholeAuthenticatedBackupsForTheAuthorizedDaemon(string fault)
@@ -24,8 +25,23 @@ public sealed partial class LifecycleContractTests
         var volume = Path.Combine(silo.DataRoot, ".minio.sys");
         Directory.CreateDirectory(volume);
         await File.WriteAllTextAsync(Path.Combine(volume, "format.json"), """{"format":"xl"}""", token);
+        var providerLedger = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, CameraAgentStateLayout.OrbitalElementsStore);
+        Directory.CreateDirectory(Path.GetDirectoryName(providerLedger)!);
+        using var liveLedger = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = providerLedger, Pooling = false }.ToString());
+        await liveLedger.OpenAsync(token);
+        using (var write = liveLedger.CreateCommand())
+        {
+            write.CommandText = """
+                PRAGMA journal_mode = WAL;
+                PRAGMA wal_autocheckpoint = 0;
+                CREATE TABLE provider_state (request_floor INTEGER, halt INTEGER);
+                INSERT INTO provider_state VALUES (42, 503);
+                """;
+            await write.ExecuteNonQueryAsync(token);
+        }
+        Assert.IsTrue(File.Exists(providerLedger + "-wal"));
         var vault = new OwnerBackupVault(new BackupVaultFiles(Path.Combine(fixture.Root, BackupVault.FolderName)));
-        var record = await SealSiloFixtureAsync(fixture, vault, token);
+        var record = await SealSiloFixtureAsync(fixture, vault, fault == "wrong-cutoff" ? 49 : 50, token);
         var request = new SiloCommandRequest(SiloCommandKind.StageRecovery, fixture.InstanceId, fixture.Root, Json: true)
         {
             AllowTestProductRoot = true,
@@ -73,6 +89,19 @@ public sealed partial class LifecycleContractTests
                 Assert.IsTrue(File.Exists(Path.Combine(target, "instance", "silo", ".minio.sys", "format.json")));
                 Assert.IsTrue(File.Exists(Path.Combine(target, "instance", "state", "raw", ".silo", "publication-state.db")));
                 Assert.IsTrue(File.Exists(Path.Combine(target, "recovery-report.json")));
+                var restoredLedger = CameraAgentStateSnapshot.StorePath(Path.Combine(target, "instance", "state"),
+                    CameraAgentStateLayout.OrbitalElementsStore);
+                Assert.IsFalse(File.Exists(restoredLedger + "-wal"));
+                using var restored = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = restoredLedger,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false
+                }.ToString());
+                await restored.OpenAsync(token);
+                using var read = restored.CreateCommand();
+                read.CommandText = "SELECT request_floor = 42 AND halt = 503 FROM provider_state;";
+                Assert.AreEqual(1L, await read.ExecuteScalarAsync(token));
             }
             else
             {
@@ -107,9 +136,10 @@ public sealed partial class LifecycleContractTests
             SiloBackupInventory.ParseVersions(inventory.Replace("\"b\"", "\"b\\n\"", StringComparison.Ordinal)));
     }
 
-    private static async Task<BackupRecord> SealSiloFixtureAsync(LifecycleFixture fixture, OwnerBackupVault vault, CancellationToken token)
+    private static async Task<BackupRecord> SealSiloFixtureAsync(
+        LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var operation = Guid.NewGuid();
         var name = BackupVaultFiles.NameFor(fixture.InstanceId, now, operation);
         var silo = fixture.Manifest.Silo!;
@@ -131,7 +161,26 @@ public sealed partial class LifecycleContractTests
         {
             await sqlite.OpenAsync(token);
             using var command = sqlite.CreateCommand();
-            command.CommandText = "CREATE TABLE journal_head (head_key INTEGER PRIMARY KEY, sequence INTEGER NOT NULL); INSERT INTO journal_head VALUES (1, 4);";
+            command.CommandText = """
+                CREATE TABLE journal_head (head_key INTEGER PRIMARY KEY, writer_generation INTEGER NOT NULL,
+                    generation INTEGER NOT NULL, sequence INTEGER NOT NULL, sha256 TEXT NOT NULL, version_id TEXT NOT NULL);
+                INSERT INTO journal_head VALUES (1, 1, 1, 4, $digest, 'head');
+                """;
+            command.Parameters.AddWithValue("$digest", headHash);
+            await command.ExecuteNonQueryAsync(token);
+        }
+        var raw = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot);
+        Directory.CreateDirectory(Path.GetDirectoryName(raw)!);
+        using (var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = raw, Pooling = false }.ToString()))
+        {
+            await sqlite.OpenAsync(token);
+            using var command = sqlite.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE raw_captures (durable_ingress_unix_ms INTEGER NOT NULL, capture_sequence INTEGER NOT NULL);
+                INSERT INTO raw_captures VALUES ($admitted, $sequence);
+                """;
+            command.Parameters.AddWithValue("$admitted", now.AddSeconds(-1).ToUnixTimeMilliseconds());
+            command.Parameters.AddWithValue("$sequence", admittedSequence);
             await command.ExecuteNonQueryAsync(token);
         }
         var stores = CameraAgentLifecycleManager.BackupStores(fixture.Paths, fixture.Manifest);

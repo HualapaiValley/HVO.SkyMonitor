@@ -554,7 +554,8 @@ internal sealed record SiloRebuildOptions(
     ISiloObjectStore JournalSource,
     bool SourceMayBeIncomplete = false,
     SiloWriterEvidence? Writer = null,
-    long MaximumCheckpointBytes = SiloJson.MaximumMetadataObjectBytes);
+    long MaximumCheckpointBytes = SiloJson.MaximumMetadataObjectBytes,
+    bool RequireVerifiedPrefix = false);
 
 internal sealed record SiloRebuildResult(string StartKind, SiloJournalPosition? Anchor, SiloAuthorityReport Authority);
 
@@ -681,6 +682,8 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(options);
+        if (options.RequireVerifiedPrefix && (options.Writer?.Head is null || !SiloHash.IsValid(options.Writer.HeadSha256)))
+            throw new ArgumentException("A required prefix must have a trusted position and digest.", nameof(options));
         SiloVerifier.ValidateMetadataReadLimit(options.MaximumCheckpointBytes, nameof(options.MaximumCheckpointBytes));
         var target = root.IndexDatabasePath;
         var metadata = SiloPublicationState.BindingMetadata(binding);
@@ -711,6 +714,9 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
                     return true;
                 }, cancellationToken, bound).ConfigureAwait(false);
                 var reachedHead = bound.IsReachedBy(end.Last, end.LastSha256);
+                if (options.RequireVerifiedPrefix && (end.Reason != SiloPrefixEnd.Tail || !reachedHead))
+                    throw new SiloConflictException("silo.archive-recovery-diverged",
+                        "The archive journal could not be rebuilt through the authenticated receipt.");
                 var unknown = end.Reason != SiloPrefixEnd.Tail || options.SourceMayBeIncomplete || !bound.Known || !reachedHead;
                 var reason = end.Reason == SiloPrefixEnd.Tail && unknown ? SiloPrefixEnd.PossiblyIncompleteTail : end.Reason;
                 startKind = start is null ? "genesis" : "anchor";

@@ -36,6 +36,7 @@ internal static class SiloArchiveRecovery
             throw new SiloConflictException("silo.archive-recovery-diverged", "The archive receipt does not extend the authenticated SQLite checkpoint.");
 
         return await SiloCatalog.RebuildAsync(root, binding, stores, witness, anchorTrust, clock,
-            new(archive.Objects, SourceMayBeIncomplete: true, Writer: evidence), cancellationToken).ConfigureAwait(false);
+            new(archive.Objects, SourceMayBeIncomplete: true, Writer: evidence, RequireVerifiedPrefix: true), cancellationToken)
+            .ConfigureAwait(false);
     }
 }

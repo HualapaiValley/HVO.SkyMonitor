@@ -158,7 +158,6 @@ internal sealed partial class CameraAgentLifecycleManager
         CancellationToken cancellationToken)
     {
         var vault = BackupVault.For(request);
-        var stores = BackupStores(paths, manifest);
         var running = manifest.LifecycleCondition == InstanceLifecycleCondition.Installed &&
                       (await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false)).Running;
         if (request.Abort)
@@ -176,7 +175,7 @@ internal sealed partial class CameraAgentLifecycleManager
         var name = BackupVaultFiles.NameFor(manifest.InstanceId, operation.StartedUtc, operation.OperationId);
         if (request.DryRun)
         {
-            var (planItems, _) = BackupInventory.CollectInstance(paths, stores);
+            var (planItems, _) = BackupInventory.CollectInstance(paths, BackupStores(paths, manifest));
             var partials = await vault.ListPartialsAsync(manifest.InstanceId, cancellationToken).ConfigureAwait(false);
             var planned = Result(operation.Kind, "planned", operation.OperationId, paths, manifest, daemon, running, null);
             return planned with
@@ -255,7 +254,9 @@ internal sealed partial class CameraAgentLifecycleManager
                 operation = await RecordAsync(paths, operation with { MutationStarted = true }, cancellationToken).ConfigureAwait(false);
             }
             if (manifest.Silo is { } siloBinding)
-                siloPoint = ReadSiloBackupPoint(paths, siloBinding, siloVersions!, DateTimeOffset.UtcNow);
+                siloPoint = ReadSiloBackupPoint(paths.StateRoot, siloBinding, siloVersions!, DateTimeOffset.UtcNow);
+            // The archive work index can first appear while the running instance is draining.
+            var stores = BackupStores(paths, manifest);
             var snapshot = await CameraAgentStateSnapshot.CreateAsync(
                     paths, manifest.InstanceId, operation.OperationId, manifest.Image, stores, cancellationToken)
                 .ConfigureAwait(false);
