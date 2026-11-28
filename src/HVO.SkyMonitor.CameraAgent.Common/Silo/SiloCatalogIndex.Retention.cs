@@ -14,6 +14,21 @@ internal sealed partial class SiloCatalogIndex
         return json is null ? SiloRetentionPolicy.Held : SiloRetentionPolicy.Read(json);
     }
 
+    internal async ValueTask<IReadOnlyList<CameraAgentSiloPinStatus>> ReadActivePinsAsync(string? afterPin, int limit,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT pin_id, target_kind, target_id, target_revision FROM pins
+            WHERE active = 1 AND pin_id > $after ORDER BY pin_id LIMIT $limit;
+            """, ("$after", afterPin ?? string.Empty), ("$limit", limit));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var pins = new List<CameraAgentSiloPinStatus>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            pins.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+        return pins;
+    }
+
     internal async ValueTask<IReadOnlyList<SiloRetentionHold>> ReadRetentionPinsAsync(CancellationToken cancellationToken)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);

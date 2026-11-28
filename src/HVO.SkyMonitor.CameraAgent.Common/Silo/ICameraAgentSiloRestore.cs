@@ -36,6 +36,8 @@ public sealed record CameraAgentSiloRestoreBatch(CameraAgentSiloRestoreRequest R
 public sealed record CameraAgentSiloRestoreResult(string State, string SelectionState, bool AvailabilityChanged,
     CameraAgentSiloRestoreCursor? Next, IReadOnlyList<CameraAgentSiloRestoreObject> Objects);
 
+public sealed record CameraAgentSiloRestoreProgress(int CompletedObjects, int TotalObjects, long VerifiedBytes);
+
 public sealed record CameraAgentSiloRestoreFile(CameraAgentSiloRestoreInput Input, long Bytes);
 
 public sealed record CameraAgentSiloRestoreContent(string State, Stream? Content = null);
@@ -44,5 +46,8 @@ public interface ICameraAgentSiloRestore
 {
     ValueTask<CameraAgentSiloRestorePlan> PlanAsync(CameraAgentSiloRestoreRequest request, CancellationToken cancellationToken);
     ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch, CancellationToken cancellationToken);
+    ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch,
+        Func<CameraAgentSiloRestoreProgress, ValueTask> reportProgress, CancellationToken cancellationToken);
+
     ValueTask<CameraAgentSiloRestoreContent> OpenAsync(CameraAgentSiloRestoreFile file, CancellationToken cancellationToken);
 }

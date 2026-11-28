@@ -21,11 +21,26 @@ public sealed record CameraAgentSiloRetentionPolicy(bool ExpiryHeld, IReadOnlyLi
 public sealed record CameraAgentSiloPin(string PinId, string Kind, string ArtifactId, string Revision, bool Active, string Reason);
 
 public sealed record CameraAgentSiloRetentionCandidate(string Key, string Version, string Decision,
-    IReadOnlyList<string> Roles, long LogicalBytes);
+    IReadOnlyList<string> Roles, long LogicalBytes)
+{
+    public IReadOnlyList<string>? CaptureProfiles { get; init; }
+}
+
+public sealed record CameraAgentSiloPinStatus(string PinId, string Kind, string ArtifactId, string Revision);
+
+public sealed record CameraAgentSiloRetentionSettings(CameraAgentSiloRetentionPolicy Policy,
+    IReadOnlyList<CameraAgentSiloPinStatus> Pins, string? NextPin);
+
+public sealed record CameraAgentSiloRetentionPreview(DateTimeOffset AsOfUtc, bool UnderPressure, CameraAgentSiloRetentionPolicy Policy);
 
 public interface ICameraAgentSiloRetention
 {
     bool Ready { get; }
+
+    ValueTask<CameraAgentSiloRetentionSettings> ReadSettingsAsync(string? afterPin, CancellationToken cancellationToken);
+
+    ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
+        CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken);
 
     ValueTask SetPolicyAsync(CameraAgentSiloRetentionPolicy policy, CancellationToken cancellationToken);
 

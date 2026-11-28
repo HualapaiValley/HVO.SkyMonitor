@@ -2,6 +2,7 @@
 @page "/gallery/{CaptureId:guid}"
 @using HVO.SkyMonitor.AgentCore
 @using HVO.SkyMonitor.CameraAgent.Authorization
+@using HVO.SkyMonitor.CameraAgent.Components.Operations
 @using Microsoft.AspNetCore.Authorization
 @attribute [Authorize(Policy = CameraAgentAuthorizationPolicyNames.OperationsReadV1)]
 @rendermode InteractiveServer
@@ -64,7 +65,7 @@
                     <div id="evidence-panel-@EvidenceTab.Overview" class="evidence-panel" role="tabpanel" aria-labelledby="evidence-tab-@EvidenceTab.Overview" hidden="@(_evidenceTab != EvidenceTab.Overview)">
                         @if (_capture.Detail is null) { <p class="unavailable-state">Extended capture evidence is unavailable.</p> }
                         <dl class="evidence-summary">
-                            <div><dt>Raw state</dt><dd>@OperationsPage.SplitWords(_capture.RawState)</dd></div>
+                            <div><dt>Raw admission record</dt><dd>@OperationsPage.SplitWords(_capture.RawState)</dd></div>
                             <div><dt>Evidence origin</dt><dd>@EvidenceLabel(_capture.EvidenceOrigin)</dd></div>
                             <div><dt>Durable ingress</dt><dd><time datetime="@_capture.DurableIngressUtc.ToString("O")">@SiteTime.Format(_capture.DurableIngressUtc)</time></dd></div>
                             <div><dt>Processing profile</dt><dd>@(_capture.Detail?.ProcessingProfile is { } profile ? $"{profile.Name} / {profile.Version}" : "Unavailable")</dd></div>
@@ -196,6 +197,10 @@
                 </section>
             </Evidence>
         </CurrentSkyPage>
+        <SiloRestorePanel @key="(CaptureId, _view?.CenteredArchive?.SelectedView?.Base.BaseId, _view?.CenteredArchive?.SelectedView?.Revision.RevisionId)"
+                          CaptureId="@CaptureId"
+                          BaseId="@_view?.CenteredArchive?.SelectedView?.Base.BaseId"
+                          RevisionId="@_view?.CenteredArchive?.SelectedView?.Revision.RevisionId" />
         <p class="back-action"><a class="btn btn-outline-light" href="@BackUrl">Back to gallery results</a></p>
     }
 </div>

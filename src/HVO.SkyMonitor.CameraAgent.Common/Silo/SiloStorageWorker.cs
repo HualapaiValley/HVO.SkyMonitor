@@ -14,6 +14,8 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
 {
     private string _status = "silo-initializing";
 
+    internal string Status => Volatile.Read(ref _status);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
@@ -87,7 +89,7 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
         }
         catch (Exception exception) when (exception is SiloCatalogDivergedException or SiloConflictException or SiloDataException)
         {
-            ReportFailure(logger, exception);
+            ReportFailure(logger);
             return (verifyingBinding ? "silo-binding-refused" : "silo-reconciliation-refused", false);
         }
         catch (SiloSpoolFullException)
@@ -96,29 +98,29 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
-            ReportFailure(logger, exception);
+            ReportFailure(logger);
             return ("silo-staged-evidence-missing", false);
         }
         catch (Exception exception) when (exception is IOException)
         {
-            ReportFailure(logger, exception);
+            ReportFailure(logger);
             return ("silo-local-io-unavailable", false);
         }
-        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
-            ReportFailure(logger, exception);
+            ReportFailure(logger);
             return ("silo-worker-failed", false);
         }
     }
 
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
-        var status = Volatile.Read(ref _status);
+        var status = Status;
         return Task.FromResult(status == "silo-ready" ? HealthCheckResult.Healthy(status) : HealthCheckResult.Unhealthy(status));
     }
 
     [LoggerMessage(7397, LogLevel.Error, "CameraAgent Silo storage recovery failed")]
-    private static partial void ReportFailure(ILogger logger, Exception exception);
+    private static partial void ReportFailure(ILogger logger);
 
     [LoggerMessage(7396, LogLevel.Information, "CameraAgent Silo storage state {Status}")]
     private static partial void ReportStatus(ILogger logger, string status);

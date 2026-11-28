@@ -79,7 +79,7 @@ internal sealed partial class SqliteCenteredViews
 
         void RecordFailure(long order, Exception exception)
         {
-            LogSiloViewFailure(logger, order, exception);
+            LogSiloViewFailure(logger, order);
             status ??= exception is SiloStoreUnavailableException ? "silo-store-unavailable" : "silo-centered-view-publication-failed";
         }
 
@@ -185,7 +185,7 @@ internal sealed partial class SqliteCenteredViews
     private static partial void LogDeferredSiloView(ILogger logger, string baseId, string revisionId, string outcome);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Silo centered view change {Order} could not be published")]
-    private static partial void LogSiloViewFailure(ILogger logger, long order, Exception exception);
+    private static partial void LogSiloViewFailure(ILogger logger, long order);
 
     private async ValueTask<bool> IsSiloViewVisibleAsync(string baseId, string revisionId, CancellationToken cancellationToken) =>
         silo is null || silo.BindingVerified &&

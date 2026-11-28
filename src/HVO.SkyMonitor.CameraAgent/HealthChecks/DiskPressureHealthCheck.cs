@@ -18,12 +18,12 @@ public sealed class DiskPressureHealthCheck(StoragePressureState state) : IHealt
         if (failed is not null)
         {
             return Task.FromResult(HealthCheckResult.Unhealthy(
-                $"Capacity probe failed for {failed.StorageRoot}: {failed.ProbeFailure}"));
+                "Silo physical capacity could not be measured."));
         }
         var pressured = snapshots.FirstOrDefault(snapshot => snapshot.IsUnderPressure);
         return Task.FromResult(pressured is null
             ? HealthCheckResult.Healthy("Silo has capacity for capture admission.")
-            : HealthCheckResult.Degraded(
+            : HealthCheckResult.Unhealthy(
                 $"Silo is holding capture admission for disk pressure ({pressured.Capacity.AvailablePercent:F2}% available)."));
     }
 }

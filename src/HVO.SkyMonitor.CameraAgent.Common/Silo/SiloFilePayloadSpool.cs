@@ -24,6 +24,8 @@ internal sealed class SiloFilePayloadSpool : ISiloPayloadSpool
     private readonly Dictionary<string, long> _files = new(StringComparer.Ordinal);
     private long _bytes;
 
+    internal long UsedBytes => Interlocked.Read(ref _bytes);
+
     public SiloFilePayloadSpool(SiloStateRoot state, long maximumBytes, int maximumFiles)
         : this(state?.Root ?? throw new ArgumentNullException(nameof(state)), DirectoryName, maximumBytes, maximumFiles)
     {

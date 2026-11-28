@@ -53,6 +53,18 @@ internal sealed class SiloDiskBudget(
         }
     }
 
+    internal CameraAgentSiloCapacity? ReadCapacity()
+    {
+        lock (_gate)
+        {
+            if (ObserveLocked() is not { } sample) return null;
+            return new(sample.TotalBytes, sample.AvailableBytes, InstallerReserve(sample.TotalBytes),
+                sample.StateCapacity?.AvailableBytes, sample.StateCapacity is { } state ? InstallerReserve(state.TotalBytes) : null,
+                captureReserve, catalogReserve, cleanupReserve, recoveryMargin, _reserved, _nextCapture,
+                Math.Min(sample.TotalBytes / 20, ReclaimCaptureHourBytes));
+        }
+    }
+
     public SiloPhysicalHeadroom? Observe()
     {
         lock (_gate) return ObserveLocked();

@@ -33,11 +33,12 @@ public sealed partial class StoragePage : SiteTimeComponent, IAsyncDisposable
     private IJSObjectReference? _module;
     private ElementReference _dialogElement;
 
+    [Inject] private IServiceProvider Services { get; set; } = default!;
     [Inject] internal ICameraAgentOperatorUiService OperatorService { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
     [Inject] internal IJSRuntime JSRuntime { get; set; } = default!;
 
-    private string? PolicyUnavailableReason => _system is null
+    private string? PolicyUnavailableReason => _system is null && Services.GetService<SiloOperatorUiService>() is null
         ? _policyError ?? "The retention policy is not loaded."
         : null;
 
@@ -172,7 +173,7 @@ public sealed partial class StoragePage : SiteTimeComponent, IAsyncDisposable
             {
                 _system = null;
                 _policyError = system.Message ?? "The retention policy is unavailable.";
-                CloseDialog();
+                if (PolicyUnavailableReason is not null) CloseDialog();
             }
 
             var reconciliation = await OperatorService.GetStorageReconciliationAsync(_lifetime.Token);
@@ -203,7 +204,7 @@ public sealed partial class StoragePage : SiteTimeComponent, IAsyncDisposable
 
     private void OpenPolicyDialog()
     {
-        if (_system is null)
+        if (PolicyUnavailableReason is not null)
         {
             return;
         }

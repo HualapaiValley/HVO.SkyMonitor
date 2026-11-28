@@ -389,14 +389,21 @@ public sealed partial class SiloRawEvidenceRecoveryTests
             Assert.AreEqual(1, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             await worker.StartAsync(deadline.Token).ConfigureAwait(false);
-            Assert.IsInstanceOfType<SiloCatalogDivergedException>(await logger.Divergence.Task.WaitAsync(deadline.Token).ConfigureAwait(false));
-            Assert.IsFalse(worker.ExecuteTask!.IsCompleted);
-            await worker.StopAsync(deadline.Token).ConfigureAwait(false);
+            try
+            {
+                Assert.IsNull(await logger.Divergence.Task.WaitAsync(deadline.Token).ConfigureAwait(false),
+                    "Operational telemetry must not export storage exceptions.");
+                Assert.IsFalse(worker.ExecuteTask!.IsCompleted);
+            }
+            finally
+            {
+                await worker.StopAsync(deadline.Token).ConfigureAwait(false);
+            }
             Assert.IsTrue(worker.ExecuteTask.IsCompletedSuccessfully);
         }
         else
         {
-            Assert.AreEqual("held", await worker.RunAsync(token).ConfigureAwait(false));
+            Assert.AreEqual("expiry-held", await worker.RunAsync(token).ConfigureAwait(false));
         }
         Assert.IsFalse(File.Exists(expired));
         Assert.IsTrue(File.Exists(fresh));

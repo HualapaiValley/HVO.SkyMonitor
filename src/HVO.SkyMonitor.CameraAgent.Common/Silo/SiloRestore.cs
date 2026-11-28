@@ -47,8 +47,36 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
     public async ValueTask<CameraAgentSiloRestorePlan> PlanAsync(CameraAgentSiloRestoreRequest request, CancellationToken cancellationToken) =>
         (await PrepareAsync(request, cancellationToken).ConfigureAwait(false)).Plan;
 
-    public async ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch,
-        CancellationToken cancellationToken)
+    public ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch,
+        CancellationToken cancellationToken) => ExecuteCoreAsync(batch, null, cancellationToken);
+
+    public ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch,
+        Func<CameraAgentSiloRestoreProgress, ValueTask> reportProgress, CancellationToken cancellationToken) =>
+        ExecuteCoreAsync(batch, reportProgress, cancellationToken);
+
+    private async ValueTask<CameraAgentSiloRestoreResult> ExecuteCoreAsync(CameraAgentSiloRestoreBatch batch,
+        Func<CameraAgentSiloRestoreProgress, ValueTask>? reportProgress, CancellationToken cancellationToken)
+    {
+        var outcome = "failed";
+        try
+        {
+            var result = await ExecuteBatchAsync(batch, reportProgress, cancellationToken).ConfigureAwait(false);
+            outcome = result.State;
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            outcome = "cancelled";
+            throw;
+        }
+        finally
+        {
+            SiloOperationsTelemetry.RecordRestore(outcome);
+        }
+    }
+
+    private async ValueTask<CameraAgentSiloRestoreResult> ExecuteBatchAsync(CameraAgentSiloRestoreBatch batch,
+        Func<CameraAgentSiloRestoreProgress, ValueTask>? reportProgress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(batch);
         if (batch.Request?.Cursor is null || !SiloHash.IsValid(batch.SelectionSha256) || !SiloHash.IsValid(batch.AvailabilitySha256))
@@ -60,24 +88,23 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
         if (plan.SelectionState == "closure-limit")
             return new("incomplete", plan.SelectionState, changed, null, plan.Objects);
         var outcomes = new List<CameraAgentSiloRestoreObject>(transfers.Count);
+        long verifiedBytes = 0;
         foreach (var transfer in transfers)
         {
-            if (transfer.Candidates.Count == 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            var output = transfer.Preview;
+            if (transfer.Candidates.Count > 0)
             {
-                outcomes.Add(transfer.Preview);
-                continue;
+                var (result, version) = await FetchAsync(output.Inputs, output.Bytes!.Value,
+                    transfer.Candidates, cancellationToken).ConfigureAwait(false);
+                using var cached = result.Content;
+                changed |= result.State != SiloDisposition.Verified || version != output.Version;
+                output = output with { State = result.State, Version = version, Reused = result.Reused };
+                if (output.State == SiloDisposition.Verified) verifiedBytes += output.Bytes.GetValueOrDefault();
             }
-
-            var (result, version) = await FetchAsync(transfer.Preview.Inputs, transfer.Preview.Bytes!.Value,
-                transfer.Candidates, cancellationToken).ConfigureAwait(false);
-            using var cached = result.Content;
-            changed |= result.State != SiloDisposition.Verified || version != transfer.Preview.Version;
-            outcomes.Add(transfer.Preview with
-            {
-                State = result.State,
-                Version = version,
-                Reused = result.Reused
-            });
+            outcomes.Add(output);
+            if (reportProgress is not null)
+                await reportProgress(new(outcomes.Count, transfers.Count, verifiedBytes)).ConfigureAwait(false);
         }
 
         // The catalog can change after an early transfer released its lease. Recheck every required binding before
@@ -95,6 +122,7 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
             }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var complete = plan.SelectionState == SiloDisposition.Available &&
             outcomes.All(static output => output.State == SiloDisposition.Verified || !output.Inputs.Any(static input => input.Required));
         return new(complete ? "complete" : "incomplete", plan.SelectionState, changed, complete ? plan.Next : null, outcomes);

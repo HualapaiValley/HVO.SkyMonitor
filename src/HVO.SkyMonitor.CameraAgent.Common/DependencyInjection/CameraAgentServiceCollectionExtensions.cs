@@ -87,6 +87,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton<SiloArchiveWorker>();
         services.AddSingleton<ICameraAgentSiloArchive>(provider => provider.GetRequiredService<SiloArchiveWorker>());
         services.AddHostedService(provider => provider.GetRequiredService<SiloArchiveWorker>());
+        services.AddSingleton<ICameraAgentSiloOperations, CameraAgentSiloOperations>();
+        services.AddHealthChecks().AddCheck<SiloArchiveHealthCheck>("silo-archive", tags: ["dependency"]);
 
         services.AddSingleton<ICameraAgentConfigurationAccessor, CameraAgentConfigurationAccessor>();
         services.AddSingleton<DeploymentLocationTelemetry>();

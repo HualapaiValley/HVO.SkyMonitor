@@ -218,6 +218,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private CameraAgentSiloArchiveStatus Publish(CameraAgentSiloArchiveStatus status)
     {
         var previous = Interlocked.Exchange(ref _status, status);
+        if (previous.State != status.State) SiloOperationsTelemetry.RecordArchive(status.State);
         if (previous.State != status.State || previous.Reason != status.Reason)
             ReportState(logger, status.State, status.Reason);
         return status;

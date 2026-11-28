@@ -26,6 +26,8 @@ internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, Tim
     private bool _initialized;
     private long _bytes;
 
+    internal long UsedBytes => Interlocked.Read(ref _bytes);
+
     private sealed record CacheEntry(long Bytes, DateTimeOffset CreatedUtc);
 
     internal async ValueTask<SiloCachedObject> FetchAsync(ISiloObjectStore store, SiloExactLocator locator, long length, string sha,

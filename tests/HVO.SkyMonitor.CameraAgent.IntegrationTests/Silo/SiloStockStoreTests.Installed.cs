@@ -19,6 +19,7 @@ using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.Common.Configuration;
 using HVO.SkyMonitor.Deployment.Contracts;
@@ -109,6 +110,7 @@ public sealed partial class SiloStockStoreTests
             restarted = new CameraAgentIntegrationFixture { KeepStorageOnDispose = true };
             var readFault = new ExactReadFault();
             var recoveryFault = new InterruptRawRecovery();
+            var operationsCapacity = new OperationsCapacity();
             await restarted.InitializeAsync(services =>
             {
                 if (!centered) RemoveCaptureWorkers(services, stopCamera: true);
@@ -118,6 +120,7 @@ public sealed partial class SiloStockStoreTests
                 {
                     services.AddSingleton<ISiloFaults>(recoveryFault);
                     services.AddSingleton<IRawIngressFaultInjector>(recoveryFault);
+                    services.AddSingleton<IStorageCapacityProvider>(operationsCapacity);
                 }
             }, settings, root, configureCamera).ConfigureAwait(false);
             using var scope = restarted.CreateCameraAgentScope();
@@ -186,6 +189,8 @@ public sealed partial class SiloStockStoreTests
                 var history = await verification.Content.ReadFromJsonAsync<CameraAgentSiloVerificationResult>(token).ConfigureAwait(false);
                 Assert.IsTrue(history?.VerifiedRoles >= 3);
             }
+            if (exerciseRecovery)
+                await AssertInstalledOperationsAsync(restarted, rawRequest, writer, operationsCapacity, token).ConfigureAwait(false);
             if (centered)
             {
                 var views = scope.ServiceProvider.GetRequiredService<ICenteredViewReadIndex>();

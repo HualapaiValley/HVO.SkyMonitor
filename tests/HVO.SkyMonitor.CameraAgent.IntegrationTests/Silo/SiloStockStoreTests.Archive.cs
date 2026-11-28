@@ -22,6 +22,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -147,6 +148,12 @@ public sealed partial class SiloStockStoreTests
             .ConfigureAwait(false);
         var unavailable = await archiveWorker.RunCycleAsync(token).ConfigureAwait(false);
         Assert.AreEqual("blocked", unavailable.State, unavailable.Reason);
+        var archiveDependency = new SiloArchiveHealthCheck(archiveWorker);
+        var archiveHealth = await archiveDependency.CheckHealthAsync(new HealthCheckContext(), token).ConfigureAwait(false);
+        Assert.AreEqual(HealthStatus.Degraded, archiveHealth.Status);
+        Assert.IsTrue(source.BindingVerified);
+        foreach (var secret in new[] { root.Path, archiveNetworkOrigin.AbsoluteUri, readerKeys.Access, readerKeys.Secret })
+            Assert.DoesNotContain(secret, archiveHealth.Description!, StringComparison.Ordinal);
         Assert.IsTrue((await source.Catalog.ReopenAsync(isolated.GroupId, "1", token).ConfigureAwait(false)).Reopenable);
         await target.StartAsync(token).ConfigureAwait(false);
         Assert.AreEqual(archiveNetworkOrigin.Host, target.IpAddress);

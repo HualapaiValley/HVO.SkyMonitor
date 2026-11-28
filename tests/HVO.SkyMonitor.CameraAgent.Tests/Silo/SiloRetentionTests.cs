@@ -55,7 +55,7 @@ public sealed partial class SiloRetentionTests
         var store = new TestRemoval(silo.Local);
         var retention = Open(silo, store);
         var (raw, second, preview) = await PublishSharedAsync(silo, token).ConfigureAwait(false);
-        Assert.AreEqual("held", await SweepAsync(retention, token).ConfigureAwait(false));
+        Assert.AreEqual("expiry-held", await SweepAsync(retention, token).ConfigureAwait(false));
         await Assert.ThrowsExactlyAsync<ArgumentException>(() => retention.SetPolicyAsync(new(false,
             [new("raw", null, true, true), new("raw", null, true, true)]), token).AsTask()).ConfigureAwait(false);
         await retention.SetPolicyAsync(Retention, token).ConfigureAwait(false);

@@ -345,6 +345,7 @@ public class Program
         builder.Services.AddScoped<ICameraAgentSatelliteSetupUiService, CameraAgentSatelliteSetupUiService>();
         builder.Services.AddSingleton<LocalOperationsTokenService>();
         builder.Services.AddScoped<ICameraAgentOperatorUiService, CameraAgentOperatorUiService>();
+        builder.Services.AddScoped<SiloOperatorUiService>();
         builder.Services.AddScoped<ICameraAgentScheduleUiService, CameraAgentScheduleUiService>();
         builder.Services.AddScoped<ICameraAgentNamedRigUiService, CameraAgentNamedRigUiService>();
         builder.Services.AddSingleton<HVO.SkyMonitor.CameraAgent.Common.OpticalCalibration.VirtualOpticalCalibrationReviewService>();

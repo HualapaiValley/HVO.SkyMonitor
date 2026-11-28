@@ -20,7 +20,7 @@ public sealed class GalleryPageTests
         using var emptyContext = new BunitContext();
         Configure(emptyContext);
         var empty = emptyContext.Render<GalleryPage>();
-        empty.WaitForAssertion(() => StringAssert.Contains(empty.Markup, "No captures match these filters", StringComparison.Ordinal));
+        empty.WaitForAssertion(() => StringAssert.Contains(empty.Markup, "No retained captures yet", StringComparison.Ordinal));
 
         using var errorContext = new BunitContext();
         var errorService = Configure(errorContext);
