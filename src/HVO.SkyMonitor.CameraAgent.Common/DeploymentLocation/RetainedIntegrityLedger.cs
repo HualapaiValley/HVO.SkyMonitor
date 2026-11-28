@@ -80,8 +80,6 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         _timeProvider = timeProvider;
         using var registration = RegistrationLease.Enter(registering: true);
         Directory.CreateDirectory(_directory);
-        foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" })
-            RawIngressFileStore.EnsureNoSymbolicLinks(_root, Path.Combine(_directory, DatabaseName + suffix));
         _database = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = Path.Combine(_directory, DatabaseName),
@@ -100,19 +98,12 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         try
         {
             var databasePath = Path.Combine(_directory, DatabaseName);
+            CheckExistingSchema(_root);
             if (requiredNonce is not null && (!File.Exists(databasePath) || new FileInfo(databasePath).Length == 0))
                 throw new InvalidDataException("Protected history requires its original retained integrity ledger.");
             _recoveredJournal = new FileInfo(databasePath + "-journal") is { Exists: true, Length: > 0 } ||
                 new FileInfo(databasePath + "-wal") is { Exists: true, Length: > 0 };
             _database.Open();
-            // A hot rollback journal needs a writable recovery before any read-only
-            // schema inspection. No schema creation or application write precedes validation.
-            using (var recovery = _database.CreateCommand())
-            {
-                recovery.CommandText = "PRAGMA trusted_schema=OFF; SELECT COUNT(*) FROM sqlite_master;";
-                _ = recovery.ExecuteScalar();
-            }
-            ValidateLayout();
             OpenSchema();
             var metadataExists = ReadMetadata();
             if (requiredNonce is not null && (!metadataExists || !string.Equals(requiredNonce, _nonce, StringComparison.Ordinal)))
@@ -134,6 +125,15 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
         catch { _database.Dispose(); _ownership.Dispose(); throw; }
         // PrepareStartup authenticates the previous checkpoint; it cannot grant
         // readiness until this process authenticates rows and checks current metadata.
+    }
+
+    internal static void CheckExistingSchema(string root)
+    {
+        var path = Path.Combine(root, LocationDirectoryName, DatabaseName);
+        foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" })
+            RawIngressFileStore.EnsureNoSymbolicLinks(root, path + suffix);
+        Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId, 1,
+            static message => new Sqlite.UnsupportedSqliteSchemaException(message));
     }
 
     internal string Nonce => _nonce;

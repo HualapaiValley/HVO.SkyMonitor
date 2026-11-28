@@ -753,6 +753,7 @@ internal sealed partial class CaptureProcessingPersistence(
         var inputs = outputs.Select((output, index) => new SiloArtifactInput(output.ArtifactId, output.Artifact.Role.ToString(),
             output.Artifact.MediaType, output.Artifact.ChecksumSha256, products[index].Payload, output.EvidenceJson,
             output.ContentIdentitySha256, output.OutputIdentitySha256, nodeId, output.RecipeIdentitySha256,
+            output.Artifact.Variant,
             generatedInputs is null ? products[index].SourceArtifactIds :
                 products[index].SourceArtifactIds.Where(id => !generatedInputs.Contains(id)).ToArray())).ToArray();
         await Silo.PublishProcessingAsync(identity, raw, inputs, cancellationToken, sourceBindings).ConfigureAwait(false);

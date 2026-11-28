@@ -33,13 +33,13 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     public SiloInstalledStorage(SiloInstalledSettings settings, IOptions<CameraAgentHostOptions> options, TimeProvider clock,
         ISiloFaults? faults = null, Func<ISiloObjectStore, ISiloObjectStore>? decorateReadStore = null,
         IConfiguration? configuration = null)
-        : this(settings, options, clock, faults, decorateReadStore, installedStore: null, payloadSpool: null, configuration)
+        : this(settings, options, clock, faults, decorateReadStore, installedStore: null, payloadSpool: null, configuration: configuration)
     {
     }
 
     internal SiloInstalledStorage(SiloInstalledSettings settings, IOptions<CameraAgentHostOptions> options, TimeProvider clock,
         ISiloFaults? faults, Func<ISiloObjectStore, ISiloObjectStore>? decorateReadStore, SiloInstalledStore? installedStore,
-        ISiloPayloadSpool? payloadSpool, IConfiguration? configuration = null)
+        ISiloPayloadSpool? payloadSpool, IConfiguration? configuration = null, IStorageCapacityProvider? capacity = null)
     {
         _clock = clock;
         var rawRoot = Path.GetFullPath(options.Value.RawIngressRoot);
@@ -62,7 +62,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             _journal = new(State, _root.Spool, _installed.Store, Binding, clock, faults);
             Publisher = new(State, _root.Spool, _journal, Catalog, Spool, Binding, clock, faults);
             DiskBudget = SiloFilesystemObservation.CreateBudget(_root.Root.Path, settings.DataRoot,
-                settings.MaximumStagedBytes, settings.ReclaimCaptureHourBytes, _installed.ReadExactAllocationBytes);
+                settings.MaximumStagedBytes, settings.ReclaimCaptureHourBytes, _installed.ReadExactAllocationBytes, capacity);
             Retention = new(State, Index, Publisher, Catalog, _journal, _root.Root, _installed.Store, DiskBudget, clock);
             Publisher.RetentionFence = Retention.ReadUnsettledTarget;
             RestoreCache = new(PhysicalState, settings.RestoreCacheMaximumBytes, settings.RestoreCacheMaximumAge, DiskBudget, Retention, clock);

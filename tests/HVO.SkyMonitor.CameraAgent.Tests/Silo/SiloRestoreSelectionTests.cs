@@ -65,7 +65,8 @@ public sealed class SiloRestoreSelectionTests
             GroupId = "local-archive",
             GroupKind = "centered-archive",
             Members = [],
-            Dependencies = [Dependency(product.Members[0], SiloDependencyKind.Reopen)]
+            Dependencies = [Dependency(product.Members[0], SiloDependencyKind.Reopen)],
+            Provenance = new([], RetentionCaptureId: capture.GroupId)
         };
         foreach (var publication in new[] { capture, product, first, view, archive })
             Assert.AreEqual(SiloStagedState.Visible, (await silo.PublishAsync(publication).ConfigureAwait(false)).State);

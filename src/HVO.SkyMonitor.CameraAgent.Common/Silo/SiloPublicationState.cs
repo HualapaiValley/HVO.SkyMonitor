@@ -32,9 +32,11 @@ internal sealed record SiloDraftMember(
     string? ContentIdentitySha256 = null,
     string? OutputIdentitySha256 = null,
     string? Producer = null,
-    string? RecipeIdentitySha256 = null)
+    string? RecipeIdentitySha256 = null,
+    string? Variant = null)
 {
-    public SiloMemberFacts Facts() => new(Role, RetentionClass, MediaType, ContentIdentitySha256, OutputIdentitySha256, Producer, RecipeIdentitySha256);
+    public SiloMemberFacts Facts() => new(Role, RetentionClass, MediaType, ContentIdentitySha256, OutputIdentitySha256, Producer,
+        RecipeIdentitySha256, Variant);
 }
 
 /// <summary>
@@ -309,15 +311,10 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
-        if (new FileInfo(Path + "-wal") is { Exists: true, Length: > 0 })
-        {
-            // Committed pages still in a WAL are judged on a copy first, so a foreign or newer database is never written.
-            await InspectAsync(Path, Format, BindingMetadata(binding), System.IO.Path.GetDirectoryName(Path)!, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        RefuseUnsupportedHeader(Path, Format);
+        var metadata = BindingMetadata(binding);
+        await CheckBeforeOpenAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(Path, cancellationToken).ConfigureAwait(false);
-        await EnsureSchemaAsync(connection, Format, BindingMetadata(binding), cancellationToken).ConfigureAwait(false);
+        await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, null, """
             INSERT INTO journal_head(head_key, writer_generation, generation, sequence) VALUES(1, 1, 0, 0)
             ON CONFLICT(head_key) DO NOTHING;

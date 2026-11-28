@@ -134,8 +134,10 @@ internal sealed partial class SiloCatalogIndex
             {
                 { CaptureId: not null } => """
                     (p.group_id = $raw OR p.reference_capture_id = $capture OR (p.group_kind IN ('processing-products', 'centered-archive')
-                     AND (json_extract(p.manifest_json, '$.provenance.capture.captureId') = $capture
-                       OR (json_extract(p.manifest_json, '$.provenance.capture.captureId') IS NULL AND (p.group_id, p.revision_id) IN (
+                     AND (COALESCE(json_extract(p.manifest_json, '$.provenance.retentionCaptureId'),
+                                   replace(json_extract(p.manifest_json, '$.provenance.capture.captureId'), '-', '')) = $raw
+                       OR (COALESCE(json_extract(p.manifest_json, '$.provenance.retentionCaptureId'),
+                                    json_extract(p.manifest_json, '$.provenance.capture.captureId')) IS NULL AND (p.group_id, p.revision_id) IN (
                          SELECT d.group_id, d.revision_id FROM publication_members m
                          JOIN dependencies d USING (artifact_id, artifact_revision, sha256)
                          WHERE m.group_id = $raw AND m.role = 'raw')))))

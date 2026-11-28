@@ -1,5 +1,5 @@
-using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Deployment;
@@ -20,6 +20,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
     SiloArchiveWorker archive, CaptureSatelliteWorkStore satelliteWork, TimeProvider clock, ILogger<SiloRetentionWorker> logger)
     : BackgroundService, ICameraAgentSiloRetention
 {
+    private const int MaximumSweepsPerTick = 8;
+
     public bool Ready => storage.BindingVerified && raw.SiloAdmissionsReady;
 
     public ValueTask SetPolicyAsync(CameraAgentSiloRetentionPolicy policy, CancellationToken cancellationToken)
@@ -28,8 +30,19 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         ArgumentNullException.ThrowIfNull(policy.Roles);
         if (policy.Roles.Count > 128 || policy.Roles.Any(static item => item is null))
             throw new ArgumentException("Invalid Silo role policies.", nameof(policy));
+        var profiles = policy.CaptureProfiles?.Select(static profile =>
+        {
+            ArgumentNullException.ThrowIfNull(profile);
+            ArgumentNullException.ThrowIfNull(profile.Variants);
+            return new SiloCaptureRetentionProfile(profile.Name, profile.Variants.Select(static variant =>
+            {
+                ArgumentNullException.ThrowIfNull(variant);
+                return new SiloCaptureVariantRetention(variant.Role, variant.MaximumAge, variant.MediaType, variant.Variant);
+            }).ToArray(), profile.WindowIds, profile.SkyConditions);
+        }).ToArray();
         return storage.Retention.SetPolicyAsync(new(policy.ExpiryHeld, policy.Roles.Select(static role =>
-            new SiloRoleRetention(role.Role, role.MaximumAge, role.ExpireUnderPressure, role.AllowLastCopyExpiry)).ToArray()),
+            new SiloRoleRetention(role.Role, role.MaximumAge, role.ExpireUnderPressure, role.AllowLastCopyExpiry)).ToArray(),
+            profiles),
             cancellationToken);
     }
 
@@ -82,13 +95,22 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             try
             {
                 status = await RunAsync(stoppingToken).ConfigureAwait(false);
+                // A presentation-only capture can release several versions per exposure.
+                // Each pass reevaluates holds, fenced operations and the physical reclaim budget.
+                for (var sweep = 1; sweep < MaximumSweepsPerTick && status is "deleted" or "already-absent"; sweep++)
+                    status = await RunAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 return;
             }
+            catch (SiloCatalogDivergedException exception)
+            {
+                status = "catalog-diverged";
+                ReportCatalogDivergence(logger, exception);
+            }
             catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException or
-                SiloConflictException or SiloDataException or SiloCatalogDivergedException or Microsoft.Data.Sqlite.SqliteException)
+                SiloConflictException or SiloDataException or Microsoft.Data.Sqlite.SqliteException)
             {
                 status = "reconciliation-blocked";
                 ReportFailure(logger, exception);
@@ -112,8 +134,12 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             {
                 return;
             }
+            catch (SiloCatalogDivergedException exception)
+            {
+                ReportCatalogDivergence(logger, exception);
+            }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SiloConflictException or
-                SiloDataException or SiloCatalogDivergedException or Microsoft.Data.Sqlite.SqliteException)
+                SiloDataException or Microsoft.Data.Sqlite.SqliteException)
             {
                 ReportFailure(logger, exception);
             }
@@ -149,7 +175,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             canIssue: () => controls?.AdmissionHeld != true,
             lifecycle: RawIngressLifecycleLock.ForRoot(root),
             enterMaintenance: maintenance.TryEnterIfInitialized,
-            reclaimAuxiliary: token => ReclaimSatelliteWorkAsync(root, controls, token));
+            reclaimAuxiliary: token => ReclaimSatelliteWorkAsync(root, controls, token),
+            storageLifecycle: StorageLifecycleLock.ForRoot(root));
     }
 
     private async ValueTask ReclaimSatelliteWorkAsync(string root, CameraAgentControlStore? controls, CancellationToken cancellationToken)
@@ -243,4 +270,7 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     [LoggerMessage(7399, LogLevel.Warning, "CameraAgent Silo retention reconciliation is blocked")]
     private static partial void ReportFailure(ILogger logger, Exception exception);
+
+    [LoggerMessage(7400, LogLevel.Warning, "CameraAgent Silo retention is blocked because the catalog diverged from the journal")]
+    private static partial void ReportCatalogDivergence(ILogger logger, Exception exception);
 }

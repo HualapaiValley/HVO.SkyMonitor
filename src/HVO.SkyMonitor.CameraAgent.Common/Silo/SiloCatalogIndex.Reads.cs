@@ -146,6 +146,21 @@ internal sealed partial class SiloCatalogIndex
             """, cancellationToken, ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false) != 0;
     }
 
+    internal async ValueTask<IReadOnlySet<string>> ReadVisibleViewRevisionsAsync(string groupId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT p.revision_id FROM publications p
+            JOIN roles r ON r.kind = 'manifest' AND r.id = p.group_id AND r.revision = p.revision_id
+            WHERE p.group_id = $group AND p.state = 'visible' AND COALESCE(r.journaled, '') <> 'policy-expired';
+            """, ("$group", groupId));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var revisions = new HashSet<string>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            revisions.Add(reader.GetString(0));
+        return revisions;
+    }
+
     /// <summary>Every committed revision of a group in publish order, original revisions included.</summary>
     public async ValueTask<IReadOnlyList<SiloIndexedPublication>> ReadRevisionsAsync(string groupId, CancellationToken cancellationToken)
     {
@@ -396,6 +411,23 @@ internal sealed partial class SiloCatalogIndex
             1 => SiloAvailabilityState.Missing,
             _ => null
         };
+    }
+
+    internal async ValueTask<IReadOnlySet<Guid>> ReadPolicyExpiredArtifactsAsync(
+        IReadOnlyList<Guid> artifactIds, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT r.id FROM json_each($artifacts) a JOIN roles r ON r.kind = 'member' AND r.id = a.value
+            WHERE r.revision NOT IN ($raw, $product)
+            GROUP BY r.id HAVING MIN(COALESCE(r.journaled = 'policy-expired', 0)) = 1;
+            """, ("$artifacts", System.Text.Json.JsonSerializer.Serialize(artifactIds)),
+            ("$raw", SiloArtifactStorage.RawEvidenceRevision), ("$product", SiloArtifactStorage.ProductEvidenceRevision));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var expired = new HashSet<Guid>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            expired.Add(Guid.ParseExact(reader.GetString(0), "D"));
+        return expired;
     }
 
     internal async ValueTask<SiloJournalPosition?> ReadRoleExpiryAsync(SiloObjectIdentity identity, CancellationToken cancellationToken)

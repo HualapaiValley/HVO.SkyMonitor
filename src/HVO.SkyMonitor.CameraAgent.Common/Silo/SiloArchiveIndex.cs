@@ -47,15 +47,13 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
-        RefuseUnsupportedHeader(path, Format);
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["sourceBinding"] = marker.SourceBindingId,
             ["store"] = marker.StoreId,
             ["bucket"] = marker.Bucket
         };
-        if (new FileInfo(path + "-wal") is { Exists: true, Length: > 0 })
-            await InspectAsync(path, Format, metadata, Path.GetDirectoryName(path)!, cancellationToken).ConfigureAwait(false);
+        await CheckBeforeOpenAsync(path, Format, metadata, cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
         await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         // Older terminal rows have no proof that all required copies expired and any local expiry joined the prefix.
