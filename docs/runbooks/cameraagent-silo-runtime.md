@@ -810,7 +810,7 @@ Provide a dedicated live witness directory on independent storage, writable only
 both hosts. Keep using that directory for subsequent takeovers of the same instance.
 
 On the original host, use its local Docker daemon. Retirement drains CameraAgent, removes its verified container,
-records the surviving counter floors and provider ledgers, revokes its Silo writer credential, and proves that the
+records the surviving counter floors, provider ledgers and orbital content, revokes its Silo writer credential, and proves that the
 former stock Silo process and container have exited. It verifies that no remaining Docker container holds the instance
 or Silo data root. Treat retirement as a permanent transfer of writer authority.
 

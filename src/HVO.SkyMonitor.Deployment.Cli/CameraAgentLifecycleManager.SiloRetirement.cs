@@ -14,6 +14,7 @@ internal sealed partial class CameraAgentLifecycleManager
     private static readonly string[] RecoveryProviderStores =
         [CameraAgentStateLayout.OrbitalElementsStore, CameraAgentStateLayout.SpaceWeatherStore];
     private static readonly string[] LocalRecoveryWitnessMembers = ["backup-target"];
+    private static readonly string[] OrbitalContentDirectories = ["manifests", "payloads", "raw", "quarantine", "staging"];
 
     private sealed record SiloRetirementIntent(Guid InstanceId, Guid BackupOperationId, string ReceiptSha256,
         string BindingId, int Generation, string SourceDaemonId, string TargetDaemonId, string WriterAccessKey,
@@ -21,7 +22,10 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private sealed record SiloRetirementProof(SiloRetirementIntent Intent, DateTimeOffset RetiredUtc,
         IReadOnlyList<StateCounterFloor> Floors, IReadOnlyList<StateSnapshotDatabase> SurvivingStores,
-        long AdmissionsAfterCutoff, DateTimeOffset? LastAdmissionUtc, string GenesisWitnessSha256);
+        IReadOnlyList<SiloRetirementFile> ProviderFiles, long AdmissionsAfterCutoff, DateTimeOffset? LastAdmissionUtc,
+        string GenesisWitnessSha256);
+
+    private sealed record SiloRetirementFile(string RelativePath, string SavedFile, string Sha256);
 
     internal static async Task<JsonObject> RetireSiloPrimaryAsync(
         SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken)
@@ -123,6 +127,7 @@ internal sealed partial class CameraAgentLifecycleManager
             stores.Add(await CameraAgentStateSnapshot.SnapshotStoreAsync(source, relative, directory, name, cancellationToken)
                 .ConfigureAwait(false));
         }
+        var providerFiles = await SnapshotOrbitalContentAsync(paths.StateRoot, directory, cancellationToken).ConfigureAwait(false);
         using var raw = OpenColdDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
         using var command = raw.CreateCommand();
         command.CommandText = "SELECT COUNT(*), MAX(durable_ingress_unix_ms) FROM raw_captures WHERE capture_sequence > $cutoff";
@@ -153,7 +158,7 @@ internal sealed partial class CameraAgentLifecycleManager
         WriteRecoveryFile(Path.Combine(directory, "revoked.json"), intent);
         await docker.RetireContainerAsync(intent.SiloContainerId, intent.SiloProcessId, cancellationToken).ConfigureAwait(false);
         await VerifyRetiredAsync().ConfigureAwait(false);
-        var proof = new SiloRetirementProof(intent, DateTimeOffset.UtcNow, floors, stores, count, last, witnessSha);
+        var proof = new SiloRetirementProof(intent, DateTimeOffset.UtcNow, floors, stores, providerFiles, count, last, witnessSha);
         WriteRecoveryFile(proofPath, proof);
         return await ReportAsync(proof).ConfigureAwait(false);
 
@@ -178,6 +183,28 @@ internal sealed partial class CameraAgentLifecycleManager
             ["admissionsAfterCutoff"] = proof.AdmissionsAfterCutoff,
             ["lastAdmissionAfterCutoffUtc"] = proof.LastAdmissionUtc
         };
+    }
+
+    private static async Task<List<SiloRetirementFile>> SnapshotOrbitalContentAsync(
+        string stateRoot, string retirementRoot, CancellationToken cancellationToken)
+    {
+        var files = new List<SiloRetirementFile>();
+        var orbital = Path.GetDirectoryName(CameraAgentStateLayout.OrbitalElementsStore)!;
+        foreach (var name in OrbitalContentDirectories)
+        {
+            var root = CameraAgentStateSnapshot.StorePath(stateRoot, Path.Combine(orbital, name));
+            SafeFileSystem.EnsureSafeExistingAncestors(root);
+            if (!Directory.Exists(root)) continue;
+            foreach (var path in Directory.EnumerateFiles(root).Order(StringComparer.Ordinal))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var saved = $"orbital-{Guid.NewGuid():N}";
+                var digest = await SafeFileSystem.CopyPrivateFileAsync(path, Path.Combine(retirementRoot, saved), cancellationToken)
+                    .ConfigureAwait(false);
+                files.Add(new(Path.GetRelativePath(stateRoot, path), saved, digest));
+            }
+        }
+        return files;
     }
 
     private static string RequireIndependentWitnessDirectory(SiloCommandRequest request, InstallationPaths paths)

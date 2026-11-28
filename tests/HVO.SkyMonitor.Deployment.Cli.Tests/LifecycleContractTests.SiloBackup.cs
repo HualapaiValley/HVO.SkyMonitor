@@ -144,7 +144,7 @@ public sealed partial class LifecycleContractTests
         var exception = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
             CameraAgentLifecycleManager.ActivateSiloRecoveryAsync(request, new DockerClient(fixture.Runner), token));
         Assert.IsTrue(exception.IsRefusal);
-        StringAssert.Contains(exception.Message, "independent digest");
+        StringAssert.Contains(exception.Message, "independent digest", StringComparison.Ordinal);
         Assert.IsFalse(Directory.Exists(Path.Combine(fixture.Paths.OperationsRoot, "recovery")));
     }
 

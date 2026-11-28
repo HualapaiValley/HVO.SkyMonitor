@@ -383,6 +383,18 @@ internal sealed partial class CameraAgentLifecycleManager
     private static async Task CarrySurvivingSiloAuthorityAsync(InstallationPaths paths, string stage, string retiredRoot,
         SiloRetirementProof retired, CancellationToken cancellationToken)
     {
+        var orbital = Path.GetDirectoryName(CameraAgentStateLayout.OrbitalElementsStore)!;
+        foreach (var file in retired.ProviderFiles)
+        {
+            var parent = Path.GetDirectoryName(file.RelativePath);
+            if (!OrbitalContentDirectories.Any(name => Path.Combine(orbital, name) == parent) ||
+                Path.GetFileName(file.RelativePath) is "." or ".." || Path.GetFileName(file.SavedFile) != file.SavedFile ||
+                !SiloBackupPoint.Digest(file.Sha256))
+                throw InstallerException.Refused("The retirement record names an invalid orbital provider content file.");
+            await CopyVerifiedSurvivorAsync(Path.Combine(retiredRoot, file.SavedFile),
+                CameraAgentStateSnapshot.StorePath(paths.StateRoot, file.RelativePath), file.Sha256, sqlite: false).ConfigureAwait(false);
+        }
+
         var floors = retired.Floors;
         var counterStores = floors.Select(static floor => floor.Store).ToHashSet(StringComparer.Ordinal);
         foreach (var store in retired.SurvivingStores)
@@ -395,22 +407,7 @@ internal sealed partial class CameraAgentLifecycleManager
             var source = Path.Combine(retiredRoot, name);
             var target = CameraAgentStateSnapshot.StorePath(paths.StateRoot, store.RelativePath);
             if (!isProvider && File.Exists(target)) continue;
-            var temporary = target + $".recovery-store-{Guid.NewGuid():N}";
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            try
-            {
-                var digest = await SafeFileSystem.CopyPrivateFileAsync(source, temporary, cancellationToken).ConfigureAwait(false);
-                if (digest != store.Sha256)
-                    throw InstallerException.Refused("The surviving store failed its retirement digest.");
-                foreach (var suffix in CameraAgentStateLayout.SqliteSidecarSuffixes)
-                    File.Delete(target + suffix);
-                File.Move(temporary, target, overwrite: true);
-                SafeFileSystem.FlushDirectoryChain(Path.GetDirectoryName(target)!, paths.InstanceRoot);
-            }
-            finally
-            {
-                File.Delete(temporary);
-            }
+            await CopyVerifiedSurvivorAsync(source, target, store.Sha256!, sqlite: true).ConfigureAwait(false);
         }
         var plan = CameraAgentStateCounters.PlanCarry(floors,
             relative => File.Exists(CameraAgentStateSnapshot.StorePath(paths.StateRoot, relative))
@@ -424,6 +421,31 @@ internal sealed partial class CameraAgentLifecycleManager
             if (!File.Exists(path))
                 throw InstallerException.Refused("A surviving issued-identity floor has no recovered store.");
             CameraAgentStateCounters.CarryStaged(path, store, plan.Floors);
+        }
+
+        async Task CopyVerifiedSurvivorAsync(string source, string target, string expected, bool sqlite)
+        {
+            var temporary = target + $".recovery-store-{Guid.NewGuid():N}";
+            var directory = Path.GetDirectoryName(target)!;
+            SafeFileSystem.EnsureSafeExistingAncestors(directory);
+            Directory.CreateDirectory(directory);
+            try
+            {
+                var digest = await SafeFileSystem.CopyPrivateFileAsync(source, temporary, cancellationToken).ConfigureAwait(false);
+                if (digest != expected)
+                    throw InstallerException.Refused("The surviving file failed its retirement digest.");
+                if (sqlite)
+                {
+                    foreach (var suffix in CameraAgentStateLayout.SqliteSidecarSuffixes)
+                        File.Delete(target + suffix);
+                }
+                File.Move(temporary, target, overwrite: true);
+                SafeFileSystem.FlushDirectoryChain(directory, paths.InstanceRoot);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
         }
     }
 
