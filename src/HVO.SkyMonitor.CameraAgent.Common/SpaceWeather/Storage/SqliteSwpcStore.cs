@@ -13,6 +13,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
 
 public sealed partial class SqliteSwpcStore : ISwpcStore
 {
+    private const int ApplicationId = 0x48565357;
     internal const int SchemaVersion = 1;
     internal const long RawBodyLimit = 256L * 1024 * 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -97,6 +98,9 @@ public sealed partial class SqliteSwpcStore : ISwpcStore
         var root = _root ?? throw new InvalidOperationException("The storage root is not owned.");
         var path = root.Resolve("space-weather.db");
         foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" }) root.Verify(path + suffix, "space-weather-open");
+        ct.ThrowIfCancellationRequested();
+        if (!_initialized)
+            SqliteSchemaBaseline.CheckBeforeOpen(path, "Space weather", SchemaVersion, ApplicationId, 5);
         var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 5 }.ToString());
         try
         {

@@ -7,6 +7,7 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ReadStage = HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation.DeploymentLocationReadAttribution.Stage;
@@ -232,6 +233,16 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 }
             }
             var historyExists = File.Exists(path);
+            if (_integrity is null && (!historyExists || (!fullScrub && strictRetainedValidation)))
+            {
+                // These paths can return before opening a ledger. Inspect its schema without acquiring authority.
+                try { RetainedIntegrityLedger.CheckExistingSchema(Path.GetFullPath(_options.RawIngressRoot)); }
+                catch (Exception exception) when (exception is not UnsupportedSqliteSchemaException &&
+                    exception is (IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or InvalidDataException))
+                {
+                    // Missing or damaged authority is handled by the existing recovery paths below.
+                }
+            }
             if (!historyExists && _history is not null)
                 throw new InvalidDataException("Protected deployment-location history disappeared from the running installation.");
             if (!historyExists && !fullScrub && !startupRecentOnly)
@@ -1087,13 +1098,15 @@ public sealed partial class ProtectedDeploymentLocationStore(
     {
         if (ledger is null && strict) throw new InvalidDataException("Retained integrity ledger is unavailable for qualification.");
         try { return ledger?.BeginScrub(RetainedIdentity(history), key => ReadIntegrityEntry(key, history), strict, cancellationToken, allowIncremental); }
-        catch (Exception exception) when (!strict && exception is (InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException))
+        catch (Exception exception) when (!strict && exception is not UnsupportedSqliteSchemaException &&
+            exception is (InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException))
         {
             // A damaged ledger never qualifies, but does not close the recovery UI.
             DeploymentLocationLog.RetainedIntegrityUnqualified(_logger);
             return null;
         }
-        catch (Exception exception) when (strict && exception is (IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException or FormatException))
+        catch (Exception exception) when (strict && exception is not UnsupportedSqliteSchemaException &&
+            exception is (IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException or FormatException))
         {
             throw new InvalidDataException("Retained integrity ledger is unavailable for qualification.", exception);
         }
@@ -1116,7 +1129,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
                 () => DeploymentLocationLog.RetainedIntegrityUnqualified(_logger), _timeProvider, history.RetainedIntegrityNonce);
             _integrity.PrepareStartup(RetainedIdentity(history), CancellationToken.None);
         }
-        catch (Exception exception) when (exception is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException or FormatException)
+        catch (Exception exception) when (exception is not UnsupportedSqliteSchemaException &&
+            exception is (InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException or Microsoft.Data.Sqlite.SqliteException or JsonException or FormatException))
         {
             DeploymentLocationLog.RetainedIntegrityUnqualified(_logger);
         }
