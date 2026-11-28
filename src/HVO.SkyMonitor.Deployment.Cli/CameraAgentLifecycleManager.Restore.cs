@@ -367,6 +367,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 $"'{CameraAgentStateDiagnostics.Reason(name)}' is not a committed backup in {CameraAgentStateDiagnostics.Reason(vault.Root)}: a partial or unrecorded archive is never restored.");
         if (record.InstanceId != instanceId)
             throw InstallerException.RefusedFormatted($"'{CameraAgentStateDiagnostics.Reason(name)}' is a backup of instance {record.InstanceId:D}, not {instanceId:D}.");
+        if (record.Silo is not null)
+            throw InstallerException.Refused("Restore into service for a staged Silo backup requires a verified writer takeover.");
         // The files a restore writes are the account's that took the backup, so it runs as that account alone
         // (PR-1369-R2 F13): its record names it, verified when the backup ran.
         EnsureRecordedOwner(request, record.RuntimeUid, record.RuntimeGid, uid, gid, $"'{CameraAgentStateDiagnostics.Reason(name)}' was taken by");
@@ -569,60 +571,62 @@ internal sealed partial class CameraAgentLifecycleManager
         SafeFileSystem.CreateOwnerDirectory(staging);
         SafeFileSystem.CreateOwnerDirectory(staged);
         var snapshots = Path.Combine(staging, "snapshots");
-        var directories = new List<(string Path, UnixFileMode Mode)>();
-        await ReadBackupArchiveAsync(
+        await ExtractBackupAsync(
                 vault, name, partial: false,
-                async (entry, directory, mode, data, token) =>
-                {
-                    string target;
-                    if (entry.StartsWith(BackupArchive.InstancePrefix, StringComparison.Ordinal))
-                    {
-                        target = Path.Combine(staged, entry[BackupArchive.InstancePrefix.Length..].TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
-                    }
-                    else if (BackupInventory.ParseSnapshotEntry(entry) is { } snapshot)
-                    {
-                        target = Path.Combine(snapshots, snapshot.OperationId.ToString("D"), snapshot.SnapshotId.ToString("D"), snapshot.File);
-                    }
-                    else
-                    {
-                        throw InstallerException.RefusedFormatted($"The backup is not one the installer can restore: it holds {CameraAgentStateDiagnostics.Reason(entry)}. Nothing was changed.");
-                    }
-                    if (directory)
-                    {
-                        Directory.CreateDirectory(target);
-                        File.SetUnixFileMode(target, SafeFileSystem.OwnerDirectoryMode);
-                        directories.Add((target, mode));
-                        return;
-                    }
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    await using var file = new FileStream(target, new FileStreamOptions
-                    {
-                        Mode = FileMode.CreateNew,
-                        Access = FileAccess.Write,
-                        Share = FileShare.None,
-                        BufferSize = 1024 * 1024,
-                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-                    });
-                    await data!.CopyToAsync(file, token).ConfigureAwait(false);
-                    await file.FlushAsync(token).ConfigureAwait(false);
-#pragma warning disable CA1849 // FlushAsync does not provide the required flush-to-disk guarantee.
-                    file.Flush(flushToDisk: true);
-#pragma warning restore CA1849
-                    File.SetUnixFileMode(target, mode);
-                },
+                staged, snapshots,
                 new BackupProgress(error, json, "extract", archived.Archive.TotalBytes), cancellationToken)
             .ConfigureAwait(false);
-        // Folders take their recorded modes once everything in them is written, deepest first.
-        foreach (var (directory, mode) in directories.OrderByDescending(static entry => entry.Path.Length))
-        {
-            File.SetUnixFileMode(directory, mode);
-        }
-        SyncTree(staged);
         await PlaceSnapshotsAsync(paths, archived, snapshots, cancellationToken).ConfigureAwait(false);
         await CameraAgentStateSnapshot.StageArchiveIntegrityAsync(paths, archived.Manifest.InstanceId,
             archived.Archive.StateSnapshot, staged, cancellationToken).ConfigureAwait(false);
         SafeFileSystem.FlushDirectoryChain(staging, paths.ProductRoot);
         BackupStepCompleted("restore-staged");
+    }
+
+    private static async Task<(BackupArchiveManifest Manifest, string Sha256, long Length)> ExtractBackupAsync(
+        IBackupVault vault, string name, bool partial, string staged, string snapshots,
+        BackupProgress progress, CancellationToken cancellationToken)
+    {
+        var directories = new List<(string Path, UnixFileMode Mode)>();
+        var extracted = await ReadBackupArchiveAsync(vault, name, partial, async (entry, directory, mode, data, token) =>
+        {
+            string target;
+            if (entry.StartsWith(BackupArchive.InstancePrefix, StringComparison.Ordinal))
+                target = Path.Combine(staged, entry[BackupArchive.InstancePrefix.Length..].TrimEnd('/'));
+            else if (BackupInventory.ParseSnapshotEntry(entry) is { } snapshot)
+                target = Path.Combine(snapshots, snapshot.OperationId.ToString("D"), snapshot.SnapshotId.ToString("D"), snapshot.File);
+            else
+                throw InstallerException.RefusedFormatted($"The backup is not one the installer can restore: it holds {CameraAgentStateDiagnostics.Reason(entry)}. Nothing was changed.");
+            if (directory)
+            {
+                Directory.CreateDirectory(target);
+                File.SetUnixFileMode(target, SafeFileSystem.OwnerDirectoryMode);
+                directories.Add((target, mode));
+                return;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            await using var file = new FileStream(target, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 1024 * 1024,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            });
+            await data!.CopyToAsync(file, token).ConfigureAwait(false);
+            await file.FlushAsync(token).ConfigureAwait(false);
+#pragma warning disable CA1849 // FlushAsync does not provide the required flush-to-disk guarantee.
+            file.Flush(flushToDisk: true);
+#pragma warning restore CA1849
+            File.SetUnixFileMode(target, mode);
+        }, progress, cancellationToken).ConfigureAwait(false);
+        // Folders take their recorded modes once everything in them is written, deepest first.
+        foreach (var (directory, mode) in directories.OrderByDescending(static entry => entry.Path.Length))
+            File.SetUnixFileMode(directory, mode);
+        SyncTree(staged);
+        if (Directory.Exists(snapshots))
+            SyncTree(snapshots);
+        return extracted;
     }
 
     /// <summary>

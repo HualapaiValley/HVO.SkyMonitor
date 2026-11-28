@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Globalization;
+using System.Diagnostics;
 using Amazon.S3;
 using Amazon.S3.Model;
 using DotNet.Testcontainers.Builders;
@@ -45,6 +46,7 @@ public sealed partial class SiloStockStoreTests
         var states = await PublishRetentionFixtureAsync(root, binding, local, clock, budget, bytes, token).ConfigureAwait(false);
         physical = await ReadPhysicalHeadroomAsync(source, token).ConfigureAwait(false);
         var (locator, first, second) = states;
+        double overlap;
         if (archiveMode != "disabled")
         {
             var archiveKeys = ArchiveKeys();
@@ -58,17 +60,19 @@ public sealed partial class SiloStockStoreTests
                 SiloRetrieval.Online, PersistenceQualified: true), TimeSpan.FromSeconds(10));
             var custody = new StockRetentionCustody(archiveClient, archiveStore, clock);
             var survivor = await ArchiveRetentionFixtureAsync(archiveMode, archive, archiveStore, locator, bytes, token).ConfigureAwait(false);
-            await SweepRetentionFixtureAsync(root, binding, local, clock, budget, states, archiveStore, survivor, custody, token)
+            overlap = await SweepRetentionFixtureAsync(root, binding, local, clock, budget, states, archiveStore, survivor, custody, token)
                 .ConfigureAwait(false);
         }
         else
         {
-            await SweepRetentionFixtureAsync(root, binding, local, clock, budget, states, null, null, null, token).ConfigureAwait(false);
+            overlap = await SweepRetentionFixtureAsync(root, binding, local, clock, budget, states, null, null, null, token).ConfigureAwait(false);
         }
         // Stock Silo moved the deleted version to trash. A second sweep cannot assume the returned DELETE reclaimed blocks.
         var afterDelete = await ReadPhysicalHeadroomAsync(source, token).ConfigureAwait(false);
         Assert.AreEqual(physical.TotalBytes, afterDelete.TotalBytes);
         Assert.IsGreaterThan(physical.TrashBytes!.Value, afterDelete.TrashBytes!.Value);
+        TestContext.WriteLine(FormattableString.Invariant(
+            $"archive={archiveMode} protected_replay_while_retention_pending_ms={overlap:F1} trash_growth_bytes={afterDelete.TrashBytes - physical.TrashBytes}"));
         physical = afterDelete;
         await AssertReclaimPendingAfterRestartAsync(root, binding, local, clock, budget, token).ConfigureAwait(false);
 
@@ -309,7 +313,7 @@ public sealed partial class SiloStockStoreTests
         return new(pending.Locator, pending.References[0].Identity, pending.References[1].Identity);
     }
 
-    private static async ValueTask SweepRetentionFixtureAsync(SiloStateRoot root, SiloStorageBinding binding, ISiloObjectStore local,
+    private static async ValueTask<double> SweepRetentionFixtureAsync(SiloStateRoot root, SiloStorageBinding binding, ISiloObjectStore local,
         TimeProvider clock, ISiloDiskBudget budget, RetentionFixture fixture, ISiloObjectStore? alternate, SiloExactLocator? survivor,
         StockRetentionCustody? custody, CancellationToken token)
     {
@@ -330,10 +334,29 @@ public sealed partial class SiloStockStoreTests
             ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]);
         var lease = SiloRetentionState.Read(root.Root).Leases.Single();
         Assert.IsTrue(await retention.RevalidateAsync(lease, token).ConfigureAwait(false));
-        var restore = SiloVerifier.ProbeAsync(local, fixture.Locator, fixture.First.Length, fixture.First.Sha256,
-            clock, captureBytes: false, token).AsTask();
-        Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, ReadHolds, custody, token).ConfigureAwait(false));
-        Assert.AreEqual(SiloProbeStatus.Verified, (await restore.ConfigureAwait(false)).Status);
+        var evaluatingHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkedRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sweep = retention.SweepAsync(true, async cancellation =>
+        {
+            evaluatingHolds.TrySetResult();
+            await checkedRead.Task.WaitAsync(cancellation).ConfigureAwait(false);
+            return [];
+        }, custody, token).AsTask();
+        Assert.AreSame(evaluatingHolds.Task, await Task.WhenAny(evaluatingHolds.Task, sweep).WaitAsync(token).ConfigureAwait(false),
+            "Retention must reach its hold evaluation before the protected read.");
+        var overlapStart = Stopwatch.GetTimestamp();
+        try
+        {
+            Assert.AreEqual(SiloProbeStatus.Verified, (await SiloVerifier.ProbeAsync(local, fixture.Locator, fixture.First.Length,
+                fixture.First.Sha256, clock, captureBytes: false, token).ConfigureAwait(false)).Status);
+            Assert.IsFalse(sweep.IsCompleted, "The exact replay read completes inside the retention hold evaluation.");
+        }
+        finally
+        {
+            checkedRead.TrySetResult();
+        }
+        var overlap = Stopwatch.GetElapsedTime(overlapStart).TotalMilliseconds;
+        Assert.AreEqual("no-eligible-versions", await sweep.ConfigureAwait(false));
         await retention.ReleaseAsync(lease, token).ConfigureAwait(false);
         if (survivor is not null)
             Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, ReadHolds, null, token).ConfigureAwait(false));
@@ -341,6 +364,7 @@ public sealed partial class SiloStockStoreTests
         Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, ReadHolds, custody, token).ConfigureAwait(false));
         Assert.HasCount(1, SiloRetentionState.Read(root.Root).ReclaimLedger!.Entries);
         if (survivor is not null) Assert.IsTrue(custody!.CompetingSweepWasRefused);
+        return overlap;
     }
 
     private sealed class StockRetentionCustody(AmazonS3Client client, SiloS3ObjectStore store, TimeProvider clock) : ISiloRetentionArchive

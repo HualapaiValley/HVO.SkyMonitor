@@ -86,6 +86,8 @@ internal sealed partial class CameraAgentLifecycleManager
             : null;
         if (kind == LifecycleOperationKind.Backup && resumed is null && !request.Abort)
         {
+            if (manifest.Silo is { } silo)
+                await VerifySiloBackupSourceAsync(paths, manifest, compose, docker, silo, cancellationToken).ConfigureAwait(false);
             await AdmitBackupAsync(request, paths, manifest, processRunner, uid, gid, cancellationToken).ConfigureAwait(false);
         }
         if (kind == LifecycleOperationKind.Upgrade && signedImage is not null)

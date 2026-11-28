@@ -20,6 +20,7 @@ using HVO.SkyMonitor.Deployment.Contracts;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -100,6 +101,10 @@ public sealed partial class SiloStockStoreTests
             Options.Create(new CameraAgentHostOptions { RawIngressRoot = root.Path }), TimeProvider.System,
             decorateReadStore: store => new FaultingReadStore(store, sourceReadFault));
         await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        using var recoveryRoot = SiloStateRoot.Acquire(Path.Combine(root.Path, "recovery-checkpoint"));
+        using (var liveDb = OpenArchiveCheckpoint(Path.Combine(source.PhysicalState.Path, SiloStateRoot.PublicationDatabaseFileName)))
+        using (var coldDb = OpenArchiveCheckpoint(recoveryRoot.PublicationDatabasePath))
+            liveDb.BackupDatabase(coldDb);
         using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
         var clock = new ArchiveTestClock();
         using var archiveWorker = new SiloArchiveWorker(configuration, services, clock, NullLogger<SiloArchiveWorker>.Instance);
@@ -262,6 +267,42 @@ public sealed partial class SiloStockStoreTests
         Assert.AreEqual("disabled", (await caughtUp.RunCycleAsync(token).ConfigureAwait(false)).State);
         await primary.DisposeAsync().ConfigureAwait(false);
 
+        using (var archive = SiloArchiveStore.Create(configuration.GetSection("CameraAgent:SiloArchive"), clock))
+        {
+            var checkpoint = new SiloPublicationState(recoveryRoot.PublicationDatabasePath, binding, clock);
+            var older = await checkpoint.ReadWriterEvidenceAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(new SiloJournalPosition(1, 1), older.Head);
+            var expected = new SiloJournalPosition(verified.ReceiptGeneration, verified.ReceiptSequence);
+            Assert.IsTrue(expected > older.Head);
+            var recoveryStores = new SiloStoreSet(source.Catalog.Stores.Local, archive.Objects);
+            await target.StopAsync(token).ConfigureAwait(false);
+            var unavailableRecovery = await Assert.ThrowsExactlyAsync<SiloArchiveException>(() =>
+                SiloArchiveRecovery.RebuildThroughReceiptAsync(recoveryRoot, binding, recoveryStores, archive, SiloNoAuthorityEvidence.Instance,
+                    SiloNoAuthorityEvidence.Instance, older, verified, clock, token).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual("archive-unreachable", unavailableRecovery.Reason);
+            Assert.IsFalse(File.Exists(recoveryRoot.IndexDatabasePath), "An unreachable witness cannot publish a rebuilt index.");
+            await target.StartAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(archiveNetworkOrigin.Host, target.IpAddress);
+            var versionsBeforeRecovery = await ReadArchiveVersionIdsAsync(archiveAdmin, archiveBucket, display.Manifest.Key, token)
+                .ConfigureAwait(false);
+            var recoveryStart = Stopwatch.GetTimestamp();
+            var recovered = await SiloArchiveRecovery.RebuildThroughReceiptAsync(recoveryRoot, binding,
+                recoveryStores, archive, SiloNoAuthorityEvidence.Instance,
+                SiloNoAuthorityEvidence.Instance, older, verified, clock, token).ConfigureAwait(false);
+            Assert.AreEqual(expected, recovered.Authority.PrefixEnd);
+            Assert.IsTrue(recovered.Authority.UnknownInterval, "A verified receipt leaves the unknowable suffix fenced.");
+            using var rebuilt = new SiloCatalogIndex(recoveryRoot.IndexDatabasePath, binding, clock);
+            var catalog = new SiloCatalog(rebuilt, recoveryStores, SiloNoAuthorityEvidence.Instance);
+            var reopened = await catalog.ReopenAsync(display.GroupId, "1", token).ConfigureAwait(false);
+            Assert.IsTrue(reopened.Reopenable);
+            Assert.IsTrue(reopened.Items.Where(static item => item.Required).All(item => item.ServedFrom?.StoreId == archiveId));
+            var recoveryTime = Stopwatch.GetElapsedTime(recoveryStart).TotalMilliseconds;
+            CollectionAssert.AreEqual(versionsBeforeRecovery,
+                await ReadArchiveVersionIdsAsync(archiveAdmin, archiveBucket, display.Manifest.Key, token).ConfigureAwait(false));
+            TestContext.WriteLine(FormattableString.Invariant(
+                $"archive_index_and_exact_reopen_ms={recoveryTime:F1} sealed_checkpoint={older.Head} archive_verified={recovered.Authority.PrefixEnd} unknown_suffix=true"));
+        }
+
         using var replacement = new ServiceCollection().BuildServiceProvider();
         using var restore = new SiloArchiveWorker(configuration, replacement, clock, NullLogger<SiloArchiveWorker>.Instance);
         var request = new CameraAgentSiloArchiveRead(verified, raw.Member.Identity.Id, raw.Member.Identity.Revision);
@@ -281,6 +322,21 @@ public sealed partial class SiloStockStoreTests
         using var expired = await restore.ReadAsync(request, token).ConfigureAwait(false);
         Assert.AreEqual("policy-expired", expired.State);
         Assert.IsNull(expired.Content);
+    }
+
+    private static async Task<string[]> ReadArchiveVersionIdsAsync(AmazonS3Client client, string bucket, string key, CancellationToken token)
+    {
+        var list = await client.ListVersionsAsync(new ListVersionsRequest { BucketName = bucket, Prefix = key }, token).ConfigureAwait(false);
+        Assert.IsFalse(list.IsTruncated == true);
+        return (list.Versions ?? []).Where(version => version.Key == key).Select(static version => version.VersionId)
+            .Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static SqliteConnection OpenArchiveCheckpoint(string path)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        connection.Open();
+        return connection;
     }
 
     private static (string Access, string Secret) ArchiveKeys() => (RandomHex(12), RandomHex(24));

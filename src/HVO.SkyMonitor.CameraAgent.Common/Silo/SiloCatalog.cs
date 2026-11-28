@@ -92,6 +92,7 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
     {
         var (deliveredPosition, deliveredSha) = (after, afterSha256);
         var (readPosition, readSha) = (after, afterSha256);
+        var openings = new SuccessorOpenings(this, bound);
         var held = new List<(SiloJournalPosition Position, string Sha256, string VersionId, long Length, bool Witnessed)>();
         SiloWalkEnd End(string reason) =>
             new(deliveredPosition, deliveredSha, held.Count > 0 && reason == SiloPrefixEnd.Tail ? SiloPrefixEnd.Uncertified : reason);
@@ -104,7 +105,7 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
             string? nextKey;
             try
             {
-                nextKey = await NextSegmentKeyAsync(readPosition, cancellationToken).ConfigureAwait(false);
+                nextKey = await openings.NextKeyAsync(readPosition, cancellationToken).ConfigureAwait(false);
             }
             catch (SiloStoreUnavailableException)
             {
@@ -256,6 +257,7 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
         SiloJournalBound bound = default)
     {
         var walk = new WalkState(after, afterSha256);
+        var openings = new SuccessorOpenings(this, bound);
         while (true)
         {
             if (bound.Known && (bound.Head is not { } head || walk.ReadPosition is { } read && read >= head))
@@ -265,7 +267,7 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
             string? nextKey;
             try
             {
-                nextKey = await NextSegmentKeyAsync(walk.ReadPosition, cancellationToken).ConfigureAwait(false);
+                nextKey = await openings.NextKeyAsync(walk.ReadPosition, cancellationToken).ConfigureAwait(false);
             }
             catch (SiloStoreUnavailableException)
             {
@@ -395,8 +397,11 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
     }
 
     private async ValueTask<string?> NextSegmentKeyAsync(SiloJournalPosition? after, CancellationToken cancellationToken)
+        => await FirstSegmentKeyAfterAsync(after is { } position ? SiloObjectNamespace.SegmentKey(position) : null, cancellationToken)
+            .ConfigureAwait(false);
+
+    private async ValueTask<string?> FirstSegmentKeyAfterAsync(string? startAfter, CancellationToken cancellationToken)
     {
-        var startAfter = after is { } position ? SiloObjectNamespace.SegmentKey(position) : null;
         await foreach (var key in source.ListKeysAsync(SiloObjectNamespace.JournalPrefix, startAfter, cancellationToken).ConfigureAwait(false))
         {
             if (SiloObjectNamespace.TryParseSegmentKey(key, out _))
@@ -407,10 +412,78 @@ internal sealed class SiloJournalWalker(ISiloObjectStore source, SiloStorageBind
         return null;
     }
 
-    /// <summary>The predecessor hash named by the first segment after a position: the authenticated SHA-256 of that position.</summary>
-    public async ValueTask<string?> SuccessorNamedShaAsync(SiloJournalPosition position, CancellationToken cancellationToken)
+    /// <summary>A witnessed opening takes precedence over a leftover suffix of the generation it closes.</summary>
+    private sealed class SuccessorOpenings(SiloJournalWalker walker, SiloJournalBound bound)
     {
-        var key = await NextSegmentKeyAsync(position, cancellationToken).ConfigureAwait(false);
+        private bool _loaded;
+        private readonly Dictionary<SiloJournalPosition, string> _openings = [];
+
+        public async ValueTask<string?> NextKeyAsync(SiloJournalPosition? after, CancellationToken cancellationToken)
+        {
+            if (after is { } position && walker.HasWitness &&
+                (!bound.Known || bound.Head is { } head && head.Generation > position.Generation))
+            {
+                if (!_loaded)
+                {
+                    await LoadAsync(position.Generation, cancellationToken).ConfigureAwait(false);
+                    _loaded = true;
+                }
+                if (_openings.TryGetValue(position, out var opening))
+                    return opening;
+            }
+            return await walker.NextSegmentKeyAsync(after, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async ValueTask LoadAsync(long generation, CancellationToken cancellationToken)
+        {
+            // Seek straight past each generation's key range, so discovery does not inspect its historical suffix.
+            var candidateGeneration = generation;
+            while (await walker.FirstSegmentKeyAfterAsync(SiloObjectNamespace.LastSegmentKey(candidateGeneration), cancellationToken)
+                .ConfigureAwait(false) is { } key && SiloObjectNamespace.TryParseSegmentKey(key, out var candidate) && bound.Admits(candidate))
+            {
+                candidateGeneration = candidate.Generation;
+                if (candidate.Sequence != 1)
+                    continue;
+                var predecessor = await walker.ReadWitnessedPredecessorAsync(key, candidate, bound, cancellationToken).ConfigureAwait(false);
+                if (predecessor is not { } previous || previous.Generation < generation)
+                    continue;
+                if (!_openings.TryAdd(previous, key))
+                    throw new SiloConflictException("silo.generation-fork", $"Multiple witnessed openings name journal position {previous}.");
+            }
+        }
+    }
+
+    private bool HasWitness => witness != SiloNoAuthorityEvidence.Instance;
+
+    private async ValueTask<SiloJournalPosition?> ReadWitnessedPredecessorAsync(
+        string key, SiloJournalPosition position, SiloJournalBound bound, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await SiloVerifier.ReadCurrentAsync(source, key, cancellationToken).ConfigureAwait(false) is not { } found)
+                return null;
+            var (segment, _) = Parse(found.Bytes, position);
+            if (segment.Position != position || segment.InstanceId != binding.InstanceId || segment.StorageBindingId != binding.BindingId)
+                return null;
+            var sha = SiloHash.Sha256(found.Bytes);
+            var open = (SiloGenerationOpenRecord)segment.Records[0];
+            if (!witness.IsWitnessed(open, position, sha))
+                return null;
+            var recorded = await bound.RecordedSha256Async(position, cancellationToken).ConfigureAwait(false);
+            return recorded is null || recorded == sha ? segment.Previous : null;
+        }
+        catch (SiloDataException)
+        {
+            // If this is the ordinary successor, the walk will report its integrity failure.
+            return null;
+        }
+    }
+
+    /// <summary>The predecessor hash named by the first segment after a position: the authenticated SHA-256 of that position.</summary>
+    public async ValueTask<string?> SuccessorNamedShaAsync(
+        SiloJournalPosition position, SiloJournalBound bound, CancellationToken cancellationToken)
+    {
+        var key = await new SuccessorOpenings(this, bound).NextKeyAsync(position, cancellationToken).ConfigureAwait(false);
         if (key is null || !SiloObjectNamespace.TryParseSegmentKey(key, out var next) ||
             await SiloVerifier.ReadCurrentAsync(source, key, cancellationToken).ConfigureAwait(false) is not { } found)
         {
@@ -638,7 +711,7 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
                     return true;
                 }, cancellationToken, bound).ConfigureAwait(false);
                 var reachedHead = bound.IsReachedBy(end.Last, end.LastSha256);
-                var unknown = end.Reason != SiloPrefixEnd.Tail || options.SourceMayBeIncomplete || !reachedHead;
+                var unknown = end.Reason != SiloPrefixEnd.Tail || options.SourceMayBeIncomplete || !bound.Known || !reachedHead;
                 var reason = end.Reason == SiloPrefixEnd.Tail && unknown ? SiloPrefixEnd.PossiblyIncompleteTail : end.Reason;
                 startKind = start is null ? "genesis" : "anchor";
                 anchor = start?.Covers;
@@ -704,7 +777,7 @@ internal sealed class SiloCatalog(SiloCatalogIndex index, SiloStoreSet stores, I
             string? coversSha;
             try
             {
-                coversSha = await walker.SuccessorNamedShaAsync(covers, cancellationToken).ConfigureAwait(false);
+                coversSha = await walker.SuccessorNamedShaAsync(covers, bound, cancellationToken).ConfigureAwait(false);
             }
             catch (SiloInvalidObjectException)
             {

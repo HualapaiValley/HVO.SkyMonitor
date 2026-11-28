@@ -26,6 +26,8 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
 
     internal sealed record ContainerRuntimeIdentity(bool Exists, bool Running, bool Healthy, string? ImageId)
     {
+        public int? ProcessId { get; init; }
+
         internal string? ContainerId { get; init; }
 
         // Ephemeral Docker observation: only an explicit failed /alive check proves a running host unavailable.
@@ -782,6 +784,7 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
             container.GetProperty("Image").GetString())
         {
             ContainerId = container.TryGetProperty("Id", out var id) ? id.GetString() : null,
+            ProcessId = state.TryGetProperty("Pid", out var pid) && pid.TryGetInt32(out var processId) ? processId : null,
             Limits = container.TryGetProperty("HostConfig", out var host) ? ReadLimits(host) : null,
             LivenessStatus = state.TryGetProperty("Health", out var observedHealth)
                 ? observedHealth.GetProperty("Status").GetString() : null

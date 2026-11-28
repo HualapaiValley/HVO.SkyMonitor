@@ -5,7 +5,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 /// <summary>The managed-copy writer. Every decision runs against a caught-up catalog while publication is excluded.</summary>
 internal sealed class SiloRetention(
     SiloPublicationState state, SiloCatalogIndex index, SiloPublisher publisher, SiloCatalog catalog,
-    SiloJournalWriter journal, PhysicalRoot root, ISiloObjectStore local, ISiloDiskBudget budget, TimeProvider clock)
+    SiloJournalWriter journal, PhysicalRoot root, ISiloObjectStore local, ISiloDiskBudget budget, TimeProvider clock, ISiloFaults? faults = null)
     : ISiloObjectLeases
 {
     private const int MaximumSharedRoles = 128;
@@ -448,6 +448,7 @@ internal sealed class SiloRetention(
             return await RecordOutcomeAsync(attempt, SiloExpiryOutcome.NotDeleted, "maintenance-held", cancellationToken).ConfigureAwait(false);
 
         var accepted = await request.ConfigureAwait(false);
+        faults?.Hit(SiloFaultPoint.AfterRetentionDelete);
         return await ObserveAttemptAsync(attempt, accepted ? null : SiloExpiryOutcome.Refused,
             SiloExpiryOutcome.Deleted, cancellationToken).ConfigureAwait(false);
     }

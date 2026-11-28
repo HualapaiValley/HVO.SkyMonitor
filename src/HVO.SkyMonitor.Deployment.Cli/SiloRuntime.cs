@@ -441,6 +441,20 @@ networks:
 
         """;
 
+    internal static string BackupInventoryScript(string bucket) => ScriptPrelude + $$"""
+        # Fail closed if the installed version inventory exceeds the bounded transport.
+        mcli ls --versions --recursive --json 'root/{{bucket}}' 2>/dev/null | head -c 16777217
+        """;
+
+    internal static string BackupVersionHashesScript(string bucket, IReadOnlyList<SiloBackupVersion> versions) => ScriptPrelude + $$"""
+        while IFS=$'\t' read -r key version; do
+          hash="$(mcli cat --version-id "$version" "root/{{bucket}}/$key" | sha256sum)"
+          printf '%s\n' "${hash%% *}"
+        done <<'HVO_EXACT_VERSIONS'
+        {{string.Join('\n', versions.Select(static version => $"{version.Key}\t{version.VersionId}"))}}
+        HVO_EXACT_VERSIONS
+        """;
+
     private const string ScriptPrelude = """
         set -euo pipefail
         umask 077

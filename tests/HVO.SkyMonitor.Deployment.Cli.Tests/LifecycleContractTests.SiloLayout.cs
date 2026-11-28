@@ -93,12 +93,11 @@ public sealed partial class LifecycleContractTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow(LifecycleOperationKind.Backup, InstanceLifecycleCondition.Installed, false, false)]
-    public async Task SiloLayout_UnsupportedOperation_RefusesBeforeMutation(
-        LifecycleOperationKind kind, InstanceLifecycleCondition condition, bool plan, bool resume)
+    public async Task SiloLayout_BackupRefusesAStoppedSourceBeforeMutation()
     {
-        using var fixture = await SiloFixtureAsync(condition);
-        var request = fixture.Request(kind) with { DryRun = plan, Resume = resume };
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        fixture.Runner.Reboot(fixture.Manifest.Image.ImageId, wasRunning: false);
+        var request = fixture.Request(LifecycleOperationKind.Backup);
         var before = FileSystemActivity.Snapshot(fixture.Root);
         var lifecycle = new FakeLifecycleClient();
 
@@ -107,9 +106,8 @@ public sealed partial class LifecycleContractTests
             fixture.Uid, fixture.Gid, CancellationToken.None));
 
         Assert.IsTrue(refused.IsRefusal, refused.Message);
-        Assert.AreEqual(CameraAgentLifecycleManager.SiloLayoutUnsupported, refused.Message);
-        FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(fixture.Root), $"{kind} changed a Silo-layout instance");
-        Assert.AreEqual(0, fixture.Runner.InvocationCount);
+        StringAssert.Contains(refused.Message, "requires the installed CameraAgent to be running", StringComparison.Ordinal);
+        FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(fixture.Root), "Backup changed a stopped Silo-layout instance");
         Assert.AreEqual(0, lifecycle.PauseCount);
     }
 

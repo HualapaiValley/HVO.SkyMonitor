@@ -16,6 +16,7 @@ internal enum SiloFaultPoint
     AfterSegmentCommitted,
     AfterIndexApplied,
     AfterVisibleCommitted,
+    AfterRetentionDelete,
     AfterReplacementReady,
     AfterTargetRetired,
     AfterAuthorityRecorded

@@ -107,7 +107,9 @@ internal sealed record CameraAgentStatePreflightRequest(
 internal enum SiloCommandKind
 {
     FirstResume,
-    Verify
+    Verify,
+    VerifyBackup,
+    StageRecovery
 }
 
 internal sealed record SiloCommandRequest(
@@ -116,10 +118,24 @@ internal sealed record SiloCommandRequest(
     string ProductRoot,
     bool Json) : DeploymentCommand(Json)
 {
+    public string? Backup { get; init; }
+
+    public string? ReceiptSha256 { get; init; }
+
+    public string? TargetDaemonId { get; init; }
+
     public void Validate()
     {
         if (InstanceId is null) throw new InstallUsageException("--instance-id is required.");
         ProductRootAdmission.Validate(ProductRoot, ProductionProductRoot, AllowTestProductRoot);
+        if (Kind is SiloCommandKind.VerifyBackup or SiloCommandKind.StageRecovery)
+        {
+            if (Backup is null || !BackupVaultFiles.IsName(Backup) || !SiloBackupPoint.Digest(ReceiptSha256))
+                throw new InstallUsageException("Silo backup intake requires --backup and the independent --receipt-sha256.");
+        }
+        if (Kind == SiloCommandKind.StageRecovery && (string.IsNullOrWhiteSpace(TargetDaemonId) ||
+            TargetDaemonId.Length > 128 || TargetDaemonId.Any(char.IsControl)))
+            throw new InstallUsageException("silo-stage-recovery requires the authorized --target-daemon-id.");
     }
 }
 

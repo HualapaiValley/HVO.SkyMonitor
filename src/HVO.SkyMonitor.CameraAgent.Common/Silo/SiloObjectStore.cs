@@ -9,6 +9,7 @@ internal static class SiloObjectNamespace
 {
     public const string JournalPrefix = "j/";
     public const string CheckpointPrefix = "c/";
+    private const long LastSequence = 999_999_999_999;
 
     public static string PayloadKey(SiloRetentionClass retentionClass, string sha256)
     {
@@ -49,6 +50,8 @@ internal static class SiloObjectNamespace
     public static string SegmentKey(SiloJournalPosition position) =>
         PositionKey(JournalPrefix, position);
 
+    public static string LastSegmentKey(long generation) => SegmentKey(new(generation, LastSequence));
+
     public static string CheckpointKey(SiloJournalPosition covers) =>
         PositionKey(CheckpointPrefix, covers);
 
@@ -63,7 +66,7 @@ internal static class SiloObjectNamespace
         ArgumentOutOfRangeException.ThrowIfLessThan(position.Generation, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(position.Generation, 999_999);
         ArgumentOutOfRangeException.ThrowIfLessThan(position.Sequence, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(position.Sequence, 999_999_999_999);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(position.Sequence, LastSequence);
         return string.Create(CultureInfo.InvariantCulture, $"{prefix}g{position.Generation:D6}/{position.Sequence:D12}.json");
     }
 

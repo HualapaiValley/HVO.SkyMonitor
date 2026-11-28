@@ -67,7 +67,7 @@ internal static class SiloFilesystemObservation
         }
     }
 
-    private static bool TryReadBlocks(string path, out long blocks)
+    internal static bool TryReadBlocks(string path, out long blocks)
     {
         const int noFollow = 0x100;
         const uint blocksMask = 0x400;

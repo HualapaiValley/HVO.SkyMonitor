@@ -750,8 +750,55 @@ The 312 Mb/s comparison remains open for installed workload qualification. [#196
 - `catalog select` and `catalog rollback` manage the instance's catalog selection.
 - Run `cameraagent lifecycle-worker` for Drain and scheduled Restart. Use `cameraagent recover-owner`
   as the recorded runtime account to recover the local owner on an installed instance.
-- `cameraagent backup`, `cameraagent restore` and `cameraagent reset-state` refuse the Silo layout.
-  Silo backup and restore are tracked in [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
+- Use `cameraagent backup` for a sealed cold backup. The `0.10.0-beta.1` baseline supports the same-contract
+  image and lifecycle operations above and the backup intake below. Restore into service requires a proved
+  writer takeover.
+
+### Seal a backup and retain its receipt
+
+Run as the installed instance's runtime user on the verified local daemon. The app must be running.
+`backup --plan` checks the source binding and measures space.
+
+```bash
+hvo-sky-install cameraagent backup --instance-id "$ID" --product-root "$P"
+```
+
+The command pauses admission, drains work, and stops CameraAgent and its replay runner. It stops stock Silo
+and proves process exit and data-root exclusivity to drain any accepted mutations. It then restarts Silo alone
+on the same volume, inventories version IDs and delete markers, and reads each listed live version by exact ID
+to record its SHA-256. It stops Silo again and backs up the state and cold volume at that cutoff. Capture stays
+paused for the full census and copy. The backup includes configuration, credentials,
+protected keys, pending work, catalog selection, the admission ledger and the exact Silo journal head. It
+includes all exact versions present on the primary. Archive-only payloads remain in their separate custody.
+The source instance resumes only after its normal readiness and Silo binding verify. An interrupted operation
+is settled with `backup --resume` or, before publication, abandoned with `backup --abort`.
+
+Copy the committed `.tar.gz` and companion `.tar.gz.json` off the primary into owner-only storage. Retain the
+reported receipt SHA-256 through a separately controlled channel. Both backup files are sensitive because
+the archive includes identity and storage credentials. The cutoff reports the last admission and the highest
+admitted capture sequence that the sealed State can prove, plus the committed journal position. More recent
+admissions must be accounted for separately using surviving State or verified archive evidence.
+
+### Verify and stage a sealed backup after loss
+
+Place the backup pair in the selected host's owner-only product backup vault. Use the receipt digest retained
+at sealing, and independently confirm the target host and its local daemon ID. Staging binds the cut to that
+daemon and publishes a fresh offline directory under `operations/recovery/<backup-operation-id>`.
+
+```bash
+hvo-sky-install cameraagent silo-verify-backup --instance-id "$ID" --product-root "$P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256"
+hvo-sky-install cameraagent silo-stage-recovery --instance-id "$ID" --product-root "$P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256" --target-daemon-id "$TARGET_DAEMON_ID"
+```
+
+The staging report is `restoring`. Keep CameraAgent and Silo off the staged volume and keep admission,
+expiry and replication held until takeover authority, identity floors and archive validity have been proved.
+An interrupted or corrupt extraction cannot publish a staging directory. A killed installer can leave an
+owner-only `.partial-<id>` directory, which can be discarded after confirming that process exited. Keep the
+sealed backup pair and receipt so staging can be retried. A stage is separate from an installed runtime and
+only establishes the backup cutoff. Record any independently evidenced admissions later than that cutoff
+as the recovery gap.
 
 ## Stock image replacement on the retained data root
 
@@ -1015,6 +1062,13 @@ trap - ERR
 echo "Replaced: $(wc -l < "$W/after") object versions read back by version and SHA-256; $result."
 rm -rf -- "$W"
 ```
+
+If the replacement fails to start, keep CameraAgent stopped. Keep the original version census and the
+retained data root together. Once Docker proves the failed container has exited and the data root is exclusive,
+remove the failed container and start the previously verified pinned runtime on the retained volume. Compare
+every listed version and SHA-256 with the saved census, then run `silo-verify` after restarting CameraAgent.
+When the runtime/volume pair cannot be established, keep both processes stopped and use the sealed backup
+intake on empty staging storage.
 
 **Replica pairing.** The optional archive (#1969) runs a separately qualified Silo on another host over authenticated
 TLS. See [Provision one-way replication](#provision-one-way-replication) and

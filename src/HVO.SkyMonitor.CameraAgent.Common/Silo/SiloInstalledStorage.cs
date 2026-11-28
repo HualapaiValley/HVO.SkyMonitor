@@ -56,7 +56,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             Publisher = new(State, _root.Spool, _journal, Catalog, Spool, Binding, clock, faults);
             DiskBudget = SiloFilesystemObservation.CreateBudget(_root.Root.Path, settings.DataRoot,
                 settings.MaximumStagedBytes, settings.ReclaimCaptureHourBytes, _installed.ReadExactAllocationBytes, capacity);
-            Retention = new(State, Index, Publisher, Catalog, _journal, _root.Root, _installed.Store, DiskBudget, clock);
+            Retention = new(State, Index, Publisher, Catalog, _journal, _root.Root, _installed.Store, DiskBudget, clock, faults);
             Publisher.RetentionFence = Retention.ReadUnsettledTarget;
         }
         catch

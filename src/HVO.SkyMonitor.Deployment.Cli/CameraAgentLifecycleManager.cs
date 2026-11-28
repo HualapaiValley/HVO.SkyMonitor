@@ -19,7 +19,7 @@ internal sealed partial class CameraAgentLifecycleManager
         => ExecuteAsync(request, new ProcessRunner(), null, null, NativeLinux.getuid(), NativeLinux.getgid(), cancellationToken);
 
     /// <summary>
-    /// Whether the current command supports the Silo layout. Backup and restore of the Silo store are tracked in #1972.
+    /// Whether the current command supports the Silo layout.
     /// </summary>
     private static readonly AsyncLocal<bool> SiloLayoutAdmitted = new();
 
@@ -29,7 +29,7 @@ internal sealed partial class CameraAgentLifecycleManager
     internal static bool AdmitsSiloLayout(LifecycleOperationKind? operation)
         => operation is null or LifecycleOperationKind.Uninstall or LifecycleOperationKind.Purge or
             LifecycleOperationKind.Upgrade or LifecycleOperationKind.Reinstall or LifecycleOperationKind.Rollback or
-            LifecycleOperationKind.CatalogSelect or LifecycleOperationKind.CatalogRollback;
+            LifecycleOperationKind.CatalogSelect or LifecycleOperationKind.CatalogRollback or LifecycleOperationKind.Backup;
 
     internal static async Task<LifecycleResult> ExecuteAsync(
         LifecycleRequest request,

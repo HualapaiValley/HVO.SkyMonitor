@@ -55,7 +55,7 @@ internal sealed partial class CameraAgentLifecycleManager
     {
         var vault = BackupVault.For(request);
         vault.Admit();
-        var stores = CameraAgentStateInventory.Stores;
+        var stores = BackupStores(paths, manifest);
         var (items, _) = BackupInventory.CollectInstance(paths, stores);
         var partials = await vault.ListPartialsAsync(manifest.InstanceId, cancellationToken).ConfigureAwait(false);
         EnsureBackupCapacity(paths, manifest, vault, items, stores, partials);
@@ -158,7 +158,7 @@ internal sealed partial class CameraAgentLifecycleManager
         CancellationToken cancellationToken)
     {
         var vault = BackupVault.For(request);
-        var stores = CameraAgentStateInventory.Stores;
+        var stores = BackupStores(paths, manifest);
         var running = manifest.LifecycleCondition == InstanceLifecycleCondition.Installed &&
                       (await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false)).Running;
         if (request.Abort)
@@ -168,6 +168,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 lifecycleControlToken, verificationToken, hostLimits, vault, daemon, uid, gid, error, cancellationToken)
                 .ConfigureAwait(false);
         }
+        if (manifest.Silo is { } silo && !request.Resume)
+            await VerifySiloBackupSourceAsync(paths, manifest, compose, docker, silo, cancellationToken).ConfigureAwait(false);
         var operation = await BeginAsync(request, paths, LifecycleOperationKind.Backup, manifest, cancellationToken)
             .ConfigureAwait(false);
         EnsureBackupRestartAdmitted(operation, hostLimits);
@@ -210,6 +212,8 @@ internal sealed partial class CameraAgentLifecycleManager
         var drainAttempted = false;
         try
         {
+            SiloBackupPoint? siloPoint = null;
+            IReadOnlyList<SiloBackupVersion>? siloVersions = null;
             if (running)
             {
                 // Admission held the backup to the host's limits only if the instance was running then (PR-1369-R2 F19);
@@ -236,14 +240,22 @@ internal sealed partial class CameraAgentLifecycleManager
                     PreMutationContinuity = ToBoundary(drained)
                 }, cancellationToken).ConfigureAwait(false);
                 EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
-                await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["stop"], cancellationToken)
-                    .ConfigureAwait(false);
+                if (manifest.Silo is { } siloSource)
+                    siloVersions = await StopSiloForBackupAsync(compose, docker, manifest, siloSource, cancellationToken)
+                        .ConfigureAwait(false);
+                else
+                    await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["stop"], cancellationToken)
+                        .ConfigureAwait(false);
                 OwnerRecoverySocket.RemoveStoppedSocket(paths, manifest.RuntimeUid, manifest.RuntimeGid);
             }
             else
             {
+                if (manifest.Silo is not null)
+                    throw new InstallerException("CameraAgent must be running before its Silo backup can obtain a new cutoff.");
                 operation = await RecordAsync(paths, operation with { MutationStarted = true }, cancellationToken).ConfigureAwait(false);
             }
+            if (manifest.Silo is { } siloBinding)
+                siloPoint = ReadSiloBackupPoint(paths, siloBinding, siloVersions!, DateTimeOffset.UtcNow);
             var snapshot = await CameraAgentStateSnapshot.CreateAsync(
                     paths, manifest.InstanceId, operation.OperationId, manifest.Image, stores, cancellationToken)
                 .ConfigureAwait(false);
@@ -264,7 +276,8 @@ internal sealed partial class CameraAgentLifecycleManager
                         BackupArchive.SchemaVersion, BackupArchive.Product, BackupArchive.Component, manifest.InstanceId,
                         manifest.FriendlyName, operation.OperationId, operation.StartedUtc, InstallerBuildIdentity.Current,
                         paths.ProductRoot, uid, gid, manifest.Image.ImageId, releaseVersion,
-                        manifest.Catalog.CatalogId, manifest.Catalog.PackageVersion, snapshot, entries, omitted, total),
+                        manifest.Catalog.CatalogId, manifest.Catalog.PackageVersion, snapshot, entries, omitted, total)
+                    { Silo = siloPoint is null ? null : new(siloPoint, siloVersions!) },
                     progress, cancellationToken)
                 .ConfigureAwait(false);
             // The archive is complete and durable: from here an interruption keeps it, verified and committed by --resume.
@@ -609,7 +622,8 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         var record = new BackupRecord(
             BackupRecord.CurrentSchemaVersion, name, manifest.InstanceId, manifest.OperationId, manifest.CreatedUtc, length, sha256,
-            manifest.TotalBytes, manifest.Entries.Count, uid, gid);
+            manifest.TotalBytes, manifest.Entries.Count, uid, gid)
+        { Silo = manifest.Silo?.Point };
         await vault.CommitAsync(record, cancellationToken).ConfigureAwait(false);
         BackupStepCompleted("backup-committed");
         return record;
@@ -627,6 +641,9 @@ internal sealed partial class CameraAgentLifecycleManager
         TextWriter error)
     {
         var warnings = await PruneStateSnapshotsAsync(paths, manifest, json, error).ConfigureAwait(false);
+        if (record.Silo is { } point)
+            warnings = [.. warnings ?? [], new("silo-backup-receipt", FormattableString.Invariant(
+                $"Keep receipt SHA-256 {record.ReceiptSha256()} and a copy of the committed backup off-primary. Silo cutoff {point.CutoffUtc:O}; journal {point.Generation}/{point.Sequence}; highest admitted capture sequence {point.HighestCaptureSequence}."))];
         var completed = Result(operation.Kind, "completed", operation.OperationId, paths, manifest, daemon, running, running ? true : null);
         return completed with
         {
@@ -765,10 +782,16 @@ internal sealed partial class CameraAgentLifecycleManager
         public async Task RestartAsync(Guid operationId, CancellationToken cancellationToken)
         {
             EnsureDaemon(Manifest.DockerDaemon, await Docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
+            if (Manifest.Silo is { } silo)
+                await Docker.EnsureSiloDataRootExclusiveAsync(silo.DataRoot, SiloRuntimeProfile.ContainerNameFor(Manifest.InstanceId),
+                    cancellationToken).ConfigureAwait(false);
             await StartOnThisHostAsync(Docker, Compose, HostLimits, OperationRoot, cancellationToken).ConfigureAwait(false);
             await VerifyCandidateAsync(Owner, Docker, Compose, Paths, Manifest, Result, Manifest.Image, VerificationToken,
                 Manifest.RuntimeUid, Manifest.RuntimeGid, cancellationToken,
                 allowQuarantinedReadiness: AllowQuarantinedReadiness).ConfigureAwait(false);
+            if (Manifest.Silo is { } installed)
+                await SiloInstallation.VerifyAsync(Docker, Paths, Manifest.InstanceId, installed, Manifest.Image, cancellationToken)
+                    .ConfigureAwait(false);
             await Lifecycle.ResumeAsync(operationId, LifecycleControlToken, cancellationToken).ConfigureAwait(false);
         }
     }

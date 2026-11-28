@@ -46,7 +46,8 @@ public sealed partial class SiloStockStoreTests
     }
 
     private static IContainer BuildStockContainer(string accessKey, string secretKey, string sync,
-        INetwork? network = null, string? certificateDirectory = null, string? dataRoot = null, string? user = null)
+        INetwork? network = null, string? certificateDirectory = null, string? dataRoot = null, string? user = null,
+        string? entrypoint = null)
     {
         var builder = new ContainerBuilder(StockImage)
             .WithEnvironment("MINIO_ROOT_USER", accessKey)
@@ -81,6 +82,10 @@ public sealed partial class SiloStockStoreTests
         if (dataRoot is not null)
         {
             builder = builder.WithBindMount(dataRoot, "/data").WithEnvironment("MC_CONFIG_DIR", "/tmp/mcli");
+        }
+        if (entrypoint is not null)
+        {
+            builder = builder.WithEntrypoint(entrypoint);
         }
         return builder.Build();
     }

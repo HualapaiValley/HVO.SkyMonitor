@@ -200,7 +200,7 @@ public sealed partial class SiloRuntimeTests
     [DataRow(LifecycleOperationKind.Upgrade, true)]
     [DataRow(LifecycleOperationKind.Rollback, true)]
     [DataRow(LifecycleOperationKind.Reinstall, true)]
-    [DataRow(LifecycleOperationKind.Backup, false)]
+    [DataRow(LifecycleOperationKind.Backup, true)]
     [DataRow(LifecycleOperationKind.Restore, false)]
     [DataRow(LifecycleOperationKind.CatalogSelect, true)]
     [DataRow(LifecycleOperationKind.CatalogRollback, true)]

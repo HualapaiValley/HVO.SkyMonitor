@@ -28,6 +28,8 @@ public sealed class ProgramOutputTests
           cameraagent preflight
           cameraagent first-resume
           cameraagent silo-verify
+          cameraagent silo-verify-backup
+          cameraagent silo-stage-recovery
           cameraagent reset-state
           cameraagent upgrade
           cameraagent rollback
@@ -110,20 +112,22 @@ public sealed class ProgramOutputTests
         Usage: hvo-sky-install cameraagent <command> [options]
 
         Commands:
-          cameraagent install            Install a CameraAgent instance, or change an installed one's container limits.
-          cameraagent lifecycle-worker   Run the independent drain/restart verifier for one installed CameraAgent; no host-power commands.
-          cameraagent recover-owner      Give an instance's owner a new temporary password.
-          cameraagent preflight          Check, changing nothing, that an instance's state can run its image or --image-ref.
-          cameraagent first-resume       Resume a new Silo-layout instance's capture once, only while its installer first-boot pause is still the latest command.
-          cameraagent silo-verify        Check, changing nothing, a Silo-layout instance's store, binding, listeners, data root, headroom, archive and first-boot pause.
-          cameraagent reset-state        Delete an uninstalled instance's local runtime state, keeping its configuration.
-          cameraagent upgrade            Move an instance to a release's image (--release) or an immutable one (--image-ref).
-          cameraagent rollback           Run the retained previous CameraAgent image on the same state contract.
-          cameraagent reinstall          Start an uninstalled instance again from the state it kept.
-          cameraagent uninstall          Remove an instance's containers, keeping its state for cameraagent reinstall.
-          cameraagent purge              Remove an uninstalled instance and everything it keeps.
-          cameraagent backup             Copy an instance, captures included, into one archive in <product-root>/backups.
-          cameraagent restore <archive>  Put an instance back, uninstalled, from a backup in <product-root>/backups.
+          cameraagent install              Install a CameraAgent instance, or change an installed one's container limits.
+          cameraagent lifecycle-worker     Run the independent drain/restart verifier for one installed CameraAgent; no host-power commands.
+          cameraagent recover-owner        Give an instance's owner a new temporary password.
+          cameraagent preflight            Check, changing nothing, that an instance's state can run its image or --image-ref.
+          cameraagent first-resume         Resume a new Silo-layout instance's capture once, only while its installer first-boot pause is still the latest command.
+          cameraagent silo-verify          Check, changing nothing, a Silo-layout instance's store, binding, listeners, data root, headroom, archive and first-boot pause.
+          cameraagent silo-verify-backup   Authenticate a sealed Silo backup against its independently kept receipt SHA-256 and report its cutoff.
+          cameraagent silo-stage-recovery  Stage an authenticated Silo backup on the selected recovery host with all workloads held.
+          cameraagent reset-state          Delete an uninstalled instance's local runtime state, keeping its configuration.
+          cameraagent upgrade              Move an instance to a release's image (--release) or an immutable one (--image-ref).
+          cameraagent rollback             Run the retained previous CameraAgent image on the same state contract.
+          cameraagent reinstall            Start an uninstalled instance again from the state it kept.
+          cameraagent uninstall            Remove an instance's containers, keeping its state for cameraagent reinstall.
+          cameraagent purge                Remove an uninstalled instance and everything it keeps.
+          cameraagent backup               Copy an instance, captures included, into one archive in <product-root>/backups.
+          cameraagent restore <archive>    Put an instance back, uninstalled, from a backup in <product-root>/backups.
 
         Run 'hvo-sky-install cameraagent <command> --help' to list the options of one command.
         """;
