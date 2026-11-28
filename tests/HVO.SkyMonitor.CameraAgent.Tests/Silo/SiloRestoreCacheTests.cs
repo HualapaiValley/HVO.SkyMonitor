@@ -38,6 +38,9 @@ public sealed class SiloRestoreCacheTests
 
         var candidates = await retention.DryRunAsync(silo.Clock.GetUtcNow(), false, [], token).ConfigureAwait(false);
         Assert.AreEqual("held-reference", candidates.Single(candidate => candidate.Locator == locator).Decision);
+        Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true,
+            static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]), null, token,
+            select: candidate => candidate == locator).ConfigureAwait(false));
         Assert.IsFalse(cache.Clean(token), "cleanup cannot remove a partial from an active transfer");
         Assert.IsTrue((await silo.Catalog.ReopenAsync(display.GroupId, display.RevisionId, token).ConfigureAwait(false)).Reopenable);
         var nextCapture = await silo.PublishAsync(Draft(silo, 3, SiloHarness.Start.AddSeconds(40))).ConfigureAwait(false);
@@ -63,6 +66,7 @@ public sealed class SiloRestoreCacheTests
         await silo.PublishAsync(first).ConfigureAwait(false);
         await silo.PublishAsync(second).ConfigureAwait(false);
         var firstRaw = File(first);
+        var locator = silo.MemberLocator(first.GroupId, firstRaw.Input.Id);
         var lastRaw = File(second);
         using var cache = Cache(silo, lastRaw.Bytes);
         using var restore = Restore(silo, cache);
@@ -72,6 +76,16 @@ public sealed class SiloRestoreCacheTests
         Assert.AreEqual(firstRaw.Bytes, pinned.Length);
         silo.Clock.Advance(TimeSpan.FromHours(2));
         Assert.IsFalse(cache.Clean(token));
+        var served = silo.Local.BytesServed(locator.Key);
+        var overlapping = await restore.OpenAsync(firstRaw, token).ConfigureAwait(false);
+        using (var secondReader = overlapping.Content)
+        {
+            Assert.AreEqual("verified", overlapping.State);
+            Assert.IsNotNull(secondReader);
+            Assert.AreEqual(firstRaw.Input.Sha256, Convert.ToHexStringLower(
+                await System.Security.Cryptography.SHA256.HashDataAsync(secondReader, token).ConfigureAwait(false)));
+            Assert.AreEqual(served, silo.Local.BytesServed(locator.Key));
+        }
         Assert.AreEqual("cache-limit", (await restore.OpenAsync(lastRaw, token).ConfigureAwait(false)).State);
         await pinned.DisposeAsync().ConfigureAwait(false);
         Assert.IsTrue(cache.Clean(token));
@@ -80,6 +94,35 @@ public sealed class SiloRestoreCacheTests
         Assert.IsNotNull(nextFile);
         Assert.AreEqual(lastRaw.Input.Sha256, Convert.ToHexStringLower(
             await System.Security.Cryptography.SHA256.HashDataAsync(nextFile, token).ConfigureAwait(false)));
+    }
+
+    [TestMethod]
+    public async Task CacheRefreshesAnUnpinnedFileThatExpiresDuringVerification()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = Draft(silo, 1, SiloHarness.Start);
+        await silo.PublishAsync(draft).ConfigureAwait(false);
+        var file = File(draft);
+        var locator = silo.MemberLocator(draft.GroupId, file.Input.Id);
+        var age = TimeSpan.FromHours(1);
+        var clock = new CacheAgeBoundaryClock(silo.Clock.GetUtcNow(), age);
+        var budget = new SiloDiskBudget(() => new(100 * SiloDiskBudget.GiB, 90 * SiloDiskBudget.GiB), 1000, 1000, 1000, 1000);
+        using var cache = new SiloRestoreCache(silo.StateRoot.Root, 64 * 1024, age, budget, SiloRetentionTests.OpenForFixture(silo), clock);
+        using var restore = Restore(silo, cache);
+        var first = await restore.OpenAsync(file, token).ConfigureAwait(false);
+        using (first.Content)
+            Assert.AreEqual("verified", first.State);
+        var served = silo.Local.BytesServed(locator.Key);
+
+        clock.CrossExpiryOnNextVerification = true;
+        var refreshed = await restore.OpenAsync(file, token).ConfigureAwait(false);
+        using var content = refreshed.Content;
+        Assert.AreEqual("verified", refreshed.State);
+        Assert.IsNotNull(content);
+        Assert.AreEqual(file.Input.Sha256, Convert.ToHexStringLower(
+            await System.Security.Cryptography.SHA256.HashDataAsync(content, token).ConfigureAwait(false)));
+        Assert.AreEqual(served + file.Bytes, silo.Local.BytesServed(locator.Key));
     }
 
     [TestMethod]
@@ -139,10 +182,55 @@ public sealed class SiloRestoreCacheTests
         Assert.IsNotNull(covered);
     }
 
+    [TestMethod]
+    public async Task SyncedTransferUsesPhysicalHeadroomOnceAndKeepsCaptureAdmissionOpen()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = Draft(silo, 1, SiloHarness.Start);
+        await silo.PublishAsync(draft).ConfigureAwait(false);
+        var file = File(draft);
+        const long total = 100 * SiloDiskBudget.GiB;
+        const long captureReserve = 100;
+        const long blockBytes = 4096;
+        var available = SiloDiskBudget.InstallerReserve(total) + 2 + captureReserve + blockBytes + 100;
+        var directory = silo.StateRoot.Root.Resolve("restore-cache");
+        long BlocksWritten() => Directory.EnumerateFiles(directory)
+            .Sum(static path => (new FileInfo(path).Length + blockBytes - 1) / blockBytes * blockBytes);
+        var budget = new SiloDiskBudget(() => new(total, available - BlocksWritten()), captureReserve, 1, 1, 1);
+        using var cache = Cache(silo, budget: budget);
+        using var restore = Restore(silo, cache);
+
+        var opened = await restore.OpenAsync(file, token).ConfigureAwait(false);
+        using var content = opened.Content;
+        Assert.AreEqual("verified", opened.State);
+        Assert.IsNotNull(content);
+        Assert.AreEqual(blockBytes, BlocksWritten());
+        if (!OperatingSystem.IsWindows())
+            Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                System.IO.File.GetUnixFileMode(Directory.GetFiles(directory, "*.blob").Single()));
+        Assert.IsNull(budget.AdmissionRelease);
+        using var capture = budget.TryReserve(SiloSpacePurpose.Capture, captureReserve);
+        Assert.IsNotNull(capture);
+    }
+
     private static CameraAgentSiloRestoreFile File(SiloGroupDraft draft)
     {
         var member = draft.Members[0];
         return new(new("member", member.ArtifactId, member.ArtifactRevision, member.Sha256, member.Role, true), member.Length);
+    }
+
+    private sealed class CacheAgeBoundaryClock(DateTimeOffset created, TimeSpan age) : TimeProvider
+    {
+        private int _verificationSamples;
+        internal bool CrossExpiryOnNextVerification { get; set; }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (!CrossExpiryOnNextVerification) return created;
+            // The entry is fresh when Trim samples the time and expired when the verified read checks again.
+            return ++_verificationSamples == 1 ? created + age - TimeSpan.FromTicks(1) : created + age;
+        }
     }
 
     private sealed class InterruptedStream(TaskCompletionSource blocked) : MemoryStream(new byte[32])

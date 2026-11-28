@@ -7,6 +7,7 @@ using Amazon.S3;
 using Amazon.S3.Model;
 using DotNet.Testcontainers.Containers;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.Processing;
@@ -30,6 +31,11 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Silo;
 public sealed partial class SiloStockStoreTests
 {
     private const string LifecyclePrefix = "/api/internal/deployment/lifecycle";
+    private const int BayerRestoreSize = 224;
+    private const double BayerRestoreRadius = 109.76;
+    private const double BayerRestoreLatitude = 35.347;
+    private const double BayerRestoreLongitude = -113.878;
+    private static readonly DateTimeOffset BayerRestoreSceneUtc = new(2026, 11, 20, 22, 30, 0, TimeSpan.Zero);
     private static readonly Uri VerifyHistoryRoute = new(LifecyclePrefix + "/silo/verify-history", UriKind.Relative);
     private static readonly Uri VerifyInstallationRoute = new("/api/internal/owner-bootstrap/installation-verification", UriKind.Relative);
 
@@ -42,9 +48,13 @@ public sealed partial class SiloStockStoreTests
     [TestCategory("Integration")]
     [DataRow(true, false)]
     [DataRow(false, true)]
-    [DataRow(true, true)]
     public Task InstalledCameraAdmitsAndReopensItsExactRawVersionAfterInterruptedPublication(bool color, bool centered) =>
         VerifyInstalledCameraAsync(color, centered);
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public Task InstalledReferenceCalibratedCaptureAndRegisteredStackRestoreExactCalibrationMasters() =>
+        VerifyInstalledCameraAsync(color: true, centered: true);
 
     private async Task VerifyInstalledCameraAsync(bool color, bool centered)
     {
@@ -68,6 +78,13 @@ public sealed partial class SiloStockStoreTests
         await InstallBindingAsync(admin, binding, writer.Access, token).ConfigureAwait(false);
         var settings = InstalledSettings(binding, Endpoint(container), writer, pause, lifecycleToken);
         var exerciseRecovery = !centered && !color;
+        var exerciseCalibratedRestore = centered && color;
+        var catalog = exerciseCalibratedRestore ? CreateBayerRestoreCatalog() : null;
+        if (exerciseCalibratedRestore)
+        {
+            settings["CameraAgent:Observatory:LatitudeDegrees"] = BayerRestoreLatitude.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            settings["CameraAgent:Observatory:LongitudeDegrees"] = BayerRestoreLongitude.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         if (!centered)
             settings["CameraAgent:Silo:MaximumStagedFiles"] = "2";
         if (exerciseRecovery)
@@ -87,13 +104,15 @@ public sealed partial class SiloStockStoreTests
                     .ConfigureAwait(false);
             Environment.SetEnvironmentVariable(DeploymentKeyPerFile.DirectoryVariable, keyDirectory);
             Environment.SetEnvironmentVariable(DeploymentLocalSettings.PathVariable, Path.Combine(root, DeploymentLocalSettings.FileName));
-            var pending = await CaptureUntilInterruptedAsync(root, settings, lifecycleToken, pause, configureCamera, fault, token).ConfigureAwait(false);
+            var pending = await CaptureUntilInterruptedAsync(root, settings, lifecycleToken, pause, configureCamera, catalog, fault, token)
+                .ConfigureAwait(false);
             restarted = new CameraAgentIntegrationFixture { KeepStorageOnDispose = true };
             var readFault = new ExactReadFault();
             var recoveryFault = new InterruptRawRecovery();
             await restarted.InitializeAsync(services =>
             {
                 if (!centered) RemoveCaptureWorkers(services, stopCamera: true);
+                if (catalog is not null) services.AddSingleton<ICelestialCatalog>(catalog);
                 services.AddSingleton<Func<ISiloObjectStore, ISiloObjectStore>>(store => new FaultingReadStore(store, readFault));
                 if (exerciseRecovery)
                 {
@@ -106,9 +125,11 @@ public sealed partial class SiloStockStoreTests
             var reopened = await WaitForReopenAsync(storage, pending.GroupId, pending.RevisionId, token).ConfigureAwait(false);
             Assert.IsTrue(reopened.Reopenable);
             var restore = scope.ServiceProvider.GetRequiredService<ICameraAgentSiloRestore>();
-            var plan = await restore.PlanAsync(new(new(CaptureId: Guid.ParseExact(pending.GroupId, "N"))), token).ConfigureAwait(false);
+            var rawRequest = new CameraAgentSiloRestoreRequest(new(CaptureId: Guid.ParseExact(pending.GroupId, "N"), Roles: ["raw"]));
+            var plan = await restore.PlanAsync(rawRequest, token).ConfigureAwait(false);
             Assert.IsTrue(plan.Publications.Any(publication => publication.GroupId == pending.GroupId &&
                 publication.RevisionId == pending.RevisionId));
+            await AssertRestoreBatchAsync(restore, rawRequest, plan, token).ConfigureAwait(false);
             if (!centered)
             {
                 if (scope.ServiceProvider.GetRequiredService<RawCaptureIngress>().SiloPressureRelease is { } pressure)
@@ -160,7 +181,9 @@ public sealed partial class SiloStockStoreTests
                 CenteredViewCurrent? current;
                 while ((current = await views.ReadLastLiveAsync(camera, token).ConfigureAwait(false)) is null)
                     await Task.Delay(100, token).ConfigureAwait(false);
-                var view = current.View;
+                var view = color
+                    ? await WaitForRegisteredStackAsync(views, current.View.Base.Definition.Stream, token).ConfigureAwait(false)
+                    : current.View;
                 Assert.IsNotNull(await views.ReadRevisionAsync(view.Base.BaseId, view.Revision.RevisionId, token).ConfigureAwait(false));
                 var exact = await storage.Catalog.ReopenAsync(view.Base.BaseId, view.Revision.RevisionId, token).ConfigureAwait(false);
                 Assert.IsTrue(exact.Reopenable);
@@ -174,6 +197,7 @@ public sealed partial class SiloStockStoreTests
                 if (color)
                 {
                     await StopSiloCaptureWorkersAsync(scope.ServiceProvider, token).ConfigureAwait(false);
+                    await AssertReferenceCalibratedRestoreAsync(scope.ServiceProvider, restore, view, token).ConfigureAwait(false);
                 }
                 else
                 {
@@ -296,6 +320,131 @@ public sealed partial class SiloStockStoreTests
             }) > 0);
         }
         fault.Clear();
+    }
+
+    private static SyntheticCalibrationModelV1 CenteredBayerCalibration() => new() { Gain = 1 };
+
+    private static InMemoryCelestialCatalog CreateBayerRestoreCatalog()
+    {
+        // Registration needs bright, separated centroids across both the fit and verification regions.
+        PixelPoint[] offsets =
+        [
+            new(30, -53), new(62, -18), new(-16, 21), new(-45, -38), new(-16, -19), new(28, 52),
+            new(-60, -22), new(-61, 18), new(-49, 43), new(-22, 45), new(15, -40), new(4, 41), new(41, 11), new(20, 6),
+            new(-70, -49), new(-97, -5), new(-21, -94), new(73, 46), new(54, 74), new(-89, -23), new(36, -86), new(-96, 31),
+            new(13, -98), new(-81, 52), new(-82, 16), new(58, -64), new(68, -41), new(20, 87), new(1, 98)
+        ];
+        const double center = BayerRestoreSize / 2d;
+        var projector = new EquidistantFisheyeProjector(new(center, center, BayerRestoreRadius / (Math.PI / 2), BayerRestoreRadius));
+        return new(offsets.Select((offset, index) =>
+        {
+            var direction = projector.Unproject(new(center + offset.X, center + offset.Y));
+            Assert.IsNotNull(direction);
+            var ofDate = CoordinateTransforms.HorizontalToEquatorial(direction.Value,
+                BayerRestoreSceneUtc, BayerRestoreLatitude, BayerRestoreLongitude);
+            var star = EquatorialPrecession.PrecessToJ2000(ofDate, BayerRestoreSceneUtc);
+            var name = $"restore-field-{index}";
+            return new CelestialCatalogObject(name, name, star.RightAscensionHours, star.DeclinationDegrees,
+                .4 + index * .025, .3 + index % 11 * .05);
+        }));
+    }
+
+    private static async Task<CenteredView> WaitForRegisteredStackAsync(ICenteredViewReadIndex views, CenteredViewStream stream,
+        CancellationToken token)
+    {
+        long after = 0;
+        while (true)
+        {
+            foreach (var change in await views.ReadChangesAsync(stream, after, 16, token).ConfigureAwait(false))
+            {
+                after = change.Order;
+                var view = await views.ReadRevisionAsync(change.BaseId, change.RevisionId, token).ConfigureAwait(false);
+                if (view?.Base.Definition.Kind == CenteredViewKind.Stack) return view;
+            }
+            await Task.Delay(200, token).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task AssertReferenceCalibratedRestoreAsync(IServiceProvider services, ICameraAgentSiloRestore restore,
+        CenteredView view, CancellationToken token)
+    {
+        var definition = view.Base.Definition;
+        Assert.AreEqual(CenteredViewKind.Stack, definition.Kind);
+        Assert.AreEqual(CenteredViewImageSource.RegisteredLinear, definition.Preview.Source);
+        var capture = definition.Reference.Capture.CaptureId;
+        var linear = definition.Reference.Linear;
+        Assert.IsNotNull(linear);
+        var processing = services.GetRequiredService<CaptureProcessingPersistence>();
+        var calibrated = await processing.ReadCenteredViewRetainedProductAsync(capture, linear, token).ConfigureAwait(false);
+        Assert.AreEqual(BuiltInProcessingRecipes.ReferenceCalibration, calibrated.Recipe.Descriptor.Name);
+        var stack = await processing.ReadCenteredViewRetainedProductAsync(capture, definition.Science, token).ConfigureAwait(false);
+        Assert.AreEqual(CenteredRegisteredStackRecipe.RecipeName, stack.Recipe.Descriptor.Name);
+        var stackEvidence = CenteredRegisteredStackEvidence.Read(stack);
+        var contributingInputs = stackEvidence.Plan.Slots.Select(static slot => slot.Exposure).OfType<CenteredStackExposurePin>().ToArray();
+        Assert.IsGreaterThanOrEqualTo(2, contributingInputs.Length);
+
+        var calibration = services.GetRequiredService<SyntheticCalibrationReferenceStore>();
+        var bundle = await calibration.GetOrCreateAsync(definition.Reference.Input.Raw, CenteredBayerCalibration(), token).ConfigureAwait(false);
+        var exposure = await services.GetRequiredService<IExposureProductReader>().ReadLinearAsync(definition.Reference.Input.Key, token)
+            .ConfigureAwait(false);
+        Assert.AreEqual(CalibrationLibraryContractJson.ComputeIdentitySha256(bundle.LibraryBundle),
+            exposure?.Provenance?.CalibrationBundleIdentitySha256);
+        var manifests = bundle.ReferenceManifests.Values;
+        Assert.HasCount(4, manifests);
+        CollectionAssert.AreEquivalent(manifests.Select(static manifest => manifest.Descriptor.Artifact.ArtifactId).ToArray(),
+            calibrated.SourceArtifactIds.Where(id => id != definition.Reference.Input.Raw.Artifact.ArtifactId).ToArray());
+        var expected = manifests.SelectMany(static manifest => new[]
+        {
+            (Id: manifest.Descriptor.Artifact.ArtifactId.ToString("D"), Revision: CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor),
+                Sha256: SiloCenteredViews.LowerHex(manifest.Descriptor.Artifact.ChecksumSha256), Role: "calibration-frame"),
+            (Id: manifest.Descriptor.Artifact.ArtifactId.ToString("D"), Revision: CalibrationArtifactPublisher.SiloEvidenceRevision,
+                Sha256: SiloHash.Sha256(CaptureContractJson.Serialize(manifest)), Role: "calibration-evidence")
+        }).ToArray();
+        var selections = new CameraAgentSiloRestoreSelection[]
+        {
+            new(CaptureId: capture),
+            new(ArtifactId: linear.ArtifactId, RevisionId: linear.IdentitySha256),
+            new(BaseId: view.Base.BaseId, RevisionId: view.Revision.RevisionId)
+        };
+        foreach (var selection in selections)
+        {
+            foreach (var purpose in new[] { CameraAgentSiloRestorePurpose.All, CameraAgentSiloRestorePurpose.Reprocess })
+            {
+                var request = new CameraAgentSiloRestoreRequest(selection with { Purpose = purpose });
+                var plan = await restore.PlanAsync(request, token).ConfigureAwait(false);
+                var allInputs = plan.Objects.SelectMany(static item => item.Inputs).ToArray();
+                var inputs = allInputs.Where(static input => input.Role is "calibration-frame" or "calibration-evidence").ToArray();
+                CollectionAssert.AreEquivalent(expected, inputs.Select(static input => (input.Id, input.Revision, input.Sha256, input.Role)).ToArray(),
+                    $"Required calibration bindings for {request.Selection}.");
+                Assert.IsTrue(inputs.All(static input => input.Required));
+                if (selection.ArtifactId is null)
+                {
+                    foreach (var exposurePin in contributingInputs)
+                    {
+                        Assert.IsTrue(allInputs.Any(input => input.Id == exposurePin.Raw.ArtifactId.ToString("D") && input.Required &&
+                            input.Revision == exposurePin.Raw.DescriptorSha256 && input.Sha256 == SiloCenteredViews.LowerHex(exposurePin.Raw.PayloadSha256)));
+                        Assert.IsTrue(allInputs.Any(input => input.Id == exposurePin.Linear.ArtifactId.ToString("D") && input.Required &&
+                            input.Sha256 == SiloCenteredViews.LowerHex(exposurePin.Linear.PayloadSha256)));
+                        Assert.IsFalse(allInputs.Any(input => input.Id == exposurePin.ValidityMask.ArtifactId.ToString("D")));
+                    }
+                }
+                await AssertRestoreBatchAsync(restore, request, plan, token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task AssertRestoreBatchAsync(ICameraAgentSiloRestore restore, CameraAgentSiloRestoreRequest request,
+        CameraAgentSiloRestorePlan plan, CancellationToken token)
+    {
+        Assert.IsNotEmpty(plan.Objects);
+        Assert.IsTrue(plan.Objects.All(static item => item.State == "transfer-ready"),
+            string.Join(", ", plan.Objects.Where(static item => item.State != "transfer-ready")
+                .SelectMany(static item => item.Inputs.Select(input => $"{input.Id}/{input.Revision}: {item.State}"))) +
+            $" ({request.Selection})");
+        var result = await restore.ExecuteAsync(new(request with { Cursor = plan.Page }, plan.SelectionSha256, plan.AvailabilitySha256), token)
+            .ConfigureAwait(false);
+        Assert.AreEqual("complete", result.State);
+        Assert.IsTrue(result.Objects.All(static item => item.State == "verified"));
     }
 
     private static async Task AssertCenteredVisibilityAsync(IServiceProvider services, CenteredView view, CancellationToken token)
@@ -513,13 +662,14 @@ public sealed partial class SiloStockStoreTests
 
     private static async Task<(string GroupId, string RevisionId)> CaptureUntilInterruptedAsync(string root,
         Dictionary<string, string?> settings, string lifecycleToken, Guid pause, Func<string, string>? configureCamera,
-        InterruptManifestPublication fault,
+        InMemoryCelestialCatalog? catalog, InterruptManifestPublication fault,
         CancellationToken token)
     {
         using var host = new CameraAgentIntegrationFixture { KeepStorageOnDispose = true };
         await host.InitializeAsync(services =>
         {
             RemoveCaptureWorkers(services, stopCamera: false);
+            if (catalog is not null) services.AddSingleton<ICelestialCatalog>(catalog);
             services.AddSingleton<ISiloFaults>(fault);
         }, settings, root, configureCamera).ConfigureAwait(false);
         using var scope = host.CreateCameraAgentScope();
@@ -651,6 +801,34 @@ public sealed partial class SiloStockStoreTests
         var calibration = steps.Single(step => step!["id"]!.GetValue<string>() == "Calibration")!.DeepClone();
         calibration["publication"] = new JsonObject { ["persistence"] = "durable-local" };
         calibration["options"]!["outputVariant"] = "qualified-linear";
+        if (color)
+        {
+            // Leave the real Silo publications time to settle before each centered window closes.
+            const string cadence = "00:00:06";
+            const string exposure = "00:00:00.250";
+            configuration["rig"]!["pipeline"]!["captureInterval"] = cadence;
+            configuration["rig"]!["pipeline"]!["dayExposure"] = exposure;
+            configuration["rig"]!["pipeline"]!["nightExposure"] = exposure;
+            configuration["schedule"]!["setpointProfiles"]![0]!["captureInterval"] = cadence;
+            configuration["schedule"]!["setpointProfiles"]![0]!["exposure"] = exposure;
+            var sensor = configuration["rig"]!["sensor"]!;
+            sensor["widthPixels"] = BayerRestoreSize;
+            sensor["heightPixels"] = BayerRestoreSize;
+            sensor["strideBytes"] = BayerRestoreSize * sizeof(ushort);
+            var optics = configuration["rig"]!["optics"]!;
+            optics["principalPointX"] = BayerRestoreSize / 2d;
+            optics["principalPointY"] = BayerRestoreSize / 2d;
+            optics["imageCircleRadiusPixels"] = BayerRestoreRadius;
+            var model = JsonSerializer.SerializeToNode(CenteredBayerCalibration(), SiloJson.Options)!;
+            calibration["options"]!["strategy"] = "SyntheticReferences";
+            calibration["options"]!["syntheticCalibration"] = model;
+            moduleOptions["asi178Sensor"]!["enabled"] = false;
+            moduleOptions["syntheticCalibration"] = model.DeepClone();
+            moduleOptions["fixedSceneUtc"] = JsonSerializer.SerializeToNode(BayerRestoreSceneUtc);
+            moduleOptions["illuminationMode"] = "ControlledNight";
+            moduleOptions["magnitudeZeroElectronsPerSecond"] = 14000;
+            moduleOptions["maximumResults"] = 64;
+        }
         var scene = steps.Single(step => step!["id"]!.GetValue<string>() == "ProjectedScene")!.DeepClone();
         scene["publication"] = new JsonObject { ["persistence"] = "durable-local" };
         var storage = steps.Single(step => step!["id"]!.GetValue<string>() == "LocalStorage")!.DeepClone();
@@ -672,7 +850,7 @@ public sealed partial class SiloStockStoreTests
               "publication": { "persistence": "durable-local" }
             }
             """);
-        pipeline["steps"] = new JsonArray(calibration, scene, storage, cloud, satellite);
+        pipeline["steps"] = color ? new JsonArray(calibration, scene, storage) : new JsonArray(calibration, scene, storage, cloud, satellite);
         return configuration.ToJsonString();
     }
 

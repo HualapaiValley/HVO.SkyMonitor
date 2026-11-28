@@ -128,11 +128,9 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
             return new(SiloDisposition.Unverified);
         if (role.Sha256 != input.Sha256 || role.Length != file.Bytes)
             return new(SiloDisposition.Conflict);
-        var transfer = await PreviewAsync(new(input, role, null), null, fenced(), cancellationToken).ConfigureAwait(false);
-        var candidates = archiveOnly
-            ? transfer.Candidates.Where(candidate => candidate.Store != stores.Local).ToArray() : transfer.Candidates;
-        if (candidates.Count == 0) return new(archiveOnly && transfer.Candidates.Count > 0 ? SiloDisposition.Missing : transfer.Preview.State);
-        var (result, _) = await FetchAsync([input], file.Bytes, candidates, cancellationToken).ConfigureAwait(false);
+        var transfer = await PreviewAsync(new(input, role, null), null, fenced(), cancellationToken, archiveOnly).ConfigureAwait(false);
+        if (transfer.Candidates.Count == 0) return new(transfer.Preview.State);
+        var (result, _) = await FetchAsync([input], file.Bytes, transfer.Candidates, cancellationToken).ConfigureAwait(false);
         return new(result.State, result.Content);
     }
 
@@ -204,7 +202,7 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
     }
 
     private async ValueTask<Transfer> PreviewAsync(SiloRestoreInput item,
-        PageObservations? observations, SiloExactLocator? blocked, CancellationToken cancellationToken)
+        PageObservations? observations, SiloExactLocator? blocked, CancellationToken cancellationToken, bool archiveOnly = false)
     {
         var role = item.Role;
         if (item.Refusal is { } refused) return new(new([item.Input], role?.Length, refused, null), []);
@@ -219,7 +217,10 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
         var unavailable = false;
         var damaged = false;
         var physicallyAbsent = false;
-        foreach (var copy in role.Locators.OrderBy(copy => copy.Locator.StoreId == stores.Local.Descriptor.StoreId ? 0 : 1))
+        var local = stores.Local.Descriptor;
+        bool IsLocal(SiloLocatorStatus copy) => copy.Locator.StoreId == local.StoreId && copy.Locator.Bucket == local.Bucket;
+        var copies = archiveOnly ? role.Locators.Where(copy => !IsLocal(copy)).ToArray() : role.Locators;
+        foreach (var copy in copies.OrderBy(copy => IsLocal(copy) ? 0 : 1))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!copy.Eligible || copy.CopyState != "active") continue;
@@ -259,7 +260,8 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
             expired is not null && !physicallyAbsent ? SiloDisposition.PolicyExpired : role.Disposition is SiloDisposition.Available
                 ? SiloDisposition.Missing : role.Disposition;
         if (candidates.Count == 0 && !unavailable && delayed is null && !damaged &&
-            (physicallyAbsent || expired is null && role.Locators.Count > 0 && role.Locators.All(static copy => copy.CopyState is "missing" or "evicted")))
+            (physicallyAbsent || expired is null && (archiveOnly || copies.Count > 0) &&
+             copies.All(static copy => copy.CopyState is "missing" or "evicted")))
             state = SiloDisposition.Missing;
         return new(new([item.Input], role.Length, state, candidates.FirstOrDefault()?.Version ?? delayed ?? expired ?? expected), candidates);
     }
@@ -283,7 +285,7 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
     private async ValueTask<(SiloCachedObject Object, CameraAgentSiloRestoreVersion? Version)> FetchAsync(
         IReadOnlyList<CameraAgentSiloRestoreInput> inputs, long length, IReadOnlyList<Candidate> candidates, CancellationToken cancellationToken)
     {
-        SiloCachedObject? failure = null;
+        var failure = SiloDisposition.Missing;
         foreach (var candidate in candidates)
         {
             if (candidate.Store is SiloArchiveCatalogReader archive)
@@ -291,7 +293,7 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
                 var current = await ReadMetadataAsync(archive, candidate.Locator, cancellationToken).ConfigureAwait(false);
                 if (current.Expired || current.Unavailable || current.Length != length)
                 {
-                    failure ??= new(current.Expired ? SiloDisposition.PolicyExpired : current.Unavailable
+                    failure = PreferFailure(failure, current.Expired ? SiloDisposition.PolicyExpired : current.Unavailable
                         ? SiloDisposition.TemporarilyUnavailable : current.Length is null ? SiloDisposition.Missing : IntegrityFailed);
                     continue;
                 }
@@ -300,11 +302,24 @@ internal sealed class SiloRestore(SiloCatalogIndex index, SiloStoreSet stores, S
                 token => RemainsEligibleAsync(inputs, candidate.Locator, token), cancellationToken).ConfigureAwait(false);
             if (fetched.State == SiloDisposition.Verified)
                 return (fetched, candidate.Version);
-            failure = failure?.State == SiloDisposition.TemporarilyUnavailable ? failure : fetched;
-            if (fetched.State is "space-unavailable" or "cache-limit" or "cache-unavailable") break;
+            if (fetched.State is "space-unavailable" or "cache-limit" or "cache-unavailable")
+                return (fetched, null);
+            failure = PreferFailure(failure, fetched.State);
         }
-        return (failure ?? new(SiloDisposition.Missing), null);
+        return (new(failure), null);
     }
+
+    private static string PreferFailure(string current, string observed) =>
+        FailurePriority(observed) > FailurePriority(current) ? observed : current;
+
+    private static int FailurePriority(string state) => state switch
+    {
+        SiloDisposition.TemporarilyUnavailable => 4,
+        IntegrityFailed or AvailabilityChanged => 3,
+        SiloDisposition.PolicyExpired => 2,
+        SiloDisposition.Missing => 0,
+        _ => 1
+    };
 
     private async ValueTask<bool> RemainsEligibleAsync(IReadOnlyList<CameraAgentSiloRestoreInput> inputs,
         SiloExactLocator locator, CancellationToken cancellationToken)

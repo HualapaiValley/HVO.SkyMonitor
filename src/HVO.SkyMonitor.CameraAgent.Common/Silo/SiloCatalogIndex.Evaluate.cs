@@ -661,12 +661,12 @@ internal sealed partial class SiloCatalogIndex
         try
         {
             using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            string state, manifestSha;
+            string state, manifestSha, groupKind;
             bool requiresMembers;
             string? outcome, stream, reference, json;
             var unknown = await UnknownIntervalAsync(connection, null, cancellationToken).ConfigureAwait(false);
             using (var command = CreateCommand(connection, null, """
-                SELECT state, outcome, manifest_sha256, stream_id, reference_capture_id, manifest_json, requires_members FROM publications
+                SELECT state, outcome, manifest_sha256, stream_id, reference_capture_id, manifest_json, requires_members, group_kind FROM publications
                 WHERE group_id = $group AND revision_id = $revision;
                 """, ("$group", groupId), ("$revision", revisionId)))
             using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
@@ -678,7 +678,10 @@ internal sealed partial class SiloCatalogIndex
                 (state, outcome, manifestSha, stream, reference, json) = (reader.GetString(0), NullableString(reader, 1), reader.GetString(2),
                     NullableString(reader, 3), NullableString(reader, 4), NullableString(reader, 5));
                 requiresMembers = reader.GetBoolean(6);
+                groupKind = reader.GetString(7);
             }
+            if (link is not null && groupKind != "centered-view")
+                return new(groupId, revisionId, true, false, LinkMismatch, [], null);
             if (link is not null && json is null &&
                 await ReadUnprojectedViewAsync(connection, stores, groupId, revisionId, manifestSha, cancellationToken)
                     .ConfigureAwait(false) is { } unprojected)

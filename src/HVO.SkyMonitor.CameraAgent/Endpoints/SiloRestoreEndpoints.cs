@@ -20,6 +20,7 @@ internal static class SiloRestoreEndpoints
                 var restored = await restore.OpenAsync(file, cancellationToken).ConfigureAwait(false);
                 if (restored.Content is { } content)
                 {
+                    context.Response.RegisterForDispose(content);
                     context.Response.Headers["X-HVO-Content-Sha256"] = file.Input.Sha256;
                     return Results.Stream(content, "application/octet-stream");
                 }

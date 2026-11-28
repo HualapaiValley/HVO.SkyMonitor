@@ -2,6 +2,7 @@ using FluentAssertions;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using static HVO.SkyMonitor.CameraAgent.Common.Silo.SiloSqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
@@ -180,6 +181,81 @@ public sealed class SiloRestoreTests
         Assert.AreEqual(member.Length, delayed.Bytes);
         Assert.AreEqual("incomplete", (await restore.ExecuteAsync(Batch(request, plan), token).ConfigureAwait(false)).State);
     }
+
+    [TestMethod]
+    [DataRow(false, "unavailable", "temporarily-unavailable")]
+    [DataRow(true, "absent", "integrity-failed")]
+    [DataRow(false, "expired", "policy-expired")]
+    public async Task TransferReportsTheMostInformativeLocalAndArchiveFailure(bool damageLocal, string archiveFailure, string expected)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var capture = Draft(silo, 1, SiloHarness.Start);
+        await silo.PublishAsync(capture).ConfigureAwait(false);
+        var member = capture.Members[0];
+        var local = silo.MemberLocator(capture.GroupId, member.ArtifactId);
+        var fixture = await SiloArchiveFixture.StartAsync(silo.Binding.BindingId, token).ConfigureAwait(false);
+        await using var fixtureLease = fixture.ConfigureAwait(false);
+        using var archive = SiloArchiveStore.Create(fixture.Settings, silo.Clock);
+        var archived = new SiloExactLocator(archive.Marker.StoreId, archive.Marker.Bucket, local.Key, local.VersionId);
+        await RecordCopyAsync(silo, capture, archived, SiloStoreClass.Archive, SiloRetrieval.Online).ConfigureAwait(false);
+        using var cache = Cache(silo);
+        using var restore = new SiloRestore(silo.Index, new(silo.Local, new SiloArchiveCatalogReader(archive)), cache,
+            new FixedObservingDayCalendarProvider(ObservingDayCalendar.Utc), static () => true, static () => null);
+        var request = new CameraAgentSiloRestoreRequest(new(ArtifactId: Guid.Parse(member.ArtifactId), RevisionId: member.ArtifactRevision));
+        var plan = await restore.PlanAsync(request, token).ConfigureAwait(false);
+        Assert.IsTrue(plan.Objects.All(static item => item.State == "transfer-ready"));
+
+        if (damageLocal)
+            silo.Local.ReadContentOverride = locator => locator == local ? new MemoryStream(new byte[member.Length]) : null;
+        else
+            silo.Local.MissOnRead = key => key == local.Key;
+        if (archiveFailure == "unavailable")
+            fixture.UnavailableKey = archived.Key;
+        if (archiveFailure == "expired")
+            fixture.WriteExpiry(archived, silo.Clock.GetUtcNow());
+
+        var input = plan.Objects.SelectMany(static item => item.Inputs).Single(input => input.Id == member.ArtifactId);
+        var opened = await restore.OpenAsync(new(input, member.Length), token).ConfigureAwait(false);
+        using var content = opened.Content;
+        Assert.AreEqual(expected, opened.State);
+        Assert.IsNull(content);
+        var result = await restore.ExecuteAsync(Batch(request, plan), token).ConfigureAwait(false);
+        Assert.AreEqual("incomplete", result.State);
+        Assert.AreEqual(expected, result.Objects.Single(item => item.Inputs.Contains(input)).State);
+    }
+
+    [TestMethod]
+    [DataRow(true, "retrieval-required")]
+    [DataRow(false, "temporarily-unavailable")]
+    public async Task ArchiveOnlyReportsTheArchiveRouteEvenWhenTheLocalCopyIsHealthy(bool delayed, string expected)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var capture = Draft(silo, 1, SiloHarness.Start);
+        await silo.PublishAsync(capture).ConfigureAwait(false);
+        var member = capture.Members[0];
+        var local = silo.MemberLocator(capture.GroupId, member.ArtifactId);
+        var archived = new SiloExactLocator("unconfigured-store", "archive-bucket", local.Key, "archived-version");
+        await RecordCopyAsync(silo, capture, archived, delayed ? SiloStoreClass.Cold : SiloStoreClass.Archive,
+            delayed ? SiloRetrieval.RestoreRequired : SiloRetrieval.Online).ConfigureAwait(false);
+        using var cache = Cache(silo);
+        using var restore = Restore(silo, cache);
+
+        var served = silo.Local.BytesServed(local.Key);
+        var file = new CameraAgentSiloRestoreFile(new("member", member.ArtifactId, member.ArtifactRevision, member.Sha256, member.Role, true),
+            member.Length);
+        var opened = await restore.OpenAsync(file, archiveOnly: true, token).ConfigureAwait(false);
+        using var content = opened.Content;
+        Assert.AreEqual(expected, opened.State);
+        Assert.IsNull(content);
+        Assert.AreEqual(served, silo.Local.BytesServed(local.Key));
+    }
+
+    private static Task<SiloCommittedSegment> RecordCopyAsync(SiloHarness silo, SiloGroupDraft capture, SiloExactLocator locator,
+        SiloStoreClass storeClass, SiloRetrieval retrieval) =>
+        silo.AppendAsync(new SiloCopyRecord(SiloHarness.Identity(silo.PublishRecord(capture.GroupId), capture.Members[0].ArtifactId),
+            locator, storeClass, retrieval, "fixture", silo.Clock.GetUtcNow(), SiloFormats.ExactGetSha256));
 
     [TestMethod]
     public async Task FullCadenceWeekSelectsThirtyThousandTwoHundredFortyCapturesInBoundedPages()

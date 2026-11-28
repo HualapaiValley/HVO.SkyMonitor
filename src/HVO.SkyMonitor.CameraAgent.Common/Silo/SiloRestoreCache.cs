@@ -103,12 +103,14 @@ internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, Tim
             if (stream is not null)
             {
                 using var owner = new PendingRead(stream);
-                using var reuseSpace = budget.TryReserve(SiloSpacePurpose.Restore, 0);
-                if (reuseSpace is null) return new("space-unavailable");
-                if (clock.GetUtcNow() - entry.CreatedUtc < maximumAge &&
-                    await RevalidateAsync(lease, remainsEligible, token).ConfigureAwait(false))
+                if (!await RevalidateAsync(lease, remainsEligible, token).ConfigureAwait(false))
+                    return new("availability-changed");
+                if (clock.GetUtcNow() - entry.CreatedUtc < maximumAge || IsPinned(name))
+                {
+                    using var reuseSpace = budget.TryReserve(SiloSpacePurpose.Restore, 0);
+                    if (reuseSpace is null) return new("space-unavailable");
                     return new(SiloDisposition.Verified, Pin(name, owner.Take()), Reused: true);
-                return new("availability-changed");
+                }
             }
             if (!Remove(directory, name)) return new("cache-in-use");
         }
@@ -116,29 +118,40 @@ internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, Tim
         if (!Trim(directory, length, 1, token)) return new("cache-limit");
         const long blockSize = 4096;
         var physical = length >= long.MaxValue - blockSize ? long.MaxValue : (length / blockSize + 1) * blockSize;
-        using var space = budget.TryReserve(SiloSpacePurpose.Restore, physical);
-        if (space is null) return new("space-unavailable");
-        if (!await RevalidateAsync(lease, remainsEligible, token).ConfigureAwait(false))
-            return new("availability-changed");
-
         var temporary = root.Resolve(Path.Combine(DirectoryName, name + "." + Guid.NewGuid().ToString("N") + ".tmp"));
         try
         {
-            var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            await using (output.ConfigureAwait(false))
+            using (var space = budget.TryReserve(SiloSpacePurpose.Restore, physical))
             {
-                var proof = await SiloVerifier.CopyVerifiedAsync(store, locator, length, sha, clock, output, token).ConfigureAwait(false);
-                if (proof.Status != SiloProbeStatus.Verified)
-                    return new(proof.Status switch
-                    {
-                        SiloProbeStatus.Absent => SiloDisposition.Missing,
-                        SiloProbeStatus.Damaged => "integrity-failed",
-                        _ => SiloDisposition.TemporarilyUnavailable
-                    });
-                await output.FlushAsync(token).ConfigureAwait(false);
-                DurableSync.File(output.SafeFileHandle, temporary);
+                if (space is null) return new("space-unavailable");
+                if (!await RevalidateAsync(lease, remainsEligible, token).ConfigureAwait(false))
+                    return new("availability-changed");
+
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    BufferSize = 64 * 1024,
+                    Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+                };
+                if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                var output = new FileStream(temporary, options);
+                await using (output.ConfigureAwait(false))
+                {
+                    var proof = await SiloVerifier.CopyVerifiedAsync(store, locator, length, sha, clock, output, token).ConfigureAwait(false);
+                    if (proof.Status != SiloProbeStatus.Verified)
+                        return new(proof.Status switch
+                        {
+                            SiloProbeStatus.Absent => SiloDisposition.Missing,
+                            SiloProbeStatus.Damaged => "integrity-failed",
+                            _ => SiloDisposition.TemporarilyUnavailable
+                        });
+                    await output.FlushAsync(token).ConfigureAwait(false);
+                    DurableSync.File(output.SafeFileHandle, temporary);
+                }
             }
+            // The synced file is now reflected in physical headroom.
             using var recheck = budget.TryReserve(SiloSpacePurpose.Restore, 0);
             if (recheck is null) return new("space-unavailable");
             if (!await RevalidateAsync(lease, remainsEligible, token).ConfigureAwait(false))
@@ -296,6 +309,11 @@ internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, Tim
             _entries.Remove(name);
             return true;
         }
+    }
+
+    private bool IsPinned(string name)
+    {
+        lock (_readers) return _readers.ContainsKey(name);
     }
 
     private void Add(string name, long length, DateTimeOffset created)

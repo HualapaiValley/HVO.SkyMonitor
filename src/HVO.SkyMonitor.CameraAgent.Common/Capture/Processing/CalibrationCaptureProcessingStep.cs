@@ -92,7 +92,11 @@ internal sealed class CalibrationCaptureProcessingStep(
                         cancellationToken).ConfigureAwait(false);
                     var inputs = new List<ProcessingArtifact> { input };
                     if (context.RawCapture?.Manifest.CenteredExposure is not null)
+                    {
+                        context.RecordCanonicalInput("centered-calibration-bundle", "calibration-library-bundle-v1",
+                            CalibrationLibraryContractJson.ComputeIdentitySha256(bundle.LibraryBundle));
                         context.RecordCenteredCalibrationMasters(bundle.Profile, bundle.References);
+                    }
                     inputs.AddRange(CalibrationReferenceKinds.All.Select(kind => bundle.References[kind]));
                     outcome = await adapter.ExecuteAsync(context, new ProcessingExecutionRequest(
                         BuiltInProcessingRecipes.ReferenceCalibration,

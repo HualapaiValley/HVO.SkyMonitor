@@ -20,7 +20,7 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     internal static string RawReference(Guid id, string extension) => $"silo/raw/{id:N}{extension}";
 
     public async ValueTask PublishProcessingAsync(string groupId, ReconstructionDescriptor raw, IReadOnlyList<SiloArtifactInput> outputs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SiloManifestDependency[]? sourceBindings = null)
     {
         if (outputs.Count == 0) return;
         if (!storage.BindingVerified)
@@ -60,8 +60,14 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
 
         async ValueTask<IReadOnlyList<SiloManifestDependency>> BindComputeSourcesAsync()
         {
-            var external = sources.Where(id => !outputIds.Contains(id) && (raw.Artifact.Role != FrameArtifactRole.Raw || id != rawId)).ToArray();
-            var bound = (await storage.Index.ReadComputeBindingsAsync(external, cancellationToken).ConfigureAwait(false)).ToList();
+            var external = sources.Where(id => !outputIds.Contains(id) && (raw.Artifact.Role != FrameArtifactRole.Raw || id != rawId))
+                .ToHashSet(StringComparer.Ordinal);
+            var bound = new List<SiloManifestDependency>();
+            foreach (var binding in sourceBindings ?? [])
+            {
+                if (external.Remove(binding.ArtifactId)) bound.Add(binding);
+            }
+            bound.AddRange(await storage.Index.ReadComputeBindingsAsync([.. external], cancellationToken).ConfigureAwait(false));
             if (raw.Artifact.Role == FrameArtifactRole.Raw)
                 bound.Add(new(rawId, CaptureContractJson.ComputeDescriptorSha256(raw),
                     SiloCenteredViews.LowerHex(raw.Artifact.ChecksumSha256), SiloDependencyKind.Compute, true));

@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using Microsoft.Data.Sqlite;
 using static HVO.SkyMonitor.CameraAgent.Common.Silo.SiloSqlite;
 
@@ -22,10 +23,10 @@ internal sealed partial class SiloCatalogIndex
             SELECT DISTINCT m.artifact_id, m.artifact_revision, m.sha256
             FROM json_each($sources) requested JOIN publication_members m ON m.artifact_id = requested.value
             JOIN publications p USING(group_id, revision_id)
-            WHERE p.state = 'visible' AND m.artifact_revision NOT IN ($rawSidecar, $productSidecar)
+            WHERE p.state = 'visible' AND m.artifact_revision NOT IN ($rawSidecar, $productSidecar, $calibrationSidecar)
             ORDER BY m.artifact_id, m.artifact_revision, m.sha256;
             """, ("$sources", System.Text.Json.JsonSerializer.Serialize(sources)), ("$rawSidecar", SiloArtifactStorage.RawEvidenceRevision),
-            ("$productSidecar", SiloArtifactStorage.ProductEvidenceRevision));
+            ("$productSidecar", SiloArtifactStorage.ProductEvidenceRevision), ("$calibrationSidecar", CalibrationArtifactPublisher.SiloEvidenceRevision));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var found = new List<SiloManifestDependency>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -66,9 +67,9 @@ internal sealed partial class SiloCatalogIndex
         var state = SiloDisposition.Available;
         foreach (var row in rows.Take(request.PageSize))
         {
+            if (!await closure.AddRootAsync(row).ConfigureAwait(false)) continue;
             publications.Add(new(row.Group, row.Revision, row.Kind, row.Outcome ?? (row.State == "visible" ?
                 SiloDisposition.Available : SiloDisposition.Pending)));
-            await closure.AddRootAsync(row).ConfigureAwait(false);
             if (row.State != "visible")
                 state = row.Outcome ?? SiloDisposition.Pending;
         }
@@ -134,10 +135,10 @@ internal sealed partial class SiloCatalogIndex
                 { CaptureId: not null } => """
                     (p.group_id = $raw OR p.reference_capture_id = $capture OR (p.group_kind IN ('processing-products', 'centered-archive')
                      AND (json_extract(p.manifest_json, '$.provenance.capture.captureId') = $capture
-                       OR (p.group_id, p.revision_id) IN (
+                       OR (json_extract(p.manifest_json, '$.provenance.capture.captureId') IS NULL AND (p.group_id, p.revision_id) IN (
                          SELECT d.group_id, d.revision_id FROM publication_members m
                          JOIN dependencies d USING (artifact_id, artifact_revision, sha256)
-                         WHERE m.group_id = $raw AND m.role = 'raw'))))
+                         WHERE m.group_id = $raw AND m.role = 'raw')))))
                     """,
                 { ArtifactId: not null } => """
                     (p.group_id, p.revision_id) IN (SELECT group_id, revision_id FROM publication_members
@@ -179,17 +180,30 @@ internal sealed partial class SiloCatalogIndex
                 ("$first", firstDay), ("$last", lastDay)).ConfigureAwait(false) == 1;
         }
 
-        public async ValueTask AddRootAsync(RestoreGroup row)
+        public async ValueTask<bool> AddRootAsync(RestoreGroup row)
         {
-            await AddAsync(new(SiloIdentityKind.Manifest, row.Group, row.Revision), row.Sha, "manifest", true).ConfigureAwait(false);
-            if (Bounded || await ReadManifestAsync(row).ConfigureAwait(false) is not { } manifest) return;
+            var manifest = await ReadManifestAsync(row).ConfigureAwait(false);
+            if (Bounded) return false;
+            if (manifest is null && _roles.Count > 0) return row.State != "visible";
+
             var artifact = selection.ArtifactId?.ToString("D");
-            var members = manifest.Members.Where(m => (artifact is null || m.ArtifactId == artifact) &&
-                (_roles.Count == 0 || _roles.Contains(m.Role) || artifact is not null && IsSidecar(m)));
-            var selected = members.ToArray();
-            foreach (var member in selected)
-                await AddMemberAsync(member, member.Required || artifact is not null || _roles.Count > 0).ConfigureAwait(false);
-            await AddChildrenAsync(manifest, selected, 0).ConfigureAwait(false);
+            var members = manifest?.Members.Where(m => artifact is null || m.ArtifactId == artifact).ToArray() ?? [];
+            if (_roles.Count > 0)
+            {
+                var matchedArtifacts = members.Where(m => _roles.Contains(m.Role)).Select(static m => m.ArtifactId)
+                    .ToHashSet(StringComparer.Ordinal);
+                if (matchedArtifacts.Count == 0) return false;
+                members = members.Where(m => _roles.Contains(m.Role) || IsSidecar(m) && matchedArtifacts.Contains(m.ArtifactId)).ToArray();
+            }
+
+            await AddAsync(new(SiloIdentityKind.Manifest, row.Group, row.Revision), row.Sha, "manifest", true).ConfigureAwait(false);
+            if (manifest is not null && !Bounded)
+            {
+                foreach (var member in members)
+                    await AddMemberAsync(member, member.Required || artifact is not null || _roles.Count > 0).ConfigureAwait(false);
+                await AddChildrenAsync(manifest, members, 0).ConfigureAwait(false);
+            }
+            return true;
         }
 
         private bool Include(SiloManifestDependency dependency) => selection.Purpose switch
@@ -227,7 +241,7 @@ internal sealed partial class SiloCatalogIndex
         }
 
         private static bool IsSidecar(SiloManifestMember member) => member.ArtifactRevision is
-            SiloArtifactStorage.RawEvidenceRevision or SiloArtifactStorage.ProductEvidenceRevision;
+            SiloArtifactStorage.RawEvidenceRevision or SiloArtifactStorage.ProductEvidenceRevision or CalibrationArtifactPublisher.SiloEvidenceRevision;
 
         private async ValueTask AddChildrenAsync(SiloGroupManifest manifest, IReadOnlyList<SiloManifestMember> selected, int depth)
         {

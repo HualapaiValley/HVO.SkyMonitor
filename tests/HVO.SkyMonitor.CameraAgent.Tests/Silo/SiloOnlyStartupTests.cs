@@ -50,6 +50,15 @@ public sealed class SiloOnlyStartupTests
     }
 
     [TestMethod]
+    public void RestoreCacheAgeAtTheConfigurationIntegerLimitFitsInTimeSpan()
+    {
+        var configuration = TestBinding();
+        configuration["CameraAgent:Silo:RestoreCacheMaximumAgeMinutes"] = int.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var settings = SiloInstalledSettings.ReadHostConfiguration(configuration);
+        Assert.AreEqual(int.MaxValue * TimeSpan.TicksPerMinute, settings.RestoreCacheMaximumAge.Ticks);
+    }
+
+    [TestMethod]
     [DataRow("storageRoot")]
     [DataRow("retentionDays")]
     [DataRow("queueForUpload")]
