@@ -745,14 +745,18 @@ internal sealed partial class CaptureProcessingPersistence(
     }
 
     private async ValueTask PersistSiloOutputsAsync(ReconstructionDescriptor raw, List<DurableProcessingOutput> outputs,
-        IReadOnlyList<ProcessingProduct> products, string nodeId, Guid? executionId, CancellationToken cancellationToken)
+        IReadOnlyList<ProcessingProduct> products, string nodeId, Guid? executionId, CancellationToken cancellationToken,
+        HashSet<Guid>? generatedInputs = null, SiloManifestDependency[]? sourceBindings = null)
     {
         if (outputs.Count == 0) return;
         var identity = SiloOutputGroupId(raw, nodeId, executionId, outputs.Select(static output => output.ArtifactId));
         var inputs = outputs.Select((output, index) => new SiloArtifactInput(output.ArtifactId, output.Artifact.Role.ToString(),
             output.Artifact.MediaType, output.Artifact.ChecksumSha256, products[index].Payload, output.EvidenceJson,
-            output.ContentIdentitySha256, output.OutputIdentitySha256, nodeId, output.RecipeIdentitySha256, output.Artifact.Variant)).ToArray();
-        await Silo.PublishProcessingAsync(identity, raw, inputs, cancellationToken).ConfigureAwait(false);
+            output.ContentIdentitySha256, output.OutputIdentitySha256, nodeId, output.RecipeIdentitySha256,
+            output.Artifact.Variant,
+            generatedInputs is null ? products[index].SourceArtifactIds :
+                products[index].SourceArtifactIds.Where(id => !generatedInputs.Contains(id)).ToArray())).ToArray();
+        await Silo.PublishProcessingAsync(identity, raw, inputs, cancellationToken, sourceBindings).ConfigureAwait(false);
     }
 
     private static string SiloOutputGroupId(ReconstructionDescriptor raw, string nodeId, Guid? executionId,

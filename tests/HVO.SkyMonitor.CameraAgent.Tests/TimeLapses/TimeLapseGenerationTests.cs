@@ -118,6 +118,79 @@ public sealed class TimeLapseGenerationTests
 
     [TestMethod]
     [TestCategory("Unit")]
+    public async Task FrozenInputReopensThroughVerifiedCacheAndNamesTheExactUnavailableSource()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-restore");
+        try
+        {
+            using var provider = Provider(root, missingEncoder: true);
+            var (occurrence, _) = await CaptureAsync(provider);
+            var options = provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value;
+            var store = provider.GetRequiredService<SqliteTimeLapseStore>();
+            using var lease = await store.AcquireWorkerAsync(CancellationToken.None);
+            await store.EnqueueAsync(occurrence, options.TimeLapses.Freeze(Configuration()), [], CancellationToken.None);
+            var job = await store.ClaimAsync(CancellationToken.None);
+            Assert.IsNotNull(job);
+            var reader = provider.GetRequiredService<TimeLapseSourceReader>();
+            var plan = await reader.FreezeAsync(job, CancellationToken.None);
+            var raw = plan.Sources[0];
+            var revision = CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor);
+            var objects = provider.GetRequiredService<SiloTestStore>();
+            var locator = await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, raw.Descriptor.Artifact.ArtifactId,
+                revision, CancellationToken.None);
+            var bulkInput = plan.Sources[1].Descriptor;
+            var bulkLocator = await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, bulkInput.Artifact.ArtifactId,
+                CaptureContractJson.ComputeDescriptorSha256(bulkInput), CancellationToken.None);
+            using var bulkPayload = await objects.OpenVersionAsync(bulkLocator.Key, bulkLocator.VersionId, CancellationToken.None);
+            using var buffer = new MemoryStream();
+            await bulkPayload.Content!.CopyToAsync(buffer, CancellationToken.None);
+            var bulkBytes = buffer.ToArray();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            objects.ReadContentOverride = candidate => candidate == bulkLocator ? new GatedRestoreStream(bulkBytes, entered, resume) : null;
+            var restore = provider.GetRequiredService<ICameraAgentSiloRestore>();
+            var request = new CameraAgentSiloRestoreRequest(new(ArtifactId: bulkInput.Artifact.ArtifactId));
+            var preview = await restore.PlanAsync(request, deadline.Token);
+            var bulk = restore.ExecuteAsync(new(request with { Cursor = preview.Page }, preview.SelectionSha256, preview.AvailabilitySha256),
+                deadline.Token).AsTask();
+            await entered.Task.WaitAsync(deadline.Token);
+            var timeLapse = reader.RestoreAsync(raw, deadline.Token).AsTask();
+            Assert.IsFalse(timeLapse.IsCompleted, "The existing time-lapse input read shares the active restore transfer gate.");
+            resume.SetResult();
+            var restored = await timeLapse;
+            Assert.AreEqual("complete", (await bulk).State);
+            objects.ReadContentOverride = null;
+            Assert.AreEqual(raw.Descriptor.Artifact.ChecksumSha256, ProcessingIdentity.ComputePayloadSha256(restored.Payload));
+            var read = objects.BytesServed(locator.Key);
+            var reused = await reader.RestoreAsync(raw, CancellationToken.None);
+            CollectionAssert.AreEqual(restored.Payload.ToArray(), reused.Payload.ToArray());
+            Assert.AreEqual(read, objects.BytesServed(locator.Key));
+
+            var missing = plan.Sources[2];
+            var missingId = missing.Descriptor.Artifact.ArtifactId;
+            var missingRevision = CaptureContractJson.ComputeDescriptorSha256(missing.Descriptor);
+            objects.Delete(await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, missingId, missingRevision, CancellationToken.None));
+            var refused = await Assert.ThrowsExactlyAsync<TimeLapseInputUnavailableException>(() =>
+                reader.RestoreAsync(missing, CancellationToken.None).AsTask());
+            Assert.AreEqual($"timelapse.input-unavailable:{missingId:N}/{missingRevision}/missing", refused.ReasonCode);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private sealed class GatedRestoreStream(byte[] bytes, TaskCompletionSource entered, TaskCompletionSource resume)
+        : MemoryStream(bytes, writable: false)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            entered.TrySetResult();
+            await resume.Task.WaitAsync(cancellationToken);
+            return await base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
     public async Task AllQualityExcludedSourcesRemainExplicitEvenWhenEncoderAndQuotaAreUnavailable()
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-quality-empty");

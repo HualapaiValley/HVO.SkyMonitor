@@ -264,6 +264,19 @@ internal static class SiloJson
                 throw new ArgumentException("A manifest names each dependency once per kind.", nameof(manifest));
             }
         }
+        if (manifest.Provenance.ComputeInputs is { } computeInputs)
+        {
+            RequireElements(computeInputs, nameof(manifest.Provenance.ComputeInputs));
+            var mapped = new HashSet<(string, string)>();
+            foreach (var input in computeInputs)
+            {
+                if (!members.Contains((input.ArtifactId, input.ArtifactRevision)) || !mapped.Add((input.ArtifactId, input.ArtifactRevision)))
+                    throw new ArgumentException("Compute inputs must name a member exactly once.", nameof(manifest));
+                RequireElements(input.SourceArtifactIds, nameof(input.SourceArtifactIds));
+                foreach (var source in input.SourceArtifactIds)
+                    SiloText.RequireText(source, nameof(input.SourceArtifactIds), 256);
+            }
+        }
         ArgumentNullException.ThrowIfNull(manifest.Provenance.RecipeInputIdentities);
         var isView = string.Equals(manifest.GroupKind, CenteredViewGroupKind, StringComparison.Ordinal);
         if (isView != manifest.View is not null)

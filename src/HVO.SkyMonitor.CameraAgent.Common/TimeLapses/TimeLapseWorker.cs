@@ -48,7 +48,7 @@ internal sealed partial class TimeLapseWorker(IOptions<CameraAgentHostOptions> o
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
-            var reason = exception is TimeLapseInputUnavailableException input ? $"timelapse.input-unavailable:{input.ArtifactId:N}"
+            var reason = exception is TimeLapseInputUnavailableException input ? input.ReasonCode
                 : exception is TimeLapseEncodingException media ? media.ReasonCode
                 : exception is OperationCanceledException ? "timelapse.timeout" : "timelapse.generation-failed";
             var unavailable = exception is TimeLapseInputUnavailableException || reason.StartsWith("timelapse.encoder-", StringComparison.Ordinal);
@@ -67,8 +67,9 @@ internal sealed partial class TimeLapseWorker(IOptions<CameraAgentHostOptions> o
 
 [SuppressMessage("Design", "CA1032:Implement standard exception constructors",
     Justification = "The job records the exact unavailable artifact from every instance.")]
-internal sealed class TimeLapseInputUnavailableException(Guid artifactId)
+internal sealed class TimeLapseInputUnavailableException(Guid artifactId, string? revision = null, string? state = null)
     : IOException("A frozen time-lapse input is unavailable.")
 {
-    public Guid ArtifactId { get; } = artifactId;
+    internal string ReasonCode { get; } = revision is null ? $"timelapse.input-unavailable:{artifactId:N}" :
+        $"timelapse.input-unavailable:{artifactId:N}/{revision}/{state}";
 }

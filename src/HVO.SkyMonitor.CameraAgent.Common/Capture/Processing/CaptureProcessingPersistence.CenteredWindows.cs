@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.Processing;
 
@@ -59,8 +60,14 @@ internal sealed partial class CaptureProcessingPersistence
                     product.Compatibility, product.TotalIntegration, reference.Capture.CaptureSequence,
                     FrameArtifactRecipeVersion: artifact.RecipeVersion));
             }
+            var inputs = result.Evidence.Plan.Slots.Select(static slot => slot.Exposure).OfType<CenteredStackExposurePin>().ToArray();
+            // Registration regenerates these masks from the exact raw and linear inputs and checks the frozen pins.
+            var generatedMasks = inputs.Select(static input => input.ValidityMask.ArtifactId).ToHashSet();
+            // A contributor can still be in the raw spool when registration finishes. The plan already pins its exact version identity.
+            var rawBindings = inputs.Select(static input => new SiloManifestDependency(input.Raw.ArtifactId.ToString("D"),
+                input.Raw.DescriptorSha256!, SiloCenteredViews.LowerHex(input.Raw.PayloadSha256), SiloDependencyKind.Compute, true)).ToArray();
             await PersistSiloOutputsAsync(reference, outputs, result.Products, CenteredWindowCoordinator.RegistrationProducer,
-                null, cancellationToken).ConfigureAwait(false);
+                null, cancellationToken, generatedMasks, rawBindings).ConfigureAwait(false);
             _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, CenteredWindowCoordinator.RegistrationProducer);
             return await _store.PublishCenteredWindowAsync(result, outputs, journal, cancellationToken).ConfigureAwait(false);
         }
