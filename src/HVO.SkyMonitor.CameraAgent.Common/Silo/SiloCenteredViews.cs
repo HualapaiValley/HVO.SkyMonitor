@@ -44,6 +44,22 @@ internal static class SiloCenteredViews
             members);
     }
 
+    public static IReadOnlyList<SiloManifestDependency> ComputeDependencies(CenteredView view)
+    {
+        var definition = view.Base.Definition;
+        var exposures = definition.Contributors.Select(static contributor => contributor.Exposure).Prepend(definition.Reference);
+        var artifacts = new List<CenteredViewArtifact>();
+        foreach (var exposure in exposures)
+        {
+            artifacts.Add(exposure.RawArtifact());
+            if (exposure.Linear is { } linear) artifacts.Add(linear);
+        }
+        if (definition.ClosedWindow is { } window) artifacts.Add(window);
+        if (definition.Kind == CenteredViewKind.Stack) artifacts.Add(definition.Science);
+        return artifacts.Distinct().Select(static artifact => new SiloManifestDependency(artifact.ArtifactId.ToString("D"),
+            artifact.IdentitySha256, LowerHex(artifact.PayloadSha256), SiloDependencyKind.Compute, true)).ToArray();
+    }
+
     /// <summary>The same derivation from the contract's parts.</summary>
     public static IReadOnlyList<SiloManifestDependency> ReopenDependencies(
         CenteredViewArtifact preview, CenteredViewArtifact science, bool scienceDisplayed, CenteredViewArtifact? closedWindow,

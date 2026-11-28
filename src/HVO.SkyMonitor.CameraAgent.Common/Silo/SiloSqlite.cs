@@ -283,6 +283,10 @@ internal static class SiloSqlite
         Justification = "Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.")]
     public static SqliteTransaction BeginImmediate(SqliteConnection connection) => connection.BeginTransaction(deferred: false);
 
+    [SuppressMessage("Reliability", "CA1849:Call async methods when in an async method",
+        Justification = "Only this overload lets a read snapshot defer locking until its first read.")]
+    internal static SqliteTransaction BeginReadSnapshot(SqliteConnection connection) => connection.BeginTransaction(deferred: true);
+
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
         Justification = "Only internal constant statement text is passed; values remain parameterized.")]
     public static SqliteCommand CreateCommand(

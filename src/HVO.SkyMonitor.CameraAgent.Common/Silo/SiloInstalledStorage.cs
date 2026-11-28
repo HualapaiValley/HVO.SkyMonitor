@@ -1,9 +1,11 @@
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using System.Globalization;
 using System.Text;
@@ -17,6 +19,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         new Dictionary<string, long> { ["capture-sequence"] = 0 };
 
     private readonly SiloInstalledStore _installed;
+    private readonly SiloArchiveStore? _archiveReads;
     private readonly SiloStateRoot _root;
     private readonly PhysicalRoot _rawRoot;
     private readonly SiloJournalWriter _journal;
@@ -28,14 +31,15 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     private int _disposed;
 
     public SiloInstalledStorage(SiloInstalledSettings settings, IOptions<CameraAgentHostOptions> options, TimeProvider clock,
-        ISiloFaults? faults = null, Func<ISiloObjectStore, ISiloObjectStore>? decorateReadStore = null)
-        : this(settings, options, clock, faults, decorateReadStore, installedStore: null, payloadSpool: null)
+        ISiloFaults? faults = null, Func<ISiloObjectStore, ISiloObjectStore>? decorateReadStore = null,
+        IConfiguration? configuration = null)
+        : this(settings, options, clock, faults, decorateReadStore, installedStore: null, payloadSpool: null, configuration)
     {
     }
 
     internal SiloInstalledStorage(SiloInstalledSettings settings, IOptions<CameraAgentHostOptions> options, TimeProvider clock,
         ISiloFaults? faults, Func<ISiloObjectStore, ISiloObjectStore>? decorateReadStore, SiloInstalledStore? installedStore,
-        ISiloPayloadSpool? payloadSpool)
+        ISiloPayloadSpool? payloadSpool, IConfiguration? configuration = null)
     {
         _clock = clock;
         var rawRoot = Path.GetFullPath(options.Value.RawIngressRoot);
@@ -51,17 +55,23 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             _installed = installedStore ?? new(settings);
             State = new(_root.PublicationDatabasePath, Binding, clock);
             Index = new(_root.IndexDatabasePath, Binding, clock);
-            Catalog = new(Index, new SiloStoreSet(decorateReadStore?.Invoke(_installed.Store) ?? _installed.Store), SiloNoAuthorityEvidence.Instance, faults);
+            _archiveReads = CreateArchiveReader(configuration?.GetSection("CameraAgent:SiloArchive"), Binding, clock);
+            var stores = new SiloStoreSet(decorateReadStore?.Invoke(_installed.Store) ?? _installed.Store,
+                _archiveReads is null ? [] : [new SiloArchiveCatalogReader(_archiveReads)]);
+            Catalog = new(Index, stores, SiloNoAuthorityEvidence.Instance, faults);
             _journal = new(State, _root.Spool, _installed.Store, Binding, clock, faults);
             Publisher = new(State, _root.Spool, _journal, Catalog, Spool, Binding, clock, faults);
             DiskBudget = SiloFilesystemObservation.CreateBudget(_root.Root.Path, settings.DataRoot,
                 settings.MaximumStagedBytes, settings.ReclaimCaptureHourBytes, _installed.ReadExactAllocationBytes);
             Retention = new(State, Index, Publisher, Catalog, _journal, _root.Root, _installed.Store, DiskBudget, clock);
             Publisher.RetentionFence = Retention.ReadUnsettledTarget;
+            RestoreCache = new(PhysicalState, settings.RestoreCacheMaximumBytes, settings.RestoreCacheMaximumAge, DiskBudget, Retention, clock);
+            Restore = CreateRestore(new DeploymentObservingDayCalendarProvider());
         }
         catch
         {
             _installed?.Dispose();
+            _archiveReads?.Dispose();
             _root.Dispose();
             throw;
         }
@@ -81,6 +91,13 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     internal ISiloDiskBudget DiskBudget { get; }
 
+    internal SiloRestore Restore { get; }
+
+    internal SiloRestore CreateRestore(IObservingDayCalendarProvider calendar) =>
+        new(Index, Catalog.Stores, RestoreCache, calendar, () => BindingVerified, Retention.ReadUnsettledTarget);
+
+    private SiloRestoreCache RestoreCache { get; }
+
     internal SiloJournalWriter ArchiveJournal => _journal;
 
     public ISiloPayloadSpool Spool { get; }
@@ -91,28 +108,28 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     public bool BindingVerified => Volatile.Read(ref _bindingVerified);
 
-    internal async ValueTask CleanExpiredRestoreCacheAsync(Func<IDisposable?> enterMaintenance, CancellationToken cancellationToken) =>
-        await Publisher.WithPublicationLockAsync(() =>
+    internal ValueTask CleanExpiredRestoreCacheAsync(Func<IDisposable?> enterMaintenance, CancellationToken cancellationToken)
+    {
+        using var lease = enterMaintenance();
+        if (lease is not null) RestoreCache.Clean(cancellationToken);
+        return ValueTask.CompletedTask;
+    }
+
+    private static SiloArchiveStore? CreateArchiveReader(IConfigurationSection? settings, SiloStorageBinding binding, TimeProvider clock)
+    {
+        if (settings?["StoreId"] is not { Length: > 0 }) return null;
+        try
         {
-            using var lease = enterMaintenance();
-            if (lease is null || SiloRetentionState.Read(PhysicalState).Leases.Any(item => item.ExpiresUtc > _clock.GetUtcNow()))
-                return ValueTask.FromResult(false);
-            var directory = PhysicalState.Resolve("restore-cache");
-            if (!Directory.Exists(directory)) return ValueTask.FromResult(false);
-            var cutoff = _clock.GetUtcNow().AddHours(-1).UtcDateTime;
-            var removed = false;
-            foreach (var path in Directory.EnumerateFiles(directory).Take(256))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var file = new FileInfo(path);
-                if (file.LinkTarget is not null || file.LastWriteTimeUtc > cutoff) continue;
-                PhysicalState.Verify(path, "silo-restore-cache-cleanup");
-                File.Delete(path);
-                removed = true;
-            }
-            if (removed) DurableSync.Directory(directory);
-            return ValueTask.FromResult(removed);
-        }, cancellationToken).ConfigureAwait(false);
+            var marker = SiloArchiveStore.ReadMarker(settings);
+            return marker.SourceBindingId == binding.BindingId && marker.Bucket != binding.Bucket
+                ? SiloArchiveStore.Create(settings, marker, clock) : null;
+        }
+        catch (Exception exception) when (exception is ArgumentException or SiloArchiveException or System.Security.Cryptography.CryptographicException)
+        {
+            // The archive worker reports unusable optional configuration. Local storage can still start.
+            return null;
+        }
+    }
 
     internal FileStream OpenReadScratch()
     {
@@ -228,7 +245,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         if (end.Reason != SiloPrefixEnd.Tail || !bound.IsReachedBy(end.Last, end.LastSha256))
             throw new SiloConflictException("silo.journal-verification-failed", "The Silo journal could not be verified through the catalog cutoff.");
 
-        return await Index.VerifyHistoryAsync(Catalog.Stores, cutoff, cancellationToken).ConfigureAwait(false);
+        return await Index.VerifyHistoryAsync(new(Catalog.Stores.Local), cutoff, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask VerifyAdmissionJournalAsync(CancellationToken cancellationToken)
@@ -257,10 +274,13 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Restore.Dispose();
+        RestoreCache.Dispose();
         Publisher.Dispose();
         _journal.Dispose();
         Index.Dispose();
         _installed.Dispose();
+        _archiveReads?.Dispose();
         _initialization.Dispose();
         _root.Dispose();
     }

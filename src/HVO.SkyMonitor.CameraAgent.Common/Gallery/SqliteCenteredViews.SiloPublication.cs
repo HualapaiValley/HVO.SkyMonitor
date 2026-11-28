@@ -128,7 +128,8 @@ internal sealed partial class SqliteCenteredViews
             var draft = new SiloGroupDraft(SiloJson.CenteredViewGroupKind, view.Base.BaseId, view.Revision.RevisionId,
                 view.Revision.PublishedUtc.ToUniversalTime(), definition.Reference.ExposureStartedUtc.ToUniversalTime(),
                 definition.Reference.ExposureEndedUtc.ToUniversalTime(), [],
-                SiloCenteredViews.ReopenDependencies(view, scienceDisplayed: definition.Kind == CenteredViewKind.Stack),
+                [.. SiloCenteredViews.ReopenDependencies(view, scienceDisplayed: definition.Kind == CenteredViewKind.Stack),
+                    .. SiloCenteredViews.ComputeDependencies(view)],
                 new([]), previous, camera, section);
             SiloPublicationOutcome outcome;
             try

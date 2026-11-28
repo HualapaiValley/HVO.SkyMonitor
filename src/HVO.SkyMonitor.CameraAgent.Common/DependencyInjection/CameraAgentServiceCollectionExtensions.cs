@@ -71,6 +71,9 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton(_ => SiloInstalledSettings.ReadHostConfiguration(configuration));
         services.AddSingleton<SiloInstalledStorage>();
         services.AddSingleton<SiloArtifactStorage>();
+        // Location startup depends on Silo verification. Resolve the calendar at the restore boundary to keep storage startup independent.
+        services.AddSingleton<ICameraAgentSiloRestore>(provider => provider.GetRequiredService<SiloInstalledStorage>()
+            .CreateRestore(provider.GetRequiredService<IObservingDayCalendarProvider>()));
         services.AddSingleton<ICameraAgentSiloVerification>(provider => provider.GetRequiredService<SiloInstalledStorage>());
         services.AddSingleton<SiloStorageWorker>();
         services.AddHostedService(provider => provider.GetRequiredService<SiloStorageWorker>());

@@ -345,8 +345,8 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
         await ingress.InitializeAsync(token).ConfigureAwait(false);
         var directory = Directory.CreateDirectory(storage.PhysicalState.Resolve("restore-cache"));
-        var expired = Path.Combine(directory.FullName, "expired");
-        var fresh = Path.Combine(directory.FullName, "fresh");
+        var expired = Path.Combine(directory.FullName, SiloHash.Sha256("expired"u8) + ".blob");
+        var fresh = Path.Combine(directory.FullName, SiloHash.Sha256("fresh"u8) + ".blob");
         await File.WriteAllTextAsync(expired, "expired", token).ConfigureAwait(false);
         await File.WriteAllTextAsync(fresh, "fresh", token).ConfigureAwait(false);
         File.SetLastWriteTimeUtc(expired, fixture.Time.GetUtcNow().AddHours(-2).UtcDateTime);

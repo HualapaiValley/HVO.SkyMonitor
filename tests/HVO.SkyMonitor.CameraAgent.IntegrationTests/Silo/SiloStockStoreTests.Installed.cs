@@ -105,6 +105,10 @@ public sealed partial class SiloStockStoreTests
             var storage = scope.ServiceProvider.GetRequiredService<SiloInstalledStorage>();
             var reopened = await WaitForReopenAsync(storage, pending.GroupId, pending.RevisionId, token).ConfigureAwait(false);
             Assert.IsTrue(reopened.Reopenable);
+            var restore = scope.ServiceProvider.GetRequiredService<ICameraAgentSiloRestore>();
+            var plan = await restore.PlanAsync(new(new(CaptureId: Guid.ParseExact(pending.GroupId, "N"))), token).ConfigureAwait(false);
+            Assert.IsTrue(plan.Publications.Any(publication => publication.GroupId == pending.GroupId &&
+                publication.RevisionId == pending.RevisionId));
             if (!centered)
             {
                 if (scope.ServiceProvider.GetRequiredService<RawCaptureIngress>().SiloPressureRelease is { } pressure)
@@ -471,13 +475,21 @@ public sealed partial class SiloStockStoreTests
             Volatile.Read(ref _fault) is { } fault && fault.Locator.Key == key && fault.Locator.VersionId == version ? fault.Mode : null;
     }
 
-    private sealed class FaultingReadStore(ISiloObjectStore store, ExactReadFault fault) : ISiloObjectStore
+    private sealed class FaultingReadStore(ISiloObjectStore store, ExactReadFault fault) : ISiloObjectStore, ISiloVersionMetadata
     {
         public SiloStoreDescriptor Descriptor => store.Descriptor;
         public ValueTask<SiloPutResult> PutCreateOnlyAsync(SiloPutRequest request, CancellationToken cancellationToken) =>
             store.PutCreateOnlyAsync(request, cancellationToken);
         public ValueTask<string?> LocateCurrentVersionAsync(string key, CancellationToken cancellationToken) =>
             store.LocateCurrentVersionAsync(key, cancellationToken);
+        public ValueTask<long?> ReadVersionLengthAsync(string key, string versionId, CancellationToken cancellationToken) =>
+            fault.For(key, versionId) switch
+            {
+                ReadFault.Absent => ValueTask.FromResult<long?>(null),
+                ReadFault.Unavailable => ValueTask.FromException<long?>(
+                    new SiloStoreUnavailableException(Descriptor.StoreId, "test head", writeMayHaveLanded: false)),
+                _ => ((ISiloVersionMetadata)store).ReadVersionLengthAsync(key, versionId, cancellationToken)
+            };
         public IAsyncEnumerable<string> ListKeysAsync(string prefix, string? startAfter, CancellationToken cancellationToken) =>
             store.ListKeysAsync(prefix, startAfter, cancellationToken);
 
