@@ -399,11 +399,7 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
     {
         var metadata = SiloPublicationState.BindingMetadata(Binding);
         await SiloCatalogFiles.RecoverAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
-        if (new FileInfo(Path + "-wal") is { Exists: true, Length: > 0 })
-        {
-            await InspectAsync(Path, Format, metadata, System.IO.Path.GetDirectoryName(Path)!, cancellationToken).ConfigureAwait(false);
-        }
-        RefuseUnsupportedHeader(Path, Format);
+        await CheckBeforeOpenAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(Path, cancellationToken).ConfigureAwait(false);
         await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, null, """

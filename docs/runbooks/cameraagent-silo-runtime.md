@@ -347,11 +347,135 @@ role's last-copy expiry only when losing its last usable copy is intentional.
 Keep display and manifest policies independent of full-fidelity payloads when
 maintaining display history.
 
+| Optional setting | Effect |
+| --- | --- |
+| `CameraAgent:Silo:DataRoot` | Set this to the Silo data directory as seen by CameraAgent. A read-only mount is sufficient. On Linux, CameraAgent can then measure allocated blocks in `.minio.sys/tmp/.trash` as well as filesystem headroom. When omitted, CameraAgent uses the State filesystem's headroom and has no trash sample. Use that default when State and Silo share a filesystem. |
+| `CameraAgent:Silo:ReclaimCaptureHourBytes` | Set this positive byte count from the allocation budget for one hour of capture at the installed cadence. It defaults to half of `MaximumStagedBytes`. The pending measured-allocation limit is the smaller of this setting and 5% of Silo filesystem capacity. |
+
+After a resize or data-root change, CameraAgent starts measuring from the new
+baseline. A jump in free space or a smaller trash count at that point earns no
+reclaim credit. Pending entries can still settle on later physical progress or
+an applicable empty-trash sample. When exact allocation is unknown and trash is
+observed, CameraAgent keeps the pending count until it observes trash empty.
+This prevents a small object's allocated `xl.meta` blocks from being credited
+as several drained objects.
+
 The archive reader verifies each survivor's exact version and its non-expiring
 legal hold. Optional `CameraAgent:SiloArchive:CustodyAccessKey` and
 `CustodySecretKey` credentials can establish that hold. Scope this separate
 credential to legal-hold updates on the intended versions. The archive owner
 manages subsequent release of the physical legal hold.
+
+### Capture storage profiles
+
+Add `captureProfiles` to the body of `PUT /policy`. Silo journals the policy and
+applies it to retained captures as well as new ones. A weekly or date-exception
+window ID from the capture's admission evidence takes precedence over its
+`Day`, `Twilight`, or `Night` condition. The condition uses retained
+acquisition evidence when available. Otherwise CameraAgent uses the geometric
+solar altitude at exposure start for the capture's verified deployment-location
+version. Day begins at 0°, night includes −12° and below, and twilight lies
+between. A capture with no matching evidence uses the global role and tier rules.
+
+Each profile rule selects a role and can narrow it by `mediaType`, `variant`,
+or both. The most specific matching rule wins, with a named variant taking
+precedence over a media-type-only rule. Unspecified roles use the global rules.
+The age begins at the Silo publication's recorded time. A zero age makes the
+role eligible as soon as its holds release. A profile rule authorizes expiry
+of the last copy, so inspect `GET /dry-run` with `expiryHeld` still enabled
+before enabling expiry.
+
+This example keeps JPEG previews for seven days after daytime captures. It
+releases full-size and packed presentation copies after their holds settle.
+The `centered-archive` rule gives a Storage step's archive selection one hour
+of required dependency protection. Use a longer interval if that selection
+must remain reopenable longer.
+
+```json
+{
+  "expiryHeld": true,
+  "roles": [],
+  "captureProfiles": [
+    {
+      "name": "daytime",
+      "skyConditions": ["Day"],
+      "variants": [
+        { "role": "raw", "maximumAge": "00:00:00" },
+        { "role": "calibrated", "maximumAge": "00:00:00" },
+        { "role": "combined", "maximumAge": "00:00:00" },
+        { "role": "preview", "maximumAge": "00:00:00" },
+        { "role": "annotatedPreview", "maximumAge": "00:00:00" },
+        { "role": "preview", "mediaType": "image/jpeg", "maximumAge": "7.00:00:00" },
+        { "role": "annotatedPreview", "mediaType": "image/jpeg", "maximumAge": "7.00:00:00" },
+        { "role": "centered-view", "maximumAge": "7.00:00:00" },
+        { "role": "centered-archive", "maximumAge": "01:00:00" }
+      ]
+    }
+  ]
+}
+```
+
+Use `"windowIds": ["morning"]` to bind a profile to a configured schedule
+window named `morning`. Window IDs and variant names are case-sensitive.
+Profile role and media-type matches are case-insensitive.
+
+#### JPEG output in the capture graph
+
+Use the `JpegEncoding` processing step with `durable-local` publication for
+each presentation output. This example takes its packed inputs from the
+installer graph's `CombinedPreview` and `PresentationMaterializer` nodes.
+Add the JPEG node IDs to the Storage node's dependencies if its archive
+selection should include them.
+
+```json
+[
+  {
+    "id": "PreviewJpeg",
+    "type": "JpegEncoding",
+    "order": 82,
+    "dependsOn": ["CombinedPreview"],
+    "publication": { "persistence": "durable-local" },
+    "options": { "sourceRole": "Preview", "outputVariant": "preview-jpeg", "jpegQuality": 85 }
+  },
+  {
+    "id": "AnnotatedPreviewJpeg",
+    "type": "JpegEncoding",
+    "order": 83,
+    "dependsOn": ["PresentationMaterializer"],
+    "publication": { "persistence": "durable-local" },
+    "options": { "outputVariant": "annotated-preview-jpeg", "jpegQuality": 85 }
+  }
+]
+```
+
+`sourceRole` defaults to `AnnotatedPreview`, and JPEG quality accepts 1–100.
+Use `memory-only` for packed intermediates when they are needed only inside
+the graph. Keep them durable if an operator must render those exact layers
+again from the packed pixels. Raw, calibrated, and combined artifacts retain
+their original precision. The centered live view preview has its own JPEG
+encoding and retains the quality recorded with the view.
+
+#### Holds and reopening
+
+Every accepted capture first commits its raw bytes and evidence durably. The
+initial Silo publication is required even for a zero-age raw rule. Pending lanes,
+recent inputs, in-flight centered windows and their actual stack contributors,
+replay choices, pending publication, and exact restore leases can extend the
+time bytes remain. A shared Silo version remains while any reference needs it.
+Archive replication and archive-owner custody apply independently. CameraAgent
+records role expiry only after all authoritative copies are proven absent under
+the authorized intent. Archive detail identifies settled roles as **Policy
+expired**.
+
+With the example policy, a single or stack and each of its published layer
+revisions can be reopened for seven days from that revision's publication.
+During that period the manifest holds its exact required preview, closed-window
+evidence, displayed science, and required layers. A current live revision or
+an explicitly saved selection pins that exact revision beyond the age limit.
+A later layer revision has its own publication time and hold. Optional science
+and the source inputs needed to recompute a view can expire sooner once their
+own holds release. Set a longer age or pin exact revisions to keep those
+sources. The archive owner must honor applicable holds when expiring copies.
 
 ## Credentials
 
@@ -979,132 +1103,3 @@ is removed only after a complete, empty final inventory.
 - **Trusted host.** All three hosts recorded `hostBridgeReachable`: processes on the host itself reach the instance's
   bridge address. See the topology caveat above.
 - **Power loss.** Physical testing of acknowledged versions on ext4 that honors flush is tracked in #2126.
-
-## Optional historical image fixtures (#1977)
-
-A fresh install starts with empty history. For storage qualification, a stopped, disposable Silo-layout instance
-that still holds its installer first-boot pause can import a small selection of sanitized historical PNGs and JSON
-sidecars. The import creates Silo history groups for catalog browse, exact reads and journal replay. It leaves
-capture admission, processing queues, and live view pointers alone. Use a separate fixture export directory and
-mount it read-only. Export only the selected images and sidecars. Keep instance configuration, keys, databases,
-journals, and in-flight work outside that directory.
-
-### Prepare the snapshot
-
-Use a flat directory. Each stem in the selection names one `<stem>.png` and one `<stem>.json`. Choose
-key-safe names and source IDs using ASCII letters, digits, dots, underscores or hyphens, with a non-dot first
-character. The importer opens only allowlisted filenames and refuses symbolic links and hard-linked input files.
-On Linux, the selection, PNGs, and sidecars must all be on the snapshot directory's mount.
-Limits are eight pairs per selection, 8 MiB and 16 megapixels per static decodable PNG, 16 KiB per sidecar
-and 32 MiB total selected payload. Animated PNGs are skipped with `unsupported-image`.
-Use a lower budget for the fixture you need. Selection and sidecar JSON use the exact schemas below.
-
-A sidecar describes one PNG. Retain sanitized source IDs and the original UTC exposure interval.
-
-```json
-{
-  "format": "hvo.cameraagent.silo.fixture-image/1",
-  "sourceCaptureId": "capture-001",
-  "sourceCameraId": "fixture-camera",
-  "sourceArtifactId": "image-001",
-  "capturedFromUtc": "2025-11-26T08:00:00Z",
-  "capturedToUtc": "2025-11-26T08:00:01Z"
-}
-```
-
-To exercise dependency reopen, add `"reopenImage": {"sourceArtifactId": "image-001", "sha256": "<image SHA-256>"}`
-to a later sidecar and list the dependency's pair first. The referenced image must end at or before the later
-exposure starts. The importer skips a pair whose declared dependency it cannot resolve. The report records that
-source processing lineage is unavailable for recomputation. Fixture replay means the Silo journal can rebuild
-the catalog and reopen the same verified versions, including any declared reopen dependency.
-
-Save the selection as `export.selection.json`. Use the same `sourceId` for retries and the same source artifact ID
-for the same source image. Compute each expected digest from the final exact file bytes, for example with
-`sha256sum sample.png sample.json`.
-
-```json
-{
-  "format": "hvo.cameraagent.silo.fixture-selection/1",
-  "sourceId": "sanitized-export-01",
-  "maximumBytes": 1048576,
-  "minimumFreeBytes": 10737418240,
-  "records": [
-    {
-      "stem": "sample",
-      "imageSha256": "<lowercase SHA-256 of sample.png>",
-      "sidecarSha256": "<lowercase SHA-256 of sample.json>"
-    }
-  ]
-}
-```
-
-### Inventory, dry run, and publish
-
-Use the installed Compose project and rendered environment. Set `SNAPSHOT` to the physical snapshot path,
-`SILO_DATA` to the installed Silo service's `HVO_SILO_DATA_ROOT`, and `REPORTS` to an existing directory
-outside the snapshot and instance roots. The capacity probe needs a read-only view of the actual Silo data
-volume. The authenticated endpoint's installation marker must identify that directory's Linux device and inode.
-Use a fresh disposable installation with a volume identity in its marker. A copied bucket and a marker created
-before volume identity was recorded both result in a volume mismatch. Silo continues running as the one-off
-CameraAgent uses its installed scoped writer credential. Leave the
-regular CameraAgent container stopped until import and any retry finish.
-
-```bash
-COMPOSE=(docker compose --project-name "<installed-project>" --env-file "<instance.env>"
-  --file "<compose.yml>")
-"${COMPOSE[@]}" stop cameraagent
-"${COMPOSE[@]}" run --rm --no-deps -T -v "$SNAPSHOT:/fixture-input:ro" cameraagent \
-  --silo-fixture-history inventory /fixture-input export.selection.json > "$REPORTS/inventory.json"
-"${COMPOSE[@]}" run --rm --no-deps -T \
-  -v "$SNAPSHOT:/fixture-input:ro" -v "$SILO_DATA:/fixture-silo-data:ro" cameraagent \
-  --silo-fixture-history dry-run /fixture-input export.selection.json /fixture-silo-data > "$REPORTS/dry-run.json"
-```
-
-Review the dry-run outcome. Use the dry run's
-`selectionSha256` to pin the exact selection for publication.
-
-```bash
-SELECTION_SHA=$(jq -er '.selectionSha256' "$REPORTS/dry-run.json")
-"${COMPOSE[@]}" run --rm --no-deps -T \
-  -v "$SNAPSHOT:/fixture-input:ro" -v "$SILO_DATA:/fixture-silo-data:ro" cameraagent \
-  --silo-fixture-history publish /fixture-input export.selection.json /fixture-silo-data "$SELECTION_SHA" \
-  > "$REPORTS/import.json"
-```
-
-The inventory reads the snapshot only. The dry run checks the same paused target, writer receipts, and Silo
-journal as publication. It uses scratch copies of SQLite databases outside the fixture roots and reads free
-space on the State and Silo volumes. It leaves State, the writer lock and spool, and the bucket untouched.
-`maximumBytes` charges the logical image and sidecar lengths in selection order, including already published
-pairs on a retry. `minimumFreeBytes` is the reserve on both volumes. Exact already-imported pairs are verified
-without a free-space charge. Before each pending pair, publication checks both
-volumes again, budgeting two copies of the pair plus 1 MiB for publication overhead even if the roots are on
-separate filesystems. The dry run projects that charge cumulatively. A budget stop leaves the current pair and
-later pairs unstaged. A capacity probe error keeps completed rows in the report, marks the current pair
-`capacity-probe-unavailable` and leaves later selected pairs deferred.
-
-The command writes one JSON object to stdout in format `hvo.cameraagent.silo.fixture-import-report/1`.
-It includes the mode, selection digest, source ID, evaluation time, capture range, byte budget, candidate and
-planned bytes and, when measured, initial free space. Each record reports its stem, status and any reason.
-Supported rows add source facts, Silo identities, roles, measured lengths and digests, and any usable dependency.
-The object rows report the target retention class (`display` for the PNG and `metadata` for its sidecar).
-The target can set positive integer age limits in days at `CameraAgent:Silo:Retention:DisplayDays` and
-`CameraAgent:Silo:Retention:MetadataDays`. The dry run and publication compare each source capture's end
-time with the report's evaluation time. An age at or beyond its class limit reports
-`immediatelyAgeEligible: true` with `target-retention-age-reached`. A younger input reports
-`false` with `within-target-retention-age`. Inventory and any class with a missing or invalid target limit
-report `null` with `target-retention-policy-unavailable`. The verdict covers age eligibility only.
-The legacy export field `displayRetentionDays` is accepted for compatibility and has no effect on the verdict.
-
-Inventory rows are `selected`, new dry-run rows are `would-import`, and successful publications are `imported`.
-A `skipped` row states why, including `already-imported` for a verified exact retry in either target mode.
-A `failed` row identifies a refused source or publication. Invalid requests can return a top-level `refused` with a reason. Exit code 0 means all
-rows completed as requested or were already imported. Exit code 2 means at least one record needs attention
-or the command refused the request.
-
-The command checks the first-boot pause and inspects existing writer history before opening writable State.
-If interrupted, keep the target publication State and retry the same command with the same snapshot and
-selection digest. Before staging each pair the importer verifies both source files again. A changed file
-or conflicting source identity is refused. The normal Silo publisher recovers its durable staging and journal,
-verifies both exact versions and exposes an `import` group whose identity is derived from the source binding,
-source artifact ID and image digest. Keep the import report with the
-qualification evidence.

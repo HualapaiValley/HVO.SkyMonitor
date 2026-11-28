@@ -44,10 +44,9 @@ public sealed partial class CameraAgentArtifactServiceTests
         var reference = DeepSkyExposure(scope, descriptor);
         var later = DeepSkyExposure(scope, neighbor.Manifest.Descriptor);
         var options = Options.Create(new CameraAgentHostOptions { RawIngressRoot = fixture.Root });
-        using var storage = new FileSystemFrameStorageService(NullLogger<FileSystemFrameStorageService>.Instance);
         using var telemetry = new CaptureProcessingTelemetry();
-        var persistence = new CaptureProcessingPersistence(options, fixture.ProcessingStore, storage, telemetry,
-            NullLogger<CaptureProcessingPersistence>.Instance);
+        var persistence = new CaptureProcessingPersistence(options, fixture.ProcessingStore, telemetry,
+            NullLogger<CaptureProcessingPersistence>.Instance, silo: fixture.Storage);
         var publisher = new SqliteCenteredViews(fixture.ProcessingStore, TimeProvider.System, NullLogger<SqliteCenteredViews>.Instance);
         var rawArtifact = new ProcessingArtifact(raw.ArtifactId, FrameArtifactRole.Raw, descriptor.Artifact.Variant,
             ProcessingIdentity.CreateRecipeIdentity(descriptor.Artifact.Recipe).IdentitySha256, descriptor.Artifact.MediaType,
@@ -249,7 +248,7 @@ public sealed partial class CameraAgentArtifactServiceTests
     }
 
     [TestMethod]
-    public async Task MeasuredDeepSkySchedulerKeepsHostRunningWhenRawJournalSchemaIsNewer()
+    public async Task MeasuredDeepSkySchedulerKeepsHostRunningWhenRawJournalSchemaIsUnsupported()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
@@ -307,7 +306,7 @@ public sealed partial class CameraAgentArtifactServiceTests
                 Assert.AreSame(warning, first);
                 var refusal = await warning.ConfigureAwait(false);
                 Assert.IsInstanceOfType<InvalidOperationException>(refusal);
-                StringAssert.Contains(refusal.Message, "Raw ingress schema 99 is newer", StringComparison.Ordinal);
+                StringAssert.Contains(refusal.Message, "fresh install required", StringComparison.Ordinal);
             }
         }
         finally

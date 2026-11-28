@@ -1,8 +1,8 @@
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using System.Buffers.Binary;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
-using HVO.SkyMonitor.CameraAgent.Common.Background;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
@@ -171,19 +171,8 @@ public sealed partial class VirtualSkyCameraModuleTests
             var pin105 = slot105.Products!.RegistrationPin!;
             var admitted105 = await source.ReadExposureAsync(pin105.Key, token).ConfigureAwait(false);
             Assert.IsNotNull(admitted105);
-            var rawPaths = RawIngressFileStore.GetPaths(root, admitted105.Raw.Timing.ExposureStartedUtc, pin105.Raw.ArtifactId);
-            var unheldPayload = rawPaths.PayloadAbsolutePath + ".retention-control";
-            var unheldSidecar = rawPaths.SidecarAbsolutePath + ".retention-control";
-            File.Copy(rawPaths.PayloadAbsolutePath, unheldPayload);
-            File.Copy(rawPaths.SidecarAbsolutePath, unheldSidecar);
-            var retentionConfiguration = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(reopened, profile)
+            var reopenedProfile = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(reopened, profile)
                 .ConfigureAwait(false);
-            // Exercise an age-eligible sweep without expiring the independent active owner leases.
-            var retentionClock = new CenteredClock { UtcNow = clock.UtcNow.AddDays(45) };
-            using var retention = ActivatorUtilities.CreateInstance<RetentionBackgroundService>(reopened, retentionClock);
-            await retention.ApplyRetentionAsync(retentionConfiguration, token).ConfigureAwait(false);
-            Assert.IsFalse(File.Exists(unheldPayload));
-            Assert.IsFalse(File.Exists(unheldSidecar));
             var raw105 = await source.ReadArtifactAsync(pin105.Key, pin105.Raw, token).ConfigureAwait(false);
             var linear105 = await source.ReadArtifactAsync(pin105.Key, pin105.Linear, token).ConfigureAwait(false);
             Assert.IsNotNull(raw105);
@@ -248,13 +237,13 @@ public sealed partial class VirtualSkyCameraModuleTests
             var nextModule = new VirtualSkyCameraModule(deviceClock, catalog, new ProjectedSceneStore(),
                 stagingStore: reopened.GetRequiredService<IProjectedSceneStagingStore>());
             await using var nextCamera = nextModule.ConfigureAwait(false);
-            await nextModule.InitializeAsync(retentionConfiguration, token).ConfigureAwait(false);
-            var next = await CaptureCenteredRuntimeAttemptAsync(reopenedIngress, nextModule, deviceClock, clock, retentionConfiguration,
+            await nextModule.InitializeAsync(reopenedProfile, token).ConfigureAwait(false);
+            var next = await CaptureCenteredRuntimeAttemptAsync(reopenedIngress, nextModule, deviceClock, clock, reopenedProfile,
                 start.AddSeconds(10).AddMilliseconds(115), 1, token).ConfigureAwait(false);
-            var receipt106 = await reopenedIngress.AcceptCenteredAsync(retentionConfiguration, next.Submission, next.Reservation, token)
+            var receipt106 = await reopenedIngress.AcceptCenteredAsync(reopenedProfile, next.Submission, next.Reservation, token)
                 .ConfigureAwait(false);
             ids.Add(receipt106.Manifest.Descriptor.Capture.CaptureId);
-            await ProcessCenteredRuntimeExposureAsync(reopened, retentionConfiguration, token).ConfigureAwait(false);
+            await ProcessCenteredRuntimeExposureAsync(reopened, reopenedProfile, token).ConfigureAwait(false);
             await reopened.GetRequiredService<CenteredWindowCoordinator>().CloseReadyAsync(token).ConfigureAwait(false);
             await reopened.GetRequiredService<CenteredWindowRegistrationWorker>().RegisterPendingAsync(token).ConfigureAwait(false);
             var nextDisposition = await reopenedStore.ReadCenteredWindowByReferenceAsync(ids[3], token).ConfigureAwait(false);
@@ -321,8 +310,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                             await laneStore.FailAsync(first, retry, token).ConfigureAwait(false));
                         var stream = CenteredViewLookup.ResolveStream(await ingress.ReadCurrentAsync(attempt.Camera, token).ConfigureAwait(false));
                         Assert.IsNotNull(stream);
-                        await provider.GetRequiredService<CenteredViewPublicationWorker>()
-                            .DrainCameraAsync(attempt.Camera, stream, CancellationToken.None, token).ConfigureAwait(false);
+                        await DrainCenteredCameraAsync(provider, attempt.Camera, stream, token).ConfigureAwait(false);
                         var views = provider.GetRequiredService<SqliteCenteredViews>();
                         var pending = Assert.ContainsSingle(await views.ReadArchiveAsync(ids[4].CaptureId, token).ConfigureAwait(false));
                         var view = await views.ReadRevisionAsync(pending.Base.BaseId, pending.LatestRevisionId, token).ConfigureAwait(false);
@@ -371,16 +359,16 @@ public sealed partial class VirtualSkyCameraModuleTests
                 {
                     var linear = await store.ReadOutputByArtifactIdAsync(end.Product.ArtifactId, token).ConfigureAwait(false);
                     Assert.IsNotNull(linear);
-                    var payload = Path.Combine(root, linear.PayloadRelativePath);
-                    var temporarilyUnavailable = payload + ".closure-probe";
-                    File.Move(payload, temporarilyUnavailable);
+                    var bucket = provider.GetRequiredService<SiloTestStore>();
+                    var key = SiloObjectNamespace.PayloadKey(SiloRetentionClass.Full, SiloCenteredViews.LowerHex(linear.Artifact.ChecksumSha256));
+                    bucket.ReadUnavailable = candidate => candidate == key;
                     try
                     {
                         await provider.GetRequiredService<CenteredWindowCoordinator>().CloseReadyAsync(token).ConfigureAwait(false);
                     }
                     finally
                     {
-                        File.Move(temporarilyUnavailable, payload);
+                        bucket.ReadUnavailable = null;
                     }
                 }
             }
@@ -392,8 +380,7 @@ public sealed partial class VirtualSkyCameraModuleTests
             if (closeAfterDeadline)
                 await reopened.GetRequiredService<CenteredWindowCoordinator>().CloseDueAsync(token).ConfigureAwait(false);
             var reopenedStore = reopened.GetRequiredService<SqliteCaptureProcessingStore>();
-            var publisher = reopened.GetRequiredService<CenteredViewPublicationWorker>();
-            await publisher.DrainCameraAsync(ids[4].Camera, null, CancellationToken.None, token).ConfigureAwait(false);
+            await DrainCenteredCameraAsync(reopened, ids[4].Camera, null, token).ConfigureAwait(false);
             var reopenedViews = reopened.GetRequiredService<SqliteCenteredViews>();
             var archive = Assert.ContainsSingle(await reopenedViews.ReadArchiveAsync(ids[4].CaptureId, token).ConfigureAwait(false));
             var latestView = await reopenedViews.ReadRevisionAsync(archive.Base.BaseId, archive.LatestRevisionId, token).ConfigureAwait(false);
@@ -402,7 +389,7 @@ public sealed partial class VirtualSkyCameraModuleTests
             Assert.AreEqual(CenteredViewReadiness.Incompatible, settledLayer.Readiness);
             Assert.AreEqual("centered.product-failed/measurement-publication-io", settledLayer.Reason);
             Assert.IsNull(settledLayer.Drawable);
-            await publisher.DrainCameraAsync(ids[4].Camera, null, CancellationToken.None, token).ConfigureAwait(false);
+            await DrainCenteredCameraAsync(reopened, ids[4].Camera, null, token).ConfigureAwait(false);
             Assert.AreEqual(archive.LatestRevisionId, Assert.ContainsSingle(await reopenedViews
                 .ReadArchiveAsync(ids[4].CaptureId, token).ConfigureAwait(false)).LatestRevisionId);
             var recovered = await reopenedStore.ReadCenteredWindowByReferenceAsync(ids[2].CaptureId, token).ConfigureAwait(false);
@@ -594,10 +581,8 @@ public sealed partial class VirtualSkyCameraModuleTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    [DataRow(false, true)]
-    [DataRow(false, true, true)]
     public async Task CenteredRuntime_DoesNotBackdateACalendarOrRawCommitAcrossTheCutoff(
-        bool dispatchCrossesCutoff, bool migrateLegacyClock = false, bool priorAvailabilityBuild = false)
+        bool dispatchCrossesCutoff)
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-centered-raw-cutoff");
         var token = TestContext.CancellationToken;
@@ -645,30 +630,11 @@ public sealed partial class VirtualSkyCameraModuleTests
                 if (!dispatchCrossesCutoff)
                     Assert.IsLessThan(window.DeadlineUtc, head.AcquisitionHead.CommittedUtc);
                 Assert.IsGreaterThan(window.DeadlineUtc, clock.UtcNow);
-                if (migrateLegacyClock)
-                {
-                    using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")};Pooling=False");
-                    await connection.OpenAsync(token).ConfigureAwait(false);
-                    using var command = connection.CreateCommand();
-                    command.CommandText = SqliteCaptureProcessingSchemaTests.DropCenteredRegistrationStateSql + "\n" + """
-                        DROP INDEX ix_processing_outputs_astrometry_lookup;
-                        UPDATE processing_centered_attempt_calendar SET admitted_ticks = $legacy WHERE attempt_id = $attempt;
-                        """ + "\n" + (priorAvailabilityBuild
-                        ? "DROP INDEX ix_processing_centered_output_availability_cutoff;\n" +
-                          SqliteCaptureProcessingStore.LegacyCenteredAvailabilityCutoffIndexForTests
-                        : "DROP TABLE processing_centered_output_availability;");
-                    command.Parameters.AddWithValue("$legacy", window.DeadlineUtc.AddMilliseconds(-1).UtcTicks);
-                    command.Parameters.AddWithValue("$attempt", last.Reservation.Pending.Key.AttemptId.ToString("N"));
-                    await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                }
             }
 
             using var restarted = CenteredRuntimeProvider(root, clock);
             var ingressAfter = restarted.GetRequiredService<RawCaptureIngress>();
             await ingressAfter.InitializeAsync(token).ConfigureAwait(false);
-            if (migrateLegacyClock)
-                Assert.IsTrue(await restarted.GetRequiredService<SqliteCaptureProcessingStore>()
-                    .RecoverUnobservedCenteredEvidenceAsync(token).ConfigureAwait(false));
             await restarted.GetRequiredService<CenteredWindowCoordinator>().CloseDueAsync(token).ConfigureAwait(false);
             var closed = await restarted.GetRequiredService<ICenteredWindowReader>().ReadAsync(window.ReferenceCaptureId, token)
                 .ConfigureAwait(false);
@@ -676,10 +642,8 @@ public sealed partial class VirtualSkyCameraModuleTests
             Assert.AreEqual(window.DeadlineUtc, closed.EvidenceCutoffUtc);
             Assert.AreEqual(CenteredWindowSlotState.MissingExposure, closed.Slots[4].State);
             var frozenSlotStart = closed.Slots[4].ExpectedStartUtc;
-            Assert.AreEqual(start.AddSeconds(4).AddMilliseconds(dispatchCrossesCutoff || migrateLegacyClock ? 0 : 80), frozenSlotStart);
+            Assert.AreEqual(start.AddSeconds(4).AddMilliseconds(dispatchCrossesCutoff ? 0 : 80), frozenSlotStart);
             Assert.IsFalse(closed.Slots.Any(slot => slot.Exposure?.CaptureId == late));
-            if (migrateLegacyClock)
-                Assert.AreEqual(CenteredWindowSlotState.MissingExposure, closed.Slots[2].State);
         }
         finally
         {
@@ -804,20 +768,10 @@ public sealed partial class VirtualSkyCameraModuleTests
                 var store = initial.GetRequiredService<SqliteCaptureProcessingStore>();
                 var output = await store.ReadOutputByArtifactIdAsync(linear.Product.ArtifactId, token).ConfigureAwait(false);
                 Assert.IsNotNull(output);
-                var payload = Path.Combine(root, output.PayloadRelativePath);
-                var displaced = payload + ".availability-probe";
                 clock.UtcNow = window.DeadlineUtc.AddMilliseconds(lossOffset);
-                File.Move(payload, displaced);
-                try
-                {
-                    await store.TransitionOutputUnavailableAsync(output.OutputIdentitySha256, "Missing", "test.payload-unavailable", null, token)
-                        .ConfigureAwait(false);
-                    Assert.AreEqual("Missing", (await store.ReadOutputByArtifactIdAsync(linear.Product.ArtifactId, token).ConfigureAwait(false))!.AvailabilityState);
-                }
-                finally
-                {
-                    File.Move(displaced, payload);
-                }
+                await store.TransitionOutputUnavailableAsync(output.OutputIdentitySha256, "Missing", "test.payload-unavailable", null, token)
+                    .ConfigureAwait(false);
+                Assert.AreEqual("Missing", (await store.ReadOutputByArtifactIdAsync(linear.Product.ArtifactId, token).ConfigureAwait(false))!.AvailabilityState);
                 clock.UtcNow = window.DeadlineUtc.AddMilliseconds(restoreOffset);
                 await store.RestoreMissingOutputAvailableAsync(output.OutputIdentitySha256, token).ConfigureAwait(false);
                 Assert.AreEqual("Available", (await store.ReadOutputByArtifactIdAsync(linear.Product.ArtifactId, token).ConfigureAwait(false))!.AvailabilityState);
