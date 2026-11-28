@@ -111,6 +111,7 @@ internal static partial class SiloRuntimeProfile
     public const string StoreIdSetting = "CameraAgent__Silo__StoreId";
     public const string StorageBindingIdSetting = "CameraAgent__Silo__StorageBindingId";
     public const string WriterGenerationSetting = "CameraAgent__Silo__WriterGeneration";
+    public const string WriterAuthoritySetting = "CameraAgent__Silo__WriterAuthoritySha256";
 
     /// <summary>The setting files CameraAgent reads to find and authenticate its installed store.</summary>
     public static IReadOnlyDictionary<string, string> CameraAgentSettings(Guid instanceId, Guid firstBootPauseId)
@@ -137,7 +138,7 @@ internal static partial class SiloRuntimeProfile
     public static IReadOnlyDictionary<string, string> BindingSettings(SiloInstallationIdentity silo)
     {
         ArgumentNullException.ThrowIfNull(silo);
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        var settings = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [StateContractSetting] = silo.StateContract,
             [BucketSetting] = silo.Bucket,
@@ -145,6 +146,9 @@ internal static partial class SiloRuntimeProfile
             [StorageBindingIdSetting] = silo.StorageBindingId,
             [WriterGenerationSetting] = silo.WriterGeneration.ToString(CultureInfo.InvariantCulture)
         };
+        if (silo.WriterAuthoritySha256 is { } digest)
+            settings.Add(WriterAuthoritySetting, digest);
+        return settings;
     }
 
     /// <summary>The writer credential's setting files, written only after the server generates it.</summary>
@@ -172,7 +176,7 @@ internal static partial class SiloRuntimeProfile
       io.hvo.skymonitor.component: Silo
       io.hvo.skymonitor.instance-id: ${HVO_INSTANCE_ID:?instance id required}
     user: "${HVO_RUNTIME_UID:?uid required}:${HVO_RUNTIME_GID:?gid required}"
-    command: [server, /data, --address, ":9000"]
+    command: [server, /data, --address, ":9000", --certs-dir, /run/hvo-silo/certs]
     environment:
       MINIO_BROWSER: "off"
       MINIO_FS_OSYNC: "on"
@@ -666,7 +670,7 @@ networks:
     [GeneratedRegex("^[A-Z0-9]{20}$", RegexOptions.CultureInvariant)]
     private static partial Regex GeneratedKeyPattern();
 
-    [GeneratedRegex("^CameraAgent__Silo__[A-Za-z]{1,40}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^CameraAgent__Silo__[A-Za-z][A-Za-z0-9]{0,39}$", RegexOptions.CultureInvariant)]
     private static partial Regex BindingSettingPattern();
 
     [GeneratedRegex("^[A-Za-z0-9-]{1,64}$", RegexOptions.CultureInvariant)]

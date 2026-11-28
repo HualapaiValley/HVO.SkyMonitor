@@ -1,16 +1,172 @@
 using System.Diagnostics;
 using System.Formats.Tar;
+using System.Text.Json;
+using Amazon.S3.Model;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.Deployment.Contracts;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Silo;
 
 public sealed partial class SiloStockStoreTests
 {
+    [TestMethod]
+    [TestCategory("Integration")]
+    public async Task RecoveredStockWriterReopensHistoryAndIssuesInWitnessedGeneration()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Stock writer recovery requires Linux volume ownership.");
+            return;
+        }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromMinutes(3));
+        var token = deadline.Token;
+        using var directory = new ArchiveTestDirectory();
+        var dataRoot = Directory.CreateDirectory(Path.Combine(directory.Path, "silo")).FullName;
+        var stateRoot = Directory.CreateDirectory(Path.Combine(directory.Path, "state")).FullName;
+        var witnessRoot = Directory.CreateDirectory(Path.Combine(directory.Path, "backup-witness")).FullName;
+        var recoveredOptions = new CameraAgentHostOptions { RawIngressRoot = stateRoot };
+        var orbitalSettings = OrbitalElementsServiceCollectionExtensions.CreateStoreSettings(recoveredOptions);
+        var owner = await ReadDirectoryOwnerAsync(dataRoot, token).ConfigureAwait(false);
+        var access = RandomHex(12);
+        var secret = RandomHex(24);
+        var id = Guid.NewGuid();
+        var binding = new SiloStorageBinding(id.ToString("D"), CameraAgentSiloBinding.StoreIdFor(id), CameraAgentSiloBinding.BucketFor(id));
+        var primary = BuildStockContainer(access, secret, "on", dataRoot: dataRoot, user: owner);
+        (string Access, string Secret) formerWriter;
+        string first;
+        await using (primary.ConfigureAwait(false))
+        {
+            await primary.StartAsync(token).ConfigureAwait(false);
+            using var initial = SiloS3ObjectStore.CreateClient(Endpoint(primary), access, secret);
+            await CreateVersionedBucketAsync(initial, binding.Bucket, token).ConfigureAwait(false);
+            formerWriter = await CreateWriterAsync(primary, binding, token).ConfigureAwait(false);
+            await InstallBindingAsync(initial, binding, formerWriter.Access, token).ConfigureAwait(false);
+            first = await AcceptColdBackupCaptureAsync(stateRoot,
+                InstalledSettings(binding, Endpoint(primary), formerWriter, Guid.NewGuid(), RandomHex(24)), token).ConfigureAwait(false);
+            using var orbital = new SqliteOrbitalElementsStore(orbitalSettings, TimeProvider.System, NullLogger<SqliteOrbitalElementsStore>.Instance);
+            var attempt = await orbital.TryBeginAttemptAsync("before-replacement", OrbitalAttemptTrigger.Manual, token).ConfigureAwait(false);
+            Assert.AreEqual(OrbitalAdmissionStatus.Admitted, attempt.Status);
+            await orbital.RecordHaltAsync(attempt.AttemptId!, 503, "provider-rejected-post-cutoff", token).ConfigureAwait(false);
+            await primary.StopAsync(token).ConfigureAwait(false);
+        }
+
+        var recovered = BuildStockContainer(access, secret, "on", dataRoot: dataRoot, user: owner);
+        await using var recoveredLease = recovered.ConfigureAwait(false);
+        await recovered.StartAsync(token).ConfigureAwait(false);
+        var removed = await recovered.ExecAsync(["/bin/sh", "-c", $$"""
+            export MC_HOST_fixture="http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@127.0.0.1:9000"
+            mcli admin accesskey rm fixture/ '{{formerWriter.Access}}'
+            """], token).ConfigureAwait(false);
+        Assert.AreEqual(0L, removed.ExitCode, "The previous writer credential must be removed.");
+        var replacementWriter = await CreateWriterAsync(recovered, binding, token).ConfigureAwait(false);
+        using var admin = SiloS3ObjectStore.CreateClient(Endpoint(recovered), access, secret);
+        var descriptor = new SiloStoreDescriptor(binding.StoreId, binding.Bucket, SiloStoreClass.Local, SiloRetrieval.Online,
+            PersistenceQualified: true);
+        using var oldClient = SiloS3ObjectStore.CreateClient(Endpoint(recovered), formerWriter.Access, formerWriter.Secret);
+        var oldStore = new SiloS3ObjectStore(oldClient, descriptor, TimeSpan.FromSeconds(10));
+        await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(() =>
+            oldStore.PutCreateOnlyAsync(Put("p/full/retired-writer", "stale writer"u8.ToArray()), token).AsTask()).ConfigureAwait(false);
+
+        string proof;
+        var floor = SiloGenerationWitnessRecord.FirstIdentity(2);
+        using (var recoveryState = SiloStateRoot.Acquire(Path.Combine(stateRoot, ".silo")))
+        using (var client = SiloS3ObjectStore.CreateClient(Endpoint(recovered), replacementWriter.Access, replacementWriter.Secret))
+        {
+            var state = new SiloPublicationState(recoveryState.PublicationDatabasePath, binding, TimeProvider.System);
+            var oldHead = await state.ReadHeadAsync(token).ConfigureAwait(false);
+            var genesis = await state.ReadCommittedSegmentAsync(new(1, 1), token).ConfigureAwait(false);
+            Assert.IsNotNull(genesis);
+            var store = new SiloS3ObjectStore(client, descriptor, TimeSpan.FromSeconds(10));
+            using var writer = new SiloJournalWriter(state, recoveryState.Spool, store, binding, TimeProvider.System);
+            var witnesses = new SiloGenerationWitnesses(binding, Guid.NewGuid(),
+                [new SiloBackupGenerationLedger("backup-target", PhysicalRoot.Open(witnessRoot))]);
+            await witnesses.ReserveAsync(0, Guid.NewGuid(), "source-daemon", genesis.Sha256, token).ConfigureAwait(false);
+            var opened = await witnesses.OpenAfterFenceAsync(writer, oldHead, Guid.NewGuid(), "replacement-daemon",
+                new Dictionary<string, long>
+                {
+                    ["capture-sequence"] = floor,
+                    ["capture-control-version"] = floor
+                }, token).ConfigureAwait(false);
+            Assert.AreEqual(new SiloJournalPosition(2, 1), opened.Opening.Position);
+            proof = await SiloLocalGenerationAuthority.WriteAsync(recoveryState.Root, opened.Evidence, token).ConfigureAwait(false);
+        }
+        await admin.PutObjectAsync(new PutObjectRequest
+        {
+            BucketName = binding.Bucket,
+            Key = CameraAgentSiloBinding.FenceKey,
+            ContentBody = JsonSerializer.Serialize(new
+            {
+                format = CameraAgentSiloBinding.FenceFormat,
+                instanceId = binding.InstanceId,
+                storageBindingId = binding.BindingId,
+                writerGeneration = 2,
+                writerAccessKeyId = replacementWriter.Access
+            })
+        }, token).ConfigureAwait(false);
+        var seed = new FirstBootPauseIdentity(Guid.NewGuid());
+        var paused = await FirstBootStateInitializer.InitializeRecoveryAsync(recoveredOptions, seed, 2, token).ConfigureAwait(false);
+        Assert.AreEqual(floor, paused.Version);
+        Assert.IsTrue(paused.InForce);
+        Assert.AreEqual(paused,
+            await FirstBootStateInitializer.InitializeRecoveryAsync(recoveredOptions, seed, 2, token).ConfigureAwait(false));
+        using (var orbital = new SqliteOrbitalElementsStore(orbitalSettings, TimeProvider.System, NullLogger<SqliteOrbitalElementsStore>.Instance))
+        {
+            var attempt = await orbital.TryBeginAttemptAsync("after-replacement", OrbitalAttemptTrigger.Manual, token).ConfigureAwait(false);
+            Assert.AreEqual(OrbitalAdmissionStatus.Halted, attempt.Status);
+            Assert.AreEqual("provider-rejected-post-cutoff", attempt.Halt!.Reason);
+            Assert.IsNotNull(attempt.NextPermittedAttemptUtc);
+        }
+        using (var weather = new SqliteSwpcStore(SpaceWeatherServiceCollectionExtensions.CreateStoreSettings(recoveredOptions),
+            NullLogger<SqliteSwpcStore>.Instance))
+        {
+            var held = await weather.ReadAsync(DateTimeOffset.UtcNow, token).ConfigureAwait(false);
+            Assert.AreEqual("space-weather.recovery-provider-authority-unknown", held.ProviderHalt!.ReasonCode);
+        }
+        var control = new SqliteCaptureControlStore(Path.Combine(stateRoot, "journal", "raw-ingress.db"), 5, TimeProvider.System);
+        await Assert.ThrowsExactlyAsync<CaptureControlConflictException>(() =>
+            control.BeginAsync(CaptureControlTarget.Running, "stale-source-resume", 1, "operator", null, token, firstBootPause: seed))
+            .ConfigureAwait(false);
+        await control.BeginAsync(CaptureControlTarget.Running, seed.ResumeKey, floor, seed.Actor,
+            FirstBootPauseIdentity.ResumeReason, token, firstBootPause: seed).ConfigureAwait(false);
+
+        var settings = InstalledSettings(binding, Endpoint(recovered), replacementWriter, seed.Id, RandomHex(24));
+        settings["CameraAgent:Silo:WriterGeneration"] = "2";
+        settings["CameraAgent:Silo:WriterAuthoritySha256"] = proof;
+        var next = await AcceptColdBackupCaptureAsync(stateRoot, settings, token).ConfigureAwait(false);
+        Assert.AreNotEqual(first, next);
+        using var raw = await OpenRawJournalAsync(stateRoot, token).ConfigureAwait(false);
+        using var captures = raw.CreateCommand();
+        captures.CommandText = "SELECT MAX(capture_sequence) FROM raw_captures;";
+        Assert.AreEqual(floor, await captures.ExecuteScalarAsync(token).ConfigureAwait(false));
+        using var rebuiltState = SiloStateRoot.Acquire(Path.Combine(stateRoot, ".silo"));
+        using var rebuiltClient = SiloS3ObjectStore.CreateClient(Endpoint(recovered), replacementWriter.Access, replacementWriter.Secret);
+        var rebuiltStore = new SiloS3ObjectStore(rebuiltClient, descriptor, TimeSpan.FromSeconds(10));
+        var stores = new SiloStoreSet(rebuiltStore);
+        var authority = SiloLocalGenerationAuthority.Read(rebuiltState.Root, binding, 2, proof);
+        var writerState = new SiloPublicationState(rebuiltState.PublicationDatabasePath, binding, TimeProvider.System);
+        var evidence = await writerState.ReadWriterEvidenceAsync(token).ConfigureAwait(false);
+        var rebuilt = await SiloCatalog.RebuildAsync(rebuiltState, binding, stores, authority, SiloNoAuthorityEvidence.Instance,
+            TimeProvider.System, new(rebuiltStore, Writer: evidence), token).ConfigureAwait(false);
+        Assert.AreEqual(evidence.Head, rebuilt.Authority.PrefixEnd);
+        using var catalogIndex = new SiloCatalogIndex(rebuiltState.IndexDatabasePath, binding, TimeProvider.System);
+        var catalog = new SiloCatalog(catalogIndex, stores, authority);
+        Assert.IsTrue((await catalog.ReopenAsync(first, "raw-1", token).ConfigureAwait(false)).Reopenable);
+        Assert.IsTrue((await catalog.ReopenAsync(next, "raw-1", token).ConfigureAwait(false)).Reopenable);
+        TestContext.WriteLine(FormattableString.Invariant($"Witnessed generation 2 admitted capture sequence {floor}."));
+    }
+
     [TestMethod]
     [TestCategory("Integration")]
     public async Task FailedStockReplacementPreservesTheRetainedVolumeAndColdVersionCutoff()

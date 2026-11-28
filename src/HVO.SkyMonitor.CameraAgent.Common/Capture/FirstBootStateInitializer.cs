@@ -1,5 +1,11 @@
+using System.Collections.Immutable;
+using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture;
 
@@ -30,5 +36,45 @@ public static class FirstBootStateInitializer
         if (!status.Seeded || status.Resumed || status.State != "paused" || status.Version != 1 || !status.InForce)
             throw new InvalidDataException("The capture state is not the new instance's first-boot pause.");
         return status;
+    }
+
+    internal static async Task<FirstBootPauseStatus> InitializeRecoveryAsync(
+        CameraAgentHostOptions options, FirstBootPauseIdentity seed, long generation, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(generation, 2);
+        var databasePath = Path.Combine(Path.GetFullPath(options.RawIngressRoot), "journal", "raw-ingress.db");
+        if (!File.Exists(databasePath))
+            throw new InvalidDataException("The recovered capture-control journal is missing.");
+        var floor = SiloGenerationWitnessRecord.FirstIdentity(generation);
+        var store = new SqliteCaptureControlStore(databasePath, options.RawIngressSqliteBusyTimeoutSeconds, TimeProvider.System);
+        var before = await store.ReadFirstBootPauseAsync(seed, cancellationToken, readOnly: true).ConfigureAwait(false);
+        if (before.Version >= floor && (before.Version != floor || !before.Seeded || !before.InForce || before.Resumed || before.State != "paused"))
+            throw new InvalidDataException("The capture-control journal already reached this recovery generation.");
+        await HoldProvidersAsync(options, seed, cancellationToken).ConfigureAwait(false);
+        await store.SeedRecoveryPauseAsync(seed, floor, cancellationToken).ConfigureAwait(false);
+        var status = await store.ReadFirstBootPauseAsync(seed, cancellationToken).ConfigureAwait(false);
+        if (!status.Seeded || status.Resumed || status.State != "paused" || status.Version != floor || !status.InForce)
+            throw new InvalidDataException("The recovered writer does not hold its new capture-control pause.");
+        return status;
+    }
+
+    private static async Task HoldProvidersAsync(CameraAgentHostOptions options, FirstBootPauseIdentity seed, CancellationToken cancellationToken)
+    {
+        using var orbital = new SqliteOrbitalElementsStore(OrbitalElementsServiceCollectionExtensions.CreateStoreSettings(options),
+            TimeProvider.System, NullLogger<SqliteOrbitalElementsStore>.Instance);
+        await orbital.HoldAfterRecoveryAsync(cancellationToken).ConfigureAwait(false);
+
+        using var weather = new SqliteSwpcStore(SpaceWeatherServiceCollectionExtensions.CreateStoreSettings(options),
+            NullLogger<SqliteSwpcStore>.Instance);
+        var now = DateTimeOffset.UtcNow;
+        var state = await weather.ReadAsync(now, cancellationToken).ConfigureAwait(false);
+        if (state.ProviderHalt is not null)
+            return;
+        var result = await weather.ChangeHaltAsync(new SwpcHaltCommand(seed.Id, state.Revision, now,
+            new(null, new("space-weather.recovery-provider-authority-unknown", now)),
+            state.Products.ToImmutableDictionary(static item => item.Key, static item => item.Value.Checkpoint)),
+            cancellationToken).ConfigureAwait(false);
+        if (result.View.ProviderHalt is null)
+            throw new InvalidDataException("The space-weather provider could not be held during recovery.");
     }
 }

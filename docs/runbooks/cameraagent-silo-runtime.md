@@ -194,7 +194,8 @@ CameraAgent verification are explicit maintenance steps after the source bucket 
   versioned.
 - Install refuses unless the archive is verified. The installer keeps owner-only copies of the authority and
   credential under `config/silo-archive/`. The manifest records the endpoint, bucket, authority SHA-256, access key ID
-  and the server certificate SHA-256 seen at install, never the secret.
+  and the server certificate SHA-256 seen at install, never the secret. The installer also supplies the public CA to the
+  stock Silo process through its read-only certificate directory, so a restart retains archive trust.
 - `silo-verify` probes again and reports the archive's state and a fixed reason; it never prints server text.
 
 | State | Reasons | Readiness |
@@ -207,8 +208,9 @@ CameraAgent verification are explicit maintenance steps after the source bucket 
 
 Use the same pinned November 12, 2026 stock image for both Silo servers and use `mc` from that image. The archive
 has a separate Silo deployment identity, failure domain, ext4 data root and credentials. Run both stores with
-`MINIO_FS_OSYNC=on`. Give the source Silo an outbound route to the archive's HTTPS name and trust its CA in
-Silo's `certs/CAs` directory. For an installed source on an internal Docker network, one option is an
+`MINIO_FS_OSYNC=on`. Give the source Silo an outbound route to the archive's HTTPS name. On installer-managed
+stock Silo, the archive CA comes from `config/silo-root/certs/CAs/archive.pem` and is visible only to Silo and the
+runtime account. For an installed source on an internal Docker network, one option is an
 operator-managed TCP relay bound to the private bridge gateway. Resolve the archive's canonical name to that
 gateway inside the source Silo, forward only to the archive, and pass TLS through. CameraAgent separately needs
 direct HTTPS access to the same archive. Its leaf certificate must match the configured name or IP in its

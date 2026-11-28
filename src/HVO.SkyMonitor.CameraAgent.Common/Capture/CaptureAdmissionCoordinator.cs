@@ -1049,6 +1049,26 @@ internal sealed class SqliteCaptureControlStore(
             "completed", CaptureAdmissionState.Paused, 1, true, now, now, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Install a new owned pause and invalidate every capture-control version from the superseded writer.</summary>
+    internal async Task SeedRecoveryPauseAsync(FirstBootPauseIdentity seed, long floor, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginImmediate(connection);
+        var current = await ReadStateAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        var latest = await ReadLatestCommandKeyAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (latest == seed.PauseKey && current is { State: CaptureAdmissionState.Paused } && current.Version == floor)
+            return;
+        if (current.Version >= floor)
+            throw new InvalidDataException("The capture-control journal already reached this recovery generation.");
+        var now = UtcNow();
+        _ = await UpdateStateAsync(connection, transaction, CaptureAdmissionState.Paused, floor, now, cancellationToken).ConfigureAwait(false);
+        await InsertCommandAsync(connection, transaction, seed.PauseKey,
+            PayloadHash(CaptureControlTarget.Paused, current.Version, seed.Actor, FirstBootPauseIdentity.PauseReason),
+            CaptureControlTarget.Paused, current.Version, seed.Actor, FirstBootPauseIdentity.PauseReason,
+            "completed", CaptureAdmissionState.Paused, floor, true, now, now, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     internal async Task<FirstBootPauseStatus> ReadFirstBootPauseAsync(FirstBootPauseIdentity seed, CancellationToken cancellationToken,
         bool readOnly = false)
     {

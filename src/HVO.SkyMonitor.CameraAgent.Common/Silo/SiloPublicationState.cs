@@ -395,6 +395,21 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
             ? new(position, reader.GetString(0), reader.GetString(1)) : null;
     }
 
+    internal async ValueTask<SiloCommittedSegment?> ReadNextCommittedSegmentAsync(
+        SiloJournalPosition after, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT generation, sequence, sha256, version_id FROM journal_operations
+            WHERE (generation, sequence) > ($g, $s)
+            ORDER BY generation, sequence LIMIT 1;
+            """, ("$g", after.Generation), ("$s", after.Sequence));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(new(reader.GetInt64(0), reader.GetInt64(1)), reader.GetString(2), reader.GetString(3))
+            : null;
+    }
+
     /// <summary>Whether this writer made the publication visible: its own proof that the first P4 happened.</summary>
     public async ValueTask<bool> ReachedFirstP4Async(string groupId, string revisionId, CancellationToken cancellationToken)
     {

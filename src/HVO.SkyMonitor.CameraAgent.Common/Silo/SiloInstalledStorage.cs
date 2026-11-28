@@ -20,10 +20,13 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
     private readonly SiloStateRoot _root;
     private readonly PhysicalRoot _rawRoot;
     private readonly SiloJournalWriter _journal;
+    private readonly long _writerGeneration;
+    private readonly ISiloGenerationWitness _generationWitness;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _initialization = new(1, 1);
     private readonly bool _publicationStateExisted;
     private bool _localInitialized;
+    private bool _captureControlFloorVerified;
     private bool _bindingVerified;
     private int _disposed;
 
@@ -46,12 +49,14 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         try
         {
             Binding = settings.Binding;
+            _writerGeneration = settings.WriterGeneration;
+            _generationWitness = SiloLocalGenerationAuthority.Read(_root.Root, Binding, _writerGeneration, settings.WriterAuthoritySha256);
             _publicationStateExisted = File.Exists(_root.PublicationDatabasePath);
             Spool = payloadSpool ?? new SiloFilePayloadSpool(_root, settings.MaximumStagedBytes, settings.MaximumStagedFiles);
             _installed = installedStore ?? new(settings);
             State = new(_root.PublicationDatabasePath, Binding, clock);
             Index = new(_root.IndexDatabasePath, Binding, clock);
-            Catalog = new(Index, new SiloStoreSet(decorateReadStore?.Invoke(_installed.Store) ?? _installed.Store), SiloNoAuthorityEvidence.Instance, faults);
+            Catalog = new(Index, new SiloStoreSet(decorateReadStore?.Invoke(_installed.Store) ?? _installed.Store), _generationWitness, faults);
             _journal = new(State, _root.Spool, _installed.Store, Binding, clock, faults);
             Publisher = new(State, _root.Spool, _journal, Catalog, Spool, Binding, clock, faults);
             DiskBudget = SiloFilesystemObservation.CreateBudget(_root.Root.Path, settings.DataRoot,
@@ -174,7 +179,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             }
 
             var head = await State.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
-            if (head.WriterGeneration != 1)
+            if (head.WriterGeneration != _writerGeneration || _writerGeneration > 1 && head.Generation != _writerGeneration)
                 throw new SiloConflictException("silo.writer-generation-mismatch", "The Silo writer State belongs to a different generation.");
             if (head.Position is { } position)
             {
@@ -183,6 +188,15 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
                 var bytes = await SiloVerifier.ReadExactMetadataAsync(_installed.Store, locator, cancellationToken).ConfigureAwait(false);
                 if (bytes is null || SiloHash.Sha256(bytes) != head.Sha256)
                     throw new SiloConflictException("silo.writer-head-changed", "The installed Silo store no longer contains the exact committed journal head.");
+                if (_writerGeneration > 1)
+                {
+                    await VerifyGenerationOpeningAsync(position, bytes, cancellationToken).ConfigureAwait(false);
+                    if (!_captureControlFloorVerified)
+                    {
+                        await VerifyCaptureControlFloorAsync(cancellationToken).ConfigureAwait(false);
+                        _captureControlFloorVerified = true;
+                    }
+                }
             }
             else
             {
@@ -200,6 +214,41 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         {
             _initialization.Release();
         }
+    }
+
+    private async ValueTask VerifyCaptureControlFloorAsync(CancellationToken cancellationToken)
+    {
+        var path = _rawRoot.Resolve(Path.Combine("journal", "raw-ingress.db"));
+        using var database = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString());
+        await database.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = database.CreateCommand();
+        command.CommandText = "SELECT version FROM capture_control_state WHERE state_key = 1;";
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not long version ||
+            version < SiloGenerationWitnessRecord.FirstIdentity(_writerGeneration) ||
+            version >= SiloGenerationWitnessRecord.FirstIdentity(_writerGeneration + 1))
+            throw new SiloConflictException("silo.capture-control-floor-unproven", "The recovered writer has no durable capture-control floor.");
+    }
+
+    private async ValueTask VerifyGenerationOpeningAsync(
+        SiloJournalPosition head, byte[] headBytes, CancellationToken cancellationToken)
+    {
+        var position = new SiloJournalPosition(_writerGeneration, 1);
+        var committed = await State.ReadCommittedSegmentAsync(position, cancellationToken).ConfigureAwait(false);
+        if (committed is null)
+            throw new SiloConflictException("silo.writer-opening-missing", "The recovered writer generation has no committed opening.");
+        var key = SiloObjectNamespace.SegmentKey(position);
+        var bytes = head == position ? headBytes : await SiloVerifier.ReadExactMetadataAsync(
+            _installed.Store, new(Binding.StoreId, Binding.Bucket, key, committed.VersionId), cancellationToken).ConfigureAwait(false);
+        if (bytes is null || SiloHash.Sha256(bytes) != committed.Sha256 ||
+            SiloJson.ReadSegment(bytes, key) is not { } segment || segment.StorageBindingId != Binding.BindingId ||
+            segment.InstanceId != Binding.InstanceId || segment.Position != position ||
+            segment.Records[0] is not SiloGenerationOpenRecord open || !_generationWitness.IsWitnessed(open, position, committed.Sha256))
+            throw new SiloConflictException("silo.writer-opening-unproven", "The current Silo writer opening does not match its independent witnesses.");
     }
 
     public async ValueTask<CameraAgentSiloVerificationResult> VerifyAsync(CancellationToken cancellationToken)
@@ -222,7 +271,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
             await State.CommittedSha256Async(cutoff, cancellationToken).ConfigureAwait(false) != cursorSha)
             throw new SiloConflictException("silo.catalog-recovering", "The Silo catalog has not reached the committed journal head.");
 
-        var journal = new SiloJournalWalker(_installed.Store, Binding, SiloNoAuthorityEvidence.Instance);
+        var journal = new SiloJournalWalker(_installed.Store, Binding, _generationWitness);
         var bound = new SiloJournalBound(true, cutoff, cursorSha, State);
         var end = await journal.WalkAsync(null, null, static _ => ValueTask.FromResult(true), cancellationToken, bound).ConfigureAwait(false);
         if (end.Reason != SiloPrefixEnd.Tail || !bound.IsReachedBy(end.Last, end.LastSha256))

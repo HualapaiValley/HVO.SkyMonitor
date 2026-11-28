@@ -1,3 +1,4 @@
+using System.Globalization;
 using HVO.SkyMonitor.Deployment.Contracts;
 using Microsoft.Extensions.Configuration;
 
@@ -10,7 +11,7 @@ internal sealed class SiloInstalledSettings
         foreach (var setting in section.GetChildren())
         {
             if (setting.Key.ToUpperInvariant() is not ("STATECONTRACT" or "STOREID" or "BUCKET" or "STORAGEBINDINGID" or
-                "WRITERGENERATION" or "ENDPOINT" or "ACCESSKEY" or "SECRETKEY" or "DATAROOT" or
+                "WRITERGENERATION" or "WRITERAUTHORITYSHA256" or "ENDPOINT" or "ACCESSKEY" or "SECRETKEY" or "DATAROOT" or
                 "MAXIMUMSTAGEDBYTES" or "MAXIMUMSTAGEDFILES" or "RECLAIMCAPTUREHOURBYTES"))
                 throw new InvalidOperationException("CameraAgent:Silo contains an unsupported storage setting. Use the settings from a fresh Silo installation.");
         }
@@ -33,8 +34,13 @@ internal sealed class SiloInstalledSettings
         if (Required("StorageBindingId") != Binding.BindingId)
             throw new InvalidOperationException("The configured Silo storage binding belongs to a different instance.");
 
-        if (Required("WriterGeneration") != "1")
-            throw new InvalidOperationException("This CameraAgent opens only the installer-issued first Silo writer generation.");
+        if (!long.TryParse(Required("WriterGeneration"), NumberStyles.None, CultureInfo.InvariantCulture, out var generation) ||
+            generation is < 1 or > SiloGenerationWitnessRecord.MaximumGeneration)
+            throw new InvalidOperationException("The installed Silo writer generation is invalid.");
+        WriterGeneration = generation;
+        WriterAuthoritySha256 = section["WriterAuthoritySha256"];
+        if (generation == 1 ? WriterAuthoritySha256 is not null : !SiloHash.IsValid(WriterAuthoritySha256))
+            throw new InvalidOperationException("The installed Silo writer generation and recovery authority do not match.");
         if (!Uri.TryCreate(Required("Endpoint"), UriKind.Absolute, out var endpoint) || endpoint.Scheme is not ("http" or "https") ||
             endpoint.AbsolutePath != "/" || endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0)
             throw new InvalidOperationException("The installed Silo endpoint must be an HTTP(S) service origin.");
@@ -56,6 +62,10 @@ internal sealed class SiloInstalledSettings
     }
 
     public SiloStorageBinding Binding { get; }
+
+    public long WriterGeneration { get; }
+
+    public string? WriterAuthoritySha256 { get; }
 
     public Uri Endpoint { get; }
 

@@ -89,8 +89,21 @@ public class Program
             var options = builder.Configuration.GetSection("CameraAgent").Get<HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions>() ?? new HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions();
             var seed = options.FirstBootPause.Identity
                 ?? throw new InvalidOperationException("No first-boot pause is configured.");
-            var status = await HVO.SkyMonitor.CameraAgent.Common.Capture.FirstBootStateInitializer.InitializeAsync(
-                options.RawIngressRoot, options.RawIngressSqliteBusyTimeoutSeconds, seed, CancellationToken.None).ConfigureAwait(false);
+            var siloSection = builder.Configuration.GetSection("CameraAgent:Silo");
+            var silo = siloSection.Exists() ? SiloInstalledSettings.Read(siloSection) : null;
+            FirstBootPauseStatus status;
+            if (silo is { WriterGeneration: > 1 })
+            {
+                using var state = SiloStateRoot.Acquire(Path.Combine(Path.GetFullPath(options.RawIngressRoot), ".silo"));
+                _ = SiloLocalGenerationAuthority.Read(state.Root, silo.Binding, silo.WriterGeneration, silo.WriterAuthoritySha256);
+                status = await FirstBootStateInitializer.InitializeRecoveryAsync(options, seed,
+                    silo.WriterGeneration, CancellationToken.None).ConfigureAwait(false);
+            }
+            else
+            {
+                status = await FirstBootStateInitializer.InitializeAsync(
+                    options.RawIngressRoot, options.RawIngressSqliteBusyTimeoutSeconds, seed, CancellationToken.None).ConfigureAwait(false);
+            }
             await Console.Out.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(new
             {
                 outcome = "seeded",

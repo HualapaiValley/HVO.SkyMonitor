@@ -2288,7 +2288,9 @@ internal sealed partial class CameraAgentLifecycleManager
                silo.Bucket == SiloRuntimeProfile.BucketFor(manifest.InstanceId) &&
                silo.StoreId == SiloRuntimeProfile.StoreIdFor(manifest.InstanceId) &&
                silo.StorageBindingId == SiloRuntimeProfile.StorageBindingIdFor(manifest.InstanceId, silo.StoreId, silo.Bucket) &&
-               silo.WriterGeneration == SiloRuntimeProfile.WriterGeneration &&
+               silo.WriterGeneration is >= 1 and <= 999_999 &&
+               (silo.WriterGeneration == SiloRuntimeProfile.WriterGeneration
+                   ? silo.WriterAuthoritySha256 is null : IsSha256(silo.WriterAuthoritySha256)) &&
                SiloRuntimeProfile.AccessKeyPattern().IsMatch(silo.WriterAccessKeyId) &&
                SiloRuntimeProfile.VersionIdPattern().IsMatch(silo.MarkerVersionId) && IsSha256(silo.MarkerSha256) &&
                SiloRuntimeProfile.VersionIdPattern().IsMatch(silo.FenceVersionId) && IsSha256(silo.FenceSha256) &&

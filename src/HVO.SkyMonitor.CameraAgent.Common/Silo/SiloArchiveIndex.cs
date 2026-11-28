@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using Microsoft.Data.Sqlite;
 using static HVO.SkyMonitor.CameraAgent.Common.Silo.SiloSqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -129,21 +131,25 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
 
     internal async ValueTask CompleteAttemptAsync(SiloArchiveWork work, string state, string? reason, DateTimeOffset next,
         SiloCommittedSegment? receipt, DateTimeOffset verifiedUtc, bool resetAttempts, CancellationToken cancellationToken,
-        long? expirySequence = null)
+        SiloJournalPosition? expiryPosition = null)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        if (state == "policy-expired")
+        {
+            var (prefix, _) = await ReadPrefixAsync(connection, null, cancellationToken).ConfigureAwait(false);
+            if (expiryPosition is { } expiry && expiry <= prefix)
+                reason = SettledExpiry;
+            else
+                state = "pending";
+        }
         await ExecuteAsync(connection, null, """
-            UPDATE archive_work SET state = CASE WHEN $state = 'policy-expired' AND
-                    ($expiry IS NULL OR $expiry > (SELECT sequence FROM archive_prefix WHERE row_id = 1)) THEN 'pending' ELSE $state END,
-                reason = CASE WHEN $state = 'policy-expired' AND
-                    $expiry <= (SELECT sequence FROM archive_prefix WHERE row_id = 1) THEN $settled ELSE $reason END,
+            UPDATE archive_work SET state = $state, reason = $reason,
                 next_ticks = $next, attempts = $attempts,
                 receipt_generation = COALESCE($rg, receipt_generation), receipt_sequence = COALESCE($rs, receipt_sequence),
                 receipt_version = COALESCE($version, receipt_version), receipt_sha256 = COALESCE($sha, receipt_sha256),
                 verified_ticks = COALESCE($verified, verified_ticks)
             WHERE generation = $g AND sequence = $s AND record_index = $i;
             """, cancellationToken, ("$state", state), ("$reason", reason), ("$next", Ticks(next)),
-            ("$expiry", expirySequence), ("$settled", SettledExpiry),
             ("$attempts", resetAttempts ? 0 : Math.Min(work.Attempts + 1, 16)), ("$rg", receipt?.Position.Generation),
             ("$rs", receipt?.Position.Sequence), ("$version", receipt?.VersionId), ("$sha", receipt?.Sha256),
             ("$verified", receipt is null ? null : Ticks(verifiedUtc)),
@@ -151,21 +157,53 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             .ConfigureAwait(false);
     }
 
-    internal async ValueTask<(long Sequence, string? Sha256)> ReadPrefixAsync(CancellationToken cancellationToken)
+    internal async ValueTask<(SiloJournalPosition Position, string? Sha256)> ReadPrefixAsync(CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
-        using var command = CreateCommand(connection, null, "SELECT sequence, sha256 FROM archive_prefix WHERE row_id = 1;");
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        return (reader.GetInt64(0), NullableString(reader, 1));
+        return await ReadPrefixAsync(connection, null, cancellationToken).ConfigureAwait(false);
     }
 
-    internal async ValueTask SavePrefixAsync(long sequence, string sha256, CancellationToken cancellationToken)
+    private static async ValueTask<(SiloJournalPosition Position, string? Sha256)> ReadPrefixAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        using var command = CreateCommand(connection, transaction, """
+            SELECT sequence, sha256, (SELECT value FROM silo_meta WHERE key = 'prefixGeneration')
+            FROM archive_prefix WHERE row_id = 1;
+            """);
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            throw new InvalidDataException("The Silo archive prefix is missing.");
+        var sequence = reader.GetInt64(0);
+        var sha256 = NullableString(reader, 1);
+        var generationText = NullableString(reader, 2);
+        var generation = sequence == 0 ? 0L : 1L;
+        if ((generationText is not null &&
+            (!long.TryParse(generationText, NumberStyles.None, CultureInfo.InvariantCulture, out generation) || generation < 1)) ||
+            (sequence == 0 ? generation != 0 || sha256 is not null : sequence < 0 || !SiloHash.IsValid(sha256)))
+            throw new InvalidDataException("The Silo archive prefix is invalid.");
+        return (new(generation, sequence), sha256);
+    }
+
+    internal async ValueTask SavePrefixAsync(SiloJournalPosition position, string sha256, CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, null, """
-            UPDATE archive_prefix SET sequence = $s, sha256 = $sha WHERE row_id = 1 AND sequence < $s;
-            """, cancellationToken, ("$s", sequence), ("$sha", sha256)).ConfigureAwait(false);
+        using var transaction = BeginImmediate(connection);
+        var (previous, previousSha256) = await ReadPrefixAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (position == previous && sha256 == previousSha256)
+            return;
+        if (position <= previous || position.Generation < 1 || position.Sequence < 1 || !SiloHash.IsValid(sha256))
+            throw new InvalidDataException("The Silo archive prefix must advance to a valid journal position.");
+        if (position.Generation > 1 && position.Generation != previous.Generation)
+        {
+            await ExecuteAsync(connection, transaction, """
+                INSERT INTO silo_meta(key, value) VALUES('prefixGeneration', $g)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """, cancellationToken, ("$g", position.Generation.ToString(CultureInfo.InvariantCulture))).ConfigureAwait(false);
+        }
+        await ExecuteAsync(connection, transaction, """
+            UPDATE archive_prefix SET sequence = $s, sha256 = $sha WHERE row_id = 1;
+            """, cancellationToken, ("$s", position.Sequence), ("$sha", sha256)).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA1849", Justification = "SQLite exposes deferred read transactions through this overload.")]
@@ -173,6 +211,7 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
     {
         using var connection = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
         using var transaction = connection.BeginTransaction(deferred: true);
+        var (prefix, _) = await ReadPrefixAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         using var aggregate = CreateCommand(connection, transaction, """
             SELECT COUNT(*), COALESCE(SUM(bytes), 0), MIN(created_ticks),
                 COALESCE(SUM(state = 'blocked'), 0), COALESCE(SUM(state = 'failed'), 0)
@@ -190,17 +229,18 @@ internal sealed class SiloArchiveIndex(string path, SiloArchiveMarker marker)
             WITH first_gap AS (
                 SELECT generation, sequence, record_index FROM archive_work
                 WHERE (state <> 'policy-expired' OR reason IS NOT $settled) AND (
-                    state <> 'reachable' OR receipt_generation IS NOT 1 OR receipt_sequence IS NULL OR
-                    receipt_sequence > (SELECT sequence FROM archive_prefix WHERE row_id = 1))
+                    state <> 'reachable' OR receipt_generation IS NULL OR receipt_sequence IS NULL OR
+                    (receipt_generation, receipt_sequence) > ($prefix_g, $prefix_s))
                 ORDER BY generation, sequence, record_index LIMIT 1
             )
             SELECT group_id, revision_id, generation, sequence, record_index, receipt_generation, receipt_sequence, receipt_version, receipt_sha256, verified_ticks
-            FROM archive_work w WHERE state = 'reachable' AND receipt_generation = 1
-             AND receipt_sequence <= (SELECT sequence FROM archive_prefix WHERE row_id = 1)
+            FROM archive_work w WHERE state = 'reachable'
+             AND receipt_generation IS NOT NULL AND receipt_sequence IS NOT NULL
+             AND (receipt_generation, receipt_sequence) <= ($prefix_g, $prefix_s)
              AND NOT EXISTS (SELECT 1 FROM first_gap
                  WHERE (first_gap.generation, first_gap.sequence, first_gap.record_index) <= (w.generation, w.sequence, w.record_index))
             ORDER BY generation DESC, sequence DESC, record_index DESC LIMIT 1;
-            """, ("$settled", SettledExpiry));
+            """, ("$settled", SettledExpiry), ("$prefix_g", prefix.Generation), ("$prefix_s", prefix.Sequence));
         using var latest = CreateCommand(connection, transaction, """
             SELECT group_id, revision_id, generation, sequence, record_index, receipt_generation, receipt_sequence, receipt_version, receipt_sha256, verified_ticks
             FROM archive_work WHERE state = 'reachable' ORDER BY generation DESC, sequence DESC, record_index DESC LIMIT 1;

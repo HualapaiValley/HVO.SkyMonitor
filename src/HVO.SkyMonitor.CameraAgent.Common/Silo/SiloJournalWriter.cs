@@ -227,7 +227,11 @@ internal sealed class SiloJournalWriter(
     /// generation advances in the same transaction that records the opening as pending, so a crash at any point leaves
     /// either nothing or an opening that the same call, or startup, completes.
     /// </summary>
-    public async ValueTask<SiloCommittedSegment> OpenGenerationAsync(SiloGenerationOpenRecord open, CancellationToken cancellationToken)
+    public ValueTask<SiloCommittedSegment> OpenGenerationAsync(SiloGenerationOpenRecord open, CancellationToken cancellationToken) =>
+        OpenGenerationAsync(open, beforeCommit: null, cancellationToken);
+
+    internal async ValueTask<SiloCommittedSegment> OpenGenerationAsync(SiloGenerationOpenRecord open,
+        Func<SiloJournalSegment, string, CancellationToken, ValueTask>? beforeCommit, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(open);
         var operation = GenerationOpenOperation(open);
@@ -248,7 +252,8 @@ internal sealed class SiloJournalWriter(
             {
                 throw new InvalidOperationException("A new writer generation is above every issued generation.");
             }
-            return await AppendLockedAsync(records, operation, null, null, open.Generation, cancellationToken).ConfigureAwait(false);
+            return await AppendLockedAsync(records, operation, null, null, open.Generation, cancellationToken, beforeCommit)
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -339,7 +344,7 @@ internal sealed class SiloJournalWriter(
 
     private async ValueTask<SiloCommittedSegment> AppendLockedAsync(
         IReadOnlyList<SiloJournalRecord> records, string operationId, string? groupId, string? revisionId, long? openGeneration,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<SiloJournalSegment, string, CancellationToken, ValueTask>? beforeCommit = null)
     {
         var head = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
         var position = openGeneration is { } opening
@@ -366,6 +371,8 @@ internal sealed class SiloJournalWriter(
         var sha = SiloHash.Sha256(bytes);
         await spool.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterSegmentSpooled);
+        if (beforeCommit is not null)
+            await beforeCommit(segment, sha, cancellationToken).ConfigureAwait(false);
         var pending = new SiloPendingSegment(position, sha, bytes.Length, operationId, Fingerprint(records), groupId, revisionId);
         await state.InsertPendingAsync(pending, cancellationToken).ConfigureAwait(false);
         faults?.Hit(SiloFaultPoint.AfterSegmentPending);

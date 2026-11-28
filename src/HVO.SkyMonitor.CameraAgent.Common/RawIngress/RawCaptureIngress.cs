@@ -126,7 +126,8 @@ internal sealed partial class RawCaptureIngress :
             _options.TransientDetection, centeredProductChanges: centeredProductChanges,
             centeredWindowWakeup: centeredWindowWakeup,
             firstBootPause: _options.FirstBootPause.Identity,
-            usesSilo: silo is not null);
+            usesSilo: silo is not null,
+            writerGeneration: siloSettings?.WriterGeneration ?? 1);
         _files = new RawIngressFileStore(
             root,
             faultInjector,
@@ -403,7 +404,7 @@ internal sealed partial class RawCaptureIngress :
     {
         if (_graphOperations is null || submission.Result.Frame is not { } frame) return null;
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission);
+        var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission, _siloSettings?.WriterGeneration ?? 1);
         var paths = _files.GetPaths(RawCaptureDescriptorFactory.ResolveExposureStartedUtc(submission, frame), ids.ArtifactId);
         var entry = _silo is null ? null :
             await _journal.ReadSiloAdmissionByArtifactAsync(ids.ArtifactId, cancellationToken).ConfigureAwait(false);
@@ -474,7 +475,7 @@ internal sealed partial class RawCaptureIngress :
         var payloadPublished = false;
         try
         {
-            var stableIds = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission);
+            var stableIds = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission, _siloSettings?.WriterGeneration ?? 1);
             var existingCapture = await _journal.ReadCommittedCaptureStateAsync(
                 stableIds.CaptureId, cancellationToken).ConfigureAwait(false);
             if (existingCapture.Exists && !existingCapture.EvidenceRetained)
@@ -876,7 +877,7 @@ internal sealed partial class RawCaptureIngress :
         if (!Volatile.Read(ref _journalValidated)) return RawCapturePublicationState.Unknown;
         try
         {
-            var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission);
+            var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission, _siloSettings?.WriterGeneration ?? 1);
             if (await _journal.IsCaptureArtifactCommittedAsync(ids.CaptureId, ids.ArtifactId, cancellationToken)
                     .ConfigureAwait(false))
                 return RawCapturePublicationState.Committed;

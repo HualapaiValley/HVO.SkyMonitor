@@ -28,6 +28,7 @@ internal static class SiloInstallation
     public static void EnsureRootCredential(string directory)
     {
         SafeFileSystem.CreateOwnerDirectory(directory);
+        SafeFileSystem.CreateOwnerDirectory(Path.Combine(directory, "certs", "CAs"));
         foreach (var (name, bytes) in new[] { (RootUserFile, 12), (RootPasswordFile, 32) })
         {
             var path = Path.Combine(directory, name);
@@ -361,7 +362,7 @@ internal static class SiloInstallation
             DateTimeOffset.UtcNow);
     }
 
-    /// <summary>Copies the verified archive authority and credential into the instance's owner-only configuration; mounts them nowhere.</summary>
+    /// <summary>Retains the archive reader credential privately and supplies only its public authority to the Silo runtime.</summary>
     public static void PersistArchiveConfiguration(InstallationPaths paths, InstallRequest request, SiloArchiveIdentity archive)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -371,11 +372,14 @@ internal static class SiloInstallation
         var authority = SiloArchiveProbe.ReadAuthorityText(request.SiloArchiveCaFile!);
         if (SiloArchiveProbe.AuthoritySha256(authority) != archive.AuthoritySha256)
             throw new InstallerException("The archive certificate authority file changed after it was verified.");
-        SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ArchiveAuthorityFile), authority);
         var (access, secret) = SiloArchiveProbe.ReadCredential(request.SiloArchiveCredentialFile!);
         if (access != archive.AccessKeyId)
             throw new InstallerException("The archive credential file changed after it was verified.");
+        SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ArchiveAuthorityFile), authority);
         SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ArchiveCredentialFile), $"{access}\n{secret}\n");
+        var certificates = Path.Combine(SiloRuntimeProfile.RootSecretsDirectory(paths), "certs", "CAs");
+        SafeFileSystem.CreateOwnerDirectory(certificates);
+        SafeFileSystem.WriteTextAtomic(Path.Combine(certificates, "archive.pem"), authority);
     }
 
     /// <summary>Probes the recorded archive with the instance's own copies of its authority and credential. Read-only.</summary>

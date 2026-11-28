@@ -250,7 +250,12 @@ public sealed record SiloInstallationIdentity(
     string FenceSha256,
     Guid FirstBootPauseId,
     bool DiskSyncOnWrite,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SiloArchiveIdentity? Archive = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SiloArchiveIdentity? Archive = null)
+{
+    /// <summary>The digest of the independently witnessed opening proof retained with a replacement writer.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WriterAuthoritySha256 { get; init; }
+}
 
 /// <summary>
 /// The optional archive Silo a Silo-layout instance was configured with and verified read-only at install (#1966): its

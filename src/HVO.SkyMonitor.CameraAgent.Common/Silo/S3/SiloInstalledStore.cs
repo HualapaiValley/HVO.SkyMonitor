@@ -57,7 +57,7 @@ internal sealed class SiloInstalledStore : IDisposable
         if (!HasBinding(fence.RootElement, CameraAgentSiloBinding.FenceFormat, binding) ||
             !Matches(fence.RootElement, "writerAccessKeyId", _settings.AccessKey) ||
             !fence.RootElement.TryGetProperty("writerGeneration", out var generation) ||
-            generation.ValueKind != JsonValueKind.Number || !generation.TryGetInt64(out var value) || value != 1)
+            generation.ValueKind != JsonValueKind.Number || !generation.TryGetInt64(out var value) || value != _settings.WriterGeneration)
             throw BindingRefused("The currently installed Silo writer does not own the store fence.");
     }
 

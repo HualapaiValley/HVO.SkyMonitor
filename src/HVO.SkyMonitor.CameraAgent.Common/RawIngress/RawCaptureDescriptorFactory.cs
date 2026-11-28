@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,7 +18,8 @@ internal static class RawCaptureDescriptorFactory
 
     internal static (Guid CaptureId, Guid ArtifactId) CreateStableIds(
         CameraModuleConfig configuration,
-        CaptureLoopSubmission submission)
+        CaptureLoopSubmission submission,
+        long writerGeneration = 1)
     {
         var frame = submission.Result.Frame ?? throw new ArgumentException("A raw frame is required.", nameof(submission));
         var key = string.Join('\n',
@@ -29,6 +31,8 @@ internal static class RawCaptureDescriptorFactory
         {
             key = string.Join('\n', CenteredExposureProfile.CurrentExecutionVersion, centered.CameraId, key);
         }
+        if (writerGeneration > 1)
+            key = string.Join('\n', writerGeneration.ToString(CultureInfo.InvariantCulture), key);
         var captureId = CreateStableGuid("capture", key);
         return (captureId, CreateRawArtifactId(captureId));
     }
