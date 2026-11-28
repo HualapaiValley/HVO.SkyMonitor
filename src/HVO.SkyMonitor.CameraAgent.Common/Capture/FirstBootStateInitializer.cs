@@ -5,6 +5,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture;
@@ -18,6 +19,27 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Capture;
 public static class FirstBootStateInitializer
 {
     public const string Argument = "--hvo-initialize-first-boot-state";
+
+    public static async Task<FirstBootPauseStatus> InitializeAsync(
+        CameraAgentHostOptions options, IConfiguration configuration, FirstBootPauseIdentity seed,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(seed);
+        var section = configuration.GetSection("CameraAgent:Silo");
+        var silo = section.Exists() ? SiloInstalledSettings.Read(section) : null;
+        if (silo is not { WriterGeneration: > 1 })
+            return await InitializeAsync(options.RawIngressRoot, options.RawIngressSqliteBusyTimeoutSeconds, seed, cancellationToken)
+                .ConfigureAwait(false);
+
+        var root = Path.Combine(Path.GetFullPath(options.RawIngressRoot), ".silo");
+        if (!Directory.Exists(root))
+            throw new InvalidDataException("The recovered Silo writer State is missing.");
+        using var state = SiloStateRoot.Acquire(root);
+        _ = SiloLocalGenerationAuthority.Read(state.Root, silo.Binding, silo.WriterGeneration, silo.WriterAuthoritySha256);
+        return await InitializeRecoveryAsync(options, seed, silo.WriterGeneration, cancellationToken).ConfigureAwait(false);
+    }
 
     public static async Task<FirstBootPauseStatus> InitializeAsync(
         string rawIngressRoot,

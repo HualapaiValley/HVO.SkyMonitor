@@ -933,7 +933,10 @@ internal sealed class SqliteCaptureControlStore(
                 throw new CaptureControlConflictException("The installer's first-boot pause is in force; only its first resume can lift it.");
             if (firstResume)
             {
-                requiredPause = new CapturePauseOwnership(seed.PauseKey, 0, seed.Actor);
+                if (current.State != CaptureAdmissionState.Paused ||
+                    await ReadOwnedLatestPauseVersionAsync(connection, transaction, seed.Actor, cancellationToken).ConfigureAwait(false) != current.Version)
+                    throw new CaptureControlConflictException("The installer no longer owns the current capture pause.");
+                requiredPause = null;
             }
             else if (current.State != CaptureAdmissionState.Running &&
                      actor.StartsWith(InstallerLifecycleActorPrefix, StringComparison.Ordinal))

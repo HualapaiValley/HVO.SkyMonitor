@@ -13,6 +13,7 @@ using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.LocalFiles;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -46,6 +47,7 @@ public sealed partial class SiloStockStoreTests
         var primary = BuildStockContainer(access, secret, "on", dataRoot: dataRoot, user: owner);
         (string Access, string Secret) formerWriter;
         string first;
+        DateTimeOffset? providerFloor;
         await using (primary.ConfigureAwait(false))
         {
             await primary.StartAsync(token).ConfigureAwait(false);
@@ -59,6 +61,8 @@ public sealed partial class SiloStockStoreTests
             var attempt = await orbital.TryBeginAttemptAsync("before-replacement", OrbitalAttemptTrigger.Manual, token).ConfigureAwait(false);
             Assert.AreEqual(OrbitalAdmissionStatus.Admitted, attempt.Status);
             await orbital.RecordHaltAsync(attempt.AttemptId!, 503, "provider-rejected-post-cutoff", token).ConfigureAwait(false);
+            providerFloor = (await orbital.GetStateAsync(token).ConfigureAwait(false)).NextPermittedAttemptUtc;
+            Assert.IsNotNull(providerFloor);
             await primary.StopAsync(token).ConfigureAwait(false);
         }
 
@@ -116,17 +120,21 @@ public sealed partial class SiloStockStoreTests
             })
         }, token).ConfigureAwait(false);
         var seed = new FirstBootPauseIdentity(Guid.NewGuid());
-        var paused = await FirstBootStateInitializer.InitializeRecoveryAsync(recoveredOptions, seed, 2, token).ConfigureAwait(false);
+        var settings = InstalledSettings(binding, Endpoint(recovered), replacementWriter, seed.Id, RandomHex(24));
+        settings["CameraAgent:Silo:WriterGeneration"] = "2";
+        settings["CameraAgent:Silo:WriterAuthoritySha256"] = proof;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+        var paused = await FirstBootStateInitializer.InitializeAsync(recoveredOptions, configuration, seed, token).ConfigureAwait(false);
         Assert.AreEqual(floor, paused.Version);
         Assert.IsTrue(paused.InForce);
         Assert.AreEqual(paused,
-            await FirstBootStateInitializer.InitializeRecoveryAsync(recoveredOptions, seed, 2, token).ConfigureAwait(false));
+            await FirstBootStateInitializer.InitializeAsync(recoveredOptions, configuration, seed, token).ConfigureAwait(false));
         using (var orbital = new SqliteOrbitalElementsStore(orbitalSettings, TimeProvider.System, NullLogger<SqliteOrbitalElementsStore>.Instance))
         {
             var attempt = await orbital.TryBeginAttemptAsync("after-replacement", OrbitalAttemptTrigger.Manual, token).ConfigureAwait(false);
             Assert.AreEqual(OrbitalAdmissionStatus.Halted, attempt.Status);
             Assert.AreEqual("provider-rejected-post-cutoff", attempt.Halt!.Reason);
-            Assert.IsNotNull(attempt.NextPermittedAttemptUtc);
+            Assert.AreEqual(providerFloor, attempt.NextPermittedAttemptUtc);
         }
         using (var weather = new SqliteSwpcStore(SpaceWeatherServiceCollectionExtensions.CreateStoreSettings(recoveredOptions),
             NullLogger<SqliteSwpcStore>.Instance))
@@ -141,9 +149,6 @@ public sealed partial class SiloStockStoreTests
         await control.BeginAsync(CaptureControlTarget.Running, seed.ResumeKey, floor, seed.Actor,
             FirstBootPauseIdentity.ResumeReason, token, firstBootPause: seed).ConfigureAwait(false);
 
-        var settings = InstalledSettings(binding, Endpoint(recovered), replacementWriter, seed.Id, RandomHex(24));
-        settings["CameraAgent:Silo:WriterGeneration"] = "2";
-        settings["CameraAgent:Silo:WriterAuthoritySha256"] = proof;
         var next = await AcceptColdBackupCaptureAsync(stateRoot, settings, token).ConfigureAwait(false);
         Assert.AreNotEqual(first, next);
         using var raw = await OpenRawJournalAsync(stateRoot, token).ConfigureAwait(false);
