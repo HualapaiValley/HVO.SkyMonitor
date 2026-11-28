@@ -791,6 +791,26 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         };
     }
 
+    internal async Task RetireContainerAsync(string id, int processId, CancellationToken cancellationToken)
+    {
+        if (id.Length != 64 || !id.All(char.IsAsciiHexDigit) || processId <= 0)
+            throw new InstallerException("The verified container has no usable process identity.");
+        var observed = await InspectContainerAsync(id, cancellationToken).ConfigureAwait(false);
+        if (observed.Running)
+        {
+            if (observed.ProcessId != processId || !Directory.Exists($"/proc/{processId}"))
+                throw InstallerException.Refused("The verified container process changed or is not visible on this host.");
+            await RunDockerAsync(["container", "stop", "--timeout", "30", id], cancellationToken).ConfigureAwait(false);
+            observed = await InspectContainerAsync(id, cancellationToken).ConfigureAwait(false);
+        }
+        if (Directory.Exists($"/proc/{processId}") || observed.Exists && (observed.Running || observed.ProcessId != 0))
+            throw InstallerException.Refused("The verified container process has not exited.");
+        if (observed.Exists)
+            await RunDockerAsync(["container", "rm", id], cancellationToken).ConfigureAwait(false);
+        if ((await InspectContainerAsync(id, cancellationToken).ConfigureAwait(false)).Exists)
+            throw InstallerException.Refused("Docker did not prove removal of the verified container.");
+    }
+
     /// <summary>Probe the fixed container-local liveness endpoint; cached Docker health never proves current unreachability.</summary>
     internal async Task<bool> IsContainerAliveNowAsync(string containerName, CancellationToken cancellationToken)
     {

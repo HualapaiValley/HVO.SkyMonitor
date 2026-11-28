@@ -285,7 +285,7 @@ networks:
     }
 
     /// <summary>The generation-1 writer fence (contract 4.3, 7.2): the current writer generation and its credential identity.</summary>
-    public static byte[] Fence(Guid instanceId, string writerAccessKeyId, DateTimeOffset createdUtc)
+    public static byte[] Fence(Guid instanceId, string writerAccessKeyId, DateTimeOffset createdUtc, int generation = WriterGeneration)
     {
         var bucket = BucketFor(instanceId);
         return Canonical(new JsonObject
@@ -293,7 +293,7 @@ networks:
             ["format"] = FenceFormat,
             ["instanceId"] = instanceId.ToString("D"),
             ["storageBindingId"] = StorageBindingIdFor(instanceId, StoreIdFor(instanceId), bucket),
-            ["writerGeneration"] = WriterGeneration,
+            ["writerGeneration"] = generation,
             ["writerAccessKeyId"] = writerAccessKeyId,
             ["createdUtc"] = createdUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
         });
@@ -449,6 +449,58 @@ networks:
         # Fail closed if the installed version inventory exceeds the bounded transport.
         mcli ls --versions --recursive --json 'root/{{bucket}}' 2>/dev/null | head -c 16777217
         """;
+
+    internal static string ReadReplicationRulesScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            rules="$(mcli replicate export 'root/{{bucket}}' --json 2>/dev/null)" || fail 'replication-unreadable'
+            printf '{"outcome":"replication-rules","rules":"%s"}\n' "$(printf '%s' "$rules" | base64 -w0)"
+            """;
+    }
+
+    internal static string RevokeWriterScript(string accessKey)
+    {
+        RequireCandidateKeys([accessKey]);
+        return ScriptPrelude + $$"""
+            keys="$(mcli admin accesskey ls root/ --json 2>/dev/null)" || fail 'writers-unreadable'
+            if [[ "$keys" == *'"accessKey":"{{accessKey}}"'* ]]; then
+              mcli admin accesskey rm root/ '{{accessKey}}' >/dev/null 2>&1 || fail 'writer-revocation-failed'
+            fi
+            keys="$(mcli admin accesskey ls root/ --json 2>/dev/null)" || fail 'writers-unreadable'
+            [[ "$keys" != *'"accessKey":"{{accessKey}}"'* ]] || fail 'writer-still-enabled'
+            printf '{"outcome":"revoked"}\n'
+            """;
+    }
+
+    internal static string AdvanceFenceScript(string bucket, string previousSha256, byte[] next)
+    {
+        RequireBucket(bucket);
+        if (!Sha256Pattern().IsMatch(previousSha256))
+            throw new InstallerException("The recovered fence has no verified predecessor digest.");
+        var nextSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(next));
+        return ScriptPrelude + $$"""
+            key='root/{{bucket}}/{{FenceKey}}'
+            stat="$(mcli stat "$key" --json 2>/dev/null)" || fail 'fence-unreadable'
+            [[ $stat =~ \"versionID\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-version-missing'
+            version="${BASH_REMATCH[1]}"
+            hash="$(mcli cat --version-id "$version" "$key" | sha256sum)"
+            if [ "${hash%% *}" != '{{nextSha256}}' ]; then
+              [ "${hash%% *}" = '{{previousSha256}}' ] || fail 'fence-predecessor-changed'
+              [[ $stat =~ \"etag\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-etag-missing'
+              etag="${BASH_REMATCH[1]}"
+              printf '%s' '{{Convert.ToBase64String(next)}}' | base64 -d > "$work/fence.json"
+              mcli put --json --disable-multipart --checksum SHA256 -H "If-Match: $etag" "$work/fence.json" "$key" >/dev/null 2>&1 ||
+                fail 'fence-conflict'
+              stat="$(mcli stat "$key" --json 2>/dev/null)" || fail 'fence-unreadable'
+              [[ $stat =~ \"versionID\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-version-missing'
+              version="${BASH_REMATCH[1]}"
+              hash="$(mcli cat --version-id "$version" "$key" | sha256sum)"
+            fi
+            [ "${hash%% *}" = '{{nextSha256}}' ] || fail 'fence-unverified'
+            printf '{"outcome":"fenced","versionId":"%s","sha256":"%s"}\n' "$version" '{{nextSha256}}'
+            """;
+    }
 
     internal static string BackupVersionHashesScript(string bucket, IReadOnlyList<SiloBackupVersion> versions) => ScriptPrelude + $$"""
         while IFS=$'\t' read -r key version; do

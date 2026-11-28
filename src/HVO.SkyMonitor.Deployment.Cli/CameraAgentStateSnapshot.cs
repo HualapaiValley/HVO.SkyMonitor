@@ -125,7 +125,7 @@ internal static partial class CameraAgentStateSnapshot
     /// Copies one store through the online backup API into a self-contained file, makes it durable, and proves the
     /// copy intact and equal to its source before it is recorded.
     /// </summary>
-    private static async Task<StateSnapshotDatabase> SnapshotStoreAsync(
+    internal static async Task<StateSnapshotDatabase> SnapshotStoreAsync(
         string source,
         string relative,
         string root,

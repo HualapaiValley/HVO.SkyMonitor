@@ -129,6 +129,11 @@ internal sealed partial class CameraAgentLifecycleManager
 
     private static async Task<BackupRecord> AuthenticateSiloBackupAsync(
         SiloCommandRequest request, IBackupVault vault, CancellationToken cancellationToken)
+        => (await ReadAuthenticatedSiloBackupAsync(request, vault, cancellationToken).ConfigureAwait(false)).Record;
+
+    private static async Task<(BackupRecord Record, BackupArchiveManifest Archive)> ReadAuthenticatedSiloBackupAsync(
+        SiloCommandRequest request, IBackupVault vault, CancellationToken cancellationToken,
+        Func<string, bool, UnixFileMode, Stream?, CancellationToken, Task>? capture = null)
     {
         var name = request.Backup!;
         var record = await vault.ReadRecordAsync(name, cancellationToken).ConfigureAwait(false);
@@ -142,10 +147,10 @@ internal sealed partial class CameraAgentLifecycleManager
         var bucket = SiloRuntimeProfile.BucketFor(record.InstanceId);
         if (point.BindingId != SiloRuntimeProfile.StorageBindingIdFor(record.InstanceId, storeId, bucket))
             throw InstallerException.Refused("The authenticated receipt belongs to a different Silo storage binding.");
-        var (archive, sha256, length) = await ReadBackupArchiveAsync(vault, name, partial: false, extract: null,
+        var (archive, sha256, length) = await ReadBackupArchiveAsync(vault, name, partial: false, capture,
             new BackupProgress(TextWriter.Null, request.Json, "verify", record.TotalBytes), cancellationToken).ConfigureAwait(false);
         RequireReceiptMatchesArchive(record, archive, sha256, length);
-        return record;
+        return (record, archive);
     }
 
     private static void RequireReceiptMatchesArchive(BackupRecord record, BackupArchiveManifest archive, string sha256, long length)
@@ -219,6 +224,8 @@ internal sealed partial class CameraAgentLifecycleManager
         if (local is not { ProcessId: > 0, ContainerId: { } containerId })
             throw new InstallerException("The verified stock Silo container changed while capture was draining.");
 
+        if (silo.Archive is null)
+            await RequireReplicationHeldAsync(docker, containerId, silo.Bucket, cancellationToken).ConfigureAwait(false);
         var result = await docker.ExecSiloScriptAsync(containerId, SiloRuntimeProfile.BackupInventoryScript(silo.Bucket), cancellationToken)
             .ConfigureAwait(false);
         if (result.ExitCode != 0)

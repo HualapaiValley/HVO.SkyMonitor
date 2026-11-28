@@ -109,7 +109,9 @@ internal enum SiloCommandKind
     FirstResume,
     Verify,
     VerifyBackup,
-    StageRecovery
+    StageRecovery,
+    RetirePrimary,
+    ActivateRecovery
 }
 
 internal sealed record SiloCommandRequest(
@@ -124,18 +126,32 @@ internal sealed record SiloCommandRequest(
 
     public string? TargetDaemonId { get; init; }
 
+    public string? RetirementDirectory { get; init; }
+
+    public string? RetirementSha256 { get; init; }
+
+    public string? WitnessDirectory { get; init; }
+
     public void Validate()
     {
         if (InstanceId is null) throw new InstallUsageException("--instance-id is required.");
         ProductRootAdmission.Validate(ProductRoot, ProductionProductRoot, AllowTestProductRoot);
-        if (Kind is SiloCommandKind.VerifyBackup or SiloCommandKind.StageRecovery)
+        if (Kind is SiloCommandKind.VerifyBackup or SiloCommandKind.StageRecovery or SiloCommandKind.RetirePrimary or SiloCommandKind.ActivateRecovery)
         {
             if (Backup is null || !BackupVaultFiles.IsName(Backup) || !SiloBackupPoint.Digest(ReceiptSha256))
                 throw new InstallUsageException("Silo backup intake requires --backup and the independent --receipt-sha256.");
         }
-        if (Kind == SiloCommandKind.StageRecovery && (string.IsNullOrWhiteSpace(TargetDaemonId) ||
+        if (Kind is SiloCommandKind.StageRecovery or SiloCommandKind.RetirePrimary or SiloCommandKind.ActivateRecovery &&
+            (string.IsNullOrWhiteSpace(TargetDaemonId) ||
             TargetDaemonId.Length > 128 || TargetDaemonId.Any(char.IsControl)))
-            throw new InstallUsageException("silo-stage-recovery requires the authorized --target-daemon-id.");
+            throw new InstallUsageException("Silo recovery requires the authorized --target-daemon-id.");
+        if (Kind is SiloCommandKind.RetirePrimary or SiloCommandKind.ActivateRecovery &&
+            (WitnessDirectory is null || !Path.IsPathFullyQualified(WitnessDirectory) ||
+             WitnessDirectory.Any(static c => c is ':' or ',' || char.IsControl(c))))
+            throw new InstallUsageException("Silo takeover requires an absolute --witness-directory path.");
+        if (Kind == SiloCommandKind.ActivateRecovery &&
+            (!SiloBackupPoint.Digest(RetirementSha256) || RetirementDirectory is null || !Path.IsPathFullyQualified(RetirementDirectory)))
+            throw new InstallUsageException("Activation requires --retirement-sha256 and an absolute --retirement-directory path.");
     }
 }
 

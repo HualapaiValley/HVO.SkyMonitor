@@ -379,16 +379,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 async (entry, directory, _, data, token) =>
                 {
                     if (directory || data is null || entry is not (InstanceManifestEntry or InstallationResultEntry)) return;
-                    using var buffer = new MemoryStream();
-                    var chunk = new byte[64 * 1024];
-                    int read;
-                    while ((read = await data.ReadAsync(chunk, token).ConfigureAwait(false)) > 0)
-                    {
-                        if (buffer.Length + read > MaximumCapturedRecordBytes)
-                            throw InstallerException.RefusedFormatted($"The backup is not one the installer can restore: its {CameraAgentStateDiagnostics.Reason(entry)} is too large. Nothing was changed.");
-                        await buffer.WriteAsync(chunk.AsMemory(0, read), token).ConfigureAwait(false);
-                    }
-                    captured[entry] = buffer.ToArray();
+                    await CaptureArchivedRecordAsync(captured, entry, data, token).ConfigureAwait(false);
                 },
                 new BackupProgress(error, request.Json, "verify", record.TotalBytes), cancellationToken)
             .ConfigureAwait(false);
@@ -528,6 +519,21 @@ internal sealed partial class CameraAgentLifecycleManager
         => Directory.Exists(root)
             ? new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories).Where(static file => file.LinkTarget is null).Sum(static file => file.Length)
             : 0;
+
+    private static async Task CaptureArchivedRecordAsync(Dictionary<string, byte[]> captured, string entry, Stream data,
+        CancellationToken cancellationToken)
+    {
+        using var buffer = new MemoryStream();
+        var chunk = new byte[64 * 1024];
+        int read;
+        while ((read = await data.ReadAsync(chunk, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (buffer.Length + read > MaximumCapturedRecordBytes)
+                throw InstallerException.RefusedFormatted($"The backup is not one the installer can restore: its {CameraAgentStateDiagnostics.Reason(entry)} is too large. Nothing was changed.");
+            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+        }
+        captured[entry] = buffer.ToArray();
+    }
 
     private static async Task<T> ArchivedRecordAsync<T>(
         Dictionary<string, byte[]> captured,

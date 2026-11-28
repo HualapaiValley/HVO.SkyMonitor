@@ -121,6 +121,34 @@ public sealed partial class LifecycleContractTests
     }
 
     [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloActivationRefusesAnUnauthenticatedRetirementBeforeCheckingDocker()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var token = CancellationToken.None;
+        var vault = new OwnerBackupVault(new BackupVaultFiles(Path.Combine(fixture.Root, BackupVault.FolderName)));
+        var record = await SealSiloFixtureAsync(fixture, vault, 50, token);
+        var retirement = Path.Combine(fixture.Paths.OperationsRoot, "retirement");
+        SafeFileSystem.CreateOwnerDirectory(retirement);
+        SafeFileSystem.WriteTextAtomic(Path.Combine(retirement, "retirement.json"), "{}");
+        var request = new SiloCommandRequest(SiloCommandKind.ActivateRecovery, fixture.InstanceId, fixture.Root, Json: true)
+        {
+            AllowTestProductRoot = true,
+            Backup = record.Name,
+            ReceiptSha256 = record.ReceiptSha256(),
+            TargetDaemonId = fixture.Manifest.DockerDaemon.Id,
+            RetirementDirectory = retirement,
+            RetirementSha256 = new string('0', 64),
+            WitnessDirectory = Path.Combine(fixture.Paths.OperationsRoot, "witness")
+        };
+        var exception = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+            CameraAgentLifecycleManager.ActivateSiloRecoveryAsync(request, new DockerClient(fixture.Runner), token));
+        Assert.IsTrue(exception.IsRefusal);
+        StringAssert.Contains(exception.Message, "independent digest");
+        Assert.IsFalse(Directory.Exists(Path.Combine(fixture.Paths.OperationsRoot, "recovery")));
+    }
+
+    [TestMethod]
     public void SiloInventoryPreservesExactVersionsAndDeleteMarkersAndRejectsUnsafeKeys()
     {
         const string inventory = """

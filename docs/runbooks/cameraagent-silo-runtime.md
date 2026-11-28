@@ -753,8 +753,8 @@ The 312 Mb/s comparison remains open for installed workload qualification. [#196
 - Run `cameraagent lifecycle-worker` for Drain and scheduled Restart. Use `cameraagent recover-owner`
   as the recorded runtime account to recover the local owner on an installed instance.
 - Use `cameraagent backup` for a sealed cold backup. The `0.10.0-beta.1` baseline supports the same-contract
-  image and lifecycle operations above and the backup intake below. Restore into service requires a proved
-  writer takeover.
+  image and lifecycle operations above, backup intake, and the local-only replacement procedure below. Activation
+  requires evidence of the previous writer's retirement.
 
 ### Seal a backup and retain its receipt
 
@@ -801,6 +801,47 @@ owner-only `.partial-<id>` directory, which can be discarded after confirming th
 sealed backup pair and receipt so staging can be retried. A stage is separate from an installed runtime and
 only establishes the backup cutoff. Record any independently evidenced admissions later than that cutoff
 as the recovery gap.
+
+### Activate a local-only recovery
+
+Prepare the approved catalog versions and the exact images from the backup on the replacement daemon. The replacement
+uses the same runtime UID, GID, CPU architecture, binding address, and port. Its instance directory must be empty.
+Provide a dedicated live witness directory on independent storage, writable only by the runtime user and accessible on
+both hosts. Keep using that directory for subsequent takeovers of the same instance.
+
+On the original host, use its local Docker daemon. Retirement drains CameraAgent, removes its verified container,
+records the surviving counter floors and provider ledgers, revokes its Silo writer credential, and proves that the
+former stock Silo process and container have exited. It verifies that no remaining Docker container holds the instance
+or Silo data root. Treat retirement as a permanent transfer of writer authority.
+
+```bash
+hvo-sky-install cameraagent silo-retire-primary --instance-id "$ID" --product-root "$SOURCE_P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256" --target-daemon-id "$TARGET_DAEMON_ID" \
+  --witness-directory "$SOURCE_WITNESS"
+```
+
+Transfer the reported retirement directory through owner-only storage and retain its reported SHA-256 separately.
+Point both commands at the same live witness ledger even if its mount path differs. Copying a sealed backup and its
+receipt alone provides the offline cutoff. If the old daemon's retirement cannot be proved, keep the stage offline.
+
+```bash
+hvo-sky-install cameraagent silo-activate-recovery --instance-id "$ID" --product-root "$TARGET_P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256" --target-daemon-id "$TARGET_DAEMON_ID" \
+  --retirement-directory "$RETIREMENT" --retirement-sha256 "$RETIREMENT_SHA256" \
+  --witness-directory "$TARGET_WITNESS"
+hvo-sky-install cameraagent silo-verify --instance-id "$ID" --product-root "$TARGET_P"
+hvo-sky-install cameraagent first-resume --instance-id "$ID" --product-root "$TARGET_P"
+```
+
+Activation rechecks the sealed files and every exact object version, restores the surviving counters and provider
+ledgers, and rebuilds the catalog through the authenticated journal prefix. It opens a witnessed generation and
+verifies the replacement's image, storage binding, configuration, and health. At `resume-ready` the recovered capture
+pause, provider holds, and expiry hold are in force. A receipt with newer surviving admissions reports the observed gap.
+Check the cutoff and gap before sending the separate first resume. Rerun activation with the same inputs after
+interruption. Keep both sets of evidence and the live witness directory while recovery is in progress.
+
+Keep archive-enabled backups staged offline pending verified archive remapping and replication handover. The old
+archive versions and receipts remain separate recovery evidence.
 
 ## Stock image replacement on the retained data root
 

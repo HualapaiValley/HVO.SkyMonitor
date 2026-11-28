@@ -102,6 +102,13 @@ internal static class CommandLine
         new(["cameraagent", "silo-stage-recovery"], null,
             "Stage an authenticated Silo backup on the selected recovery host with all workloads held.",
             ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id"], ["--json"]),
+        new(["cameraagent", "silo-retire-primary"], null,
+            "Fence the installed Silo writer and record its final authority for the authorized recovery target.",
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory"], ["--json"]),
+        new(["cameraagent", "silo-activate-recovery"], null,
+            "Verify and activate a staged Silo backup behind an installer-owned admission pause.",
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
+                "--retirement-directory", "--retirement-sha256", "--witness-directory"], ["--json"]),
         new(["cameraagent", "reset-state"], null,
             "Delete an uninstalled instance's local runtime state, keeping its configuration.",
             StateResetValueOptions, StateResetFlags),
@@ -436,7 +443,8 @@ internal static class CommandLine
             return ParseStatePreflight(args, allowTestProductRoot, production);
         }
         if (args.Length >= 2 && args[0] == "cameraagent" &&
-            args[1] is "first-resume" or "silo-verify" or "silo-verify-backup" or "silo-stage-recovery")
+            args[1] is "first-resume" or "silo-verify" or "silo-verify-backup" or "silo-stage-recovery" or
+                "silo-retire-primary" or "silo-activate-recovery")
         {
             var (values, flags) = ParseOptions(args, 2, ["--json"]);
             var kind = args[1] switch
@@ -444,12 +452,18 @@ internal static class CommandLine
                 "first-resume" => SiloCommandKind.FirstResume,
                 "silo-verify" => SiloCommandKind.Verify,
                 "silo-verify-backup" => SiloCommandKind.VerifyBackup,
-                _ => SiloCommandKind.StageRecovery
+                "silo-stage-recovery" => SiloCommandKind.StageRecovery,
+                "silo-retire-primary" => SiloCommandKind.RetirePrimary,
+                _ => SiloCommandKind.ActivateRecovery
             };
             RejectUnknown(values, kind switch
             {
                 SiloCommandKind.VerifyBackup => ["--instance-id", "--product-root", "--backup", "--receipt-sha256"],
                 SiloCommandKind.StageRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id"],
+                SiloCommandKind.RetirePrimary =>
+                    ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory"],
+                SiloCommandKind.ActivateRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
+                    "--retirement-directory", "--retirement-sha256", "--witness-directory"],
                 _ => ["--instance-id", "--product-root"]
             });
             var silo = new SiloCommandRequest(
@@ -462,7 +476,10 @@ internal static class CommandLine
                 ProductionProductRoot = production,
                 Backup = Get(values, "--backup"),
                 ReceiptSha256 = Get(values, "--receipt-sha256"),
-                TargetDaemonId = Get(values, "--target-daemon-id")
+                TargetDaemonId = Get(values, "--target-daemon-id"),
+                RetirementDirectory = Get(values, "--retirement-directory"),
+                RetirementSha256 = Get(values, "--retirement-sha256"),
+                WitnessDirectory = Get(values, "--witness-directory")
             };
             silo.Validate();
             return silo;

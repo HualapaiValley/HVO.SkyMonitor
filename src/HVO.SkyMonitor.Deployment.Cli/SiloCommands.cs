@@ -115,6 +115,10 @@ internal static class SiloCommands
             return await CameraAgentLifecycleManager.VerifySiloBackupAsync(request, cancellationToken).ConfigureAwait(false);
         if (request.Kind == SiloCommandKind.StageRecovery)
             return await CameraAgentLifecycleManager.StageSiloRecoveryAsync(request, DockerFactory(), cancellationToken).ConfigureAwait(false);
+        if (request.Kind == SiloCommandKind.RetirePrimary)
+            return await CameraAgentLifecycleManager.RetireSiloPrimaryAsync(request, DockerFactory(), cancellationToken).ConfigureAwait(false);
+        if (request.Kind == SiloCommandKind.ActivateRecovery)
+            return await CameraAgentLifecycleManager.ActivateSiloRecoveryAsync(request, DockerFactory(), cancellationToken).ConfigureAwait(false);
         var instanceId = request.InstanceId!.Value;
         var paths = InstallationPaths.Create(request.ProductRoot, instanceId, ProductionCatalog.DefaultCatalogId);
         if (!File.Exists(paths.ManifestPath))
