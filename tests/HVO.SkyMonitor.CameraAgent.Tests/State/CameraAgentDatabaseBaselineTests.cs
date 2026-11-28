@@ -1,6 +1,10 @@
+using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography;
+using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Sqlite;
 using HVO.SkyMonitor.CameraAgent.Data;
 using HVO.SkyMonitor.CameraAgent.Data.Migrations;
@@ -22,6 +26,155 @@ public sealed class CameraAgentDatabaseBaselineTests
     private const string FutureIdentityId = "20261129000000_SyntheticForward";
     private const string RawJournal = "raw/journal/raw-ingress.db";
     private const string Identity = "identity/cameraagent_identity.db";
+    private static readonly string[] DatabaseSuffixes = ["", "-wal", "-journal", "-shm"];
+
+    [TestMethod]
+    [DataRow("localAutomations")]
+    [DataRow("nightlyProducts")]
+    [DataRow("orbitalElements")]
+    [DataRow("spaceWeather")]
+    [DataRow("calibrationFamilies")]
+    [DataRow("timeLapses")]
+    [DataRow("retainedIntegrity")]
+    [DataRow("retainedValidation")]
+    [DataRow("siloPublication")]
+    [DataRow("siloCatalog")]
+    [DataRow("siloArchive")]
+    public async Task UnsupportedVersionInUncheckpointedWalIsRefusedWithoutCreatingSharedMemory(string store)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync(store).ConfigureAwait(false);
+        var path = StoreDatabasePath(harness, store);
+        var applicationId = ReadApplicationId(path);
+
+        var snapshot = Directory.CreateTempSubdirectory();
+        try
+        {
+            var copy = Path.Combine(snapshot.FullName, "crashed.db");
+            using (var writer = Open(path))
+            {
+                Assert.AreEqual("wal", Scalar(writer, "PRAGMA journal_mode=WAL;"));
+                _ = Scalar(writer, "PRAGMA wal_checkpoint(TRUNCATE);");
+                WriteUnsupportedVersion(writer, store, 2, applicationId);
+                File.Copy(path, copy);
+                File.Copy(path + "-wal", copy + "-wal");
+            }
+            Assert.AreEqual(1, ReadHeaderVersion(copy), "The unsupported version must exist only in the committed WAL.");
+            Assert.IsGreaterThan(0L, new FileInfo(copy + "-wal").Length);
+            File.Copy(copy, path, overwrite: true);
+            File.Copy(copy + "-wal", path + "-wal", overwrite: true);
+        }
+        finally { snapshot.Delete(recursive: true); }
+
+        await AssertRecoveryFilesUntouchedAsync(path, "-wal", () => harness.OpenStoreAsync(store)).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    [DataRow("localAutomations", 0)]
+    [DataRow("nightlyProducts", 0)]
+    [DataRow("orbitalElements", 0)]
+    [DataRow("spaceWeather", 0)]
+    [DataRow("calibrationFamilies", 0)]
+    [DataRow("timeLapses", 0)]
+    [DataRow("retainedIntegrity", 0)]
+    [DataRow("retainedValidation", 0)]
+    [DataRow("retainedValidation", 2)]
+    [DataRow("siloPublication", 0)]
+    [DataRow("siloCatalog", 0)]
+    [DataRow("siloArchive", 0)]
+    public async Task UnsupportedVersionBehindHotRollbackJournalIsRefusedWithoutReplayingLiveFiles(string store, int version)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync(store).ConfigureAwait(false);
+        var path = StoreDatabasePath(harness, store);
+        var spilledVersion = store.StartsWith("silo", StringComparison.Ordinal) ? 0 : 1;
+        MakeHotRollbackJournal(path, version, spilledVersion);
+
+        var error = await AssertRecoveryFilesUntouchedAsync(path, "-journal", () => harness.OpenStoreAsync(store)).ConfigureAwait(false);
+        if (store == "retainedValidation")
+            StringAssert.Contains(error.Message, FormattableString.Invariant($"schema {version} "), StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("siloPublication")]
+    [DataRow("siloCatalog")]
+    [DataRow("siloArchive")]
+    public async Task CurrentSiloSchemaCanRecoverFromHotRollbackJournal(string store)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync(store).ConfigureAwait(false);
+        var path = StoreDatabasePath(harness, store);
+        MakeHotRollbackJournal(path, version: 1, spilledVersion: 0);
+
+        await harness.OpenStoreAsync(store).ConfigureAwait(false);
+        Assert.IsFalse(File.Exists(path + "-journal"));
+        Assert.AreEqual("1", CameraAgentStateStoreHarness.ReadSchema(path)["pragma:user_version"]);
+    }
+
+    [TestMethod]
+    [DataRow(0, false)]
+    [DataRow(2, false)]
+    [DataRow(0, true)]
+    [DataRow(2, true)]
+    public async Task UnsupportedRetainedLedgerFailsClosedDuringDeploymentLocationStartup(int version, bool hotJournal)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var seed = new DeploymentLocationSeed("baseline", "operator-local-configuration", null, null, null,
+            new ObservatoryLocation(35, -113, 0, "America/Phoenix"));
+        using (var initial = harness.CreateLocationStore())
+            _ = await initial.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+
+        var path = StoreDatabasePath(harness, "retainedIntegrity");
+        if (hotJournal)
+            MakeHotRollbackJournal(path, version, spilledVersion: 1);
+        else
+        {
+            var applicationId = version == 0 ? 0 : ReadApplicationId(path);
+            using var writer = Open(path);
+            WriteUnsupportedVersion(writer, "retainedIntegrity", version, applicationId);
+        }
+
+        Func<ProtectedDeploymentLocationStore, ValueTask<DeploymentLocationSnapshot>>[] start =
+        [
+            store => store.LoadCurrentAsync(seed, false, static () => true, CancellationToken.None),
+            store => store.InitializeAsync(seed, CancellationToken.None),
+            store => store.ScrubCurrentAsync(seed, static () => true, CancellationToken.None),
+            store => store.VerifyInstallationAsync(seed, CancellationToken.None)
+        ];
+        foreach (var operation in start)
+        {
+            var error = await AssertRecoveryFilesUntouchedAsync(path, hotJournal ? "-journal" : "", async () =>
+            {
+                using var store = harness.CreateLocationStore();
+                _ = await operation(store).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+            Assert.IsInstanceOfType<UnsupportedSqliteSchemaException>(error);
+            StringAssert.Contains(error.Message, FormattableString.Invariant($"schema {version} "), StringComparison.Ordinal);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RetainedValidationStillRebuildsCorruptOrBaselineLayoutCaches(bool corrupt)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync("retainedValidation").ConfigureAwait(false);
+        var path = StoreDatabasePath(harness, "retainedValidation");
+        if (corrupt)
+            await File.WriteAllTextAsync(path, "Not a SQLite database.").ConfigureAwait(false);
+        else
+        {
+            using var database = Open(path);
+            _ = Scalar(database, "DROP TABLE proofs;");
+        }
+
+        await harness.OpenStoreAsync("retainedValidation").ConfigureAwait(false);
+        var schema = CameraAgentStateStoreHarness.ReadSchema(path);
+        Assert.AreEqual("1", schema["pragma:user_version"]);
+        Assert.IsTrue(schema.ContainsKey("table:proofs"));
+    }
 
     [TestMethod]
     [DataRow("rawIngress", "silo_raw_admissions", 17)]
@@ -169,6 +322,75 @@ public sealed class CameraAgentDatabaseBaselineTests
         }
         await AssertRefusedWithoutMutationAsync(harness, "identity", path).ConfigureAwait(false);
     }
+
+    private static string StoreDatabasePath(CameraAgentStateStoreHarness harness, string store)
+        => harness.StorePath(CameraAgentStateContractsLabelTests.Stores.Single(entry => entry.Store == store).Location);
+
+    private static int ReadApplicationId(string path) => BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(68, 4));
+
+    private static int ReadHeaderVersion(string path) => BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(60, 4));
+
+    private static void MakeHotRollbackJournal(string path, int version, int spilledVersion)
+    {
+        var applicationId = ReadApplicationId(path);
+        var snapshot = Directory.CreateTempSubdirectory();
+        try
+        {
+            var copy = Path.Combine(snapshot.FullName, "crashed.db");
+            var spilledApplicationId = spilledVersion == 0 ? 0 : applicationId;
+            using (var writer = Open(path))
+            {
+                Assert.AreEqual("delete", Scalar(writer, "PRAGMA journal_mode=DELETE;"));
+                WriteUnsupportedVersion(writer, "rollback probe", version, version == 0 ? 0 : applicationId);
+                _ = Scalar(writer, "PRAGMA cache_size=1; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
+                WriteUnsupportedVersion(writer, "rollback probe", spilledVersion, spilledApplicationId);
+                _ = Scalar(writer, "CREATE TABLE rollback_probe(bytes BLOB); INSERT INTO rollback_probe VALUES(randomblob(32768));");
+                // Copy the spilled pages and journal before closing the live transaction rolls it back.
+                File.Copy(path, copy);
+                File.Copy(path + "-journal", copy + "-journal");
+                _ = Scalar(writer, "ROLLBACK;");
+            }
+            // SQLite may keep page one in cache. Put the uncommitted markers in the copied page whose
+            // before-image SQLite already saved in the real rollback journal.
+            var bytes = File.ReadAllBytes(copy);
+            BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(60, 4), spilledVersion);
+            BinaryPrimitives.WriteInt32BigEndian(bytes.AsSpan(68, 4), spilledApplicationId);
+            File.WriteAllBytes(copy, bytes);
+            using (var read = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = copy,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
+            }.ToString()))
+            {
+                var error = Assert.ThrowsExactly<SqliteException>(() =>
+                {
+                    read.Open();
+                    _ = Scalar(read, "PRAGMA user_version;");
+                });
+                Assert.AreEqual(776, error.SqliteExtendedErrorCode, "The fixture must require writable rollback recovery.");
+            }
+            File.Copy(copy, path, overwrite: true);
+            File.Copy(copy + "-journal", path + "-journal", overwrite: true);
+        }
+        finally { snapshot.Delete(recursive: true); }
+    }
+
+    private static async Task<Exception> AssertRecoveryFilesUntouchedAsync(string path, string recoverySuffix, Func<Task> open)
+    {
+        Assert.IsFalse(File.Exists(path + "-shm"), "The fixture must have no shared-memory file.");
+        Assert.IsTrue(File.Exists(path + recoverySuffix));
+        var before = ReadDatabaseFingerprints(path);
+        var error = await Assert.ThrowsAsync<Exception>(open).ConfigureAwait(false);
+        StringAssert.Contains(error.Message, "fresh install required", StringComparison.OrdinalIgnoreCase);
+        CollectionAssert.AreEqual(before, ReadDatabaseFingerprints(path));
+        return error;
+    }
+
+    private static KeyValuePair<string, string>[] ReadDatabaseFingerprints(string path)
+        => DatabaseSuffixes.Where(suffix => File.Exists(path + suffix))
+            .Select(suffix => KeyValuePair.Create(suffix, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path + suffix)))))
+            .ToArray();
 
     private static async Task AssertRefusedWithoutMutationAsync(CameraAgentStateStoreHarness harness, string store, string path)
     {

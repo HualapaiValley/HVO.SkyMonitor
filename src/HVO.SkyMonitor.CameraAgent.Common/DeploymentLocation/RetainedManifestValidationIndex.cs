@@ -38,15 +38,19 @@ internal sealed partial class RetainedManifestValidationIndex : IDisposable
         try
         {
             EnsureConfined();
-            CheckExistingVersion();
             try
             {
-                if (HasExpectedLayout()) Open();
-                else Recreate();
+                if (Sqlite.SqliteSchemaBaseline.InspectExisting(_path, 1, HasExpectedLayout))
+                {
+                    Open();
+                    return;
+                }
             }
-            catch (SqliteException exception) when (exception.SqliteErrorCode is 11 or 26 || exception.SqliteExtendedErrorCode == 776) { Recreate(); }
+            catch (SqliteException exception) when (exception.SqliteErrorCode is 11 or 26) { }
+            Recreate();
         }
         catch (Exception exception) when (IsOptionalFailure(exception)) { Disable(); }
+        catch { Close(); throw; }
     }
 
     internal enum ProofKind : byte { Artifact = 1, OtherJson = 2 }
@@ -87,38 +91,14 @@ internal sealed partial class RetainedManifestValidationIndex : IDisposable
         return bytes[72] is (byte)ProofKind.Artifact or (byte)ProofKind.OtherJson ? (ProofKind)bytes[72] : null;
     }
 
-    private void CheckExistingVersion()
+    private static bool HasExpectedLayout(SqliteConnection read)
     {
-        if (!File.Exists(_path) || new FileInfo(_path).Length == 0) return;
-        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = _path,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false,
-            DefaultTimeout = 1
-        }.ToString());
-        try
-        {
-            connection.Open();
-            _ = Sqlite.SqliteSchemaBaseline.NeedsCreation(connection, null, "Retained validation index", SchemaVersion, ApplicationId);
-        }
-        catch (SqliteException exception) when (exception.SqliteErrorCode is 11 or 26 || exception.SqliteExtendedErrorCode == 776)
-        {
-            // The layout check handles a corrupt advisory cache through its existing rebuild path.
-        }
-    }
-
-    private bool HasExpectedLayout()
-    {
-        if (!File.Exists(_path) || new FileInfo(_path).Length == 0) return true;
-        using var read = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = _path,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false,
-            DefaultTimeout = 1
-        }.ToString());
-        read.Open();
+        var journal = read.DataSource + "-journal";
+        var hadJournal = File.Exists(journal);
+        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(read, null, "Retained validation index", SchemaVersion, ApplicationId))
+            return true;
+        // Recovery consumed the scratch journal. Rebuild the verified advisory cache so the next scrub reads every byte.
+        if (hadJournal && !File.Exists(journal)) return false;
         using var schema = read.CreateCommand();
         schema.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND NOT " +
             "(type='table' AND name='proofs' OR type='index' AND name='proof_expiration');";
@@ -135,9 +115,16 @@ internal sealed partial class RetainedManifestValidationIndex : IDisposable
     private void Recreate()
     {
         Close();
-        CheckExistingVersion();
-        // Remove only the dedicated advisory names. A foreign DB/hard link is never opened writable.
-        foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" }) File.Delete(_path + suffix);
+        EnsureConfined();
+        bool needsCreation;
+        try
+        {
+            needsCreation = Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(_path, "Retained validation index", SchemaVersion, ApplicationId, 1);
+        }
+        catch (SqliteException exception) when (exception.SqliteErrorCode is 11 or 26) { needsCreation = false; }
+        // Delete only a corrupt advisory cache or one whose baseline identity was proved.
+        if (!needsCreation)
+            foreach (var suffix in new[] { "", "-journal", "-wal", "-shm" }) File.Delete(_path + suffix);
         Open();
     }
 
@@ -151,7 +138,6 @@ internal sealed partial class RetainedManifestValidationIndex : IDisposable
             DefaultTimeout = 1
         }.ToString());
         _connection.Open();
-        Sqlite.SqliteSchemaBaseline.CheckBeforeWrite(_connection, "Retained validation index", SchemaVersion, ApplicationId);
         using var setup = _connection.CreateCommand();
         Sqlite.SqliteConnectionConfigurationGate.Run(() =>
         {

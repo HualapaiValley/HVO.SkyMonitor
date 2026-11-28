@@ -985,6 +985,9 @@ internal sealed partial class SqliteNightlyProductStore : INightlyProductCatalog
     {
         var path = ResolveDatabasePath();
         EnsureDatabaseFilesArePhysical(path);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_schemaReady)
+            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Nightly product", NightlyProductContract.CurrentSchemaVersion, ApplicationId, _options.RawIngressSqliteBusyTimeoutSeconds);
         var connection = new SqliteConnection(ResolveConnectionString());
         await Sqlite.SqliteConnectionConfigurationGate.OpenAndConfigureAsync(
             connection,
@@ -997,8 +1000,6 @@ internal sealed partial class SqliteNightlyProductStore : INightlyProductCatalog
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
             command.CommandText = "PRAGMA foreign_keys = ON;";
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            if (!_schemaReady)
-                Sqlite.SqliteSchemaBaseline.CheckBeforeWrite(configuredConnection, "Nightly product", NightlyProductContract.CurrentSchemaVersion, ApplicationId);
             command.CommandText = "PRAGMA journal_mode = WAL;";
             var mode = await command.ExecuteScalarAsync(token).ConfigureAwait(false) as string;
             if (!string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase))

@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Tests.Deployment;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
@@ -20,6 +21,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.State;
 
@@ -71,6 +73,10 @@ internal sealed class CameraAgentStateStoreHarness : IDisposable
             .UseSqlite(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
         return new ApplicationDbContext((configure?.Invoke(options) ?? options).Options);
     }
+
+    internal ProtectedDeploymentLocationStore CreateLocationStore() => new(
+        Microsoft.Extensions.Options.Options.Create(new CameraAgentHostOptions { RawIngressRoot = RawRoot }),
+        new PassThroughProtector(), TimeProvider.System, NullLogger<ProtectedDeploymentLocationStore>.Instance);
 
     internal async Task OpenStoreAsync(string store, CancellationToken token = default)
     {

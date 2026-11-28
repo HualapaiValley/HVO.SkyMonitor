@@ -491,6 +491,9 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
         {
             root.Verify(path + suffix, "calibration-family-open");
         }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_initialized)
+            SqliteSchemaBaseline.CheckBeforeOpen(path, "Calibration family", SchemaVersion, ApplicationId, 5);
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = path,
@@ -503,8 +506,6 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
             Execute(configured, null, "PRAGMA busy_timeout = 5000;");
             Execute(configured, null, "PRAGMA synchronous = FULL;");
             Execute(configured, null, "PRAGMA foreign_keys = ON;");
-            if (!_initialized)
-                SqliteSchemaBaseline.CheckBeforeWrite(configured, "Calibration family", SchemaVersion, ApplicationId);
             if (!string.Equals(Scalar(configured, null, "PRAGMA journal_mode = WAL;") as string, "wal", StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidDataException("The calibration-family store could not enable WAL.");

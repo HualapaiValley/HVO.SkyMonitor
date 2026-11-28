@@ -98,14 +98,15 @@ public sealed partial class SqliteSwpcStore : ISwpcStore
         var root = _root ?? throw new InvalidOperationException("The storage root is not owned.");
         var path = root.Resolve("space-weather.db");
         foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" }) root.Verify(path + suffix, "space-weather-open");
+        ct.ThrowIfCancellationRequested();
+        if (!_initialized)
+            SqliteSchemaBaseline.CheckBeforeOpen(path, "Space weather", SchemaVersion, ApplicationId, 5);
         var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 5 }.ToString());
         try
         {
             await SqliteConnectionConfigurationGate.OpenAndConfigureAsync(db, (connection, _) =>
             {
                 Exec(connection, null, "PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
-                if (!_initialized)
-                    SqliteSchemaBaseline.CheckBeforeWrite(connection, "Space weather", SchemaVersion, ApplicationId);
                 if (!string.Equals(Scalar(connection, null, "PRAGMA journal_mode=WAL;") as string, "wal", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Space-weather storage could not enable WAL.");
                 return ValueTask.CompletedTask;

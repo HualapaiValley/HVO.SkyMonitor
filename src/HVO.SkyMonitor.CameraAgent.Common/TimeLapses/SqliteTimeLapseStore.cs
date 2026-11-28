@@ -412,6 +412,9 @@ internal sealed partial class SqliteTimeLapseStore(IOptions<CameraAgentHostOptio
         var root = Root();
         var path = root.Resolve("time-lapses.db");
         foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" }) root.Verify(path + suffix, "open-video-store");
+        token.ThrowIfCancellationRequested();
+        if (!_initialized)
+            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Time-lapse", SchemaVersion, ApplicationId, options.Value.RawIngressSqliteBusyTimeoutSeconds);
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = path,
@@ -423,8 +426,6 @@ internal sealed partial class SqliteTimeLapseStore(IOptions<CameraAgentHostOptio
         {
             await ExecuteAsync(configured, null, "PRAGMA synchronous=FULL;", cancellationToken).ConfigureAwait(false);
             await ExecuteAsync(configured, null, "PRAGMA foreign_keys=ON;", cancellationToken).ConfigureAwait(false);
-            if (!_initialized)
-                Sqlite.SqliteSchemaBaseline.CheckBeforeWrite(configured, "Time-lapse", SchemaVersion, ApplicationId);
             if (!string.Equals((string?)await ScalarAsync(configured, null, "PRAGMA journal_mode=WAL;", cancellationToken).ConfigureAwait(false), "wal", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Time-lapse storage requires WAL.");
         }, token).ConfigureAwait(false);

@@ -23,7 +23,6 @@ internal sealed partial class RetainedIntegrityLedger
 
     private void OpenSchema()
     {
-        Sqlite.SqliteSchemaBaseline.CheckBeforeWrite(_database, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId);
         Sqlite.SqliteConnectionConfigurationGate.Run(() =>
         {
             Execute("PRAGMA busy_timeout=100;");
@@ -33,7 +32,8 @@ internal sealed partial class RetainedIntegrityLedger
             Execute("PRAGMA cache_size=-4096;");
         });
         using var transaction = _database.BeginTransaction(deferred: false);
-        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(_database, transaction, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId))
+        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(_database, transaction, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId,
+            static message => new Sqlite.UnsupportedSqliteSchemaException(message)))
         {
             using var command = _database.CreateCommand();
             command.Transaction = transaction;

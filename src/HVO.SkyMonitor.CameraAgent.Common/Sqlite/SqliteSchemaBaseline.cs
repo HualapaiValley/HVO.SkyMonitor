@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using Microsoft.Data.Sqlite;
 
@@ -5,9 +6,9 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Sqlite;
 
 internal static class SqliteSchemaBaseline
 {
-    // Used before persistent connection configuration and again under the schema creation transaction.
+    // Used during pre-open inspection and again under the schema creation transaction.
     internal static bool NeedsCreation(SqliteConnection connection, SqliteTransaction? transaction,
-        string store, int version, int applicationId = 0)
+        string store, int version, int applicationId = 0, Func<string, Exception>? unsupportedSchema = null)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
@@ -30,28 +31,76 @@ internal static class SqliteSchemaBaseline
             if (command.ExecuteScalar() is 1L)
                 return true;
         }
-        throw new InvalidDataException(
-            $"{store} SQLite schema {foundVersion} (application ID {foundApplicationId}) is unsupported; fresh install required.");
+        var message = $"{store} SQLite schema {foundVersion} (application ID {foundApplicationId}) is unsupported; fresh install required.";
+        throw unsupportedSchema?.Invoke(message) ?? new InvalidDataException(message);
     }
 
-    internal static void CheckBeforeWrite(SqliteConnection connection, string store, int version, int applicationId = 0)
+    internal static bool CheckBeforeOpen(string path, string store, int version, int applicationId, int timeoutSeconds,
+        Func<string, Exception>? unsupportedSchema = null)
+        => InspectExisting(path, timeoutSeconds,
+            connection => NeedsCreation(connection, null, store, version, applicationId, unsupportedSchema));
+
+    // Missing files need no inspection. Inspect recovery pages on a private copy so even opening a
+    // refused database cannot replay its rollback journal or create SQLite sidecars.
+    internal static bool InspectExisting(string path, int timeoutSeconds, Func<SqliteConnection, bool> inspect)
     {
-        // An unsupported WAL database must not be checkpointed when its connection is disposed.
-        SetCheckpointOnClose(connection, enabled: false);
-        _ = NeedsCreation(connection, null, store, version, applicationId);
-        SetCheckpointOnClose(connection, enabled: true);
+        if (!File.Exists(path)) return true;
+        DirectoryInfo? scratch = null;
+        try
+        {
+            var recoveryPaths = new[] { path + "-wal", path + "-journal" };
+            var recovery = recoveryPaths.Select(GetFileState).ToArray();
+            var immutable = recovery.All(file => !file.Exists) && !File.Exists(path + "-shm");
+            var dataSource = new Uri(Path.GetFullPath(path)).AbsoluteUri + "?immutable=1";
+            if (!immutable)
+            {
+                scratch = Directory.CreateTempSubdirectory("hvo-sqlite-inspect-");
+                dataSource = Path.Combine(scratch.FullName, Path.GetFileName(path));
+                var database = GetFileState(path);
+                CopyForRecovery(path, dataSource);
+                // The shared-memory index is rebuilt from the copied WAL by SQLite.
+                foreach (var file in recovery)
+                    if (file.Exists) CopyForRecovery(file.Path, dataSource + file.Path[path.Length..]);
+                if (database != GetFileState(path) || !recovery.SequenceEqual(recoveryPaths.Select(GetFileState)))
+                    throw new IOException("SQLite files changed during schema inspection.");
+            }
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = dataSource,
+                Mode = immutable ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite,
+                Pooling = false,
+                DefaultTimeout = timeoutSeconds
+            }.ToString());
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA trusted_schema=OFF;";
+            command.ExecuteNonQuery();
+            return inspect(connection);
+        }
+        finally
+        {
+            scratch?.Delete(recursive: true);
+        }
     }
 
     internal static string Stamp(int version, int applicationId = 0)
         => string.Create(CultureInfo.InvariantCulture,
             $"PRAGMA application_id = {applicationId}; PRAGMA user_version = {version};");
 
-    private static void SetCheckpointOnClose(SqliteConnection connection, bool enabled)
+    private static (string Path, bool Exists, long Length, DateTime ModifiedUtc) GetFileState(string path)
     {
-        const int noCheckpointOnClose = 1006;
-        var requested = enabled ? 0 : 1;
-        var result = SQLitePCL.raw.sqlite3_db_config(connection.Handle, noCheckpointOnClose, requested, out var applied);
-        if (result != SQLitePCL.raw.SQLITE_OK || applied != requested)
-            throw new InvalidOperationException("SQLite checkpoint-on-close configuration failed.");
+        var info = new FileInfo(path);
+        return info.Exists ? (path, true, info.Length, info.LastWriteTimeUtc) : (path, false, 0, default);
+    }
+
+    private static void CopyForRecovery(string source, string destination)
+    {
+        using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        input.CopyTo(output);
     }
 }
+
+// InvalidDataException is sealed. Retained-ledger readers distinguish this refusal from recoverable I/O failures.
+[SuppressMessage("Design", "CA1032:Implement standard exception constructors", Justification = "This internal exception always carries the unsupported schema diagnostic.")]
+internal sealed class UnsupportedSqliteSchemaException(string message) : IOException(message);

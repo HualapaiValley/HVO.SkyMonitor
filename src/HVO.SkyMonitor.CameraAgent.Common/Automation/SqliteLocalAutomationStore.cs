@@ -1640,6 +1640,9 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         // Re-checked on every open rather than once per process: a sidecar can be replaced with a link
         // between opens, and the WAL and shared-memory files carry committed data just as the database does.
         EnsureDatabaseFilesArePhysical(path);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_schemaReady)
+            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Local automation", LocalAutomationContract.CurrentSchemaVersion, ApplicationId, _options.RawIngressSqliteBusyTimeoutSeconds);
         var connection = new SqliteConnection(ResolveConnectionString());
         await Sqlite.SqliteConnectionConfigurationGate.OpenAndConfigureAsync(
             connection,
@@ -1652,8 +1655,6 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
             command.CommandText = "PRAGMA foreign_keys = ON;";
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            if (!_schemaReady)
-                Sqlite.SqliteSchemaBaseline.CheckBeforeWrite(configuredConnection, "Local automation", LocalAutomationContract.CurrentSchemaVersion, ApplicationId);
             command.CommandText = "PRAGMA journal_mode = WAL;";
             // The PRAGMA reports the mode actually in force; a silent fallback to rollback journaling
             // would lose the atomicity this contract depends on, so it is asserted rather than assumed.

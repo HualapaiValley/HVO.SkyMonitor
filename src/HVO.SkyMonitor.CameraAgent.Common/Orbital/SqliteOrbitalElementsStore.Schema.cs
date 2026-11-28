@@ -345,6 +345,9 @@ public sealed partial class SqliteOrbitalElementsStore
         {
             root.Verify(candidate, "orbital-database-open");
         }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_initialized)
+            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Orbital elements", CurrentSchemaVersion, ApplicationId, BusyTimeoutSeconds);
         _connectionString ??= new SqliteConnectionStringBuilder
         {
             DataSource = path,
@@ -367,8 +370,6 @@ public sealed partial class SqliteOrbitalElementsStore
                     await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
                     command.CommandText = "PRAGMA foreign_keys = ON;";
                     await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                    if (!_initialized)
-                        Sqlite.SqliteSchemaBaseline.CheckBeforeWrite(configured, "Orbital elements", CurrentSchemaVersion, ApplicationId);
                     command.CommandText = "PRAGMA journal_mode = WAL;";
                     var mode = await command.ExecuteScalarAsync(token).ConfigureAwait(false) as string;
                     if (!string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase))
