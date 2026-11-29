@@ -71,13 +71,35 @@ internal static partial class SiloRuntimeProfile
 
     public const int MinimumFreePercent = 5;
 
+    /// <summary>
+    /// Optional async-local override for data-root headroom measurement so unit tests do not depend on the test host's
+    /// temporary filesystem capacity. Production code leaves this unset and measures the live host filesystem via
+    /// <see cref="DriveInfo"/>.
+    /// </summary>
+    internal static AsyncLocal<Func<string, SiloHeadroom>?> HeadroomProviderOverride { get; } = new();
+
+    /// <summary>
+    /// Optional async-local override for reading the host mount table during Silo data-root admission and verification so
+    /// unit tests running on non-ext4 temporary filesystems (such as <c>tmpfs</c>) remain deterministic. Production code
+    /// leaves this unset and reads <see cref="HostProductRootPolicy.MountInfoPath"/>.
+    /// </summary>
+    internal static AsyncLocal<Func<string>?> MountInfoProviderOverride { get; } = new();
+
     /// <summary>The headroom of the filesystem that holds <paramref name="path"/> (or would, for a path not created yet).</summary>
     public static SiloHeadroom HeadroomOf(string path)
     {
+        if (HeadroomProviderOverride.Value is { } provider)
+            return provider(path);
         var drive = new DriveInfo(LinuxHostEnvironment.NearestExistingAncestor(path));
         var total = drive.TotalSize;
         return new SiloHeadroom(drive.AvailableFreeSpace, total, RequiredFreeBytes(total));
     }
+
+    /// <summary>Reads the host mount table for Silo data-root admission and verification.</summary>
+    public static Task<string> ReadMountInfoAsync(CancellationToken cancellationToken)
+        => MountInfoProviderOverride.Value is { } provider
+            ? Task.FromResult(provider())
+            : File.ReadAllTextAsync(HostProductRootPolicy.MountInfoPath, cancellationToken);
 
     /// <summary>The free space a data-root filesystem of <paramref name="totalBytes"/> must keep.</summary>
     public static long RequiredFreeBytes(long totalBytes) => Math.Max(MinimumFreeBytes, totalBytes / 100 * MinimumFreePercent);

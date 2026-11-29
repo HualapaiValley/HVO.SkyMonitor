@@ -16,11 +16,18 @@ internal sealed class SiloHarness : IDisposable
     public const string Access = "AKIAEXAMPLEWRITER001";
     public const string Secret = "exampleWriterSecret0123456789ABCDEFGHIJ";
     public const string CameraAgentImage = "sha256:8861c41531d0b696086688ca1fa11c1bd5acb05f54965b6bf436391a6760cb77";
+    public const long DefaultTotalBytes = 100L * 1024 * 1024 * 1024;
+    public const long DefaultAvailableBytes = 80L * 1024 * 1024 * 1024;
+    public const string SyntheticExt4MountInfo = "31 1 8:1 / / rw,relatime shared:1 - ext4 /dev/hvo-test rw\n";
     public static readonly SiloImagePin.PlatformImage Amd64 = SiloImagePin.ForArchitecture("amd64")!;
     public static readonly SiloImagePin.PlatformImage Arm64 = SiloImagePin.ForArchitecture("arm64")!;
+    public static SiloHeadroom DefaultHeadroom =>
+        new(DefaultAvailableBytes, DefaultTotalBytes, SiloRuntimeProfile.RequiredFreeBytes(DefaultTotalBytes));
 
     private readonly DirectoryInfo? root;
     private readonly Func<string, string> realMountTable = SiloDataRootExclusivity.ReadMountTable;
+    private readonly Func<string, SiloHeadroom>? previousHeadroomProvider;
+    private readonly Func<string>? previousMountInfoProvider;
 
     /// <summary>A harness on its own temporary product root.</summary>
     public SiloHarness()
@@ -33,9 +40,12 @@ internal sealed class SiloHarness : IDisposable
     /// <paramref name="seed"/>, it writes nothing there: an installer flow creates the instance itself and the harness
     /// only answers Docker.
     /// </summary>
-    public SiloHarness(InstallationPaths? paths, Guid instanceId, bool seed = true)
+    public SiloHarness(InstallationPaths? paths, Guid instanceId, bool seed = true, string architecture = "amd64")
     {
         InstanceId = instanceId;
+        Platform = SiloImagePin.ForArchitecture(architecture)
+            ?? throw new ArgumentOutOfRangeException(nameof(architecture), architecture, "Unsupported Silo architecture.");
+        SiloManifest = (Platform.ManifestDigest, Platform.Architecture);
         if (paths is null)
         {
             root = Directory.CreateTempSubdirectory("hvo-silo-harness-");
@@ -57,11 +67,11 @@ internal sealed class SiloHarness : IDisposable
         var created = DateTimeOffset.Parse("2026-11-22T00:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
         Marker = SiloRuntimeProfile.Marker(InstanceId, created);
         Fence = SiloRuntimeProfile.Fence(InstanceId, Access, created);
-        var (fileSystem, _, device) = SiloRuntimeProfile.MountOf(DataRoot, File.ReadAllText(HostProductRootPolicy.MountInfoPath));
+        var (fileSystem, _, device) = SiloRuntimeProfile.MountOf(DataRoot, DataRootMountInfo);
         var storeId = SiloRuntimeProfile.StoreIdFor(InstanceId);
         Identity = new SiloInstallationIdentity(
             SiloRuntimeProfile.StateContract, SiloImagePin.Reference, SiloImagePin.Release, SiloImagePin.IndexDigest,
-            Amd64.ManifestDigest, Amd64.ManifestDigest, SiloImagePin.SourceRevision, DataRoot, fileSystem, device, storeId, Bucket,
+            Platform.ManifestDigest, Platform.ManifestDigest, SiloImagePin.SourceRevision, DataRoot, fileSystem, device, storeId, Bucket,
             SiloRuntimeProfile.StorageBindingIdFor(InstanceId, storeId, Bucket), SiloRuntimeProfile.WriterGeneration, Access,
             "3a70979c-3128-47c3-8653-7cdc283f4f05", Sha(Marker), "4b81a8ad-4239-48d4-9764-8ded394f5f16", Sha(Fence),
             Guid.NewGuid(), DiskSyncOnWrite: true);
@@ -72,6 +82,12 @@ internal sealed class SiloHarness : IDisposable
                 SafeFileSystem.WriteTextAtomic(Path.Combine(secrets, name), value);
         }
         CameraAgentStarted = DateTimeOffset.UtcNow.AddMinutes(1);
+        // Decouple unit harnesses from the test host's temporary filesystem capacity and type while still letting a test
+        // inject explicit low-headroom or non-ext4 mount states.
+        previousHeadroomProvider = SiloRuntimeProfile.HeadroomProviderOverride.Value;
+        previousMountInfoProvider = SiloRuntimeProfile.MountInfoProviderOverride.Value;
+        SiloRuntimeProfile.HeadroomProviderOverride.Value = path => HeadroomProvider(path);
+        SiloRuntimeProfile.MountInfoProviderOverride.Value = () => DataRootMountInfo;
         // Mount tables as the host and each container process hold them: the host's real table with any bind mounts a test
         // adds, and a running container's own table as the test scripts it (none overlapping by default).
         SiloDataRootExclusivity.ReadMountTable = process => process == "self"
@@ -82,6 +98,7 @@ internal sealed class SiloHarness : IDisposable
     }
 
     public Guid InstanceId { get; }
+    public SiloImagePin.PlatformImage Platform { get; }
     public InstallationPaths Paths { get; }
     public SiloInstallationIdentity Identity { get; set; }
     public byte[] Marker { get; set; }
@@ -96,6 +113,8 @@ internal sealed class SiloHarness : IDisposable
     public string NetworkId { get; } = Hex('9');
 
     // --- the state a test edits ---------------------------------------------------------------------------------------
+    public Func<string, SiloHeadroom> HeadroomProvider { get; set; } = static _ => DefaultHeadroom;
+    public string DataRootMountInfo { get; set; } = SyntheticExt4MountInfo;
     public string SiloImage { get; set; } = SiloImagePin.IndexDigest;
     public (string Digest, string Architecture)? SiloManifest { get; set; } = (Amd64.ManifestDigest, "amd64");
     public Dictionary<string, string[]> SiloNetworks { get; } = [];
@@ -383,6 +402,8 @@ internal sealed class SiloHarness : IDisposable
 
     public void Dispose()
     {
+        SiloRuntimeProfile.HeadroomProviderOverride.Value = previousHeadroomProvider;
+        SiloRuntimeProfile.MountInfoProviderOverride.Value = previousMountInfoProvider;
         SiloDataRootExclusivity.ReadMountTable = realMountTable;
         root?.Delete(recursive: true);
     }

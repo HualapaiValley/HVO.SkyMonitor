@@ -29,7 +29,7 @@ public sealed partial class LifecycleContractTests
     public async Task SiloReRun_VerifiesTheRunningCameraAgentAndItsConfiguredSiloEndpoint(string change, string? refusal)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.SiloImage = harness.Identity.ImageId;
         harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
         switch (change)
@@ -138,7 +138,7 @@ public sealed partial class LifecycleContractTests
     public async Task SiloBootstrap_ResumesFromItsOwnDurableIntentAndCredentialRecordOnly(string change)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.CameraAgentExists = false;
         harness.NetworkMembers.Remove(harness.CameraAgentId);
         var secrets = Path.Combine(fixture.Paths.ConfigRoot, "secrets");
@@ -184,7 +184,7 @@ public sealed partial class LifecycleContractTests
         var compose = new ComposeFiles(Path.Combine(fixture.Paths.DeploymentStateRoot, "compose.yaml"),
             Path.Combine(fixture.Paths.DeploymentStateRoot, "compose.env"), harness.Project, harness.Project, string.Empty, string.Empty,
             string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, null);
-        var image = new SiloImageIdentity(SiloImagePin.Reference, harness.Identity.ImageId, "amd64", SiloHarness.Amd64.ManifestDigest,
+        var image = new SiloImageIdentity(SiloImagePin.Reference, harness.Identity.ImageId, harness.Platform.Architecture, harness.Platform.ManifestDigest,
             SiloImagePin.Release, SiloImagePin.SourceRevision);
 
         var bootstrapping = SiloInstallation.BootstrapAsync(docker, compose, fixture.Paths, fixture.InstanceId, Guid.NewGuid(), image,
@@ -245,7 +245,7 @@ public sealed partial class LifecycleContractTests
     public async Task SiloInstallation_RecordsAndVerifiesTheDataRootIdentityInTheMarker()
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.CameraAgentExists = false;
         harness.NetworkMembers.Remove(harness.CameraAgentId);
         harness.SiloImage = harness.Identity.ImageId;
@@ -256,7 +256,7 @@ public sealed partial class LifecycleContractTests
         var compose = new ComposeFiles(Path.Combine(fixture.Paths.DeploymentStateRoot, "compose.yaml"),
             Path.Combine(fixture.Paths.DeploymentStateRoot, "compose.env"), harness.Project, harness.Project, string.Empty, string.Empty,
             string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, null);
-        var image = new SiloImageIdentity(SiloImagePin.Reference, harness.SiloImage, "amd64", SiloHarness.Amd64.ManifestDigest,
+        var image = new SiloImageIdentity(SiloImagePin.Reference, harness.SiloImage, harness.Platform.Architecture, harness.Platform.ManifestDigest,
             SiloImagePin.Release, SiloImagePin.SourceRevision);
 
         var installation = await SiloInstallation.BootstrapAsync(docker, compose, fixture.Paths, fixture.InstanceId, Guid.NewGuid(), image,

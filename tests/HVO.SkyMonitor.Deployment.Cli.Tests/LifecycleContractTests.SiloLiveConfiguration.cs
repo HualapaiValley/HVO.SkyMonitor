@@ -51,7 +51,7 @@ public sealed partial class LifecycleContractTests
     public async Task SiloVerification_ProvesTheConfigurationTheRunningCameraAgentConsumes(string change, string? refusal)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.SiloImage = harness.Identity.ImageId;
         harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
         switch (change)
@@ -96,7 +96,7 @@ public sealed partial class LifecycleContractTests
     public async Task SiloVerification_RequiresTheProcessToStartAfterTheActiveCredentialPairWasPublished(string order, bool refused)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.SiloImage = harness.Identity.ImageId;
         harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
         var secrets = Path.Combine(fixture.Paths.ConfigRoot, "secrets");
@@ -148,5 +148,26 @@ public sealed partial class LifecycleContractTests
             var refusal = await Assert.ThrowsAsync<InstallerException>(() => rerun);
             StringAssert.Contains(refusal.Message, "has not restarted", StringComparison.Ordinal);
         }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloReRun_RefusesWhenDataRootHeadroomIsBelowReserve()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
+        harness.SiloImage = harness.Identity.ImageId;
+        harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
+        const long GiB = 1024L * 1024 * 1024;
+        harness.HeadroomProvider = static _ => new SiloHeadroom(5 * GiB, 100 * GiB, 10 * GiB);
+        var manifest = fixture.Manifest with { Silo = harness.Identity };
+        var result = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, CancellationToken.None, allowSiloLayout: true);
+        var docker = harness.Docker(out _);
+
+        var refusal = await Assert.ThrowsAsync<InstallerException>(() =>
+            SiloInstallation.ReRunAsync(docker, fixture.Paths, fixture.InstanceId, sameInputs: true, manifest, result, [], CancellationToken.None));
+
+        Assert.IsTrue(refusal.IsRefusal, refusal.Message);
+        StringAssert.Contains(refusal.Message, "data-root headroom is below the reserve", StringComparison.Ordinal);
     }
 }

@@ -232,7 +232,7 @@ internal static class SiloInstallation
         // the probe below reaches the recorded bucket, so a stale or foreign setting would otherwise pass unseen.
         EnsureConfiguredBinding(paths, silo);
         var (fileSystem, _, device) = SiloRuntimeProfile.MountOf(
-            expectedRoot, await File.ReadAllTextAsync(HostProductRootPolicy.MountInfoPath, cancellationToken).ConfigureAwait(false));
+            expectedRoot, await SiloRuntimeProfile.ReadMountInfoAsync(cancellationToken).ConfigureAwait(false));
         if (fileSystem != silo.DataRootFileSystem || device != silo.DataRootDevice)
             throw InstallerException.Refused("The Silo data root is no longer on the filesystem it was installed on.");
         var platform = SiloImagePin.Platforms.FirstOrDefault(candidate => candidate.ManifestDigest == silo.ImagePlatformDigest)

@@ -136,7 +136,7 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         var dataRoot = SiloRuntimeProfile.DataRoot(paths);
         var (fileSystem, device) = SiloRuntimeProfile.AdmitRetainedDataRoot(dataRoot,
-            await File.ReadAllTextAsync(HostProductRootPolicy.MountInfoPath, cancellationToken).ConfigureAwait(false),
+            await SiloRuntimeProfile.ReadMountInfoAsync(cancellationToken).ConfigureAwait(false),
             receipt.RuntimeUid, receipt.RuntimeGid);
         var passwordFile = retainedResult.PasswordFile.Length == 0 ? string.Empty :
             RebindInstancePath(retainedResult.PasswordFile, retainedResult.InstanceRoot, paths.InstanceRoot);

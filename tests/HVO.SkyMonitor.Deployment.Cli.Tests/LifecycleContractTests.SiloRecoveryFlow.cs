@@ -15,12 +15,12 @@ public sealed partial class LifecycleContractTests
     public async Task SiloRetirementAndActivationRetryReplaceTheExactMultiversionFence()
     {
         using var original = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(original.Paths, original.InstanceId).Defaults();
+        using var harness = new SiloHarness(original.Paths, original.InstanceId, architecture: original.Manifest.DockerDaemon.Architecture).Defaults();
         using var witness = new RecoveryWitnessDirectory();
         using var appProcess = Process.Start("sleep", "60")!;
         using var siloProcess = Process.Start("sleep", "60")!;
         var token = CancellationToken.None;
-        var manifest = original.Manifest with { Silo = harness.Identity with { ImageId = SiloHarness.Amd64.ConfigDigest } };
+        var manifest = original.Manifest with { Silo = harness.Identity with { ImageId = harness.Platform.ConfigDigest } };
         using var fixture = original.WithManifest(manifest);
         var result = await CameraAgentLifecycleManager.ReadResultAsync(fixture.Paths.ResultPath, token, allowSiloLayout: true);
         result = result with { PasswordFile = Path.Combine(fixture.Paths.InstanceRoot, "owner-password") };
@@ -111,9 +111,9 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual(1, openings);
             Assert.AreEqual(1, fencesWritten);
             var completed = await CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, token, allowSiloLayout: true);
-            Assert.AreEqual(SiloHarness.Amd64.ManifestDigest, completed.Silo!.ImageId);
+            Assert.AreEqual(harness.Platform.ManifestDigest, completed.Silo!.ImageId);
             Assert.AreEqual("new-fence", completed.Silo.FenceVersionId);
-            StringAssert.Contains(await File.ReadAllTextAsync(env, token), "HVO_SILO_IMAGE=" + SiloHarness.Amd64.ManifestDigest, StringComparison.Ordinal);
+            StringAssert.Contains(await File.ReadAllTextAsync(env, token), "HVO_SILO_IMAGE=" + harness.Platform.ManifestDigest, StringComparison.Ordinal);
             Assert.AreEqual((string?)report["state"], (string?)(await ActivateAsync())["state"]);
 
             Task<JsonObject> ActivateAsync() => CameraAgentLifecycleManager.ActivateSiloRecoveryAsync(activation, docker, token,
@@ -131,14 +131,14 @@ public sealed partial class LifecycleContractTests
 
         ProcessResult? Answer(IReadOnlyList<string> args, string? input)
         {
-            if (args is ["image", "inspect", var id] && id == SiloHarness.Amd64.ConfigDigest)
+            if (args is ["image", "inspect", var id] && id == harness.Platform.ConfigDigest)
                 return ScriptedDocker.NoSuch("image", id);
-            if (args is ["image", "inspect", var child] && child == SiloHarness.Amd64.ManifestDigest)
+            if (args is ["image", "inspect", var child] && child == harness.Platform.ManifestDigest)
                 return ScriptedDocker.Ok(JsonSerializer.Serialize(new[]
                 {
                     new
                     {
-                        Id = child, Os = "linux", Architecture = "amd64", Descriptor = new { digest = child },
+                        Id = child, Os = "linux", Architecture = harness.Platform.Architecture, Descriptor = new { digest = child },
                         Config = new { Labels = new Dictionary<string, string>
                         {
                             ["org.opencontainers.image.version"] = SiloImagePin.Release,
@@ -201,7 +201,7 @@ public sealed partial class LifecycleContractTests
                 if (args[^1] == "silo")
                 {
                     storageExists = true;
-                    harness.SiloImage = SiloHarness.Amd64.ManifestDigest;
+                    harness.SiloImage = harness.Platform.ManifestDigest;
                 }
                 else
                 {
