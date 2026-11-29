@@ -123,9 +123,9 @@ class Witness:
         self.ledger.close()
 
     @staticmethod
-    def events(path):
+    def events(path, *, on_truncated_tail=None):
         previous = "0" * 64
-        for sequence, row in enumerate(witness_lines(path), 1):
+        for sequence, row in enumerate(witness_lines(path, on_truncated_tail=on_truncated_tail), 1):
             checksum = row.pop("sha256")
             require(set(row) == {"ordinal", "previous", "event"} and row["ordinal"] == sequence and
                     row["previous"] == previous and hashlib.sha256(encode(row).encode()).hexdigest() == checksum,
@@ -235,14 +235,19 @@ def in_flight(publisher):
     return groups
 
 
-def witness_lines(path):
-    with path.open(encoding="utf-8") as source:
+def witness_lines(path, *, on_truncated_tail=None):
+    limit = 2**20
+    with path.open("rb") as source:
         while True:
-            line = source.readline(2**20)
+            line = source.readline(limit)
             if not line:
                 break
-            require(line.endswith("\n"), "witness has a truncated or overlong record")
-            yield json.loads(line)
+            if not line.endswith(b"\n"):
+                require(len(line) < limit and on_truncated_tail is not None,
+                        "witness has a truncated or overlong record")
+                on_truncated_tail()
+                break
+            yield json.loads(line.decode("utf-8"))
 
 
 def report(output, mode, architecture, source, metrics, scenarios):
