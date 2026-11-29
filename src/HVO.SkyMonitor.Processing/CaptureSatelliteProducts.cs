@@ -81,6 +81,17 @@ public static class CaptureSatelliteProducts
         return value;
     }
 
+    // The evidence carrier is content-verified by the reader. Defer record parsing and
+    // full selection validation until the capture has a measured solution to compare.
+    internal static (CaptureSatelliteInputV1 Input, CaptureOrbitalPredictionPlanV1? Plan) ReadInputHeader(ReadOnlySpan<byte> bytes)
+    {
+        Require(bytes.Length is > 0 and <= MaximumInputBytes, "satellite-input-byte-bound");
+        var input = CaptureOrbitalPredictionJson.Deserialize<CaptureSatelliteInputV1>(bytes);
+        var plan = Validate(input, restoreSnapshot: false);
+        Require(bytes.SequenceEqual(OrbitalContract.SerializeCanonical(input)), "satellite-input-noncanonical");
+        return (input, plan);
+    }
+
     public static CaptureOrbitalPredictionInput Restore(CaptureSatelliteInputV1 input, OrbitalSnapshotReadResult? exactSnapshot = null)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -121,7 +132,7 @@ public static class CaptureSatelliteProducts
         return OrbitalTimeData.FromFinals2000A(input.EarthOrientation!.Value.Span, input.LeapSeconds!.Value.Span);
     }
 
-    private static void Validate(CaptureSatelliteInputV1 input)
+    private static CaptureOrbitalPredictionPlanV1? Validate(CaptureSatelliteInputV1 input, bool restoreSnapshot = true)
     {
         ArgumentNullException.ThrowIfNull(input.Rig);
         Require(input.SchemaVersion == InputSchema && input.Descriptor.Validate().IsValid &&
@@ -139,7 +150,7 @@ public static class CaptureSatelliteProducts
         if (input.Plan is null)
         {
             Require(input.UnavailableReason is not null, "satellite-unavailable-reason");
-            return;
+            return null;
         }
         var plan = CaptureOrbitalPredictionJson.Deserialize<CaptureOrbitalPredictionPlanV1>(input.Plan.Value.Span);
         Require(input.Plan.Value.Span.SequenceEqual(OrbitalContract.SerializeCanonical(plan)) &&
@@ -156,8 +167,9 @@ public static class CaptureSatelliteProducts
             "satellite-plan-binding");
         _ = ReadSnapshotManifest(input);
         // Compact carriers defer complete selection validation to Restore with an explicit exact snapshot.
-        if (input.SnapshotRecords is not null || input.SnapshotManifest is null)
+        if (restoreSnapshot && (input.SnapshotRecords is not null || input.SnapshotManifest is null))
             _ = new CaptureOrbitalPredictionRecipe(Restore(input), RestoreTime(input));
+        return plan;
     }
 
     /// <summary>Executes only the supplied pinned inputs. Hosts preserve the first completed bytes before publication.</summary>

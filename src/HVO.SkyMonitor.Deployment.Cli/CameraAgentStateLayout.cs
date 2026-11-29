@@ -125,7 +125,8 @@ internal static class CameraAgentStateLayout
         EnvironmentalObservationsStore,
         $"{RawDirectoryName}/.time-lapses/time-lapses.db",
         $"{RawDirectoryName}/.nightly-products/nightly-products.db",
-        AutomationStore
+        AutomationStore,
+        $"{RawDirectoryName}/journal/causal-satellite-v1.db"
     ];
 
     /// <summary>The files SQLite keeps beside a database while it has uncheckpointed or uncommitted content.</summary>

@@ -294,3 +294,16 @@ flock -o /tmp/hvo-heavy-gate.lock timeout 900 \
 
 The bounded baseline/after results and acceptance mapping are retained in the
 [#1641 validation record](../validation/capture-satellites-1641.md).
+
+## Causal transient association
+
+CameraAgent can compare retained predictions against ordinary causal transient
+candidates when the capture also has accepted measured astrometry and a
+qualified clock. The measured producer requires `CaptureStride >= 60`. At the
+default of 60 and a five-second capture interval, it attempts a fit every five
+minutes. The association worker finishes cadence-skipped captures immediately
+with missing measured geometry. The current astrometry estimator qualifies
+pose covariance only for exposures of one second or less. See the
+[association contract](../contracts/causal-satellite-association-v1.md)
+for opt-in settings, evidence interpretation, resource limits and correction
+history.

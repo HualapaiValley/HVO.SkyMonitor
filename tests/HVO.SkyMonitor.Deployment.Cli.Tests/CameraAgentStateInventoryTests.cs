@@ -17,6 +17,7 @@ public sealed class CameraAgentStateInventoryTests
             "raw/.time-lapses/time-lapses.db",
             "raw/.nightly-products/nightly-products.db",
             "raw/.automation/local-automations.db",
+            "raw/journal/causal-satellite-v1.db",
             "raw/.location/retained-integrity.v1.db"
         ];
         CollectionAssert.AreEqual(expected, CameraAgentStateInventory.Stores.ToArray());

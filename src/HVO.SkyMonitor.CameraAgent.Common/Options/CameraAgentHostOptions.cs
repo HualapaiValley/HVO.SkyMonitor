@@ -508,6 +508,8 @@ public sealed class TransientDetectionOptions : IValidatableObject
     /// <summary>Selects catalog-only exposure support for a new declared virtual detector profile.</summary>
     public bool ExposureIntegratedStarMask { get; init; }
 
+    public bool CausalSatelliteAssociationEnabled { get; init; }
+
     [Required]
     public TransientCandidateAssociationOptions Association { get; init; } = new();
 

@@ -138,7 +138,8 @@ internal sealed class CameraAgentRetainedAstrometryService(SqliteCaptureProcessi
         "processing.dependency-unavailable" => new(captureId, "Unavailable", "astrometry.inputs-unavailable"),
         _ => new(captureId, "NotRetained", "assessment-not-retained")
     };
-    private const string InvalidEvidence = "retained-evidence-invalid";
+    internal const string InvalidEvidence = "retained-evidence-invalid";
+    internal const string AmbiguousEvidence = "assessment-ambiguous";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim readGate = new(1, 1);
     private readonly SemaphoreSlim latestGate = new(1, 1);
@@ -433,7 +434,7 @@ internal sealed class CameraAgentRetainedAstrometryService(SqliteCaptureProcessi
                 case AstrometryAssessmentSelectionKind.Pending:
                     return Unavailable(temporary: true);
                 case AstrometryAssessmentSelectionKind.Ambiguous:
-                    return new(new(captureId, "Unavailable", "assessment-ambiguous"),
+                    return new(new(captureId, "Unavailable", AmbiguousEvidence),
                         new(captureId, AstrometryAssessmentSelectionKind.Ambiguous));
             }
             if (assessment.AvailabilityState == "Quarantined")

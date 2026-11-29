@@ -15,6 +15,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.Processing.Tests;
@@ -69,6 +70,17 @@ public sealed partial class CaptureSatelliteIntegrationTests
                 var prediction = node.Outputs.Single(p => p.ProductSchemaVersion == CaptureOrbitalPredictionJson.SchemaVersion);
                 var bytes = await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, prediction.ArtifactId, CancellationToken.None)
                     .ConfigureAwait(false);
+                var retainedAssociationInput = await provider.GetRequiredService<ICausalSatelliteInputReader>()
+                    .ReadAsync(CausalSatelliteCaptureV1.FromDescriptor(receipt.Manifest.Descriptor), CancellationToken.None).ConfigureAwait(false);
+                Assert.IsNotNull(retainedAssociationInput.Prediction);
+                Assert.IsNull(retainedAssociationInput.Prediction.Product);
+                Assert.AreEqual(ProcessingIdentity.ComputePayloadSha256(bytes), retainedAssociationInput.Prediction.Pin.PredictionSha256);
+                Assert.AreEqual(evidence.InputManifest(), retainedAssociationInput.Prediction.Pin.SnapshotId);
+                Assert.AreEqual(CausalSatelliteReason.MissingMeasuredGeometry, retainedAssociationInput.Waiting);
+                var mismatched = await provider.GetRequiredService<ICausalSatelliteInputReader>().ReadAsync(
+                    CausalSatelliteCaptureV1.FromDescriptor(receipt.Manifest.Descriptor) with { DescriptorSha256 = new string('F', 64) },
+                    CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(CausalSatelliteReason.CaptureMismatch, mismatched.Prediction!.Reason);
                 var independentRaw = f.Raw with
                 {
                     ArtifactId = receipt.Manifest.Descriptor.Artifact.ArtifactId,
@@ -211,6 +223,12 @@ public sealed partial class CaptureSatelliteIntegrationTests
             Assert.AreEqual(expected, status.Reason);
             Assert.IsFalse(status.Renderable);
             Assert.AreEqual(0, status.TrackCount);
+            var associationInput = await provider.GetRequiredService<ICausalSatelliteInputReader>()
+                .ReadAsync(CausalSatelliteCaptureV1.FromDescriptor(receipt.Manifest.Descriptor), CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNotNull(associationInput.Prediction);
+            Assert.IsNull(associationInput.Prediction.Product);
+            Assert.AreEqual(unavailable == "snapshot" ? CausalSatelliteReason.MissingSnapshot : CausalSatelliteReason.PredictionUnavailable,
+                associationInput.Prediction.Reason);
         }
         finally { Directory.Delete(root, true); }
     }
@@ -273,7 +291,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
     }
 
     internal static ServiceProvider CreateProvider(string root, CaptureSatelliteFixture f, TimeProvider clock,
-        string? unavailable = null, bool fault = false, bool inputFault = false)
+        string? unavailable = null, bool fault = false, bool inputFault = false, Action<IServiceCollection>? configure = null)
     {
         var services = new ServiceCollection();
         services.AddLogging(logging => logging.AddConsole().SetMinimumLevel(LogLevel.Warning));
@@ -290,6 +308,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
             new MissingReader(unavailable == "throw", p.GetRequiredService<OrbitalSnapshotReader>()));
         services.AddSingleton(new CaptureProcessingStepRegistration("SatelliteFixtureManifest", typeof(ManifestStep), typeof(ManifestOptions), 90, false));
         if (fault) services.AddSingleton<ICaptureProcessingFaultInjector>(new PublicationFault());
+        configure?.Invoke(services);
         var provider = services.BuildServiceProvider();
         if (inputFault) provider.GetRequiredService<CaptureSatelliteWorkStore>().BeforeHeaderPublicationForTest =
             () => throw new IOException("Injected interruption before satellite intent publication.");

@@ -49,6 +49,9 @@ public sealed class AstrometricMapping
     /// <summary>Returns a celestial WCS when standard projection keywords represent the measured optics.</summary>
     public CelestialWcs? ToCelestialWcs() => CelestialWcs.FromMeasuredProjection(measuredProjection, EnuToJ2000);
 
+    /// <summary>The optical axis in the measured image's pixel coordinates.</summary>
+    public PixelPoint PrincipalPoint => new(measuredProjection.PrincipalPointX, measuredProjection.PrincipalPointY);
+
     /// <summary>Creates a bounded calculator for this capture. Supply only its verified raw readout declaration.</summary>
     public AstrometricCaptureCalculator CreateCalculator(FrameReadoutDescriptor? readout = null) =>
         new(this, assessment, measuredProjection.WidthPixels, measuredProjection.HeightPixels, readout);

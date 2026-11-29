@@ -25,6 +25,7 @@ public sealed class CameraAgentStateContractsLabelTests
     [
         ("identity", "identity/cameraagent_identity.db", "SELECT COUNT(*) FROM \"__EFMigrationsHistory\";"),
         ("rawIngress", "raw/journal/raw-ingress.db", "PRAGMA user_version;"),
+        ("causalSatellite", "raw/journal/causal-satellite-v1.db", "PRAGMA user_version;"),
         ("siloPublication", "raw/.silo/publication-state.db", "PRAGMA user_version;"),
         ("siloCatalog", "raw/.silo/catalog-index.db", "PRAGMA user_version;"),
         ("environmentalObservations", "raw/.environment/environmental-observations.db", "PRAGMA user_version;"),

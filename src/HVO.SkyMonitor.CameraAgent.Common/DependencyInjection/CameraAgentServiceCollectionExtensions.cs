@@ -563,6 +563,13 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddHostedService<CameraCaptureService>();
         // Registered after the capture owner so host shutdown stops a focus session before the module is revoked.
         services.AddHostedService(provider => provider.GetRequiredService<ManualFocusSessionCoordinator>());
+        services.AddSingleton(provider => new CausalSatelliteJournal(
+            provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.RawIngressRoot));
+        services.AddSingleton<ICausalSatelliteAssessmentJournal>(provider => provider.GetRequiredService<CausalSatelliteJournal>());
+        services.AddSingleton<ICausalSatelliteInputReader, RetainedCausalSatelliteInputReader>();
+        services.AddSingleton<CausalSatelliteCoordinator>();
+        services.AddSingleton<ICausalSatelliteReassessment>(provider => provider.GetRequiredService<CausalSatelliteCoordinator>());
+        services.AddHostedService(provider => provider.GetRequiredService<CausalSatelliteCoordinator>());
         services.AddSingleton<TransientWorkerService>();
         services.AddHostedService(provider => provider.GetRequiredService<TransientWorkerService>());
         services.TryAddSingleton<ISntpClient, SntpClient>();

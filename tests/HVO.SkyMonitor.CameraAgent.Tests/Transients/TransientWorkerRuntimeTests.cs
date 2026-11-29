@@ -2375,13 +2375,14 @@ public sealed partial class TransientWorkerRuntimeTests
         ITransientCandidateFaultInjector? candidateFaultInjector = null,
         TimeProvider? timeProvider = null,
         TransientOperatingMode mode = TransientOperatingMode.Edge,
-        bool exposureIntegratedStarMask = false)
+        bool exposureIntegratedStarMask = false, bool causalSatellites = false)
     {
         var values = new Dictionary<string, string?>
         {
             ["CameraAgent:RawIngressRoot"] = root,
             ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
             ["CameraAgent:TransientDetection:ExposureIntegratedStarMask"] = exposureIntegratedStarMask.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["CameraAgent:TransientDetection:CausalSatelliteAssociationEnabled"] = causalSatellites.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100"
         };
         if (maximumAdjacentStartIntervalSeconds.HasValue)
@@ -2559,11 +2560,11 @@ public sealed partial class TransientWorkerRuntimeTests
 
     private sealed class MutableTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
-        private DateTimeOffset _utcNow = utcNow;
+        private long _utcTicks = utcNow.UtcTicks;
 
-        public override DateTimeOffset GetUtcNow() => _utcNow;
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _utcTicks), TimeSpan.Zero);
 
-        internal void Advance(TimeSpan duration) => _utcNow += duration;
+        internal void Advance(TimeSpan duration) => Interlocked.Add(ref _utcTicks, duration.Ticks);
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Test callers pass internal constant SQL only.")]
