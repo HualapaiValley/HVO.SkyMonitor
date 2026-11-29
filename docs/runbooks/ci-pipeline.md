@@ -39,11 +39,9 @@ ReportGenerator merge and `scripts/coverage/Program.cs` evaluator as the local
 canonical gate. V1 collects from the two active
 supplemental Unit projects as well as the regular Unit projects. Integration
 reports belong to full qualification. Preflight also runs
-`scripts/coverage:policy` rejects weaker thresholds, wider tolerances, missing
-risk-file floors, and unauthorized v1 exclusions. The 0.10.0-beta.1 cutover
-in #2180 recalibrates three CameraAgent component file floors on
-`development/v1`. The transition requires the exact measured source blobs and
-original thresholds. Subsequent changes compare against the adopted floors.
+`scripts/coverage:policy`, which rejects weaker thresholds, wider tolerances, missing
+risk-file floors, and unauthorized v1 exclusions. The recalibrated 0.10.0-beta.1
+coverage floors apply the same comparison for `development/v1` and `main`.
 
 The Docker-disabled Unit selection runs the [active CameraAgent and shared test projects](#active-test-selection).
 `CameraAgent.Tests` runs in two concurrent test hosts with private Release
@@ -443,7 +441,7 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 | **Shared Libraries** | Component lane. Project-root restore and build of the shared test projects, the shared Unit and Integration selections, and the shared component coverage baseline over eight slots. |
 | **CameraAgent Component** | Component lane. Project-root restore/build of the CameraAgent host, runner, and test project roots, the CameraAgent Unit and Integration selections, CameraAgent and `linux-x64` ReplayRunner publishes with checksum manifests and an opposite-host assembly check, and the CameraAgent component coverage baseline over 5 slots. |
 | **Delivery Component** | Component lane. Project-root restore/build of the deployment CLI project root and the deployment CLI/distribution test roots, which also build the deployment contracts and release-tool projects they reference, against the exact production catalog contract; a `linux-x64` installer publish with a checksum manifest; and the delivery component coverage baseline over 2 slots. |
-| **Coverage** | Merges exact source paths and branches across the complete solution plan and enforces the aggregate baseline and risk-file floors. The Coverlet 10.0.1 baseline is 91.6% line and 77.1% branch coverage. Component plans enforce their own baselines inside their lanes. |
+| **Coverage** | Merges exact source paths and branches across the complete solution plan and enforces the aggregate baseline and risk-file floors. The Coverlet 10.0.1 baseline is 91.8000% line and 77.3000% branch coverage. Component plans enforce their own baselines inside their lanes. |
 | **Required CI** | Validates the classifier plan and checks each job result on the current head. A missing, unexpected, or mismatched result fails the check. |
 
 Each test invocation owns a category/project-specific result directory and TRX name. Coverage requires exactly one report from each configured slot to detect missing or overwritten evidence.

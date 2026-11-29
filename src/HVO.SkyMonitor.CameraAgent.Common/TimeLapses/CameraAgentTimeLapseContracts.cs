@@ -1,4 +1,3 @@
-using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.Processing;
@@ -19,9 +18,7 @@ public sealed record CameraAgentTimeLapsePreset(
     TimeLapseTimingOptions Timing,
     int MaximumDimension)
 {
-    // 0.9.0 omitted the renderer. Keep that JSON shape and select its released implementation on read.
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? RendererVersion { get; init; }
+    public string RendererVersion { get; init; } = string.Empty;
 }
 
 /// <summary>One durable request for a retained hourly or daily source period.</summary>

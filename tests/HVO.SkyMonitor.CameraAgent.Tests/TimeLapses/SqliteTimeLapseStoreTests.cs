@@ -542,9 +542,9 @@ public sealed class SqliteTimeLapseStoreTests
 
             Assert.AreEqual(TimeLapseFrameRenderer.Version, current.RendererVersion);
             Assert.IsTrue(TimeLapseOptions.Matches(current));
-            Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = TimeLapseFrameRenderer.LegacyVersion }));
+            Assert.IsFalse(TimeLapseOptions.Matches(current with { IdentitySha256 = new string('0', 64) }));
             Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = "unknown" }));
-            Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = null }));
+            Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = string.Empty }));
         }
         finally { Directory.Delete(root, true); }
     }

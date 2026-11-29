@@ -1,7 +1,7 @@
 {
   "aggregate": {
-    "line": 0.916,
-    "branch": 0.771,
+    "line": 0.918,
+    "branch": 0.773,
     "tolerancePercentagePoints": 0.01
   },
   "files": {

@@ -62,20 +62,6 @@ internal sealed record DurableCaptureProduct(
     string AvailabilityState = "Available",
     string? AvailabilityReason = null);
 
-internal sealed record DurableProcessingEvidence(
-    string OutputIdentitySha256,
-    Guid ArtifactId,
-    Guid CaptureId,
-    FrameArtifactRole Role,
-    string PayloadRelativePath,
-    string SidecarRelativePath,
-    byte[] EvidenceJson,
-    long CommittedUnixMilliseconds,
-    string AvailabilityState,
-    string? AvailabilityReason,
-    long? UnavailableUnixMilliseconds = null,
-    string? QuarantineRelativePath = null);
-
 internal sealed record ProcessingLifecycleOperation(
     string OperationId,
     string Kind,
@@ -88,22 +74,7 @@ internal sealed record ProcessingLifecycleOperation(
     long PlannedUnixMilliseconds = 0,
     string Phase = "planned");
 
-internal sealed record ProcessingEvidencePage(
-    IReadOnlyList<DurableProcessingEvidence> Items,
-    string? NextOutputIdentitySha256);
-
-internal sealed record ProcessingExpirationPage(
-    IReadOnlyList<DurableProcessingEvidence> Items,
-    long? NextTimestamp,
-    string? NextOutputIdentitySha256);
-
-internal sealed record ProcessingLifecyclePage(
-    IReadOnlyList<ProcessingLifecycleOperation> Items,
-    string? NextOperationId);
-
 internal sealed record ProcessingAvailabilityInventory(long MissingCount, long QuarantinedCount);
-internal sealed record ProcessingDiagnostic(long DiagnosticId, string? QuarantineRelativePath, long RecordedUnixMilliseconds);
-internal sealed record ProcessingDiagnosticPage(IReadOnlyList<ProcessingDiagnostic> Items, long? NextRecordedUnixMilliseconds, long? NextDiagnosticId);
 
 internal enum UnavailableNodeResolution { None, Reexecute, Terminal }
 internal sealed record UnavailableOutputTransition(bool Reactivated);
@@ -972,214 +943,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         return values;
     }
 
-    internal async ValueTask<bool> IsCurrentProcessingEvidenceAsync(
-        DurableProcessingEvidence row, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT COUNT(*) FROM processing_outputs
-            WHERE output_identity_sha256 = $id AND artifact_id = $artifact
-              AND payload_relative_path = $payload AND sidecar_relative_path = $sidecar
-              AND CAST(descriptor_json AS BLOB) = $evidence AND availability_state = $availability
-              AND committed_unix_ms = $committed;
-            """;
-        command.Parameters.AddWithValue("$id", row.OutputIdentitySha256);
-        command.Parameters.AddWithValue("$artifact", row.ArtifactId.ToString("N"));
-        command.Parameters.AddWithValue("$payload", row.PayloadRelativePath);
-        command.Parameters.AddWithValue("$sidecar", row.SidecarRelativePath);
-        command.Parameters.AddWithValue("$evidence", row.EvidenceJson);
-        command.Parameters.AddWithValue("$availability", row.AvailabilityState);
-        command.Parameters.AddWithValue("$committed", row.CommittedUnixMilliseconds);
-        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    internal async ValueTask<ProcessingLifecycleOperation?> ReadOrphanLifecycleOperationAsync(
-        string operationId, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT planned_unix_ms FROM processing_lifecycle_operations WHERE operation_id = $id AND kind = 'orphan';";
-        command.Parameters.AddWithValue("$id", operationId);
-        var planned = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return planned is null or DBNull ? null : new(operationId, "orphan", null, null, null, string.Empty,
-            "awaiting-deterministic-retry", 0, Convert.ToInt64(planned, System.Globalization.CultureInfo.InvariantCulture));
-    }
-
-    internal async ValueTask<ProcessingEvidencePage> ReadProcessingEvidencePageAsync(
-        string? afterOutputIdentitySha256,
-        int maximumCount,
-        CancellationToken cancellationToken)
-    {
-        if (maximumCount is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(maximumCount));
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output_identity_sha256, artifact_id, capture_id, role, payload_relative_path,
-                   sidecar_relative_path, descriptor_json, committed_unix_ms,
-                   availability_state, availability_reason, unavailable_unix_ms,
-                   quarantine_relative_path
-            FROM processing_outputs
-            WHERE $after IS NULL OR output_identity_sha256 > $after
-            ORDER BY output_identity_sha256
-            LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$after", (object?)afterOutputIdentitySha256 ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<DurableProcessingEvidence>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            values.Add(new(
-                reader.GetString(0), Guid.ParseExact(reader.GetString(1), "N"),
-                Guid.ParseExact(reader.GetString(2), "N"), Enum.Parse<FrameArtifactRole>(reader.GetString(3)),
-                reader.GetString(4), reader.GetString(5),
-                await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false),
-                reader.GetInt64(7), reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(9),
-                await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetInt64(10),
-                await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11)));
-        }
-        return new(values, values.Count == maximumCount ? values[^1].OutputIdentitySha256 : null);
-    }
-
-    internal async ValueTask<string?> ReadReconciliationCursorAsync(CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT output_identity_sha256 FROM processing_reconciliation_state WHERE state_key = 1;";
-        var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return value is null or DBNull ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    internal async ValueTask SetReconciliationCursorAsync(string? cursor, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            INSERT INTO processing_reconciliation_state(state_key, output_identity_sha256)
-            VALUES(1, $cursor)
-            ON CONFLICT(state_key) DO UPDATE SET output_identity_sha256 = excluded.output_identity_sha256;
-            """;
-        command.Parameters.AddWithValue("$cursor", (object?)cursor ?? DBNull.Value);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask<string?> ReadFileCursorAsync(string column, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        if (column == "modern") command.CommandText = "SELECT modern_sidecar_relative_path FROM processing_reconciliation_state WHERE state_key = 1;";
-        else if (column == "payload") command.CommandText = "SELECT payload_relative_path FROM processing_reconciliation_state WHERE state_key = 1;";
-        else throw new ArgumentOutOfRangeException(nameof(column));
-        var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return value is null or DBNull ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    internal async ValueTask SetFileCursorAsync(string column, string? cursor, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        if (column == "modern") command.CommandText = "UPDATE processing_reconciliation_state SET modern_sidecar_relative_path = $cursor WHERE state_key = 1;";
-        else if (column == "payload") command.CommandText = "UPDATE processing_reconciliation_state SET payload_relative_path = $cursor WHERE state_key = 1;";
-        else throw new ArgumentOutOfRangeException(nameof(column));
-        command.Parameters.AddWithValue("$cursor", (object?)cursor ?? DBNull.Value);
-        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
-        {
-            await SetReconciliationCursorAsync(null, cancellationToken).ConfigureAwait(false);
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    internal async ValueTask<ProcessingExpirationPage> ReadAvailableExpirationPageAsync(
-        DateTimeOffset cutoffUtc,
-        long? afterTimestamp,
-        string? afterOutputIdentitySha256,
-        int maximumCount,
-        CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output_identity_sha256, artifact_id, capture_id, role, payload_relative_path,
-                   sidecar_relative_path, descriptor_json, committed_unix_ms,
-                   availability_state, availability_reason, unavailable_unix_ms,
-                   quarantine_relative_path,
-                   committed_unix_ms AS expiration_unix_ms
-            FROM processing_outputs INDEXED BY ix_processing_outputs_retention_available
-            WHERE availability_state = 'Available' AND committed_unix_ms < $cutoff
-              AND ($after_timestamp IS NULL OR
-                   committed_unix_ms > $after_timestamp OR
-                   (committed_unix_ms = $after_timestamp AND output_identity_sha256 > $after_output))
-            ORDER BY committed_unix_ms, output_identity_sha256
-            LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUnixTimeMilliseconds());
-        command.Parameters.AddWithValue("$after_timestamp", afterTimestamp.HasValue ? afterTimestamp.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$after_output", (object?)afterOutputIdentitySha256 ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<DurableProcessingEvidence>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetString(0), Guid.ParseExact(reader.GetString(1), "N"),
-                Guid.ParseExact(reader.GetString(2), "N"), Enum.Parse<FrameArtifactRole>(reader.GetString(3)),
-                reader.GetString(4), reader.GetString(5),
-                await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false),
-                reader.GetInt64(7), reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(9),
-                await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetInt64(10),
-                await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11)));
-        var last = values.LastOrDefault();
-        return new(values,
-            values.Count == maximumCount ? last!.CommittedUnixMilliseconds : null,
-            values.Count == maximumCount ? last!.OutputIdentitySha256 : null);
-    }
-
-    internal async ValueTask<ProcessingExpirationPage> ReadUnavailableExpirationPageAsync(
-        DateTimeOffset cutoffUtc, long? afterTimestamp, string? afterOutputIdentitySha256,
-        int maximumCount, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output_identity_sha256, artifact_id, capture_id, role, payload_relative_path,
-                   sidecar_relative_path, descriptor_json, committed_unix_ms,
-                   availability_state, availability_reason, unavailable_unix_ms,
-                   quarantine_relative_path
-            FROM processing_outputs INDEXED BY ix_processing_outputs_retention_unavailable
-            WHERE availability_state <> 'Available' AND unavailable_unix_ms < $cutoff
-              AND ($after_timestamp IS NULL OR unavailable_unix_ms > $after_timestamp OR
-                   (unavailable_unix_ms = $after_timestamp AND output_identity_sha256 > $after_output))
-            ORDER BY unavailable_unix_ms, output_identity_sha256 LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUnixTimeMilliseconds());
-        command.Parameters.AddWithValue("$after_timestamp", afterTimestamp.HasValue ? afterTimestamp.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$after_output", (object?)afterOutputIdentitySha256 ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<DurableProcessingEvidence>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetString(0), Guid.ParseExact(reader.GetString(1), "N"), Guid.ParseExact(reader.GetString(2), "N"),
-                Enum.Parse<FrameArtifactRole>(reader.GetString(3)), reader.GetString(4), reader.GetString(5),
-                await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false),
-                reader.GetInt64(7), reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(9),
-                reader.GetInt64(10), await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11)));
-        var last = values.LastOrDefault();
-        return new(values, values.Count == maximumCount ? last!.UnavailableUnixMilliseconds : null,
-            values.Count == maximumCount ? last!.OutputIdentitySha256 : null);
-    }
-
     internal async ValueTask SetOutputAvailabilityAsync(
         string outputIdentitySha256,
         string state,
@@ -1438,117 +1201,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) ? 0 : reader.GetInt64(1));
     }
 
-    internal async ValueTask<ProcessingDiagnosticPage> ReadDiagnosticExpirationPageAsync(
-        DateTimeOffset cutoffUtc, long? afterRecorded, long? afterId, int maximumCount, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT diagnostic_id, quarantine_relative_path, recorded_unix_ms
-            FROM processing_output_diagnostics
-            WHERE recorded_unix_ms < $cutoff AND
-                  ($after IS NULL OR recorded_unix_ms > $after OR
-                   (recorded_unix_ms = $after AND diagnostic_id > $id))
-            ORDER BY recorded_unix_ms, diagnostic_id LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUnixTimeMilliseconds());
-        command.Parameters.AddWithValue("$after", afterRecorded.HasValue ? afterRecorded.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$id", afterId.HasValue ? afterId.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<ProcessingDiagnostic>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetInt64(0), await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(1), reader.GetInt64(2)));
-        var last = values.LastOrDefault();
-        return new(values, values.Count == maximumCount ? last!.RecordedUnixMilliseconds : null,
-            values.Count == maximumCount ? last!.DiagnosticId : null);
-    }
-
-    internal async ValueTask DeleteDiagnosticAsync(long diagnosticId, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM processing_output_diagnostics WHERE diagnostic_id = $id;";
-        command.Parameters.AddWithValue("$id", diagnosticId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask<bool> MatchesRawSourceAsync(
-        Guid captureId,
-        Guid artifactId,
-        string descriptorIdentitySha256,
-        CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT EXISTS(
-                SELECT 1 FROM raw_captures
-                WHERE capture_id = $capture AND raw_artifact_id = $artifact
-                  AND descriptor_sha256 = $descriptor);
-            """;
-        command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
-        command.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
-        command.Parameters.AddWithValue("$descriptor", descriptorIdentitySha256);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    internal async ValueTask<bool> IsProcessingPathClaimedAsync(string relativePath, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT EXISTS(SELECT 1 FROM processing_outputs
-                WHERE payload_relative_path = $path OR sidecar_relative_path = $path);
-            """;
-        command.Parameters.AddWithValue("$path", relativePath);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    internal ValueTask<ProcessingLifecyclePage> ReadActionableLifecyclePageAsync(
-        string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-        => ReadLifecyclePageAsync(orphan: false, afterOperationId, maximumCount, cancellationToken);
-
-    internal ValueTask<ProcessingLifecyclePage> ReadOrphanLifecyclePageAsync(
-        string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-        => ReadLifecyclePageAsync(orphan: true, afterOperationId, maximumCount, cancellationToken);
-
-    private async ValueTask<ProcessingLifecyclePage> ReadLifecyclePageAsync(
-        bool orphan, string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-    {
-        if (maximumCount is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(maximumCount));
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT operation_id, kind, output_identity_sha256, source_relative_path,
-                   companion_relative_path, destination_relative_path, reason, observed_bytes,
-                   planned_unix_ms, phase
-            FROM processing_lifecycle_operations
-            WHERE (($orphan = 1 AND kind = 'orphan') OR ($orphan = 0 AND kind <> 'orphan'))
-              AND ($after IS NULL OR operation_id > $after)
-            ORDER BY operation_id LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$orphan", orphan ? 1 : 0);
-        command.Parameters.AddWithValue("$after", (object?)afterOperationId ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<ProcessingLifecycleOperation>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetString(0), reader.GetString(1),
-                await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(2),
-                await reader.IsDBNullAsync(3, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(3),
-                await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(4),
-                reader.GetString(5), reader.GetString(6), reader.GetInt64(7), reader.GetInt64(8), reader.GetString(9)));
-        return new(values, values.Count == maximumCount ? values[^1].OperationId : null);
-    }
-
     internal async ValueTask<bool> PlanLifecycleOperationAsync(
         ProcessingLifecycleOperation operation,
         CancellationToken cancellationToken)
@@ -1577,18 +1229,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$phase", operation.Phase);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0;
-    }
-
-    internal async ValueTask SetLifecyclePhaseAsync(string operationId, string phase, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE processing_lifecycle_operations SET phase = $phase WHERE operation_id = $id;";
-        command.Parameters.AddWithValue("$phase", phase);
-        command.Parameters.AddWithValue("$id", operationId);
-        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
-            throw new InvalidDataException("Processing lifecycle operation is missing.");
     }
 
     internal async ValueTask CompleteLifecycleOperationAsync(
@@ -1684,72 +1324,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (changedAstrometryCapture is { } captureId) MarkAstrometryCaptureChanged(captureId);
         await ObserveCenteredAvailabilityChangeAsync(connection, availabilityChange).ConfigureAwait(false);
-    }
-
-    internal async ValueTask DeleteLifecycleOperationAsync(string operationId, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM processing_lifecycle_operations WHERE operation_id = $id;";
-        command.Parameters.AddWithValue("$id", operationId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask<int> DeleteClaimedOrphanOperationsAsync(
-        string sidecarRelativePath, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-#pragma warning disable CA1849
-        using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            DELETE FROM processing_lifecycle_operations
-            WHERE kind = 'orphan' AND companion_relative_path = $sidecar
-              AND EXISTS (
-                  SELECT 1 FROM processing_outputs output
-                  WHERE output.payload_relative_path = processing_lifecycle_operations.source_relative_path
-                    AND output.sidecar_relative_path = $sidecar);
-            """;
-        command.Parameters.AddWithValue("$sidecar", sidecarRelativePath);
-        var deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return deleted;
-    }
-
-    internal async ValueTask<int> DeleteReclaimedOrphanPageAsync(
-        string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-    {
-        var page = await ReadOrphanLifecyclePageAsync(afterOperationId, maximumCount, cancellationToken).ConfigureAwait(false);
-        if (page.Items.Count == 0) return 0;
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-#pragma warning disable CA1849
-        using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-        var deleted = 0;
-        foreach (var operation in page.Items)
-        {
-            if (operation.SourceRelativePath is null || operation.CompanionRelativePath is null) continue;
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = """
-                DELETE FROM processing_lifecycle_operations
-                WHERE operation_id = $id AND kind = 'orphan' AND EXISTS (
-                    SELECT 1 FROM processing_outputs output
-                    WHERE output.payload_relative_path = $payload
-                      AND output.sidecar_relative_path = $sidecar);
-                """;
-            command.Parameters.AddWithValue("$id", operation.OperationId);
-            command.Parameters.AddWithValue("$payload", operation.SourceRelativePath);
-            command.Parameters.AddWithValue("$sidecar", operation.CompanionRelativePath);
-            deleted += await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return deleted;
     }
 
     internal async ValueTask DeleteOutputlessNodeAsync(
@@ -3357,14 +2931,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.Transaction = transaction;
         command.CommandText = sql;
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal static bool IsCanonicalRelativePath(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || path.Contains('\\', StringComparison.Ordinal) ||
-            Path.IsPathRooted(path) || path.Contains('\0', StringComparison.Ordinal)) return false;
-        var parts = path.Split('/');
-        return parts.All(static part => part.Length > 0 && part is not "." and not "..");
     }
 
     private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)

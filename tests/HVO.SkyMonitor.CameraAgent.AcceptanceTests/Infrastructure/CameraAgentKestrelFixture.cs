@@ -286,6 +286,19 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         return new Guid(bytes);
     }
 
+    internal static async Task<HttpResponseMessage> WaitForHealthAsync(HttpClient client)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (true)
+        {
+            var response = await client.GetAsync(new Uri("/health", UriKind.Relative), timeout.Token).ConfigureAwait(false);
+            if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
+                return response;
+            response.Dispose();
+            await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token).ConfigureAwait(false);
+        }
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "HttpClient takes ownership of its handler and the caller owns the returned client.")]
     internal async Task<HttpClient> CreateOwnerClientAsync(string password = OwnerPassword, string signInName = OwnerEmail)
     {

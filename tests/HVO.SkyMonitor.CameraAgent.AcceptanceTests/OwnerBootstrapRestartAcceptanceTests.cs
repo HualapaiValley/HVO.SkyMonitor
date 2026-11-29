@@ -63,7 +63,7 @@ public sealed class OwnerBootstrapRestartAcceptanceTests
             Assert.AreEqual("hyg-v44-fixture", json.RootElement.GetProperty("catalogId").GetString());
         }
         using (var healthClient = new HttpClient { BaseAddress = host.BaseAddress })
-        using (var health = await WaitForHealthAsync(healthClient).ConfigureAwait(false))
+        using (var health = await CameraAgentKestrelFixture.WaitForHealthAsync(healthClient).ConfigureAwait(false))
         {
             var healthJson = await health.Content.ReadAsStringAsync().ConfigureAwait(false);
             Assert.AreEqual(HttpStatusCode.OK, health.StatusCode, healthJson);
@@ -113,19 +113,6 @@ public sealed class OwnerBootstrapRestartAcceptanceTests
         using var operations = await replacementClient.GetAsync(
             new Uri("/api/v1/operations/summary", UriKind.Relative)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.OK, operations.StatusCode);
-    }
-
-    private static async Task<HttpResponseMessage> WaitForHealthAsync(HttpClient client)
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        while (true)
-        {
-            var response = await client.GetAsync(new Uri("/health", UriKind.Relative), timeout.Token).ConfigureAwait(false);
-            if (response.StatusCode != HttpStatusCode.ServiceUnavailable || timeout.Token.IsCancellationRequested)
-                return response;
-            response.Dispose();
-            await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token).ConfigureAwait(false);
-        }
     }
 
     private static async Task AssertSamePasswordRejectedAsync(HttpClient client)

@@ -713,7 +713,7 @@ undrained work, or reports misleading telemetry is a failed result.
 
 The executable gate is `./scripts/coverage:enforce` with the reviewed baseline
 and exact source-path risk mapping in `scripts/coverage/baseline.json`. The
-aggregate baseline is 91.6 percent line and 77.1 percent branch with a
+aggregate baseline is 91.8000 percent line and 77.3000 percent branch with a
 maximum 0.01 percentage-point regression. High-risk managed paths retain 95 percent
 line/90 percent branch floors, and renderer/catalog paths retain 90/85 floors. The
 native JPEG wrapper retains 95/80 because defensive null/failure branches inside

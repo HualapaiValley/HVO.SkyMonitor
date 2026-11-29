@@ -52,9 +52,9 @@ public sealed class TimeLapseOptions : IValidatableObject
     internal static bool Matches(CameraAgentTimeLapsePreset preset) => preset.Rig is not null &&
         !string.IsNullOrWhiteSpace(preset.AgentId) && preset.AgentId.Length <= 128 &&
         preset.MaximumDimension is >= 128 and <= 1280 && preset.Frames is not null && preset.Timing is not null &&
-        preset.RendererVersion is null or TimeLapseFrameRenderer.LegacyVersion or TimeLapseFrameRenderer.OriginalColoursVersion &&
+        preset.RendererVersion == TimeLapseFrameRenderer.Version &&
         preset.IdentitySha256 == Identity(RigProjectionContextFactory.CreateProfileHashSha256(preset.Rig),
-            preset.MaximumDimension, preset.Timing, preset.Frames, preset.RendererVersion ?? TimeLapseFrameRenderer.LegacyVersion);
+            preset.MaximumDimension, preset.Timing, preset.Frames, preset.RendererVersion);
 
     internal CameraAgentTimeLapsePreset Freeze(CameraModuleConfig configuration) =>
         new(Target[11..], configuration.AgentId ?? throw new InvalidOperationException("Capture identity is not configured."),

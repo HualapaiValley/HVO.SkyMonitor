@@ -1006,6 +1006,16 @@ for event, base_ref in (("push", ""), ("merge_group", ""), ("pull_request", "dev
         raise SystemExit(f"Policy accepted a renamed floor source ({event}): {result.stdout}{result.stderr}")
     cases += 1
     print(f"PASS moved SceneRenderers source fails actual policy on {event}")
+    moved = source.with_suffix(".moved.cs")
+    source.rename(moved)
+    source.symlink_to(moved.name)
+    result = subprocess.run(command, capture_output=True, text=True)
+    source.unlink()
+    moved.rename(source)
+    if result.returncode != 1 or "SceneRenderers.cs" not in result.stderr or "symbolic link" not in result.stderr:
+        raise SystemExit(f"Policy accepted a symlink at a floor source ({event}): {result.stdout}{result.stderr}")
+    cases += 1
+    print(f"PASS symbolic link at a floor source fails actual policy on {event}")
     changed_policy = copy.deepcopy(policy)
     changed_policy["retiredSourcePaths"].append("HVO.SkyMonitor.Imaging/SceneRenderers.cs")
     (policy_scripts / "coverage/policy.json").write_text(json.dumps(changed_policy))
@@ -1025,81 +1035,15 @@ for event, base_ref in (("push", ""), ("merge_group", ""), ("pull_request", "dev
         raise SystemExit(f"Policy accepted a reintroduced source without its floor ({event}): {result.stdout}{result.stderr}")
     cases += 1
     print(f"PASS retired source needs a floor when reintroduced on {event}")
-
-# #2180: only the measured clean-install CameraAgent sources qualify for the reset.
-camera_baseline = policy_scripts / "coverage/baseline.cameraagent.json"
-camera_current = json.loads(camera_baseline.read_text())
-camera_previous = copy.deepcopy(camera_current)
-camera_prefix = "HVO.SkyMonitor.CameraAgent.Common/"
-reset_paths = {
-    camera_prefix + "Capture/Calibration/SqliteCalibrationLibraryStore.cs":
-        ("25a2124211ed4cc8ce9dfd99f7028a3d578f7dfc", 0.89, 0.69, 0.84, 0.67),
-    camera_prefix + "Capture/Processing/SqliteCaptureProcessingStore.cs":
-        ("1f6f69e985d2b8bb8440171dbf70749d4671e04a", 0.90, 0.79, 0.81, 0.72),
-    camera_prefix + "Transients/SqliteTransientCandidateJournal.cs":
-        ("a3cc1f21e47e982faf167b6fef5e950270082dfb", 0.87, 0.75, 0.85, 0.71),
-}
-# Substitute only the pinned blobs in this synthetic repository so the
-# mutation checks also run from a depth-one merge-group checkout.
-fixture_policy = policy_scripts / "coverage:policy"
-policy_text = fixture_policy.read_text()
-for path, (blob, old_line, old_branch, line, branch) in reset_paths.items():
-    relative = pathlib.Path("src") / path
-    source = fixture / relative
-    source.write_text(f"// Measured cutover fixture for {relative.name}\n")
-    fixture_blob = subprocess.check_output(["git", "-C", str(fixture), "hash-object", str(relative)], text=True).strip()
-    assert policy_text.count(blob) == 1
-    policy_text = policy_text.replace(blob, fixture_blob)
-    camera_previous["files"][path] = {"line": old_line, "branch": old_branch}
-    camera_current["files"][path] = {"line": line, "branch": branch}
-fixture_policy.write_text(policy_text)
-
-def set_camera_base(baseline, *targets):
-    camera_baseline.write_text(json.dumps(baseline))
-    subprocess.run(["git", "-C", str(fixture), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(fixture), "-c", "user.name=Coverage fixture", "-c", "user.email=coverage@example.invalid",
-                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "coverage base"], check=True)
-    for target in targets:
-        subprocess.run(["git", "-C", str(fixture), "update-ref", f"refs/remotes/origin/{target}", "HEAD"], check=True)
-
-def cutover_policy(candidate, target, expected):
-    camera_baseline.write_text(json.dumps(candidate))
-    checked = subprocess.run([str(policy_scripts / "coverage:policy"), "pull_request", target], capture_output=True, text=True)
-    if checked.returncode != expected or (expected and "is weaker than" not in checked.stderr):
-        raise SystemExit(f"Unexpected cutover policy result for {target}: {checked.stdout}{checked.stderr}")
-
-set_camera_base(camera_previous, "development/v1", "main")
-cutover_policy(camera_current, "development/v1", 0)
-cases += 1
-print("PASS pinned CameraAgent cutover floors pass")
-cutover_policy(camera_current, "main", 1)
-cases += 1
-print("PASS CameraAgent cutover does not change coverage policy for another target")
-looser = copy.deepcopy(camera_current)
-calibration_path = next(iter(reset_paths))
-looser["files"][calibration_path]["line"] -= 0.001
-cutover_policy(looser, "development/v1", 1)
-cases += 1
-print("PASS CameraAgent cutover rejects a floor below its measured minimum")
-looser = copy.deepcopy(camera_current)
-looser["files"][camera_prefix + "Capture/CameraModuleRunner.cs"]["line"] -= 0.001
-cutover_policy(looser, "development/v1", 1)
-cases += 1
-print("PASS CameraAgent cutover preserves every other file floor")
-changed_source = fixture / "src" / calibration_path
-measured_source = changed_source.read_bytes()
-with changed_source.open("a") as source_stream:
-    source_stream.write("\n// Different source from the measured cutover.\n")
-cutover_policy(camera_current, "development/v1", 1)
-cases += 1
-print("PASS CameraAgent cutover requires the measured source")
-changed_source.write_bytes(measured_source)
-tighter_base = copy.deepcopy(camera_current)
-tighter_base["files"][calibration_path]["line"] += 0.001
-set_camera_base(tighter_base, "development/v1")
-cutover_policy(camera_current, "development/v1", 1)
-cases += 1
-print("PASS CameraAgent cutover rejects a later regression to the cutover floor")
+    policy_baseline.write_text(json.dumps(prior))
+    restored.symlink_to(source)
+    result = subprocess.run(command, capture_output=True, text=True)
+    restored.unlink()
+    policy_baseline.write_text(json.dumps(canonical))
+    if result.returncode != 1 or retired not in result.stderr or "symbolic link" not in result.stderr:
+        raise SystemExit(f"Policy accepted a symlink at a retired floor source ({event}): {result.stdout}{result.stderr}")
+    cases += 1
+    print(f"PASS symbolic link at a retired floor source fails actual policy on {event}")
 
 # Issue #2071: --skip-deployment-cli path-filtering coverage contract.
 # Real repo: all 27 active floors stay instrumented and enforced with --skip-deployment-cli.

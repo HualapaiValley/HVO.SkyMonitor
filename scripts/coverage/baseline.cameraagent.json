@@ -1,7 +1,7 @@
 {
   "aggregate": {
-    "line": 0.908,
-    "branch": 0.779,
+    "line": 0.911,
+    "branch": 0.782,
     "tolerancePercentagePoints": 0.01
   },
   "files": {
@@ -10,16 +10,16 @@
       "branch": 0.79
     },
     "HVO.SkyMonitor.CameraAgent.Common/Capture/Calibration/SqliteCalibrationLibraryStore.cs": {
-      "line": 0.84,
-      "branch": 0.67
+      "line": 0.89,
+      "branch": 0.69
     },
     "HVO.SkyMonitor.CameraAgent.Common/Capture/Distribution/SqliteCaptureLaneStore.cs": {
       "line": 0.95,
       "branch": 0.86
     },
     "HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingStore.cs": {
-      "line": 0.81,
-      "branch": 0.72
+      "line": 0.9,
+      "branch": 0.79
     },
     "HVO.SkyMonitor.CameraAgent.Common/DeploymentLocation/DeploymentLocationStore.cs": {
       "line": 0.92,
@@ -46,8 +46,8 @@
       "branch": 0.68
     },
     "HVO.SkyMonitor.CameraAgent.Common/Transients/SqliteTransientCandidateJournal.cs": {
-      "line": 0.85,
-      "branch": 0.71
+      "line": 0.87,
+      "branch": 0.75
     },
     "HVO.SkyMonitor.CameraAgent.Common/Transients/SqliteTransientRuntimeStore.cs": {
       "line": 0.92,
