@@ -45,7 +45,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
             Assert.AreEqual(CausalSatelliteReason.PredictionUnavailable, damaged.Prediction!.Reason);
 
             using var hideResult = connection.CreateCommand();
-            hideResult.CommandText = "UPDATE processing_outputs SET product_schema_version = NULL WHERE output_identity_sha256 = $id";
+            hideResult.CommandText = "UPDATE processing_outputs SET product_schema_version = 'unrecognized-prediction-schema-v1' WHERE output_identity_sha256 = $id";
             hideResult.Parameters.AddWithValue("$id", prediction.OutputIdentitySha256);
             Assert.AreEqual(1, await hideResult.ExecuteNonQueryAsync(token).ConfigureAwait(false));
             var waiting = await reader.ReadAsync(capture, token).ConfigureAwait(false);
