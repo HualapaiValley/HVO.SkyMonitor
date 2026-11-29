@@ -56,6 +56,7 @@ public sealed class AstrometricCaptureCalculator
     /// <summary>Converts equatorial mean-of-date coordinates at this capture's exposure midpoint.</summary>
     public PixelPoint? EquatorialToPixel(EquatorialPoint meanOfDate, AstrometricPixelSpace space = AstrometricPixelSpace.Readout)
     {
+        if (!Enum.IsDefined(space)) throw new ArgumentOutOfRangeException(nameof(space));
         if (!(meanOfDate.RightAscensionHours is >= 0 and < 24 && meanOfDate.DeclinationDegrees is >= -90 and <= 90)) return null;
         var horizontal = CoordinateTransforms.EquatorialToHorizontal(meanOfDate, Frame.MidpointUtc,
             Frame.Observer.LatitudeDegrees, Frame.Observer.LongitudeDegrees);

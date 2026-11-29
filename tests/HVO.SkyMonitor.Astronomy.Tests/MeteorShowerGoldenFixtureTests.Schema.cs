@@ -76,9 +76,9 @@ public sealed partial class MeteorShowerGoldenFixtureTests
             "radiantDrift", "geocentricVelocityKmPerSec", "parentBodyName", "nominalActivity", "annualForecasts");
         Text(shower, "name", 96);
         OneOf(shower, "status", "Established", "Working");
-        String(shower, "showerGroupId");
-        String(shower, "mdcDatasetRef");
-        String(shower, "parentBodyName");
+        NullableString(shower, "showerGroupId");
+        NullableString(shower, "mdcDatasetRef");
+        NullableString(shower, "parentBodyName");
         if (!IsNull(shower, "geocentricVelocityKmPerSec"))
         {
             Assert.IsGreaterThan(0d, Number(shower, "geocentricVelocityKmPerSec"));
@@ -169,7 +169,7 @@ public sealed partial class MeteorShowerGoldenFixtureTests
         {
             Assert.IsTrue(double.IsFinite(Number(forecast, "populationIndexR")));
         }
-        if (String(forecast, "notes") is { } notes)
+        if (NullableString(forecast, "notes") is { } notes)
         {
             Assert.IsTrue(notes.Length <= 280 && !notes.Contains('<', StringComparison.Ordinal));
         }

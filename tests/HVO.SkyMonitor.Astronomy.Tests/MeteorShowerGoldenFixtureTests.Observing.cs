@@ -170,7 +170,7 @@ public sealed partial class MeteorShowerGoldenFixtureTests
             var id = String(vector, "id");
             var file = String(vector, "snapshot");
             var path = Path.Combine(FixtureRoot, file);
-            var expectedHash = String(vector, "expectedRawSha256");
+            var expectedHash = NullableString(vector, "expectedRawSha256");
             var lastKnownGood = String(vector, "lastKnownGood");
             Assert.IsNull(ImportRejection(Read(lastKnownGood)), id);
             var retained = lastKnownGood;

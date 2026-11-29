@@ -18,6 +18,7 @@ SOURCE="${REPOSITORY}/src/HVO.SkyMonitor.Deployment.Cli/install.sh"
 FAKES_DIR="${REPOSITORY}/tests/fixtures/install-sh"
 VERSION="1.2.0-dev.3"
 FINAL_VERSION="1.2.0"
+BETA_VERSION="1.2.0-beta.1"
 COMMIT="0123456789abcdef0123456789abcdef01234567"
 RELEASE_URL="https://github.com/HualapaiValley/HVO.SkyMonitor/releases/download/v${VERSION}"
 CATALOG="hyg-v4.4-p4-s3-r1.bundle"
@@ -34,12 +35,13 @@ done
 # ---------------------------------------------------------------------------------------------------------------------
 # Harness
 
-# What every test starts from, made once: install.sh as two releases publish it, the fakes, the real tools, and a
+# What every test starts from, made once: install.sh as each release publishes it, the fakes, the real tools, and a
 # release's files.
 SUITE=$(mktemp -d)
 trap 'rm -rf "${SUITE}"' EXIT
 SCRIPT="${SUITE}/install.sh"
 FINAL_SCRIPT="${SUITE}/install-final.sh"
+BETA_SCRIPT="${SUITE}/install-beta.sh"
 
 # bake <version> <file>: install.sh as create-release writes it for that release: its one release_version line names the
 # release (tools/HVO.SkyMonitor.Deployment.ReleaseTool, Program.Release.cs, StampInstallScript).
@@ -51,6 +53,7 @@ bake() {
 }
 bake "${VERSION}" "${SCRIPT}"
 bake "${FINAL_VERSION}" "${FINAL_SCRIPT}"
+bake "${BETA_VERSION}" "${BETA_SCRIPT}"
 
 mkdir -p "${SUITE}/fakebin" "${SUITE}/realbin" "${SUITE}/release" "${SUITE}/root/etc" "${SUITE}/root/proc/device-tree"
 for name in ${FAKES}; do
@@ -1396,6 +1399,17 @@ test_a_final_release_s_attestations_name_the_release_workflow() {
 
   assert_status 0
   assert_called "--cert-identity https://github.com/HualapaiValley/HVO.SkyMonitor/.github/workflows/release.yml@refs/tags/v${FINAL_VERSION} --source-ref refs/tags/v${FINAL_VERSION}"
+  assert_installer "args=[status]"
+}
+
+test_a_beta_s_attestations_name_the_release_workflow_at_its_tag() {
+  SCRIPT_UNDER_TEST=${BETA_SCRIPT}
+  RUN_VERSION=${BETA_VERSION}
+  install_sh -- status
+
+  assert_status 0
+  assert_called "/SHA256SUMS --repo HualapaiValley/HVO.SkyMonitor --cert-identity https://github.com/HualapaiValley/HVO.SkyMonitor/.github/workflows/release.yml@refs/tags/v${BETA_VERSION} --source-ref refs/tags/v${BETA_VERSION} --deny-self-hosted-runners"
+  assert_called "/hvo-sky-install --repo HualapaiValley/HVO.SkyMonitor --cert-identity https://github.com/HualapaiValley/HVO.SkyMonitor/.github/workflows/release.yml@refs/tags/v${BETA_VERSION} --source-ref refs/tags/v${BETA_VERSION} --deny-self-hosted-runners"
   assert_installer "args=[status]"
 }
 

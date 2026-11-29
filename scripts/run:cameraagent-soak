@@ -59,7 +59,6 @@ fi
 payload_files="$(find "$RUN_ROOT/data" -type f -name '*.bin' | wc -l)"
 metadata_files="$(find "$RUN_ROOT/data" -type f -path '*/frames/*' -name '*.json' | wc -l)"
 index_entries="$(find "$RUN_ROOT/data" -type f -name '*.jsonl' -exec cat {} + | wc -l)"
-outbox_files="$(find "$RUN_ROOT/data" -type f -path '*/outbox/*' -name '*.json' | wc -l)"
 temporary_files="$(find "$RUN_ROOT/data" -type f -name '*.tmp' | wc -l)"
 storage_bytes="$(du -sb "$RUN_ROOT/data" | cut -f1)"
 jq -n \
@@ -69,10 +68,9 @@ jq -n \
     --argjson payloadFiles "$payload_files" \
     --argjson metadataFiles "$metadata_files" \
     --argjson indexEntries "$index_entries" \
-    --argjson outboxFiles "$outbox_files" \
     --argjson temporaryFiles "$temporary_files" \
     --argjson storageBytes "$storage_bytes" \
-    '{startedUtc:$startedUtc,completedUtc:$completedUtc,requestedDuration:$duration,payloadFiles:$payloadFiles,metadataFiles:$metadataFiles,indexEntries:$indexEntries,outboxFiles:$outboxFiles,temporaryFiles:$temporaryFiles,storageBytes:$storageBytes}' \
+    '{startedUtc:$startedUtc,completedUtc:$completedUtc,requestedDuration:$duration,payloadFiles:$payloadFiles,metadataFiles:$metadataFiles,indexEntries:$indexEntries,temporaryFiles:$temporaryFiles,storageBytes:$storageBytes}' \
     > "$RUN_ROOT/report.json"
 
 jq -e '.payloadFiles > 0 and .payloadFiles == .metadataFiles and .payloadFiles == .indexEntries and .temporaryFiles == 0' \

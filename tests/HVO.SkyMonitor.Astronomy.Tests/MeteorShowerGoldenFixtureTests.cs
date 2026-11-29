@@ -167,11 +167,18 @@ public sealed partial class MeteorShowerGoldenFixtureTests
     private static void Fields(JsonElement obj, params string[] names) =>
         CollectionAssert.AreEquivalent(names, obj.EnumerateObject().Select(property => property.Name).ToArray());
 
-    private static string String(JsonElement obj, string key) => obj.GetProperty(key).GetString()!;
+    private static string? NullableString(JsonElement obj, string key) => obj.GetProperty(key).GetString();
+
+    private static string String(JsonElement obj, string key)
+    {
+        var text = NullableString(obj, key);
+        Assert.IsNotNull(text, key);
+        return text;
+    }
+
     private static string Text(JsonElement obj, string key, int max)
     {
         var text = String(obj, key);
-        Assert.IsNotNull(text, key);
         Assert.IsTrue(text.Length is > 0 && text.Length <= max, key);
         return text;
     }

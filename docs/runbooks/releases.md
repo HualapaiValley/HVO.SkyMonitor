@@ -99,7 +99,7 @@ service is required; unpinned custom base overrides and local source changes are
 
 ## Before every promotion
 
-Before marking **any** `development/v1` → `main` promotion pull request ready, including a release candidate or
+Before marking **any** `development/v1` → `main` promotion pull request ready, including a beta, release candidate or
 a promotion without a release tag, merge `main` back into `development/v1` through a **content-free sync PR** if
 `main` is not already its ancestor. The previous promotion's merge commit lives on `main` alone.
 `promote-main.yml` tolerates that history when preparing a draft, but `main`'s strict up-to-date protection still
@@ -273,10 +273,10 @@ release that should be latest.
 ### When a run fails
 
 - **Gate, CI or Build:** nothing was pushed or drafted. Fix the cause on `development/v1`, promote it, and tag the
-  fixed commit with the next version or release candidate. A failed tag names no release; whether to delete it is the
-  owner's choice.
+  fixed commit with the next final, beta or release candidate version. A failed tag names no release. The owner
+  decides whether to delete it.
 - **Draft, after the image push:** the version tag is in the registry. Do not reuse the version:
-  `release:push-image` never moves a tag to another image. Cut the next release candidate or patch version.
+  `release:push-image` never moves a tag to another image. Cut the next beta, release candidate or patch version.
 - **Install and Upgrade, or Publish:** the draft exists and is unpublished. Retry a transient failure, such as the
   arm64 runner being offline, with **Re-run failed jobs**, which reuses the same files and draft. Otherwise delete the
   draft, keeping its tag (`gh release delete v0.9.0 --repo HualapaiValley/HVO.SkyMonitor --yes`), and cut the next
