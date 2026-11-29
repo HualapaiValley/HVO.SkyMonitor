@@ -1285,6 +1285,7 @@ closed deployment path map is:
 - `scripts/ci:classify`, `scripts/ci:require`, `scripts/test:ci-classification`,
   `scripts/release:*`, and `scripts/lib/**`
 - `scripts/qualify:silo-runtime`, `scripts/test:silo-runtime-qualification`, `scripts/qualify:cameraagent-silo`, `scripts/test:cameraagent-silo-qualification`, `scripts/test:deployment-installer`, and `scripts/test:deployment-installer-qualification`
+- `tests/scripts/test_cameraagent_silo_qualification.py`
 - `scripts/catalog/**` and `scripts/infra:operation-lock`
 - `deploy/**`
 - `tests/fixtures/catalog/hyg-v44-subset.sqlite`

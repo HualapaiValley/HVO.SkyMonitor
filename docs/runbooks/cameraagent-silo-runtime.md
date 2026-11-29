@@ -1484,9 +1484,10 @@ archive-only disconnect or cap, then write the corresponding owner-only
   --root "$CAP_PARENT/full" --output "$EVIDENCE_PARENT/full"
 ```
 
-The `--replacement-restore` drill uses the signed installer's seal, stage,
-retire, and activate operations on a second empty root on the same local
-daemon. Follow [the replacement-host procedure](#retire-the-writer-and-activate-the-replacement)
+The `--replacement-restore` drill uses the seal, stage, retire, and activate
+operations from the installer verified with `SHA256SUMS` and GitHub provenance
+attestations. It stages and activates the replacement on a second empty root
+on the same local daemon. Follow [the replacement-host procedure](#retire-the-writer-and-activate-the-replacement)
 for the independent-host measurement and the archive-enabled takeover
 procedure for an archive recovery. Include the source retirement and target
 generation evidence with the campaign.

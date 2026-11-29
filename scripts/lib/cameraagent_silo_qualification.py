@@ -25,7 +25,7 @@ from urllib.parse import urlencode, urlsplit
 from cameraagent_silo_evidence import (FORMAT, HASH, Ledger, Witness, admissions, fixture, in_flight, percentile,
                                       publications, read_sql, report, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
-                                     check_silo, create_file, digest, encode, private, require, retry)
+                                     check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
 REPO = Path(__file__).resolve().parents[2]
 PROJECT = "HualapaiValley/HVO.SkyMonitor"
@@ -35,6 +35,9 @@ APP = "HVO.SkyMonitor.CameraAgent"
 LIFECYCLE = "/api/internal/deployment/lifecycle"
 STATE = "cameraagent-silo-state-v1"
 SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
+INSTALLER_CAMERA_PATH = "/app/cameraagent.deploy.json"
+FIXTURE_CAMERA_PATH = "/app/data/raw/qualification-camera.json"
+FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 
 
 def utc():
@@ -154,12 +157,26 @@ class Agent:
 
     def ready(self):
         status, content = self.api(LIFECYCLE + "/first-boot", bounded=2)
-        return json.loads(content) if status == 200 and self.catalog.is_file() else None
+        if status != 200 or not self.catalog.is_file():
+            return None
+        health, body = self.api("/health", bounded=2)
+        # Optional archive degradation does not prevent local Silo readiness.
+        if health in (200, 503) and body and any(
+                check["name"] == "silo-storage" and check["status"] == "Healthy" for check in json.loads(body)["checks"]):
+            return json.loads(content)
+        return None
 
     def sample(self, cursor=(0, 0, -1)):
         if not self.catalog.is_file() or not self.publisher.is_file():
             return []
         return publications(self.catalog, self.publisher, self.s3.bucket, cursor)
+
+
+def startup_post(agent, route, payload):
+    def submit():
+        response = agent.api(route, method="POST", payload=payload, bounded=5)
+        return response if response[0] != 503 else None
+    return retry(submit, 30, "CameraAgent did not accept a request after startup (HTTP 503 or unavailable)")
 
 
 def local_store(docker, root, arch, name, *, compression="off"):
@@ -195,15 +212,7 @@ def local_store(docker, root, arch, name, *, compression="off"):
     host = edge["IPAddress"]
     require(host, "Silo has no bridge listener")
 
-    def healthy():
-        connection = http.client.HTTPConnection(host, 9000, timeout=2)
-        try:
-            connection.request("GET", "/minio/health/live")
-            return connection.getresponse().status == 200
-        finally:
-            connection.close()
-
-    retry(healthy, 45, "Silo did not become healthy")
+    wait_store(host, 9000)
     return identity, host, access, secret, info
 
 
@@ -299,8 +308,8 @@ def smoke_agent(docker, root, publish, catalog, arch, instance, name, color):
             agent = Agent(raw, port, token, store)
             first = retry(agent.ready, 60, "standalone CameraAgent never reached paused readiness", process=child)
             require(not agent.sample(), "standalone CameraAgent published before authorized resume")
-            status, _ = agent.api(LIFECYCLE + "/first-resume", method="POST",
-                                  payload={"firstBootId": pause, "expectedVersion": first["version"]})
+            status, _ = startup_post(agent, LIFECYCLE + "/first-resume",
+                                     {"firstBootId": pause, "expectedVersion": first["version"]})
             require(status == 200, f"CameraAgent refused first resume (HTTP {status})")
             yield agent, container, started, silo, digest(publish / f"{APP}.dll")
         finally:
@@ -308,11 +317,15 @@ def smoke_agent(docker, root, publish, catalog, arch, instance, name, color):
 
 
 def allocated_bytes(directory):
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
     bytes_allocated = 0
-    if directory.is_dir():
-        for path in directory.iterdir():
+    for root, directories, files in os.walk(directory, followlinks=False, onerror=walk_error):
+        for name in directories + files:
             with contextlib.suppress(FileNotFoundError):
-                bytes_allocated += path.stat(follow_symlinks=False).st_blocks * 512
+                bytes_allocated += (Path(root) / name).stat(follow_symlinks=False).st_blocks * 512
     return bytes_allocated
 
 
@@ -348,7 +361,8 @@ def host_sample(raw):
             "nvmeIoMilliseconds": sum(row[2] for row in nvme) if nvme else None,
             "filesystemFreeBytes": capacity.free, "filesystemTotalBytes": capacity.total,
             "cachePhysicalBytes": allocated_bytes(raw / ".silo/restore-cache"),
-            "metadataSpoolPhysicalBytes": allocated_bytes(raw / ".silo/spool")}
+            "metadataSpoolPhysicalBytes": allocated_bytes(raw / ".silo/spool"),
+            "payloadSpoolPhysicalBytes": allocated_bytes(raw / ".silo/payloads-v1")}
 
 
 def restore_selection(agent, selection, *, after_page=None, page_size=16, max_seconds=10800):
@@ -362,7 +376,7 @@ def restore_selection(agent, selection, *, after_page=None, page_size=16, max_se
     while True:
         require(time.monotonic() - start < max_seconds, "restore deadline elapsed")
         request = {"selection": selection, "cursor": cursor, "pageSize": page_size}
-        status, content = agent.api(route + "/plan", method="POST", payload=request)
+        status, content = startup_post(agent, route + "/plan", request)
         require(status == 200, f"restore plan failed (HTTP {status})")
         plan = json.loads(content)
         page = encode(plan["page"])
@@ -390,7 +404,7 @@ def restore_selection(agent, selection, *, after_page=None, page_size=16, max_se
             break
         if page_count == 1 and after_page is not None:
             after_page()
-            status, content = agent.api(route + "/plan", method="POST", payload=request)
+            status, content = startup_post(agent, route + "/plan", request)
             require(status == 200 and json.loads(content)["selectionSha256"] == plan["selectionSha256"],
                     "restore selection changed after restart")
         cursor = result["next"]
@@ -417,7 +431,7 @@ def capture_metrics(agent, cadence, first, last):
             "publicationP95Seconds": percentile([row["seconds"] for row in delays], .95),
             "publicationP99Seconds": percentile([row["seconds"] for row in delays], .99),
             "cadenceObservedP95Seconds": percentile(gaps, .95),
-            "admissionGapSlots": sum(max(0, round(gap / cadence) - 1) for gap in gaps),
+            "admissionMisses": sum(max(0, round(gap / cadence) - 1) for gap in gaps),
             "admissionsObserved": len(rows), "capturesPerHour": round((len(rows) - 1) * 3600 / elapsed, 3) if elapsed else None}
 
 
@@ -426,9 +440,10 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, *
     metrics["startupSeconds"] = round(time.monotonic() - started, 3)
     samples = []
     cursor = (0, 0, -1)
-    deadline = min(docker.command.deadline, time.monotonic() + max(90, count * cadence + 60))
+    nominal_seconds = count * cadence
+    deadline = min(docker.command.deadline, time.monotonic() + max(90, nominal_seconds * 1.1 + 60))
     next_host_sample = 0
-    peak_cache = peak_spool = peak_raw = 0
+    peak_cache = peak_spool = peak_payload = peak_raw = 0
     backlogs = []
     while len(samples) < count:
         require(time.monotonic() < deadline, "capture campaign did not reach its publication target")
@@ -443,6 +458,7 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, *
             resource = host_sample(agent.raw)
             peak_cache = max(peak_cache, resource["cachePhysicalBytes"])
             peak_spool = max(peak_spool, resource["metadataSpoolPhysicalBytes"])
+            peak_payload = max(peak_payload, resource["payloadSpoolPhysicalBytes"])
             peak_raw = max(peak_raw, resource["rawSpoolLogicalBytes"])
             backlogs.append(resource["rawSpoolCaptures"])
             evidence.write({"kind": "resources", **resource})
@@ -455,7 +471,8 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, *
     metrics["localRoleVerificationMbps"] = round(total * 8e-6 / (time.monotonic() - read_start), 3)
     metrics.update(capture_metrics(agent, cadence, first, last))
     metrics.update(peakObservedCacheBytes=peak_cache, peakObservedMetadataSpoolBytes=peak_spool,
-                   peakObservedRawSpoolBytes=peak_raw, spoolBacklogP99=percentile(backlogs, .99))
+                   peakObservedPayloadSpoolBytes=peak_payload, peakObservedRawSpoolBytes=peak_raw,
+                   spoolBacklogP99=percentile(backlogs, .99))
     scenarios["clean-local"] = "pass"
     evidence.write({"kind": "check", "check": "clean-local", "result": "pass",
                     "rawPublications": len(samples), "sampledExactBytes": total})
@@ -487,7 +504,7 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, *
     state = docker.inspect("container", container)["State"]
     require(not state["Running"], "Silo did not stop")
     docker.run("container", "start", container)
-    wait_store(agent.s3)
+    wait_store(agent.s3.host, agent.s3.port)
     verify_publication(agent.s3, last)
     recovered = time.monotonic()
     row = retry(lambda: next((row for row in agent.sample(cursor) if row["revisionId"] == "raw-1"), None),
@@ -513,7 +530,7 @@ def compare_compression(docker, root, arch, invocation, agent, group, evidence):
         store = S3(host, 9000, "compression-probe", access, secret)
         store.request("PUT")
         store.request("VERSION", body=b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>')
-        before = volume_bytes(directory / "silo")
+        before = allocated_bytes(directory / "silo")
         started = time.monotonic()
         for index in range(4):
             key = f"sample-{index}.bin"
@@ -523,19 +540,10 @@ def compare_compression(docker, root, arch, invocation, agent, group, evidence):
                           "length": len(raw), "sha256": largest["sha256"]})
         elapsed = time.monotonic() - started
         evidence.write({"kind": "compression", "stockCompression": mode, "counts": 4,
-                        "logicalBytes": len(raw) * 4, "physicalBytes": volume_bytes(directory / "silo") - before,
+                        "logicalBytes": len(raw) * 4, "physicalBytes": allocated_bytes(directory / "silo") - before,
                         "putAndExactGetMbps": round(len(raw) * 4 * 8e-6 / elapsed, 3)})
         require(docker.owns("container", docker.inspect("container", container)), "comparison store ownership changed")
         docker.run("container", "stop", container)
-
-
-def volume_bytes(root):
-    total = 0
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        for filename in dirs + files:
-            with contextlib.suppress(FileNotFoundError):
-                total += (Path(directory) / filename).stat(follow_symlinks=False).st_blocks * 512
-    return total
 
 
 def full_fixture(path, scale):
@@ -651,6 +659,27 @@ def installed_agent(root, docker, arch, state, *, start=False):
     return Agent(instance / "state/raw", state["port"], key("LifecycleControl__Token"), s3), silo["Id"], info, app["Image"]
 
 
+def installed_application(docker):
+    ids, _ = docker.inventory()
+    apps = [identity for kind, identity in ids if kind == "container" and
+            docker.inspect(kind, identity)["Name"] == "/" + docker.project]
+    require(len(apps) == 1, "the installed CameraAgent is absent")
+    return apps[0]
+
+
+def installed_camera_setting(instance_root, expected_path):
+    setting = private(canonical(instance_root / "config/secrets/CameraAgent__ConfigFilePath"), directory=False)
+    require(setting.read_text().strip() == expected_path, "unexpected installed camera configuration path")
+    return setting
+
+
+def write_camera_path(setting, path):
+    temporary = setting.with_suffix(".qualification")
+    create_file(temporary, path)
+    temporary.replace(setting)
+    sync_directory(setting.parent)
+
+
 def installed_camera_fixture(config_path, instance_root, docker, app):
     path = canonical(config_path)
     require(path.is_file(), "camera fixture must be a regular JSON file")
@@ -663,20 +692,19 @@ def installed_camera_fixture(config_path, instance_root, docker, app):
             "release campaign requires a 20-second cadence for every scheduled profile")
     pixel = config["rig"]["sensor"]["pixelFormat"]
     require(pixel in ("Mono16", "BayerRggb16"), "release fixture must use mono or Bayer input")
-    layout = instance_root / "config/camera-module.json"
-    private(canonical(layout), directory=False)
+    private(canonical(instance_root / "config/camera-module.json"), directory=False)
+    setting = installed_camera_setting(instance_root, INSTALLER_CAMERA_PATH)
     require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before configure")
     docker.run("container", "stop", app, seconds=60)
-    destination = instance_root / "state/raw/qualification-camera.json"
-    create_file(destination, encode(config))
-    # The configuration path is loaded by the installed binary through its existing KeyPerFile mount.
-    # Restore the installer value before any same-instance reinstallation.
-    setting = instance_root / "config/secrets/CameraAgent__ConfigFilePath"
-    private(canonical(setting), directory=False)
-    temporary = setting.with_suffix(".qualification")
-    create_file(temporary, "/app/data/raw/qualification-camera.json")
-    temporary.replace(setting)
-    return {"cameraFixtureSha256": digest(raw / "qualification-camera.json"), "cameraPixelFormat": pixel}
+    destination = instance_root / FIXTURE_CAMERA_FILE
+    content = encode(config)
+    if os.path.lexists(destination):
+        require(private(canonical(destination), directory=False).read_text() == content,
+                "restored camera fixture differs from the verified source")
+    else:
+        create_file(destination, content)
+    write_camera_path(setting, FIXTURE_CAMERA_PATH)
+    return {"cameraFixtureSha256": digest(destination), "cameraPixelFormat": pixel}
 
 
 class Archive:
@@ -789,8 +817,8 @@ class Archive:
         require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before cold boot")
         docker.run("container", "restart", app, seconds=60)
         retry(agent.ready, 60, "archive outage prevented local startup")
-        require(not self.receipt(agent, first) or self.status(agent)["state"] in ("blocked", "pending"),
-                "archive outage was not observed")
+        retry(lambda: self.status(agent)["state"] in ("blocked", "pending"), 120,
+              "archive outage was not observed")
         local = retry(lambda: admissions(agent.admissions, prior), 90, "archive outage stopped local capture")
         verify_publication(agent.s3, first)
         retry(lambda: self.status(agent)["state"] == "blocked", 120, "archive outage did not surface a degraded state")
@@ -827,18 +855,14 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     agent, container, silo, image = installed_agent(root, docker, arch, state)
     state["appImageId"] = image
     require(not agent.sample(), "installed CameraAgent published before authorized resume")
-    ids, _ = docker.inventory()
-    app = next(identity for kind, identity in ids if kind == "container" and
-               docker.inspect(kind, identity)["Name"] == "/" + docker.project)
+    app = installed_application(docker)
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app))
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()
     docker.run("container", "start", app)
-    def healthy():
-        return docker.inspect("container", app)["State"].get("Health", {}).get("Status") == "healthy"
-    retry(healthy, 120, "installed CameraAgent did not become healthy with the campaign fixture")
+    retry(agent.ready, 120, "installed CameraAgent did not become ready with the campaign fixture")
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive
@@ -876,6 +900,8 @@ def switchover(agent, docker, app, evidence, witness):
     drained = time.monotonic()
     docker.run("container", "stop", app, seconds=60)
     require(not docker.inspect("container", app)["State"]["Running"], "previous capture process is still running")
+    require(read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"] == raw_cut,
+            "another exposure was admitted after the durable pause")
     docker.run("container", "start", app)
     retry(agent.ready, 120, "candidate CameraAgent did not become queryable")
     require(not admissions(agent.admissions, raw_cut), "another writer admitted while the durable pause held")
@@ -908,9 +934,9 @@ def semantic_readiness(agent, docker, app, root, state, evidence):
     path = deployment_paths(root, state["instance"]) / "config/secrets/CameraAgent__Silo__SecretKey"
     secret = private(canonical(path), directory=False).read_text()
     require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed")
-    cursor = read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
     docker.run("container", "stop", app, seconds=60)
     try:
+        cursor = read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
         path.write_text(secrets.token_hex(32))
         docker.run("container", "start", app)
         def refused():
@@ -943,7 +969,7 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence)
                "up", "--detach", "--no-deps", "silo", seconds=60)
     restarted, new_id, _, _ = installed_agent(root, docker, arch, state)
     require(new_id != container, "Silo replacement did not create a different container")
-    wait_store(restarted.s3)
+    wait_store(restarted.s3.host, restarted.s3.port)
     verify_publication(restarted.s3, witness)
     elapsed = round(time.monotonic() - started, 3)
     evidence.write({"kind": "check", "check": "retained-volume-replacement", "result": "pass",
@@ -951,18 +977,18 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence)
     return restarted, new_id, elapsed
 
 
-def wait_store(store):
-    def live():
-        client = http.client.HTTPConnection(store.host, store.port, timeout=2)
+def wait_store(host, port):
+    def ready():
+        client = http.client.HTTPConnection(host, port, timeout=2)
         try:
-            client.request("GET", "/minio/health/live")
+            client.request("GET", "/minio/health/ready")
             return client.getresponse().status == 200
         finally:
             client.close()
-    retry(live, 45, "stock Silo did not reach liveness")
+    retry(ready, 45, "stock Silo did not reach readiness")
 
 
-def replacement_restore(runner, docker, root, arch, state, audit, evidence):
+def replacement_restore(runner, docker, root, arch, state, agent, audit, evidence):
     source = root / "p"
     workspace = root / "replacement"
     target = workspace / "p"
@@ -978,7 +1004,22 @@ def replacement_restore(runner, docker, root, arch, state, audit, evidence):
                          [command, "--instance-id", instance, "--product-root", str(product), "--json", *flags],
                          log, read=True)
 
+    source_instance = deployment_paths(root, instance)
+    fixture_source = private(canonical(source_instance / FIXTURE_CAMERA_FILE), directory=False)
+    fixture_copy = workspace / "camera.json"
+    create_file(fixture_copy, fixture_source.read_text())
+    require(digest(fixture_copy) == state["source"]["cameraFixtureSha256"], "campaign camera fixture changed before backup")
+    app = installed_application(docker)
+    require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before backup")
+    # KeyPerFile loads at startup. The running source drains with the centered fixture, while backup seals
+    # the installer path and uses it for the restart and manifest verification.
+    setting = installed_camera_setting(source_instance, FIXTURE_CAMERA_PATH)
+    write_camera_path(setting, INSTALLER_CAMERA_PATH)
     sealed = call("backup", source)
+    app = installed_application(docker)
+    installed_camera_fixture(fixture_copy, source_instance, docker, app)
+    docker.run("container", "start", app)
+    retry(agent.ready, 120, "primary did not regain readiness with the campaign fixture after backup")
     backup = sealed["backup"]
     require(SAFE_FILE.fullmatch(backup["archive"]) is not None and backup["archive"].endswith(".tar.gz"),
             "backup did not report a safe sealed archive name")
@@ -1017,24 +1058,97 @@ def replacement_restore(runner, docker, root, arch, state, audit, evidence):
     activated = call("silo-activate-recovery", target, *target_flags, *witness_flags,
                      "--retirement-directory", str(retirement_path), "--retirement-sha256", retirement["retirementSha256"])
     require(activated["state"] == "resume-ready", "replacement host did not reach held readiness")
-    ready = time.monotonic()
+    # Activation verifies the archived installer path before returning the replacement under its own durable pause.
     restored, _, _, _ = installed_agent(workspace, docker, arch, state)
+    app = installed_application(docker)
+    fixture_evidence = installed_camera_fixture(fixture_copy, deployment_paths(workspace, instance), docker, app)
+    require(fixture_evidence["cameraFixtureSha256"] == state["source"]["cameraFixtureSha256"],
+            "replacement camera fixture differs from the campaign")
+    docker.run("container", "start", app)
+    first_boot = retry(restored.ready, 120, "replacement did not reach readiness with the campaign fixture")
+    require(first_boot["inForce"] and not first_boot["resumed"], "replacement first-boot pause did not survive configuration")
+    ready = time.monotonic()
     verify_publication(restored.s3, audit)
     cutoff = read_sql(restored.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
     call("first-resume", target)
     retry(lambda: admissions(restored.admissions, cutoff), 90, "replacement writer did not admit a new capture")
     evidence.write({"kind": "check", "check": "replacement-restore", "result": "same-daemon-pass",
                     "resumeReadySeconds": round(ready - started, 3), "archiveBytes": backup["archiveBytes"],
-                    "targetAllocatedBytes": volume_bytes(target),
+                    **fixture_evidence,
+                    "targetAllocatedBytes": allocated_bytes(target),
                     "admissionsAfterCutoff": retirement["admissionsAfterCutoff"]})
     return {"sameDaemonReplacementReadySeconds": round(ready - started, 3),
-            "replacementArchiveBytes": backup["archiveBytes"], "replacementTargetAllocatedBytes": volume_bytes(target)}
+            "replacementArchiveBytes": backup["archiveBytes"], "replacementTargetAllocatedBytes": allocated_bytes(target)}
 
 
 def pressure_mount(runner, root):
     mount = runner.run(["findmnt", "--noheadings", "--output", "TARGET", "--target", str(root.parent)]).strip()
     require(Path(mount) == root.parent and root.parent.stat().st_dev != Path("/").stat().st_dev,
             "physical pressure requires a dedicated ext4 mount as the disposable root parent")
+
+
+def pressure_eligible_allocations(agent, source, policy):
+    status, content = startup_post(agent, LIFECYCLE + "/silo/retention/preview",
+                                   {"policy": policy, "asOfUtc": utc(), "underPressure": True})
+    require(status == 200, "unable to preview exact raw versions eligible for pressure reclamation")
+    allocations = {}
+    for candidate in json.loads(content):
+        if "raw" not in candidate["roles"] or candidate["decision"] not in ("expire-role", "verify-survivor"):
+            continue
+        key, version = candidate["key"], candidate["version"]
+        require(re.fullmatch(r"p/full/[0-9a-f]{2}/[0-9a-f]{64}", key), "invalid pressure payload key")
+        if key in allocations:
+            continue
+        # Stock Silo stores versions together in the key directory. Count it only when the exact
+        # eligible version owns the whole allocation, without retained versions or delete markers.
+        require(agent.s3.object_versions(key) == {version}, "eligible Silo key does not have one exact version")
+        path = canonical(source / agent.s3.bucket / key)
+        size = allocated_bytes(path)
+        require(size > 0, "eligible Silo version has no measurable allocation")
+        allocations[key] = size
+    require(allocations, "pressure fixture has no eligible raw allocations")
+    return allocations
+
+
+def pressure_reclamation(source, bucket, allocations, started):
+    eligible = sum(allocations.values())
+    trash = source / ".minio.sys/tmp/.trash"
+    deadline = started + 600
+    reclaimed = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        allocated = sum(allocated_bytes(source / bucket / key) for key in allocations)
+        trash_bytes = allocated_bytes(trash)
+        if time.monotonic() <= deadline and trash_bytes == 0:
+            reclaimed = eligible - allocated
+            if reclaimed / eligible >= .95:
+                break
+        time.sleep(min(remaining, 1))
+    return reclaimed, eligible
+
+
+def verify_pressure_availability(agent, pinned, eligible):
+    expired = retry(lambda: read_sql(agent.catalog, """
+        SELECT m.group_id AS captureId, m.artifact_id AS artifactId, m.artifact_revision AS revision
+        FROM publication_members m JOIN publications p USING(group_id, revision_id)
+        JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
+        WHERE p.state = 'visible' AND m.role = 'raw' AND m.group_id <> ?
+          AND m.key IN (SELECT value FROM json_each(?))
+          AND r.journaled = 'policy-expired' AND r.disposition = 'policy-expired'
+        ORDER BY m.group_id LIMIT 1
+        """, (pinned["captureId"], encode(list(eligible)))), 60,
+        "no eligible last-copy expiry settled in visible capture history")
+
+    for role, expected in ((pinned, "transfer-ready"), (expired[0], "policy-expired")):
+        for purpose in ("All", "Display"):
+            status, content = startup_post(agent, LIFECYCLE + "/silo/restore/plan", {
+                "selection": {"captureId": str(uuid.UUID(role["captureId"])), "roles": ["raw"], "purpose": purpose}})
+            require(status == 200, "pressure restore or display plan was refused")
+            objects = [item for item in json.loads(content)["objects"] if any(
+                entry["role"] == "raw" and entry["id"] == role["artifactId"] and entry["revision"] == role["revision"]
+                for entry in item["inputs"])]
+            require(len(objects) == 1 and objects[0]["state"] == expected,
+                    "pressure restore or display plan disagreed with the exact raw role")
+    return expired[0]["captureId"]
 
 
 def pressure_trial(agent, docker, app, container, root, state, archive, args, evidence, witness):
@@ -1049,11 +1163,9 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
     proof = {"pinId": "qualification-pressure-pin", "kind": "member", **role[0],
              "active": True, "reason": "qualification exact dependency witness"}
     status, _ = agent.api(base + "/pin", method="PUT", payload=proof)
-    require(status == 200, "disposable exact dependency pin was refused")
+    require(status == 204, "disposable exact dependency pin was refused")
     policy = {"expiryHeld": False, "roles": [{"role": "raw", "maximumAge": None,
                "expireUnderPressure": True, "allowLastCopyExpiry": True}]}
-    status, _ = agent.api(base + "/policy", method="PUT", payload=policy)
-    require(status == 200, "disposable pressure policy was refused")
     if archive:
         action = "fill-archive" if trial == "full" else "disconnect-archive"
         create_file(archive.control / (action + "-request"), "")
@@ -1065,36 +1177,38 @@ def pressure_trial(agent, docker, app, container, root, state, archive, args, ev
     target = max(10 * 2**30, (total + 19) // 20) - 128 * 2**20
     amount = free - target
     require(0 < amount <= args.max_fill_mib * 2**20, "dedicated pressure allocation exceeds its explicit maximum")
+    eligible = pressure_eligible_allocations(agent, source, policy)
+    status, _ = agent.api(base + "/policy", method="PUT", payload=policy)
+    require(status == 204, "disposable pressure policy was refused")
     filler = root / "pressure-allocation"
-    before = volume_bytes(source)
-    allocated_at = time.monotonic()
+    before = allocated_bytes(source)
     try:
         with filler.open("xb") as output:
             os.posix_fallocate(output.fileno(), 0, amount)
             os.fsync(output.fileno())
         require(shutil.disk_usage(source).free <= target, "dedicated pressure allocation did not reduce free space")
+        allocated_at = time.monotonic()
         for child in (app, container):
             require(docker.owns("container", docker.inspect("container", child)), "pressure resource ownership changed")
         docker.run("container", "restart", app, container, seconds=90)
         retry(agent.ready, 120, "CameraAgent did not recover during pressure")
         verify_publication(agent.s3, witness)
-        def expired():
-            rows = read_sql(agent.catalog, "SELECT COUNT(*) AS count FROM roles WHERE disposition = 'policy-expired'")
-            return rows[0]["count"]
-        count = retry(expired, 600, "no eligible last-copy expiry settled under pressure")
-        status, content = agent.api(LIFECYCLE + "/silo/restore/plan", method="POST",
-                                    payload={"selection": {"captureId": str(uuid.UUID(witness["groupId"])), "roles": ["raw"]}})
-        require(status == 200 and json.loads(content)["onlineBytes"] > 0, "pinned capture was absent from restore")
-        after = min(before, volume_bytes(source))
-        evidence.write({"kind": "check", "check": "pressure-" + trial, "result": "observed-expiry",
-                        "policyExpiredRoles": count, "pinnedExactRawVerified": True,
+        reclaimed, eligible_bytes = pressure_reclamation(source, agent.s3.bucket, eligible, allocated_at)
+        after = allocated_bytes(source)
+        fraction = reclaimed / eligible_bytes
+        expired = verify_pressure_availability(agent, {"captureId": witness["groupId"], **role[0]}, eligible)
+        result = "pass" if fraction >= .95 else "below-reclamation-budget"
+        evidence.write({"kind": "check", "check": "pressure-" + trial, "result": result,
+                        "policyExpiredCapture": expired, "pinnedExactRawVerified": True,
                         "siloAllocatedBytesBefore": before, "siloAllocatedBytesAfter": after,
-                        "reclaimedBytes": before - after, "secondsUnderPressure": round(time.monotonic() - allocated_at, 3)})
+                        "siloNetReclaimedBytes": before - after, "eligibleAllocatedBytes": eligible_bytes,
+                        "eligibleReclaimedBytes": reclaimed, "reclaimedFractionWithin600Seconds": fraction,
+                        "secondsUnderPressure": round(time.monotonic() - allocated_at, 3)})
     finally:
         filler.unlink(missing_ok=True)
     cursor = read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
     retry(lambda: admissions(agent.admissions, cursor), 120, "capture did not recover after capacity was restored")
-    return "observed-expiry"
+    return result, {"reclaimedFractionWithin600Seconds": fraction}
 
 
 def witness_output(arg, root):
@@ -1152,7 +1266,29 @@ def arm(agent, state, root, args, started, runtime):
         ledger.close()
 
 
+def reconciled_publication(agent, identity, *, committed):
+    def settled():
+        publisher_query = "SELECT state FROM staged_groups WHERE group_id=? AND revision_id=?"
+        before = read_sql(agent.publisher, publisher_query, identity)
+        catalog = read_sql(agent.catalog, """
+            SELECT state, generation, sequence, record_index FROM publications WHERE group_id=? AND revision_id=?
+            """, identity)
+        # Each read is a separate SQLite snapshot. A promotion can commit in either DB
+        # between reads. Require a matching publisher state on both sides of the catalog read.
+        if before != read_sql(agent.publisher, publisher_query, identity):
+            return None
+        visible = catalog and catalog[0]["state"] == "visible"
+        if before == [{"state": "visible"}]:
+            return (catalog[0],) if visible else None
+        if not committed and before != [{"state": "recorded"}] and not visible:
+            return (None,)
+        return None
+
+    return retry(settled, 60, "interrupted group did not reconcile to a complete visible or hidden revision")[0]
+
+
 def verify(agent, state, args, evidence, started, runtime):
+    retry(agent.ready, 60, "CameraAgent Silo did not finish startup reconciliation after reboot")
     path = private(canonical(args.witness), directory=False)
     records = Witness.events(path)
     header = next(records, {})
@@ -1217,20 +1353,15 @@ def verify(agent, state, args, evidence, started, runtime):
         if (capture, "raw-1") not in seen:
             total += agent.s3.verify(role[0])[0]
     settled = collections.Counter()
-    for identity in pending:
-        states = read_sql(agent.publisher, "SELECT state FROM staged_groups WHERE group_id=? AND revision_id=?", identity)
-        visible = read_sql(agent.catalog, "SELECT state FROM publications WHERE group_id=? AND revision_id=?", identity)
-        if states == [{"state": "visible"}]:
-            require(visible == [{"state": "visible"}], "reconciled publication has no visible revision")
-            record = read_sql(agent.catalog, "SELECT generation, sequence, record_index FROM publications WHERE group_id=? AND revision_id=?", identity)[0]
+    for identity, witnessed_state in pending.items():
+        record = reconciled_publication(agent, identity, committed=witnessed_state == "recorded")
+        if record is not None:
             key = record["generation"], record["sequence"], record["record_index"] - 1
             published = next((row for row in agent.sample(key) if (row["groupId"], row["revisionId"]) == identity), None)
             require(published is not None, "reconciled revision has no committed exact locators")
             total += verify_publication(agent.s3, published)
             settled["visibleComplete"] += 1
         else:
-            require(not any(row["state"] == "visible" for row in visible), "interrupted group is partially exposed")
-            require(states != [{"state": "recorded"}], "a committed interrupted group did not reach visible state")
             settled["hidden"] += 1
     elapsed = time.monotonic() - started
     evidence.write({"kind": "power-loss", "recordedFaultWindow": header["faultWindow"],
@@ -1287,6 +1418,33 @@ def arguments(argv):
     require(args.phase != "verify" or args.witness != "-", "verification requires an externally retained file")
     require((args.phase == "verify") == (args.fault_utc is not None), "verify requires its observed fault time")
     return args
+
+
+def cleanup_run(docker, root, instance):
+    try:
+        docker.cleanup()
+    finally:
+        directories = [root / "docker"]
+        directories.extend(root / name / folder for name in ("mono", "color", "compression-off", "compression-on")
+                           for folder in ("store-secrets", "settings"))
+        for workspace in (root, root / "replacement"):
+            installed = deployment_paths(workspace, instance)
+            directories.extend((installed / "config", installed / "state/deployment/silo-bootstrap",
+                                workspace / "p/operations/backups", workspace / "p/operations/recovery"))
+        failure = False
+        for directory in directories:
+            try:
+                require(directory.parent.resolve().is_relative_to(root), "credential directory left the disposable root")
+                if directory.is_symlink():
+                    directory.unlink()
+                else:
+                    shutil.rmtree(directory)
+            except FileNotFoundError:
+                pass
+            except (OSError, QualificationError):
+                failure = True
+        require(not failure, "qualification credential scrub did not complete")
+    shutil.rmtree(root)
 
 
 def main(argv):
@@ -1357,6 +1515,7 @@ def main(argv):
                     if camera == "mono":
                         compare_compression(docker, root, arch, invocation, agent, first, evidence)
                         scenarios["compression-comparison"] = "smoke-pass"
+            metrics["admissionMisses"] = sum(metrics[camera]["admissionMisses"] for camera in ("mono", "color"))
         elif fresh:
             agent, container, started, silo, image, state, application, archive = install_release(
                 args, runner, docker, root, arch, instance, invocation)
@@ -1371,8 +1530,10 @@ def main(argv):
                     after_history=(lambda group: archive.cold_boot(agent, docker, application, evidence, group))
                     if archive and not args.pressure else None)
                 if args.pressure:
-                    scenarios["pressure-" + args.pressure] = pressure_trial(
+                    pressure_result, pressure_metrics = pressure_trial(
                         agent, docker, application, container, root, state, archive, args, evidence, first)
+                    scenarios["pressure-" + args.pressure] = pressure_result
+                    metrics.update(pressure_metrics)
                 compare_compression(docker, root, arch, invocation, agent, first, evidence)
                 scenarios["compression-comparison"] = "pass"
                 if archive and not args.pressure:
@@ -1394,12 +1555,11 @@ def main(argv):
                 agent, container, metrics["replacementSeconds"] = replace_silo(
                     agent, docker, container, root, state, arch, first, evidence)
                 if args.replacement_restore:
-                    metrics.update(replacement_restore(runner, docker, root, arch, state, first, evidence))
+                    metrics.update(replacement_restore(runner, docker, root, arch, state, agent, first, evidence))
                     scenarios["replacement-restore"] = "same-daemon-pass"
         else:
             started = time.monotonic()
             agent, _, silo, image = installed_agent(root, docker, arch, state, start=True)
-            retry(agent.ready, 60, "CameraAgent did not reach readiness after reboot")
             evidence.write({"kind": "runtime", "silo": silo, "cameraAgentImage": image})
             source = state["source"]
             metrics = verify(agent, state, args, evidence, started, silo)
@@ -1415,8 +1575,7 @@ def main(argv):
         signal.setitimer(signal.ITIMER_REAL, 0)
         try:
             if not keep:
-                docker.cleanup()
-                shutil.rmtree(root)
+                cleanup_run(docker, root, instance)
                 evidence.write({"kind": "cleanup", "result": "pass"})
         finally:
             evidence.close()

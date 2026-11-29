@@ -13,6 +13,7 @@ import stat
 import subprocess
 import time
 from urllib.parse import quote, urlencode
+import xml.etree.ElementTree as ET
 
 ID = re.compile(r"[0-9a-f]{64}")
 PIN = "sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
@@ -110,7 +111,7 @@ class Docker:
         socket = canonical(socket)
         require(stat.S_ISSOCK(socket.stat().st_mode), "Docker must use a local Unix socket")
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(("DOCKER_", "COMPOSE_"))}
+                    if not key.startswith(("DOCKER_", "COMPOSE_")) and key != "BUILDX_BUILDER"}
         self.env.update(DOCKER_CONFIG=str(config), DOCKER_HOST=f"unix://{socket}")
         self.invocation = invocation
         self.instance = instance
@@ -151,6 +152,14 @@ class Docker:
                 "Docker inspection did not return the requested ID")
         return value[0]
 
+    def inspect_if_present(self, kind, identity):
+        try:
+            return self.inspect(kind, identity)
+        except QualificationError:
+            if identity in self.listing(kind):
+                raise
+            return None
+
     def labels(self, kind, item):
         return (item["Config"]["Labels"] if kind == "container" else item["Labels"]) or {}
 
@@ -171,7 +180,9 @@ class Docker:
         foreign = []
         for kind in self.ids:
             for identity in self.listing(kind):
-                item = self.inspect(kind, identity)
+                item = self.inspect_if_present(kind, identity)
+                if item is None:
+                    continue
                 name = item["Name"].lstrip("/")
                 if self.owns(kind, item):
                     owned.append((kind, identity))
@@ -179,7 +190,10 @@ class Docker:
                     foreign.append((kind, identity))
                 elif check_mounts and kind == "container":
                     for mount in item["Mounts"]:
-                        source = Path(mount["Source"]).resolve()
+                        source = mount.get("Source") or ""
+                        if not source.strip():
+                            continue
+                        source = Path(source).resolve()
                         require(not (source == self.root or source in self.root.parents or self.root in source.parents),
                                 "an existing container has an overlapping mount")
         return owned, foreign
@@ -203,15 +217,21 @@ class Docker:
 
     def require_name_free(self, kind, name):
         for identity in self.listing(kind):
-            require(self.inspect(kind, identity)["Name"].lstrip("/") != name, "reserved Docker name is already in use")
+            item = self.inspect_if_present(kind, identity)
+            require(item is None or item["Name"].lstrip("/") != name, "reserved Docker name is already in use")
 
     def cleanup(self):
         self.command = Commands(120)
         owned, _ = self.inventory()
         for kind, identity in owned:
-            if self.owns(kind, self.inspect(kind, identity)):
+            item = self.inspect_if_present(kind, identity)
+            if item is not None and self.owns(kind, item):
                 flags = ["--force"] if kind == "container" else []
-                self.run(kind, "rm", *flags, identity)
+                try:
+                    self.run(kind, "rm", *flags, identity)
+                except QualificationError:
+                    if identity in self.listing(kind):
+                        raise
         owned, foreign = self.inventory()
         require(not owned and not foreign, "final Docker inventory is not empty for this invocation")
 
@@ -255,14 +275,19 @@ class S3:
         self.access = access
         self.secret = secret
 
-    def open(self, method, key, *, version=None, body=b"", content_type=None):
+    def open(self, method, key, *, version=None, body=b"", content_type=None, query=None):
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         scope = f"{stamp[:8]}/us-east-1/s3/aws4_request"
         payload_hash = hashlib.sha256(body).hexdigest()
         path = quote(f"/{self.bucket}/{key}", safe="/")
         if not key:
             path = path.rstrip("/")
-        query = urlencode({"versionId": version}, quote_via=quote) if version is not None else ("versioning=" if method == "VERSION" else "")
+        query = dict(query or {})
+        if version is not None:
+            query["versionId"] = version
+        if method == "VERSION":
+            query["versioning"] = ""
+        query = urlencode(sorted(query.items()), quote_via=quote)
         method = "PUT" if method == "VERSION" else method
         headers = {"host": f"{self.host}:{self.port}", "x-amz-content-sha256": payload_hash, "x-amz-date": stamp}
         if content_type is not None:
@@ -286,14 +311,32 @@ class S3:
             raise
 
     def request(self, method, key="", *, limit=16 * 1024 * 1024, **kwargs):
-        connection, response = self.open(method, key, **kwargs)
+        for delay in (0.25, 0.5, 1, 2, 4, 4, 4, None):
+            connection, response = self.open(method, key, **kwargs)
+            try:
+                initializing = False
+                if response.status == 503 and delay is not None:
+                    error = response.read(8192)
+                    initializing = (b"<Code>XMinioServerNotInitialized</Code>" in error or
+                                    response.getheader("x-minio-error-code") == "XMinioServerNotInitialized")
+                if not initializing:
+                    require(response.status in (200, 201, 204), f"Silo {method} returned HTTP {response.status}")
+                    payload = response.read(limit + 1)
+                    require(len(payload) <= limit, "Silo response exceeded its length bound")
+                    return payload, response.getheader("x-amz-version-id")
+            finally:
+                connection.close()
+            time.sleep(delay)
+
+    def object_versions(self, key):
+        body, _ = self.request("GET", query={"prefix": key, "versions": ""})
         try:
-            require(response.status in (200, 201, 204), f"Silo {method} returned HTTP {response.status}")
-            payload = response.read(limit + 1)
-            require(len(payload) <= limit, "Silo response exceeded its length bound")
-            return payload, response.getheader("x-amz-version-id")
-        finally:
-            connection.close()
+            listing = ET.fromstring(body)
+        except ET.ParseError:
+            raise QualificationError("Silo exact-key version enumeration was invalid") from None
+        require(listing.findtext("{*}IsTruncated") == "false", "Silo exact-key version enumeration was truncated")
+        return {item.findtext("{*}VersionId") for item in listing
+                if item.tag.rsplit("}", 1)[-1] in ("Version", "DeleteMarker") and item.findtext("{*}Key") == key}
 
     def verify(self, locator, *, document=False):
         require(locator["bucket"] == self.bucket, "publication names a different bucket")
