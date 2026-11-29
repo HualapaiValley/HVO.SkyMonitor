@@ -2375,13 +2375,14 @@ public sealed partial class TransientWorkerRuntimeTests
         ITransientCandidateFaultInjector? candidateFaultInjector = null,
         TimeProvider? timeProvider = null,
         TransientOperatingMode mode = TransientOperatingMode.Edge,
-        bool exposureIntegratedStarMask = false)
+        bool exposureIntegratedStarMask = false, bool causalSatellites = false)
     {
         var values = new Dictionary<string, string?>
         {
             ["CameraAgent:RawIngressRoot"] = root,
             ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
             ["CameraAgent:TransientDetection:ExposureIntegratedStarMask"] = exposureIntegratedStarMask.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ["CameraAgent:TransientDetection:CausalSatelliteAssociationEnabled"] = causalSatellites.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100"
         };
         if (maximumAdjacentStartIntervalSeconds.HasValue)

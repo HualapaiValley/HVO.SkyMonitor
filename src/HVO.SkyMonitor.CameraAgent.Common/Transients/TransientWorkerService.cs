@@ -28,7 +28,8 @@ internal sealed class TransientWorkerService(
     ITransientRuntimeFaultInjector faultInjector,
     TimeProvider timeProvider,
     ILogger<TransientWorkerService> logger,
-    SqliteCaptureScheduleStore? scheduleStore = null) : BackgroundService
+    SqliteCaptureScheduleStore? scheduleStore = null,
+    CausalSatelliteCoordinator? causalSatellites = null) : BackgroundService
 {
     private readonly TransientDetectionOptions _options = hostOptions.Value.TransientDetection;
     private readonly SemaphoreSlim _initializeGate = new(1, 1);
@@ -227,6 +228,13 @@ internal sealed class TransientWorkerService(
                     canonical.Candidates[index],
                     cancellationToken).ConfigureAwait(false);
                 faultInjector.Inject(TransientRuntimeFaultPoint.AfterCandidateJournalCommit);
+            }
+            if (causalSatellites is { IsEnabled: true })
+            {
+                await causalSatellites.AdmitAsync(new(
+                    CausalSatelliteCaptureV1.FromDescriptor(loaded[0].Manifest.Descriptor), canonical.Descriptor,
+                    sources[0].Input.Descriptor, allocations.Select(static allocation => allocation.ObservationId).ToArray()),
+                    cancellationToken).ConfigureAwait(false);
             }
             await CompleteFrameAsync(
                 frame, "causal-candidate-persisted", causalSucceeded: true, cancellationToken).ConfigureAwait(false);
