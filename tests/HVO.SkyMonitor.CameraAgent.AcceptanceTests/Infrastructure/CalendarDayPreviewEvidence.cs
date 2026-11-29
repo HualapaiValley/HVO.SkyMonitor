@@ -40,7 +40,8 @@ internal enum CalendarDayPreviewFailureCategory
     Unclassified
 }
 
-internal sealed record CalendarDayPreviewRequest(long AtMilliseconds, string Outcome, int? Status, string? ContentType, string? Failure);
+internal sealed record CalendarDayPreviewRequest(
+    long AtMilliseconds, string Outcome, string Route, int? Status, string? ContentType, string? Failure);
 
 internal sealed record CalendarDayPreviewProbe(int? Status, string? ContentType, long Bytes, bool ImageSignature, string? Error)
 {
@@ -485,6 +486,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
     private readonly DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
     private readonly ConcurrentQueue<TimelineEntry> timeline = new();
     private readonly ConcurrentQueue<CalendarDayPreviewRequest> previewRequests = new();
+    private readonly ConcurrentDictionary<IRequest, string> pendingPreviewRoutes = new();
     private readonly ConcurrentQueue<string> eventSignals = new();
     private readonly ConcurrentDictionary<string, int> consoleLabels = new(StringComparer.Ordinal);
     private int timelineCount;
@@ -512,6 +514,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         page.FrameNavigated += OnFrameNavigated;
         page.Request += OnRequest;
         page.Response += OnResponse;
+        page.RequestFinished += OnRequestFinished;
         page.RequestFailed += OnRequestFailed;
         page.Console += OnConsole;
         page.PageError += OnPageError;
@@ -521,7 +524,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
     /// <summary>The assertion step in progress; recorded with the failure so the timeline names what was awaited.</summary>
     internal string Step { get; set; } = "arrange";
 
-    internal string SelectedDayPath => selectedDayPath;
+    internal bool IsSelectedDay(string url) => IsAppRoute(url, selectedDayPath);
 
     /// <summary>The most recently retained report, or null when no failure has been retained.</summary>
     internal CalendarDayPreviewReport? LastReport { get; private set; }
@@ -641,6 +644,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         page.FrameNavigated -= OnFrameNavigated;
         page.Request -= OnRequest;
         page.Response -= OnResponse;
+        page.RequestFinished -= OnRequestFinished;
         page.RequestFailed -= OnRequestFailed;
         page.Console -= OnConsole;
         page.PageError -= OnPageError;
@@ -679,29 +683,35 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         var step = Step;
         var urlAtFailure = page.Url;
         var routeAtFailure = Route(urlAtFailure);
-        var onDayAtFailure = IsAppRoute(urlAtFailure, selectedDayPath);
+        var onDayAtFailure = IsSelectedDay(urlAtFailure);
+        var pendingAtFailure = pendingPreviewRoutes.Values.Order(StringComparer.Ordinal).ToArray();
         Record("failure", $"step={step} type={CalendarEvidenceVocabulary.TypeName(failure.GetType())}");
         var atFailure = await SnapshotAsync(token).ConfigureAwait(false);
         var probe = await ProbeAsync(token).ConfigureAwait(false);
 
         long? visibleAfterSettle = null;
         var settle = Stopwatch.StartNew();
+        var waitingForLoad = step == DailySummaryCalendarScenario.PreviewLoadStep;
+        var previewCondition = waitingForLoad ? "decoded preview" : "visible preview image";
+        var settleTimeout = (float)settleWindow.TotalMilliseconds;
         try
         {
-            await Bounded(page.Locator("[data-product-kind='daily summary'] img")
-                    .WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = (float)settleWindow.TotalMilliseconds }),
-                settleWindow + TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+            var wait = waitingForLoad
+                ? DailySummaryCalendarScenario.WaitForPreviewLoadAsync(page, settleTimeout)
+                : page.Locator(DailySummaryCalendarScenario.PreviewImageSelector)
+                    .WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = settleTimeout });
+            await Bounded(wait, settleWindow + TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
             visibleAfterSettle = settle.ElapsedMilliseconds;
-            Record("settle", "preview image visible after " + visibleAfterSettle.Value.ToString(CultureInfo.InvariantCulture) + " ms");
+            Record("settle", FormattableString.Invariant($"{previewCondition} after {visibleAfterSettle.Value} ms"));
         }
         catch (Exception exception) when (exception is TimeoutException or PlaywrightException ||
                                           (exception is OperationCanceledException && !token.IsCancellationRequested))
         {
-            Record("settle", "preview image not visible within " + ((long)settleWindow.TotalMilliseconds).ToString(CultureInfo.InvariantCulture) + " ms");
+            Record("settle", FormattableString.Invariant($"{previewCondition} wait reached {(long)settleWindow.TotalMilliseconds} ms"));
         }
         var urlAfterSettle = page.Url;
         var routeAfterSettle = Route(urlAfterSettle);
-        var onDayAfterSettle = IsAppRoute(urlAfterSettle, selectedDayPath);
+        var onDayAfterSettle = IsSelectedDay(urlAfterSettle);
         var afterSettle = await SnapshotAsync(token).ConfigureAwait(false);
 
         var observation = new CalendarDayPreviewObservation(
@@ -711,7 +721,8 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
             previewRequests.ToArray(),
             probe,
             ComposePageErrorSignals(eventSignals, atFailure, afterSettle),
-            onDayAtFailure && atFailure.Image.Visible,
+            onDayAtFailure && atFailure.Image.Visible &&
+                (!waitingForLoad || atFailure.Image is { Complete: true, NaturalWidth: > 0 }),
             onDayAfterSettle ? visibleAfterSettle : null,
             onDayAfterSettle && afterSettle.DayLoading,
             failure is AssertFailedException);
@@ -741,6 +752,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
                 .Select(static pair => new KeyValuePair<string, int>(pair.Key, pair.Value)).ToArray(),
             ServerContext(),
             timeline.OrderBy(static entry => entry.Sequence).ToArray(),
+            pendingAtFailure,
             null);
     }
 
@@ -837,6 +849,12 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         return false;
     }
 
+    internal static CalendarDayPreviewRequest SanitizePreviewRequest(
+        long atMilliseconds, string outcome, string url, Guid? expectedProduct, Uri appBaseAddress,
+        int? status = null, string? contentType = null, string? failure = null) =>
+        new(atMilliseconds, outcome, CalendarEvidenceVocabulary.RouteShape(url, expectedProduct, appBaseAddress), status,
+            status is null ? null : BoundedContentType(contentType), outcome == "failed" ? BoundedNetworkError(failure) : null);
+
     private void Record(string kind, string detail)
     {
         var sequence = Interlocked.Increment(ref timelineCount);
@@ -863,7 +881,9 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         {
             if (IsPreviewRequest(request))
             {
-                previewRequests.Enqueue(new(Elapsed(), "requested", null, null, null));
+                var entry = SanitizePreviewRequest(Elapsed(), "requested", request.Url, expectedProduct, appBaseAddress);
+                pendingPreviewRoutes.TryAdd(request, entry.Route);
+                previewRequests.Enqueue(entry);
                 Record("preview-request", "method=" + BoundedMethod(request.Method));
             }
             else if (request.IsNavigationRequest && request.Frame == page.MainFrame)
@@ -894,12 +914,13 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
             if (IsPreviewRequest(response.Request))
             {
                 response.Headers.TryGetValue("content-type", out var contentType);
-                var bounded = BoundedContentType(contentType);
-                // A redirect is an intermediate outcome. Keep its status without retaining Location or either URL.
+                // Only the redirect status and each request's allowlisted route shape are retained.
                 var redirected = response.Status is 301 or 302 or 303 or 307 or 308 && response.Headers.ContainsKey("location");
-                previewRequests.Enqueue(new(Elapsed(), redirected ? "redirected" : "response", response.Status, bounded, null));
+                var entry = SanitizePreviewRequest(Elapsed(), redirected ? "redirected" : "response", response.Url,
+                    expectedProduct, appBaseAddress, response.Status, contentType);
+                previewRequests.Enqueue(entry);
                 Record(redirected ? "preview-redirect" : "preview-response",
-                    string.Create(CultureInfo.InvariantCulture, $"status={response.Status} type={bounded}"));
+                    string.Create(CultureInfo.InvariantCulture, $"status={response.Status} type={entry.ContentType}"));
             }
             else if (response.Request.IsNavigationRequest && response.Request.Frame == page.MainFrame)
             {
@@ -912,21 +933,25 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         }
     }
 
+    // A response can have arrived while its image body is still being transferred.
+    private void OnRequestFinished(object? sender, IRequest request) => pendingPreviewRoutes.TryRemove(request, out _);
+
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Playwright event handlers must not throw into the driver connection.")]
     private void OnRequestFailed(object? sender, IRequest request)
     {
         try
         {
-            var failure = BoundedNetworkError(request.Failure);
+            pendingPreviewRoutes.TryRemove(request, out _);
             if (IsPreviewRequest(request))
             {
-                previewRequests.Enqueue(new(Elapsed(), "failed", null, null, failure));
-                Record("preview-failed", failure);
+                var entry = SanitizePreviewRequest(Elapsed(), "failed", request.Url, expectedProduct, appBaseAddress, failure: request.Failure);
+                previewRequests.Enqueue(entry);
+                Record("preview-failed", entry.Failure!);
             }
             else if (request.IsNavigationRequest && request.Frame == page.MainFrame)
             {
-                Record("document-failed", failure + " " + Route(request.Url));
+                Record("document-failed", BoundedNetworkError(request.Failure) + " " + Route(request.Url));
             }
         }
         catch (Exception)
@@ -1307,6 +1332,7 @@ internal sealed record CalendarDayPreviewReport(
     IReadOnlyList<KeyValuePair<string, int>> ConsoleLabels,
     IReadOnlyList<ServerLogContext> ServerLog,
     IReadOnlyList<CalendarDayPreviewEvidence.TimelineEntry> Timeline,
+    IReadOnlyList<string> PendingPreviewRoutesAtFailure,
     string? EvidencePath)
 {
     internal string Summary(string fileName)
@@ -1315,9 +1341,9 @@ internal sealed record CalendarDayPreviewReport(
             ? "none"
             : string.Join(", ", Observation.PreviewRequests.Select(static request => request.Outcome switch
             {
-                "requested" => FormattableString.Invariant($"+{request.AtMilliseconds}ms requested"),
-                "failed" => FormattableString.Invariant($"+{request.AtMilliseconds}ms failed {request.Failure}"),
-                _ => FormattableString.Invariant($"+{request.AtMilliseconds}ms {request.Outcome} {request.Status} {request.ContentType}")
+                "requested" => FormattableString.Invariant($"+{request.AtMilliseconds}ms requested {request.Route}"),
+                "failed" => FormattableString.Invariant($"+{request.AtMilliseconds}ms failed {request.Route} {request.Failure}"),
+                _ => FormattableString.Invariant($"+{request.AtMilliseconds}ms {request.Outcome} {request.Route} {request.Status} {request.ContentType}")
             }));
         var probe = Observation.Probe is { } value
             ? value.Error is null ? FormattableString.Invariant($"{value.Status} {value.ContentType} {value.Bytes}B image={value.ImageSignature}") : "error " + value.Error
@@ -1330,6 +1356,7 @@ internal sealed record CalendarDayPreviewReport(
             : FormattableString.Invariant($"not visible within {SettleWindowMilliseconds} ms");
         return string.Join("; ",
             $"Calendar day preview failure evidence ({Row}): categories={string.Join(',', Categories)}",
+            $"day={SelectedDay}",
             $"step={FailedStep}",
             $"exception={ExceptionType}",
             $"interactiveAtClick={InteractiveAtClick}",
@@ -1337,6 +1364,7 @@ internal sealed record CalendarDayPreviewReport(
             $"route@failure={UrlAtFailure}",
             $"route@settle={UrlAfterSettle}",
             $"previewRequests={previews}",
+            $"pendingAtFailure={(PendingPreviewRoutesAtFailure.Count == 0 ? "none" : string.Join(',', PendingPreviewRoutesAtFailure))}",
             $"previewProbe={probe}",
             $"image@failure={image}",
             $"image@settle={settled}",
@@ -1384,12 +1412,14 @@ internal sealed record CalendarDayPreviewReport(
                 writer.WriteStartObject();
                 writer.WriteNumber("atMsAfterClick", request.AtMilliseconds);
                 writer.WriteString("outcome", request.Outcome);
+                writer.WriteString("route", request.Route);
                 if (request.Status is { } status) writer.WriteNumber("status", status);
                 if (request.ContentType is not null) writer.WriteString("contentType", request.ContentType);
                 if (request.Failure is not null) writer.WriteString("failure", request.Failure);
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
+            WriteStrings(writer, "pendingRoutesAtFailure", PendingPreviewRoutesAtFailure);
             if (Observation.Probe is { } probe)
             {
                 writer.WriteStartObject("authenticatedReRead");

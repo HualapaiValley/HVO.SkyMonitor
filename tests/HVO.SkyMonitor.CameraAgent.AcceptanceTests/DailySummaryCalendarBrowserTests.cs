@@ -86,6 +86,9 @@ public sealed class DailySummaryCalendarBrowserTests
 /// <summary>The synthetic Daily Summary Calendar arrangement shared by the acceptance rows and the #1916 evidence tests.</summary>
 internal static class DailySummaryCalendarScenario
 {
+    internal const string PreviewImageSelector = "[data-product-kind='daily summary'] img";
+    internal const string PreviewLoadStep = "preview load";
+
     internal static readonly DateOnly SelectedDay = new(2026, 10, 1);
 
     /// <summary>How long a failed assertion keeps watching for the preview, to tell a late image from a missing one.</summary>
@@ -146,10 +149,10 @@ internal static class DailySummaryCalendarScenario
 
     /// <summary>
     /// The Calendar-to-day assertions of the acceptance rows: follow the selected day's link, then require the Daily
-    /// Summary preview image, its nightly state and the published product's preview identity. A failure retains #1916
-    /// evidence before it is rethrown unchanged. The acceptance rows pass only the first five arguments and keep
-    /// Playwright's default timeout. The induced-failure tests shorten <paramref name="timeout"/>, and may use
-    /// <paramref name="inducedStateAfterClick"/> to wait for their induced state before the unchanged waits run.
+    /// Summary preview to load, its nightly state and the published product's preview identity. A failure retains #1916
+    /// evidence before it is rethrown unchanged. The acceptance rows use Playwright's default timeout. The
+    /// induced-failure tests shorten <paramref name="timeout"/> and may use <paramref name="inducedStateAfterClick"/>
+    /// to wait for their induced state before the preview assertions run.
     /// </summary>
     internal static async Task OpenDailySummaryFromCalendarAsync(
         IPage page, ILocator cell, CalendarDayPreviewEvidence evidence, string expectedState, string expectedPreview,
@@ -157,20 +160,31 @@ internal static class DailySummaryCalendarScenario
     {
         try
         {
+            // Blazor replaces the prerendered Calendar when the circuit attaches. If that happens between
+            // pointer-down and pointer-up, Chromium can complete the gesture without activating the original link.
+            evidence.Step = "calendar interactivity";
+            var link = page.Locator(".app-frame[data-interactive='true']").Locator(cell.Locator(".calendar-day__link"));
+            await link.WaitForAsync(new() { Timeout = timeout }).ConfigureAwait(false);
             await evidence.BeforeDayLinkClickAsync().ConfigureAwait(false);
-            await cell.Locator(".calendar-day__link").ClickAsync(new() { Timeout = timeout }).ConfigureAwait(false);
+            await link.ClickAsync(new() { Timeout = timeout }).ConfigureAwait(false);
+            evidence.Step = "day navigation";
+            await page.WaitForURLAsync(evidence.IsSelectedDay, new() { Timeout = timeout, WaitUntil = WaitUntilState.Commit }).ConfigureAwait(false);
             if (inducedStateAfterClick is not null)
             {
                 evidence.Step = "induced state";
                 await inducedStateAfterClick().ConfigureAwait(false);
             }
             var tile = page.Locator("[data-product-kind='daily summary']");
+            var image = tile.Locator("img");
             evidence.Step = "preview image";
-            await tile.Locator("img").WaitForAsync(new() { Timeout = timeout }).ConfigureAwait(false);
+            await image.WaitForAsync(new() { Timeout = timeout }).ConfigureAwait(false);
             evidence.Step = "tile state";
             Assert.AreEqual(expectedState, await tile.GetAttributeAsync("data-nightly-state", new() { Timeout = timeout }).ConfigureAwait(false));
+            evidence.Step = PreviewLoadStep;
+            await image.ScrollIntoViewIfNeededAsync(new() { Timeout = timeout }).ConfigureAwait(false);
+            await WaitForPreviewLoadAsync(page, timeout).ConfigureAwait(false);
             evidence.Step = "preview source";
-            Assert.AreEqual(expectedPreview, await tile.Locator("img").GetAttributeAsync("src", new() { Timeout = timeout }).ConfigureAwait(false));
+            Assert.AreEqual(expectedPreview, await image.GetAttributeAsync("src", new() { Timeout = timeout }).ConfigureAwait(false));
             evidence.ReportPassed();
         }
         catch (Exception failure) when (CalendarDayPreviewEvidence.IsAssertionFailure(failure))
@@ -178,5 +192,16 @@ internal static class DailySummaryCalendarScenario
             await evidence.RetainAsync(failure, settleWindow ?? SettleWindow).ConfigureAwait(false);
             throw;
         }
+    }
+
+    internal static async Task WaitForPreviewLoadAsync(IPage page, float? timeout)
+    {
+        var loaded = await page.WaitForFunctionAsync("""
+            selector => {
+                const image = document.querySelector(selector);
+                return image?.complete && image.naturalWidth > 0;
+            }
+            """, PreviewImageSelector, new() { Timeout = timeout }).ConfigureAwait(false);
+        await loaded.DisposeAsync().ConfigureAwait(false);
     }
 }
