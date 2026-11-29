@@ -23,8 +23,9 @@ import time
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-from cameraagent_silo_evidence import (BUDGETS, FORMAT, HASH, Ledger, Witness, admissions, fixture, in_flight, percentile,
-                                      publications, read_sql, report, verify_publication)
+from cameraagent_silo_evidence import (BUDGETS, FORMAT, HASH, POWER_LOSS_WINDOWS, Ledger, Witness, admissions,
+                                      aggregate_reports, fixture, in_flight, percentile, publications, read_sql,
+                                      report, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
@@ -660,13 +661,14 @@ def compare_compression(docker, root, arch, invocation, agent, group, evidence):
 
 
 def full_fixture(path, scale):
+    """Record the reference UTC schedule. CameraAgent uses its installed configuration for capture."""
     hasher = hashlib.sha256()
     with path.open("x", encoding="utf-8") as output:
         for count, row in enumerate(fixture(scale), 1):
             line = encode(row) + "\n"
             output.write(line)
             hasher.update(line.encode())
-    return {"rows": count, "cadenceSeconds": 20, "sha256": hasher.hexdigest()}
+    return {"role": "reference-schedule", "rows": count, "cadenceSeconds": 20, "sha256": hasher.hexdigest()}
 
 
 def verified_release(path, runner, arch, work):
@@ -1036,14 +1038,23 @@ def last_committed_admission(agent):
 
 
 def spooled_admission(agent, boundary, scenario, stop_started_ms):
-    rows = retry(lambda: read_sql(agent.admissions, """
-        SELECT raw.raw_capture_row_id AS cursor, replace(raw.capture_id, '-', '') AS capture,
-               raw.committed_unix_ms AS committedMs
-        FROM silo_raw_admissions pending JOIN raw_captures raw USING(raw_capture_row_id)
-        WHERE raw.state = 'committed' AND raw.raw_capture_row_id > ? AND raw.committed_unix_ms >= ?
-        ORDER BY raw.raw_capture_row_id LIMIT 1
-        """, (boundary["cursor"], stop_started_ms)), 60, f"no new committed spool admission during {scenario}")
-    return rows[0]
+    def unpublished():
+        rows = read_sql(agent.admissions, """
+            SELECT raw.raw_capture_row_id AS cursor, replace(raw.capture_id, '-', '') AS capture,
+                   raw.committed_unix_ms AS committedMs
+            FROM silo_raw_admissions pending JOIN raw_captures raw USING(raw_capture_row_id)
+            WHERE raw.state = 'committed' AND raw.raw_capture_row_id > ? AND raw.committed_unix_ms >= ?
+            ORDER BY raw.raw_capture_row_id
+            """, (boundary["cursor"], stop_started_ms))
+        for row in rows:
+            # A publication can become visible during a graceful stop before its spool row is cleared.
+            if not read_sql(agent.catalog, """
+                SELECT 1 FROM publications WHERE group_id = ? AND revision_id = 'raw-1' AND state = 'visible'
+                """, (row["capture"],)):
+                return row
+        return None
+
+    return retry(unpublished, 60, f"no new committed spool admission during {scenario}")
 
 
 def verify_capture_continuity(agent, boundary, cursor, scenario, *, admitted=None):
@@ -1155,8 +1166,8 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence,
     restarted, new_id, _, _ = installed_agent(root, docker, arch, state)
     require(new_id != container, "Silo replacement did not create a different container")
     wait_store(restarted.s3.host, restarted.s3.port)
-    outage = time.monotonic() - started
     verify_publication(restarted.s3, witness)
+    outage = time.monotonic() - started
     gap = verify_capture_continuity(restarted, boundary, cursor, "Silo replacement", admitted=spooled)
     metrics = {"replacementSeconds": round(outage - spool_wait, 3),
                "replacementSpoolAdmissionWaitSeconds": round(spool_wait, 3), "replacementCaptureGapSeconds": gap}
@@ -1609,12 +1620,12 @@ def verify(agent, state, args, evidence, started, runtime):
                     "admissionsVerified": admissions_verified, "verifiedBytes": total,
                     "secondsFromVerificationStart": round(elapsed, 3), "reconciliation": dict(settled), "osync": "on"})
     return {"powerLossVerifySeconds": round(elapsed, 3), "powerLossVerificationMbps": round(total * 8e-6 / elapsed, 3),
-            "boundaryGapSeconds": delay, "truncatedTailIgnored": truncated_tail,
+            "recordedFaultWindow": header["faultWindow"], "boundaryGapSeconds": delay, "truncatedTailIgnored": truncated_tail,
             "powerLossElapsedFromCutSeconds": round((dt.datetime.now(dt.timezone.utc) - fault_time).total_seconds(), 3)}
 
 
 def arguments(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use 'aggregate --help' to combine exact-release reports.")
     parser.add_argument("--root", required=True, help="fresh disposable directory under an owner-only ext4 parent")
     parser.add_argument("--output", required=True, help="fresh owner-only evidence directory outside the run root")
     parser.add_argument("--docker-socket", default="/var/run/docker.sock")
@@ -1629,10 +1640,10 @@ def arguments(argv):
                         help="run a bounded pressure trial on a dedicated disposable ext4 filesystem")
     parser.add_argument("--max-fill-mib", type=int, help="maximum number of MiB allocated for the pressure trial")
     parser.add_argument("--replacement-restore", action="store_true", help="seal, retire and restore onto a second disposable root")
-    parser.add_argument("--scale", type=float, default=None, help="smoke fixture fraction of a seven-day UTC selection")
+    parser.add_argument("--scale", type=float, default=None, help="fraction of the seven-day reference schedule recorded for smoke")
     parser.add_argument("--phase", choices=("campaign", "arm", "verify"), default="campaign")
     parser.add_argument("--witness", help="off-device witness file or - for an external collector during arm")
-    parser.add_argument("--fault-window", choices=("admission", "staging", "object-write", "group-commit"))
+    parser.add_argument("--fault-window", choices=POWER_LOSS_WINDOWS)
     parser.add_argument("--fault-utc", help="UTC time of the independently observed interruption")
     parser.add_argument("--max-seconds", type=int)
     args = parser.parse_args(argv)
@@ -1697,6 +1708,19 @@ def check_python():
 def main(argv):
     check_python()
     os.umask(0o077)
+    if argv[:1] == ["aggregate"]:
+        parser = argparse.ArgumentParser(prog="qualify:cameraagent-silo aggregate",
+                                         description="Combine retained evidence for one attested release.",
+                                         epilog="Use the same report.json format for independently measured cases. "
+                                                "Include the matching release source, native architecture, observations, "
+                                                "scenarios and references to the retained evidence.")
+        parser.add_argument("--output", required=True, help="fresh evidence directory under an owner-only parent")
+        parser.add_argument("reports", nargs="+", help="absolute paths to owner-only native release report.json files")
+        args = parser.parse_args(argv[1:])
+        output = canonical(args.output, exists=False)
+        private(output.parent)
+        aggregate_reports(output, [private(canonical(path), directory=False) for path in args.reports])
+        return 0
     args = arguments(argv)
     runner = Commands(args.max_seconds)
     fresh = args.phase != "verify"

@@ -60,6 +60,8 @@ SCENARIOS = ("clean-local", "clean-archive", "degraded-cold-boot", "concurrent-r
              "pressure-disabled", "pressure-unreachable", "pressure-full", "switchover",
              "silo-failure", "replacement-restore", "semantic-readiness", "power-loss",
              "compression-comparison", "same-route-tcp")
+POWER_LOSS_WINDOWS = ("admission", "staging", "object-write", "group-commit")
+RELEASE_IDENTITY_FIELDS = ("version", "commit", "imageIndexDigest", "checksumsSha256", "githubProvenance")
 SAFE_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 SAFE_KEY = re.compile(r"(?:p|m|j)/[A-Za-z0-9_./-]{1,400}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -258,20 +260,18 @@ def observation_rows(metrics, prefix=""):
             yield f"| {prefix}{name} | {value if value is not None else 'missing'} |"
 
 
-def report(output, mode, architecture, source, metrics, scenarios):
+def report_data(mode, architecture, source, metrics, scenarios):
     checks = {}
     for name, (direction, limit) in BUDGETS.items():
         value = metrics.get(name)
         meets = value is not None and (value <= limit if direction == "max" else value >= limit)
         checks[name] = {"value": value, "direction": direction, "limit": limit,
                         "status": "missing" if value is None else "pass" if meets else "fail"}
-    statuses = {name: scenarios.get(name, "missing") for name in SCENARIOS}
-    result = {
+    return {
         "format": FORMAT, "mode": mode, "architecture": architecture, "source": source,
-        "budgets": checks, "observations": metrics, "scenarios": statuses, "baseline": BASELINE,
-        "decision": "awaiting-product-owner-go-ahead" if
-        mode == "release" and set(statuses.values()) == {"pass"} and
-        all(item["status"] == "pass" for item in checks.values()) else "qualification-incomplete",
+        "budgets": checks, "observations": metrics,
+        "scenarios": {name: scenarios.get(name, "missing") for name in SCENARIOS}, "baseline": BASELINE,
+        "decision": "qualification-incomplete",
         "siteChecklist": {
             "nativeAmd64AndArm64Reports": "requires paired evidence",
             "centeredPipelineCases": "requires accepted integration-source evidence",
@@ -279,21 +279,99 @@ def report(output, mode, architecture, source, metrics, scenarios):
             "executeProductionWork": "operations",
         },
     }
+
+
+def report(output, mode, architecture, source, metrics, scenarios):
+    write_report(output, report_data(mode, architecture, source, metrics, scenarios))
+
+
+def combined_status(states):
+    observed = set(states) - {None, "missing"}
+    if observed - {"pass", "same-daemon-pass", "insufficient-overlap"}:
+        return "fail"
+    return next((state for state in ("pass", "same-daemon-pass", "insufficient-overlap") if state in observed), "missing")
+
+
+def aggregate_reports(output, paths):
+    """Combine exact-release reports, including supplemental measurements in the same format."""
+    runs, fingerprints = [], []
+    source = None
+    architectures = ("amd64", "arm64")
+    for path in paths:
+        data = path.read_bytes()
+        run = json.loads(data)
+        require(isinstance(run, dict) and run.get("format") == FORMAT and run.get("mode") == "release" and
+                run.get("architecture") in architectures and isinstance(run.get("source"), dict) and
+                isinstance(run.get("observations"), dict) and isinstance(run.get("scenarios"), dict) and
+                all(isinstance(status, str) for status in run["scenarios"].values()),
+                "aggregate inputs must be native release reports")
+        identity = {name: run["source"].get(name) for name in RELEASE_IDENTITY_FIELDS}
+        require(all(isinstance(value, str) and value for value in identity.values()) and
+                identity["githubProvenance"] == "verified" and re.fullmatch("[0-9a-f]{40}", identity["commit"]) and
+                HASH.fullmatch(identity["checksumsSha256"]) and
+                re.fullmatch("sha256:[0-9a-f]{64}", identity["imageIndexDigest"]),
+                "aggregate inputs must identify their attested release")
+        if source is None:
+            source = identity
+        require(source == identity, "aggregate reports identify different releases")
+        runs.append(run)
+        fingerprints.append({"architecture": run["architecture"], "sha256": hashlib.sha256(data).hexdigest()})
+    require(runs, "supply at least one native release report")
+
+    # Keep the least favorable observation so a passing run cannot hide a measured budget failure.
+    metrics = {}
+    for name, (direction, _) in BUDGETS.items():
+        values = [run["observations"].get(name) for run in runs if run["observations"].get(name) is not None]
+        require(all(type(value) is int or (type(value) is float and math.isfinite(value)) for value in values),
+                f"invalid budget observation for {name}")
+        if values:
+            metrics[name] = max(values) if direction == "max" else min(values)
+
+    scenarios = {name: combined_status(run["scenarios"].get(name) for run in runs) for name in SCENARIOS}
+    coverage = {
+        arch: {name: combined_status(run["scenarios"].get(name) for run in runs if run["architecture"] == arch)
+               for name in ("clean-local", "clean-archive")}
+        for arch in architectures
+    }
+    windows = {name: combined_status(run["scenarios"].get("power-loss") for run in runs
+                                     if run["observations"].get("recordedFaultWindow") == name)
+               for name in POWER_LOSS_WINDOWS}
+    coverage["power-loss"] = windows
+    if scenarios["power-loss"] != "fail":
+        scenarios["power-loss"] = "pass" if all(status == "pass" for status in windows.values()) else "missing"
+
+    result = report_data("aggregate", None, source, metrics, scenarios)
+    result.update(coverage=coverage, reports=fingerprints)
+    if (all(status == "pass" for status in scenarios.values()) and
+            all(status == "pass" for cases in coverage.values() for status in cases.values()) and
+            all(item["status"] == "pass" for item in result["budgets"].values())):
+        result["decision"] = "awaiting-product-owner-go-ahead"
+    output.mkdir()
+    write_report(output, result)
+
+
+def write_report(output, result):
     create_file(output / "report.json", json.dumps(result, indent=2, sort_keys=True) + "\n")
-    lines = ["# CameraAgent Silo qualification", "", f"Mode **{mode}**, native **{architecture}**.",
+    platform = f", native **{result['architecture']}**" if result["architecture"] else ""
+    lines = ["# CameraAgent Silo qualification", "", f"Mode **{result['mode']}**{platform}.",
              f"Result **{result['decision']}**.", "", "## Scenario results", "",
              "| Scenario | Result |", "| --- | --- |"]
-    lines.extend(f"| {name} | {state} |" for name, state in statuses.items())
+    lines.extend(f"| {name} | {state} |" for name, state in result["scenarios"].items())
+    if "coverage" in result:
+        lines += ["", "## Architecture and fault coverage", "", "| Required evidence | Result |", "| --- | --- |"]
+        lines.extend(observation_rows(result["coverage"]))
     lines += ["", "## Cutover budgets", "", "| Measurement | Observed | Target | Result |", "| --- | ---: | ---: | --- |"]
     lines.extend(f"| {name} | {item['value'] if item['value'] is not None else 'missing'} | "
                  f"{'≤' if item['direction'] == 'max' else '≥'} {item['limit']} | {item['status']} |"
-                 for name, item in checks.items())
+                 for name, item in result["budgets"].items())
     lines += ["", "## Measured observations", "", "| Measurement | Observed |", "| --- | ---: |"]
-    lines.extend(observation_rows(metrics))
+    lines.extend(observation_rows(result["observations"]))
     lines += ["", "## Epic baseline", "", "| Measurement | Recorded baseline |", "| --- | ---: |"]
     lines.extend(f"| {name} | {value if value is not None else 'unmeasured'} |" for name, value in sorted(BASELINE.items()))
-    lines += ["", "## Site decision", "", "- Pair the native amd64 and ARM64 reports for the same release.",
-              "- Link accepted centered-pipeline evidence and list open reconciliation cases.",
+    lines += ["", "## Site decision", ""]
+    if result["mode"] != "aggregate":
+        lines.append("- Use `qualify:cameraagent-silo aggregate --help` to combine native reports for the same release.")
+    lines += ["- Link accepted centered-pipeline evidence and list open reconciliation cases.",
               "- Obtain explicit site go-ahead from the product owner.",
               "- Operations executes the production work after site go-ahead.", ""]
     create_file(output / "report.md", "\n".join(lines))
