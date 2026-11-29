@@ -1,3 +1,9 @@
+using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
 [TestClass]
@@ -44,5 +50,67 @@ public sealed class SiloInfrastructureFixtureTests
 
         Assert.IsFalse(Directory.Exists(root));
         Assert.AreSame(provider, SiloInfrastructureFixture.ProductStore(root + Path.DirectorySeparatorChar));
+    }
+
+    [TestMethod]
+    public void BucketRegisterInstalledStorageDecouplesHostDiskWhileHonoringCustomCapacityProvider()
+    {
+        var parent = Directory.CreateTempSubdirectory("hvo-silo-capacity-");
+        try
+        {
+            var defaultRoot = Path.Combine(parent.FullName, "default");
+            var bucket = new SiloInfrastructureFixture.Bucket();
+            var defaultOverrides = new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["CameraAgent:RawIngressRoot"] = defaultRoot
+            };
+            bucket.Configure(defaultOverrides);
+            var defaultConfig = new ConfigurationBuilder().AddInMemoryCollection(defaultOverrides).Build();
+            var defaultServices = new ServiceCollection();
+            defaultServices.AddLogging();
+            defaultServices.AddCameraAgentInfrastructure(defaultConfig);
+            bucket.RegisterInstalledStorage(defaultServices);
+
+            using (var provider = defaultServices.BuildServiceProvider())
+            {
+                var storage = provider.GetRequiredService<SiloInstalledStorage>();
+                var observed = storage.DiskBudget.Observe();
+                Assert.IsNotNull(observed);
+                Assert.AreEqual(100 * SiloDiskBudget.GiB, observed.Value.TotalBytes);
+                Assert.AreEqual(80 * SiloDiskBudget.GiB, observed.Value.AvailableBytes);
+                using var reservation = storage.DiskBudget.TryReserve(SiloSpacePurpose.Capture, 4096);
+                Assert.IsNotNull(reservation);
+                Assert.IsNull(storage.DiskBudget.AdmissionRelease);
+            }
+
+            var pressuredRoot = Path.Combine(parent.FullName, "pressured");
+            var pressuredOverrides = new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["CameraAgent:RawIngressRoot"] = pressuredRoot
+            };
+            bucket.Configure(pressuredOverrides);
+            var pressuredConfig = new ConfigurationBuilder().AddInMemoryCollection(pressuredOverrides).Build();
+            var pressuredServices = new ServiceCollection();
+            pressuredServices.AddLogging();
+            pressuredServices.AddCameraAgentInfrastructure(pressuredConfig);
+            pressuredServices.AddSingleton<IStorageCapacityProvider>(new TightCapacityProvider());
+            bucket.RegisterInstalledStorage(pressuredServices);
+
+            using (var provider = pressuredServices.BuildServiceProvider())
+            {
+                var storage = provider.GetRequiredService<SiloInstalledStorage>();
+                Assert.IsNull(storage.DiskBudget.TryReserve(SiloSpacePurpose.Capture, 4096));
+                Assert.IsNotNull(storage.DiskBudget.AdmissionRelease);
+            }
+        }
+        finally
+        {
+            parent.Delete(recursive: true);
+        }
+    }
+
+    private sealed class TightCapacityProvider : IStorageCapacityProvider
+    {
+        public StorageCapacity GetCapacity(string storageRoot) => new(100 * SiloDiskBudget.GiB, 5 * SiloDiskBudget.GiB);
     }
 }

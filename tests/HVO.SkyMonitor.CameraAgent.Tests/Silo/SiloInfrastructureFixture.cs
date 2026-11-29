@@ -96,7 +96,7 @@ internal static class SiloInfrastructureFixture
             var storage = new SiloInstalledStorage(installed, options, clock, provider.GetService<ISiloFaults>(),
                 provider.GetService<Func<ISiloObjectStore, ISiloObjectStore>>(),
                 new SiloInstalledStore(installed, bucket.Store, _ => ValueTask.FromResult(true)), payloadSpool: null,
-                capacity: new InMemoryStoreCapacity());
+                capacity: ResolveInMemoryCapacity(provider));
             try
             {
                 storage.VerifyReadinessAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
@@ -112,6 +112,13 @@ internal static class SiloInfrastructureFixture
     }
 
     // The in-memory store's capacity must not depend on the mount hosting its temporary journal and spool.
+    internal static IStorageCapacityProvider InMemoryCapacity { get; } = new InMemoryStoreCapacity();
+
+    internal static IStorageCapacityProvider ResolveInMemoryCapacity(IServiceProvider provider) =>
+        provider.GetService<IStorageCapacityProvider>() is { } registered and not FileSystemStorageCapacityProvider
+            ? registered
+            : InMemoryCapacity;
+
     private sealed class InMemoryStoreCapacity : IStorageCapacityProvider
     {
         public StorageCapacity GetCapacity(string path) => new(100 * SiloDiskBudget.GiB, 80 * SiloDiskBudget.GiB);
@@ -365,7 +372,7 @@ internal static class SiloInfrastructureFixture
             foreach (var setting in Configuration) overrides[setting.Key] = setting.Value;
         }
 
-        internal void RegisterInstalledStorage(IServiceCollection services)
+        internal void RegisterInstalledStorage(IServiceCollection services, IStorageCapacityProvider? capacity = null)
         {
             services.AddSingleton(Store);
             services.AddSingleton(provider =>
@@ -375,7 +382,8 @@ internal static class SiloInfrastructureFixture
                     installed, provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(),
                     provider.GetRequiredService<TimeProvider>(), provider.GetService<ISiloFaults>(),
                     provider.GetService<Func<ISiloObjectStore, ISiloObjectStore>>(),
-                    new SiloInstalledStore(installed, Store, _ => ValueTask.FromResult(true)), payloadSpool: null);
+                    new SiloInstalledStore(installed, Store, _ => ValueTask.FromResult(true)), payloadSpool: null,
+                    capacity: capacity ?? ResolveInMemoryCapacity(provider));
             });
         }
 

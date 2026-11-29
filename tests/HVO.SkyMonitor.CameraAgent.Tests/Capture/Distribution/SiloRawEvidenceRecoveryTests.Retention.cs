@@ -56,7 +56,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         var removal = new SiloRetentionTests.TestRemoval(testStore);
         using var installed = new SiloInstalledStore(settings, removal, _ => ValueTask.FromResult(true));
         var payloads = new SiloTestPayloads();
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, null, null, installed, payloads);
+        using var storage = CreateRecoveryStorage(settings, fixture, installed, payloadSpool: payloads);
         await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
         await new SqliteRawCaptureJournal(Path.Combine(fixture.Root, "journal", "raw-ingress.db"), 1)
             .InitializeAsync(token).ConfigureAwait(false);
@@ -149,7 +149,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         using var originalLifetime = original;
         var removal = new SiloRetentionTests.TestRemoval(testStore);
         using var installed = new SiloInstalledStore(settings, removal, _ => ValueTask.FromResult(true));
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, null, null, installed, null);
+        using var storage = CreateRecoveryStorage(settings, fixture, installed);
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -262,7 +262,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         using var originalLifetime = original;
         var removal = new SiloRetentionTests.TestRemoval(testStore);
         using var installed = new SiloInstalledStore(settings, removal, _ => ValueTask.FromResult(true));
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, null, null, installed, null);
+        using var storage = CreateRecoveryStorage(settings, fixture, installed);
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -350,7 +350,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         var exact = new SiloExactLocator(settings.Binding.StoreId, settings.Binding.Bucket, "one-key", "one-version");
         using var installed = new SiloInstalledStore(settings, new SiloRetentionTests.TestRemoval(testStore), _ => ValueTask.FromResult(true),
             locator => locator == exact ? 4096 : null);
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, null, null, installed, null);
+        using var storage = CreateRecoveryStorage(settings, fixture, installed);
         var headroom = storage.DiskBudget.ObserveReclamation();
         Assert.IsNotNull(headroom?.StateCapacity);
         Assert.IsGreaterThanOrEqualTo(8192L, headroom!.Value.TrashBytes!.Value);

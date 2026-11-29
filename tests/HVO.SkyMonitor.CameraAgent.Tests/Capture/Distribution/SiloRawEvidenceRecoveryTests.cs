@@ -33,8 +33,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         var token = CancellationToken.None;
         var (settings, store) = await CreateRecoverySiloAsync().ConfigureAwait(false);
         var faults = new SiloTestFaults();
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, faults, decorateReadStore: null,
-            store, new SiloTestPayloads());
+        using var storage = CreateRecoveryStorage(settings, fixture, store, faults, new SiloTestPayloads());
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -150,8 +149,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         });
         var token = CancellationToken.None;
         var (settings, store) = await CreateRecoverySiloAsync().ConfigureAwait(false);
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, new SiloTestFaults(),
-            decorateReadStore: null, store, new SiloTestPayloads());
+        using var storage = CreateRecoveryStorage(settings, fixture, store, new SiloTestFaults(), new SiloTestPayloads());
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -197,8 +195,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         var token = CancellationToken.None;
         var (settings, store) = await CreateRecoverySiloAsync().ConfigureAwait(false);
         var faults = new SiloTestFaults();
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, faults,
-            decorateReadStore: null, store, new SiloTestPayloads());
+        using var storage = CreateRecoveryStorage(settings, fixture, store, faults, new SiloTestPayloads());
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -304,8 +301,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         var token = CancellationToken.None;
         var (settings, store, _) = await CreateRecoverySiloWithStoreAsync().ConfigureAwait(false);
         var faults = new SiloTestFaults();
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, faults,
-            decorateReadStore: null, store, new SiloTestPayloads());
+        using var storage = CreateRecoveryStorage(settings, fixture, store, faults, new SiloTestPayloads());
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -360,8 +356,8 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         using var fixture = CreateFixture(new());
         var token = CancellationToken.None;
         var (settings, installedStore, testStore) = await CreateRecoverySiloWithStoreAsync().ConfigureAwait(false);
-        using var storage = new SiloInstalledStorage(settings, fixture.Options, fixture.Time, new SiloTestFaults(),
-            decorateReadStore: null, installedStore, new SiloTestPayloads());
+        using var storage = CreateRecoveryStorage(settings, fixture, installedStore, new SiloTestFaults(),
+            new SiloTestPayloads());
         var artifacts = new SiloArtifactStorage(storage, fixture.Time);
         var state = new RawIngressState(fixture.Time);
         using var telemetry = new RawIngressTelemetry(state);
@@ -409,6 +405,83 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         Assert.AreEqual(CaptureLaneHandlerOutcome.TerminalFailure, result.Outcome);
         Assert.AreEqual("evidence-unavailable", result.Reason);
         Assert.IsTrue(result.PublishedSiloEvidenceFailed);
+    }
+
+    [TestMethod]
+    public async Task RecoverySiloHarnessDecouplesHostDiskCapacityWhileHonoringExplicitLowHeadroomProbe()
+    {
+        var token = CancellationToken.None;
+        var lowHeadroom = new StaticCapacityProvider(100 * SiloDiskBudget.GiB, 5 * SiloDiskBudget.GiB);
+
+        using (var pressuredFixture = CreateFixture(new()))
+        {
+            var (settings, store) = await CreateRecoverySiloAsync().ConfigureAwait(false);
+            using var storage = CreateRecoveryStorage(settings, pressuredFixture, store, payloadSpool: new SiloTestPayloads(),
+                capacity: lowHeadroom);
+            var artifacts = new SiloArtifactStorage(storage, pressuredFixture.Time);
+            var state = new RawIngressState(pressuredFixture.Time);
+            using var telemetry = new RawIngressTelemetry(state);
+            using var ingress = new RawCaptureIngress(pressuredFixture.Options, new FixedCapacityProvider(), state,
+                pressuredFixture.Time, telemetry, NullLogger<RawCaptureIngress>.Instance, new NullRawIngressFaultInjector(),
+                pressuredFixture.Policy, laneState: pressuredFixture.LaneState, silo: storage, siloSettings: settings,
+                siloArtifacts: artifacts);
+            await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+
+            var failure = await Assert.ThrowsExactlyAsync<CaptureLaneBackpressureException>(() =>
+                ingress.AcceptAsync(pressuredFixture.Configuration, pressuredFixture.CreateSubmission(0), token).AsTask())
+                .ConfigureAwait(false);
+            StringAssert.Contains(failure.Message, "Silo physical headroom cannot admit another capture.", StringComparison.Ordinal);
+            Assert.IsNotNull(storage.DiskBudget.AdmissionRelease);
+        }
+
+        using var decoupledFixture = CreateFixture(new());
+        var (defaultSettings, defaultStore) = await CreateRecoverySiloAsync().ConfigureAwait(false);
+        using var defaultStorage = CreateRecoveryStorage(defaultSettings, decoupledFixture, defaultStore,
+            payloadSpool: new SiloTestPayloads());
+        var observed = defaultStorage.DiskBudget.Observe();
+        Assert.IsNotNull(observed);
+        Assert.AreEqual(100 * SiloDiskBudget.GiB, observed.Value.TotalBytes);
+        Assert.AreEqual(80 * SiloDiskBudget.GiB, observed.Value.AvailableBytes);
+        Assert.IsNull(defaultStorage.DiskBudget.AdmissionRelease);
+
+        var defaultArtifacts = new SiloArtifactStorage(defaultStorage, decoupledFixture.Time);
+        var defaultState = new RawIngressState(decoupledFixture.Time);
+        using var defaultTelemetry = new RawIngressTelemetry(defaultState);
+        using var defaultIngress = new RawCaptureIngress(decoupledFixture.Options, new FixedCapacityProvider(), defaultState,
+            decoupledFixture.Time, defaultTelemetry, NullLogger<RawCaptureIngress>.Instance, new NullRawIngressFaultInjector(),
+            decoupledFixture.Policy, laneState: decoupledFixture.LaneState, silo: defaultStorage, siloSettings: defaultSettings,
+            siloArtifacts: defaultArtifacts);
+        using var controls = new CaptureControlTelemetry();
+        using var coordinator = new CaptureAdmissionCoordinator(defaultIngress, decoupledFixture.Options,
+            decoupledFixture.Time, controls);
+        await defaultStorage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        await coordinator.InitializeAsync(token).ConfigureAwait(false);
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using (var lease = await coordinator.EnterAsync(deadline.Token).ConfigureAwait(false))
+        {
+            var capture = await defaultIngress.AcceptAsync(decoupledFixture.Configuration, decoupledFixture.CreateSubmission(0),
+                deadline.Token).ConfigureAwait(false);
+            Assert.IsNotNull(capture);
+            lease.MarkPublished();
+        }
+        Assert.IsNull((await defaultIngress.PublishSiloAdmissionsAsync(16, deadline.Token).ConfigureAwait(false)).Status);
+        Assert.IsNull(defaultStorage.DiskBudget.AdmissionRelease);
+    }
+
+    private static SiloInstalledStorage CreateRecoveryStorage(
+        SiloInstalledSettings settings,
+        Fixture fixture,
+        SiloInstalledStore store,
+        ISiloFaults? faults = null,
+        ISiloPayloadSpool? payloadSpool = null,
+        IStorageCapacityProvider? capacity = null) =>
+        new(settings, fixture.Options, fixture.Time, faults, decorateReadStore: null, store, payloadSpool,
+            capacity: capacity ?? SiloInfrastructureFixture.InMemoryCapacity);
+
+    private sealed class StaticCapacityProvider(long totalBytes, long availableBytes) : IStorageCapacityProvider
+    {
+        public StorageCapacity GetCapacity(string storageRoot) => new(totalBytes, availableBytes);
     }
 
     private static TransientDetectionOptions RequiredTransient() => new() { Mode = TransientOperatingMode.Edge, Required = true };
