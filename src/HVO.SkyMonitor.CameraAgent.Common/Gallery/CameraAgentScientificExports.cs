@@ -171,6 +171,8 @@ internal sealed partial class CameraAgentScientificExports(
                     {
                         if (!HasSpoolHeadroom(0, source.ByteLength, _pendingSpoolBytes - reservedBytes))
                             return Busy();
+                        _pendingSpoolBytes -= reservedBytes;
+                        reservedBytes = 0;
                     }
 
                     if (receipt.ByteLength <= MaximumCachedBytes)

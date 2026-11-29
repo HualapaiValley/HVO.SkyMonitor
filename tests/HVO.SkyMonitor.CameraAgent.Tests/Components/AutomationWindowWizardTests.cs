@@ -135,6 +135,44 @@ public sealed class AutomationWindowWizardTests
     }
 
     [TestMethod]
+    public async Task RunHistory_OmitsRetryForFailedSourceWindowOnDisabledDefinition()
+    {
+        using var fixture = new AutomationWizardFixture();
+        var token = CancellationToken.None;
+        var request = AutomationWizardFixture.Request();
+        var saved = await fixture.Service.SaveAsync(request, token);
+        Assert.IsTrue(saved.IsSuccess);
+        var occurrence = saved.Value!.State.Definitions.Single().NextOccurrence!;
+        fixture.Clock.Advance(occurrence.ScheduledForUtc - fixture.Clock.GetUtcNow());
+        Assert.IsTrue(await fixture.Store.TryBeginOccurrenceAsync(occurrence, token));
+        await fixture.Store.CompleteRunAsync(occurrence.RunKey, LocalAutomationRunOutcome.Failed, "Fixture failure", token);
+        var enabled = await fixture.Store.GetStateAsync(token);
+        Assert.AreEqual(occurrence.RunKey, enabled.RetryableSourceWindowRunKeys.Single());
+
+        var disabled = await fixture.Service.SaveAsync(request with
+        {
+            Enabled = false,
+            ExpectedVersion = 1,
+            IdempotencyKey = "disable-after-failure"
+        }, token);
+        Assert.AreEqual(LocalAutomationCommandStatus.Applied, disabled.Value!.Status);
+        var state = await fixture.Store.GetStateAsync(token);
+        Assert.IsFalse(state.Definitions.Single().Definition.Enabled);
+        Assert.AreEqual(occurrence.RunKey, state.Runs.Single().RunKey);
+        Assert.IsEmpty(state.RetryableSourceWindowRunKeys);
+
+        using var context = new BunitContext();
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.Services.AddSingleton<ICameraAgentAutomationUiService>(fixture.Service);
+        context.Services.AddSingleton<ICameraAgentScheduleUiService>(new SchedulePageTests.ScheduleUiService(SchedulePageTests.State()));
+        var cut = context.Render<AutomationsPage>();
+        cut.WaitForElement("#automation-definition-daily");
+        await cut.FindAll(".automation-tabs button")[2].ClickAsync(new());
+        Assert.HasCount(1, cut.FindAll(".automation-run-table tbody tr"));
+        Assert.IsEmpty(cut.FindAll(".automation-run-control"));
+    }
+
+    [TestMethod]
     public void Wizard_FailedPreviewStaysInEditorAndPolicyChangeGetsANewCommandKey()
     {
         using var context = Context(out var service);

@@ -472,6 +472,75 @@ public sealed partial class DurableCaptureProcessingTests
 
     [TestMethod]
     [TestCategory("Unit")]
+    [DataRow("success")]
+    [DataRow("close-failure")]
+    [DataRow("cancellation")]
+    public async Task ScientificExportReleasesFlushedReservationBeforeSourceClose(string outcome)
+    {
+        var root = CreateTestRoot();
+        try
+        {
+            var descriptor = ScientificExportTestDescriptor();
+            var required = 64L * 1024 * 1024 + descriptor.Layout.ByteLength + SmallScientificSpoolReservation;
+            var available = required + 8192;
+            var capacity = new Mock<IStorageCapacityProvider>();
+            capacity.Setup(provider => provider.GetCapacity(root)).Returns(() => new StorageCapacity(long.MaxValue, available));
+            var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancellation = new CancellationTokenSource();
+            var opens = 0;
+            using var exports = CreateScientificExports(root, descriptor, () => Interlocked.Increment(ref opens) == 1
+                ? new PausedScientificExportCloseStream(closing, resume.Task, () =>
+                {
+                    if (outcome == "close-failure")
+                        throw new IOException("Injected source close failure.");
+                    if (outcome == "cancellation")
+                        cancellation.Cancel();
+                })
+                : new MemoryStream(new byte[4]), capacityProvider: capacity.Object);
+            var first = exports.PrepareAsync(descriptor.Capture.CaptureId, descriptor.Artifact.ArtifactId,
+                ScientificExportFormat.Fits, cancellation.Token).AsTask();
+            try
+            {
+                await closing.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                // The free-space reading already accounts for the first export's flushed spool.
+                available = required;
+                var second = await PrepareScientificExportAsync(exports, descriptor).ConfigureAwait(false);
+                Assert.IsNotNull(second.Download, second.ReasonCode);
+                await second.Download.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                resume.SetResult();
+                if (outcome == "cancellation")
+                    await Assert.ThrowsAsync<OperationCanceledException>(() => first).ConfigureAwait(false);
+                else
+                {
+                    var completed = await first.ConfigureAwait(false);
+                    if (completed.Download is { } download)
+                        await download.DisposeAsync().ConfigureAwait(false);
+                    Assert.AreEqual(outcome == "close-failure" ? "scientific-export.io-unavailable" : null, completed.ReasonCode);
+                    Assert.AreEqual(outcome == "success", completed.Download is not null);
+                }
+            }
+
+            // A double subtraction would admit this export even though a full reservation no longer fits.
+            available = required - 1;
+            var rejected = await PrepareScientificExportAsync(exports, descriptor).ConfigureAwait(false);
+            if (rejected.Download is { } unexpected)
+                await unexpected.DisposeAsync().ConfigureAwait(false);
+            Assert.AreEqual("scientific-export.capacity", rejected.ReasonCode);
+
+            available = required;
+            var recovered = await PrepareScientificExportAsync(exports, descriptor).ConfigureAwait(false);
+            Assert.IsNotNull(recovered.Download, recovered.ReasonCode);
+            await recovered.Download.DisposeAsync().ConfigureAwait(false);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
     [DataRow(false)]
     [DataRow(true)]
     public async Task ScientificExportReleasesReservationAfterEncodeFailure(bool cancel)
@@ -729,6 +798,18 @@ public sealed partial class DurableCaptureProcessingTests
             writing.TrySetResult();
             await resume.WaitAsync(cancellationToken).ConfigureAwait(false);
             return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class PausedScientificExportCloseStream(TaskCompletionSource closing, Task resume, Action complete)
+        : MemoryStream(new byte[4])
+    {
+        public override async ValueTask DisposeAsync()
+        {
+            closing.SetResult();
+            await resume.ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+            complete();
         }
     }
 }

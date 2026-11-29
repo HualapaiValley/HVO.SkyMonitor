@@ -439,6 +439,91 @@ public sealed class SiloArchiveWorkTests
     }
 
     [TestMethod]
+    public async Task CopyExpiryWhileReplacementWaitsForThePrefixTriggersAnotherReceipt()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (settings, store) = LocalStore();
+        InstallBinding(settings, store);
+        using var source = OpenLocal(settings, store, Path.Combine(silo.RootPath, "installed"), silo.Clock, silo.Payloads);
+        await source.VerifyReadinessAsync(token).ConfigureAwait(false);
+        var fixture = await SiloArchiveFixture.StartAsync(source.Binding.BindingId, token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        fixture.Settings["ReadScratchRoot"] = silo.RootPath;
+        var publication = await PublishInstalledAsync(source, store, fixture, SiloDrafts.Capture(silo.Payloads, 1, rawRequired: false),
+            token, replicateMembers: false).ConfigureAwait(false);
+        var raw = publication.Members.Single(member => !member.Required);
+        var preview = publication.Members.Single(member => member.Required);
+        fixture.Replicate(store, preview.Locator);
+        using var services = new ServiceCollection().AddSingleton(source).BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, silo.Clock, NullLogger<SiloArchiveWorker>.Instance);
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        silo.Clock.Advance(TimeSpan.FromSeconds(2));
+        var original = (await worker.RunCycleAsync(token).ConfigureAwait(false)).VerifiedCutoff;
+        Assert.IsNotNull(original);
+
+        fixture.Replicate(store, raw.Locator);
+        silo.Clock.Advance(TimeSpan.FromDays(1));
+        var waiting = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(original.ReceiptSha256, waiting.VerifiedCutoff?.ReceiptSha256);
+        var head = await source.State.ReadHeadAsync(token).ConfigureAwait(false);
+        var replacement = await source.State.ReadCommittedSegmentAsync(new(head.Generation, head.Sequence), token).ConfigureAwait(false);
+        Assert.IsNotNull(replacement);
+        Assert.AreNotEqual(original.ReceiptSha256, replacement.Sha256);
+        var replacementRecords = SiloJson.ReadSegment(store.Read(SiloObjectNamespace.SegmentKey(replacement.Position), replacement.VersionId),
+            "replacement receipt").Records;
+        Assert.IsTrue(replacementRecords.OfType<SiloCopyRecord>().Any(copy => copy.Identity.Id == raw.ArtifactId));
+
+        // The copy changes before the worker has verified the prefix through the replacement.
+        fixture.WriteExpiry(raw.Locator, silo.Clock.GetUtcNow());
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        var replacementReceipt = original with
+        {
+            ReceiptGeneration = replacement.Position.Generation,
+            ReceiptSequence = replacement.Position.Sequence,
+            ReceiptSha256 = replacement.Sha256,
+            ReceiptVersionId = replacement.VersionId
+        };
+        using (var refused = await worker.ReadAsync(new(replacementReceipt, raw.ArtifactId, raw.ArtifactRevision), token).ConfigureAwait(false))
+            Assert.AreEqual("policy-expired", refused.State, "The expiry authority fences reads even while the bytes remain present.");
+        fixture.Delete(raw.Locator);
+        silo.Clock.Advance(TimeSpan.FromSeconds(2));
+        var prefixAdvanced = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(original.ReceiptSha256, prefixAdvanced.VerifiedCutoff?.ReceiptSha256);
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(4));
+        var adopted = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.IsNull(adopted.VerifiedCutoff);
+        var stale = await worker.FindAsync(publication.GroupId, publication.RevisionId, token).ConfigureAwait(false);
+        Assert.AreEqual("archive-receipt-refresh-pending", stale?.Reason);
+        Assert.AreEqual(replacement.Sha256, stale?.Receipt?.ReceiptSha256);
+        Assert.AreEqual(head, await source.State.ReadHeadAsync(token).ConfigureAwait(false));
+
+        silo.Clock.Advance(TimeSpan.FromSeconds(8));
+        await worker.RunCycleAsync(token).ConfigureAwait(false);
+        var refreshedHead = await source.State.ReadHeadAsync(token).ConfigureAwait(false);
+        Assert.IsGreaterThan(head.Sequence, refreshedHead.Sequence);
+        await ReplicateJournalAsync(source, store, fixture, token).ConfigureAwait(false);
+        silo.Clock.Advance(TimeSpan.FromSeconds(2));
+        await worker.RunCycleAsync(token).ConfigureAwait(false); // Advance the prefix ahead of the next work retry.
+        silo.Clock.Advance(TimeSpan.FromSeconds(14));
+        var settled = await worker.RunCycleAsync(token).ConfigureAwait(false);
+        Assert.AreEqual("reachable", settled.State, settled.Reason);
+        Assert.AreEqual(0L, settled.BacklogCount);
+        var refreshed = settled.VerifiedCutoff;
+        Assert.IsNotNull(refreshed);
+        Assert.AreNotEqual(replacement.Sha256, refreshed.ReceiptSha256);
+        var records = SiloJson.ReadSegment(store.Read(
+            SiloObjectNamespace.SegmentKey(new(refreshed.ReceiptGeneration, refreshed.ReceiptSequence)), refreshed.ReceiptVersionId),
+            "refreshed receipt").Records;
+        Assert.AreEqual(new SiloArchiveMemberAvailability(raw.ArtifactId, raw.ArtifactRevision, "policy-expired"),
+            ((SiloArchiveReceiptRecord)records[0]).UnverifiedMembers?.Single());
+        CollectionAssert.AreEquivalent(new[] { publication.Manifest.Sha256, preview.Sha256 },
+            records.OfType<SiloCopyRecord>().Select(copy => copy.Identity.Sha256).ToArray());
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task OpeningArchiveIndexRefusesAndPreservesForeignOrNewerWal(bool newer)
