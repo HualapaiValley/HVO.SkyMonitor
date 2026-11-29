@@ -99,7 +99,7 @@ public sealed partial class SiloStockStoreTests
         var sourceReadFault = new ExactReadFault();
         using var source = new SiloInstalledStorage(SiloInstalledSettings.Read(configuration.GetSection("CameraAgent:Silo")),
             Options.Create(new CameraAgentHostOptions { RawIngressRoot = root.Path }), TimeProvider.System,
-            decorateReadStore: store => new FaultingReadStore(store, sourceReadFault));
+            decorateReadStore: store => new FaultingReadStore(store, sourceReadFault), configuration: configuration);
         await source.VerifyReadinessAsync(token).ConfigureAwait(false);
         using var recoveryRoot = SiloStateRoot.Acquire(Path.Combine(root.Path, "recovery-checkpoint"));
         using (var liveDb = OpenArchiveCheckpoint(Path.Combine(source.PhysicalState.Path, SiloStateRoot.PublicationDatabaseFileName)))
@@ -235,6 +235,7 @@ public sealed partial class SiloStockStoreTests
         lifecycle.WebHost.UseTestServer();
         lifecycle.Configuration["LifecycleControl:Token"] = settings["LifecycleControl:Token"];
         lifecycle.Services.AddSingleton<ICameraAgentSiloVerification>(source);
+        lifecycle.Services.AddSingleton<ICameraAgentSiloRestore>(source.Restore);
         lifecycle.Services.AddSingleton<CaptureAdmissionCoordinator>(_ => null!);
         lifecycle.Services.AddSingleton<CameraAgentOperationsSummaryProvider>(_ => null!);
         lifecycle.Services.AddSingleton<DeploymentContinuityReader>(_ => null!);
@@ -250,16 +251,19 @@ public sealed partial class SiloStockStoreTests
 
         sourceReadFault.Set(raw.Member.Locator, ReadFault.Damaged);
         await AssertLocalHistoryAsync(verifier, HttpStatusCode.Conflict, token).ConfigureAwait(false);
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            artifacts.OpenMemberAsync(Guid.Parse(member.Id), member.Revision, member.Length, member.Sha256, token).AsTask()).ConfigureAwait(false);
+        using (var fallback = await artifacts.OpenMemberAsync(Guid.Parse(member.Id), member.Revision, member.Length, member.Sha256, token)
+                   .ConfigureAwait(false))
+        {
+            Assert.IsNotNull(fallback);
+            Assert.AreEqual(member.Sha256, Convert.ToHexStringLower(await SHA256.HashDataAsync(fallback, token).ConfigureAwait(false)));
+        }
         sourceReadFault.Clear();
 
         await AssertReplicaPermissionsAsync(replica, reader, archiveBucket, raw.Member.Locator, token).ConfigureAwait(false);
         await AssertReplicationDeleteIsolatedAsync(sourceAdmin, archiveAdmin, binding.Bucket, archiveBucket, raw.Member.Locator, token)
             .ConfigureAwait(false);
         await AssertLocalHistoryAsync(verifier, HttpStatusCode.Gone, token).ConfigureAwait(false);
-        await Assert.ThrowsExactlyAsync<FileNotFoundException>(() =>
-            artifacts.OpenMemberAsync(Guid.Parse(member.Id), member.Revision, member.Length, member.Sha256, token).AsTask()).ConfigureAwait(false);
+        await AssertStockArchiveRestoreAsync(verifier, member, rawBytes, token).ConfigureAwait(false);
         await lab.SetupAsync("disable", token).ConfigureAwait(false);
         await lab.SetupAsync("disable", token).ConfigureAwait(false);
         await lab.SetupAsync("verify-disabled", token).ConfigureAwait(false);
@@ -356,6 +360,32 @@ public sealed partial class SiloStockStoreTests
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
         connection.Open();
         return connection;
+    }
+
+    private static async Task AssertStockArchiveRestoreAsync(HttpClient client, SiloObjectIdentity member, byte[] expected,
+        CancellationToken token)
+    {
+        const string path = "/api/internal/deployment/lifecycle/silo/restore";
+        var request = new CameraAgentSiloRestoreRequest(new(ArtifactId: Guid.Parse(member.Id)));
+        using var planResponse = await client.PostAsJsonAsync(new Uri(path + "/plan", UriKind.Relative), request, token).ConfigureAwait(false);
+        planResponse.EnsureSuccessStatusCode();
+        var plan = (await planResponse.Content.ReadFromJsonAsync<CameraAgentSiloRestorePlan>(token).ConfigureAwait(false))!;
+        var archived = plan.Objects.Single(static item => item.Inputs[0].Kind == "member");
+        Assert.AreEqual("transfer-ready", archived.State);
+        Assert.AreEqual("archive", archived.Version?.Tier);
+        Assert.AreEqual(member.Length, archived.Bytes);
+        var batch = new CameraAgentSiloRestoreBatch(request with { Cursor = plan.Page }, plan.SelectionSha256, plan.AvailabilitySha256);
+        using var batchResponse = await client.PostAsJsonAsync(new Uri(path + "/batch", UriKind.Relative), batch, token).ConfigureAwait(false);
+        batchResponse.EnsureSuccessStatusCode();
+        var verified = (await batchResponse.Content.ReadFromJsonAsync<CameraAgentSiloRestoreResult>(token).ConfigureAwait(false))!;
+        Assert.AreEqual("complete", verified.State);
+        Assert.IsTrue(verified.Objects.Single(static item => item.Inputs[0].Kind == "member").Reused);
+
+        var download = new CameraAgentSiloRestoreFile(archived.Inputs.Single(), archived.Bytes!.Value);
+        using var response = await client.PostAsJsonAsync(new Uri(path + "/file", UriKind.Relative), download, token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        Assert.AreEqual(member.Sha256, response.Headers.GetValues("X-HVO-Content-Sha256").Single());
+        CollectionAssert.AreEqual(expected, await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false));
     }
 
     private static (string Access, string Secret) ArchiveKeys() => (RandomHex(12), RandomHex(24));

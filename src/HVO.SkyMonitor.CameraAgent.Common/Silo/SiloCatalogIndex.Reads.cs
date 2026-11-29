@@ -54,7 +54,8 @@ internal sealed record SiloLiveInterval(
     long? EndedOrder, DateTimeOffset? EndedUtc);
 
 internal sealed record SiloLocatorStatus(
-    SiloExactLocator Locator, string Source, bool Eligible, string? IneligibleReason, string CopyState, string? ProbeStatus, string? ProbeDetail);
+    SiloExactLocator Locator, string Source, bool Eligible, string? IneligibleReason, string CopyState, string? ProbeStatus,
+    string? ProbeDetail, string? Retrieval);
 
 internal sealed record SiloRoleStatus(
     SiloRoleKey Role, string Sha256, long Length, string Disposition, string? Journaled, SiloExactLocator? AvailableAt,
@@ -328,11 +329,18 @@ internal sealed partial class SiloCatalogIndex
     public async ValueTask<SiloRoleStatus?> ReadRoleAsync(SiloRoleKey role, CancellationToken cancellationToken)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginReadSnapshot(connection);
+        return await ReadRoleAsync(connection, transaction, role, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<SiloRoleStatus?> ReadRoleAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SiloRoleKey role, CancellationToken cancellationToken)
+    {
         string sha, disposition;
         string? journaled;
         long length;
         SiloExactLocator? available;
-        using (var command = CreateCommand(connection, null, """
+        using (var command = CreateCommand(connection, transaction, """
             SELECT sha256, length, disposition, journaled, available_store, available_bucket, available_key, available_version
             FROM roles WHERE kind = $kind AND id = $id AND revision = $revision;
             """, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)))
@@ -348,8 +356,8 @@ internal sealed partial class SiloCatalogIndex
                 : null;
         }
         var locators = new List<SiloLocatorStatus>();
-        using (var command = CreateCommand(connection, null, """
-            SELECT store_id, bucket, key, version_id, source, eligible, ineligible_reason, copy_state, probe_status, probe_detail
+        using (var command = CreateCommand(connection, transaction, """
+            SELECT store_id, bucket, key, version_id, source, eligible, ineligible_reason, copy_state, probe_status, probe_detail, retrieval
             FROM locators WHERE kind = $kind AND id = $id AND revision = $revision
             ORDER BY generation, sequence, record_index, store_id, key, version_id;
             """, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)))
@@ -359,7 +367,7 @@ internal sealed partial class SiloCatalogIndex
             {
                 locators.Add(new(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)),
                     reader.GetString(4), reader.GetInt64(5) == 1, NullableString(reader, 6), reader.GetString(7),
-                    NullableString(reader, 8), NullableString(reader, 9)));
+                    NullableString(reader, 8), NullableString(reader, 9), NullableString(reader, 10)));
             }
         }
         return new(role, sha, length, disposition, journaled, available, locators);

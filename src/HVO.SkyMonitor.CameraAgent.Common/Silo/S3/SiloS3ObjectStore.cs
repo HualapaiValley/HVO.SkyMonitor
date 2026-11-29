@@ -13,7 +13,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 /// cannot leave any multipart upload to abort. The publication layer independently reads back and hashes the version.
 /// </summary>
 internal sealed class SiloS3ObjectStore(
-    IAmazonS3 client, SiloStoreDescriptor descriptor, TimeSpan requestTimeout) : ISiloObjectStore, ISiloVersionRemoval
+    IAmazonS3 client, SiloStoreDescriptor descriptor, TimeSpan requestTimeout) : ISiloObjectStore, ISiloVersionRemoval, ISiloVersionMetadata
 {
     public const long MaximumPutBytes = 5L * 1024 * 1024 * 1024;
     private const int PageSize = 32;
@@ -161,6 +161,32 @@ internal sealed class SiloS3ObjectStore(
             }
         }, cancellationToken, writeMayHaveLanded: true).ConfigureAwait(false);
     }
+
+    public async ValueTask<long?> ReadVersionLengthAsync(string key, string versionId, CancellationToken cancellationToken) =>
+        await SendAsync<long?>("locate exact version", async token =>
+        {
+            try
+            {
+                var metadata = await client.GetObjectMetadataAsync(new GetObjectMetadataRequest
+                {
+                    BucketName = Descriptor.Bucket,
+                    Key = key,
+                    VersionId = versionId
+                }, token).ConfigureAwait(false);
+                if (metadata.VersionId != versionId || metadata.ContentLength < 0)
+                    throw Unavailable("locate exact version", writeMayHaveLanded: false);
+                return metadata.ContentLength;
+            }
+            catch (AmazonS3Exception exception) when (exception.StatusCode == HttpStatusCode.NotFound &&
+                exception.ErrorCode != "NoSuchBucket")
+            {
+                var bucket = await client.GetBucketVersioningAsync(new GetBucketVersioningRequest { BucketName = Descriptor.Bucket },
+                    token).ConfigureAwait(false);
+                if (bucket.VersioningConfig?.Status != VersionStatus.Enabled)
+                    throw Unavailable("locate exact version", writeMayHaveLanded: false);
+                return null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
     public async ValueTask<string?> LocateCurrentVersionAsync(string key, CancellationToken cancellationToken) =>
         await SendAsync("locate current version", async token =>

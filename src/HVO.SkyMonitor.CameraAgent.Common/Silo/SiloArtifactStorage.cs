@@ -7,7 +7,8 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 internal sealed record SiloArtifactInput(Guid ArtifactId, string Role, string MediaType, string Sha256,
     ReadOnlyMemory<byte> Payload, byte[] Evidence, string? ContentIdentitySha256, string OutputIdentitySha256,
-    string? Producer = null, string? RecipeIdentitySha256 = null, string? Variant = null);
+    string? Producer = null, string? RecipeIdentitySha256 = null, string? Variant = null,
+    IReadOnlyList<Guid>? SourceArtifactIds = null);
 
 /// <summary>The logical member boundary used by CameraAgent writers and readers.</summary>
 internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProvider clock)
@@ -20,9 +21,11 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     internal static string RawReference(Guid id, string extension) => $"silo/raw/{id:N}{extension}";
 
     public async ValueTask PublishProcessingAsync(string groupId, ReconstructionDescriptor raw, IReadOnlyList<SiloArtifactInput> outputs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SiloManifestDependency[]? sourceBindings = null)
     {
         if (outputs.Count == 0) return;
+        if (!storage.BindingVerified)
+            throw new SiloStoreUnavailableException(storage.Binding.StoreId, "verify writer binding", writeMayHaveLanded: false);
         var members = new List<SiloDraftMember>(outputs.Count * 2);
         var content = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
         foreach (var output in outputs)
@@ -41,14 +44,38 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
             content.TryAdd(evidenceToken, output.Evidence);
         }
 
+        var rawId = raw.Artifact.ArtifactId.ToString("D");
+        var outputIds = outputs.Select(static output => output.ArtifactId.ToString("D")).ToHashSet(StringComparer.Ordinal);
+        var mappings = outputs.Select(output => new SiloMemberComputeInputs(output.ArtifactId.ToString("D"), output.OutputIdentitySha256,
+            (output.SourceArtifactIds ?? []).Select(static id => id.ToString("D"))
+                .Concat(raw.Artifact.Role == FrameArtifactRole.Raw ? [rawId] : []).Distinct(StringComparer.Ordinal).ToArray())).ToArray();
+        var sources = mappings.SelectMany(static mapping => mapping.SourceArtifactIds)
+            .Distinct(StringComparer.Ordinal).ToHashSet(StringComparer.Ordinal);
+        var existing = await storage.State.ReadGroupAsync(groupId, "1", cancellationToken).ConfigureAwait(false);
+        var dependencies = existing?.Draft.Dependencies ?? await BindComputeSourcesAsync().ConfigureAwait(false);
         var draft = new SiloGroupDraft("processing-products", groupId, "1", raw.Timing.DurableIngressUtc.ToUniversalTime(),
-            raw.Timing.ExposureStartedUtc.ToUniversalTime(), raw.Timing.ExposureEndedUtc.ToUniversalTime(), members,
-            raw.Artifact.Role == FrameArtifactRole.Raw
-                ? [new(raw.Artifact.ArtifactId.ToString("D"), CaptureContractJson.ComputeDescriptorSha256(raw),
-                    SiloCenteredViews.LowerHex(raw.Artifact.ChecksumSha256), SiloDependencyKind.Compute, true)]
-                : [], new([], RetentionCaptureId: raw.Capture.CaptureId.ToString("N")), CameraId: raw.Capture.RigId);
+            raw.Timing.ExposureStartedUtc.ToUniversalTime(), raw.Timing.ExposureEndedUtc.ToUniversalTime(), members, dependencies,
+            new([], RetentionCaptureId: raw.Capture.CaptureId.ToString("N"), ComputeInputs: mappings), CameraId: raw.Capture.RigId);
         await PublishAsync(draft, (member, token) => OpenMemoryAsync(content[member.SourceToken], token), cancellationToken)
             .ConfigureAwait(false);
+
+        async ValueTask<IReadOnlyList<SiloManifestDependency>> BindComputeSourcesAsync()
+        {
+            var external = sources.Where(id => !outputIds.Contains(id) && (raw.Artifact.Role != FrameArtifactRole.Raw || id != rawId))
+                .ToHashSet(StringComparer.Ordinal);
+            var bound = new List<SiloManifestDependency>();
+            foreach (var binding in sourceBindings ?? [])
+            {
+                if (external.Remove(binding.ArtifactId)) bound.Add(binding);
+            }
+            bound.AddRange(await storage.Index.ReadComputeBindingsAsync([.. external], cancellationToken).ConfigureAwait(false));
+            if (raw.Artifact.Role == FrameArtifactRole.Raw)
+                bound.Add(new(rawId, CaptureContractJson.ComputeDescriptorSha256(raw),
+                    SiloCenteredViews.LowerHex(raw.Artifact.ChecksumSha256), SiloDependencyKind.Compute, true));
+            foreach (var member in members.Where(member => member.ArtifactRevision != ProductEvidenceRevision && sources.Contains(member.ArtifactId)))
+                bound.Add(new(member.ArtifactId, member.ArtifactRevision, member.Sha256, SiloDependencyKind.Compute, true));
+            return bound;
+        }
     }
 
     internal async ValueTask ResumeProcessingAsync(string groupId, CancellationToken cancellationToken)
@@ -151,6 +178,11 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         await ReadMemberAsync(descriptor.Artifact.ArtifactId, CaptureContractJson.ComputeDescriptorSha256(descriptor),
             descriptor.Layout.ByteLength, descriptor.Artifact.ChecksumSha256, cancellationToken).ConfigureAwait(false);
 
+    internal ValueTask<CameraAgentSiloRestoreContent> OpenRawForReprocessingAsync(ReconstructionDescriptor descriptor,
+        CancellationToken cancellationToken) => storage.Restore.OpenAsync(
+        new(new("member", descriptor.Artifact.ArtifactId.ToString("D"), CaptureContractJson.ComputeDescriptorSha256(descriptor),
+            SiloCenteredViews.LowerHex(descriptor.Artifact.ChecksumSha256), "raw", true), descriptor.Layout.ByteLength), cancellationToken);
+
     internal ValueTask<byte[]?> ReadLiveRawAsync(ReconstructionDescriptor descriptor,
         CancellationToken cancellationToken) =>
         ReadWithStagingAsync(token => ReadRawAsync(descriptor, token),
@@ -193,8 +225,7 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     {
         var role = await ResolveMemberAsync(artifactId, revision, length, sha256, cancellationToken).ConfigureAwait(false);
         if (role is null) return null;
-        var probe = await ReadMemberCoreAsync(role, null, cancellationToken).ConfigureAwait(false);
-        return probe.Bytes;
+        return await ReadMemberCoreAsync(role, null, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<Stream?> OpenMemberAsync(Guid artifactId, string revision, long length, string sha256,
@@ -205,9 +236,16 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         var scratch = storage.OpenReadScratch();
         try
         {
-            await ReadMemberCoreAsync(role, scratch, cancellationToken).ConfigureAwait(false);
+            await ReadLocalMemberAsync(role, scratch, cancellationToken).ConfigureAwait(false);
             scratch.Position = 0;
             return scratch;
+        }
+        catch (Exception exception) when (CanReadArchive(role, exception))
+        {
+            await scratch.DisposeAsync().ConfigureAwait(false);
+            var content = await ReadArchiveMemberAsync(role, cancellationToken).ConfigureAwait(false);
+            if (content is not null) return content;
+            throw;
         }
         catch
         {
@@ -333,7 +371,7 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         if (role is null) return null;
         if (role.Length > maximumBytes || sha256 is not null && role.Sha256 != SiloCenteredViews.LowerHex(sha256))
             throw new InvalidDataException("The committed Silo metadata differs from the expected size or identity.");
-        return (await ReadMemberCoreAsync(role, null, cancellationToken).ConfigureAwait(false)).Bytes;
+        return await ReadMemberCoreAsync(role, null, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<SiloRoleStatus?> ResolveMemberAsync(Guid artifactId, string revision, long length, string sha256,
@@ -357,16 +395,63 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
             ?? throw new InvalidDataException("The visible Silo member is missing its exact role record.");
     }
 
-    private ValueTask<SiloProbe> ReadMemberCoreAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken) =>
+    private async ValueTask<byte[]?> ReadMemberCoreAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return (await ReadLocalMemberAsync(role, destination, cancellationToken).ConfigureAwait(false)).Bytes;
+        }
+        catch (Exception exception) when (CanReadArchive(role, exception))
+        {
+            using var cached = await ReadArchiveMemberAsync(role, cancellationToken).ConfigureAwait(false);
+            if (cached is null) throw;
+            byte[]? bytes = null;
+            if (destination is null)
+            {
+                if (role.Length > Array.MaxLength) throw new InvalidDataException("The Silo member exceeds the in-memory read bound.");
+                bytes = new byte[(int)role.Length];
+                await cached.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                if (destination.CanSeek) destination.SetLength(0);
+                await cached.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
+            }
+            return bytes;
+        }
+    }
+
+    private bool CanReadArchive(SiloRoleStatus role, Exception exception) =>
+        (exception is FileNotFoundException or SiloStoreUnavailableException or InvalidDataException) &&
+        role.Locators.Any(copy => copy.Eligible && copy.CopyState == "active" && copy.Locator.StoreId != storage.Binding.StoreId);
+
+    private async ValueTask<Stream?> ReadArchiveMemberAsync(SiloRoleStatus role, CancellationToken cancellationToken)
+    {
+        var restored = await storage.Restore.OpenAsync(
+            new(new("member", role.Role.Id, role.Role.Revision, role.Sha256, "member", true), role.Length),
+            archiveOnly: true, cancellationToken).ConfigureAwait(false);
+        return restored.State switch
+        {
+            SiloDisposition.Missing or SiloDisposition.PolicyExpired => null,
+            SiloDisposition.Verified => restored.Content,
+            "integrity-failed" or SiloDisposition.Conflict => throw new InvalidDataException("The exact Silo archive member failed verification."),
+            _ => throw new SiloStoreUnavailableException(storage.Binding.StoreId, "read archive member", writeMayHaveLanded: false)
+        };
+    }
+
+    private ValueTask<SiloProbe> ReadLocalMemberAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken) =>
         storage.Publisher.WithPublicationLockAsync(async () =>
         {
             var current = await storage.Index.ReadRoleAsync(role.Role, cancellationToken).ConfigureAwait(false);
+            var store = storage.Catalog.Stores.Local;
             var fenced = storage.Retention.ReadUnsettledTarget();
             var hasFencedCopy = false;
+            if (current?.Journaled == SiloDisposition.PolicyExpired)
+                throw new FileNotFoundException("The exact Silo member was expired by policy.");
             foreach (var candidate in current?.Locators ?? [])
             {
                 if (!candidate.Eligible || candidate.CopyState != "active" ||
-                    !storage.Catalog.Stores.TryResolve(candidate.Locator.StoreId, candidate.Locator.Bucket, out var store))
+                    candidate.Locator.StoreId != store.Descriptor.StoreId || candidate.Locator.Bucket != store.Descriptor.Bucket)
                     continue;
                 if (candidate.Locator == fenced)
                 {

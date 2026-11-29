@@ -12,7 +12,8 @@ internal sealed class SiloInstalledSettings
         {
             if (setting.Key.ToUpperInvariant() is not ("STATECONTRACT" or "STOREID" or "BUCKET" or "STORAGEBINDINGID" or
                 "WRITERGENERATION" or "WRITERAUTHORITYSHA256" or "ENDPOINT" or "ACCESSKEY" or "SECRETKEY" or "DATAROOT" or
-                "MAXIMUMSTAGEDBYTES" or "MAXIMUMSTAGEDFILES" or "RECLAIMCAPTUREHOURBYTES"))
+                "MAXIMUMSTAGEDBYTES" or "MAXIMUMSTAGEDFILES" or "RECLAIMCAPTUREHOURBYTES" or
+                "RESTORECACHEMAXIMUMBYTES" or "RESTORECACHEMAXIMUMAGEMINUTES"))
                 throw new InvalidOperationException("CameraAgent:Silo contains an unsupported storage setting. Use the settings from a fresh Silo installation.");
         }
 
@@ -58,7 +59,11 @@ internal sealed class SiloInstalledSettings
         ReclaimCaptureHourBytes = section.GetValue("ReclaimCaptureHourBytes", MaximumStagedBytes / 2);
         if (ReclaimCaptureHourBytes <= 0 || MaximumStagedBytes <= 0 || MaximumStagedFiles is < 2 or int.MaxValue)
             throw new InvalidOperationException("The installed Silo spool requires a positive byte limit and room for an admission pair.");
-
+        RestoreCacheMaximumBytes = section.GetValue("RestoreCacheMaximumBytes", SiloDiskBudget.GiB);
+        var restoreCacheMinutes = section.GetValue("RestoreCacheMaximumAgeMinutes", 60);
+        if (RestoreCacheMaximumBytes <= 0 || restoreCacheMinutes <= 0)
+            throw new InvalidOperationException("The installed Silo restore cache requires positive byte and age limits.");
+        RestoreCacheMaximumAge = TimeSpan.FromMinutes(restoreCacheMinutes);
     }
 
     public SiloStorageBinding Binding { get; }
@@ -80,6 +85,10 @@ internal sealed class SiloInstalledSettings
     public long MaximumStagedBytes { get; }
 
     public int MaximumStagedFiles { get; }
+
+    public long RestoreCacheMaximumBytes { get; }
+
+    public TimeSpan RestoreCacheMaximumAge { get; }
 
     internal const int DefaultMaximumStagedFiles = 4096;
 

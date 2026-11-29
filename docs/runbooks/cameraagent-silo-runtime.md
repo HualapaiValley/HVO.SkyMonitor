@@ -293,6 +293,37 @@ at any unsettled gap. A settled publication with an expiry shows `policy-expired
 receipt. Each receipt reports its verification time. Retain exact receipt identities and digests with
 recovery records for selected restores.
 
+### Restore through the instance cache
+
+Use the instance lifecycle token in `X-HVO-Installation-Token` on these POST routes under
+`/api/internal/deployment/lifecycle/silo/restore`.
+
+| Route | Request and result |
+| --- | --- |
+| `/plan` | Send a `selection` containing a `captureId`, an `artifactId` with an optional `revisionId`, a stack `baseId` and `revisionId`, a `fromUtc` and exclusive `toUtc`, or an `observingDate`. UTC ranges can be up to seven days. An observing date uses the deployed sunrise calendar. |
+| `/batch` | Send the same request with `cursor` set to the plan's `page`, plus its `selectionSha256` and `availabilitySha256`. The response lists the exact verified objects and any inputs that became unavailable. |
+| `/file` | Send one planned `input` and its `bytes`. The response streams the checked file with `X-HVO-Content-Sha256`. |
+
+Plans list the exact required roles, source tiers and versions, and expected byte counts before downloading
+payloads. Set `purpose` to `Display` for the reopen set, `Reprocess` for the compute set, or `All` for both.
+An optional `roles` array selects publication members by role name. Associated sidecars and required
+dependencies are included. `transfer-ready` means exact-version metadata permits a transfer. The batch
+verifies the actual bytes. A delayed tier reports `retrieval-required`.
+
+Keep the current request and its `page` cursor to retry an interrupted or incomplete batch. A complete
+batch supplies `next` when the frozen selection has more pages. Save that cursor before advancing so a
+client can resume after a CameraAgent restart. If the selection digest changes, preview that page again.
+A complete batch means its required objects verified. Read a file through `/file` to keep that file pinned
+while consuming it. Later batches can evict an earlier file and a later read checks it again.
+
+The cache lives in the instance State directory at `.silo/restore-cache`. Set
+`CameraAgent:Silo:RestoreCacheMaximumBytes` (default 1 GiB) and
+`CameraAgent:Silo:RestoreCacheMaximumAgeMinutes` (default 60) in the installed settings. Transfers reserve
+space through the Silo disk budget and lease the exact versions they read. The cache also serves exact
+time-lapse inputs and archive fallback for historical artifact reads.
+
+### Archive verification and receipt reads
+
 The worker uses at most four publication attempts per pass, a 45-second deadline per attempt, and exponential
 retry from two seconds to about four minutes per publication. A verified publication becomes due for a repeat
 check after one day. Restore reads are serialized and use one bounded scratch file. Use a scratch filesystem with

@@ -159,6 +159,12 @@ internal interface ISiloObjectStore
     IAsyncEnumerable<string> ListKeysAsync(string prefix, string? startAfter, CancellationToken cancellationToken);
 }
 
+/// <summary>Exact-version size or authenticated absence, without consuming a payload.</summary>
+internal interface ISiloVersionMetadata
+{
+    ValueTask<long?> ReadVersionLengthAsync(string key, string versionId, CancellationToken cancellationToken);
+}
+
 /// <summary>The stores a catalog may read: its own local store first, then any archive or colder stores.</summary>
 internal sealed class SiloStoreSet
 {

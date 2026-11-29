@@ -980,9 +980,9 @@
       "payloadSha256": "d9e3c2c608bdd4f95daf57d003b67da710e96e9e950e7edfa3569aae93ec7e5a",
       "source": "https://api.nuget.org/v3/index.json"
     },
-    "testcontainers/4.16.0": {
-      "archiveSha256": "cab8cdb325a8229646cafa32f230deb4ef3813126e2683a103aafd7a96a1ce4a",
-      "payloadSha256": "497a2132a60ff5935753d8d7aa243b5238d5c756c6a66bdaa7992abc65333090",
+    "testcontainers/4.17.0": {
+      "archiveSha256": "004cd9318bb285845475ec0d826cf9339c48fc6269d23689d2c6812c9df75698",
+      "payloadSha256": "6cba5a5a5ca392b036a0dcaa059d123f0297a2d6c687c40eed14f7f884fa2028",
       "source": "https://api.nuget.org/v3/index.json"
     },
     "textmatesharp.grammars/2.0.5": {
@@ -1003,7 +1003,7 @@
   },
   "projects": {
     "scripts/coverage/HVO.SkyMonitor.CoverageGate.csproj": {
-      "graphSha256": "afaff6d51fc0dbd7bb7058870006b2105456ff9cc5d9ca930a7d117141b55ea6",
+      "graphSha256": "b9dbd5def55611127683483931a2a2e6201e14589d040ded2649c40dc6df2ac0",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1017,7 +1017,7 @@
       }
     },
     "src/HVO.SkyMonitor.AgentCore/HVO.SkyMonitor.AgentCore.csproj": {
-      "graphSha256": "1165c5aac5a4d2348dc5ea421565f7efde89f56a938995498f3b43983724033b",
+      "graphSha256": "13bb82fcd45ed8507c61974bdc621fd2a5d7930dedf26f6a104c437b9593baf5",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1031,7 +1031,7 @@
       }
     },
     "src/HVO.SkyMonitor.Astronomy/HVO.SkyMonitor.Astronomy.csproj": {
-      "graphSha256": "e8856a542ef6dbbf2967ff3dce3a2c64976504167ce0b7d424a4a6e6c0c15dcb",
+      "graphSha256": "3580d77df9c391a4c0c41e2d9e42b4434f7556ed17a0b961a617b13debdaa840",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1045,7 +1045,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Cli/HVO.SkyMonitor.CameraAgent.Cli.csproj": {
-      "graphSha256": "422b63794c7d04296cbd06cd373eca6bff3a6f8878c8237f072f199870b2888b",
+      "graphSha256": "9c659eb11b276a26597cfbe475c467bf34385c63e1aceb4f68d30ed6304c9e78",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1065,7 +1065,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Common/HVO.SkyMonitor.CameraAgent.Common.csproj": {
-      "graphSha256": "661ca60b66d0b43e3c902562d13efebab6e643dc23117db2a621cf34a525272b",
+      "graphSha256": "9d70e70937bd57ef19c66c22dc661f596bf579f377f829754ea8cb1eb73a226d",
       "props": {
         "imports": [],
         "sha256": "cbd883281d1b6f28b66c77180af450851c75f511c2384ff8a44ecd64eb7a8dbf"
@@ -1084,7 +1084,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Modules.Zwo/HVO.SkyMonitor.CameraAgent.Modules.Zwo.csproj": {
-      "graphSha256": "aebf2e9b62962528cc0cff8f9aeed62059e2d8c1f9cffa024e36fc4cfcc3350d",
+      "graphSha256": "d79eabb9c740249b346b8d0895aab2dccffdea78ec6d320d3764c814944c430c",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1098,7 +1098,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.Replay/HVO.SkyMonitor.CameraAgent.Replay.csproj": {
-      "graphSha256": "3507135a45e7f7d3c87168c129eaab6cf4539b477c37903650f564eb966f6987",
+      "graphSha256": "b5b861d5631ff639e1b9bdac260b0172943caeae6170be0e769c4456395ead95",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1112,7 +1112,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj": {
-      "graphSha256": "12980e11d689a6e1822a251a5b74e9eed74c704faaa0bd2c1e4b4f6f9ef5a0bd",
+      "graphSha256": "eb28682fc4aac78677da9bbbdb674065c1426353ca031b8c3d5aaad1604c601c",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1126,7 +1126,7 @@
       }
     },
     "src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj": {
-      "graphSha256": "3f4b09c6b8c1c17cba3e2dbe6e8931ab5c586ce479d24ff75af3232c2f6b3f63",
+      "graphSha256": "498dd1bf3d2963b8d5274f2e91696a62709fb55bb120c38e5da4f993d5078a88",
       "props": {
         "imports": [
           "microsoft.entityframeworkcore/10.0.15/buildTransitive/net10.0/Microsoft.EntityFrameworkCore.props",
@@ -1154,7 +1154,7 @@
       }
     },
     "src/HVO.SkyMonitor.Catalog.Sqlite/HVO.SkyMonitor.Catalog.Sqlite.csproj": {
-      "graphSha256": "4ef3d6bade184b3d45fa888f81d2d4734b7e4b7c9494f4d269c1ecbb814f6e80",
+      "graphSha256": "b10dfade486f3f062589f1f344d32bf301f25f8ad3de8d9d696b947881cd2803",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1172,7 +1172,7 @@
       }
     },
     "src/HVO.SkyMonitor.Common/HVO.SkyMonitor.Common.csproj": {
-      "graphSha256": "96bf334bbcfb65f95ebe32b098546a95d92ac40621473f45a73bb0aa6fd78b6b",
+      "graphSha256": "12d7f2d397e4ec265d40e032b06a683741d11f6e219f3912e21987e53319e4c1",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1188,7 +1188,7 @@
       }
     },
     "src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj": {
-      "graphSha256": "4f1fa92f2ced3d04be8834e70d26c5da1ff2fa953619ab1f8c5b436eba1f819e",
+      "graphSha256": "934c492c6b23ed7d2b68a5e472c15693dec5215530b1eb33a274d79f065bd368",
       "props": {
         "imports": [
           "microsoft.net.illink.tasks/10.0.13/build/Microsoft.NET.ILLink.Tasks.props"
@@ -1209,7 +1209,7 @@
       }
     },
     "src/HVO.SkyMonitor.Deployment.Contracts/HVO.SkyMonitor.Deployment.Contracts.csproj": {
-      "graphSha256": "e7a0762f4b978d37812b7bb2e97988295483e2f3e3b67873f940d36817adb568",
+      "graphSha256": "cc9dbc4e31385cc0e236b04d9a7692d63ec3bfd45d846d062a3e656a8071d849",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1223,7 +1223,7 @@
       }
     },
     "src/HVO.SkyMonitor.Imaging/HVO.SkyMonitor.Imaging.csproj": {
-      "graphSha256": "a28a7cfc304379c1b73d73901dd7022ff66e20fd4ac30096e387cbfd7b06bb58",
+      "graphSha256": "00b81f3471cac050ec19117c1f94c50d477dd3d37af7a31d6c4cf4001992dcdf",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1237,7 +1237,7 @@
       }
     },
     "src/HVO.SkyMonitor.LocalFiles/HVO.SkyMonitor.LocalFiles.csproj": {
-      "graphSha256": "10ccc25e33d5b1a10b74e935d013e28162b38751a14511e4ad2c26929b4d7d2e",
+      "graphSha256": "2b91cf78184e10051c4e10c3b8df51600135673db8a5fcfde3a55e15490fa324",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1251,7 +1251,7 @@
       }
     },
     "src/HVO.SkyMonitor.Processing/HVO.SkyMonitor.Processing.csproj": {
-      "graphSha256": "07858eecd2a6b7a5bd34fe853ede894ed913494793371c893309f2f085baefe3",
+      "graphSha256": "48c0c6162e574c21e926f652fd088ef8e86f68588ea2e862d7c7c7bf03e8c05c",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1265,7 +1265,7 @@
       }
     },
     "src/HVO.SkyMonitor.TerminalUi/HVO.SkyMonitor.TerminalUi.csproj": {
-      "graphSha256": "247248994e96080cd587dfbf57d32802f7a389f668443cb879b5334abe210cc7",
+      "graphSha256": "cd49db9a8ec943f2014642bde9de1a5de70b05a4bc15abcf8be56e76d8ee870b",
       "props": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.props"
@@ -1286,7 +1286,7 @@
       }
     },
     "src/HVO.SkyMonitor.TestSupport/HVO.SkyMonitor.TestSupport.csproj": {
-      "graphSha256": "e9fa7d5431e1a7ef40298d230ba9a0bb02202248e327c42c9d22fab80eef1bdb",
+      "graphSha256": "dd7e2a5f7d577cf96fbb1a7c5dd20ee84d210983a3f6c805e7b7ccf0f7f9c67d",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1300,7 +1300,7 @@
       }
     },
     "src/HVO.SkyMonitor.Video.FFmpeg/HVO.SkyMonitor.Video.FFmpeg.csproj": {
-      "graphSha256": "3ff366f8b27fe19a598530edb191a3ed8ecb7b1ed0f236daf40f2670d19bcadb",
+      "graphSha256": "d4d59407903acbeba28b43f0e938155e45c57d16733187154a94140de71f9e7f",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1314,7 +1314,7 @@
       }
     },
     "tests/HVO.SkyMonitor.AgentCore.Tests/HVO.SkyMonitor.AgentCore.Tests.csproj": {
-      "graphSha256": "32f37e2368c70bf4640e7667a341cde563f566a4f21eb58f14bb340093470e5c",
+      "graphSha256": "142daedc16b71e713c3512b94aefef3e372c59dc504f36329bae67a83f2a533b",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1350,7 +1350,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj": {
-      "graphSha256": "07fbcfd0b72b96f583b78605e18c76ca301eaa57605df10acb11c59296b4e8ef",
+      "graphSha256": "409d62489c64cc0dee2deee76118fbd7f7067a2bbedaa37d21a232214ce30d13",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1386,7 +1386,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj": {
-      "graphSha256": "f1941ff6dd510a6be84f9509470026dec1f52af9e39c6a53d8568e7ffbe282f5",
+      "graphSha256": "7fd11a6b75f9c3477eef0cf83ae15e7db2b4622d1ebe730dee50c3cad19d0261",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1422,7 +1422,7 @@
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj": {
-      "graphSha256": "d1efe4d0352cea08b913be9b2f9b349bf10d1daf56859a284de5922839964129",
+      "graphSha256": "e2a2f82d7acf5c7e385c92eda120f1c45488315423b39897d4f34fb91d3f28d2",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1470,7 +1470,7 @@
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj": {
-      "graphSha256": "5cf40232fcc954e1733060866e3ef1104eb8cad2dd6577ba3ed7bffecfc6f722",
+      "graphSha256": "710814e0a931bb74c98032d31f87a3ecba599997cee3db59fabc3d46ee0e0019",
       "props": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.props",
@@ -1519,7 +1519,7 @@
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj": {
-      "graphSha256": "6168c432bc72b15cb16698729359d2e90925afb3ce35d4788674813cc6e22340",
+      "graphSha256": "30bfb5bd072d152488ef42ee25d3bd439df494643151f4c6784de646cfe70ab0",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1565,7 +1565,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests.csproj": {
-      "graphSha256": "d742ffd443e8b324a014320a51b1b71892aaee0215c3feb78e88fafac76567ea",
+      "graphSha256": "4d3076395d320a9e511a386e76c9486bc973a26a61bdf0b6b8a749a1f24d0c6a",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1604,7 +1604,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Catalog.Sqlite.Tests/HVO.SkyMonitor.Catalog.Sqlite.Tests.csproj": {
-      "graphSha256": "b82c1b1655691bf0108f2ba28dd9638f8b3b95f260aea1dfc49a7aff3e743b76",
+      "graphSha256": "bfebaf61d6b0c77ca44e82d86a9f0c8cfa22a41f9a17013d4294c57fa01b8539",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1643,7 +1643,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Common.Tests/HVO.SkyMonitor.Common.Tests.csproj": {
-      "graphSha256": "eca0eb2df2327cc7134a86194642f108db4e12a6a48654fce833b5b1fa3d2244",
+      "graphSha256": "dcd8bd342d7aa4392aae98df24c2431ac5d9069f480cf4421b0b6f33a69bd3f4",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1680,7 +1680,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.SkyMonitor.Deployment.Cli.Tests.csproj": {
-      "graphSha256": "ffe83fdd076b9471f360a4f8c84a552e976603d97d6a5fc5b8e8e4168b835802",
+      "graphSha256": "42b923e6bad3f47f6395a3d593e3f6aa011d4d995999ab649f40edfc4455998a",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1717,7 +1717,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Deployment.Distribution.Tests/HVO.SkyMonitor.Deployment.Distribution.Tests.csproj": {
-      "graphSha256": "64506a39ec1429a75dc46b8481e5bda172213e9dd1719b80284d42470a55a541",
+      "graphSha256": "c9369c2bb2d5b42ab470440f2a81f553ccc8ae92092d0e0d1c4c8e885511d7ec",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1756,7 +1756,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Imaging.Tests/HVO.SkyMonitor.Imaging.Tests.csproj": {
-      "graphSha256": "23c73087bd94e7cfd610fbba90605c8805cfab6f87e1f956fc38880af47d8f16",
+      "graphSha256": "e6580e7dd78cc36df4ef29c02be9b870257a488a91144cdbf5570fdc11f9deef",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1792,7 +1792,7 @@
       }
     },
     "tests/HVO.SkyMonitor.Processing.Tests/HVO.SkyMonitor.Processing.Tests.csproj": {
-      "graphSha256": "25d94ae503e14178cf47c3349381f699c973ac6541add19571380518d663fc0e",
+      "graphSha256": "a6a5f06f1f9d7c965a218b8c07b1cbcc1dcd971f646b10729a63a96023f4f48b",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1828,7 +1828,7 @@
       }
     },
     "tests/HVO.SkyMonitor.TestSupport.Tests/HVO.SkyMonitor.TestSupport.Tests.csproj": {
-      "graphSha256": "deb5fc890b1bf7414162d6570fcb73aec8168a08fd7cabc49bc0616323fe8242",
+      "graphSha256": "fc6b43b006fabacabcd91e39256339b45666a666fd5eec88ec44a51589f6478c",
       "props": {
         "imports": [
           "mstest.analyzers/4.5.3/buildTransitive/MSTest.Analyzers.props",
@@ -1864,7 +1864,7 @@
       }
     },
     "tools/HVO.SkyMonitor.Deployment.ReleaseTool/HVO.SkyMonitor.Deployment.ReleaseTool.csproj": {
-      "graphSha256": "b96a6b376fc1852965b46649e600156d14a6514a2d19a1df4bd24c1f8e1c197b",
+      "graphSha256": "766c03c18fa74ff13ec65f2e15a44aa6e3c87c1f5e6fa2cbbb09740b95f37573",
       "props": {
         "imports": [],
         "sha256": "47a873ed94d0d2d224bdf6cc2529ae4706fb0fc51fb0f11f13ce834565f08864"
@@ -1882,7 +1882,7 @@
       }
     },
     "tools/HVO.SkyMonitor.VirtualSkyPoc/HVO.SkyMonitor.VirtualSkyPoc.csproj": {
-      "graphSha256": "e6dcf28acfa496586a181e5a5ab1608d4785b1efcedf380ed7c19da3a533b547",
+      "graphSha256": "5ec2fbdd6cfc5f11b3b0394cf0d2b2b0ecee7b14097a3eea899c3981a3c8a0df",
       "props": {
         "imports": [],
         "sha256": "cbd883281d1b6f28b66c77180af450851c75f511c2384ff8a44ecd64eb7a8dbf"
@@ -1906,6 +1906,6 @@
     "sha256": "4ef9f528ca027157ca455a5b7bd54deddaae38be12827581255c8204d23dd72f",
     "version": "10.0.402"
   },
-  "sourceSha256": "ff11ba7d4d1ed3055af2b8b79b2a0024544fee41f3554054970bce7d3988c9af",
+  "sourceSha256": "4bc7aa2bfcf32e24c34066512dbfbf483e779d2f2010c4d09da0f66bbc7ba3e8",
   "version": 1
 }

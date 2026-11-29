@@ -661,29 +661,42 @@ internal sealed partial class SiloCatalogIndex
         try
         {
             using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            string state, manifestSha;
+            string state, manifestSha, groupKind;
             bool requiresMembers;
             string? outcome, stream, reference, json;
+            var unknown = await UnknownIntervalAsync(connection, null, cancellationToken).ConfigureAwait(false);
             using (var command = CreateCommand(connection, null, """
-                SELECT state, outcome, manifest_sha256, stream_id, reference_capture_id, manifest_json, requires_members FROM publications
+                SELECT state, outcome, manifest_sha256, stream_id, reference_capture_id, manifest_json, requires_members, group_kind FROM publications
                 WHERE group_id = $group AND revision_id = $revision;
                 """, ("$group", groupId), ("$revision", revisionId)))
             using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    return new(groupId, revisionId, false, false, null, [], null);
+                    return new(groupId, revisionId, false, false, unknown ? SiloDisposition.AuthorityUnproven : null, [], null);
                 }
                 (state, outcome, manifestSha, stream, reference, json) = (reader.GetString(0), NullableString(reader, 1), reader.GetString(2),
                     NullableString(reader, 3), NullableString(reader, 4), NullableString(reader, 5));
                 requiresMembers = reader.GetBoolean(6);
+                groupKind = reader.GetString(7);
             }
-            if (link is { } expected && (!string.Equals(expected.StreamId, stream, StringComparison.Ordinal) ||
-                !string.Equals(expected.ReferenceCaptureId, reference, StringComparison.Ordinal)))
+            if (link is not null && groupKind != "centered-view")
+                return new(groupId, revisionId, true, false, LinkMismatch, [], null);
+            if (link is not null && json is null &&
+                await ReadUnprojectedViewAsync(connection, stores, groupId, revisionId, manifestSha, cancellationToken)
+                    .ConfigureAwait(false) is { } unprojected)
+            {
+                (stream, reference) = (unprojected.StreamId, unprojected.ReferenceCaptureId);
+            }
+            // Projection may not yet have a verified view link. Only positive identity evidence proves a mismatch.
+            if (link is { } expected && (stream is not null && stream != expected.StreamId ||
+                reference is not null && reference != expected.ReferenceCaptureId ||
+                json is not null && stream is null))
             {
                 return new(groupId, revisionId, true, false, LinkMismatch, [], null);
             }
-            if (state != "visible" && (requiresMembers || json is null || outcome != SiloDisposition.Missing))
+            if (state != "visible" && (json is null || outcome is not (SiloDisposition.Missing or SiloDisposition.Unverified) ||
+                requiresMembers && outcome == SiloDisposition.Missing))
             {
                 return new(groupId, revisionId, true, false, outcome ?? SiloDisposition.Pending, [], null);
             }
@@ -713,7 +726,8 @@ internal sealed partial class SiloCatalogIndex
                 var bound = await ReadRoleIdentityAsync(connection, null, role, cancellationToken).ConfigureAwait(false);
                 if (bound is null)
                 {
-                    items.Add(new(role, sha, required, source, SiloDisposition.Missing, null, "not published in the authenticated prefix"));
+                    items.Add(new(role, sha, required, source, unknown ? SiloDisposition.Unverified : SiloDisposition.Missing,
+                        null, "not published in the authenticated prefix"));
                     continue;
                 }
                 if (!string.Equals(bound.Value.Sha256, sha, StringComparison.Ordinal))
@@ -726,11 +740,35 @@ internal sealed partial class SiloCatalogIndex
                 items.Add(new SiloReopenItem(role, sha, required, source, disposition, servedFrom, null) { Damaged = damaged });
             }
             var reopenable = state == "visible" && items.All(static item => !item.Required || item.Disposition == SiloDisposition.Available);
-            return new(groupId, revisionId, true, reopenable, state == "visible" ? null : outcome, items, json);
+            var blocking = items.Where(static item => item.Required && item.Disposition != SiloDisposition.Available)
+                .MaxBy(static item => Array.IndexOf(OutcomeSeverity, item.Disposition));
+            return new(groupId, revisionId, true, reopenable, reopenable ? null : blocking?.Disposition ?? outcome, items, json);
         }
         finally
         {
             _writer.Release();
+        }
+    }
+
+    private async ValueTask<SiloManifestView?> ReadUnprojectedViewAsync(SqliteConnection connection, SiloStoreSet stores,
+        string groupId, string revisionId, string sha, CancellationToken cancellationToken)
+    {
+        var role = new SiloRoleKey(SiloIdentityKind.Manifest, groupId, revisionId);
+        if (await ReadRoleIdentityAsync(connection, null, role, cancellationToken).ConfigureAwait(false) is not { } binding ||
+            binding.Sha256 != sha)
+            return null;
+        var (_, bytes, _, _) = await ProbeRoleAsync(connection, stores, role, sha, binding.Length, captureBytes: true,
+            new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
+        if (bytes is null) return null;
+        try
+        {
+            var manifest = SiloJson.ReadManifest(bytes, $"manifest {groupId}/{revisionId}");
+            return manifest.GroupId == groupId && manifest.RevisionId == revisionId && manifest.StorageBindingId == Binding.BindingId
+                ? manifest.View : null;
+        }
+        catch (SiloInvalidObjectException)
+        {
+            return null;
         }
     }
 }

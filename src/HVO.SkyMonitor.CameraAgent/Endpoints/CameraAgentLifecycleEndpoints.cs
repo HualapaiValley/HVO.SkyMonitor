@@ -27,6 +27,7 @@ internal static class CameraAgentLifecycleEndpoints
         group.MapGet("/silo/archive/publication", FindArchivePublicationAsync);
         group.MapPost("/silo/archive/read", ReadArchiveAsync);
         group.MapSiloRetentionEndpoints(IsAuthorized);
+        group.MapSiloRestoreEndpoints(IsAuthorized);
         return endpoints;
     }
 

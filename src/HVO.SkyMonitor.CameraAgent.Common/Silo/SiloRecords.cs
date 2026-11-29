@@ -58,7 +58,11 @@ internal sealed record SiloManifestProvenance(
     string? SiteRevision = null,
     JsonElement? ImportSource = null,
     SiloCaptureCondition? CaptureCondition = null,
-    string? RetentionCaptureId = null);
+    string? RetentionCaptureId = null,
+    IReadOnlyList<SiloMemberComputeInputs>? ComputeInputs = null);
+
+/// <summary>Which exact group dependency bindings belong to an individual output's compute closure.</summary>
+internal sealed record SiloMemberComputeInputs(string ArtifactId, string ArtifactRevision, IReadOnlyList<string> SourceArtifactIds);
 
 /// <summary>
 /// A centered view revision. The base and revision documents are kept verbatim as their producer serialized them, so

@@ -68,8 +68,13 @@ internal sealed class TimeLapseSourceReader(IOptions<CameraAgentHostOptions> opt
     internal async ValueTask<ProcessingArtifact> RestoreAsync(CameraAgentTimeLapseRawSource source, CancellationToken token)
     {
         var descriptor = source.Descriptor;
-        var retained = await silo.ReadRawAsync(descriptor, token).ConfigureAwait(false)
-            ?? throw new TimeLapseInputUnavailableException(descriptor.Artifact.ArtifactId);
+        var restored = await silo.OpenRawForReprocessingAsync(descriptor, token).ConfigureAwait(false);
+        using var stream = restored.Content;
+        if (stream is null)
+            throw new TimeLapseInputUnavailableException(descriptor.Artifact.ArtifactId,
+                CaptureContractJson.ComputeDescriptorSha256(descriptor), restored.State);
+        var retained = new byte[checked((int)descriptor.Layout.ByteLength)];
+        await stream.ReadExactlyAsync(retained, token).ConfigureAwait(false);
         return Describe(descriptor) with { Payload = retained };
     }
 

@@ -11,7 +11,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 /// version, or make a key time out, exactly as the fault matrix requires.
 /// </summary>
 internal sealed class SiloTestStore(string storeId, string bucket, SiloStoreClass storeClass = SiloStoreClass.Local, bool qualified = true)
-    : ISiloObjectStore
+    : ISiloObjectStore, ISiloVersionMetadata
 {
     private readonly Lock _gate = new();
     private readonly SortedDictionary<string, List<StoredVersion>> _objects = new(StringComparer.Ordinal);
@@ -83,6 +83,20 @@ internal sealed class SiloTestStore(string storeId, string bucket, SiloStoreClas
     public Func<CancellationToken, Task>? BeforeList { get; set; }
 
     public int Puts { get; private set; }
+
+    public ValueTask<long?> ReadVersionLengthAsync(string key, string versionId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfUnreachable("head");
+        if (HeadUnavailable?.Invoke(key) == true)
+            throw new SiloStoreUnavailableException(Descriptor.StoreId, "head " + key, writeMayHaveLanded: false);
+        lock (_gate)
+        {
+            if (_unavailableVersions.Contains(Locator(key, versionId)))
+                throw new SiloStoreUnavailableException(Descriptor.StoreId, "head " + key, writeMayHaveLanded: false);
+            return ValueTask.FromResult(_objects.GetValueOrDefault(key)?.FirstOrDefault(stored => stored.VersionId == versionId)?.Bytes.LongLength);
+        }
+    }
 
     public async ValueTask<SiloPutResult> PutCreateOnlyAsync(SiloPutRequest request, CancellationToken cancellationToken)
     {
