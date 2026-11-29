@@ -107,6 +107,17 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual("missing", document["scenarios"]["power-loss"])
             self.assertNotIn(str(root), (root / "report.md").read_text())
 
+    def test_nested_observations_have_scalar_markdown_rows_and_unchanged_json(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            metrics = {"mono": {"restoreWindow": {"admissionMisses": 0, "publicationP99Seconds": None}}}
+            report(root, "smoke", "amd64", {}, metrics, {})
+            self.assertEqual(metrics, json.loads((root / "report.json").read_text())["observations"])
+            rows = (root / "report.md").read_text().splitlines()
+            self.assertIn("| mono restoreWindow admissionMisses | 0 |", rows)
+            self.assertIn("| mono restoreWindow publicationP99Seconds | missing |", rows)
+            self.assertFalse(any(row.startswith("| mono restoreWindow |") for row in rows))
+
 
 class ExactReadTests(unittest.TestCase):
     def setUp(self):
@@ -520,7 +531,8 @@ class RecoveryTests(unittest.TestCase):
             archive.wait = Mock(side_effect=[None, reconnected])
             archive.receipt = Mock(return_value={"receiptVersionId": "v1", "receiptSha256": "a" * 64})
             archive.status = Mock(side_effect=[{"state": state, "backlogCount": count} for state, count in (
-                ("disabled", 0), ("disabled", 0), ("pending", 2), ("blocked", 2), ("pending", 1), ("reachable", 0))])
+                ("disabled", 0), ("disabled", 0), ("pending", 2), ("blocked", 2),
+                ("reachable", 1), ("pending", 0), ("reachable", 0))])
             evidence, resources = Mock(), Mock()
             agent = Mock()
             with patch.multiple(qualification, read_sql=Mock(return_value=[{"cursor": 1}]),
@@ -532,11 +544,12 @@ class RecoveryTests(unittest.TestCase):
                 metrics = archive.cold_boot(agent, Mock(), "app", evidence, {"groupId": "a" * 32}, resources, CADENCE)
                 qualification.capture_metrics.assert_called_once_with(agent, CADENCE, 10000, 12300, include_edges=True)
             self.assertEqual([call("disconnected"), call("reconnected")], archive.wait.call_args_list)
-            self.assertEqual(6, archive.status.call_count)
+            self.assertEqual(7, archive.status.call_count)
             self.assertEqual(2.3, metrics["archiveCatchUpSecondsUpperBound"])
             self.assertEqual({"admissionMisses": 0}, metrics["archiveCatchUpWindow"])
-            self.assertEqual([call("archive-catch-up"), call("archive-catch-up", force=True)],
-                             resources.sample.call_args_list[-2:])
+            self.assertEqual(0, evidence.write.call_args.args[0]["remainingBacklog"])
+            self.assertEqual([call("archive-catch-up")] * 2 + [call("archive-catch-up", force=True)],
+                             resources.sample.call_args_list[-3:])
 
     def test_week_capture_deadline_has_headroom_but_respects_command_deadline(self):
         agent, docker = Mock(), Mock()
@@ -620,7 +633,7 @@ class CaptureContinuityTests(unittest.TestCase):
                             return [position] if "FROM publications" in query else [boundary]
 
                         with patch.multiple(qualification, retry=Mock(side_effect=retry_once), read_sql=Mock(side_effect=sql),
-                                            admissions=Mock(side_effect=[[], [] if failure == "admission" else [fresh]]),
+                                            admissions=Mock(return_value=[] if failure == "admission" else [fresh]),
                                             wait_store=Mock(), unix_ms=Mock(return_value=28000), verify_publication=Mock(),
                                             installed_agent=Mock(return_value=(agent, "new", None, None))), \
                                 patch.object(qualification.time, "sleep"):
@@ -643,6 +656,77 @@ class CaptureContinuityTests(unittest.TestCase):
                         else:
                             agent.sample.assert_called_once_with((3, 500, 1))
 
+    def test_replacement_accepts_commit_during_stop_and_accounts_for_spool_wait_separately(self):
+        for commit_ms, expected_wait in ((29900, 0), (50000, 20)):
+            with self.subTest(commit_ms=commit_ms), tempfile.TemporaryDirectory() as parent:
+                root = Path(parent)
+                compose = root / "p/cameraagents/instance/config/compose"
+                compose.mkdir(parents=True)
+                for name in ("compose.yml", "instance.env"):
+                    (compose / name).touch()
+                agent = Mock(admissions=root / "raw.db")
+                docker, evidence = Mock(), Mock()
+                now = 28000
+                with sqlite3.connect(agent.admissions) as db:
+                    db.execute("CREATE TABLE raw_captures(raw_capture_row_id, capture_id, committed_unix_ms, state)")
+                    db.execute("CREATE TABLE silo_raw_admissions(raw_capture_row_id)")
+                    db.execute("INSERT INTO raw_captures VALUES (1, 'old', 10000, 'committed')")
+                    db.commit()
+
+                    def advance(seconds):
+                        nonlocal now
+                        end = now + round(seconds * 1000)
+                        if now < commit_ms <= end:
+                            db.execute("INSERT INTO raw_captures VALUES (2, 'new', ?, 'committed')", (commit_ms,))
+                            db.execute("INSERT INTO silo_raw_admissions VALUES (2)")
+                            db.commit()
+                        now = end
+
+                    docker.run.side_effect = lambda *args, **_: advance(2) if args[:2] == ("container", "stop") else None
+                    continuity = Mock(return_value=(commit_ms - 10000) / 1000)
+                    with patch.multiple(qualification, unix_ms=lambda: now, raw_publication_cursor=Mock(return_value=(1, 1, 0)),
+                                        installed_agent=Mock(return_value=(agent, "new", None, None)),
+                                        wait_store=Mock(side_effect=lambda *_: advance(.5)),
+                                        verify_publication=Mock(), verify_capture_continuity=continuity), \
+                            patch.multiple(qualification.time, monotonic=lambda: now / 1000, sleep=advance):
+                        _, _, metrics = qualification.replace_silo(
+                            agent, docker, "old", root, {"instance": "instance"}, "amd64", {}, evidence, CADENCE)
+                self.assertEqual({"cursor": 2, "capture": "new", "committedMs": commit_ms},
+                                 continuity.call_args.kwargs["admitted"])
+                self.assertEqual(2.5, metrics["replacementSeconds"])
+                self.assertEqual(expected_wait, metrics["replacementSpoolAdmissionWaitSeconds"])
+                self.assertEqual(2.5 + expected_wait, evidence.write.call_args.args[0]["outageSeconds"])
+
+    def test_switchover_pause_checks_only_committed_admissions(self):
+        for new_state, stage in (("missing_evidence", "stop"), ("quarantined", "start"),
+                                 ("committed", "stop"), ("committed", "start")):
+            with self.subTest(state=new_state, stage=stage), tempfile.TemporaryDirectory() as parent:
+                agent = Mock(admissions=Path(parent) / "raw.db")
+                agent.api.side_effect = [(200, '{"version": 8}'), (200, "{}")]
+                docker = Mock()
+                docker.inspect.return_value = {"State": {"Running": False}}
+                with sqlite3.connect(agent.admissions) as db:
+                    db.execute("CREATE TABLE raw_captures(raw_capture_row_id, committed_unix_ms, state)")
+                    db.execute("INSERT INTO raw_captures VALUES (1, 10000, 'committed')")
+                    db.commit()
+
+                    def transition(_container, action, _app, **_):
+                        if action == stage:
+                            db.execute("INSERT INTO raw_captures VALUES (2, 30000, ?)", (new_state,))
+                            db.commit()
+
+                    docker.run.side_effect = transition
+                    continuity = Mock(return_value=20)
+                    with patch.multiple(qualification, raw_publication_cursor=Mock(return_value=(1, 1, 0)),
+                                        verify_publication=Mock(), verify_capture_continuity=continuity):
+                        if new_state == "committed":
+                            with self.assertRaisesRegex(QualificationError, "admitted .*durable pause"):
+                                qualification.switchover(agent, docker, "app", Mock(), {})
+                            continuity.assert_not_called()
+                        else:
+                            qualification.switchover(agent, docker, "app", Mock(), {})
+                            continuity.assert_called_once()
+
 
 class PressureTests(unittest.TestCase):
     def test_unreachable_pressure_requires_fresh_last_copy_but_counts_replicated_allocations(self):
@@ -650,22 +734,28 @@ class PressureTests(unittest.TestCase):
             root = Path(parent)
             pinned = {"artifactId": "a" * 32, "revision": "raw"}
             key = "p/full/bb/" + "b" * 64
+            fresh_other = "p/full/cc/" + "c" * 64
+            older = "p/full/dd/" + "d" * 64
             survivor = "p/full/ee/" + "e" * 64
             expired = {"artifactId": "b" * 32, "revision": "raw", "captureId": "c" * 32, "key": key}
+            expired_other = {**expired, "captureId": "e" * 32, "key": fresh_other}
             agent, docker, evidence = Mock(), Mock(), Mock()
             archive = Mock(control=root)
             archive.status.return_value = {"state": "blocked"}
             agent.s3.bucket = "fixture"
             source = root / "p/cameraagents/instance/silo"
-            for payload_key in (key, survivor):
+            for payload_key in (key, fresh_other, older, survivor):
                 (source / "fixture" / payload_key).mkdir(parents=True)
                 create_file(source / "fixture" / payload_key / "xl.meta", "fixture blocks")
             agent.s3.object_versions.return_value = {"version"}
-            snapshots = iter(([], [{"key": key, "version": "version"}], [{"key": key, "version": "version"}]))
+            fresh = [{"key": payload, "version": "version"} for payload in (key, fresh_other)]
+            snapshots = iter(([], fresh, fresh))
+            expiry_checks = Mock(side_effect=[[expired], [expired, expired_other]])
+            old_expiry = {"roles": ["raw"], "decision": "expire-role", "key": older, "version": "version"}
             previews = iter((
-                [{"roles": ["raw"], "decision": "verify-survivor", "key": survivor, "version": "version"}],
+                [old_expiry],
                 [{"roles": ["raw"], "decision": "verify-survivor", "key": survivor, "version": "version"},
-                 {"roles": ["raw"], "decision": "expire-role", "key": key, "version": "version"}],
+                 old_expiry, *({"roles": ["raw"], "decision": "expire-role", **entry} for entry in fresh)],
             ))
 
             def sql(_path, query, params=()):
@@ -678,8 +768,8 @@ class PressureTests(unittest.TestCase):
                     self.assertEqual((2, 10, 1), params)
                     return next(snapshots)
                 if "policy-expired" in query:
-                    self.assertEqual({key: "version"}, json.loads(params[0]))
-                    return [expired]
+                    self.assertEqual({key: "version", fresh_other: "version"}, json.loads(params[0]))
+                    return expiry_checks()
                 return [{"cursor": 1}]
 
             def api(route, *, method, payload, bounded=None):
@@ -699,7 +789,7 @@ class PressureTests(unittest.TestCase):
             usage = [(20 * 2**30, 0, target + 4096), SimpleNamespace(free=target)]
 
             def reclaim(_source, _bucket, allocations, _started):
-                self.assertEqual({key, survivor}, allocations.keys())
+                self.assertEqual({key, fresh_other, older, survivor}, allocations.keys())
                 create_file(source / "unrelated-growth", "bookkeeping grew")
                 return sum(allocations.values()), sum(allocations.values())
 
@@ -718,7 +808,9 @@ class PressureTests(unittest.TestCase):
             self.assertLess(pressure["siloNetReclaimedBytes"], 0)
             self.assertFalse((root / "pressure-allocation").exists())
             archive.wait.assert_called_once_with("disconnect-archive-observed")
-            self.assertEqual([call(survivor), call(key)], agent.s3.object_versions.call_args_list)
+            self.assertEqual(2, expiry_checks.call_count)
+            self.assertEqual([call(payload) for payload in (survivor, older, key, fresh_other)],
+                             agent.s3.object_versions.call_args_list)
             plans = [c.kwargs["payload"]["selection"]["purpose"] for c in agent.api.call_args_list
                      if c.args[0].endswith("/plan")]
             self.assertEqual(["All", "Display", "All", "Display"], plans)
@@ -753,17 +845,93 @@ class PressureTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
+    def metrics_agent(self, root):
+        agent = SimpleNamespace(raw=root, admissions=root / "admissions.db", publisher=root / "publisher.db")
+        with sqlite3.connect(agent.admissions) as db:
+            db.execute("CREATE TABLE raw_captures(exposure_started_unix_ms, committed_unix_ms, state)")
+        with sqlite3.connect(agent.publisher) as db:
+            db.execute("CREATE TABLE staged_groups(staged_unix_ms, updated_unix_ms, state)")
+        return agent
+
+    def test_restore_restart_gap_is_excluded_but_active_page_gap_fails(self):
+        for missed_page in (False, True):
+            with self.subTest(missed_page=missed_page), tempfile.TemporaryDirectory() as parent:
+                agent = self.metrics_agent(Path(parent))
+                now = 29000
+
+                def capture(start, publication_delay=1000):
+                    committed = start + 15000
+                    with sqlite3.connect(agent.admissions) as db:
+                        db.execute("INSERT INTO raw_captures VALUES (?, ?, 'committed')", (start, committed))
+                    with sqlite3.connect(agent.publisher) as db:
+                        db.execute("INSERT INTO staged_groups VALUES (?, ?, 'visible')",
+                                   (committed, committed + publication_delay))
+
+                capture(10000)
+
+                def restart():
+                    nonlocal now
+                    now += 60000
+                    capture(now, publication_delay=35000)
+                    now += 51000
+
+                def restore(_agent, _selection, *, sample, after_page=None, allow_reuse=False):
+                    nonlocal now
+                    if after_page is not None:
+                        self.assertEqual(90000, now)
+                        self.assertTrue(allow_reuse)
+                        after_page()
+                    else:
+                        start = (now // 20000) * 20000 + 10000
+                        now = start + 20000
+                        if not (missed_page and start == 50000):
+                            capture(start)
+                    return {"mbps": 25, "pages": 2}
+
+                evidence = Mock()
+                with patch.multiple(qualification, unix_ms=lambda: now, restore_selection=Mock(side_effect=restore)):
+                    rates, window = qualification.local_restores(
+                        agent, CADENCE, WEEK, {}, Mock(), evidence, restart, smoke=False)
+                self.assertEqual({"localRestoreHourMbps", "localRestoreDayMbps", "localRestoreWeekMbps"}, rates.keys())
+                self.assertEqual(int(missed_page), window["admissionMisses"])
+                self.assertEqual(1, window["publicationP99Seconds"])
+                self.assertEqual("outside-budget" if missed_page else "pass", qualification.restore_concurrency(window))
+                self.assertEqual("resumable-cursor", evidence.write.call_args.args[0]["check"])
+                spanning_restart = qualification.capture_metrics(agent, CADENCE, 29000, now, include_edges=True)
+                self.assertGreater(spanning_restart["admissionMisses"], window["admissionMisses"])
+                self.assertEqual(35, spanning_restart["publicationP99Seconds"])
+
+    def test_capture_window_edges_use_commit_time_for_long_exposures(self):
+        with tempfile.TemporaryDirectory() as parent:
+            agent = self.metrics_agent(Path(parent))
+            with sqlite3.connect(agent.admissions) as db:
+                db.executemany("INSERT INTO raw_captures VALUES (?, ?, 'committed')",
+                               [(0, 15000), (20000, 35000), (40000, 55000)])
+            for start, end, count, misses in (
+                    (19000, 52000, 1, 0),   # Next exposure is still running.
+                    (39000, 52000, 0, 0),   # No in-window commit yet.
+                    (30000, 34000, 0, 0),   # Pre-window exposure commits after this window ends.
+                    (19000, 87000, 2, 1),   # Trailing stall.
+                    (57000, 87000, 0, 1),   # Trailing stall with no in-window commit.
+                    (61000, 107000, 0, 2),  # Sustained stall.
+            ):
+                with self.subTest(start=start, end=end):
+                    window = qualification.capture_metrics(agent, CADENCE, start, end, include_edges=True)
+                    self.assertEqual((count, misses), (window["admissionsObserved"], window["admissionMisses"]))
+            with sqlite3.connect(agent.admissions) as db:
+                db.execute("INSERT INTO raw_captures VALUES (80000, 95000, 'committed')")
+            window = qualification.capture_metrics(agent, CADENCE, 55001, 95001, include_edges=True)
+            self.assertEqual((1, 1), (window["admissionsObserved"], window["admissionMisses"]))
+
     def test_restore_window_reports_only_overlapping_capture_and_keeps_intermediate_cache_peak(self):
         with tempfile.TemporaryDirectory() as parent:
             raw = Path(parent)
-            agent = SimpleNamespace(raw=raw, admissions=raw / "admissions.db", publisher=raw / "publisher.db")
+            agent = self.metrics_agent(raw)
             with sqlite3.connect(agent.admissions) as db:
-                db.execute("CREATE TABLE raw_captures(exposure_started_unix_ms, committed_unix_ms, state)")
                 db.executemany("INSERT INTO raw_captures VALUES (?, ?, ?)",
                                [(t, t + latency, "committed") for t, latency in (
                                    (0, 9000), (20000, 100), (60000, 400), (80000, 17000))])
             with sqlite3.connect(agent.publisher) as db:
-                db.execute("CREATE TABLE staged_groups(staged_unix_ms, updated_unix_ms, state)")
                 db.executemany("INSERT INTO staged_groups VALUES (?, ?, 'visible')",
                                [(1, 19000), (20000, 21000), (60000, 63000), (78000, 96000)])
             cache = raw / ".silo/restore-cache"

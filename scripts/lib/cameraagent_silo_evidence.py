@@ -250,6 +250,14 @@ def witness_lines(path, *, on_truncated_tail=None):
             yield json.loads(line.decode("utf-8"))
 
 
+def observation_rows(metrics, prefix=""):
+    for name, value in sorted(metrics.items()):
+        if isinstance(value, dict):
+            yield from observation_rows(value, prefix + name + " ")
+        else:
+            yield f"| {prefix}{name} | {value if value is not None else 'missing'} |"
+
+
 def report(output, mode, architecture, source, metrics, scenarios):
     checks = {}
     for name, (direction, limit) in BUDGETS.items():
@@ -281,12 +289,7 @@ def report(output, mode, architecture, source, metrics, scenarios):
                  f"{'≤' if item['direction'] == 'max' else '≥'} {item['limit']} | {item['status']} |"
                  for name, item in checks.items())
     lines += ["", "## Measured observations", "", "| Measurement | Observed |", "| --- | ---: |"]
-    for name, value in sorted(metrics.items()):
-        if isinstance(value, dict):
-            lines.extend(f"| {name} {metric} | {item if item is not None else 'missing'} |"
-                         for metric, item in sorted(value.items()))
-        else:
-            lines.append(f"| {name} | {value if value is not None else 'missing'} |")
+    lines.extend(observation_rows(metrics))
     lines += ["", "## Epic baseline", "", "| Measurement | Recorded baseline |", "| --- | ---: |"]
     lines.extend(f"| {name} | {value if value is not None else 'unmeasured'} |" for name, value in sorted(BASELINE.items()))
     lines += ["", "## Site decision", "", "- Pair the native amd64 and ARM64 reports for the same release.",

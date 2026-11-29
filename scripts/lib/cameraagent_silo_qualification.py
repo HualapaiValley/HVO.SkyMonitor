@@ -483,15 +483,18 @@ def capture_metrics(agent, cadence, start_ms, end_ms, *, include_edges=False):
     misses = sum(max(0, round(gap / cadence) - 1) for gap in gaps)
     if include_edges:
         prior = read_sql(agent.admissions, """
-            SELECT MAX(exposure_started_unix_ms) AS started FROM raw_captures
+            SELECT MAX(exposure_started_unix_ms) AS started, MAX(committed_unix_ms) AS committed FROM raw_captures
             WHERE state = 'committed' AND exposure_started_unix_ms < ?
-            """, (start_ms,))[0]["started"]
+              AND committed_unix_ms < ?
+            """, (start_ms, end_ms))[0]
         cadence_ms = cadence * 1000
-        anchor = max(start_ms - cadence_ms, prior if prior is not None else start_ms)
         if rows:
-            misses += max(0, round((rows[0]["started"] - anchor) / cadence_ms) - 1)
-            anchor = rows[-1]["started"]
-        # Allow the usual timing jitter on a capture at the trailing edge.
+            leading = prior["started"] if prior["started"] is not None else start_ms
+            leading = max(start_ms - cadence_ms, leading)
+            misses += max(0, round((rows[0]["started"] - leading) / cadence_ms) - 1)
+        committed = max((row["committed"] for row in rows), default=prior["committed"])
+        anchor = max(start_ms - cadence_ms, committed if committed is not None else start_ms)
+        # Give the next exposure a full commit interval plus the usual timing jitter.
         misses += max(0, round((end_ms - anchor) / cadence_ms) - 1)
     return {"captureAdmissionP95Seconds": percentile(latencies, .95),
             "captureAdmissionP99Seconds": percentile(latencies, .99),
@@ -522,7 +525,7 @@ def local_restores(agent, cadence, count, first, resources, evidence, after_page
     def sample(*, force):
         resources.sample("local-restore", force=force)
 
-    if count <= 10:
+    def restore_single():
         selection = {"captureId": str(uuid.UUID(first["groupId"])), "roles": ["raw"]}
         restored = restore_selection(agent, selection, sample=sample)
         evidence.write({"kind": "restore", "check": "capture-id", **restored})
@@ -535,16 +538,30 @@ def local_restores(agent, cadence, count, first, resources, evidence, after_page
                 resources.sample("local-restore")
                 time.sleep(0.2)
         return {}
+
+    if count <= 10:
+        return measure_capture_window(agent, cadence, resources, "local-restore", restore_single)
     latest = read_sql(agent.admissions, "SELECT MAX(exposure_started_unix_ms) AS ended FROM raw_captures")[0]["ended"]
     upper = dt.datetime.fromtimestamp((latest + 1) / 1000, dt.timezone.utc)
-    rates = {}
-    for window, hours in WINDOWS:
-        restored = restore_selection(agent, {"fromUtc": (upper - dt.timedelta(hours=hours)).isoformat(),
-                                             "toUtc": upper.isoformat()}, sample=sample,
-                                     after_page=after_page if window == "week" else None)
-        evidence.write({"kind": "restore", "window": window, **restored})
-        rates[f"localRestore{window.title()}Mbps"] = restored["mbps"]
-    return rates
+    selections = {window: {"fromUtc": (upper - dt.timedelta(hours=hours)).isoformat(), "toUtc": upper.isoformat()}
+                  for window, hours in WINDOWS}
+
+    def restore_windows():
+        rates = {}
+        for window, selection in selections.items():
+            restored = restore_selection(agent, selection, sample=sample)
+            evidence.write({"kind": "restore", "window": window, **restored})
+            rates[f"localRestore{window.title()}Mbps"] = restored["mbps"]
+        return rates
+
+    rates, capture_window = measure_capture_window(agent, cadence, resources, "local-restore", restore_windows)
+    if after_page is not None:
+        # Prove cursor resumption on the same hour selection after closing the active-writer window.
+        resumed = restore_selection(agent, selections["hour"], after_page=after_page, allow_reuse=True,
+                                    sample=lambda **options: resources.sample("local-restore-restart", **options))
+        require(resumed["pages"] > 1, "restore cursor drill did not cross a page boundary")
+        evidence.write({"kind": "restore", "check": "resumable-cursor", "window": "hour", **resumed})
+    return rates, capture_window
 
 
 def measure_trial(agent, docker, container, started, evidence, count, cadence, resources,
@@ -580,8 +597,7 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, r
     evidence.write({"kind": "check", "check": "archive-status", "state": json.loads(content)["state"]})
     if after_history:
         metrics.update(after_history(first))
-    rates, window = measure_capture_window(agent, cadence, resources, "local-restore", lambda: local_restores(
-        agent, cadence, count, first, resources, evidence, after_page, smoke=smoke))
+    rates, window = local_restores(agent, cadence, count, first, resources, evidence, after_page, smoke=smoke)
     metrics.update(rates, restoreWindow=window, admissionsWhileRestoring=window["admissionsObserved"])
     evidence.write({"kind": "restore-concurrency", "source": "local", **window})
     scenarios["concurrent-restores"] = restore_concurrency(window)
@@ -598,10 +614,11 @@ def silo_outage(agent, docker, container, witness, evidence):
     require(docker.owns("container", docker.inspect("container", container)), "Silo ownership changed before outage")
     boundary, cursor = last_committed_admission(agent), raw_publication_cursor(agent)
     fault_started = time.monotonic()
+    stop_started_ms = unix_ms()
     docker.run("container", "kill", "--signal", "KILL", container)
     state = docker.inspect("container", container)["State"]
     require(not state["Running"], "Silo did not stop")
-    spooled = spooled_admission(agent, boundary, "Silo outage")
+    spooled = spooled_admission(agent, boundary, "Silo outage", stop_started_ms)
     docker.run("container", "start", container)
     wait_store(agent.s3.host, agent.s3.port)
     elapsed = round(time.monotonic() - fault_started, 3)
@@ -1018,15 +1035,14 @@ def last_committed_admission(agent):
     return rows[0]
 
 
-def spooled_admission(agent, boundary, scenario):
-    stopped_ms = unix_ms()
+def spooled_admission(agent, boundary, scenario, stop_started_ms):
     rows = retry(lambda: read_sql(agent.admissions, """
         SELECT raw.raw_capture_row_id AS cursor, replace(raw.capture_id, '-', '') AS capture,
                raw.committed_unix_ms AS committedMs
         FROM silo_raw_admissions pending JOIN raw_captures raw USING(raw_capture_row_id)
         WHERE raw.state = 'committed' AND raw.raw_capture_row_id > ? AND raw.committed_unix_ms >= ?
         ORDER BY raw.raw_capture_row_id LIMIT 1
-        """, (boundary["cursor"], stopped_ms)), 60, f"no new committed spool admission during {scenario}")
+        """, (boundary["cursor"], stop_started_ms)), 60, f"no new committed spool admission during {scenario}")
     return rows[0]
 
 
@@ -1063,11 +1079,11 @@ def switchover(agent, docker, app, evidence, witness):
     drained = time.monotonic()
     docker.run("container", "stop", app, seconds=60)
     require(not docker.inspect("container", app)["State"]["Running"], "previous capture process is still running")
-    require(read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"] == raw_cut,
+    require(last_committed_admission(agent)["cursor"] == raw_cut,
             "another exposure was admitted after the durable pause")
     docker.run("container", "start", app)
     retry(agent.ready, 120, "candidate CameraAgent did not become queryable")
-    require(not admissions(agent.admissions, raw_cut), "another writer admitted while the durable pause held")
+    require(last_committed_admission(agent)["cursor"] == raw_cut, "another writer admitted while the durable pause held")
     ready = time.monotonic()
     group_cursor = raw_publication_cursor(agent)
     status, _ = agent.api(LIFECYCLE + "/resume", method="POST", payload={
@@ -1122,28 +1138,32 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence,
     env = compose / "instance.env"
     require(canonical(model).is_file() and canonical(env).is_file(), "installer Compose assets are absent")
     require(docker.owns("container", docker.inspect("container", container)), "Silo ownership changed")
-    # Start just before the next expected admission so this exercises the offline
-    # spool without spending an entire capture interval in the replacement budget.
+    # Start near the next expected commit to minimize the time spent holding Silo stopped.
     previous = last_committed_admission(agent)
     since_commit = max(0, unix_ms() - previous["committedMs"]) / 1000
     time.sleep(max(0, cadence - 2 - since_commit))
     boundary, cursor = last_committed_admission(agent), raw_publication_cursor(agent)
     started = time.monotonic()
+    stop_started_ms = unix_ms()
     docker.run("container", "stop", container, seconds=60)
-    spooled = spooled_admission(agent, boundary, "Silo replacement")
+    spool_wait_started = time.monotonic()
+    spooled = spooled_admission(agent, boundary, "Silo replacement", stop_started_ms)
+    spool_wait = time.monotonic() - spool_wait_started
     docker.run("container", "rm", container)
     docker.run("compose", "--project-name", docker.project, "--env-file", str(env), "--file", str(model),
                "up", "--detach", "--no-deps", "silo", seconds=60)
     restarted, new_id, _, _ = installed_agent(root, docker, arch, state)
     require(new_id != container, "Silo replacement did not create a different container")
     wait_store(restarted.s3.host, restarted.s3.port)
-    elapsed = round(time.monotonic() - started, 3)
+    outage = time.monotonic() - started
     verify_publication(restarted.s3, witness)
     gap = verify_capture_continuity(restarted, boundary, cursor, "Silo replacement", admitted=spooled)
+    metrics = {"replacementSeconds": round(outage - spool_wait, 3),
+               "replacementSpoolAdmissionWaitSeconds": round(spool_wait, 3), "replacementCaptureGapSeconds": gap}
     evidence.write({"kind": "check", "check": "retained-volume-replacement", "result": "pass",
-                    "outageSeconds": elapsed, "captureGapSeconds": gap,
+                    "outageSeconds": round(outage, 3), "captureGapSeconds": gap, **metrics,
                     "boundaryAdmissionRowId": boundary["cursor"], "boundaryRawPublicationPosition": cursor})
-    return restarted, new_id, {"replacementSeconds": elapsed, "replacementCaptureGapSeconds": gap}
+    return restarted, new_id, metrics
 
 
 def wait_store(host, port):
@@ -1280,20 +1300,21 @@ def pressure_eligible_allocations(agent, source, policy, *, after=None):
                       row["decision"] in ("expire-role", "verify-survivor")]
         if any(row["decision"] == "expire-role" and (fresh is None or (row["key"], row["version"]) in fresh)
                for row in candidates):
-            return candidates
+            return candidates, fresh
         return None
 
     if after is None:
-        candidates = preview()
-        require(candidates, "pressure fixture has no eligible last-copy raw allocations")
+        result = preview()
+        require(result, "pressure fixture has no eligible last-copy raw allocations")
     else:
-        candidates = retry(preview, 90, "no fresh unpinned last-copy raw publication after archive became blocked")
+        result = retry(preview, 90, "no fresh unpinned last-copy raw publication after archive became blocked")
+    candidates, fresh = result
     allocations = {}
     last_copies = {}
     for candidate in candidates:
         key, version = candidate["key"], candidate["version"]
         require(re.fullmatch(r"p/full/[0-9a-f]{2}/[0-9a-f]{64}", key), "invalid pressure payload key")
-        if candidate["decision"] == "expire-role":
+        if candidate["decision"] == "expire-role" and (fresh is None or (key, version) in fresh):
             last_copies[key] = version
         if key in allocations:
             continue
