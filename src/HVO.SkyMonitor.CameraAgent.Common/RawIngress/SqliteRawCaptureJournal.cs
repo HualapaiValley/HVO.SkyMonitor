@@ -281,7 +281,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             """, cancellationToken).ConfigureAwait(false);
         if (schemaObjectCount != 75)
         {
-            throw new InvalidDataException("Raw ingress SQLite schema is incomplete or drifted.");
+            throw new InvalidDataException("Raw ingress SQLite schema is incomplete or drifted; fresh install required.");
         }
         await VerifyColumnsAsync(connection, "raw_captures", RawCaptureColumns, cancellationToken).ConfigureAwait(false);
         await VerifyColumnsAsync(connection, "raw_capture_stage_events", StageEventColumns, cancellationToken).ConfigureAwait(false);
@@ -2136,7 +2136,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             actual.Keys.Any(name => !expectedDefinitions.ContainsKey(name) && !SharedSchemaObjectNames.Contains(name)))
         {
             throw new InvalidDataException(
-                $"Raw ingress SQLite schema is not the canonical schema {CurrentSchemaVersion} definition.");
+                $"Raw ingress SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
         }
     }
 

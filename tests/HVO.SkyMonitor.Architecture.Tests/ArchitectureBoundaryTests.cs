@@ -1187,6 +1187,7 @@ public sealed partial class ArchitectureBoundaryTests
 
     [TestMethod]
     [TestCategory("Unit")]
+    [DoNotParallelize] // The short timeout must allow the child to emit both markers under load.
     public async Task ProjectEvaluationTimeoutWhenRootExitsWithPipeHoldingDescendantBoundsDrainAndClosesPipes()
     {
         const string stdoutMarker = "ARCH-EXITED-ROOT-STDOUT-MARKER";
@@ -1247,6 +1248,7 @@ public sealed partial class ArchitectureBoundaryTests
 
     [TestMethod]
     [TestCategory("Unit")]
+    [DoNotParallelize] // The short timeout must allow the child to emit both markers under load.
     public async Task ProjectEvaluationTimeoutBoundsPostKillDrainWhenEscapedDescendantHoldsPipesOpen()
     {
         const string stdoutMarker = "ARCH-ESCAPED-PIPE-STDOUT-MARKER";

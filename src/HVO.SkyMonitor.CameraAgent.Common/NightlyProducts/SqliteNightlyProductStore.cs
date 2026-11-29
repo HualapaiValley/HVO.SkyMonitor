@@ -959,7 +959,7 @@ internal sealed partial class SqliteNightlyProductStore : INightlyProductCatalog
             cancellationToken).ConfigureAwait(false);
         if (schemaObjects != ExpectedSchemaObjectCount)
         {
-            throw new InvalidDataException("Nightly product SQLite schema is incomplete or drifted.");
+            throw new InvalidDataException("Nightly product SQLite schema is incomplete or drifted; fresh install required.");
         }
         var integrity = await ScalarStringAsync(connection, transaction, "PRAGMA integrity_check;", cancellationToken)
             .ConfigureAwait(false);

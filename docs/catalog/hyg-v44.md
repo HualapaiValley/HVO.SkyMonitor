@@ -49,7 +49,7 @@ use the installed snapshot. Build and install it with the
 The build and bundle scripts validate every hash and byte length and fail
 closed. The same identities are pinned in the embedded approved-catalog registry
 `src/HVO.SkyMonitor.Catalog.Sqlite/ApprovedCatalogSpecifications.json`. The
-deployment CLI, the release tool and both hosts read that registry, and they
+deployment CLI, the release tool and the CameraAgent host read that registry and
 refuse any catalog ID, package version, lineage, hash or row count the registry
 does not name. Changing the source, preprocessing SQL, SQLite serialization,
 builder architecture or schema requires a new reviewed package revision and a

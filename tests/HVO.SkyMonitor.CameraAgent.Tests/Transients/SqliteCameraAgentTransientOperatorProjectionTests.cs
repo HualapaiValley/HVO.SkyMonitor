@@ -398,22 +398,22 @@ public sealed class SqliteCameraAgentTransientOperatorProjectionTests
     }
 
     [TestMethod]
-    [DataRow("handoff_pending", "Pending")]
-    [DataRow("acknowledged", "Absent")]
-    public async Task ValidHybridHandoffChainDoesNotRequireLocalFinalization(string phase, string finalState)
+    [DataRow("handoff_pending")]
+    [DataRow("acknowledged")]
+    public async Task RetiredWorkflowPhaseFailsClosedInPageAndDetail(string phase)
     {
         using var fixture = await Fixture.CreateAsync().ConfigureAwait(false);
-        var evidence = CreateEvidence();
-        await fixture.InsertCandidateAsync(evidence.Candidate).ConfigureAwait(false);
-        await fixture.InsertHandoffAsync(evidence.Candidate, phase).ConfigureAwait(false);
+        var candidate = CreateCandidate();
+        await fixture.InsertCandidateAsync(candidate).ConfigureAwait(false);
+        await fixture.ExecuteAsync("UPDATE transient_candidates SET phase = $phase;", ("$phase", phase))
+            .ConfigureAwait(false);
 
-        var detail = await fixture.Projection.GetCandidateAsync(
-            evidence.Candidate.CandidateId, CancellationToken.None).ConfigureAwait(false);
-
-        Assert.IsNotNull(detail);
-        Assert.AreEqual(phase, detail.Candidate.WorkflowPhase);
-        Assert.AreEqual(finalState, detail.FinalEvidence.State);
-        Assert.IsNull(detail.FinalEvidence.ReceiptIdentitySha256);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await fixture.Projection.GetPageAsync(new CameraAgentTransientOperatorQuery(100), CancellationToken.None)
+                .ConfigureAwait(false)).ConfigureAwait(false);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await fixture.Projection.GetCandidateAsync(candidate.CandidateId, CancellationToken.None)
+                .ConfigureAwait(false)).ConfigureAwait(false);
     }
 
     [TestMethod]
@@ -458,11 +458,7 @@ public sealed class SqliteCameraAgentTransientOperatorProjectionTests
             UPDATE transient_candidates
             SET candidate_payload = zeroblob(1048576),
                 finalization_receipt_identity_sha256 = $identity,
-                finalization_payload = zeroblob(4194304),
-                submission_identity_sha256 = $identity,
-                submission_payload = zeroblob(1048576),
-                acknowledgement_payload_sha256 = $identity,
-                acknowledgement_payload = zeroblob(4096);
+                finalization_payload = zeroblob(4194304);
             INSERT INTO transient_worker_candidates(
                 candidate_id, causal_extraction_sha256, causal_extraction_json,
                 observation_extraction_sha256, observation_extraction_json,
@@ -931,57 +927,6 @@ public sealed class SqliteCameraAgentTransientOperatorProjectionTests
                 ("$centered", centered),
                 ("$assessment_sha", Convert.ToHexString(SHA256.HashData(assessment))),
                 ("$assessment", assessment));
-        }
-
-        internal Task InsertHandoffAsync(TransientCandidateV1 candidate, string phase)
-        {
-            var submission = new TransientCandidateSubmissionEnvelopeV1(
-                TransientCandidateSubmissionEnvelopeV1.CurrentSchemaVersion,
-                candidate.CandidateId,
-                candidate.EventId,
-                candidate,
-                new string('E', 64),
-                "profile-v1",
-                new string('0', 64));
-            submission = submission with
-            {
-                SubmissionIdentitySha256 = TransientCandidateDeliveryJson.ComputeSubmissionIdentitySha256(submission)
-            };
-            var submissionPayload = TransientCandidateDeliveryJson.Serialize(submission);
-            if (phase == "handoff_pending")
-            {
-                return ExecuteAsync(
-                    """
-                    UPDATE transient_candidates
-                    SET phase = 'handoff_pending', submission_identity_sha256 = $identity,
-                        submission_payload = $payload
-                    WHERE candidate_id = $candidate;
-                    """,
-                    ("$identity", submission.SubmissionIdentitySha256),
-                    ("$payload", submissionPayload),
-                    ("$candidate", candidate.CandidateId.ToString("N")));
-            }
-            var acknowledgement = new TransientCandidateSubmissionAcknowledgementV1(
-                TransientCandidateSubmissionAcknowledgementV1.CurrentSchemaVersion,
-                candidate.CandidateId,
-                candidate.EventId,
-                submission.SubmissionIdentitySha256,
-                Epoch.AddMinutes(4),
-                TransientCandidateSubmissionDisposition.Accepted);
-            var acknowledgementPayload = TransientCandidateDeliveryJson.Serialize(acknowledgement);
-            return ExecuteAsync(
-                """
-                UPDATE transient_candidates
-                SET phase = 'acknowledged', submission_identity_sha256 = $submission_identity,
-                    submission_payload = $submission, acknowledgement_payload_sha256 = $acknowledgement_sha,
-                    acknowledgement_payload = $acknowledgement
-                WHERE candidate_id = $candidate;
-                """,
-                ("$submission_identity", submission.SubmissionIdentitySha256),
-                ("$submission", submissionPayload),
-                ("$acknowledgement_sha", Convert.ToHexString(SHA256.HashData(acknowledgementPayload))),
-                ("$acknowledgement", acknowledgementPayload),
-                ("$candidate", candidate.CandidateId.ToString("N")));
         }
 
         internal Task CorruptAsync(string corruption, EvidenceBundle foreign)

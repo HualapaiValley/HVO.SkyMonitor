@@ -286,17 +286,33 @@ internal sealed class CameraAgentKestrelFixture : IAsyncDisposable
         return new Guid(bytes);
     }
 
-    internal static async Task<HttpResponseMessage> WaitForHealthAsync(HttpClient client)
+    internal static async Task<HttpResponseMessage> WaitForHealthAsync(HttpClient client, TimeSpan? pollingTimeout = null)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        while (true)
+        using var timeout = new CancellationTokenSource(pollingTimeout ?? TimeSpan.FromSeconds(20));
+        HttpResponseMessage? latest = null;
+        try
         {
-            var response = await client.GetAsync(new Uri("/health", UriKind.Relative), timeout.Token).ConfigureAwait(false);
-            if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
-                return response;
-            response.Dispose();
-            await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token).ConfigureAwait(false);
+            while (true)
+            {
+                var response = await client.GetAsync(new Uri("/health", UriKind.Relative), timeout.Token).ConfigureAwait(false);
+                latest?.Dispose();
+                latest = response;
+                if (response.StatusCode != HttpStatusCode.ServiceUnavailable)
+                    break;
+                await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token).ConfigureAwait(false);
+            }
         }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested && latest is not null)
+        {
+            // Keep the last response and its diagnostics even if the deadline interrupts a later poll.
+        }
+        catch
+        {
+            latest?.Dispose();
+            throw;
+        }
+
+        return latest;
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "HttpClient takes ownership of its handler and the caller owns the returned client.")]

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using Bunit;
@@ -459,7 +460,7 @@ public sealed class GpsReceiverMonitorTests
 
     private sealed class ReceiverLogger : ILogger<GpsReceiverMonitor>
     {
-        private readonly List<(int Id, Dictionary<string, object?> Fields)> _entries = [];
+        private readonly ConcurrentQueue<(int Id, Dictionary<string, object?> Fields)> _entries = new();
 
         internal Dictionary<string, object?>[] For(int id) =>
             _entries.Where(entry => entry.Id == id).Select(entry => entry.Fields).ToArray();
@@ -470,7 +471,7 @@ public sealed class GpsReceiverMonitorTests
             Func<TState, Exception?, string> formatter)
         {
             if (state is IEnumerable<KeyValuePair<string, object?>> fields)
-                _entries.Add((eventId.Id, fields.ToDictionary(StringComparer.Ordinal)));
+                _entries.Enqueue((eventId.Id, fields.ToDictionary(StringComparer.Ordinal)));
         }
     }
 

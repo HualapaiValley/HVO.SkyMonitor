@@ -2217,8 +2217,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         catch (SqliteException exception) when (IsInspectionContention(exception))
         {
             // Contention is not corruption. The inspection now opens the live database, which the copy-based
-            // inspection never did, so exhausting the bounded snapshot retries is a transient startup failure and
-            // must not send an operator into the archive-and-dispose procedure.
+            // inspection never did, so exhausting the bounded snapshot retries is a retryable startup failure.
             throw new IOException(
                 $"Transient runtime SQLite schema inspection could not obtain a snapshot of '{databasePath}' because the database stayed locked; retry initialization once the competing writer has finished.",
                 exception);
@@ -2226,7 +2225,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         catch (SqliteException exception)
         {
             throw new InvalidDataException(
-                $"Transient runtime SQLite schema inspection failed for '{databasePath}'; archive the database and complete an explicit state-disposition procedure before starting this CameraAgent.",
+                $"Transient runtime SQLite schema inspection failed for '{databasePath}'; fresh install required.",
                 exception);
         }
     }
@@ -2248,7 +2247,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             actual.Keys.Any(name => !CanonicalRuntimeSchemaDefinitions.Value.ContainsKey(name)))
         {
             throw new InvalidDataException(
-                "Transient runtime schema is unsupported; archive the database and complete an explicit state-disposition procedure before starting this CameraAgent.");
+                "Transient runtime schema is unsupported; fresh install required.");
         }
     }
 

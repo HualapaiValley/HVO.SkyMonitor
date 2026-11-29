@@ -122,6 +122,40 @@ public sealed class SqliteCameraAgentGalleryTests
     }
 
     [TestMethod]
+    public async Task ProductDetailOverlaysSettledSiloPolicyExpiryOnPredecessors()
+    {
+        using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
+        var raw = await fixture.AddRawAsync(Utc(1), "Physical", null).ConfigureAwait(false);
+        var older = await fixture.AddProcessingOutputAsync(raw, "Preview", DurableProcessingNodeStatus.Completed).ConfigureAwait(false);
+        var missing = await fixture.AddProcessingOutputAsync(raw, "Preview", DurableProcessingNodeStatus.Completed,
+            revisedRecipeBuild: "missing-build").ConfigureAwait(false);
+        var current = await fixture.AddProcessingOutputAsync(raw, "Preview", DurableProcessingNodeStatus.Completed,
+            revisedRecipeBuild: "current-build").ConfigureAwait(false);
+        await fixture.SetOutputAvailabilityAsync(missing.Artifact.ArtifactId, "Missing").ConfigureAwait(false);
+        var artifactId = current.Artifact.ArtifactId;
+
+        var before = await fixture.Gallery.GetProductAsync(artifactId, CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(before);
+        Assert.HasCount(2, before.Predecessors);
+        var retained = before.Predecessors.Single(predecessor => predecessor.ArtifactId == older.Artifact.ArtifactId);
+        Assert.AreEqual("Available", retained.Availability);
+        Assert.IsNull(retained.AvailabilityReason);
+
+        await fixture.ExpireSiloArtifactsAsync(raw.Descriptor.Artifact.ArtifactId, older.Artifact.ArtifactId).ConfigureAwait(false);
+        var detail = await fixture.Gallery.GetProductAsync(artifactId, CancellationToken.None).ConfigureAwait(false);
+
+        Assert.IsNotNull(detail);
+        Assert.AreEqual("Available", detail.Product.Availability);
+        var expected = before.Predecessors.Select(predecessor => predecessor.ArtifactId == older.Artifact.ArtifactId
+            ? predecessor with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+            : predecessor);
+        CollectionAssert.AreEqual(expected.ToArray(), detail.Predecessors.ToArray());
+        var missingPredecessor = detail.Predecessors.Single(predecessor => predecessor.ArtifactId == missing.Artifact.ArtifactId);
+        Assert.AreEqual("Missing", missingPredecessor.Availability);
+        Assert.AreEqual("test-disposition", missingPredecessor.AvailabilityReason);
+    }
+
+    [TestMethod]
     public async Task CaptureProfileReadsOnlyTheOriginalBoundEnvelopeAndRejectsRecoveredSettings()
     {
         using var fixture = await GalleryFixture.CreateAsync().ConfigureAwait(false);
@@ -1699,12 +1733,13 @@ public sealed class SqliteCameraAgentGalleryTests
             int? encodedWidth = null,
             int? encodedHeight = null,
             FrameArtifactRole role = FrameArtifactRole.Preview,
-            string? mediaType = null)
+            string? mediaType = null,
+            string? revisedRecipeBuild = null)
         {
             var recipe = RecipeIdentityDescriptor.Create(
                 "preview-recipe",
                 "1.2.3",
-                "preview-build",
+                revisedRecipeBuild ?? "preview-build",
                 JsonSerializer.SerializeToElement(new { stretch = "linear" }));
             var recipeIdentity = ProcessingIdentity.CreateRecipeIdentity(recipe).IdentitySha256;
             var outputIdentity = ProcessingIdentity.CreateOutputIdentity(
@@ -1752,8 +1787,9 @@ public sealed class SqliteCameraAgentGalleryTests
                 ? "preview"
                 : nodeId;
             using var connection = await OpenAsync().ConfigureAwait(false);
-            using (var node = connection.CreateCommand())
+            if (revisedRecipeBuild is null)
             {
+                using var node = connection.CreateCommand();
                 node.CommandText = """
                     INSERT INTO processing_nodes(
                         capture_id, node_id, required, dependencies_json, recipe_name, output_role,

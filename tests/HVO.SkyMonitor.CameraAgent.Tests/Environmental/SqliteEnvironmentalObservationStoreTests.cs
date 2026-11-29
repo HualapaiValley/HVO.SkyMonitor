@@ -391,7 +391,7 @@ public sealed class SqliteEnvironmentalObservationStoreTests
         using var rejected = new SqliteEnvironmentalObservationStore();
         var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
             await rejected.InitializeAsync(_root!, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
-        StringAssert.Contains(error.Message, "state-disposition", StringComparison.Ordinal);
+        StringAssert.Contains(error.Message, "fresh install required", StringComparison.Ordinal);
         AssertDatabaseFilesUnchanged(before, ReadDatabaseFiles(databasePath));
     }
 
@@ -546,8 +546,8 @@ public sealed class SqliteEnvironmentalObservationStoreTests
         var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
             await rejected.GetLocalSnapshotAsync(_root!, CancellationToken.None).ConfigureAwait(false))
             .ConfigureAwait(false);
-        StringAssert.Contains(exception.Message, "archive the database", StringComparison.Ordinal);
-        StringAssert.Contains(exception.Message, "state-disposition", StringComparison.Ordinal);
+        StringAssert.Contains(exception.Message, "Environmental observation schema is unsupported", StringComparison.Ordinal);
+        StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
         AssertDatabaseFilesUnchanged(filesBefore, ReadDatabaseFiles(databasePath));
 
         using var read = connection.CreateCommand();

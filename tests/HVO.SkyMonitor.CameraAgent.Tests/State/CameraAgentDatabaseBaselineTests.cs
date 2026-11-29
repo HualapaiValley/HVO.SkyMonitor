@@ -323,6 +323,65 @@ public sealed class CameraAgentDatabaseBaselineTests
         await AssertRefusedWithoutMutationAsync(harness, "identity", path).ConfigureAwait(false);
     }
 
+    [TestMethod]
+    [DataRow("MigrationId")]
+    [DataRow("ProductVersion")]
+    public async Task IdentityRefusesMalformedHistoryWithoutMutation(string remainingColumn)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var path = harness.StorePath(Identity);
+        using (var database = Open(path))
+        {
+            _ = Scalar(database, remainingColumn == "MigrationId"
+                ? """CREATE TABLE "__EFMigrationsHistory"("MigrationId" TEXT PRIMARY KEY);"""
+                : """CREATE TABLE "__EFMigrationsHistory"("ProductVersion" TEXT NOT NULL);""");
+        }
+
+        var error = await AssertRefusedWithoutMutationAsync(harness, "identity", path).ConfigureAwait(false);
+        Assert.IsInstanceOfType<InvalidDataException>(error);
+        Assert.IsInstanceOfType<SqliteException>(error.InnerException);
+    }
+
+    [TestMethod]
+    public async Task IdentityRefusesHotRollbackJournalWithoutReplayingLiveFiles()
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var path = harness.StorePath(Identity);
+        using (var database = Open(path))
+            _ = Scalar(database, "CREATE TABLE AspNetUsers(Id TEXT PRIMARY KEY);");
+        MakeHotRollbackJournal(path, version: 0, spilledVersion: 1);
+
+        var error = await AssertRecoveryFilesUntouchedAsync(path, "-journal", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
+        Assert.IsInstanceOfType<InvalidDataException>(error);
+        Assert.IsInstanceOfType<SqliteException>(error.InnerException);
+        Assert.AreEqual(SQLitePCL.raw.SQLITE_READONLY_ROLLBACK, ((SqliteException)error.InnerException).SqliteExtendedErrorCode);
+    }
+
+    [TestMethod]
+    [DataRow("rawIngress", "DROP INDEX ix_raw_captures_gallery_time;")]
+    [DataRow("transientRuntime", "DROP INDEX ix_transient_capture_work_backlog;")]
+    [DataRow("environmentalObservations", "DROP TABLE environmental_location_held_polls;")]
+    [DataRow("localAutomations", "DROP TABLE automation_script_stops;")]
+    [DataRow("nightlyProducts", "DROP TABLE nightly_window_products;")]
+    [DataRow("calibrationFamilies", "DROP TABLE calibration_families;")]
+    public async Task CurrentSqliteSchemaDriftRequiresFreshInstall(string store, string drift)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        if (store == "transientRuntime")
+            await harness.OpenStoreAsync("rawIngress").ConfigureAwait(false);
+        await harness.OpenStoreAsync(store).ConfigureAwait(false);
+        var path = StoreDatabasePath(harness, store == "transientRuntime" ? "rawIngress" : store);
+        using (var database = Open(path))
+        {
+            _ = Scalar(database, drift);
+            Assert.AreEqual(1L, Scalar(database, "PRAGMA user_version;"));
+        }
+        SqliteConnection.ClearAllPools();
+
+        var error = await AssertRefusedWithoutMutationAsync(harness, store, path).ConfigureAwait(false);
+        Assert.IsInstanceOfType<InvalidDataException>(error);
+    }
+
     private static string StoreDatabasePath(CameraAgentStateStoreHarness harness, string store)
         => harness.StorePath(CameraAgentStateContractsLabelTests.Stores.Single(entry => entry.Store == store).Location);
 
@@ -392,7 +451,7 @@ public sealed class CameraAgentDatabaseBaselineTests
             .Select(suffix => KeyValuePair.Create(suffix, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path + suffix)))))
             .ToArray();
 
-    private static async Task AssertRefusedWithoutMutationAsync(CameraAgentStateStoreHarness harness, string store, string path)
+    private static async Task<Exception> AssertRefusedWithoutMutationAsync(CameraAgentStateStoreHarness harness, string store, string path)
     {
         var before = await ReadDurableFilesAsync(path).ConfigureAwait(false);
         var error = await Assert.ThrowsAsync<Exception>(() => harness.OpenStoreAsync(store)).ConfigureAwait(false);
@@ -402,6 +461,7 @@ public sealed class CameraAgentDatabaseBaselineTests
         CollectionAssert.AreEqual(before.Keys.ToArray(), after.Keys.ToArray(), store);
         foreach (var (file, bytes) in before)
             CollectionAssert.AreEqual(bytes, after[file], $"{store}: {file}");
+        return error;
     }
 
     private static async Task<Dictionary<string, byte[]>> ReadDurableFilesAsync(string path)
