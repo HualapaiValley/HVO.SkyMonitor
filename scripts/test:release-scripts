@@ -439,7 +439,8 @@ expect_check_refusal "a tag a published release already has" "A release or draft
 expect_check "a final release's tag no release or draft has" unreleased v1.2.0
 expect_check "a release candidate's tag no release or draft has" unreleased v1.2.0-rc.1
 expect_check "a beta's tag no release or draft has" unreleased v1.2.0-beta.12
-for tag in v1.2 v1.2.0-rc.0 v1.2.0-beta.0 v1.2.0-beta.01 v1.2.0-beta v1.2.0-beta-1 1.2.0 v1.2.0+build; do
+for tag in v1.2 v1.2.0-rc.0 v1.2.0-beta.0 v1.2.0-beta.01 v1.2.0-beta v1.2.0-beta-1 \
+    v1.2.0-beta.1.2 v1.2.0-beta.1-rc.1 1.2.0 v1.2.0+build; do
     expect_check_refusal "the tag $tag" "$tag is not a release tag: vX.Y.Z, vX.Y.Z-beta.N, vX.Y.Z-rc.N or vX.Y.Z-dev.N." unreleased "$tag"
 done
 check_case unreleased-page-2
@@ -1184,7 +1185,7 @@ expect_assets_refusal() {
     fi
     grep -Fq -- "$message" "$test_root/assets.err" || { cat "$test_root/assets.err" >&2; fail "the asset script refused $* without saying: $message"; }
 }
-# A second data family must not bypass the separate HYG 4.4 adoption hold.
+# HYG 4.4 is the default release star catalog.
 grep -Fq 'build-hyg-v44.sh --fetch' "$repo_root/scripts/release:assets" || fail "the default release star catalog must be HYG 4.4"
 expect_assets_refusal "must be a release version" --version 1.2.0+build --output "$test_root/out" --image-oci "$test_root/out.tar"
 expect_assets_refusal "must be a release version" --version v1.2.0 --output "$test_root/out" --image-oci "$test_root/out.tar"
@@ -1227,7 +1228,8 @@ expect_version_refusal "is not a release version" --check "$prefix-beta.01"
 expect_version_refusal "is not a release tag" --tag "v$prefix-dev.1"
 expect_version_refusal "is not a release tag" --tag "$prefix"
 expect_version_refusal "is not a release tag" --tag "v$prefix-rc.0"
-for tag in "v$prefix-beta.0" "v$prefix-beta.01" "v$prefix-beta" "v$prefix-beta-1" "v0$prefix-beta.1" "v$prefix-beta.1+build"; do
+for tag in "v$prefix-beta.0" "v$prefix-beta.01" "v$prefix-beta" "v$prefix-beta-1" "v0$prefix-beta.1" \
+    "v$prefix-beta.1+build" "v$prefix-beta.1.2" "v$prefix-beta.1-rc.1"; do
     expect_version_refusal "is not a release tag" --tag "$tag"
 done
 expect_version_refusal "is for $other_version, but Directory.Build.props holds $prefix" --tag "v$other_version"

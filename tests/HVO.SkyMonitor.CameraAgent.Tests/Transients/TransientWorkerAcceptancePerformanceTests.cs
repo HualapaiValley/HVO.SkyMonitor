@@ -916,8 +916,6 @@ public sealed class TransientWorkerAcceptancePerformanceTests
             ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
             ["CameraAgent:TransientDetection:Required"] = required.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100",
-            ["CameraAgent:CaptureDistribution:UploadEnabled"] =
-                "false",
             ["CameraAgent:CaptureDistribution:RequiredMaximumPendingCount"] = "20000",
             ["CameraAgent:CaptureDistribution:RequiredMaximumPendingBytes"] = "200000000000",
             ["CameraAgent:CaptureDistribution:OptionalMaximumPendingBytes"] = "20000000000"

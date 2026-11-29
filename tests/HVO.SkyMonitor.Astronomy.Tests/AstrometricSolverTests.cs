@@ -73,6 +73,9 @@ public sealed class AstrometricSolverTests
         Assert.IsNull(calculator.EquatorialToPixel(new(2, double.NaN)));
         const AstrometricPixelSpace invalidSpace = (AstrometricPixelSpace)(-1);
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => calculator.HorizontalToPixel(new(-.001, 180), invalidSpace));
+        var invalidSpaceException = Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => calculator.EquatorialToPixel(new(24, 0), invalidSpace));
+        Assert.AreEqual("space", invalidSpaceException.ParamName);
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => calculator.MapTrack([], invalidSpace));
         Assert.ThrowsExactly<ArgumentException>(() => mapping.CreateCalculator(readout with { RoiWidth = 1023 }));
         Assert.ThrowsExactly<ArgumentException>(() => calculator.MapTrack(new PixelPoint[AstrometricCaptureCalculator.MaximumTrackSamples + 1]));

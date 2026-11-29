@@ -78,7 +78,7 @@ candidate, a pre-release or a fix to an older line never moves it.
 **Integration pre-releases** (`vX.Y.Z-dev.<n>`) can be cut from an integration branch for smoke testing. They carry the
 same assets, are marked as GitHub pre-releases, need no CHANGELOG section, and never move `latest`.
 
-**The pre-release exception** (decision D8). The approval and the end-to-end job above are for final releases and
+**The pre-release exception** (decision D8). The approval and the end-to-end job above are for final releases,
 release candidates and SkyMonitor betas. An integration pre-release follows them except in these ways:
 - **The human step is the owner's tag.** An annotated `vX.Y.Z-dev.<n>` tag that only the owner can push, under the
   release-tag ruleset, on a commit the integration branch's required checks passed. There is no environment approval.

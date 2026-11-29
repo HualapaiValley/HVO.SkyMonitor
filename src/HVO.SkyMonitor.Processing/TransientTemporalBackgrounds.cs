@@ -16,9 +16,7 @@ public enum TransientTemporalBackgroundKind
 public enum TransientDetectorExecutionMode
 {
     Off,
-    Edge,
-    Central,
-    Hybrid
+    Edge
 }
 
 /// <summary>Prevents temporal request/window construction when transient processing is off.</summary>

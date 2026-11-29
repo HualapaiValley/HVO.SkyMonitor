@@ -1433,7 +1433,7 @@ for case in cases:
 
         if case in DIRECT_CHECK_CASES:
             direct = subprocess.run(
-                ["python3", "-I", "scripts/ci/restore-imports.py", "check-source", cert_base, source_hash],
+                ["python3", "-I", "-B", "scripts/ci/restore-imports.py", "check-source", cert_base, source_hash],
                 cwd=repo, capture_output=True, text=True,
             )
             if direct.returncode == 0:
@@ -1635,7 +1635,7 @@ run_fast_group_3() {
   git -C "$repo" commit -qam doc-change
   fast_reason_in "$repo" 'project inventory unavailable' "$encoding_decl_base" "$(git -C "$repo" rev-parse HEAD)"
   # Focused unit assertions for restore-imports.py XML encoding guards (double BOM and NUL byte).
-  python3 -I - "$repo_root/scripts/ci/restore-imports.py" "$repo/.git" <<'PY_RESTORE_XML'
+  python3 -I -B - "$repo_root/scripts/ci/restore-imports.py" "$repo/.git" <<'PY_RESTORE_XML'
 import importlib.util, pathlib, sys
 
 spec = importlib.util.spec_from_file_location("restore_imports", sys.argv[1])

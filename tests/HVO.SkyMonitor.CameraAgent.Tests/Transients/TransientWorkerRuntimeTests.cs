@@ -379,9 +379,7 @@ public sealed partial class TransientWorkerRuntimeTests
             {
                 ["CameraAgent:RawIngressRoot"] = root,
                 ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
-                ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100",
-                ["CameraAgent:CaptureDistribution:UploadEnabled"] =
-                    (mode == TransientOperatingMode.Edge).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100"
             };
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
             var services = new ServiceCollection();
@@ -2384,9 +2382,7 @@ public sealed partial class TransientWorkerRuntimeTests
             ["CameraAgent:RawIngressRoot"] = root,
             ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
             ["CameraAgent:TransientDetection:ExposureIntegratedStarMask"] = exposureIntegratedStarMask.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100",
-            ["CameraAgent:CaptureDistribution:UploadEnabled"] =
-                (mode == TransientOperatingMode.Edge).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100"
         };
         if (maximumAdjacentStartIntervalSeconds.HasValue)
         {

@@ -35,7 +35,6 @@
 .ops-pipeline-node .node-port.in { right: auto; left: -.23rem; }
 .ops-pipeline-node.source { border-color: rgba(88, 166, 255, .5); background: linear-gradient(145deg, #13243a, #0d1623); }
 .ops-pipeline-node.transient { border-color: rgba(188, 140, 255, .42); background: linear-gradient(145deg, #1b1728, #101522); }
-.ops-pipeline-node.transient.central { border-style: dashed; }
 .ops-pipeline-node.transient .node-port { border-color: #bc8cff; }
 .ops-pipeline-node.transient:hover, .ops-pipeline-node.transient.active { border-color: #bc8cff; background: linear-gradient(145deg, #241c38, #141a2b); }
 .ops-pipeline-node.transient.active { box-shadow: 0 0 0 2px rgba(188, 140, 255, .22); }

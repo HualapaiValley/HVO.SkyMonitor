@@ -235,10 +235,6 @@ public sealed partial class QuarantinePage : ComponentBase, IAsyncDisposable
     private void NavigateToCursor(string? cursor) =>
         NavigationManager.NavigateTo(NavigationManager.GetUriWithQueryParameter("cursor", cursor));
 
-    private string AliasUrl(string alias) => NavigationManager.GetUriWithQueryParameters(
-        "/operations/quarantine",
-        new Dictionary<string, object?> { ["alias"] = alias });
-
     private string SourceClass(string kind) =>
         string.Equals(_page?.Kind ?? (string.IsNullOrWhiteSpace(Kind) ? "RawEvidence" : Kind), kind, StringComparison.OrdinalIgnoreCase)
             ? "active"

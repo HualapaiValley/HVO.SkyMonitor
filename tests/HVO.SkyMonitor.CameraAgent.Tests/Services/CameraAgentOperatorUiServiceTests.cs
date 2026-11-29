@@ -275,6 +275,7 @@ public sealed partial class CameraAgentOperatorUiServiceTests
     }
 
     [TestMethod]
+    // Old quarantine links can still contain these retired source names.
     [DataRow("Artifact")]
     [DataRow("Environmental")]
     public async Task GetQuarantinePageAsync_RejectsRetiredSourceAtEntryAsync(string kind)
