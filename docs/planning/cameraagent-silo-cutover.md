@@ -826,6 +826,12 @@ Recovery moves through these states, and each claims only what its evidence supp
 
 ### 8.3 Early-abort ordering
 
+Before production work begins at a site, the product owner gives an explicit site go-ahead
+after reviewing the installed qualification and the #1975 rehearsal. Operations executes
+the production work and records the handoff. Record the exact `0.10.0-beta.1` release
+and image digests. Verify `SHA256SUMS` and GitHub build provenance attestations for the
+release assets and CameraAgent image before installation.
+
 Stop the candidate and release its camera mapping. Keep the obsolete instance fenced. Read the
 candidate's durable admission journal, spool and publication records to determine whether the
 candidate admitted work. If there were no admissions, repair or retry the fresh install before
@@ -1128,7 +1134,8 @@ Settled: the first Silo release uses the centered profile, and its launch is hel
 
 | Decision | Recommendation | Decides |
 | --- | --- | --- |
-| Authority-preserving restore route for the former owner (8.3) | Provide a route meeting the 8.3 conditions before the canary, as an installer change outside #1965. Until then an early abort leaves the candidate, the former instance and the camera fenced. | Roy, before #1975 |
+| Site cutover authorization (8.3) | Settled. The product owner gives explicit go-ahead for the site after reviewing qualification and rehearsal evidence. Operations executes the production work and records the handoff. | Product owner and operations |
+| `0.10.0-beta.1` release trust (8.3) | Settled. Verify `SHA256SUMS` and GitHub build provenance attestations for release assets and the exact CameraAgent image digest before install. Record the pinned Silo image identities. | Product owner, before #1975 |
 | Survivor protection mechanism (7.3) | Qualify non-expiring per-version legal holds on the pinned archive release; without them, every local eviction needs role-scoped last-copy authorization | #1969 evidence |
 | Storage drain for takeover (7.2) | Qualify Silo stop, exit verification and data-root exclusivity on the pinned release; until then takeover on retained storage stays fenced | #1966 evidence |
 | Durable acknowledged versions on the pinned Silo (5.3) | #1966 qualifies the disk-sync profile; if it cannot, publication needs a contract revision for a closed-state remap alternative | #1966 evidence, then Roy |

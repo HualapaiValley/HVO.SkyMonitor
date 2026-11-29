@@ -1,0 +1,360 @@
+"""Local Docker ownership and exact-version S3 reads for the disposable qualifier."""
+
+import datetime as dt
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import time
+from urllib.parse import quote, urlencode
+import xml.etree.ElementTree as ET
+
+ID = re.compile(r"[0-9a-f]{64}")
+PIN = "sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
+IMAGE = "docker.io/pgsty/silo@" + PIN
+CHILDREN = {
+    "amd64": (
+        "sha256:6f48a60830eb101e19f955124914554d73c4a4721396d3d13d61634e1396eadf",
+        "sha256:f8cec3d6c63585d664c035acecfacb92dc974ab70c1f57a528d5baa3c224e082",
+    ),
+    "arm64": (
+        "sha256:dad2a4bc279f9095d9835398dda266abd4f2f7486d0cb66a071951f1e4a6791d",
+        "sha256:66e09caa8c3e0e834de2202d9a4c45a9a0608f63ab2061a8f3953ae23fc135e7",
+    ),
+}
+LABEL = "io.hvo.qualification.invocation"
+INSTANCE_LABEL = "io.hvo.skymonitor.instance-id"
+PROJECT_LABEL = "com.docker.compose.project"
+
+
+class QualificationError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise QualificationError(message)
+
+
+def canonical(path, *, exists=True):
+    path = Path(path)
+    require(path.is_absolute() and path.resolve(strict=exists) == path, "path must be absolute and canonical")
+    return path
+
+
+def private(path, *, directory=True):
+    info = path.stat(follow_symlinks=False)
+    shape = stat.S_ISDIR if directory else stat.S_ISREG
+    require(shape(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+            "expected an owner-only directory or file")
+    return path
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create_file(path, content):
+    with path.open("x", encoding="utf-8") as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
+    sync_directory(path.parent)
+
+
+class Commands:
+    def __init__(self, seconds):
+        self.deadline = time.monotonic() + seconds
+
+    def run(self, args, *, env=None, data=None, cwd=None, seconds=30, log=None):
+        remaining = self.deadline - time.monotonic()
+        require(remaining > 0, "command deadline elapsed")
+        with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE if log is None else log,
+                              stderr=subprocess.DEVNULL if log is None else log,
+                              text=True, start_new_session=True) as child:
+            try:
+                result, _ = child.communicate(data, timeout=min(seconds, remaining))
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+                raise
+            require(child.returncode == 0, f"{Path(args[0]).name} command failed (exit {child.returncode})")
+            return result
+
+
+class Docker:
+    def __init__(self, command, socket, config, invocation, root, instance=None):
+        self.command = command
+        socket = canonical(socket)
+        require(stat.S_ISSOCK(socket.stat().st_mode), "Docker must use a local Unix socket")
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("DOCKER_", "COMPOSE_")) and key != "BUILDX_BUILDER"}
+        self.env.update(DOCKER_CONFIG=str(config), DOCKER_HOST=f"unix://{socket}")
+        self.invocation = invocation
+        self.instance = instance
+        self.project = "hvo-skymonitor-" + instance.replace("-", "") if instance else None
+        self.root = root
+        self.ids = {"container": set(), "network": set()}
+        self.names = {"container": set(), "network": set()}
+        if instance:
+            self.names["container"].update((self.project, self.project + "-silo", self.project + "-replay"))
+            self.names["network"].update((self.project + "_default", self.project + "_silo"))
+
+    def run(self, *args, data=None, seconds=30):
+        return self.command.run(["docker", *args], env=self.env, data=data, seconds=seconds)
+
+    @staticmethod
+    def arch(name):
+        return {"x86_64": "amd64", "aarch64": "arm64"}.get(name, name)
+
+    def native_arch(self):
+        info = json.loads(self.run("info", "--format", "{{json .}}"))
+        arch = self.arch(os.uname().machine)
+        require(os.uname().sysname == info["OSType"].capitalize() == "Linux" and
+                arch in CHILDREN and self.arch(info["Architecture"]) == arch,
+                "the host and local Docker daemon must use the same supported Linux architecture")
+        return arch
+
+    def listing(self, kind):
+        flags = ["--all"] if kind == "container" else []
+        output = self.run(kind, "ls", *flags, "--no-trunc", "--quiet")
+        items = output.splitlines()
+        require(all(ID.fullmatch(item) for item in items) and len(set(items)) == len(items),
+                "Docker inventory did not return unique full IDs")
+        return items
+
+    def inspect(self, kind, identity):
+        value = json.loads(self.run(kind, "inspect", identity))
+        require(isinstance(value, list) and len(value) == 1 and value[0]["Id"] == identity,
+                "Docker inspection did not return the requested ID")
+        return value[0]
+
+    def inspect_if_present(self, kind, identity):
+        try:
+            return self.inspect(kind, identity)
+        except QualificationError:
+            if identity in self.listing(kind):
+                raise
+            return None
+
+    def labels(self, kind, item):
+        return (item["Config"]["Labels"] if kind == "container" else item["Labels"]) or {}
+
+    def owns(self, kind, item):
+        labels = self.labels(kind, item)
+        if labels.get(LABEL) == self.invocation:
+            return True
+        if self.instance is None:
+            return False
+        if kind == "network":
+            return labels.get(PROJECT_LABEL) == self.project and item["Name"] in self.names[kind]
+        if labels.get(INSTANCE_LABEL) != self.instance:
+            return False
+        return labels.get(PROJECT_LABEL) == self.project or labels.get("io.hvo.skymonitor.component") == "SiloProbe"
+
+    def inventory(self, *, check_mounts=False):
+        owned = []
+        foreign = []
+        for kind in self.ids:
+            for identity in self.listing(kind):
+                item = self.inspect_if_present(kind, identity)
+                if item is None:
+                    continue
+                name = item["Name"].lstrip("/")
+                if self.owns(kind, item):
+                    owned.append((kind, identity))
+                elif identity in self.ids[kind] or name in self.names[kind]:
+                    foreign.append((kind, identity))
+                elif check_mounts and kind == "container":
+                    for mount in item["Mounts"]:
+                        source = mount.get("Source") or ""
+                        if not source.strip():
+                            continue
+                        source = Path(source).resolve()
+                        require(not (source == self.root or source in self.root.parents or self.root in source.parents),
+                                "an existing container has an overlapping mount")
+        return owned, foreign
+
+    def require_fresh(self):
+        owned, foreign = self.inventory(check_mounts=True)
+        require(not owned and not foreign, "Docker resources already occupy the reserved identity or names")
+
+    def create(self, kind, name, *args):
+        self.names[kind].add(name)
+        self.require_name_free(kind, name)
+        flags = ["--name", name] if kind == "container" else []
+        identity = self.run(kind, "create", "--label", f"{LABEL}={self.invocation}",
+                            *flags, *args, *([name] if kind == "network" else [])).strip()
+        require(ID.fullmatch(identity), "Docker create did not return a full ID")
+        self.ids[kind].add(identity)
+        item = self.inspect(kind, identity)
+        require(item["Name"].lstrip("/") == name and self.labels(kind, item).get(LABEL) == self.invocation,
+                "created resource did not read back with its invocation label")
+        return identity
+
+    def require_name_free(self, kind, name):
+        for identity in self.listing(kind):
+            item = self.inspect_if_present(kind, identity)
+            require(item is None or item["Name"].lstrip("/") != name, "reserved Docker name is already in use")
+
+    def cleanup(self):
+        self.command = Commands(120)
+        owned, _ = self.inventory()
+        for kind, identity in owned:
+            item = self.inspect_if_present(kind, identity)
+            if item is not None and self.owns(kind, item):
+                flags = ["--force"] if kind == "container" else []
+                try:
+                    self.run(kind, "rm", *flags, identity)
+                except QualificationError:
+                    if identity in self.listing(kind):
+                        raise
+        owned, foreign = self.inventory()
+        require(not owned and not foreign, "final Docker inventory is not empty for this invocation")
+
+
+def check_silo(item, arch, *, sync="on"):
+    manifest, config = CHILDREN[arch]
+    descriptor = item.get("ImageManifestDescriptor") or {}
+    if descriptor:
+        image_ok = (item["Image"] in (PIN, manifest) and descriptor["digest"] == manifest and
+                    descriptor["platform"]["architecture"] == arch and descriptor["platform"]["os"] == "linux")
+    else:
+        image_ok = item["Image"] == config
+    require(image_ok, "running Silo is not the pinned native image")
+    require(f"MINIO_FS_OSYNC={sync}" in item["Config"]["Env"] and not item["HostConfig"]["PortBindings"],
+            "Silo sync or private listener contract differs")
+    networks = list(item["NetworkSettings"]["Networks"].values())
+    require(len(networks) == 1 and networks[0]["NetworkID"], "Silo must join exactly one private network")
+    return {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": sync}, networks[0]
+
+
+def retry(action, seconds, message, *, process=None):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if process is not None:
+            require(process.poll() is None, "the local CameraAgent process exited")
+        try:
+            result = action()
+        except (OSError, http.client.HTTPException):
+            result = None
+        if result:
+            return result
+        time.sleep(0.2)
+    raise QualificationError(message)
+
+
+class S3:
+    def __init__(self, host, port, bucket, access, secret):
+        self.host = host
+        self.port = port
+        self.bucket = bucket
+        self.access = access
+        self.secret = secret
+
+    def open(self, method, key, *, version=None, body=b"", content_type=None, query=None):
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        scope = f"{stamp[:8]}/us-east-1/s3/aws4_request"
+        payload_hash = hashlib.sha256(body).hexdigest()
+        path = quote(f"/{self.bucket}/{key}", safe="/")
+        if not key:
+            path = path.rstrip("/")
+        query = dict(query or {})
+        if version is not None:
+            query["versionId"] = version
+        if method == "VERSION":
+            query["versioning"] = ""
+        query = urlencode(sorted(query.items()), quote_via=quote)
+        method = "PUT" if method == "VERSION" else method
+        headers = {"host": f"{self.host}:{self.port}", "x-amz-content-sha256": payload_hash, "x-amz-date": stamp}
+        if content_type is not None:
+            headers["content-type"] = content_type
+        headers = dict(sorted(headers.items()))
+        signed = ";".join(headers)
+        canonical_headers = "".join(f"{key}:{value}\n" for key, value in headers.items())
+        request = f"{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{payload_hash}"
+        message = f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(request.encode()).hexdigest()}"
+        signing_key = ("AWS4" + self.secret).encode()
+        for part in scope.split("/"):
+            signing_key = hmac.digest(signing_key, part.encode(), "sha256")
+        signature = hmac.digest(signing_key, message.encode(), "sha256").hex()
+        headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, SignedHeaders={signed}, Signature={signature}"
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        try:
+            connection.request(method, path + ("?" + query if query else ""), body=body, headers=headers)
+            return connection, connection.getresponse()
+        except BaseException:
+            connection.close()
+            raise
+
+    def request(self, method, key="", *, limit=16 * 1024 * 1024, **kwargs):
+        for delay in (0.25, 0.5, 1, 2, 4, 4, 4, None):
+            connection, response = self.open(method, key, **kwargs)
+            try:
+                initializing = False
+                if response.status == 503 and delay is not None:
+                    error = response.read(8192)
+                    initializing = (b"<Code>XMinioServerNotInitialized</Code>" in error or
+                                    response.getheader("x-minio-error-code") == "XMinioServerNotInitialized")
+                if not initializing:
+                    require(response.status in (200, 201, 204), f"Silo {method} returned HTTP {response.status}")
+                    payload = response.read(limit + 1)
+                    require(len(payload) <= limit, "Silo response exceeded its length bound")
+                    return payload, response.getheader("x-amz-version-id")
+            finally:
+                connection.close()
+            time.sleep(delay)
+
+    def object_versions(self, key):
+        body, _ = self.request("GET", query={"prefix": key, "versions": ""})
+        try:
+            listing = ET.fromstring(body)
+        except ET.ParseError:
+            raise QualificationError("Silo exact-key version enumeration was invalid") from None
+        require(listing.findtext("{*}IsTruncated") == "false", "Silo exact-key version enumeration was truncated")
+        return {item.findtext("{*}VersionId") for item in listing
+                if item.tag.rsplit("}", 1)[-1] in ("Version", "DeleteMarker") and item.findtext("{*}Key") == key}
+
+    def verify(self, locator, *, document=False):
+        require(locator["bucket"] == self.bucket, "publication names a different bucket")
+        connection, response = self.open("GET", locator["key"], version=locator["versionId"])
+        try:
+            require(response.status == 200 and response.getheader("x-amz-version-id") == locator["versionId"],
+                    "exact Silo version is unavailable")
+            hasher = hashlib.sha256()
+            size = 0
+            content = bytearray()
+            for block in iter(lambda: response.read(1024 * 1024), b""):
+                size += len(block)
+                require(size <= locator.get("length", 16 * 1024 * 1024), "Silo object length exceeds its committed bound")
+                hasher.update(block)
+                if document:
+                    content.extend(block)
+            require(hasher.hexdigest() == locator["sha256"] and size == locator.get("length", size),
+                    "exact Silo version has an unequal SHA-256 or length")
+            return (size, json.loads(content) if document else None)
+        finally:
+            connection.close()

@@ -526,7 +526,7 @@ is_deployment_path() {
     scripts/ci:* | scripts/test:ci-classification | scripts/release:* | scripts/test:release-images | scripts/test:release-install | scripts/test:release-scripts | scripts/test:cameraagent-r2r | scripts/cameraagent-release.targets | scripts/lib/*)
       return 0
       ;;
-    scripts/qualify:silo-runtime | scripts/test:silo-runtime-qualification | scripts/test:deployment-installer | scripts/test:deployment-installer-qualification | scripts/catalog/* | scripts/infra:operation-lock)
+    scripts/qualify:silo-runtime | scripts/test:silo-runtime-qualification | scripts/qualify:cameraagent-silo | scripts/test:cameraagent-silo-qualification | tests/scripts/test_cameraagent_silo_qualification.py | scripts/test:deployment-installer | scripts/test:deployment-installer-qualification | scripts/catalog/* | scripts/infra:operation-lock)
       return 0
       ;;
     deploy/*)
@@ -566,7 +566,7 @@ select_deployment_suites() {
     scripts/catalog/* | tests/fixtures/catalog/hyg-v44-subset.sqlite | scripts/infra:operation-lock)
       deployment_catalog="true"
       ;;
-    .dockerignore | src/HVO.SkyMonitor.CameraAgent/Dockerfile | scripts/test:deployment-installer | scripts/test:deployment-installer-qualification | scripts/release:* | scripts/test:release-images | scripts/test:release-install | scripts/test:release-scripts | scripts/test:cameraagent-r2r | scripts/cameraagent-release.targets | scripts/lib/* | src/HVO.SkyMonitor.Deployment.Cli/* | src/HVO.SkyMonitor.Deployment.Contracts/* | src/HVO.SkyMonitor.TerminalUi/* | tests/HVO.SkyMonitor.Deployment.Cli.Tests/* | tests/HVO.SkyMonitor.Deployment.Distribution.Tests/* | tools/HVO.SkyMonitor.Deployment.ReleaseTool/*)
+    .dockerignore | src/HVO.SkyMonitor.CameraAgent/Dockerfile | scripts/test:deployment-installer | scripts/test:deployment-installer-qualification | scripts/release:* | scripts/test:release-images | scripts/test:release-install | scripts/test:release-scripts | scripts/test:cameraagent-r2r | scripts/cameraagent-release.targets | scripts/lib/* | scripts/qualify:cameraagent-silo | scripts/test:cameraagent-silo-qualification | tests/scripts/test_cameraagent_silo_qualification.py | src/HVO.SkyMonitor.Deployment.Cli/* | src/HVO.SkyMonitor.Deployment.Contracts/* | src/HVO.SkyMonitor.TerminalUi/* | tests/HVO.SkyMonitor.Deployment.Cli.Tests/* | tests/HVO.SkyMonitor.Deployment.Distribution.Tests/* | tools/HVO.SkyMonitor.Deployment.ReleaseTool/*)
       deployment_installer="true"
       ;;
   esac

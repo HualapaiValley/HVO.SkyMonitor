@@ -1,0 +1,299 @@
+"""Deterministic fixture, independent witness journal, and qualification report."""
+
+from contextlib import closing
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+from cameraagent_silo_runtime import create_file, encode, require, sync_directory
+
+FORMAT = "cameraagent-silo-qualification/1"
+CADENCE = 20
+WEEK = 7 * 24 * 60 * 60 // CADENCE
+EPOCH = dt.datetime(2026, 1, 5, tzinfo=dt.timezone.utc)
+BASELINE = {
+    "archiveRestoreMbps": 820.9,
+    "directGetMbps": 904.8,
+    "localGetMbps": 1972,
+    "localPutOneWorkerMbps": 1038,
+    "localPutEightWorkersMbps": 1580,
+    "powerLossRecoverySeconds": None,
+    "serialCommittedMbps": 312,
+    "siloReplacementAmd64Seconds": 2.35,
+    "siloReplacementArm64Seconds": 2.61,
+    "tcpMbps": 936.38,
+}
+BUDGETS = {
+    "admissionMisses": ("max", 0),
+    "archiveReceiptP99Seconds": ("max", 300),
+    "catalogRtoSeconds": ("max", 1800),
+    "drainSeconds": ("max", 120),
+    "attendedSwitchoverSeconds": ("max", 1800),
+    "primaryArchiveRtoSeconds": ("max", 1800),
+    "primaryLocalRtoSeconds": ("max", 1800),
+    "publicationP95Seconds": ("max", 5),
+    "publicationP99Seconds": ("max", 10),
+    "reclaimedFractionWithin600Seconds": ("min", 0.95),
+    "replacementSeconds": ("max", 10),
+    "restoreHourMbps": ("min", 655),
+    "restoreDayMbps": ("min", 655),
+    "restoreWeekMbps": ("min", 655),
+    "restoreToTcpFraction": ("min", 0.7),
+    "resumeSeconds": ("max", 15),
+    "sealedBackupIntervalSeconds": ("max", 86400),
+    "spoolBacklogP99": ("max", 2),
+    "spoolBoundSeconds": ("min", 7200),
+    "spoolDrainBudgetFraction": ("max", 1),
+    "reclaimPendingBudgetFraction": ("max", 1),
+    "headroomReserveBytes": ("min", 0),
+    "startupSeconds": ("max", 60),
+    "switchoverSeconds": ("max", 300),
+    "switchoverReadySeconds": ("max", 120),
+}
+SCENARIOS = ("clean-local", "clean-archive", "degraded-cold-boot", "concurrent-restores",
+             "pressure-disabled", "pressure-unreachable", "pressure-full", "switchover",
+             "silo-failure", "replacement-restore", "semantic-readiness", "power-loss",
+             "compression-comparison", "same-route-tcp")
+SAFE_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
+SAFE_KEY = re.compile(r"(?:p|m|j)/[A-Za-z0-9_./-]{1,400}")
+HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def fixture(scale):
+    """Scaled smoke samples include all seven UTC days and preserve canonical slot identities."""
+    count = max(7, math.ceil(WEEK * scale))
+    for index in range(count):
+        slot = index * WEEK // count
+        for camera, encoding in (("mono", "Mono16"), ("color", "BayerRggb16")):
+            yield {
+                "camera": camera, "slot": slot, "utc": (EPOCH + dt.timedelta(seconds=slot * CADENCE)).isoformat(),
+                "encoding": encoding, "roles": ("raw", "preview", "science") if slot % 3 else ("raw", "preview"),
+                "dependency": f"{camera}-reference-{slot // 180}",
+                "sceneSeed": 2025 + slot,
+            }
+
+
+def percentile(values, fraction):
+    return sorted(values)[math.ceil(len(values) * fraction) - 1] if values else None
+
+
+class Ledger:
+    def __init__(self, path, *, stdout=False, exclusive=True):
+        self.output = path.open("x" if exclusive else "a", encoding="utf-8") if path else None
+        self.stdout = stdout
+        if path:
+            sync_directory(path.parent)
+
+    def write(self, row):
+        line = encode(row) + "\n"
+        if self.output:
+            self.output.write(line)
+            self.output.flush()
+            os.fsync(self.output.fileno())
+        if self.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def close(self):
+        if self.output:
+            self.output.close()
+
+
+class Witness:
+    """Number and hash each fsynced observation so verification rejects missing interior records."""
+
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.sequence = 0
+        self.previous = "0" * 64
+
+    def write(self, row):
+        self.sequence += 1
+        item = {"ordinal": self.sequence, "previous": self.previous, "event": row}
+        self.previous = hashlib.sha256(encode(item).encode()).hexdigest()
+        self.ledger.write({**item, "sha256": self.previous})
+
+    def close(self):
+        self.ledger.close()
+
+    @staticmethod
+    def events(path, *, on_truncated_tail=None):
+        previous = "0" * 64
+        for sequence, row in enumerate(witness_lines(path, on_truncated_tail=on_truncated_tail), 1):
+            checksum = row.pop("sha256")
+            require(set(row) == {"ordinal", "previous", "event"} and row["ordinal"] == sequence and
+                    row["previous"] == previous and hashlib.sha256(encode(row).encode()).hexdigest() == checksum,
+                    "witness sequence or digest chain differs")
+            previous = checksum
+            yield row["event"]
+
+
+def read_sql(path, sql, params=()):
+    require(path.is_file() and not path.is_symlink(), "CameraAgent SQLite database is absent or linked")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        connection.row_factory = sqlite3.Row
+        return [dict(row) for row in connection.execute(sql, params)]
+
+
+def admissions(path, after=0):
+    result = read_sql(path, """
+        SELECT raw_capture_row_id AS cursor, replace(capture_id, '-', '') AS capture, capture_sequence AS sequence,
+               payload_sha256 AS sha256, payload_length AS length, state,
+               committed_unix_ms AS committedMs, exposure_started_unix_ms AS startedMs
+        FROM raw_captures WHERE raw_capture_row_id > ? ORDER BY raw_capture_row_id LIMIT 256
+        """, (after,))
+    for row in result:
+        require(re.fullmatch("[0-9a-f]{32}", row["capture"]) and HASH.fullmatch(row["sha256"]),
+                "invalid capture identity in admission journal")
+    return result
+
+
+def publications(catalog, publisher, bucket, cursor=(0, 0, -1)):
+    rows = read_sql(catalog, """
+        SELECT p.group_id AS groupId, p.revision_id AS revisionId, p.group_kind AS groupKind,
+               p.generation, p.sequence, p.record_index AS ordinal, j.record_json AS record
+        FROM publications p JOIN journal_records j USING(generation, sequence, record_index)
+        WHERE p.state = 'visible' AND j.record_type = 'publish' AND j.rejection IS NULL
+          AND (p.generation, p.sequence, p.record_index) > (?, ?, ?)
+        ORDER BY p.generation, p.sequence, p.record_index LIMIT 256
+        """, cursor)
+    for row in rows:
+        record = json.loads(row.pop("record"))
+        raw_members = [member for member in record["members"] if member["required"]]
+        row["objects"] = [exact(record["manifest"]), *(exact(member) for member in raw_members)]
+        commit = read_sql(publisher, """
+            SELECT sha256, version_id AS versionId FROM journal_operations WHERE generation = ? AND sequence = ?
+            """, (row["generation"], row["sequence"]))
+        require(len(commit) == 1, "visible publication lacks its exact commit segment")
+        row["segment"] = dict(commit[0], bucket=bucket, key=f"j/g{row['generation']:06}/{row['sequence']:012}.json")
+        validate_publication(row, bucket)
+    return rows
+
+
+def exact(member):
+    return {**{key: member["locator"][key] for key in ("bucket", "key", "versionId")},
+            "sha256": member["sha256"], "length": member["length"]}
+
+
+def validate_publication(row, bucket):
+    require(SAFE_ID.fullmatch(row["groupId"]) and SAFE_ID.fullmatch(row["revisionId"]) and
+            SAFE_ID.fullmatch(row["groupKind"]), "invalid publication identity")
+    require(row["objects"] and row["objects"][0]["key"].startswith("m/"), "publication lacks a manifest")
+    for obj in [row["segment"], *row["objects"]]:
+        require(obj["bucket"] == bucket and SAFE_KEY.fullmatch(obj["key"]) and
+                all(part not in ("", ".", "..") for part in obj["key"].split("/")) and
+                SAFE_ID.fullmatch(obj["versionId"]) and HASH.fullmatch(obj["sha256"]),
+                "invalid exact locator in witness")
+        if "length" in obj:
+            require(type(obj["length"]) is int and obj["length"] >= 0, "invalid object length in witness")
+
+
+def verify_publication(s3, row):
+    validate_publication(row, s3.bucket)
+    length, segment = s3.verify(row["segment"], document=True)
+    require(segment["generation"] == row["generation"] and segment["sequence"] == row["sequence"],
+            "exact segment has a different journal position")
+    record = segment["records"][row["ordinal"]]
+    require(record["type"] == "publish" and record["groupId"] == row["groupId"] and
+            record["revisionId"] == row["revisionId"] and record["groupKind"] == row["groupKind"],
+            "exact segment has a different publication identity")
+    required = [exact(item) for item in record["members"] if item["required"]]
+    require(row["objects"] == [exact(record["manifest"]), *required], "witness differs from committed exact locators")
+    for index, obj in enumerate(row["objects"]):
+        size, manifest = s3.verify(obj, document=index == 0)
+        if manifest:
+            require(manifest["groupId"] == row["groupId"] and manifest["revisionId"] == row["revisionId"],
+                    "exact manifest has a different logical identity")
+        length += size
+    return length
+
+
+def in_flight(publisher):
+    groups = read_sql(publisher, """
+        SELECT g.group_id AS groupId, g.revision_id AS revisionId, g.state,
+          CASE
+            WHEN EXISTS(SELECT 1 FROM journal_pending p
+                        WHERE (p.purpose_group_id, p.purpose_revision_id) = (g.group_id, g.revision_id)
+                          AND p.attempt_in_flight = 1) THEN 'group-commit'
+            WHEN g.manifest_put_unresolved_unix_ms IS NOT NULL OR EXISTS(
+                 SELECT 1 FROM staged_members m WHERE (m.group_id, m.revision_id) = (g.group_id, g.revision_id)
+                 AND m.put_unresolved_unix_ms IS NOT NULL) THEN 'object-write'
+            ELSE 'staging'
+          END AS boundary
+        FROM staged_groups g WHERE g.state NOT IN ('visible', 'abandoned')
+        ORDER BY g.group_id, g.revision_id LIMIT 257
+        """)
+    require(len(groups) <= 256, "too many staged groups for one witness checkpoint")
+    require(all(SAFE_ID.fullmatch(row["groupId"]) and SAFE_ID.fullmatch(row["revisionId"]) for row in groups),
+            "invalid in-flight identity")
+    return groups
+
+
+def witness_lines(path, *, on_truncated_tail=None):
+    limit = 2**20
+    with path.open("rb") as source:
+        while True:
+            line = source.readline(limit)
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                require(len(line) < limit and on_truncated_tail is not None,
+                        "witness has a truncated or overlong record")
+                on_truncated_tail()
+                break
+            yield json.loads(line.decode("utf-8"))
+
+
+def observation_rows(metrics, prefix=""):
+    for name, value in sorted(metrics.items()):
+        if isinstance(value, dict):
+            yield from observation_rows(value, prefix + name + " ")
+        else:
+            yield f"| {prefix}{name} | {value if value is not None else 'missing'} |"
+
+
+def report(output, mode, architecture, source, metrics, scenarios):
+    checks = {}
+    for name, (direction, limit) in BUDGETS.items():
+        value = metrics.get(name)
+        meets = value is not None and (value <= limit if direction == "max" else value >= limit)
+        checks[name] = {"value": value, "direction": direction, "limit": limit,
+                        "status": "missing" if value is None else "pass" if meets else "fail"}
+    statuses = {name: scenarios.get(name, "missing") for name in SCENARIOS}
+    result = {
+        "format": FORMAT, "mode": mode, "architecture": architecture, "source": source,
+        "budgets": checks, "observations": metrics, "scenarios": statuses, "baseline": BASELINE,
+        "decision": "awaiting-product-owner-go-ahead" if
+        mode == "release" and set(statuses.values()) == {"pass"} and
+        all(item["status"] == "pass" for item in checks.values()) else "qualification-incomplete",
+        "siteChecklist": {
+            "nativeAmd64AndArm64Reports": "requires paired evidence",
+            "centeredPipelineCases": "requires accepted integration-source evidence",
+            "explicitSiteGoAhead": "product owner",
+            "executeProductionWork": "operations",
+        },
+    }
+    create_file(output / "report.json", json.dumps(result, indent=2, sort_keys=True) + "\n")
+    lines = ["# CameraAgent Silo qualification", "", f"Mode **{mode}**, native **{architecture}**.",
+             f"Result **{result['decision']}**.", "", "## Scenario results", "",
+             "| Scenario | Result |", "| --- | --- |"]
+    lines.extend(f"| {name} | {state} |" for name, state in statuses.items())
+    lines += ["", "## Cutover budgets", "", "| Measurement | Observed | Target | Result |", "| --- | ---: | ---: | --- |"]
+    lines.extend(f"| {name} | {item['value'] if item['value'] is not None else 'missing'} | "
+                 f"{'≤' if item['direction'] == 'max' else '≥'} {item['limit']} | {item['status']} |"
+                 for name, item in checks.items())
+    lines += ["", "## Measured observations", "", "| Measurement | Observed |", "| --- | ---: |"]
+    lines.extend(observation_rows(metrics))
+    lines += ["", "## Epic baseline", "", "| Measurement | Recorded baseline |", "| --- | ---: |"]
+    lines.extend(f"| {name} | {value if value is not None else 'unmeasured'} |" for name, value in sorted(BASELINE.items()))
+    lines += ["", "## Site decision", "", "- Pair the native amd64 and ARM64 reports for the same release.",
+              "- Link accepted centered-pipeline evidence and list open reconciliation cases.",
+              "- Obtain explicit site go-ahead from the product owner.",
+              "- Operations executes the production work after site go-ahead.", ""]
+    create_file(output / "report.md", "\n".join(lines))

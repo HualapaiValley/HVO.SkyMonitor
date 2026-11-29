@@ -1,0 +1,1022 @@
+"""Off-host contract checks for the qualification tool."""
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+import cameraagent_silo_qualification as qualification
+from cameraagent_silo_evidence import CADENCE, FORMAT, Ledger, WEEK, Witness, fixture, report, verify_publication, witness_lines
+from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
+from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
+
+
+class FixtureTests(unittest.TestCase):
+    def test_full_fixture_is_two_camera_seven_day_utc_cadence(self):
+        rows = list(fixture(1))
+        self.assertEqual(2 * 30240, len(rows))
+        for camera in ("mono", "color"):
+            selected = [r for r in rows if r["camera"] == camera]
+            self.assertEqual(list(range(WEEK)), [r["slot"] for r in selected])
+            starts = [dt.datetime.fromisoformat(r["utc"]) for r in selected]
+            self.assertTrue(all((b - a).total_seconds() == CADENCE for a, b in zip(starts, starts[1:])))
+            self.assertEqual(7, len({start.date() for start in starts}))
+            self.assertTrue(all(start.utcoffset() == dt.timedelta(0) for start in starts))
+            self.assertGreater(len({r["roles"] for r in selected}), 1)
+            self.assertLess(len({r["dependency"] for r in selected}), len(selected))
+
+    def test_smoke_fixture_uses_canonical_slots_and_covers_every_day(self):
+        scaled = list(fixture(0.0002))
+        self.assertEqual(scaled, list(fixture(0.0002)))
+        self.assertEqual(7, len({row["utc"][:10] for row in scaled}))
+        full = list(fixture(1))
+        self.assertTrue(all(row == full[2 * row["slot"] + (row["camera"] == "color")] for row in scaled))
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_ledger_fsync_and_exclusive_create(self):
+        with tempfile.TemporaryDirectory() as parent, patch("cameraagent_silo_evidence.os.fsync") as sync:
+            path = Path(parent) / "witness.jsonl"
+            ledger = Ledger(path)
+            try:
+                ledger.write({"format": FORMAT, "kind": "header"})
+                self.assertGreaterEqual(sync.call_count, 2)
+            finally:
+                ledger.close()
+            self.assertEqual([{"format": FORMAT, "kind": "header"}], list(witness_lines(path)))
+            with self.assertRaises(FileExistsError):
+                Ledger(path)
+            with path.open("a") as output:
+                output.write('{"kind":"publication"')
+            with self.assertRaisesRegex(QualificationError, "truncated"):
+                list(witness_lines(path))
+
+    def test_witness_chain_refuses_middle_record_omission(self):
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "witness.jsonl"
+            chain = Witness(Ledger(path))
+            try:
+                for ordinal in range(3):
+                    chain.write({"value": ordinal})
+            finally:
+                chain.close()
+            self.assertEqual([{"value": ordinal} for ordinal in range(3)], list(Witness.events(path)))
+            records = path.read_text().splitlines(keepends=True)
+            path.write_text(records[0] + records[2])
+            with self.assertRaisesRegex(QualificationError, "sequence or digest chain"):
+                list(Witness.events(path))
+
+    def test_power_loss_ignores_only_an_unterminated_bounded_tail(self):
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "witness.jsonl"
+            chain = Witness(Ledger(path))
+            chain.write({"kind": "header"})
+            chain.write({"kind": "checkpoint"})
+            chain.close()
+            complete = path.read_bytes()
+            truncated = Mock()
+            path.write_bytes(complete + b'{"event":"\xc3')
+            self.assertEqual([{"kind": "header"}, {"kind": "checkpoint"}],
+                             list(Witness.events(path, on_truncated_tail=truncated)))
+            truncated.assert_called_once_with()
+            truncated.reset_mock()
+            first, second = complete.splitlines(keepends=True)
+            for corrupt, error in ((first + b'{\n' + second, ValueError),
+                                   (first + second.replace(b'checkpoint', b'corrupted'), QualificationError),
+                                   (complete + b"x" * 2**20, QualificationError)):
+                path.write_bytes(corrupt)
+                with self.subTest(error=error), self.assertRaises(error):
+                    list(Witness.events(path, on_truncated_tail=truncated))
+            truncated.assert_not_called()
+
+    def test_missing_and_failed_evidence_never_recommends_adoption(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            report(root, "release", "arm64", {"commit": "a" * 40},
+                   {"admissionMisses": 1, "publicationP95Seconds": 5}, {"clean-local": "pass"})
+            document = json.loads((root / "report.json").read_text())
+            self.assertEqual("qualification-incomplete", document["decision"])
+            self.assertEqual("fail", document["budgets"]["admissionMisses"]["status"])
+            self.assertEqual("pass", document["budgets"]["publicationP95Seconds"]["status"])
+            self.assertEqual("missing", document["budgets"]["publicationP99Seconds"]["status"])
+            self.assertEqual("missing", document["scenarios"]["power-loss"])
+            self.assertNotIn(str(root), (root / "report.md").read_text())
+
+    def test_nested_observations_have_scalar_markdown_rows_and_unchanged_json(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            metrics = {"mono": {"restoreWindow": {"admissionMisses": 0, "publicationP99Seconds": None}}}
+            report(root, "smoke", "amd64", {}, metrics, {})
+            self.assertEqual(metrics, json.loads((root / "report.json").read_text())["observations"])
+            rows = (root / "report.md").read_text().splitlines()
+            self.assertIn("| mono restoreWindow admissionMisses | 0 |", rows)
+            self.assertIn("| mono restoreWindow publicationP99Seconds | missing |", rows)
+            self.assertFalse(any(row.startswith("| mono restoreWindow |") for row in rows))
+
+
+class ExactReadTests(unittest.TestCase):
+    def setUp(self):
+        self.s3 = Mock(bucket="disposable-bucket")
+        checksum = "a" * 64
+
+        def locator(key, version):
+            return {"bucket": self.s3.bucket, "key": key, "versionId": version}
+
+        self.manifest = dict(locator=locator("m/group/r1.json", "manifest-version"), length=3, sha256=checksum)
+        self.member = dict(locator=locator("p/full/raw", "raw-version"), length=5, sha256=checksum, required=True)
+        self.record = {"type": "publish", "groupId": "g", "revisionId": "r1", "groupKind": "capture",
+                       "manifest": self.manifest, "members": [self.member]}
+        self.row = {"groupId": "g", "revisionId": "r1", "groupKind": "capture", "generation": 1,
+                    "sequence": 2, "ordinal": 0,
+                    "segment": {**locator("j/g000001/000000000002.json", "segment-version"), "sha256": checksum},
+                    "objects": [{**obj["locator"], "length": obj["length"], "sha256": obj["sha256"]}
+                                for obj in (self.manifest, self.member)]}
+        self.segment = {"generation": 1, "sequence": 2, "records": [self.record]}
+        self.s3.verify.side_effect = [(8, self.segment), (3, {"groupId": "g", "revisionId": "r1"}), (5, None)]
+
+    def test_verifies_commit_manifest_and_original_member(self):
+        self.assertEqual(16, verify_publication(self.s3, self.row))
+        self.assertEqual(["segment-version", "manifest-version", "raw-version"],
+                         [call.args[0]["versionId"] for call in self.s3.verify.call_args_list])
+
+    def test_detects_missing_member_or_version_substitution(self):
+        self.row["objects"][1]["versionId"] = "later-version"
+        with self.assertRaisesRegex(QualificationError, "committed exact locators"):
+            verify_publication(self.s3, self.row)
+        self.assertEqual(1, self.s3.verify.call_count)
+
+    def test_detects_partial_group(self):
+        self.row["objects"].pop()
+        with self.assertRaisesRegex(QualificationError, "committed exact locators"):
+            verify_publication(self.s3, self.row)
+
+    def test_refuses_a_locator_outside_the_bound_bucket(self):
+        self.row["objects"][0]["bucket"] = "unrelated-bucket"
+        with self.assertRaisesRegex(QualificationError, "invalid exact locator"):
+            verify_publication(self.s3, self.row)
+        self.s3.verify.assert_not_called()
+
+
+class StartupTests(unittest.TestCase):
+    def test_s3_retries_initialization_503_and_closes_each_connection(self):
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        early = Mock(status=503)
+        early.read.return_value = b"<Error><Code>XMinioServerNotInitialized</Code></Error>"
+        ready = Mock(status=200)
+        ready.read.return_value = b""
+        ready.getheader.return_value = "version"
+        first, second = Mock(), Mock()
+        with patch.object(store, "open", side_effect=[(first, early), (second, ready)]) as request, \
+                patch("cameraagent_silo_runtime.time.sleep") as sleep:
+            self.assertEqual((b"", "version"), store.request("PUT", "sample", body=b"bytes"))
+        self.assertEqual([call("PUT", "sample", body=b"bytes")] * 2, request.call_args_list)
+        sleep.assert_called_once_with(.25)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    def test_s3_does_not_retry_other_503s(self):
+        store = S3("localhost", 9000, "fixture", "example", "secret")
+        response = Mock(status=503)
+        response.read.return_value = b"<Error><Code>SlowDown</Code></Error>"
+        with patch.object(store, "open", return_value=(Mock(), response)) as request, \
+                self.assertRaisesRegex(QualificationError, "HTTP 503"):
+            store.request("PUT", "sample", body=b"bytes")
+        request.assert_called_once()
+
+    def test_store_waits_on_minio_readiness(self):
+        client = Mock()
+        client.getresponse.side_effect = [Mock(status=503), Mock(status=200)]
+        with patch.object(qualification.http.client, "HTTPConnection", return_value=client), \
+                patch.object(qualification.time, "sleep"):
+            qualification.wait_store("localhost", 9000)
+        self.assertEqual([call("GET", "/minio/health/ready")] * 2, client.request.call_args_list)
+        self.assertEqual(2, client.close.call_count)
+
+    def test_agent_waits_for_local_silo_health_even_when_first_boot_is_queryable(self):
+        with tempfile.TemporaryDirectory() as parent:
+            agent = qualification.Agent(Path(parent), 1, "token", Mock())
+            agent.catalog.parent.mkdir()
+            agent.catalog.touch()
+            health = lambda state: json.dumps({"checks": [{"name": "silo-storage", "status": state}]})
+            with patch.object(agent, "api", side_effect=[
+                (200, '{"version":1}'), (503, health("Unhealthy")),
+                (200, '{"version":1}'), (503, health("Healthy")),
+            ]), patch.object(qualification.time, "sleep") as sleep:
+                self.assertEqual({"version": 1}, qualification.retry(agent.ready, 5, "not ready"))
+            sleep.assert_called_once()
+
+    def test_first_resume_retries_only_transient_failure(self):
+        agent = Mock()
+        agent.api.side_effect = [(503, b""), (409, b"refused")]
+        route = qualification.LIFECYCLE + "/first-resume"
+        payload = {"expectedVersion": 2, "firstBootId": "fixture"}
+        with patch.object(qualification.time, "sleep"):
+            self.assertEqual((409, b"refused"), qualification.startup_post(agent, route, payload))
+        self.assertEqual([call(route, method="POST", payload=payload, bounded=5)] * 2, agent.api.call_args_list)
+
+    def test_restore_plan_retries_after_restart(self):
+        agent = Mock()
+        plans = [{"page": {"position": i}, "next": {"position": 2} if i == 1 else None,
+                  "publications": [{"groupId": str(i), "revisionId": "1"}],
+                  "selectionSha256": "selection", "availabilitySha256": "availability"} for i in (1, 2)]
+        batches = [dict(state="complete", availabilityChanged=False, next=plan["next"], objects=[
+            dict(version={"tier": "local"}, bytes=5)]) for plan in plans]
+        agent.api.side_effect = [(503, b""), (200, json.dumps(plans[0])), (200, json.dumps(batches[0])),
+                                 (503, b""), (200, json.dumps(plans[0])),
+                                 (200, json.dumps(plans[1])), (200, json.dumps(batches[1]))]
+        restart = Mock()
+        with patch.object(qualification.time, "sleep"):
+            result = restore_selection(agent, {"captureId": "fixture"}, after_page=restart)
+        restart.assert_called_once()
+        self.assertEqual((2, 10), (result["pages"], result["verifiedBytes"]))
+
+
+class InstalledFixtureTests(unittest.TestCase):
+    instance = "12345678-1234-1234-1234-123456789abc"
+
+    def installed_files(self, root):
+        instance = qualification.deployment_paths(root, self.instance)
+        (instance / "config/secrets").mkdir(parents=True)
+        (instance / "state/raw").mkdir(parents=True)
+        create_file(instance / "config/camera-module.json", "{}")
+        setting = instance / "config/secrets/CameraAgent__ConfigFilePath"
+        create_file(setting, qualification.INSTALLER_CAMERA_PATH)
+        return instance, setting
+
+    def setUp(self):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        self.root = Path(parent.name)
+        self.source, self.setting = self.installed_files(self.root)
+        self.config = self.root / "input.json"
+        # The qualifier uses an owner-only umask in main.
+        prior = os.umask(0o077)
+        self.addCleanup(os.umask, prior)
+        for path in (self.setting, self.source / "config/camera-module.json"):
+            path.chmod(0o600)
+        create_file(self.config, json.dumps({
+            "module": {"type": "VirtualSky"}, "centeredExposure": {"executionVersion": "cameraagent-centered-exposure-v1"},
+            "schedule": {"setpointProfiles": [{"captureInterval": "00:00:20"}]},
+            "rig": {"sensor": {"pixelFormat": "BayerRggb16"}},
+        }, indent=2))
+        self.docker = Mock()
+        self.docker.owns.return_value = True
+
+    def test_fixture_digest_is_from_the_installed_centered_configuration(self):
+        result = qualification.installed_camera_fixture(self.config, self.source, self.docker, "primary")
+        destination = self.source / qualification.FIXTURE_CAMERA_FILE
+        self.assertEqual({"cameraFixtureSha256": digest(destination), "cameraPixelFormat": "BayerRggb16"}, result)
+        self.assertEqual(json.loads(self.config.read_text()), json.loads(destination.read_text()))
+        self.assertEqual(qualification.FIXTURE_CAMERA_PATH, self.setting.read_text())
+        self.assertEqual("{}", (self.source / "config/camera-module.json").read_text())
+        self.docker.run.assert_called_once_with("container", "stop", "primary", seconds=60)
+
+    def test_replacement_verifies_installer_configuration_then_resumes_the_same_fixture(self):
+        source = self.root / "p"
+        workspace = self.root / "replacement"
+        target = workspace / "p"
+        (source / "catalogs").mkdir()
+        retirement = source / "retirement"
+        retirement.mkdir()
+        fixture = qualification.installed_camera_fixture(self.config, self.source, self.docker, "primary")
+        self.docker.reset_mock()
+        self.docker.run.return_value = "disposable-daemon"
+        self.docker.inventory.return_value = ([], [])
+        agent, restored, evidence = Mock(), Mock(), Mock()
+        restored.ready.return_value = {"inForce": True, "resumed": False}
+        steps = []
+        backup_order = []
+        write = qualification.write_camera_path
+
+        def docker_run(*args, **_kwargs):
+            if args[:3] == ("container", "stop", "primary"):
+                backup_order.append(("stop", self.setting.read_text()))
+            if args[:3] == ("container", "start", "primary"):
+                backup_order.append(("start", self.setting.read_text()))
+            return "disposable-daemon"
+
+        def write_setting(path, value):
+            if path == self.setting:
+                backup_order.append(("swap", value))
+            write(path, value)
+
+        def ready():
+            backup_order.append(("ready", self.setting.read_text()))
+            return {"seeded": True}
+
+        self.docker.run.side_effect = docker_run
+        agent.ready.side_effect = ready
+
+        def run_installer(_runner, _docker, _executable, args, _log, *, read):
+            command = args[0]
+            steps.append(command)
+            if command == "backup":
+                backup_order.append(("backup", self.setting.read_text()))
+                self.assertEqual([("stop", qualification.FIXTURE_CAMERA_PATH)] +
+                                 [(step, qualification.INSTALLER_CAMERA_PATH)
+                                  for step in ("swap", "start", "ready", "backup")], backup_order)
+                agent.api.assert_not_called()
+                backup = backup_path
+                backup.parent.mkdir(parents=True)
+                create_file(backup, "fixture backup")
+                create_file(backup.parent / "archived-camera-path", self.setting.read_text())
+                receipt = backup.with_name(backup.name + ".json")
+                create_file(receipt, "{}")
+                return {"backup": {"archive": backup.name, "path": str(backup), "archiveSha256": digest(backup),
+                                   "archiveBytes": 14}, "warnings": [{"code": "silo-backup-receipt",
+                                   "message": "Keep receipt SHA-256 " + digest(receipt)}]}
+            if command == "silo-verify-backup":
+                return {"archiveSha256": digest(backup_path)}
+            if command == "silo-stage-recovery":
+                self.assertEqual(backup_path.read_bytes(), (target / "backups/fixture.tar.gz").read_bytes())
+                self.assertEqual(b"{}", (target / "backups/fixture.tar.gz.json").read_bytes())
+                return {"state": "restoring"}
+            if command == "silo-retire-primary":
+                self.assertEqual([(step, qualification.FIXTURE_CAMERA_PATH) for step in ("swap", "start", "ready")],
+                                 backup_order[-3:])
+                self.assertEqual(qualification.FIXTURE_CAMERA_PATH, self.setting.read_text())
+                return {"retirementDirectory": str(retirement), "retirementSha256": "a" * 64,
+                        "admissionsAfterCutoff": 0}
+            target_instance = target / "cameraagents" / self.instance
+            target_setting = target_instance / "config/secrets/CameraAgent__ConfigFilePath"
+            if command == "silo-activate-recovery":
+                self.installed_files(workspace)
+                archive_setting = backup_path.parent / "archived-camera-path"
+                target_setting.write_text(archive_setting.read_text())
+                self.assertEqual(qualification.INSTALLER_CAMERA_PATH, target_setting.read_text())
+                return {"state": "resume-ready"}
+            self.assertEqual("first-resume", command)
+            self.assertEqual(qualification.FIXTURE_CAMERA_PATH, target_setting.read_text())
+            self.assertEqual(fixture["cameraFixtureSha256"], digest(target_instance / qualification.FIXTURE_CAMERA_FILE))
+            restored.ready.assert_called_once()
+
+        backup_path = source / "backups/fixture.tar.gz"
+        with patch.multiple(qualification, installer=Mock(side_effect=run_installer),
+                            installed_application=Mock(side_effect=["primary", "primary", "replacement"]),
+                            installed_agent=Mock(return_value=(restored, None, None, None)),
+                            read_sql=Mock(return_value=[{"cursor": 3}]), admissions=Mock(return_value=[{}]),
+                            verify_publication=Mock(), write_camera_path=Mock(side_effect=write_setting)):
+            qualification.replacement_restore(Mock(), self.docker, self.root, "amd64",
+                                              {"instance": self.instance, "source": fixture}, agent, {}, evidence)
+        self.assertEqual(["backup", "silo-verify-backup", "silo-stage-recovery", "silo-retire-primary",
+                          "silo-activate-recovery", "first-resume"], steps)
+
+
+class ScopeTests(unittest.TestCase):
+    def test_python_startup_requires_version_and_tarfile_data_filter(self):
+        with patch.object(qualification.sys, "version_info", (3, 9)), self.assertRaisesRegex(
+                QualificationError, "use Python 3.12"):
+            qualification.main([])
+        with patch.object(qualification.tarfile.TarFile, "extractall", lambda self, path: None), self.assertRaisesRegex(
+                QualificationError, "tarfile data extraction filters"):
+            qualification.main([])
+
+    def test_no_local_power_loss_and_smoke_scale_is_bounded(self):
+        smoke = ["--root", "/fixture", "--output", "/evidence", "--local-build", "--smoke"]
+        self.assertTrue(arguments(smoke).smoke)
+        for extra in (["--phase", "arm", "--witness", "-", "--fault-window", "staging"],
+                      ["--scale", "nan"], ["--scale", "0"], ["--scale", "2"], ["--max-seconds", "1"]):
+            with self.subTest(extra=extra), self.assertRaises(QualificationError):
+                arguments([*smoke, *extra])
+
+    def test_native_child_and_sync_are_both_required(self):
+        for arch, (manifest, config) in CHILDREN.items():
+            image = {"Image": PIN, "ImageManifestDescriptor": {"digest": manifest,
+                     "platform": {"architecture": arch, "os": "linux"}},
+                     "Config": {"Env": ["MINIO_FS_OSYNC=on"]}, "HostConfig": {"PortBindings": None},
+                     "NetworkSettings": {"Networks": {"private": {"NetworkID": "network"}}}}
+            self.assertEqual(config, check_silo(image, arch)[0]["configDigest"])
+            image["ImageManifestDescriptor"]["platform"]["architecture"] = "unknown"
+            with self.assertRaisesRegex(QualificationError, "pinned native"):
+                check_silo(image, arch)
+            image["ImageManifestDescriptor"] = None
+            image["Image"] = config
+            image["Config"]["Env"] = ["MINIO_FS_OSYNC=off"]
+            with self.assertRaisesRegex(QualificationError, "sync"):
+                check_silo(image, arch)
+
+    def test_cleanup_refuses_foreign_reserved_name_and_does_not_remove_it(self):
+        docker = Docker.__new__(Docker)
+        owned = "a" * 64
+        foreign = "b" * 64
+        docker.instance = None
+        docker.invocation = "c" * 32
+        docker.ids = {"container": {owned}, "network": set()}
+        docker.names = {"container": {"fixture-a", "fixture-b"}, "network": set()}
+        docker.listing = Mock(side_effect=[[owned, foreign], [], [foreign], []])
+        items = {owned: {"Name": "/fixture-a", "Config": {"Labels": {"io.hvo.qualification.invocation": docker.invocation}}},
+                 foreign: {"Name": "/fixture-b", "Config": {"Labels": None}}}
+        docker.inspect = Mock(side_effect=lambda kind, identity: items[identity])
+        docker.run = Mock()
+        with self.assertRaisesRegex(QualificationError, "final Docker inventory"):
+            docker.cleanup()
+        docker.run.assert_called_once_with("container", "rm", "--force", owned)
+
+    def test_inventory_ignores_blank_tmpfs_source_and_still_rejects_real_overlap(self):
+        docker = Docker.__new__(Docker)
+        docker.root = Path.cwd() / "fixture"
+        docker.ids = {"container": set()}
+        docker.names = {"container": set()}
+        docker.instance = None
+        docker.invocation = "fixture"
+        docker.listing = Mock(return_value=["foreign"])
+        mounts = [{"Source": ""}, {"Source": "  "}]
+        docker.inspect = Mock(return_value={"Name": "/foreign", "Config": {"Labels": None}, "Mounts": mounts})
+        self.assertEqual(([], []), docker.inventory(check_mounts=True))
+        mounts.append({"Source": str(docker.root.parent)})
+        with self.assertRaisesRegex(QualificationError, "overlapping mount"):
+            docker.inventory(check_mounts=True)
+
+    def test_cleanup_continues_if_ephemeral_container_disappeared_after_inventory(self):
+        docker = Docker.__new__(Docker)
+        docker.invocation = "fixture"
+        docker.instance = None
+        docker.ids = {"container": set(), "network": set()}
+        docker.names = {"container": set(), "network": set()}
+        labels = {"io.hvo.qualification.invocation": "fixture"}
+        container = {"Name": "/fixture", "Config": {"Labels": labels}}
+        network = {"Name": "fixture", "Labels": labels}
+        docker.listing = Mock(side_effect=[["probe", "app"], ["network"], ["app"], [], []])
+        docker.inspect = Mock(side_effect=[container, container, network,
+                                          QualificationError("already gone"), container, network])
+        docker.run = Mock()
+        docker.cleanup()
+        self.assertEqual([call("container", "rm", "--force", "app"), call("network", "rm", "network")],
+                         docker.run.call_args_list)
+
+    def test_credentials_are_scrubbed_even_if_docker_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            docker = Mock()
+            docker.cleanup.side_effect = QualificationError("Docker unavailable")
+            for directory in ("docker", "mono/store-secrets", "color/settings", "compression-off/store-secrets",
+                              "p/cameraagents/instance/config/secrets", "p/backups", "replacement/p/backups",
+                              "replacement/p/operations/backups"):
+                path = root / directory
+                path.mkdir(parents=True)
+                (path / "private").touch()
+            (root / "retained-data").touch()
+            with self.assertRaisesRegex(QualificationError, "Docker unavailable"):
+                qualification.cleanup_run(docker, root, "instance")
+            self.assertEqual([root / "retained-data"], list(root.rglob("retained-data")))
+            self.assertEqual([], list(root.rglob("private")))
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_promotion_between_sql_reads_is_rechecked(self):
+        agent = Mock()
+        record = dict(state="visible", generation=1, sequence=2, record_index=0)
+        reads = [[{"state": "recorded"}], [record], [{"state": "visible"}],
+                 [{"state": "visible"}], [record], [{"state": "visible"}]]
+        with patch.object(qualification, "read_sql", side_effect=reads) as sql, \
+                patch.object(qualification.time, "sleep"):
+            self.assertEqual(record, qualification.reconciled_publication(agent, ("group", "revision"), committed=True))
+        self.assertEqual([agent.publisher, agent.catalog, agent.publisher] * 2, [c.args[0] for c in sql.call_args_list])
+
+    def test_partial_exposure_and_disappeared_recorded_group_fail_closed(self):
+        agent = Mock()
+        for publisher, catalog, committed in (
+            ([{"state": "recorded"}], [{"state": "visible"}], True),
+            ([], [], True),
+        ):
+            with self.subTest(publisher=publisher, catalog=catalog), \
+                    patch.object(qualification, "read_sql", side_effect=[publisher, catalog, publisher]), \
+                    patch.object(qualification.time, "monotonic", side_effect=[0, 0, 60]), \
+                    patch.object(qualification.time, "sleep"), \
+                    self.assertRaisesRegex(QualificationError, "did not reconcile"):
+                qualification.reconciled_publication(agent, ("group", "revision"), committed=committed)
+
+    def test_verify_waits_for_readiness_before_opening_witness(self):
+        agent = Mock()
+        agent.ready.side_effect = [None, {"seeded": True}]
+        with patch.object(qualification, "private", side_effect=QualificationError("witness opened")) as witness, \
+                patch.object(qualification, "canonical"), patch.object(qualification.time, "sleep"), \
+                self.assertRaisesRegex(QualificationError, "witness opened"):
+            qualification.verify(agent, {}, SimpleNamespace(witness="fixture"), Mock(), 0, {})
+        self.assertEqual(2, agent.ready.call_count)
+        witness.assert_called_once()
+
+    def test_semantic_readiness_reads_cutoff_after_stopping_writer(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            setting = root / "p/cameraagents/instance/config/secrets/CameraAgent__Silo__SecretKey"
+            setting.parent.mkdir(parents=True)
+            create_file(setting, "original")
+            setting.chmod(0o600)
+            agent, docker = Mock(), Mock()
+            agent.api.side_effect = [(200, b""), (503, '{"checks":[{"name":"silo-storage","status":"Unhealthy"}]}')]
+
+            def read_cursor(*args):
+                docker.run.assert_called_once_with("container", "stop", "app", seconds=60)
+                return [{"cursor": 41}]
+
+            with patch.object(qualification, "read_sql", side_effect=read_cursor), \
+                    patch.object(qualification, "admissions", side_effect=[[], [{}]]) as admissions:
+                qualification.semantic_readiness(agent, docker, "app", root, {"instance": "instance"}, Mock())
+            self.assertEqual([call(agent.admissions, 41)] * 2, admissions.call_args_list)
+            self.assertEqual("original", setting.read_text())
+
+    def test_archive_cold_boot_waits_through_worker_initialization(self):
+        with tempfile.TemporaryDirectory() as parent:
+            archive = qualification.Archive.__new__(qualification.Archive)
+            archive.control = Path(parent)
+            reconnected = archive.control / "reconnected"
+            reconnected.touch()
+            os.utime(reconnected, ns=(10_000_000_000, 10_000_000_000))
+            archive.wait = Mock(side_effect=[None, reconnected])
+            archive.receipt = Mock(return_value={"receiptVersionId": "v1", "receiptSha256": "a" * 64})
+            archive.status = Mock(side_effect=[{"state": state, "backlogCount": count} for state, count in (
+                ("disabled", 0), ("disabled", 0), ("pending", 2), ("blocked", 2),
+                ("reachable", 1), ("pending", 0), ("reachable", 0))])
+            evidence, resources = Mock(), Mock()
+            agent = Mock()
+            with patch.multiple(qualification, read_sql=Mock(return_value=[{"cursor": 1}]),
+                                admissions=Mock(return_value=[{}]), verify_publication=Mock(),
+                                restore_selection=Mock(return_value={"verifiedBytes": 1}),
+                                capture_metrics=Mock(return_value={"admissionMisses": 0}),
+                                unix_ms=Mock(return_value=12300)), \
+                    patch.object(qualification.time, "sleep"):
+                metrics = archive.cold_boot(agent, Mock(), "app", evidence, {"groupId": "a" * 32}, resources, CADENCE)
+                qualification.capture_metrics.assert_called_once_with(agent, CADENCE, 10000, 12300, include_edges=True)
+            self.assertEqual([call("disconnected"), call("reconnected")], archive.wait.call_args_list)
+            self.assertEqual(7, archive.status.call_count)
+            self.assertEqual(2.3, metrics["archiveCatchUpSecondsUpperBound"])
+            self.assertEqual({"admissionMisses": 0}, metrics["archiveCatchUpWindow"])
+            self.assertEqual(0, evidence.write.call_args.args[0]["remainingBacklog"])
+            self.assertEqual([call("archive-catch-up")] * 2 + [call("archive-catch-up", force=True)],
+                             resources.sample.call_args_list[-3:])
+
+    def test_week_capture_deadline_has_headroom_but_respects_command_deadline(self):
+        agent, docker = Mock(), Mock()
+        elapsed = WEEK * CADENCE + 61
+        agent.sample.side_effect = RuntimeError("still sampling")
+        docker.command.deadline = elapsed + 100
+        with patch.object(qualification.time, "monotonic", side_effect=[0, 0, elapsed]), \
+                self.assertRaisesRegex(RuntimeError, "still sampling"):
+            qualification.measure_trial(agent, docker, "silo", 0, Mock(), WEEK, CADENCE, Mock())
+        docker.command.deadline = elapsed - 1
+        with patch.object(qualification.time, "monotonic", side_effect=[0, 0, elapsed]), \
+                self.assertRaisesRegex(QualificationError, "publication target"):
+            qualification.measure_trial(agent, docker, "silo", 0, Mock(), WEEK, CADENCE, Mock())
+
+    def test_power_loss_checks_unwitnessed_stages_and_reports_boundary_and_tail(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            path = root / "witness.jsonl"
+            runtime = {"osync": "on"}
+            state = {"source": {"commit": "a" * 40}, "instance": "instance", "bootId": "pre-cut"}
+            chain = Witness(Ledger(path))
+            chain.write({"kind": "header", "format": FORMAT, **state, "runtime": runtime, "faultWindow": "staging"})
+            chain.write({"kind": "publication", "groupId": "prior", "revisionId": "raw-1"})
+            chain.write({"kind": "admission", "capture": "prior", "sequence": 1, "sha256": "b" * 64, "length": 9})
+            chain.write({"kind": "checkpoint", "publications": 1, "boundaries": ["staging"],
+                         "utc": "2026-01-01T00:00:00+00:00", "inFlight": []})
+            chain.close()
+            path.chmod(0o600)
+            with path.open("ab") as output:
+                output.write(b'{"ordinal":5')
+            args = SimpleNamespace(witness=path, fault_utc="2026-01-01T00:00:00.250+00:00", max_seconds=60)
+            reads = [[{"groupId": "unwitnessed", "revisionId": "raw-1", "state": "abandoned"}], [{"state": "visible"}],
+                     [{"sha256": "b" * 64, "length": 9, "state": "committed"}], [{"sha256": "b" * 64, "length": 9}]]
+            agent, evidence, reconcile = Mock(), Mock(), Mock(return_value=None)
+            with patch.multiple(qualification, read_sql=Mock(side_effect=reads), verify_publication=Mock(return_value=9),
+                                reconciled_publication=reconcile), \
+                    patch.object(qualification.time, "monotonic", return_value=1):
+                metrics = qualification.verify(agent, state, args, evidence, 0, runtime)
+            reconcile.assert_called_once_with(agent, ("unwitnessed", "raw-1"), committed=False)
+            report(root, "release", "amd64", {}, metrics, {"power-loss": "pass"})
+            observations = json.loads((root / "report.json").read_text())["observations"]
+            self.assertEqual(0.25, observations["boundaryGapSeconds"])
+            self.assertIs(True, observations["truncatedTailIgnored"])
+            self.assertEqual({"hidden": 1}, evidence.write.call_args.args[0]["reconciliation"])
+
+
+class CaptureContinuityTests(unittest.TestCase):
+    def test_fault_scenarios_require_fresh_committed_admission_and_matching_raw_publication(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            compose = root / "p/cameraagents/instance/config/compose"
+            compose.mkdir(parents=True)
+            for name in ("compose.yml", "instance.env"):
+                (compose / name).touch()
+            witness = {"groupId": "old", "generation": 1, "sequence": 1, "ordinal": 0, "revisionId": "raw-1"}
+            boundary = {"cursor": 42, "committedMs": 10000}
+            position = {"generation": 3, "sequence": 500, "ordinal": 1}
+            fresh = {"cursor": 43, "capture": "fresh", "committedMs": 30000, "state": "committed"}
+            later = {"generation": 3, "sequence": 501, "ordinal": 0, "revisionId": "raw-1"}
+
+            def retry_once(action, _seconds, message):
+                return action() or qualification.require(False, message)
+
+            for scenario in ("Silo outage", "Silo replacement", "switchover"):
+                for failure in ("admission", "publication", None):
+                    with self.subTest(scenario=scenario, failure=failure):
+                        agent, docker, evidence = Mock(), Mock(), Mock()
+                        docker.inspect.return_value = {"State": {"Running": False}}
+                        agent.api.side_effect = [(200, '{"version": 8}'), (200, "{}")]
+                        unrelated = {**later, "groupId": "pre-boundary-admission"}
+                        published = {**later, "groupId": fresh["capture"]}
+                        agent.sample.return_value = [unrelated if failure == "publication" else published]
+
+                        def sql(_path, query, params=()):
+                            if "JOIN raw_captures" in query:
+                                self.assertEqual((42, 28000), params)
+                                stop = ("container", "kill", "--signal", "KILL", "old") if scenario == "Silo outage" \
+                                    else ("container", "stop", "old")
+                                self.assertEqual(stop, docker.run.call_args.args)
+                                return [] if failure == "admission" else [fresh]
+                            return [position] if "FROM publications" in query else [boundary]
+
+                        with patch.multiple(qualification, retry=Mock(side_effect=retry_once), read_sql=Mock(side_effect=sql),
+                                            admissions=Mock(return_value=[] if failure == "admission" else [fresh]),
+                                            wait_store=Mock(), unix_ms=Mock(return_value=28000), verify_publication=Mock(),
+                                            installed_agent=Mock(return_value=(agent, "new", None, None))), \
+                                patch.object(qualification.time, "sleep"):
+                            actions = {
+                                "Silo outage": lambda: qualification.silo_outage(agent, docker, "old", witness, evidence),
+                                "Silo replacement": lambda: qualification.replace_silo(
+                                    agent, docker, "old", root, {"instance": "instance"}, "amd64", witness, evidence, CADENCE),
+                                "switchover": lambda: qualification.switchover(agent, docker, "app", evidence, witness),
+                            }
+                            if failure:
+                                with self.assertRaisesRegex(QualificationError, "no new .*" + failure):
+                                    actions[scenario]()
+                                evidence.write.assert_not_called()
+                            else:
+                                actions[scenario]()
+                                self.assertEqual(20, evidence.write.call_args.args[0]["captureGapSeconds"])
+                                qualification.verify_publication.assert_called_with(agent.s3, published)
+                        if failure == "admission":
+                            agent.sample.assert_not_called()
+                        else:
+                            agent.sample.assert_called_once_with((3, 500, 1))
+
+    def test_replacement_accepts_commit_during_stop_and_accounts_for_spool_wait_separately(self):
+        for commit_ms, expected_wait in ((29900, 0), (50000, 20)):
+            with self.subTest(commit_ms=commit_ms), tempfile.TemporaryDirectory() as parent:
+                root = Path(parent)
+                compose = root / "p/cameraagents/instance/config/compose"
+                compose.mkdir(parents=True)
+                for name in ("compose.yml", "instance.env"):
+                    (compose / name).touch()
+                agent = Mock(admissions=root / "raw.db")
+                docker, evidence = Mock(), Mock()
+                now = 28000
+                with sqlite3.connect(agent.admissions) as db:
+                    db.execute("CREATE TABLE raw_captures(raw_capture_row_id, capture_id, committed_unix_ms, state)")
+                    db.execute("CREATE TABLE silo_raw_admissions(raw_capture_row_id)")
+                    db.execute("INSERT INTO raw_captures VALUES (1, 'old', 10000, 'committed')")
+                    db.commit()
+
+                    def advance(seconds):
+                        nonlocal now
+                        end = now + round(seconds * 1000)
+                        if now < commit_ms <= end:
+                            db.execute("INSERT INTO raw_captures VALUES (2, 'new', ?, 'committed')", (commit_ms,))
+                            db.execute("INSERT INTO silo_raw_admissions VALUES (2)")
+                            db.commit()
+                        now = end
+
+                    docker.run.side_effect = lambda *args, **_: advance(2) if args[:2] == ("container", "stop") else None
+                    continuity = Mock(return_value=(commit_ms - 10000) / 1000)
+                    with patch.multiple(qualification, unix_ms=lambda: now, raw_publication_cursor=Mock(return_value=(1, 1, 0)),
+                                        installed_agent=Mock(return_value=(agent, "new", None, None)),
+                                        wait_store=Mock(side_effect=lambda *_: advance(.5)),
+                                        verify_publication=Mock(), verify_capture_continuity=continuity), \
+                            patch.multiple(qualification.time, monotonic=lambda: now / 1000, sleep=advance):
+                        _, _, metrics = qualification.replace_silo(
+                            agent, docker, "old", root, {"instance": "instance"}, "amd64", {}, evidence, CADENCE)
+                self.assertEqual({"cursor": 2, "capture": "new", "committedMs": commit_ms},
+                                 continuity.call_args.kwargs["admitted"])
+                self.assertEqual(2.5, metrics["replacementSeconds"])
+                self.assertEqual(expected_wait, metrics["replacementSpoolAdmissionWaitSeconds"])
+                self.assertEqual(2.5 + expected_wait, evidence.write.call_args.args[0]["outageSeconds"])
+
+    def test_switchover_pause_checks_only_committed_admissions(self):
+        for new_state, stage in (("missing_evidence", "stop"), ("quarantined", "start"),
+                                 ("committed", "stop"), ("committed", "start")):
+            with self.subTest(state=new_state, stage=stage), tempfile.TemporaryDirectory() as parent:
+                agent = Mock(admissions=Path(parent) / "raw.db")
+                agent.api.side_effect = [(200, '{"version": 8}'), (200, "{}")]
+                docker = Mock()
+                docker.inspect.return_value = {"State": {"Running": False}}
+                with sqlite3.connect(agent.admissions) as db:
+                    db.execute("CREATE TABLE raw_captures(raw_capture_row_id, committed_unix_ms, state)")
+                    db.execute("INSERT INTO raw_captures VALUES (1, 10000, 'committed')")
+                    db.commit()
+
+                    def transition(_container, action, _app, **_):
+                        if action == stage:
+                            db.execute("INSERT INTO raw_captures VALUES (2, 30000, ?)", (new_state,))
+                            db.commit()
+
+                    docker.run.side_effect = transition
+                    continuity = Mock(return_value=20)
+                    with patch.multiple(qualification, raw_publication_cursor=Mock(return_value=(1, 1, 0)),
+                                        verify_publication=Mock(), verify_capture_continuity=continuity):
+                        if new_state == "committed":
+                            with self.assertRaisesRegex(QualificationError, "admitted .*durable pause"):
+                                qualification.switchover(agent, docker, "app", Mock(), {})
+                            continuity.assert_not_called()
+                        else:
+                            qualification.switchover(agent, docker, "app", Mock(), {})
+                            continuity.assert_called_once()
+
+
+class PressureTests(unittest.TestCase):
+    def test_unreachable_pressure_requires_fresh_last_copy_but_counts_replicated_allocations(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            pinned = {"artifactId": "a" * 32, "revision": "raw"}
+            key = "p/full/bb/" + "b" * 64
+            fresh_other = "p/full/cc/" + "c" * 64
+            older = "p/full/dd/" + "d" * 64
+            survivor = "p/full/ee/" + "e" * 64
+            expired = {"artifactId": "b" * 32, "revision": "raw", "captureId": "c" * 32, "key": key}
+            expired_other = {**expired, "captureId": "e" * 32, "key": fresh_other}
+            agent, docker, evidence = Mock(), Mock(), Mock()
+            archive = Mock(control=root)
+            archive.status.return_value = {"state": "blocked"}
+            agent.s3.bucket = "fixture"
+            source = root / "p/cameraagents/instance/silo"
+            for payload_key in (key, fresh_other, older, survivor):
+                (source / "fixture" / payload_key).mkdir(parents=True)
+                create_file(source / "fixture" / payload_key / "xl.meta", "fixture blocks")
+            agent.s3.object_versions.return_value = {"version"}
+            fresh = [{"key": payload, "version": "version"} for payload in (key, fresh_other)]
+            snapshots = iter(([], fresh, fresh))
+            expiry_checks = Mock(side_effect=[[expired], [expired, expired_other]])
+            old_expiry = {"roles": ["raw"], "decision": "expire-role", "key": older, "version": "version"}
+            previews = iter((
+                [old_expiry],
+                [{"roles": ["raw"], "decision": "verify-survivor", "key": survivor, "version": "version"},
+                 old_expiry, *({"roles": ["raw"], "decision": "expire-role", **entry} for entry in fresh)],
+            ))
+
+            def sql(_path, query, params=()):
+                if "SELECT artifact_id" in query:
+                    return [pinned]
+                if "ORDER BY generation DESC" in query:
+                    archive.status.assert_called_once_with(agent)
+                    return [{"generation": 2, "sequence": 10, "ordinal": 1}]
+                if "SELECT m.key" in query:
+                    self.assertEqual((2, 10, 1), params)
+                    return next(snapshots)
+                if "policy-expired" in query:
+                    self.assertEqual({key: "version", fresh_other: "version"}, json.loads(params[0]))
+                    return expiry_checks()
+                return [{"cursor": 1}]
+
+            def api(route, *, method, payload, bounded=None):
+                if route.endswith(("/pin", "/policy")):
+                    self.assertEqual("PUT", method)
+                    return 204, b""
+                if route.endswith("/preview"):
+                    self.assertTrue(payload["underPressure"])
+                    return 200, json.dumps(next(previews))
+                is_expired = payload["selection"]["captureId"].replace("-", "") == expired["captureId"]
+                role = expired if is_expired else pinned
+                return 200, json.dumps({"objects": [{"state": "policy-expired" if is_expired else "transfer-ready",
+                    "inputs": [{"id": role["artifactId"], "revision": "raw", "role": "raw"}]}]})
+
+            agent.api.side_effect = api
+            target = 10 * 2**30 - 128 * 2**20
+            usage = [(20 * 2**30, 0, target + 4096), SimpleNamespace(free=target)]
+
+            def reclaim(_source, _bucket, allocations, _started):
+                self.assertEqual({key, fresh_other, older, survivor}, allocations.keys())
+                create_file(source / "unrelated-growth", "bookkeeping grew")
+                return sum(allocations.values()), sum(allocations.values())
+
+            with patch.multiple(qualification, read_sql=Mock(side_effect=sql),
+                                admissions=Mock(return_value=[{}]), pressure_reclamation=Mock(side_effect=reclaim),
+                                verify_publication=Mock()), patch.object(qualification.shutil, "disk_usage", side_effect=usage), \
+                    patch.object(qualification.os, "posix_fallocate"), patch.object(qualification.time, "sleep"):
+                result, metrics = qualification.pressure_trial(
+                    agent, docker, "app", "silo", root, {"instance": "instance"}, archive,
+                    SimpleNamespace(pressure="unreachable", max_fill_mib=1), evidence,
+                    {"groupId": "d" * 32, "revisionId": "raw-1"})
+            self.assertEqual("pass", result)
+            self.assertEqual({"reclaimedFractionWithin600Seconds": 1}, metrics)
+            pressure = evidence.write.call_args.args[0]
+            self.assertEqual(expired["captureId"], pressure["policyExpiredCapture"])
+            self.assertLess(pressure["siloNetReclaimedBytes"], 0)
+            self.assertFalse((root / "pressure-allocation").exists())
+            archive.wait.assert_called_once_with("disconnect-archive-observed")
+            self.assertEqual(2, expiry_checks.call_count)
+            self.assertEqual([call(payload) for payload in (survivor, older, key, fresh_other)],
+                             agent.s3.object_versions.call_args_list)
+            plans = [c.kwargs["payload"]["selection"]["purpose"] for c in agent.api.call_args_list
+                     if c.args[0].endswith("/plan")]
+            self.assertEqual(["All", "Display", "All", "Display"], plans)
+
+    def test_physical_reclamation_waits_until_moved_blocks_leave_trash(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            trash = root / ".minio.sys/tmp/.trash"
+            trash.mkdir(parents=True)
+            key = "p/full/fixture"
+            original = root / "bucket" / key
+            original.mkdir(parents=True)
+            create_file(original / "part.1", "still allocated")
+            allocated = qualification.allocated_bytes(original)
+            times = iter((0, 0, 1, 1, 2, 2))
+            moved = trash / "version"
+            step = Mock(side_effect=[lambda: original.rename(moved), lambda: qualification.shutil.rmtree(moved)])
+            with patch.object(qualification.time, "monotonic", side_effect=times), \
+                    patch.object(qualification.time, "sleep", side_effect=lambda _: step()()) as sleep:
+                self.assertEqual((allocated, allocated),
+                                 qualification.pressure_reclamation(root, "bucket", {key: allocated}, 0))
+            self.assertEqual(2, sleep.call_count)
+
+    def test_admission_gap_feeds_the_report_budget(self):
+        with tempfile.TemporaryDirectory() as parent, patch.object(qualification, "read_sql",
+                side_effect=[[{"started": 0, "committed": 100}, {"started": 40000, "committed": 40100}], []]):
+            metrics = qualification.capture_metrics(Mock(), CADENCE, 0, 60000)
+            root = Path(parent)
+            report(root, "release", "amd64", {}, metrics, {})
+            budget = json.loads((root / "report.json").read_text())["budgets"]["admissionMisses"]
+        self.assertEqual((1, "fail"), (budget["value"], budget["status"]))
+
+
+class RestoreTests(unittest.TestCase):
+    def metrics_agent(self, root):
+        agent = SimpleNamespace(raw=root, admissions=root / "admissions.db", publisher=root / "publisher.db")
+        with sqlite3.connect(agent.admissions) as db:
+            db.execute("CREATE TABLE raw_captures(exposure_started_unix_ms, committed_unix_ms, state)")
+        with sqlite3.connect(agent.publisher) as db:
+            db.execute("CREATE TABLE staged_groups(staged_unix_ms, updated_unix_ms, state)")
+        return agent
+
+    def test_restore_restart_gap_is_excluded_but_active_page_gap_fails(self):
+        for missed_page in (False, True):
+            with self.subTest(missed_page=missed_page), tempfile.TemporaryDirectory() as parent:
+                agent = self.metrics_agent(Path(parent))
+                now = 29000
+
+                def capture(start, publication_delay=1000):
+                    committed = start + 15000
+                    with sqlite3.connect(agent.admissions) as db:
+                        db.execute("INSERT INTO raw_captures VALUES (?, ?, 'committed')", (start, committed))
+                    with sqlite3.connect(agent.publisher) as db:
+                        db.execute("INSERT INTO staged_groups VALUES (?, ?, 'visible')",
+                                   (committed, committed + publication_delay))
+
+                capture(10000)
+
+                def restart():
+                    nonlocal now
+                    now += 60000
+                    capture(now, publication_delay=35000)
+                    now += 51000
+
+                def restore(_agent, _selection, *, sample, after_page=None, allow_reuse=False):
+                    nonlocal now
+                    if after_page is not None:
+                        self.assertEqual(90000, now)
+                        self.assertTrue(allow_reuse)
+                        after_page()
+                    else:
+                        start = (now // 20000) * 20000 + 10000
+                        now = start + 20000
+                        if not (missed_page and start == 50000):
+                            capture(start)
+                    return {"mbps": 25, "pages": 2}
+
+                evidence = Mock()
+                with patch.multiple(qualification, unix_ms=lambda: now, restore_selection=Mock(side_effect=restore)):
+                    rates, window = qualification.local_restores(
+                        agent, CADENCE, WEEK, {}, Mock(), evidence, restart, smoke=False)
+                self.assertEqual({"localRestoreHourMbps", "localRestoreDayMbps", "localRestoreWeekMbps"}, rates.keys())
+                self.assertEqual(int(missed_page), window["admissionMisses"])
+                self.assertEqual(1, window["publicationP99Seconds"])
+                self.assertEqual("outside-budget" if missed_page else "pass", qualification.restore_concurrency(window))
+                self.assertEqual("resumable-cursor", evidence.write.call_args.args[0]["check"])
+                spanning_restart = qualification.capture_metrics(agent, CADENCE, 29000, now, include_edges=True)
+                self.assertGreater(spanning_restart["admissionMisses"], window["admissionMisses"])
+                self.assertEqual(35, spanning_restart["publicationP99Seconds"])
+
+    def test_capture_window_edges_use_commit_time_for_long_exposures(self):
+        with tempfile.TemporaryDirectory() as parent:
+            agent = self.metrics_agent(Path(parent))
+            with sqlite3.connect(agent.admissions) as db:
+                db.executemany("INSERT INTO raw_captures VALUES (?, ?, 'committed')",
+                               [(0, 15000), (20000, 35000), (40000, 55000)])
+            for start, end, count, misses in (
+                    (19000, 52000, 1, 0),   # Next exposure is still running.
+                    (39000, 52000, 0, 0),   # No in-window commit yet.
+                    (30000, 34000, 0, 0),   # Pre-window exposure commits after this window ends.
+                    (19000, 87000, 2, 1),   # Trailing stall.
+                    (57000, 87000, 0, 1),   # Trailing stall with no in-window commit.
+                    (61000, 107000, 0, 2),  # Sustained stall.
+            ):
+                with self.subTest(start=start, end=end):
+                    window = qualification.capture_metrics(agent, CADENCE, start, end, include_edges=True)
+                    self.assertEqual((count, misses), (window["admissionsObserved"], window["admissionMisses"]))
+            with sqlite3.connect(agent.admissions) as db:
+                db.execute("INSERT INTO raw_captures VALUES (80000, 95000, 'committed')")
+            window = qualification.capture_metrics(agent, CADENCE, 55001, 95001, include_edges=True)
+            self.assertEqual((1, 1), (window["admissionsObserved"], window["admissionMisses"]))
+
+    def test_restore_window_reports_only_overlapping_capture_and_keeps_intermediate_cache_peak(self):
+        with tempfile.TemporaryDirectory() as parent:
+            raw = Path(parent)
+            agent = self.metrics_agent(raw)
+            with sqlite3.connect(agent.admissions) as db:
+                db.executemany("INSERT INTO raw_captures VALUES (?, ?, ?)",
+                               [(t, t + latency, "committed") for t, latency in (
+                                   (0, 9000), (20000, 100), (60000, 400), (80000, 17000))])
+            with sqlite3.connect(agent.publisher) as db:
+                db.executemany("INSERT INTO staged_groups VALUES (?, ?, 'visible')",
+                               [(1, 19000), (20000, 21000), (60000, 63000), (78000, 96000)])
+            cache = raw / ".silo/restore-cache"
+            cache.mkdir(parents=True)
+            evidence = Mock()
+            resources = qualification.ResourceSamples(agent, evidence)
+
+            def host_sample(_raw):
+                return {"cachePhysicalBytes": qualification.allocated_bytes(cache), "metadataSpoolPhysicalBytes": 0,
+                        "payloadSpoolPhysicalBytes": 0, "rawSpoolLogicalBytes": 0, "rawSpoolCaptures": 0,
+                        "cpuTotalTicks": 1, "cpuIdleTicks": 1, "maximumThermalC": None, "nvmeReadBytes": None,
+                        "nvmeWriteBytes": None, "memoryAvailableBytes": 1, "filesystemFreeBytes": 1}
+
+            def restore():
+                cached = cache / "sample.blob"
+                create_file(cached, "verified restore payload")
+                resources.sample("local-restore")
+                cached.unlink()
+                return "complete"
+
+            with patch.multiple(qualification, unix_ms=Mock(side_effect=[19001, 79000]),
+                                host_sample=Mock(side_effect=host_sample)), \
+                    patch.object(qualification.time, "monotonic", side_effect=[0, 35, 59]):
+                result, window = qualification.measure_capture_window(agent, CADENCE, resources, "local-restore", restore)
+            self.assertEqual("complete", result)
+            self.assertGreater(resources.metrics()["peakObservedCacheBytes"], 0)
+            self.assertEqual(["local-restore"] * 3, [c.args[0]["window"] for c in evidence.write.call_args_list])
+            self.assertEqual((2, 2, 1), (window["admissionsObserved"], window["publicationsObserved"], window["admissionMisses"]))
+            self.assertEqual((.4, .4, 3, 3), tuple(window[f"{phase}P{p}Seconds"]
+                                                  for phase in ("captureAdmission", "publication") for p in (95, 99)))
+            self.assertEqual("outside-budget", qualification.restore_concurrency(window))
+
+    def test_same_route_tcp_rejects_measurement_that_rounds_to_zero(self):
+        runner, evidence = Mock(), Mock()
+        runner.run.return_value = json.dumps({"end": {"sum_received": {"bits_per_second": 499}}})
+        with self.assertRaisesRegex(QualificationError, "rounded to zero Mbps"):
+            qualification.compare_restore_route({"endpoint": "https://fixture.invalid"}, runner, evidence)
+        evidence.write.assert_not_called()
+
+    def test_refuses_batch_with_changed_availability(self):
+        agent = Mock()
+        plan = {"page": {"position": 1}, "next": None, "publications": [{"groupId": "a", "revisionId": "1"}],
+                "selectionSha256": "1", "availabilitySha256": "2"}
+        agent.api.side_effect = [(200, json.dumps(plan)), (200, json.dumps({
+            "state": "complete", "availabilityChanged": True, "next": None, "objects": [],
+        }))]
+        with self.assertRaisesRegex(QualificationError, "planned availability"):
+            restore_selection(agent, {"captureId": "a"})
+
+    def test_refuses_pressure_filler_on_ordinary_parent(self):
+        with tempfile.TemporaryDirectory() as parent:
+            runner = Mock()
+            runner.run.return_value = "/"
+            with self.assertRaisesRegex(QualificationError, "dedicated ext4"):
+                pressure_mount(runner, Path(parent) / "new")
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_checksum_path_traversal_is_refused_before_attestation_or_install(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            release = root / "staged"
+            release.mkdir()
+            scratch = root / "scratch"
+            scratch.mkdir()
+            (release / "SHA256SUMS").write_text("a" * 64 + "  ../release.json\n")
+            runner = Mock()
+            with self.assertRaisesRegex(QualificationError, "invalid release checksum list"):
+                verified_release(release, runner, "arm64", scratch)
+            runner.run.assert_not_called()
+
+    def test_checksum_mismatch_is_refused_before_attestation_or_install(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            release = root / "staged"
+            release.mkdir()
+            scratch = root / "scratch"
+            scratch.mkdir()
+            (release / "SHA256SUMS").write_text("a" * 64 + "  release.json\n")
+            (release / "release.json").write_text("{}")
+            runner = Mock()
+            with self.assertRaisesRegex(QualificationError, "SHA-256 mismatch"):
+                verified_release(release, runner, "amd64", scratch)
+            runner.run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

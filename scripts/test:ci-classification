@@ -2805,6 +2805,9 @@ run_work_deploy_fallback_cli() {
     "scripts/test:deployment-installer-qualification|A"
     "scripts/qualify:silo-runtime|A"
     "scripts/test:silo-runtime-qualification|A"
+    "scripts/qualify:cameraagent-silo|A"
+    "scripts/test:cameraagent-silo-qualification|A"
+    "tests/scripts/test_cameraagent_silo_qualification.py|A"
     "scripts/catalog/bundle-hyg-v44.sh|M"
     "scripts/infra:operation-lock|A"
     "deploy/acceptance/cameraagent-dual-standalone-smoke/compose.yml|A"
@@ -2845,6 +2848,9 @@ run_work_deploy_fallback_cli() {
     "scripts/test:deployment-installer-qualification|false|true"
     "scripts/qualify:silo-runtime|false|false"
     "scripts/test:silo-runtime-qualification|false|false"
+    "scripts/qualify:cameraagent-silo|false|true"
+    "scripts/test:cameraagent-silo-qualification|false|true"
+    "tests/scripts/test_cameraagent_silo_qualification.py|false|true"
   )
   local -a tgt_specs=() tgt_pairs=()
   local tpath tcat tinst
