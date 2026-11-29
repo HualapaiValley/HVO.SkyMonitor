@@ -118,7 +118,9 @@ public sealed class GpsTimeUiTests
         var gps = TimeSyncSettings.Read(config).Gps;
         Assert.IsTrue(gps.Enabled, "The Time panel must show the misconfigured receiver.");
         var problem = gps.Validate();
-        Assert.IsNotNull(problem, "The monitor must refuse to open the device.");
+        Assert.AreEqual(key == "BaudRate" ? "Choose a supported baud rate." :
+            $"Set {GpsReceiverSettings.SectionKey}:{key} to true or false.", problem);
+        Assert.AreEqual(key == "BaudRate" ? 0 : GpsReceiverSettings.Default.BaudRate, gps.BaudRate);
 
         using var context = new BunitContext();
         var service = TimeSyncPanelTests.Configure(context);

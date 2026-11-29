@@ -14,8 +14,8 @@ Use installed registry targets only. Still-image and time-lapse adapters offer
 selects actual-source or dark-night selection; the task adapter validates that
 selection against its pinned target (for example, keograms require all actual
 sources and star trails require dark-night sources). Pinned producer settings
-remain in host configuration; this slice does not invent editable algorithm
-parameters or silently alter a target's recipe.
+remain in host configuration. The wizard selects the target and uses its
+configured recipe.
 
 Source windows and triggers remain separate: the source preset resolves exact
 `[start,end)` instants, while `SourceWindowClosed` runs after end plus an explicit
@@ -35,9 +35,9 @@ old occurrences and retries retain their original windows and site identity.
 
 | Option | Required schedules and offline recovery | Footprint and lifecycle | Decision |
 | --- | --- | --- | --- |
-| Existing .NET runner and SQLite | Already supports periodic, capture-relative and sunrise/hour window-close triggers, durable claims, interrupted/missed runs and retained retries offline | Existing host cancellation, bounded worker and dependencies; SDK 10.0.402, no added packages | Retain for this slice |
+| Existing .NET runner and SQLite | Already supports periodic, capture-relative and sunrise/hour window-close triggers, durable claims, interrupted/missed runs and retained retries offline | Existing host cancellation, bounded worker and dependencies; SDK 10.0.402, no added packages | Retained for the wizard |
 | Quartz.NET with RAM store | Calendar/cron triggers would help future rules; sunrise needs one-shot replanning and capture-relative still needs a separate signal. SQLite reconciliation and claims remain necessary after restart | Adds a scheduler lifecycle and dependency while RAM triggers are only derived state | Reassess for concrete additional schedule requirements; no version adopted or qualified |
-| Hangfire | Persistent job orchestration would duplicate the delivered occurrence/claim authority unless explicitly integrated; sunrise still needs the shared planner | Adds storage/provider, dependency and operational requirements | No adoption or qualified version in this slice |
+| Hangfire | Persistent job orchestration would duplicate the delivered occurrence/claim authority unless explicitly integrated; sunrise still needs the shared planner | Adds storage/provider, dependency and operational requirements | Deferred pending a concrete orchestration requirement |
 
 The comparison uses the delivered contracts and the framework capabilities
 discussed on #1133; it makes no package-version qualification claim. No framework

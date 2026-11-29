@@ -576,7 +576,8 @@ public static class CameraAgentServiceCollectionExtensions
                     return settings.Enabled ? settings.Gps : null;
                 },
                 static settings => new LinuxGpsSerialDevice(settings),
-                provider.GetRequiredService<TimeProvider>()));
+                provider.GetRequiredService<TimeProvider>(),
+                provider.GetRequiredService<ILogger<GpsReceiverMonitor>>()));
             services.AddHostedService(provider => provider.GetRequiredService<GpsReceiverMonitor>());
         }
         services.AddSingleton(provider => new ClockSyncMonitor(

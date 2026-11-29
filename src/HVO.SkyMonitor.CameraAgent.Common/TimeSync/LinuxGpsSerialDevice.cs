@@ -26,11 +26,13 @@ internal sealed class LinuxGpsSerialDevice : IGpsSerialDevice
         if (settings.Validate() is not null || !settings.Enabled)
             throw new ArgumentException("Invalid serial receiver settings.", nameof(settings));
         const int noControllingTerminal = 0x100;
-        _handle = Open(settings.Device, LinuxOpenFlags.ReadOnly | LinuxOpenFlags.CloseOnExec |
+        var fd = Open(settings.Device, LinuxOpenFlags.ReadOnly | LinuxOpenFlags.CloseOnExec |
             LinuxOpenFlags.NoFollow | LinuxOpenFlags.NonBlock | noControllingTerminal);
+        if (fd < 0) throw new IOException("Serial device unavailable.");
+        _handle = new SafeFileHandle(fd, ownsHandle: true);
         try
         {
-            if (_handle.IsInvalid || Ioctl(_handle, 0x5401, _original) < 0) throw new IOException("Serial device unavailable.");
+            if (Ioctl(_handle, 0x5401, _original) < 0) throw new IOException("Serial device unavailable.");
             // Raw 8N1, receiver enabled, no modem/flow control, VMIN=1. Apply immediately so pending tty output cannot block the worker.
             var attributes = new byte[_original.Length];
             attributes[23] = 1; // c_cc[VMIN]
@@ -76,7 +78,7 @@ internal sealed class LinuxGpsSerialDevice : IGpsSerialDevice
 #pragma warning disable SYSLIB1054 // Narrow Linux ABI without enabling unsafe code.
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("libc", EntryPoint = "open", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
-    private static extern SafeFileHandle Open(string path, int flags);
+    private static extern int Open(string path, int flags);
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("libc", EntryPoint = "ioctl", SetLastError = true)]
     private static extern int Ioctl(SafeFileHandle fd, nuint request, [In, Out] byte[] attributes);

@@ -15,6 +15,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
     internal const string GpsUnavailableReason =
         "GPS time source is not supported yet. These are the settings a GPS reader will use; nothing is read from a device.";
     private const int ServersInputMaxLength = (TimeSyncSettings.MaximumServerLength + 2) * TimeSyncSettings.MaximumServers;
+    private static readonly int[] BaudRates = [4800, 9600, 38400, 115200];
     private readonly CancellationTokenSource _lifetime = new();
     private TimeSyncView? _view;
     private PanelMessage? _message;
@@ -237,7 +238,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
     private static string OffsetText(TimeSyncView view) => view switch
     {
         { Selected.Offset: { } offset } => ClockFormat.Relative(offset.Negate()),
-        { Gps: { CanVerifyClock: true, PpsOffset: { } gps } } => ClockFormat.Relative(gps.Negate()),
+        { HeadlineGps.PpsOffset: { } gps } => ClockFormat.Relative(gps.Negate()),
         { MeasuredUtc: null } => "Not measured",
         _ => "No server answered",
     };
@@ -247,7 +248,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
         { Selected: { Stratum: { } stratum } selected } => string.Create(
             CultureInfo.InvariantCulture, $"{selected.Server}, stratum {stratum}"),
         { Selected: { } selected } => selected.Server,
-        { Gps.CanVerifyClock: true } => "GPS/PPS",
+        { HeadlineGps: not null } => "GPS/PPS",
         { MeasuredUtc: null } => "—",
         _ => "None",
     };

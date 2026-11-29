@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Tests.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Win32.SafeHandles;
 using Moq;
@@ -52,7 +53,7 @@ public sealed class GpsReceiverMonitorTests
             opens.Add(setting);
             if (opens.Count == 1) throw new IOException("Device missing.");
             return serial;
-        }, time);
+        }, time, NullLogger<GpsReceiverMonitor>.Instance);
         await monitor.StartAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
@@ -115,7 +116,7 @@ public sealed class GpsReceiverMonitorTests
     {
         var time = new ExposureTestTimeProvider(Epoch);
         var serial = new SimulatedSerial();
-        using var receiver = new GpsReceiverMonitor(() => Configured, _ => serial, time);
+        using var receiver = new GpsReceiverMonitor(() => Configured, _ => serial, time, NullLogger<GpsReceiverMonitor>.Instance);
         var settings = TimeSyncSettings.Default with { Servers = ["offline.example"], Gps = Configured };
         var client = new Mock<ISntpClient>(MockBehavior.Strict);
         client.Setup(s => s.QueryAsync("offline.example", settings.QueryTimeout, It.IsAny<CancellationToken>()))
@@ -205,7 +206,7 @@ public sealed class GpsReceiverMonitorTests
     {
         var time = new ExposureTestTimeProvider(Epoch);
         var serial = new SimulatedSerial();
-        using var receiver = new GpsReceiverMonitor(() => Configured, _ => serial, time);
+        using var receiver = new GpsReceiverMonitor(() => Configured, _ => serial, time, NullLogger<GpsReceiverMonitor>.Instance);
         await receiver.StartAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
@@ -229,7 +230,7 @@ public sealed class GpsReceiverMonitorTests
     {
         var time = new ExposureTestTimeProvider(Epoch);
         var serial = new SimulatedSerial { OnCarrierRead = () => time.Advance(TimeSpan.FromMilliseconds(3)) };
-        using var receiver = new GpsReceiverMonitor(() => Configured, _ => serial, time);
+        using var receiver = new GpsReceiverMonitor(() => Configured, _ => serial, time, NullLogger<GpsReceiverMonitor>.Instance);
         await receiver.StartAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
@@ -305,6 +306,73 @@ public sealed class GpsReceiverMonitorTests
         reader.ObserveRisingEdge(low, time.GetTimestamp());
         reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(GpsTimeReaderTests.Rmc() + "\n"));
         Assert.AreEqual(ClockSyncStatus.Unverified, Assess(reader.GetStatus()));
+    }
+
+    [TestMethod]
+    public async Task ReceiverLogsStructuredTransitionsAndThrottlesRetryAndFlappingSignals()
+    {
+        var time = new ExposureTestTimeProvider(Epoch);
+        var serial = new SimulatedSerial();
+        var opens = 0;
+        var logger = new ReceiverLogger();
+        using var receiver = new GpsReceiverMonitor(() => Configured, _ =>
+        {
+            if (++opens <= 2) throw new IOException("Private receiver error.");
+            return serial;
+        }, time, logger);
+        await receiver.StartAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            WaitForPoll(time);
+            Advance(time, 1000);
+            Advance(time, 1000);
+            Assert.AreEqual(3, opens);
+            Assert.AreEqual("open", logger.For(7653).Single()["Operation"]);
+            Assert.AreEqual(nameof(IOException), logger.For(7653).Single()["ExceptionType"]);
+            Assert.AreEqual(Configured.Device, logger.For(7650).Single()["Device"]);
+            Assert.AreEqual(9600, logger.For(7650).Single()["BaudRate"]);
+
+            serial.Carrier = true;
+            Advance(time, 10);
+            serial.Next = GpsTimeReaderTests.Rmc() + "\n";
+            Advance(time, 10);
+            Advance(time, 1000);
+            Assert.AreEqual(GpsSignalState.Available, logger.For(7651).Single()["FixState"]);
+            Assert.AreEqual(GpsSignalState.Available, logger.For(7652).Single()["PpsState"]);
+            Assert.AreEqual(true, logger.For(7652).Single()["Qualified"]);
+
+            serial.Carrier = null;
+            serial.Next = GpsTimeReaderTests.Rmc("V") + "\n";
+            Advance(time, 10);
+            Advance(time, 1000);
+            Assert.HasCount(1, logger.For(7651));
+            Assert.HasCount(1, logger.For(7652));
+
+            Advance(time, 30000);
+            Assert.AreEqual(GpsSignalState.Stale, logger.For(7651).Last()["FixState"]);
+            Assert.AreEqual(GpsSignalState.Missing, logger.For(7652).Last()["PpsState"]);
+            Assert.AreEqual(false, logger.For(7652).Last()["Qualified"]);
+            Advance(time, 1000);
+            Assert.HasCount(2, logger.For(7651));
+            Assert.HasCount(2, logger.For(7652));
+
+            serial.Unplugged = true;
+            Advance(time, 10);
+            Assert.HasCount(2, logger.For(7653));
+            Assert.AreEqual("poll", logger.For(7653).Last()["Operation"]);
+            serial = new SimulatedSerial();
+            Advance(time, 1000);
+            Assert.HasCount(2, logger.For(7650));
+            serial.Unplugged = true;
+            Advance(time, 10);
+            Advance(time, 1000);
+            Assert.HasCount(2, logger.For(7650));
+            Assert.HasCount(2, logger.For(7653));
+        }
+        finally
+        {
+            await receiver.StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     [TestMethod]
@@ -388,6 +456,23 @@ public sealed class GpsReceiverMonitorTests
 
     private static void WaitForPoll(ExposureTestTimeProvider time) =>
         Assert.IsTrue(SpinWait.SpinUntil(() => time.ActiveTimers == 1, TimeSpan.FromSeconds(5)), "Receiver did not finish its poll.");
+
+    private sealed class ReceiverLogger : ILogger<GpsReceiverMonitor>
+    {
+        private readonly List<(int Id, Dictionary<string, object?> Fields)> _entries = [];
+
+        internal Dictionary<string, object?>[] For(int id) =>
+            _entries.Where(entry => entry.Id == id).Select(entry => entry.Fields).ToArray();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (state is IEnumerable<KeyValuePair<string, object?>> fields)
+                _entries.Add((eventId.Id, fields.ToDictionary(StringComparer.Ordinal)));
+        }
+    }
 
     private sealed class SimulatedSerial : IGpsSerialDevice
     {

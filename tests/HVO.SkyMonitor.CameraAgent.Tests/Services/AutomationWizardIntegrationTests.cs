@@ -103,6 +103,7 @@ public sealed class AutomationWizardIntegrationTests
         Assert.IsNull(retained.NextRunUtc);
         Assert.IsEmpty(rejected.Calendar);
         Assert.AreEqual(original, rejected.Runs.Single().Occurrence);
+        Assert.IsEmpty(rejected.RetryableSourceWindowRunKeys);
         Assert.AreEqual(1, retained.History.Single().Version);
 
         using var context = Context(fixture);
@@ -134,6 +135,7 @@ public sealed class AutomationWizardIntegrationTests
         Assert.AreEqual(original, repaired.Runs.Single().Occurrence);
         Assert.AreEqual(original.Definition, live.History.Single(item => item.Version == 1).Definition);
         Assert.AreEqual("wizard-owner", live.Actor);
+        Assert.IsEmpty(repaired.RetryableSourceWindowRunKeys, "Repairing the live revision cannot make the rejected recorded revision retryable.");
         await cut.FindAll(".automation-tabs button")[2].ClickAsync(new()).ConfigureAwait(false);
         Assert.IsEmpty(cut.FindAll(".automation-run-control"));
     }
@@ -245,12 +247,18 @@ public sealed class AutomationWizardIntegrationTests
         var entry = (await fixture.Store.GetRunnerViewAsync(CancellationToken.None).ConfigureAwait(false)).Single();
         Assert.IsNotNull(await fixture.Store.TryClaimQueuedAsync(entry, CancellationToken.None).ConfigureAwait(false));
         await fixture.Store.CompleteRunAsync(queued.RunKey, LocalAutomationRunOutcome.Failed, "Fixture failure", CancellationToken.None).ConfigureAwait(false);
+        fixture.Registry.Targets.Add("replacement-keogram");
         Assert.IsTrue((await fixture.Service.SaveAsync(save with
         {
             ExpectedVersion = 1,
             Name = "Edited",
+            TaskTarget = "replacement-keogram",
             IdempotencyKey = "edit-after-failure"
         }, CancellationToken.None).ConfigureAwait(false)).IsSuccess);
+        fixture.Registry.Targets.Remove("replacement-keogram");
+        var rejectedLive = await fixture.Store.GetStateAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(rejectedLive.Definitions.Single().RegistryRejection);
+        Assert.AreEqual(queued.RunKey, rejectedLive.RetryableSourceWindowRunKeys.Single());
         await cut.Find("#automation-refresh").ClickAsync(new()).ConfigureAwait(false);
         await cut.FindAll(".automation-tabs button")[2].ClickAsync(new()).ConfigureAwait(false);
         Assert.Contains("hourly", cut.Find(".automation-run-table tbody tr strong").TextContent);
