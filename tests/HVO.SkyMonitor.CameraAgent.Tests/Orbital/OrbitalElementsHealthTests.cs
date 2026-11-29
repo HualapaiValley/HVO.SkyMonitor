@@ -254,6 +254,31 @@ public sealed class OrbitalElementsHealthTests : OrbitalStoreTestBase
     }
 
     [TestMethod]
+    public async Task RejectedEnabledDefinitionWithoutARunStillBecomesOverdueAtItsRecordedBoundary()
+    {
+        using var fixture = await OrbitalAutomationFixture.CreateAsync(CreateRoot()).ConfigureAwait(false);
+        await fixture.SaveDefinitionAsync().ConfigureAwait(false);
+        var observation = await fixture.Operations.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+        var definition = observation.Definition!;
+        var deadline = definition.NextRunUtc!.Value + OrbitalElementsHealthEvaluator.DueGrace;
+        var rejected = observation with
+        {
+            Definition = definition with
+            {
+                NextRunUtc = null,
+                RegistryRejection = new(OrbitalElementsAutomationAdapter.IntervalBelowFloorReasonCode, "definition.triggerInterval")
+            },
+        };
+
+        Assert.IsNull(rejected.Definition.LastRun);
+        Assert.IsNull(rejected.State!.LastAttemptUtc);
+        var options = fixture.Orbital.Options.Value.OrbitalElements;
+        Assert.IsNull(OrbitalElementsHealthEvaluator.DegradedReason(deadline.AddTicks(-1), options, rejected.State, rejected));
+        Assert.AreEqual(OrbitalElementsHealthEvaluator.FirstSnapshotOverdueReasonCode,
+            OrbitalElementsHealthEvaluator.DegradedReason(deadline, options, rejected.State, rejected));
+    }
+
+    [TestMethod]
     public async Task AFailedFirstAttemptDegradesImmediately()
     {
         using var fixture = await OrbitalAutomationFixture.CreateAsync(CreateRoot()).ConfigureAwait(false);

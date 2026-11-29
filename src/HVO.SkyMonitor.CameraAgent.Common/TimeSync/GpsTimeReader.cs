@@ -77,10 +77,8 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
     private int? _quality, _satellites;
     private bool _validFix, _unavailable;
     private long? _pendingEdge;
-    private TimeSpan? _edgeWidth;
-    private long? _pairedEdge;
-    private TimeSpan? _pairedWidth;
-    private DateTimeOffset? _pairedHostUtc;
+    private TimeSpan _edgeWidth;
+    private PpsPair? _ppsPair;
 
     /// <summary>
     /// Consumes at most 4096 bytes within two seconds, including waiting for another read. EOF ends this scripted
@@ -155,7 +153,8 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
                         _rmcTimestamp = _ggaTimestamp = _ppsTimestamp = null;
                         _quality = _satellites = null;
                         _validFix = false;
-                        _pendingEdge = _pairedEdge = null;
+                        _pendingEdge = null;
+                        _ppsPair = null;
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     break;
@@ -216,7 +215,7 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
             _lastPps = _time.GetUtcNow();
             _edgeWidth = _time.GetElapsedTime(lastLow, firstHigh);
             _pendingEdge = _edgeWidth <= TimeSpan.FromMilliseconds(100) ? firstHigh : null;
-            if (!_pendingEdge.HasValue) _pairedEdge = null;
+            if (!_pendingEdge.HasValue) _ppsPair = null;
         }
     }
 
@@ -224,7 +223,8 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
     {
         lock (_gate)
         {
-            _pendingEdge = _pairedEdge = _ppsTimestamp = null;
+            _pendingEdge = _ppsTimestamp = null;
+            _ppsPair = null;
             _lastPps = null;
         }
     }
@@ -243,8 +243,8 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
                 : _rmcTimestamp is null ? GpsSignalState.Missing
                 : !fresh ? GpsSignalState.Stale
                 : !_validFix || (freshGga && _quality == 0) ? GpsSignalState.NoFix : GpsSignalState.Available;
-            var qualified = state == GpsSignalState.Available && (!freshGga || _quality is >= 1 and <= 5)
-                && _pairedEdge is { } paired && _time.GetElapsedTime(paired, now) < StaleAfter;
+            var pair = state == GpsSignalState.Available && (!freshGga || _quality is >= 1 and <= 5) &&
+                Fresh(_ppsPair?.Edge, now) ? _ppsPair : null;
             return new GpsTimeStatus(state, _utc, _lastSentence,
                 state == GpsSignalState.Available
                     ? _utc - hostUtc + _time.GetElapsedTime(_rmcTimestamp!.Value, now) : null,
@@ -252,9 +252,9 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
                 _ppsTimestamp is null ? GpsSignalState.Missing
                     : Fresh(_ppsTimestamp, now) ? GpsSignalState.Available : GpsSignalState.Stale, _lastPps)
             {
-                PpsMeasuredUtc = qualified ? _pairedHostUtc : null,
-                PpsOffset = qualified ? _utc - hostUtc + _time.GetElapsedTime(_pairedEdge!.Value, now) : null,
-                PpsUncertainty = qualified ? MaximumSignalLatency + _pairedWidth + _time.GetElapsedTime(beforeWall, now) : null,
+                PpsMeasuredUtc = pair?.HostUtc,
+                PpsOffset = pair is { } paired ? paired.Utc - hostUtc + _time.GetElapsedTime(paired.Edge, now) : null,
+                PpsUncertainty = pair is { } evidence ? MaximumSignalLatency + evidence.Width + _time.GetElapsedTime(beforeWall, now) : null,
             };
         }
     }
@@ -373,11 +373,16 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
             // Host time is the clock under test and cannot supply the UTC era.
             _validFix = fields[2] == "A" && (fields.Length <= 12 || fields[12] is "A" or "D" or "P" or "R" or "F") &&
                 utcWindow is not null && utc >= utcWindow.EarliestUtc && utc <= utcWindow.LatestUtc;
-            _pairedEdge = _validFix && utc.Ticks % TimeSpan.TicksPerSecond == 0 &&
-                _pendingEdge is { } edge && startEdge == edge && _time.GetElapsedTime(edge, _rmcTimestamp.Value) < TimeSpan.FromMilliseconds(800)
-                ? _pendingEdge : null;
-            _pairedWidth = _edgeWidth;
-            _pairedHostUtc = _lastPps;
+            if (_validFix && utc.Ticks % TimeSpan.TicksPerSecond == 0 &&
+                _pendingEdge is { } edge && startEdge == edge &&
+                _time.GetElapsedTime(edge, _rmcTimestamp.Value) < TimeSpan.FromMilliseconds(800))
+            {
+                _ppsPair = new(edge, _edgeWidth, utc, _lastPps!.Value);
+            }
+            else if (!_validFix || _ppsPair is not { } pair || utc <= pair.Utc || utc - pair.Utc >= TimeSpan.FromSeconds(1))
+            {
+                _ppsPair = null;
+            }
             _pendingEdge = null;
             _unavailable = false;
         }
@@ -392,6 +397,8 @@ public sealed class GpsTimeReader(TimeProvider timeProvider, GpsUtcWindow? utcWi
             _unavailable = false;
         }
     }
+
+    private readonly record struct PpsPair(long Edge, TimeSpan Width, DateTimeOffset Utc, DateTimeOffset HostUtc);
 
     private static bool TryTime(string text, out TimeOnly time)
         => TimeOnly.TryParseExact(text, ["HHmmss", "HHmmss.FFFFFFF"], CultureInfo.InvariantCulture, DateTimeStyles.None, out time);

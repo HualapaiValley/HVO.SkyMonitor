@@ -58,7 +58,11 @@ public sealed record ClockAssessment(ClockSyncStatus Status, string Description)
                     return kernel == KernelClockStatus.Unsynchronized
                         ? new(ClockSyncStatus.Unsynchronized, "GPS/PPS is within tolerance, but the host reports its clock unsynchronized.")
                         : new(ClockSyncStatus.InTolerance, "GPS/PPS verifies the host clock within tolerance.");
-                // The PPS uncertainty crosses the tolerance. Only independent kernel evidence can vouch for the clock.
+                return kernel == KernelClockStatus.Synchronized
+                    ? new(ClockSyncStatus.HostSynchronized,
+                        "No time server answered. GPS/PPS uncertainty crosses the clock tolerance, but the host's time service reports the clock synchronized.")
+                    : new(ClockSyncStatus.Unverified,
+                        "No time server answered, and GPS/PPS uncertainty crosses the clock tolerance. The clock remains unverified.");
             }
             return kernel == KernelClockStatus.Synchronized
                 ? new(ClockSyncStatus.HostSynchronized,

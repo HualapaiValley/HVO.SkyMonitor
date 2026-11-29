@@ -127,7 +127,18 @@
                     <legend class="visually-hidden">GPS receiver</legend>
                     <label class="ops-field">Time sources<select id="time-gps-source" @bind="_gpsSource"><option value="network">Network time servers</option><option value="gps">Network and GPS receiver</option></select></label>
                     <label class="ops-field">Serial device<input id="time-gps-device" autocomplete="off" placeholder="/dev/ttyUSB0" @bind="_device" /></label>
-                    <label class="ops-field">Baud rate<select id="time-gps-baud" @bind="_baudRate"><option>4800</option><option>9600</option><option>38400</option><option>115200</option></select></label>
+                    <label class="ops-field">Baud rate
+                        <select id="time-gps-baud" @bind="_baudRate">
+                            @if (!BaudRates.Contains(_baudRate))
+                            {
+                                <option value="@_baudRate" selected disabled>Unsupported baud rate</option>
+                            }
+                            @foreach (var baud in BaudRates)
+                            {
+                                <option value="@baud">@baud</option>
+                            }
+                        </select>
+                    </label>
                     <label class="time-gps-pps"><input id="time-gps-pps" type="checkbox" @bind="_usePps" /> Use rising DCD PPS (within 5 ms of UTC, following RMC names the pulse)</label>
                     @if (view.Receiver is not null)
                     {

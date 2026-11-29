@@ -53,6 +53,8 @@ internal sealed record TimeSyncView(
     internal GpsReceiverSettings? Receiver { get; init; }
     internal GpsTimeStatus? Gps { get; init; }
     internal bool GpsOverridden { get; init; }
+    internal GpsTimeStatus? HeadlineGps => Selected is null && Gps is { CanVerifyClock: true } gps &&
+        Status is ClockSyncStatus.InTolerance or ClockSyncStatus.Drifting or ClockSyncStatus.Unsynchronized ? gps : null;
 }
 
 internal sealed record TimeSyncServerView(
@@ -275,7 +277,7 @@ internal sealed class CameraAgentTimeSyncUiService(
             .Where(static entry => TimeSyncSettings.TryParseServer(entry, out _, out _))
             .Take(TimeSyncSettings.MaximumServers)
             .ToArray();
-        return new TimeSyncView(
+        var view = new TimeSyncView(
             now,
             zoneId,
             zoneOffset,
@@ -283,7 +285,7 @@ internal sealed class CameraAgentTimeSyncUiService(
             assessment.Description,
             settings.Tolerance,
             settings.Interval,
-            measured?.Selected is null && gps is { CanVerifyClock: true } ? gps.PpsMeasuredUtc : measured?.MeasuredUtc,
+            measured?.MeasuredUtc,
             servers.FirstOrDefault(static server => server.Selected),
             servers,
             configured.Count - valid.Length,
@@ -295,6 +297,7 @@ internal sealed class CameraAgentTimeSyncUiService(
             GpsOverridden = settingsFile?.FindOverriddenKeys(GpsKeys).Count > 0,
             Gps = gps,
         };
+        return view.HeadlineGps is { } headline ? view with { MeasuredUtc = headline.PpsMeasuredUtc } : view;
     }
 
     private TimeSyncServersSetting ReadSetting(

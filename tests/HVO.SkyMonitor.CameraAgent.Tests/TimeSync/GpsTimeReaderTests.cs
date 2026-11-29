@@ -716,6 +716,53 @@ public sealed class GpsTimeReaderTests
     }
 
     [TestMethod]
+    public void FractionalFixesUpdateNmeaWithoutRebasingOrRefreshingThePairedPulse()
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        var low = time.GetTimestamp();
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        reader.ObserveRisingEdge(low, time.GetTimestamp());
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Rmc() + "\n"));
+        var whole = reader.GetStatus();
+        Assert.AreEqual(TimeSpan.FromMilliseconds(-10), whole.PpsOffset);
+
+        foreach (var (utc, advance) in new[] { ("120000.2", 250), ("120000.4", 200) })
+        {
+            time.Advance(TimeSpan.FromMilliseconds(advance));
+            reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Sentence($"GNRMC,{utc},A,,,,,,,121126,,,A") + "\n"));
+            var fractional = reader.GetStatus();
+            Assert.IsTrue(fractional.CanVerifyClock);
+            Assert.AreEqual(time.GetUtcNow(), fractional.LastSentenceUtc);
+            Assert.AreEqual(TimeSpan.FromMilliseconds(-60), fractional.ArrivalOffset);
+            Assert.AreEqual(whole.PpsOffset, fractional.PpsOffset);
+            Assert.AreEqual(whole.PpsUncertainty, fractional.PpsUncertainty);
+            Assert.AreEqual(whole.PpsMeasuredUtc, fractional.PpsMeasuredUtc);
+        }
+        Assert.AreEqual(Now.AddMilliseconds(400), reader.GetStatus().Utc);
+
+        time.Advance(GpsTimeReader.StaleAfter - TimeSpan.FromMilliseconds(450));
+        var expired = reader.GetStatus();
+        Assert.AreEqual(GpsSignalState.Available, expired.State);
+        Assert.IsFalse(expired.CanVerifyClock);
+    }
+
+    [TestMethod]
+    [DataRow("120000.2", "V")]
+    [DataRow("120001.2", "A")]
+    public void FractionalRmcWithoutAValidFixForThePairedSecondRevokesPps(string utc, string fix)
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        reader.ObserveRisingEdge(time.GetTimestamp(), time.GetTimestamp());
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Rmc() + "\n"));
+        Assert.IsTrue(reader.GetStatus().CanVerifyClock);
+
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Sentence($"GNRMC,{utc},{fix},,,,,,,121126,,,A") + "\n"));
+        Assert.IsFalse(reader.GetStatus().CanVerifyClock);
+    }
+
+    [TestMethod]
     public void PpsExpiresFromTheEdgeWhileTheFollowingRmcIsStillFresh()
     {
         var time = new FakeTimeProvider(Now);

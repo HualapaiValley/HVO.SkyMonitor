@@ -2,7 +2,9 @@ using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.TimeSync;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -462,6 +464,64 @@ public sealed class TimeSyncPanelTests
         cut.Find("#time-gps-save").Click();
         cut.WaitForAssertion(() => Assert.AreEqual(
             (new GpsReceiverSettings(false, "/dev/ttyUSB2", 115200, true), "version-1"), service.GpsSaves.Single()));
+    }
+
+    [TestMethod]
+    [DataRow(KernelClockStatus.Unknown, ClockSyncStatus.Unverified)]
+    [DataRow(KernelClockStatus.Synchronized, ClockSyncStatus.HostSynchronized)]
+    public void GpsPanel_HeadlineUsesTheNetworkRoundWhenPpsUncertaintyCrossesTolerance(
+        KernelClockStatus kernel, ClockSyncStatus expected)
+    {
+        using var context = new BunitContext();
+        Configure(context);
+        var now = OperatorUiTestData.Now;
+        var settings = TimeSyncSettings.Default with { Gps = new(true, "/dev/ttyUSB1", 9600, true) };
+        var snapshot = new ClockSyncSnapshot(now.AddMinutes(-4), true, null, [], 0, new(kernel, null, null))
+        {
+            Gps = GpsTimeStatus.Empty(GpsSignalState.Available) with
+            {
+                PpsState = GpsSignalState.Available,
+                PpsOffset = TimeSpan.FromMilliseconds(-500),
+                PpsUncertainty = TimeSpan.FromMilliseconds(15),
+                PpsMeasuredUtc = now.AddSeconds(-1),
+            },
+        };
+        var monitor = Mock.Of<IClockSyncMonitor>(m => m.GpsReaderRegistered && m.Settings == settings && m.Latest == snapshot);
+        var service = CameraAgentTimeSyncUiServiceTests.CreateService(monitor, read: true, mutate: false,
+            timeProvider: new FixedTimeProvider(now));
+        context.Services.AddSingleton<ICameraAgentTimeSyncUiService>(service);
+        var cut = context.Render<TimeSyncPanel>();
+
+        Assert.AreEqual(ClockFormat.StatusText(expected), cut.Find("#time-status").TextContent);
+        Assert.AreEqual("No server answered", cut.Find("#time-offset").TextContent);
+        Assert.AreEqual("None", cut.Find("#time-server").TextContent);
+        Assert.AreEqual("4m 0s ago", cut.Find("#time-measured").TextContent);
+        Assert.Contains("GPS/PPS uncertainty crosses the clock tolerance", cut.Find("#time-status-detail").TextContent);
+        Assert.Contains("500 ms ahead ±15 ms", cut.Find("#time-gps-heading + dl").TextContent);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(19200)]
+    public void GpsPanel_UnlistedBaudRemainsVisibleUntilTheOperatorChoosesASupportedRate(int rate)
+    {
+        using var context = new BunitContext();
+        var service = Configure(context);
+        var receiver = new GpsReceiverSettings(true, "/dev/ttyUSB1", rate, false);
+        service.GetHandler = _ => Success(TestTimeSyncUiService.View() with { Receiver = receiver });
+        var cut = context.Render<TimeSyncPanel>();
+
+        var select = (AngleSharp.Html.Dom.IHtmlSelectElement)cut.Find("#time-gps-baud");
+        Assert.AreEqual(rate.ToString(System.Globalization.CultureInfo.InvariantCulture), select.Value);
+        var placeholder = select.Options.Single(option => option.Value == select.Value);
+        Assert.AreEqual("Unsupported baud rate", placeholder.TextContent);
+        Assert.IsTrue(placeholder.IsDisabled);
+        cut.Find("#time-gps-save").Click();
+        Assert.AreEqual("Choose a supported baud rate.", cut.Find(".time-message[role=alert]").TextContent);
+        Assert.IsEmpty(service.GpsSaves);
+        select.Change("9600");
+        cut.Find("#time-gps-save").Click();
+        Assert.AreEqual((receiver with { BaudRate = 9600 }, "version-1"), service.GpsSaves.Single());
     }
 
     [TestMethod]
