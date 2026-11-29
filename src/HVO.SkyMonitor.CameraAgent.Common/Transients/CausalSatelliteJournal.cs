@@ -1,10 +1,12 @@
+using System.Text.Json;
+using HVO.SkyMonitor.CameraAgent.Common.Sqlite;
 using HVO.SkyMonitor.LocalFiles;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Transients;
 
-public enum CausalSatelliteWorkState { Pending, Completed, Dropped }
+public enum CausalSatelliteWorkState { Pending, Completed, Dropped, Failed }
 
 /// <summary>Local assessment history. The caller supplies the authenticated operator identity.</summary>
 public interface ICausalSatelliteAssessmentJournal
@@ -23,7 +25,13 @@ internal sealed record CausalSatelliteJob(CausalSatelliteExtractionV1 Input, Dat
 internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSatelliteAssessmentJournal, IDisposable
 {
     internal const int QueueCapacity = 16;
+    private const string Filename = "journal/causal-satellite-v1.db";
+    private const string Store = "Causal satellite journal";
+    private const int ApplicationId = 0x48564353; // HVCS
+    private const int SchemaVersion = 1;
+    private const int BusyTimeoutSeconds = 1;
     private const int MaximumWorkBytes = 1024 * 1024 + 64 * 1024;
+    private const int MaximumPinBytes = 64 * 1024;
     private const int PageSize = 100;
     public void Dispose() => initializeGate.Dispose();
 
@@ -71,20 +79,52 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
     internal async ValueTask<CausalSatelliteJob?> ReadNextAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            using var command = Command(connection, null, """
+                SELECT rowid, capture, extraction, expires_ticks, waiting_reason, waiting_pin IS NOT NULL,
+                    CASE WHEN typeof(payload) = 'blob' AND length(payload) BETWEEN 1 AND $work_limit THEN payload END,
+                    CASE WHEN typeof(waiting_pin) = 'blob' AND length(waiting_pin) BETWEEN 1 AND $pin_limit THEN waiting_pin END
+                FROM work WHERE state = 0 AND ready_ticks <= $now ORDER BY ready_ticks, rowid LIMIT 1
+                """, ("$now", now.UtcTicks), ("$work_limit", MaximumWorkBytes), ("$pin_limit", MaximumPinBytes));
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+            var rowId = reader.GetInt64(0);
+            try
+            {
+                var payload = await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false);
+                var input = CaptureOrbitalPredictionJson.Deserialize<CausalSatelliteExtractionV1>(payload);
+                if (input.Capture is null || input.Extraction is null || input.Detector is null || input.ObservationIds is null ||
+                    input.Capture.CaptureId.ToString("N") != reader.GetString(1) || input.Extraction.ExtractionIdentitySha256 != reader.GetString(2))
+                    throw new InvalidDataException("Causal satellite work identity mismatch.");
+                var expires = new DateTimeOffset(reader.GetInt64(3), TimeSpan.Zero);
+                var waiting = await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false)
+                    ? (CausalSatelliteReason?)null : (CausalSatelliteReason)reader.GetInt32(4);
+                if (waiting is { } reason && !Enum.IsDefined(reason))
+                    throw new InvalidDataException("Invalid causal satellite waiting reason.");
+                var pin = reader.GetBoolean(5) ? CaptureOrbitalPredictionJson.Deserialize<CausalSatellitePredictionPinV1>(
+                    await reader.GetFieldValueAsync<byte[]>(7, cancellationToken).ConfigureAwait(false)) : null;
+                return new(input, expires, waiting, pin);
+            }
+            catch (Exception error) when (error is JsonException or InvalidDataException or ArgumentException or InvalidOperationException or FormatException or OverflowException)
+            {
+                await reader.DisposeAsync().ConfigureAwait(false);
+                using var quarantine = Command(connection, null, """
+                    UPDATE work SET state = $failed, payload = NULL, waiting_pin = NULL WHERE rowid = $row AND state = 0
+                    """, ("$row", rowId), ("$failed", (int)CausalSatelliteWorkState.Failed));
+                await quarantine.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal async ValueTask FailAsync(CausalSatelliteJob job, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = Command(connection, null, """
-            SELECT expires_ticks, payload, waiting_reason, waiting_pin FROM work WHERE state = 0 AND ready_ticks <= $now
-            ORDER BY ready_ticks, rowid LIMIT 1
-            """, ("$now", now.UtcTicks));
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
-        var payload = await reader.GetFieldValueAsync<byte[]>(1, cancellationToken).ConfigureAwait(false);
-        if (payload.Length is 0 or > MaximumWorkBytes) throw new InvalidDataException("Invalid causal satellite work size.");
-        return new(CaptureOrbitalPredictionJson.Deserialize<CausalSatelliteExtractionV1>(payload),
-            new DateTimeOffset(reader.GetInt64(0), TimeSpan.Zero),
-            await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false) ? null : (CausalSatelliteReason)reader.GetInt32(2),
-            await reader.IsDBNullAsync(3, cancellationToken).ConfigureAwait(false) ? null :
-                CaptureOrbitalPredictionJson.Deserialize<CausalSatellitePredictionPinV1>(
-                    await reader.GetFieldValueAsync<byte[]>(3, cancellationToken).ConfigureAwait(false)));
+            UPDATE work SET state = $failed, payload = NULL, waiting_pin = NULL WHERE capture = $capture AND extraction = $extraction AND state = 0
+            """, ("$capture", job.Input.Capture.CaptureId.ToString("N")), ("$extraction", job.Input.Extraction.ExtractionIdentitySha256),
+            ("$failed", (int)CausalSatelliteWorkState.Failed));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     internal async ValueTask DeferAsync(CausalSatelliteJob job, DateTimeOffset until, CausalSatelliteReason reason,
@@ -109,19 +149,19 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
             UPDATE work SET state = 1, payload = NULL, waiting_pin = NULL WHERE capture = $capture AND extraction = $extraction AND state = 0
             """, ("$capture", assessment.Capture.CaptureId.ToString("N")), ("$extraction", assessment.ExtractionIdentitySha256));
         if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0) return null;
-        var id = await AppendAsync(connection, transaction, assessment, cancellationToken).ConfigureAwait(false);
+        var (id, _) = await AppendAsync(connection, transaction, assessment, cancellationToken).ConfigureAwait(false);
         beforeCommit?.Invoke();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return id;
     }
 
-    internal async ValueTask<string> AppendAssessmentAsync(CausalSatelliteAssessmentV1 assessment, CancellationToken cancellationToken)
+    internal async ValueTask<(string Id, bool Inserted)> AppendAssessmentAsync(CausalSatelliteAssessmentV1 assessment, CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         return await AppendAsync(connection, null, assessment, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async ValueTask<string> AppendAsync(SqliteConnection connection, SqliteTransaction? transaction,
+    private static async ValueTask<(string Id, bool Inserted)> AppendAsync(SqliteConnection connection, SqliteTransaction? transaction,
         CausalSatelliteAssessmentV1 assessment, CancellationToken cancellationToken)
     {
         var bytes = CausalSatelliteAssociationJson.Serialize(assessment);
@@ -130,10 +170,11 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
             INSERT INTO assessment(identity, capture, payload) VALUES($identity, $capture, $payload)
             ON CONFLICT(identity) DO NOTHING
             """, ("$identity", id), ("$capture", assessment.Capture.CaptureId.ToString("N")), ("$payload", bytes));
-        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+        var inserted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0;
+        if (!inserted)
             CheckSame(await ReadBytesAsync(connection, transaction, "SELECT payload FROM assessment WHERE identity = $id",
                 id, cancellationToken).ConfigureAwait(false), bytes);
-        return id;
+        return (id, inserted);
     }
 
     public async ValueTask<CausalSatelliteWorkState?> ReadWorkStateAsync(Guid captureId, string extractionSha256, CancellationToken cancellationToken)
@@ -195,10 +236,12 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
         }
         using var command = Command(connection, transaction, """
             INSERT INTO correction(identity, assessment, predecessor, checksum, payload) VALUES($id, $assessment, $previous, $checksum, $payload)
+            ON CONFLICT(predecessor) DO NOTHING
             """, ("$id", correction.CorrectionId.ToString("N")), ("$assessment", correction.AssessmentSha256),
             ("$previous", (object?)correction.SupersedesCorrectionId?.ToString("N") ?? DBNull.Value),
             ("$checksum", ProcessingIdentity.ComputePayloadSha256(bytes)), ("$payload", bytes));
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            throw new InvalidDataException("The preceding correction already has a superseding decision.");
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -256,7 +299,7 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
             throw new InvalidDataException("Causal satellite journal identity already has a different payload.");
     }
 
-    private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    internal async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
         if (!initialized)
         {
@@ -266,39 +309,59 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
                 if (!initialized)
                 {
                     PhysicalRoot.VerifyPath(root, Path.Combine(root, "journal"), "causal-satellite-journal");
+                    Directory.CreateDirectory(root);
+                    var path = ResolveDatabasePath();
+                    SqliteSchemaBaseline.CheckBeforeOpen(path, Store, SchemaVersion, ApplicationId, BusyTimeoutSeconds);
                     Directory.CreateDirectory(Path.Combine(root, "journal"));
                     using var connection = await ConnectAsync(cancellationToken).ConfigureAwait(false);
-                    using var schema = Command(connection, null, """
-                        CREATE TABLE IF NOT EXISTS work(
+                    using var dbTransaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                    var transaction = (SqliteTransaction)dbTransaction;
+                    if (SqliteSchemaBaseline.NeedsCreation(connection, transaction, Store, SchemaVersion, ApplicationId))
+                    {
+                        using var schema = Command(connection, transaction, """
+                        CREATE TABLE work(
                             capture TEXT NOT NULL, extraction TEXT NOT NULL, state INTEGER NOT NULL,
                             ready_ticks INTEGER NOT NULL, expires_ticks INTEGER NOT NULL, payload BLOB, waiting_reason INTEGER, waiting_pin BLOB,
                             UNIQUE(capture, extraction));
-                        CREATE INDEX IF NOT EXISTS work_pending ON work(ready_ticks) WHERE state = 0;
-                        CREATE TABLE IF NOT EXISTS assessment(identity TEXT PRIMARY KEY, capture TEXT NOT NULL, payload BLOB NOT NULL);
-                        CREATE INDEX IF NOT EXISTS assessment_capture ON assessment(capture, identity);
-                        CREATE TABLE IF NOT EXISTS correction(
+                        CREATE INDEX work_pending ON work(ready_ticks) WHERE state = 0;
+                        CREATE TABLE assessment(identity TEXT PRIMARY KEY, capture TEXT NOT NULL, payload BLOB NOT NULL);
+                        CREATE INDEX assessment_capture ON assessment(capture, identity);
+                        CREATE TABLE correction(
                             identity TEXT PRIMARY KEY, assessment TEXT NOT NULL, predecessor TEXT UNIQUE, checksum TEXT NOT NULL, payload BLOB NOT NULL);
-                        CREATE INDEX IF NOT EXISTS correction_assessment ON correction(assessment, identity);
-                        """);
-                    await schema.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        CREATE INDEX correction_assessment ON correction(assessment, identity);
+                        """ + SqliteSchemaBaseline.Stamp(SchemaVersion, ApplicationId));
+                        await schema.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                     initialized = true;
                 }
             }
             finally { initializeGate.Release(); }
         }
+    }
+
+    private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
         return await ConnectAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private string ResolveDatabasePath()
+    {
+        var physical = PhysicalRoot.Open(root);
+        var path = physical.Resolve(Filename);
+        _ = physical.Resolve(Filename + "-wal");
+        _ = physical.Resolve(Filename + "-shm");
+        _ = physical.Resolve(Filename + "-journal");
+        return path;
     }
 
     private async ValueTask<SqliteConnection> ConnectAsync(CancellationToken cancellationToken)
     {
-        const string filename = "journal/causal-satellite-v1.db";
-        var physical = PhysicalRoot.Open(root);
-        var path = physical.Resolve(filename);
-        _ = physical.Resolve(filename + "-journal");
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
-            DataSource = path,
-            DefaultTimeout = 1,
+            DataSource = ResolveDatabasePath(),
+            DefaultTimeout = BusyTimeoutSeconds,
             Pooling = false
         }.ToString());
         try

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
-using System.Text.Json;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
@@ -26,60 +25,80 @@ internal sealed record CausalSatelliteInputs(CausalSatellitePredictionEvidence? 
 
 internal interface ICausalSatelliteInputReader
 {
-    ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken);
+    ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
+        CausalSatellitePredictionPinV1? waitingPin = null);
 }
 
 internal sealed class RetainedCausalSatelliteInputReader(SqliteCaptureProcessingStore processing, SiloArtifactStorage silo,
     IOrbitalSnapshotReader snapshots, ICameraAgentRetainedAstrometryService astrometry) : ICausalSatelliteInputReader
 {
-    public async ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken)
+    public async ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
+        CausalSatellitePredictionPinV1? waitingPin = null)
     {
+        var measured = await astrometry.GetAsync(capture.CaptureId, cancellationToken).ConfigureAwait(false);
+        var astrometryTerminal = measured.Availability == "CadenceSkipped" || measured.Reason is
+            CameraAgentRetainedAstrometryService.InvalidEvidence or CameraAgentRetainedAstrometryService.AmbiguousEvidence or "astrometry.inputs-unavailable";
+        if (measured.Solution is null && waitingPin is { PredictionSha256: not null })
+            return WithoutAstrometry(waitingPin);
+
         var evidence = await processing.ReadCaptureProductsAsync(capture.CaptureId, CaptureSatelliteProducts.InputSchema,
             2, cancellationToken).ConfigureAwait(false);
         if (evidence.Count == 0)
-            return new(null, null, null, CausalSatelliteReason.MissingSnapshot);
+            return astrometryTerminal ? WithoutAstrometry(waitingPin) : new(null, null, null, CausalSatelliteReason.MissingSnapshot);
         if (evidence is not [{ AvailabilityState: "Available" } original])
             return new(new(new(null, null, null, null, null), null, CausalSatelliteReason.PredictionUnavailable), null, null);
         var bytes = await silo.ReadMetadataAsync(original.ArtifactId, original.OutputIdentitySha256,
             CaptureSatelliteProducts.MaximumInputBytes, original.ContentIdentitySha256, cancellationToken).ConfigureAwait(false);
         if (bytes is null)
-            return new(null, null, null, CausalSatelliteReason.MissingSnapshot);
-        var input = CaptureSatelliteProducts.ParseInput(bytes);
+            return astrometryTerminal ? WithoutAstrometry(waitingPin) : new(null, null, null, CausalSatelliteReason.MissingSnapshot);
+        var (input, plan) = CaptureSatelliteProducts.ReadInputHeader(bytes);
+        var evidenceSha256 = ProcessingIdentity.ComputePayloadSha256(bytes);
         if (CausalSatelliteCaptureV1.FromDescriptor(input.Descriptor) != capture)
-            return new(new(new(ProcessingIdentity.ComputePayloadSha256(bytes), null, null, null, null), null,
+            return new(new(new(evidenceSha256, null, null, null, null), null,
                 CausalSatelliteReason.CaptureMismatch), null, null);
 
-        var manifest = CaptureSatelliteProducts.ReadSnapshotManifest(input);
-        byte[]? prediction = null;
-        OrbitalSnapshotReadResult? snapshot = null;
-        if (input.Plan is not null && manifest is not null)
+        if (plan is null || plan.SnapshotManifest is not { } manifest)
         {
-            var outputs = await processing.ReadCaptureProductsAsync(capture.CaptureId, CaptureOrbitalPredictionJson.SchemaVersion,
-                2, cancellationToken).ConfigureAwait(false);
-            if (outputs is [{ AvailabilityState: "Available" } result] &&
-                result.NodeId == original.NodeId && original.Variant == result.Variant + "-inputs")
-            {
-                prediction = await silo.ReadMetadataAsync(result.ArtifactId, result.OutputIdentitySha256,
-                    CaptureOrbitalPredictionJson.MaximumOutputBytes, result.ContentIdentitySha256, cancellationToken).ConfigureAwait(false);
-                if (prediction is null)
-                    return new(null, null, null, CausalSatelliteReason.PredictionUnavailable);
-                if (input.SnapshotRecords is null)
-                    snapshot = await snapshots.ReadExactAsync(manifest.ManifestSha256, cancellationToken).ConfigureAwait(false);
-            }
-            else if (outputs.Count == 0)
-                return new(null, null, null, CausalSatelliteReason.PredictionUnavailable);
+            var snapshotId = CaptureSatelliteProducts.ReadSnapshotManifest(input)?.ManifestSha256;
+            return new(new(new(evidenceSha256, null, snapshotId, plan?.Availability, plan?.Model), null,
+                snapshotId is null ? CausalSatelliteReason.MissingSnapshot : CausalSatelliteReason.PredictionUnavailable), null, null);
         }
 
-        var predictionBytes = prediction is null ? (ReadOnlyMemory<byte>?)null : new ReadOnlyMemory<byte>(prediction);
-        var pinned = CausalSatellitePredictionEvidence.Read(bytes, predictionBytes, snapshot);
-        if (pinned.Product is null)
-            return new(pinned, null, null);
-        if (pinned.Product.Input.Availability.Mode != CaptureOrbitalAssessmentMode.OriginalAvailability)
-            return new(pinned, null, null, CausalSatelliteReason.PredictionUnavailable);
-        var measured = await astrometry.GetAsync(capture.CaptureId, cancellationToken).ConfigureAwait(false);
-        return measured.Solution is null
-            ? new(pinned, null, null, CausalSatelliteReason.MissingMeasuredGeometry)
-            : new(pinned, measured.Solution, measured.Mapping);
+        var outputs = await processing.ReadCaptureProductsAsync(capture.CaptureId, CaptureOrbitalPredictionJson.SchemaVersion,
+            2, cancellationToken).ConfigureAwait(false);
+        var output = SelectPrediction(outputs, original);
+        var pin = new CausalSatellitePredictionPinV1(evidenceSha256, output?.ContentIdentitySha256, manifest.ManifestSha256,
+            plan.Availability, plan.Model);
+        var unavailable = new CausalSatellitePredictionEvidence(pin, null, CausalSatelliteReason.PredictionUnavailable);
+        if (plan.Availability.Mode != CaptureOrbitalAssessmentMode.OriginalAvailability)
+            return new(unavailable, null, null);
+        if (output is null)
+            return new(unavailable, null, null, outputs.Count == 0 && !astrometryTerminal ? CausalSatelliteReason.PredictionUnavailable : null);
+        if (measured.Solution is null)
+            return WithoutAstrometry(pin);
+
+        var prediction = await silo.ReadMetadataAsync(output.ArtifactId, output.OutputIdentitySha256,
+            CaptureOrbitalPredictionJson.MaximumOutputBytes, output.ContentIdentitySha256, cancellationToken).ConfigureAwait(false);
+        if (prediction is null)
+            return new(unavailable, null, null, CausalSatelliteReason.PredictionUnavailable);
+        var snapshot = input.SnapshotRecords is null
+            ? await snapshots.ReadExactAsync(manifest.ManifestSha256, cancellationToken).ConfigureAwait(false) : null;
+        var pinned = CausalSatellitePredictionEvidence.Read(input, evidenceSha256, prediction, snapshot);
+        return new(pinned, measured.Solution, measured.Mapping);
+
+        CausalSatelliteInputs WithoutAstrometry(CausalSatellitePredictionPinV1? pin)
+        {
+            const CausalSatelliteReason reason = CausalSatelliteReason.MissingMeasuredGeometry;
+            return new(pin is null ? null : new(pin, null, reason), null, null, astrometryTerminal ? null : reason);
+        }
+    }
+
+    private static DurableCaptureProduct? SelectPrediction(IReadOnlyList<DurableCaptureProduct> outputs, DurableCaptureProduct evidence)
+    {
+        if (outputs is [{ AvailabilityState: "Available" } result] &&
+            result.NodeId == evidence.NodeId && evidence.Variant == result.Variant + "-inputs")
+            return result;
+        return null;
     }
 }
 
@@ -109,7 +128,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
             if (inserted && state == CausalSatelliteWorkState.Dropped)
                 Work.Add(1, new KeyValuePair<string, object?>("outcome", "queue-full"));
         }
-        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
         {
             Work.Add(1, new KeyValuePair<string, object?>("outcome", "admission-failed"));
             Failed(logger, error);
@@ -131,7 +150,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
             {
                 if (await ProcessNextAsync(stoppingToken).ConfigureAwait(false)) continue;
             }
-            catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException)
+            catch (Exception error) when (!stoppingToken.IsCancellationRequested)
             {
                 Work.Add(1, new KeyValuePair<string, object?>("outcome", "journal-failed"));
                 Failed(logger, error);
@@ -142,8 +161,18 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
 
     internal async ValueTask<bool> ProcessNextAsync(CancellationToken cancellationToken)
     {
-        var job = await journal.ReadNextAsync(clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
-        if (job is null || !await execution.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return false;
+        if (!await execution.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return false;
+        try
+        {
+            var job = await journal.ReadNextAsync(clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+            if (job is null) return false;
+            return await ProcessAsync(job, cancellationToken).ConfigureAwait(false);
+        }
+        finally { execution.Release(); }
+    }
+
+    private async ValueTask<bool> ProcessAsync(CausalSatelliteJob job, CancellationToken cancellationToken)
+    {
         var started = Stopwatch.GetTimestamp();
         try
         {
@@ -162,7 +191,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
             CausalSatelliteAssessmentV1 result;
             try
             {
-                resolved = await inputs.ReadAsync(job.Input.Capture, budget.Token).ConfigureAwait(false);
+                resolved = await inputs.ReadAsync(job.Input.Capture, budget.Token, job.WaitingPin).ConfigureAwait(false);
                 budget.Token.ThrowIfCancellationRequested();
                 if (resolved.Waiting is { } waiting)
                 {
@@ -178,16 +207,24 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
                 result = CausalSatelliteAssociation.Assess(job.Input, resolved.Prediction, resolved.Solution, resolved.Mapping,
                     CausalSatelliteReason.Deadline, cancellationToken);
             }
-            catch (Exception error) when (error is ArgumentException or InvalidDataException or JsonException)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
             {
                 Failed(logger, error);
-                result = CausalSatelliteAssociation.Assess(job.Input, null, null, null,
-                    CausalSatelliteReason.PredictionUnavailable, cancellationToken);
+                const CausalSatelliteReason reason = CausalSatelliteReason.PredictionUnavailable;
+                var failedPin = resolved.Prediction?.Pin ?? job.WaitingPin;
+                var unavailable = failedPin is null ? null : new CausalSatellitePredictionEvidence(failedPin, null, reason);
+                result = CausalSatelliteAssociation.Assess(job.Input, unavailable, null, null, reason, cancellationToken);
             }
             await CompleteAsync(result, started, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        finally { execution.Release(); }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is not (SqliteException or IOException or UnauthorizedAccessException))
+        {
+            Failed(logger, error);
+            await journal.FailAsync(job, cancellationToken).ConfigureAwait(false);
+            Work.Add(1, new KeyValuePair<string, object?>("outcome", "work-failed"));
+            return true;
+        }
     }
 
     public async ValueTask<string> AppendAsync(CausalSatelliteExtractionV1 input, CausalSatellitePredictionEvidence? prediction,
@@ -201,8 +238,8 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, cancellationToken);
             var assessment = CausalSatelliteAssociation.Assess(input, prediction, solution, mapping, budget.Token);
             budget.Token.ThrowIfCancellationRequested();
-            var id = await journal.AppendAssessmentAsync(assessment, budget.Token).ConfigureAwait(false);
-            Revisions.Add(1);
+            var (id, inserted) = await journal.AppendAssessmentAsync(assessment, budget.Token).ConfigureAwait(false);
+            if (inserted) Revisions.Add(1);
             return id;
         }
         finally { execution.Release(); }
@@ -216,7 +253,8 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
         foreach (var candidate in result.Candidates)
         {
             Candidates.Add(1, new KeyValuePair<string, object?>("disposition", candidate.Disposition.ToString()));
-            if (candidate.Alternatives.Count > 0)
+            if (candidate.Disposition is CausalSatelliteDisposition.LikelySatellite or CausalSatelliteDisposition.Ambiguous &&
+                candidate.Alternatives.Count > 0)
                 Confidence.Record(candidate.Alternatives[0].ScoreMillionths);
         }
     }

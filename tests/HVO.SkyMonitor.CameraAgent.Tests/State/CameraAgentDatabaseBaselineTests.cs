@@ -6,9 +6,11 @@ using System.Security.Cryptography;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Sqlite;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Data;
 using HVO.SkyMonitor.CameraAgent.Data.Migrations;
 using HVO.SkyMonitor.CameraAgent.Tests.Deployment;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -29,6 +31,28 @@ public sealed class CameraAgentDatabaseBaselineTests
     private static readonly string[] DatabaseSuffixes = ["", "-wal", "-journal", "-shm"];
 
     [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow("-wal")]
+    [DataRow("-shm")]
+    [DataRow("-journal")]
+    public async Task CausalSatelliteJournalRefusesSidecarLinksOnBothInitialAndSubsequentOpens(string suffix)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        using var journal = new CausalSatelliteJournal(harness.RawRoot);
+        await journal.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+        var database = StoreDatabasePath(harness, "causalSatellite");
+        var target = Path.Combine(harness.Root, "sidecar-target");
+        const string contents = "outside database directory";
+        await File.WriteAllTextAsync(target, contents).ConfigureAwait(false);
+        File.CreateSymbolicLink(database + suffix, target);
+        await Assert.ThrowsExactlyAsync<FileSystemFaultException>(() => harness.OpenStoreAsync("causalSatellite")).ConfigureAwait(false);
+        await Assert.ThrowsExactlyAsync<FileSystemFaultException>(() => journal.ReadNextAsync(DateTimeOffset.UnixEpoch, CancellationToken.None).AsTask())
+            .ConfigureAwait(false);
+        Assert.AreEqual(contents, await File.ReadAllTextAsync(target).ConfigureAwait(false));
+        Assert.AreEqual(target, new FileInfo(database + suffix).LinkTarget);
+    }
+
+    [TestMethod]
     [DataRow("localAutomations")]
     [DataRow("nightlyProducts")]
     [DataRow("orbitalElements")]
@@ -40,6 +64,7 @@ public sealed class CameraAgentDatabaseBaselineTests
     [DataRow("siloPublication")]
     [DataRow("siloCatalog")]
     [DataRow("siloArchive")]
+    [DataRow("causalSatellite")]
     public async Task UnsupportedVersionInUncheckpointedWalIsRefusedWithoutCreatingSharedMemory(string store)
     {
         using var harness = CameraAgentStateStoreHarness.Create();
@@ -82,6 +107,8 @@ public sealed class CameraAgentDatabaseBaselineTests
     [DataRow("siloPublication", 0)]
     [DataRow("siloCatalog", 0)]
     [DataRow("siloArchive", 0)]
+    [DataRow("causalSatellite", 0)]
+    [DataRow("causalSatellite", 2)]
     public async Task UnsupportedVersionBehindHotRollbackJournalIsRefusedWithoutReplayingLiveFiles(string store, int version)
     {
         ArgumentNullException.ThrowIfNull(store);
@@ -191,6 +218,7 @@ public sealed class CameraAgentDatabaseBaselineTests
     [DataRow("retainedIntegrity", "metadata", 0)]
     [DataRow("retainedValidation", "proofs", 0)]
     [DataRow("processing", "processing_execution_manifest_counts", 12)]
+    [DataRow("causalSatellite", "work", 0)]
     public async Task SqliteBaselineRefusesUnsupportedVersionsAndCanMigrateForward(
         string store, string requiredTable, int oldVersion)
     {

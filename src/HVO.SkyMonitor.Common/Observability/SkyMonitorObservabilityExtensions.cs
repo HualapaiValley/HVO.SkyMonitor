@@ -169,6 +169,7 @@ public static class SkyMonitorObservabilityExtensions
                     .AddMeter("HVO.SkyMonitor.CameraAgent.ProcessingGraph")
                     .AddMeter("HVO.SkyMonitor.CameraAgent.ReplayRunner")
                     .AddMeter("HVO.SkyMonitor.CameraAgent.Transients")
+                    .AddMeter("HVO.CameraAgent.CausalSatellite")
                     .AddMeter("HVO.SkyMonitor.CameraAgent.Calibration")
                     .AddOtlpExporter());
         }

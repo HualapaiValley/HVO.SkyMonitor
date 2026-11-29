@@ -103,6 +103,10 @@ internal sealed class CameraAgentStateStoreHarness : IDisposable
             case "transientRuntime":
                 await provider.GetRequiredService<SqliteTransientRuntimeStore>().InitializeAsync(token).ConfigureAwait(false);
                 break;
+            case "causalSatellite":
+                using (var journal = new CausalSatelliteJournal(RawRoot))
+                    await journal.InitializeAsync(token).ConfigureAwait(false);
+                break;
             case "environmentalObservations":
                 await provider.GetRequiredService<SqliteEnvironmentalObservationStore>().InitializeAsync(RawRoot, token).ConfigureAwait(false);
                 break;

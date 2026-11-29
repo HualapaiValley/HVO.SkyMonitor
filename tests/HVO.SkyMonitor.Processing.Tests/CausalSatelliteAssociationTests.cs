@@ -136,13 +136,15 @@ public sealed class CausalSatelliteAssociationTests
         var f = await MeasuredAstrometryFixture.CreateAtAsync(0, addTransient: pixels =>
         {
             for (var x = first; x <= last; x++) pixels[row * width + x] += signal;
-        }).ConfigureAwait(false);
+        }, stellarFluxScale: .18).ConfigureAwait(false);
         var clock = new AstrometricClockFacts("fixture", AstrometricClockSynchronization.Synchronized, .001, null);
         var good = f.Context with { Clock = clock };
-        var outcome = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request(good)).ConfigureAwait(false);
+        var options = MeasuredAstrometryFixture.Options with { Uncertainty = new(SystematicPixelSigma: .05) };
+        var outcome = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request(good, options: options)).ConfigureAwait(false);
         Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status, outcome.ReasonCode);
         var solution = MeasuredAstrometryJson.Parse(outcome.Products.Single().Payload);
         Assert.IsTrue(solution.Assessment.HasMeasuredMapping, solution.Assessment.Reason);
+        Assert.IsTrue(solution.Uncertainty!.IsAvailable, solution.Uncertainty.Reason);
         var mapping = MeasuredAstrometryJson.ReconstructMapping(solution, f.Calibration, f.Associations);
         var priorPixels = f.Raw.Payload.ToArray();
         for (var x = first; x <= last; x++)
@@ -197,6 +199,13 @@ public sealed class CausalSatelliteAssociationTests
         Assert.AreEqual(CausalSatelliteReason.Compared, assessed.Reason);
         var match = assessed.Candidates.Single();
         Assert.AreEqual(CausalSatelliteDisposition.LikelySatellite, match.Disposition);
+        Assert.IsNull(solution.Uncertainty.Total.Covariance);
+        var scale = mapping.LocalPixelScale(points[1]);
+        var radius = points.Max(point => double.Hypot(point.X - mapping.PrincipalPoint.X, point.Y - mapping.PrincipalPoint.Y));
+        Assert.AreEqual(PoseEnvelopePixels(solution.Uncertainty,
+            3600 / Math.Min(scale.XArcsecondsPerPixel!.Value, scale.YArcsecondsPerPixel!.Value), radius),
+            match.Alternatives.Single().Residuals.PosePixels!.Value, 1e-8);
+        CheckPosePropagation(solution.Uncertainty);
         var observation = TransientObservationFactory.CreateAssessmentObservation(new(match.CandidateId, ObservationId, 0, receipt));
         Assert.AreEqual(observation.EventId, match.EventId);
         Assert.AreEqual(observation.ExtractionIdentitySha256, assessed.ExtractionIdentitySha256);
@@ -212,7 +221,15 @@ public sealed class CausalSatelliteAssociationTests
         Assert.AreEqual(CausalSatelliteReason.PredictionIncomplete, Run(output with { Status = OrbitalExecutionStatus.Partial }).Reason);
         Assert.AreEqual(CausalSatelliteReason.TrackLimit, Run(output with { Tracks = Enumerable.Repeat(track, MaximumTracks + 1).ToArray() }).Reason);
         Assert.AreEqual(CausalSatelliteReason.StaleSnapshot, Run(output with
-        { Input = plan with { Selections = [plan.Selections[0] with { Eligibility = OrbitalSelectionEligibility.StaleWithheld }] } }).Reason);
+        { Input = plan with { Selections = [OutsideWindow(OrbitalSelectionEligibility.StaleWithheld)] } }).Reason);
+        Assert.AreEqual(CausalSatelliteReason.StaleSnapshot, Run(output with
+        { Input = plan with { Selections = [OutsideWindow(OrbitalSelectionEligibility.OutsidePolicyWindow)] } }).Reason);
+        OrbitalRecordSelection OutsideWindow(OrbitalSelectionEligibility reason) => plan.Selections[0] with
+        {
+            SelectedRecord = null,
+            Eligibility = reason,
+            Candidates = [.. plan.Selections[0].Candidates.Select(candidate => candidate with { Eligibility = reason })]
+        };
         Assert.AreEqual(CausalSatelliteReason.ClippedTrack, Run(output with
         { Tracks = [track with { Segments = [new(0, 3, OrbitalClipReason.Sensor, OrbitalClipReason.WindowBoundary)] }] }).Reason);
         Assert.AreEqual(CausalSatelliteReason.UnqualifiedSampling, Run(output with { Tracks = [track with { Sampling = new(1, .1, .5, null) }] }).Reason);
@@ -239,8 +256,28 @@ public sealed class CausalSatelliteAssociationTests
         { Obstruction = [obstruction with { Eligibility = [HorizonObstructionEligibility.Clear], ClearSegments = [true] }] }).Reason);
         Assert.AreEqual(CausalSatelliteReason.ClockUnqualified, Run(output with
         { Input = plan with { Timing = timing with { ExposureBasis = OrbitalTimingBasis.Estimated } } }).Reason);
+        var expandedOptions = receipt.Options with { MaximumCandidates = MaximumCandidates + 1 };
+        var expandedRecipeIdentity = TransientCandidateExtractionFactory.ComputeRecipeIdentitySha256(expandedOptions);
+        var overLimit = receipt with
+        {
+            Options = expandedOptions,
+            OptionsIdentitySha256 = TransientCandidateExtractionFactory.ComputeOptionsIdentitySha256(expandedOptions),
+            Candidates = Enumerable.Range(0, expandedOptions.MaximumCandidates).Select(_ =>
+            {
+                var candidateId = Guid.NewGuid();
+                return extracted.Candidates[0] with
+                {
+                    CandidateId = candidateId,
+                    EventId = Guid.NewGuid(),
+                    Extraction = extracted.Candidates[0].Extraction with
+                    { RecipeIdentitySha256 = expandedRecipeIdentity, OriginatingCandidateId = candidateId }
+                };
+            }).ToArray()
+        };
+        overLimit = overLimit with { ExtractionIdentitySha256 = TransientCandidateExtractionFactory.ComputeExtractionIdentitySha256(overLimit) };
         Assert.AreEqual(CausalSatelliteReason.CandidateLimit, Assess(input with
-        { Extraction = receipt with { Candidates = Enumerable.Repeat(extracted.Candidates[0], MaximumCandidates + 1).ToArray() } }, null, null, null).Reason);
+        { Extraction = overLimit, ObservationIds = overLimit.Candidates.Select(_ => Guid.NewGuid()).ToArray() }, null, null, null).Reason);
+        Assert.ThrowsExactly<ArgumentException>(() => Assess(input with { Extraction = overLimit }, null, null, null));
         var empty = receipt with { Candidates = [] };
         empty = empty with { ExtractionIdentitySha256 = TransientCandidateExtractionFactory.ComputeExtractionIdentitySha256(empty) };
         Assert.AreEqual(CausalSatelliteReason.NoCandidates,
@@ -256,6 +293,18 @@ public sealed class CausalSatelliteAssociationTests
             Assess(input with { Extraction = many }, Prediction(output), solution, mapping).Candidates.Single().Reason);
         var numericOrbit = track with { Uncertainty = track.Uncertainty with { Orbit = new(.001, "degrees", "fixture") } };
         Assert.IsGreaterThan(0, Run(output with { Tracks = [numericOrbit] }).Candidates[0].Alternatives[0].Residuals.OrbitPixels!.Value);
+        Assert.IsGreaterThan(0, match.Alternatives.Single().Residuals.PosePixels!.Value);
+        var broadOrbit = numericOrbit with { Uncertainty = numericOrbit.Uncertainty with { Orbit = new(20, "degrees", "fixture") } };
+        var tooLarge = Run(output with { Tracks = [broadOrbit] });
+        Assert.AreEqual(CausalSatelliteReason.UncertaintyTooLarge, tooLarge.Reason);
+        Assert.AreEqual(tooLarge.Reason, tooLarge.Candidates.Single().Reason);
+        PixelPoint[] shortEdge = [new(442, 250), new(443, 250), new(444, 250)];
+        var edge = Run(output with
+        {
+            Tracks = [track with { Samples = track.Samples.Select((sample, index) => sample with
+            { Pixel = shortEdge[index], Horizontal = mapping.PixelToSky(shortEdge[index])!.Horizontal }).ToArray() }]
+        }).Candidates.Single().Alternatives.Single().Residuals;
+        Assert.IsGreaterThan(match.Alternatives.Single().Residuals.PosePixels!.Value, edge.PosePixels!.Value);
         Assert.AreEqual(CausalSatelliteReason.CaptureMismatch,
             Assess(input with { Capture = capture with { CaptureId = Guid.NewGuid() } }, Prediction(output), solution, mapping).Reason);
         foreach (var badInput in new[]
@@ -279,6 +328,13 @@ public sealed class CausalSatelliteAssociationTests
         var poor = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request()).ConfigureAwait(false);
         var poorClock = MeasuredAstrometryJson.Parse(poor.Products.Single().Payload);
         Assert.AreEqual(CausalSatelliteReason.ClockUnqualified, Assess(input, Prediction(output), poorClock, mapping).Reason);
+        var withheldOutcome = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request(good, options: options with
+        { Uncertainty = new(MinimumFittingStars: 200) })).ConfigureAwait(false);
+        var withheld = MeasuredAstrometryJson.Parse(withheldOutcome.Products.Single().Payload);
+        Assert.IsFalse(withheld.Uncertainty!.IsAvailable);
+        var unqualified = Assess(input, Prediction(output), withheld, mapping);
+        Assert.AreEqual(CausalSatelliteReason.UnqualifiedAstrometry, unqualified.Reason);
+        Assert.IsEmpty(unqualified.Candidates.Single().Alternatives);
 
         TransientTemporalSource Source(int offset)
         {
@@ -303,6 +359,22 @@ public sealed class CausalSatelliteAssociationTests
                 .Select(kind => TransientDetectorMask.Create(kind, new("fixture-mask", "1"), Linear16MaskOperations.Empty(width, width))).ToArray();
             return new((TransientTemporalPosition)offset, 3 + offset, detector.Input!, new("fixture", 1, 1), masks);
         }
+    }
+
+    private static void CheckPosePropagation(AstrometricFrameUncertainty available)
+    {
+        var fit = available.ConditionalFit with
+        { BoresightStandardErrorDegrees = .001, RollStandardErrorDegrees = .10, FocalScaleStandardError = .002 };
+        var systematic = available.Systematic with
+        { BoresightStandardErrorDegrees = .002, RollStandardErrorDegrees = .20, FocalScaleStandardError = .004 };
+        var fallback = available with { ConditionalFit = fit, Systematic = systematic };
+
+        // A narrow-field plate scale amplifies pointing error while roll only moves the trail's near-axis radius.
+        Assert.AreEqual(3 * (.001 * 600 + 3 * (.10 * Math.PI / 180 + .002)),
+            PoseEnvelopePixels(available with { Total = fit }, 600, 3), 1e-10);
+        // A short streak near the edge has a large radius independent of its own length.
+        Assert.AreEqual(3 * Math.Sqrt(5) * (.001 * 5 + 270 * (.10 * Math.PI / 180 + .002)),
+            PoseEnvelopePixels(fallback, 5, 270), 1e-10);
     }
 
     [TestMethod]
@@ -409,7 +481,7 @@ public sealed class CausalSatelliteAssociationTests
 
     public TestContext TestContext { get; set; } = null!;
     private static string Hash(char character) => new(character, 64);
-    private static ProjectedTrack Track(char identity, PixelPoint[] points) => new(Hash(identity), points, .2, null, .05, .1, null, false);
+    private static ProjectedTrack Track(char identity, PixelPoint[] points) => new(Hash(identity), points, .2, 0, .05, .1, null, false);
     private static CausalSatelliteCandidateV1 Evaluate(PixelPoint[] measured, ProjectedTrack[] tracks, CausalSatelliteReason? reason = null) =>
         Compare(EventId, CandidateId, ObservationId, measured.ToArray(), .5, true, tracks, reason, CancellationToken.None);
 }

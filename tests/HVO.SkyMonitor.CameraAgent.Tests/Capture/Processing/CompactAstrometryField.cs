@@ -20,12 +20,12 @@ internal static class CompactAstrometryField
     ];
 
     internal static CelestialCatalogObject[] CreateStars(
-        ProjectionContext projection, ObserverLocation observer, DateTimeOffset midpoint)
+        ProjectionContext projection, ObserverLocation observer, DateTimeOffset midpoint, double offsetScale = 1)
     {
         var projector = ProjectorFactory.Create(projection);
         return Offsets.Select((offset, index) =>
         {
-            var direction = projector.Unproject(new(projection.PrincipalPointX + offset.X, projection.PrincipalPointY + offset.Y));
+            var direction = projector.Unproject(new(projection.PrincipalPointX + offset.X * offsetScale, projection.PrincipalPointY + offset.Y * offsetScale));
             Assert.IsNotNull(direction);
             var ofDate = CoordinateTransforms.HorizontalToEquatorial(direction.Value, midpoint,
                 observer.LatitudeDegrees, observer.LongitudeDegrees);

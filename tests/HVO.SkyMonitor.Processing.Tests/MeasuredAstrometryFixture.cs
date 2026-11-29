@@ -27,7 +27,7 @@ internal sealed record MeasuredAstrometryFixture(ProcessingArtifact Raw, Project
     internal static Task<MeasuredAstrometryFixture> CreateAsync() => CreateAtAsync(0);
 
     internal static async Task<MeasuredAstrometryFixture> CreateAtAsync(int offsetSeconds, double exposureSeconds = 1,
-        ProjectionContext? projectionOverride = null, Action<double[]>? addTransient = null)
+        ProjectionContext? projectionOverride = null, Action<double[]>? addTransient = null, double stellarFluxScale = 1)
     {
         var random = new Random(934817);
         var stars = Enumerable.Range(0, projectionOverride is null ? 560 : 900).Select(i => new CelestialCatalogObject($"SYN{i:0000}", $"Artificial {i}",
@@ -53,7 +53,7 @@ internal sealed record MeasuredAstrometryFixture(ProcessingArtifact Raw, Project
         foreach (var item in visible.Objects.Where(o => o.Kind == CelestialObjectKind.Star))
         {
             if (shifted.Project(item.GeometricHorizontal) is not { } point) continue;
-            MeasuredStellarAssociationFixtures.AddGaussian(pixels, point, 1.15, 5000 * Math.Pow(10, -.4 * (item.Magnitude - 2)), projection.WidthPixels);
+            MeasuredStellarAssociationFixtures.AddGaussian(pixels, point, 1.15, 5000 * stellarFluxScale * Math.Pow(10, -.4 * (item.Magnitude - 2)), projection.WidthPixels);
         }
         MeasuredStellarAssociationFixtures.AddNoise(pixels, 1205, 4);
         addTransient?.Invoke(pixels);

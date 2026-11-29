@@ -23,8 +23,13 @@ public sealed class CausalSatellitePredictionEvidence
         OrbitalSnapshotReadResult? exactSnapshot)
     {
         var evidence = CaptureSatelliteProducts.ParseInput(evidenceBytes.Span);
+        return Read(evidence, ProcessingIdentity.ComputePayloadSha256(evidenceBytes), predictionBytes, exactSnapshot);
+    }
+
+    internal static CausalSatellitePredictionEvidence Read(CaptureSatelliteInputV1 evidence, string hash,
+        ReadOnlyMemory<byte>? predictionBytes, OrbitalSnapshotReadResult? exactSnapshot)
+    {
         var snapshot = CaptureSatelliteProducts.ReadSnapshotManifest(evidence);
-        var hash = ProcessingIdentity.ComputePayloadSha256(evidenceBytes);
         if (snapshot is null)
             return new(new(hash, null, null, null, null), null, CausalSatelliteReason.MissingSnapshot);
         if (evidence.Plan is null || predictionBytes is null)
@@ -75,8 +80,6 @@ public static class CausalSatelliteAssociation
             solution.Assessment.IdentitySha256.ToUpperInvariant(), solution.Assessment.CalibrationIdentitySha256.ToUpperInvariant(),
             solution.Uncertainty?.IdentitySha256.ToUpperInvariant(), solution.Uncertainty?.Clock);
 
-        if (candidateCount > MaximumCandidates)
-            return Result(CausalSatelliteReason.CandidateLimit, [], []);
         TransientCandidateExtractionJson.Validate(extraction);
         var detector = input.Detector;
         ArgumentNullException.ThrowIfNull(detector);
@@ -91,6 +94,8 @@ public static class CausalSatelliteAssociation
             input.ObservationIds.Count == candidateCount && input.ObservationIds.All(static id => id != Guid.Empty) &&
             input.ObservationIds.Distinct().Count() == candidateCount, "association-extraction-binding");
 
+        if (candidateCount > MaximumCandidates)
+            return Result(CausalSatelliteReason.CandidateLimit, [], []);
         if (candidateCount == 0)
             return Result(CausalSatelliteReason.NoCandidates, [], []);
         var calculator = mapping?.CreateCalculator();
@@ -137,7 +142,9 @@ public static class CausalSatelliteAssociation
             candidates[i] = Compare(candidate.EventId, candidate.CandidateId, input.ObservationIds[i], measured,
                 detectorPixels, candidate.Features.SaturatedSampleCount > 0, paths, incomplete, cancellationToken);
         }
-        return Result(incomplete ?? CausalSatelliteReason.Compared, trackPins.ToArray(), candidates);
+        var assessmentReason = incomplete ?? (candidates.Any(static c => c.Reason == CausalSatelliteReason.UncertaintyTooLarge)
+            ? CausalSatelliteReason.UncertaintyTooLarge : CausalSatelliteReason.Compared);
+        return Result(assessmentReason, trackPins.ToArray(), candidates);
 
         CausalSatelliteAssessmentV1 Result(CausalSatelliteReason reason, IReadOnlyList<CausalSatelliteTrackV1> tracks,
             IReadOnlyList<CausalSatelliteCandidateV1> result) =>
@@ -187,9 +194,13 @@ public static class CausalSatelliteAssociation
             return CausalSatelliteReason.ClockUnqualified;
         if (trackCount > MaximumTracks)
             return CausalSatelliteReason.TrackLimit;
-        if (prediction.Input.Selections.Any(static s => s.Eligibility == OrbitalSelectionEligibility.StaleWithheld ||
-            s.SelectedRecord is not null && s.Candidates.Any(c => c.RecordSha256 == s.SelectedRecord.RecordSha256 && c.Freshness != OrbitalElementFreshness.Fresh)))
+        if (prediction.Input.Selections.Any(static s =>
+            s.SelectedRecord is { } selected
+                ? s.Candidates.Any(c => c.RecordSha256 == selected.RecordSha256 && c.Freshness != OrbitalElementFreshness.Fresh)
+                : s.Candidates.Any(static c => c.Eligibility is OrbitalSelectionEligibility.StaleWithheld or OrbitalSelectionEligibility.OutsidePolicyWindow)))
             return CausalSatelliteReason.StaleSnapshot;
+        if (solution.Uncertainty is not { IsAvailable: true })
+            return CausalSatelliteReason.UnqualifiedAstrometry;
         return prediction.Status == OrbitalExecutionStatus.Complete ? CausalSatelliteReason.Compared : CausalSatelliteReason.PredictionIncomplete;
     }
 
@@ -203,7 +214,7 @@ public static class CausalSatelliteAssociation
             track.Lineage.Freshness, track.Lineage.SourceValidity, track.CoveredInterval, track.Uncertainty, reason);
 
     internal sealed record ProjectedTrack(string TrackSha256, PixelPoint[] Points, double VerificationRmsPixels,
-        double? PosePixels, double ClockPixels, double SamplingPixels, double? OrbitPixels, bool IlluminationChanges);
+        double PosePixels, double ClockPixels, double SamplingPixels, double? OrbitPixels, bool IlluminationChanges);
 
     private static CausalSatelliteReason Project(OrbitalExposureTrackV1 track, AstrometricCaptureCalculator calculator,
         AstrometricMapping mapping, MeasuredAstrometrySolutionV1 solution, CancellationToken cancellationToken, out ProjectedTrack? path)
@@ -262,25 +273,34 @@ public static class CausalSatelliteAssociation
         var clock = Math.Max(u.Clock.MaximumErrorSeconds!.Value, track.Uncertainty.Clock.Value ?? 0);
         // The orbit carrier explicitly withholds physical orbit error for existing SGP4 feeds.
         // V1 retains it as an unknown and scores geometric compatibility only.
-        var pose = u.Total.Covariance is not null ? u.Total : u.ConditionalFit;
         var local = mapping.LocalPixelScale(pixels[pixels.Length / 2]);
-        double? orbitPixels = null;
-        double? posePixels = null;
-        if (local.XArcsecondsPerPixel is > 0 && local.YArcsecondsPerPixel is > 0)
-        {
-            var pixelsPerDegree = 3600 / Math.Min(local.XArcsecondsPerPixel.Value, local.YArcsecondsPerPixel.Value);
-            if (track.Uncertainty.Orbit is { Unit: "degrees", Value: { } orbit })
-                orbitPixels = orbit * pixelsPerDegree;
-            if (pose is
-                {
-                    BoresightStandardErrorDegrees: { } direction, RollStandardErrorDegrees: { } roll,
-                    FocalScaleStandardError: { } focal
-                })
-                posePixels = 3 * ((direction + roll) * pixelsPerDegree + Length(pixels) * focal);
-        }
+        if (local.XArcsecondsPerPixel is not > 0 || local.YArcsecondsPerPixel is not > 0)
+            return CausalSatelliteReason.UnqualifiedAstrometry;
+        var pixelsPerDegree = 3600 / Math.Min(local.XArcsecondsPerPixel.Value, local.YArcsecondsPerPixel.Value);
+        double? orbitPixels = track.Uncertainty.Orbit is { Unit: "degrees", Value: { } orbit } ? orbit * pixelsPerDegree : null;
+        var center = mapping.PrincipalPoint;
+        var radius = pixels.Max(point => Distance(point, center));
+        var posePixels = PoseEnvelopePixels(u, pixelsPerDegree, radius);
         path = new(track.ProductSha256, pixels, solution.Residuals.VerificationRmsPixels!.Value,
             posePixels, maxSpeed * clock, sampling * scale, orbitPixels, shadowChange);
         return CausalSatelliteReason.Compared;
+    }
+
+    internal static double PoseEnvelopePixels(AstrometricFrameUncertainty uncertainty, double pixelsPerDegree, double radius)
+    {
+        // Total includes shared calibration when it is known. Otherwise add the independent
+        // conditional and systematic variances without assuming a shared contribution.
+        var fit = uncertainty.Total.Covariance is not null ? uncertainty.Total : uncertainty.ConditionalFit;
+        var direction = fit.BoresightStandardErrorDegrees!.Value;
+        var roll = fit.RollStandardErrorDegrees!.Value;
+        var focal = fit.FocalScaleStandardError!.Value;
+        if (uncertainty.Total.Covariance is null)
+        {
+            direction = double.Hypot(direction, uncertainty.Systematic.BoresightStandardErrorDegrees!.Value);
+            roll = double.Hypot(roll, uncertainty.Systematic.RollStandardErrorDegrees!.Value);
+            focal = double.Hypot(focal, uncertainty.Systematic.FocalScaleStandardError!.Value);
+        }
+        return 3 * (direction * pixelsPerDegree + radius * (double.DegreesToRadians(roll) + focal));
     }
 
     internal static CausalSatelliteCandidateV1 Compare(Guid eventId, Guid candidateId, Guid observationId,
@@ -312,7 +332,7 @@ public static class CausalSatelliteAssociation
             var distance = Math.Sqrt(Math.Max(DirectedSquaredDistance(measured, path.Points), DirectedSquaredDistance(path.Points, measured)));
             var predictedLength = Length(path.Points);
             var lengthError = Math.Abs(length - predictedLength) / Math.Max(length, predictedLength);
-            var envelope = Math.Max(1, detectorPixels + 2 * path.VerificationRmsPixels + (path.PosePixels ?? 0) +
+            var envelope = Math.Max(1, detectorPixels + 2 * path.VerificationRmsPixels + path.PosePixels +
                 path.ClockPixels + path.SamplingPixels + (path.OrbitPixels ?? 0));
             if (envelope > MaximumEnvelopePixels)
                 coverageReason ??= CausalSatelliteReason.UncertaintyTooLarge;

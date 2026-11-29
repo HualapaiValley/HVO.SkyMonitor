@@ -52,15 +52,21 @@ V1 requires a synchronized clock bound of at most 50 ms for the exact reported
 exposure. The compatibility envelope combines detector-cell resolution,
 independent fit verification residuals, available pose covariance, the clock
 bound applied to projected sample speed, and the estimated numerical sampling
-residual. The existing SGP4 track contract retains physical orbit error as
+residual. Roll and focal-scale uncertainty grow with distance from the optical
+axis. If shared calibration covariance is withheld, the envelope uses the
+conditional fit and systematic components. A withheld frame pose covariance,
+including for exposures longer than one second under the current estimator
+policy, produces an unqualified astrometry result. The existing SGP4 track
+contract retains physical orbit error as
 unknown. A calibrated probability, optical detection, and meteor classification
 are outside this score's meaning. A compatible alternative requires at most one
 envelope of path distance, two envelopes of endpoint error, 25% relative length
 error, and an envelope no larger than eight pixels. V1 reports ambiguity when the
 two leading compatible tracks differ by at most 125,000 on its millionths scale.
 Ranking uses plausibility, score and track checksum. An unidentified result
-applies to the retained coverage. Stale elements, partial timing coverage,
-clipping or uncertain obstruction withhold an assertion. All results preserve
+applies to the retained coverage. Stale elements, including records outside the
+accepted epoch window, partial timing coverage, clipping or uncertain
+obstruction withhold an assertion. All results preserve
 the original transient.
 
 ## CameraAgent operation and durable history
@@ -68,16 +74,22 @@ the original transient.
 Set `CameraAgent:TransientDetection:CausalSatelliteAssociationEnabled=true`
 with `Mode=Edge`, the [retained capture satellite graph](../runbooks/capture-satellites.md),
 and a capture-bound measured astrometry producer with a qualified clock.
+The measured producer requires `CaptureStride >= 60` and defaults to 60. At
+five-second capture cadence, it attempts a solve once per five minutes at that
+default. Association uses only a fit for the same capture. A cadence skip
+finishes immediately with missing measured geometry.
 The worker uses locally retained input products and never requests orbital
 data from a provider. Original work waits at most 15 seconds for those products
 and allows two seconds per execution attempt. A pending job resumes after
 restart within its original deadline. Pending capacity is 16 captures. A full
 queue records a durable drop for the new extraction and leaves its raw/candidate
-evidence in the existing journals. An assessment evaluates at most 32 candidates,
+evidence in the existing journals. Unreadable jobs are durably marked failed so
+later captures can proceed. An assessment evaluates at most 32 candidates,
 32 tracks, 256 samples per track and 64 measured points per candidate and retains
 up to four alternatives per candidate plus bounded track diagnostics.
 
-The separate `journal/causal-satellite-v1.db` uses full SQLite synchronization.
+The separate `journal/causal-satellite-v1.db` uses full SQLite synchronization
+and the CameraAgent install-contract SQLite baseline.
 An original assessment and the queue completion commit together. The assessment
 is content-addressed by SHA-256 of canonical UTF-8 JSON. Corrections have
 caller-supplied IDs and bind the immutable assessment and exact candidate, with

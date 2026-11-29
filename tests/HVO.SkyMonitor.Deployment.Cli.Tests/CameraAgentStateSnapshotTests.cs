@@ -25,7 +25,8 @@ public sealed partial class CameraAgentStateSnapshotTests
         "raw/.environment/environmental-observations.db",
         "raw/.time-lapses/time-lapses.db",
         "raw/.nightly-products/nightly-products.db",
-        "raw/.automation/local-automations.db"
+        "raw/.automation/local-automations.db",
+        "raw/journal/causal-satellite-v1.db"
     ];
 
     [TestMethod]
@@ -54,13 +55,18 @@ public sealed partial class CameraAgentStateSnapshotTests
     {
         using var root = new SnapshotRoot();
         var raw = CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, "raw/journal/raw-ingress.db");
+        var causalSatellite = CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, "raw/journal/causal-satellite-v1.db");
         var environment = CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, CameraAgentStateLayout.EnvironmentalObservationsStore);
         CreateDatabase(raw, 25);
+        CreateDatabase(causalSatellite, 4);
         var operationId = Guid.NewGuid();
         var snapshot = await CameraAgentStateSnapshot.CreateAsync(root.Paths, root.InstanceId, operationId, Image, CameraAgentStateLayout.SqliteStores, CancellationToken.None);
         var expected = Rows(raw);
+        var expectedAssociations = Rows(causalSatellite);
         // A candidate writes to the journal, creates a store the snapshot recorded as absent, and leaves sidecars.
         CreateDatabase(environment, 3);
+        File.Delete(causalSatellite);
+        CreateDatabase(causalSatellite, 8);
         await using (var connection = new SqliteConnection($"Data Source={raw};Pooling=False"))
         {
             await connection.OpenAsync();
@@ -75,6 +81,7 @@ public sealed partial class CameraAgentStateSnapshotTests
         await CameraAgentStateSnapshot.RestoreAsync(root.Paths, root.InstanceId, snapshot, root.Uid, root.Gid, [], await CameraAgentStateSnapshot.PlanRestoreAsync(root.Paths, root.InstanceId, snapshot, [], CancellationToken.None), CancellationToken.None);
 
         CollectionAssert.AreEqual(expected, Rows(raw));
+        CollectionAssert.AreEqual(expectedAssociations, Rows(causalSatellite));
         Assert.AreEqual(once, await SafeFileSystem.ComputeSha256Async(raw, CancellationToken.None));
         Assert.IsFalse(File.Exists(raw + "-journal"));
         Assert.IsFalse(File.Exists(environment));

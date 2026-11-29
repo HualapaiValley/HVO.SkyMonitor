@@ -72,7 +72,8 @@ public sealed partial class CaptureSatelliteIntegrationTests
                     .ConfigureAwait(false);
                 var retainedAssociationInput = await provider.GetRequiredService<ICausalSatelliteInputReader>()
                     .ReadAsync(CausalSatelliteCaptureV1.FromDescriptor(receipt.Manifest.Descriptor), CancellationToken.None).ConfigureAwait(false);
-                Assert.IsNotNull(retainedAssociationInput.Prediction?.Product);
+                Assert.IsNotNull(retainedAssociationInput.Prediction);
+                Assert.IsNull(retainedAssociationInput.Prediction.Product);
                 Assert.AreEqual(ProcessingIdentity.ComputePayloadSha256(bytes), retainedAssociationInput.Prediction.Pin.PredictionSha256);
                 Assert.AreEqual(evidence.InputManifest(), retainedAssociationInput.Prediction.Pin.SnapshotId);
                 Assert.AreEqual(CausalSatelliteReason.MissingMeasuredGeometry, retainedAssociationInput.Waiting);
@@ -290,7 +291,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
     }
 
     internal static ServiceProvider CreateProvider(string root, CaptureSatelliteFixture f, TimeProvider clock,
-        string? unavailable = null, bool fault = false, bool inputFault = false)
+        string? unavailable = null, bool fault = false, bool inputFault = false, Action<IServiceCollection>? configure = null)
     {
         var services = new ServiceCollection();
         services.AddLogging(logging => logging.AddConsole().SetMinimumLevel(LogLevel.Warning));
@@ -307,6 +308,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
             new MissingReader(unavailable == "throw", p.GetRequiredService<OrbitalSnapshotReader>()));
         services.AddSingleton(new CaptureProcessingStepRegistration("SatelliteFixtureManifest", typeof(ManifestStep), typeof(ManifestOptions), 90, false));
         if (fault) services.AddSingleton<ICaptureProcessingFaultInjector>(new PublicationFault());
+        configure?.Invoke(services);
         var provider = services.BuildServiceProvider();
         if (inputFault) provider.GetRequiredService<CaptureSatelliteWorkStore>().BeforeHeaderPublicationForTest =
             () => throw new IOException("Injected interruption before satellite intent publication.");

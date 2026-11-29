@@ -368,6 +368,7 @@ binding records distinguish a baseline store from other databases with the same 
 | Local Identity | `identity/cameraagent_identity.db` | EF migration `20261128144428_InitialIdentity` |
 | Raw ingress and Silo admissions, capture control and lanes, scheduling, rig selection, calibration library, and transient runtime | `raw/journal/raw-ingress.db` | 1 |
 | Capture processing, replay, centered views and manifest-count ledger | Tables in `raw/journal/raw-ingress.db` | 1 in `capture_processing_schema.version` |
+| Causal satellite work, assessments and corrections | `raw/journal/causal-satellite-v1.db` | 1 (`application_id` 0x48564353) |
 | Silo publication state | `raw/.silo/publication-state.db` | 1 |
 | Silo catalog index | `raw/.silo/catalog-index.db` | 1 |
 | Silo archive work index, one per configured archive | `raw/.silo/<archive-store-id>.db` | 1 |
