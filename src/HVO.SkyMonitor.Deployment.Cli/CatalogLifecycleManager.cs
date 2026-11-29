@@ -752,18 +752,6 @@ internal static class CatalogLifecycleManager
                 }
             }
         }
-        var backupsRoot = Path.Combine(paths.OperationsRoot, "backups");
-        if (Directory.Exists(backupsRoot))
-        {
-            foreach (var path in Directory.EnumerateFiles(backupsRoot, "backup-manifest.json", SearchOption.AllDirectories))
-            {
-                await using var stream = SafeFileSystem.OpenOwnerFileRead(path);
-                var backup = await CameraAgentLifecycleManager.DeserializeRetainedAsync(
-                    stream, DeploymentJsonContext.Default.InstanceBackupManifest,
-                    "backup manifest", cancellationToken).ConfigureAwait(false);
-                if (backup.Catalog.PackageVersion == version || backup.DeepSkyCatalog?.PackageVersion == version) return true;
-            }
-        }
         foreach (var path in Directory.EnumerateFiles(paths.OperationsRoot, "cameraagent-*.lifecycle.json", SearchOption.TopDirectoryOnly))
         {
             var operation = await CameraAgentLifecycleManager.ReadOperationAsync(path, cancellationToken).ConfigureAwait(false)

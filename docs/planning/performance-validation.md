@@ -713,7 +713,7 @@ undrained work, or reports misleading telemetry is a failed result.
 
 The executable gate is `./scripts/coverage:enforce` with the reviewed baseline
 and exact source-path risk mapping in `scripts/coverage/baseline.json`. The
-aggregate baseline is 84.3690 percent line and 66.3253 percent branch with a
+aggregate baseline is 91.6 percent line and 77.1 percent branch with a
 maximum 0.01 percentage-point regression. High-risk managed paths retain 95 percent
 line/90 percent branch floors, and renderer/catalog paths retain 90/85 floors. The
 native JPEG wrapper retains 95/80 because defensive null/failure branches inside
@@ -721,8 +721,8 @@ successful Skia factory and codec calls cannot be induced deterministically.
 
 ReportGenerator is the single authoritative merger. CI collects the configured
 Unit, Integration, and architecture reports from the active test projects, creates one canonical Cobertura
-report, and enforces and publishes that same result. Pull requests cannot remove
-risk paths, lower thresholds, or widen tolerance relative to the target branch.
+report, and enforces and publishes that same result. The target branch's floors
+and tolerance govern changes after the [0.10.0-beta.1 cutover](../runbooks/ci-pipeline.md#development-v1-per-file-coverage).
 Approved generated/platform exclusions remain path-specific; ordinary coverage
 regressions are corrected rather than accepted through a generic disposition.
 

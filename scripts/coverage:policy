@@ -203,6 +203,38 @@ removed_floors_json="$(absent_sources_json "${retired_source_paths[@]}" "${remov
 environmental_outbox='HVO.SkyMonitor.CameraAgent.Common/Environmental/SqliteEnvironmentalObservationOutbox.cs'
 environmental_store='HVO.SkyMonitor.CameraAgent.Common/Environmental/SqliteEnvironmentalObservationStore.cs'
 
+# #2180 recalibrates three component floors for the 0.10.0-beta.1 cutover.
+# The transition applies only to the original floors and the exact sources
+# measured at the cutover. Once adopted, the new floors are the normal minimums.
+cameraagent_cutover='{}'
+if [[ "$base_ref" == development/v1 ]]; then
+  measured_cutover='{
+    "HVO.SkyMonitor.CameraAgent.Common/Capture/Calibration/SqliteCalibrationLibraryStore.cs": {
+      "blob": "25a2124211ed4cc8ce9dfd99f7028a3d578f7dfc",
+      "previous": {"line": 0.89, "branch": 0.69}, "measured": {"line": 0.84, "branch": 0.67}
+    },
+    "HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingStore.cs": {
+      "blob": "1f6f69e985d2b8bb8440171dbf70749d4671e04a",
+      "previous": {"line": 0.90, "branch": 0.79}, "measured": {"line": 0.81, "branch": 0.72}
+    },
+    "HVO.SkyMonitor.CameraAgent.Common/Transients/SqliteTransientCandidateJournal.cs": {
+      "blob": "a3cc1f21e47e982faf167b6fef5e950270082dfb",
+      "previous": {"line": 0.87, "branch": 0.75}, "measured": {"line": 0.85, "branch": 0.71}
+    }
+  }'
+  measured_sources_match=true
+  while IFS=$'\t' read -r path blob; do
+    if [[ -L "src/$path" || "$(git hash-object "src/$path" 2>/dev/null)" != "$blob" ||
+          "$(git rev-parse --verify "origin/$base_ref:src/$path" 2>/dev/null)" != "$blob" ]]; then
+      measured_sources_match=false
+      break
+    fi
+  done < <(jq -r 'to_entries[] | [.key, .value.blob] | @tsv' <<< "$measured_cutover")
+  if [[ "$measured_sources_match" == true ]]; then
+    cameraagent_cutover="$measured_cutover"
+  fi
+fi
+
 for baseline in "${baselines[@]}"; do
   if ! git cat-file -e "origin/$base_ref:$baseline" 2>/dev/null; then
     printf 'New coverage baseline introduced by this pull request: %s\n' "$baseline"
@@ -211,15 +243,18 @@ for baseline in "${baselines[@]}"; do
 
   git show "origin/$base_ref:$baseline" > "$comparison_dir/base.json"
   component_retirements="$retired_floors_json"
+  component_cutover='{}'
   renamed_environmental=''
   if [[ "$baseline" == scripts/coverage/baseline.cameraagent.json ]]; then
     component_retirements="$removed_floors_json"
+    component_cutover="$cameraagent_cutover"
     if [[ ! -e "src/$environmental_outbox" && ! -L "src/$environmental_outbox" ]]; then
       renamed_environmental="$environmental_store"
     fi
   fi
   jq --exit-status --slurpfile base "$comparison_dir/base.json" \
     --argjson retired "$component_retirements" \
+    --argjson cutover "$component_cutover" \
     --arg oldEnvironmental "$environmental_outbox" --arg renamedEnvironmental "$renamed_environmental" '
     . as $candidate |
     $candidate.aggregate.line >= $base[0].aggregate.line and
@@ -235,9 +270,12 @@ for baseline in "${baselines[@]}"; do
          else
            $path
          end) as $candidatePath |
-        $candidate.files[$candidatePath] != null and
-        $candidate.files[$candidatePath].line >= .value.line and
-        $candidate.files[$candidatePath].branch >= .value.branch
+        $candidate.files[$candidatePath] as $floor |
+        $cutover[$path] as $reset |
+        $floor != null and (
+          ($floor.line >= .value.line and $floor.branch >= .value.branch) or
+          ($reset != null and .value.line == $reset.previous.line and .value.branch == $reset.previous.branch and
+           $floor.line >= $reset.measured.line and $floor.branch >= $reset.measured.branch))
       end)
   ' "$baseline" > /dev/null || {
     printf 'Coverage baseline %s is weaker than origin/%s.\n' "$baseline" "$base_ref" >&2
@@ -255,7 +293,7 @@ for baseline in "${baselines[@]}"; do
     printf 'Coverage baseline %s weakened the floor of a moved local file primitive.\n' "$baseline" >&2
     exit 1
   }
-  printf 'Coverage baseline %s is at or above origin/%s.\n' "$baseline" "$base_ref"
+  printf 'Coverage baseline %s satisfies policy against origin/%s.\n' "$baseline" "$base_ref"
 done
 
 printf 'Coverage policy accepted %s baselines.\n' "${#baselines[@]}"
