@@ -536,9 +536,9 @@ public sealed partial class ArchitectureBoundaryTests
             }
         }
 
-        // The authenticated CameraAgent callers, deployment CLI, SQLite catalog resolver,
+        // The GPS serial device, authenticated CameraAgent callers, deployment CLI, SQLite catalog resolver,
         // and the LocalFiles sync, hard-link, and confined directory mechanisms.
-        Assert.AreEqual(7, callers, "the set of libc open importers changed; update this guard deliberately");
+        Assert.AreEqual(8, callers, "the set of libc open importers changed; update this guard deliberately");
         Assert.IsEmpty(violations, string.Join(Environment.NewLine, violations));
     }
 
