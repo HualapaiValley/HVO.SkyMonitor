@@ -464,6 +464,7 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, *
     evidence.write({"kind": "check", "check": "archive-status", "state": json.loads(content)["state"]})
     if after_history:
         after_history(first)
+    restore_start = read_sql(agent.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
     if count <= 10:
         restored = restore_selection(agent, {"captureId": str(uuid.UUID(first["groupId"])), "roles": ["raw"]})
         evidence.write({"kind": "restore", "check": "capture-id", **restored})
@@ -476,6 +477,10 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, *
                                          after_page=after_page if window == "week" else None)
             evidence.write({"kind": "restore", "window": window, **restored})
             metrics[f"localRestore{window.title()}Mbps"] = restored["mbps"]
+    during_restores = read_sql(agent.admissions, "SELECT COUNT(*) AS count FROM raw_captures WHERE raw_capture_row_id > ?",
+                               (restore_start,))[0]["count"]
+    evidence.write({"kind": "restore-concurrency", "admissionsWhileRestoring": during_restores})
+    metrics["admissionsWhileRestoring"] = during_restores
     fault_started = time.monotonic()
     require(docker.owns("container", docker.inspect("container", container)), "Silo ownership changed before outage")
     docker.run("container", "kill", "--signal", "KILL", container)
@@ -757,7 +762,12 @@ class Archive:
                 require(len(member) == 1, "archive raw window did not resolve one exact member")
                 total += agent.archive_exact(receipt, member[0])
                 if window == "week" and receipt.get("verifiedUtc"):
-                    lag.append(max(0, dt.datetime.fromisoformat(receipt["verifiedUtc"]).timestamp() - header["started"] / 1000))
+                    visible = read_sql(agent.publisher, """
+                        SELECT updated_unix_ms AS at FROM staged_groups
+                        WHERE group_id=? AND revision_id='raw-1' AND state='visible'
+                        """, (header["groupId"],))
+                    require(len(visible) == 1, "archive receipt does not name a locally settled group")
+                    lag.append(max(0, dt.datetime.fromisoformat(receipt["verifiedUtc"]).timestamp() - visible[0]["at"] / 1000))
             elapsed = time.monotonic() - start
             rate = round(total * 8e-6 / elapsed, 3)
             rates[f"restore{window.title()}Mbps"] = rate
@@ -789,10 +799,15 @@ class Archive:
                         "localAdmissions": len(local), "localRestoredBytes": restored["verifiedBytes"]})
         create_file(self.control / "reconnect-request", "")
         self.wait("reconnected")
-        started = time.monotonic()
-        retry(lambda: self.status(agent)["state"] == "reachable", 300, "archive catch-up did not reach verified state")
+        self.reconnect_observed = time.monotonic()
+
+    def finish_catch_up(self, agent, evidence):
+        final = retry(lambda: (state if (state := self.status(agent))["state"] == "reachable" else None),
+                      300, "archive catch-up did not reach verified state")
+        upper_bound = round(time.monotonic() - self.reconnect_observed, 3)
         evidence.write({"kind": "check", "check": "archive-catch-up", "result": "pass",
-                        "secondsUntilReachable": round(time.monotonic() - started, 3)})
+                        "secondsUntilReachableUpperBound": upper_bound, "remainingBacklog": final["backlogCount"]})
+        return upper_bound
 
 
 def install_release(args, runner, docker, root, arch, instance, invocation):
@@ -1361,7 +1376,10 @@ def main(argv):
                 compare_compression(docker, root, arch, invocation, agent, first, evidence)
                 scenarios["compression-comparison"] = "pass"
                 if archive and not args.pressure:
+                    metrics["archiveCatchUpSecondsUpperBound"] = archive.finish_catch_up(agent, evidence)
                     metrics.update(archive.exact_windows(agent, evidence))
+                    if metrics["admissionsWhileRestoring"] > 0:
+                        scenarios["concurrent-restores"] = "capture-observed"
                     scenarios.pop("clean-local", None)
                     scenarios.update({"clean-archive": "pass", "degraded-cold-boot": "pass"})
                     if args.same_route_tcp:
