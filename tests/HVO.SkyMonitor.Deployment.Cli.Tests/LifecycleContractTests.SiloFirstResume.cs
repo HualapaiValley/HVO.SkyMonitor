@@ -38,7 +38,7 @@ public sealed partial class LifecycleContractTests
     public async Task FirstResume_OpensAdmissionOnlyOnACompletedReadyInstanceWhosePauseIsStillInForce(string state)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.SiloImage = harness.Identity.ImageId;
         harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
         SafeFileSystem.CreateOwnerDirectory(fixture.Paths.OperationsRoot);
@@ -247,7 +247,7 @@ public sealed partial class LifecycleContractTests
     public async Task FirstResume_NeverShowsAnotherVolumesMountOptionsToTheOperator(bool json)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId).Defaults();
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
         harness.SiloImage = harness.Identity.ImageId;
         harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
         SafeFileSystem.CreateOwnerDirectory(fixture.Paths.OperationsRoot);
@@ -295,6 +295,44 @@ public sealed partial class LifecycleContractTests
         Assert.IsFalse(shown.Contains("TEST_", StringComparison.Ordinal), "No mount option reaches the operator: " + shown);
         Assert.IsFalse(shown.Contains("username=", StringComparison.Ordinal), shown);
         Assert.AreEqual(0, camera.Requests.Count(static request => request.Method == HttpMethod.Post), "No resume is sent.");
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("arm64", true)]
+    [DataRow("arm64", false)]
+    public async Task FirstResume_ValidatesArm64ManifestAndHonorsDataRootHeadroom(string daemonArchitecture, bool headroomReady)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed, daemonArchitecture: daemonArchitecture);
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
+        harness.SiloImage = harness.Identity.ImageId;
+        harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
+        if (!headroomReady)
+        {
+            const long GiB = 1024L * 1024 * 1024;
+            harness.HeadroomProvider = static _ => new SiloHeadroom(5 * GiB, 100 * GiB, 10 * GiB);
+        }
+        SafeFileSystem.CreateOwnerDirectory(fixture.Paths.OperationsRoot);
+        await WriteSiloManifestAsync(fixture, harness.Identity);
+        await WriteInstallationStateAsync(fixture, InstallationStatus.Completed);
+        OperationLock.Acquire(Path.Combine(fixture.Paths.OperationsRoot, "deployment.lock")).Dispose();
+        OperationLock.Acquire(Path.Combine(fixture.Paths.InstanceRoot, ".deployment.lock")).Dispose();
+        using var camera = new FirstBootCamera(harness.Identity.FirstBootPauseId);
+
+        var (outcome, failure, _, _) = await FirstResumeAsync(fixture, harness, camera);
+
+        if (headroomReady)
+        {
+            Assert.IsNull(failure, failure?.Message);
+            Assert.AreEqual("resumed", outcome!["outcome"]!.GetValue<string>());
+            Assert.AreEqual(SiloHarness.Arm64.ManifestDigest, outcome["siloPlatformDigest"]!.GetValue<string>());
+            Assert.AreEqual(1, camera.Requests.Count(static request => request.Method == HttpMethod.Post));
+        }
+        else
+        {
+            AssertRefused(failure, "the Silo runtime is not ready");
+            Assert.AreEqual(0, camera.Requests.Count(static request => request.Method == HttpMethod.Post));
+        }
     }
 
     /// <summary>

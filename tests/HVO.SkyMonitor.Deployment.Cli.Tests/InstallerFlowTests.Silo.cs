@@ -22,7 +22,6 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireCatalogBundle();
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
-        RequireSiloDataRootHost(root);
         var instanceId = Guid.NewGuid();
         var request = SiloRequest(root, bundle, instanceId);
         using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId);
@@ -32,7 +31,7 @@ public sealed partial class InstallerFlowTests
         {
             Task<InstallationResult> Install(InstallRequest install) => CameraAgentInstaller.InstallAsync(
                 install, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, CancellationToken.None,
-                portAvailabilityProbe: new RecordingPortProbe().Probe);
+                portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment());
 
             // A fresh plan names what the run creates beside CameraAgent, and changes nothing anywhere.
             var plan = await Install(request with { DryRun = true });
@@ -101,7 +100,6 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireCatalogBundle();
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
-        RequireSiloDataRootHost(root);
         var instanceId = Guid.NewGuid();
         using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId) { Seed = seeded };
         var originalClient = SiloCommands.ClientFactory;
@@ -110,7 +108,8 @@ public sealed partial class InstallerFlowTests
         {
             var failure = await Assert.ThrowsAsync<InstallerException>(() => CameraAgentInstaller.InstallAsync(
                 SiloRequest(root, bundle, instanceId), runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid,
-                CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe));
+                CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe,
+                hostEnvironment: new FakeHostEnvironment()));
 
             StringAssert.Contains(failure.Message, "first-boot pause", StringComparison.Ordinal);
             CollectionAssert.Contains(runner.Events, "first-boot-init");
@@ -134,7 +133,6 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireCatalogBundle();
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
-        RequireSiloDataRootHost(root);
         var instanceId = Guid.NewGuid();
         var request = SiloRequest(root, bundle, instanceId);
         using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId);
@@ -145,7 +143,7 @@ public sealed partial class InstallerFlowTests
         {
             Task<InstallationResult> Install() => CameraAgentInstaller.InstallAsync(
                 request, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, CancellationToken.None,
-                portAvailabilityProbe: new RecordingPortProbe().Probe);
+                portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment());
             _ = await Assert.ThrowsAsync<InstallerException>(Install);
             Assert.IsTrue(runner.CameraAgentStarts > 0, "The interruption came after CameraAgent started.");
             var secrets = Path.Combine(runner.Paths.ConfigRoot, "secrets");
@@ -183,7 +181,6 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireCatalogBundle();
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
-        RequireSiloDataRootHost(root);
         var instanceId = Guid.NewGuid();
         using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId);
         var dataRoot = SiloRuntimeProfile.DataRoot(runner.Paths);
@@ -210,7 +207,8 @@ public sealed partial class InstallerFlowTests
 
             var refused = await Assert.ThrowsAsync<InstallerException>(() => CameraAgentInstaller.InstallAsync(
                 SiloRequest(root, bundle, instanceId), runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid,
-                CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe));
+                CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe,
+                hostEnvironment: new FakeHostEnvironment()));
 
             StringAssert.Contains(refused.Message, "Another container references the Silo data root", StringComparison.Ordinal);
             StringAssert.Contains(refused.Message, reason, StringComparison.Ordinal);
@@ -238,7 +236,6 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireCatalogBundle();
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
-        RequireSiloDataRootHost(root);
         var instanceId = Guid.NewGuid();
         using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId, contract);
         try
@@ -247,10 +244,47 @@ public sealed partial class InstallerFlowTests
             {
                 var refused = await Assert.ThrowsAsync<InstallerException>(() => CameraAgentInstaller.InstallAsync(
                     SiloRequest(root, bundle, instanceId) with { DryRun = dryRun }, runner, _ => new InstallerOwnerClient(), RuntimeUid,
-                    RuntimeGid, CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe));
+                    RuntimeGid, CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe,
+                    hostEnvironment: new FakeHostEnvironment()));
                 Assert.IsTrue(refused.IsRefusal, refused.Message);
                 StringAssert.Contains(refused.Message, "does not declare the first-boot pause contract", StringComparison.Ordinal);
             }
+            Assert.IsEmpty(runner.Mutations, "Nothing changed on the daemon: " + string.Join("; ", runner.Mutations));
+            Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot), "Nothing was created on disk.");
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("low-headroom", "must keep")]
+    [DataRow("non-ext4", "must be on a local ext4 filesystem")]
+    public async Task SiloInstall_RefusesLowHeadroomOrNonExt4DataRootBeforeMutation(string condition, string expectedRefusal)
+    {
+        var bundle = RequireCatalogBundle();
+        var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
+        var instanceId = Guid.NewGuid();
+        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId);
+        if (condition == "low-headroom")
+        {
+            const long GiB = 1024L * 1024 * 1024;
+            runner.Silo.HeadroomProvider = static _ => new SiloHeadroom(5 * GiB, 100 * GiB, 10 * GiB);
+        }
+        else
+        {
+            runner.Silo.DataRootMountInfo = "31 1 0:47 / / rw,relatime - tmpfs tmpfs rw\n";
+        }
+        try
+        {
+            var refused = await Assert.ThrowsAsync<InstallerException>(() => CameraAgentInstaller.InstallAsync(
+                SiloRequest(root, bundle, instanceId), runner, _ => new InstallerOwnerClient(), RuntimeUid,
+                RuntimeGid, CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe,
+                hostEnvironment: new FakeHostEnvironment()));
+            Assert.IsTrue(refused.IsRefusal, refused.Message);
+            StringAssert.Contains(refused.Message, expectedRefusal, StringComparison.Ordinal);
             Assert.IsEmpty(runner.Mutations, "Nothing changed on the daemon: " + string.Join("; ", runner.Mutations));
             Assert.IsFalse(Directory.Exists(runner.Paths.InstanceRoot), "Nothing was created on disk.");
         }
@@ -272,7 +306,8 @@ public sealed partial class InstallerFlowTests
         try
         {
             _ = await CameraAgentInstaller.InstallAsync(request, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid,
-                CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe);
+                CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe,
+                hostEnvironment: new FakeHostEnvironment());
             var composeUps = runner.ComposeUpCount;
             var paths = InstallationPaths.Create(root, instanceId, ProductionCatalog.DefaultCatalogId);
             var manifest = await File.ReadAllBytesAsync(paths.ManifestPath);
@@ -281,7 +316,8 @@ public sealed partial class InstallerFlowTests
             {
                 var refused = await Assert.ThrowsAsync<InstallerException>(() => CameraAgentInstaller.InstallAsync(
                     request with { StorageLayout = CameraAgentStorageLayout.Silo, DryRun = dryRun }, runner, _ => new InstallerOwnerClient(),
-                    RuntimeUid, RuntimeGid, CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe));
+                    RuntimeUid, RuntimeGid, CancellationToken.None, portAvailabilityProbe: new RecordingPortProbe().Probe,
+                    hostEnvironment: new FakeHostEnvironment()));
                 Assert.IsTrue(refused.IsRefusal, refused.Message);
                 StringAssert.Contains(refused.Message, "storage layout is never changed in place", StringComparison.Ordinal);
             }
@@ -308,15 +344,6 @@ public sealed partial class InstallerFlowTests
         ImageReference = SiloCameraAgentImage,
         Port = SelectFreePort()
     };
-
-    /// <summary>A Silo data root is admitted only on local ext4 with its headroom reserve free; a host without both cannot run this flow.</summary>
-    private static void RequireSiloDataRootHost(string root)
-    {
-        var ancestor = LinuxHostEnvironment.NearestExistingAncestor(root);
-        var (fileSystem, _, _) = SiloRuntimeProfile.MountOf(ancestor, File.ReadAllText(HostProductRootPolicy.MountInfoPath));
-        if (fileSystem != "ext4" || !SiloRuntimeProfile.HeadroomOf(ancestor).Ready)
-            Assert.Inconclusive($"A Silo-layout install needs its test root on local ext4 with the headroom reserve free; {ancestor} is on {fileSystem}.");
-    }
 
     private static void AssertPlanned(DeploymentPlan plan, string kind, string target, DeploymentPlanAction action)
     {

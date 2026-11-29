@@ -122,6 +122,33 @@ public sealed partial class SiloRuntimeTests
     }
 
     [TestMethod]
+    public async Task SiloHarness_DecouplesHostHeadroomAndMountInfo_AndRestoresRealProbesOnDispose()
+    {
+        Assert.IsNull(SiloRuntimeProfile.HeadroomProviderOverride.Value);
+        Assert.IsNull(SiloRuntimeProfile.MountInfoProviderOverride.Value);
+        using (var harness = new SiloHarness())
+        {
+            Assert.AreEqual(SiloRuntimeProfile.RequiredFileSystem, harness.Identity.DataRootFileSystem);
+            Assert.AreEqual(SiloHarness.DefaultHeadroom, SiloRuntimeProfile.HeadroomOf(harness.DataRoot));
+            var mount = SiloRuntimeProfile.MountOf(
+                harness.DataRoot, await SiloRuntimeProfile.ReadMountInfoAsync(CancellationToken.None));
+            Assert.AreEqual(SiloRuntimeProfile.RequiredFileSystem, mount.FileSystem);
+            Assert.AreEqual(harness.Identity.DataRootDevice, mount.Device);
+
+            harness.HeadroomProvider = static _ => new SiloHeadroom(5 * GiB, 100 * GiB, 10 * GiB);
+            Assert.IsFalse(SiloRuntimeProfile.HeadroomOf(harness.DataRoot).Ready);
+
+            harness.DataRootMountInfo = "31 1 0:47 / / rw - tmpfs tmpfs rw\n";
+            var overriddenMount = SiloRuntimeProfile.MountOf(
+                harness.DataRoot, await SiloRuntimeProfile.ReadMountInfoAsync(CancellationToken.None));
+            Assert.AreEqual("tmpfs", overriddenMount.FileSystem);
+        }
+
+        Assert.IsNull(SiloRuntimeProfile.HeadroomProviderOverride.Value);
+        Assert.IsNull(SiloRuntimeProfile.MountInfoProviderOverride.Value);
+    }
+
+    [TestMethod]
     [DataRow(true, null, null, "ready")]
     [DataRow(true, "Verified", "archive-verified", "ready")]
     [DataRow(true, "TemporarilyUnavailable", "archive-unreachable", "degraded")]

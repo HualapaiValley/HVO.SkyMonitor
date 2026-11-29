@@ -96,7 +96,7 @@ internal sealed partial class CameraAgentInstaller
         (string FileSystem, string Device)? siloDataRoot = null;
         if (silo && retained is not { Completed: true })
         {
-            var mountInfo = await File.ReadAllTextAsync(HostProductRootPolicy.MountInfoPath, cancellationToken).ConfigureAwait(false);
+            var mountInfo = await SiloRuntimeProfile.ReadMountInfoAsync(cancellationToken).ConfigureAwait(false);
             var dataRoot = SiloRuntimeProfile.DataRoot(paths);
             siloDataRoot = retained is not null && Directory.Exists(dataRoot)
                 ? SiloRuntimeProfile.AdmitRetainedDataRoot(dataRoot, mountInfo, uid, gid)
