@@ -36,6 +36,11 @@ public sealed class CausalSatelliteAssociationTests
         CollectionAssert.AreEqual(direct.Alternatives.ToArray(), reverse.Alternatives.ToArray());
         Assert.IsFalse(reverse.DirectionKnown);
         Assert.IsFalse(reverse.AngularSpeedKnown);
+        PixelPoint[] closed = [new(20, 20), new(20, 30), new(24, 28), new(21, 30), new(20, 20)];
+        var closedForward = Evaluate(closed, [Track('A', closed)]);
+        var closedReverse = Evaluate(closed.Reverse().ToArray(), [Track('A', closed)]);
+        CollectionAssert.AreEqual(closedForward.Alternatives.ToArray(), closedReverse.Alternatives.ToArray());
+        Assert.AreEqual(closedForward.Disposition, closedReverse.Disposition);
         foreach (var negative in new[] { Orthogonal, ShortMeteor, NearMiss })
         {
             var result = Evaluate(negative, [Track('A', Line)]);
@@ -106,6 +111,12 @@ public sealed class CausalSatelliteAssociationTests
         var external = CaptureSatelliteProducts.SerializeInput(fixture.Evidence with { SnapshotRecords = null });
         Assert.AreEqual(CausalSatelliteReason.MissingSnapshot, CausalSatellitePredictionEvidence.Read(external,
             predicted.Payload, OrbitalSnapshotReadResult.Unavailable(OrbitalSnapshotUnavailableReason.IntegrityFailure)).Reason);
+        var absent = CausalSatellitePredictionEvidence.Read(external, predicted.Payload, null);
+        Assert.AreEqual(CausalSatelliteReason.MissingSnapshot, absent.Reason);
+        Assert.AreEqual(evidence.Pin.PredictionSha256, absent.Pin.PredictionSha256);
+        Assert.AreEqual(evidence.Pin, CausalSatellitePredictionEvidence.Read(external, predicted.Payload,
+            OrbitalSnapshotReadResult.Available(fixture.Snapshot)).Pin with
+        { EvidenceSha256 = evidence.Pin.EvidenceSha256 });
 
         var missing = CaptureSatelliteProducts.SerializeInput(fixture.Evidence with
         { SnapshotManifest = null, SnapshotRecords = null, UnavailableReason = "missing", Plan = null });

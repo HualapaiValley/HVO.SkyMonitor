@@ -25,10 +25,13 @@ public sealed class CausalSatellitePredictionEvidence
         var evidence = CaptureSatelliteProducts.ParseInput(evidenceBytes.Span);
         var snapshot = CaptureSatelliteProducts.ReadSnapshotManifest(evidence);
         var hash = ProcessingIdentity.ComputePayloadSha256(evidenceBytes);
-        if (snapshot is null || exactSnapshot is { Snapshot: null } && evidence.SnapshotRecords is null)
-            return new(new(hash, null, snapshot?.ManifestSha256, null, null), null, CausalSatelliteReason.MissingSnapshot);
+        if (snapshot is null)
+            return new(new(hash, null, null, null, null), null, CausalSatelliteReason.MissingSnapshot);
         if (evidence.Plan is null || predictionBytes is null)
             return new(new(hash, null, snapshot.ManifestSha256, null, null), null, CausalSatelliteReason.PredictionUnavailable);
+        if (evidence.SnapshotRecords is null && exactSnapshot?.Snapshot is null)
+            return new(new(hash, ProcessingIdentity.ComputePayloadSha256(predictionBytes.Value), snapshot.ManifestSha256, null, null),
+                null, CausalSatelliteReason.MissingSnapshot);
         var exact = CaptureSatelliteProducts.Restore(evidence, exactSnapshot);
         var product = CaptureOrbitalPredictionJson.Parse(predictionBytes.Value.Span, exact);
         var pin = new CausalSatellitePredictionPinV1(hash, ProcessingIdentity.ComputePayloadSha256(predictionBytes.Value),
@@ -284,8 +287,16 @@ public static class CausalSatelliteAssociation
         PixelPoint[] measured, double detectorPixels, bool saturated, IReadOnlyList<ProjectedTrack> paths,
         CausalSatelliteReason? coverageReason, CancellationToken cancellationToken)
     {
-        if (measured[0].X > measured[^1].X || measured[0].X == measured[^1].X && measured[0].Y > measured[^1].Y)
-            Array.Reverse(measured);
+        // Canonicalize direction even when the outer endpoints coincide.
+        for (var i = 0; i < measured.Length / 2; i++)
+        {
+            var forward = measured[i];
+            var backward = measured[^(i + 1)];
+            if (forward == backward) continue;
+            if (forward.X > backward.X || forward.X == backward.X && forward.Y > backward.Y)
+                Array.Reverse(measured);
+            break;
+        }
         var length = Length(measured);
         if (length <= detectorPixels)
             return new(eventId, candidateId, observationId, CausalSatelliteDisposition.Unknown,
