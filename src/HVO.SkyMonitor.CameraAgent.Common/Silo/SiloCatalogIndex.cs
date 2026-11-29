@@ -99,6 +99,8 @@ internal sealed partial class SiloCatalogIndex(string path, SiloStorageBinding b
             rejection TEXT,
             PRIMARY KEY(generation, sequence, record_index)
         ) STRICT;
+        CREATE INDEX journal_records_availability ON journal_records(generation, sequence, record_index)
+            WHERE record_type = 'availability' AND rejection IS NULL;
 
         CREATE TABLE generations(
             generation INTEGER PRIMARY KEY,
