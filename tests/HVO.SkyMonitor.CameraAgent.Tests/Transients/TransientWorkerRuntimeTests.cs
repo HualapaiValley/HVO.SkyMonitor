@@ -2560,11 +2560,11 @@ public sealed partial class TransientWorkerRuntimeTests
 
     private sealed class MutableTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
-        private DateTimeOffset _utcNow = utcNow;
+        private long _utcTicks = utcNow.UtcTicks;
 
-        public override DateTimeOffset GetUtcNow() => _utcNow;
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _utcTicks), TimeSpan.Zero);
 
-        internal void Advance(TimeSpan duration) => _utcNow += duration;
+        internal void Advance(TimeSpan duration) => Interlocked.Add(ref _utcTicks, duration.Ticks);
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Test callers pass internal constant SQL only.")]

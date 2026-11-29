@@ -88,6 +88,11 @@ public sealed partial class CaptureSatelliteIntegrationTests
             Assert.AreEqual(CausalSatelliteReason.PredictionUnavailable, waiting.Waiting);
             Assert.IsNotNull(waiting.Prediction?.Pin.SnapshotId);
             Assert.IsNull(waiting.Prediction.Pin.PredictionSha256);
+            measuredState = measuredState with { Availability = "CadenceSkipped", Reason = MeasuredAstrometryCaptureProcessingStep.CadenceSkipped };
+            var skipped = await waitReader.ReadAsync(capture, token).ConfigureAwait(false);
+            Assert.IsNull(skipped.Waiting);
+            Assert.AreEqual(CausalSatelliteReason.MissingMeasuredGeometry, skipped.Prediction?.Reason);
+            Assert.AreEqual(waiting.Prediction.Pin, skipped.Prediction?.Pin);
 
             using var quarantine = connection.CreateCommand();
             quarantine.CommandText = "UPDATE processing_outputs SET availability_state = 'Quarantined' WHERE output_identity_sha256 = $id";
@@ -102,9 +107,11 @@ public sealed partial class CaptureSatelliteIntegrationTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux)]
-    public async Task CausalSatellite_RealCaptureProductsAndMeasuredFitPersistCompared()
+    public Task CausalSatellite_RealCaptureProductsAndMeasuredFitPersistCompared() => VerifyComparedCaptureAsync(CreateRoot());
+
+    internal static async Task VerifyComparedCaptureAsync(string root,
+        Func<CausalSatelliteJournal, CausalSatelliteExtractionV1, CausalSatelliteInputs, Task<CausalSatelliteAssessmentV1>>? completeHosted = null)
     {
-        var root = CreateRoot();
         var token = CancellationToken.None;
         try
         {
@@ -183,7 +190,9 @@ public sealed partial class CaptureSatelliteIntegrationTests
             var input = ExtractTrail(descriptor, fixture.Raw, raw, clean);
             var journal = provider.GetRequiredService<CausalSatelliteJournal>();
             var worker = provider.GetRequiredService<CausalSatelliteCoordinator>();
-            var assessed = await CompleteAsync(worker, journal, input).ConfigureAwait(false);
+            var assessed = completeHosted is null
+                ? await CompleteAsync(worker, journal, input).ConfigureAwait(false)
+                : await completeHosted(journal, input, retained).ConfigureAwait(false);
             Assert.AreEqual(CausalSatelliteReason.Compared, assessed.Reason);
             Assert.AreEqual(retained.Prediction.Pin, assessed.Prediction);
             Assert.AreEqual(retained.Solution.SolutionIdentitySha256, assessed.Astrometry!.SolutionSha256);

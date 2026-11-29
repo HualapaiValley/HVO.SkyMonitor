@@ -73,7 +73,11 @@ internal sealed class RetainedCausalSatelliteInputReader(SqliteCaptureProcessing
         if (plan.Availability.Mode != CaptureOrbitalAssessmentMode.OriginalAvailability)
             return new(unavailable, null, null);
         if (output is null)
-            return new(unavailable, null, null, outputs.Count == 0 && !astrometryTerminal ? CausalSatelliteReason.PredictionUnavailable : null);
+        {
+            if (outputs.Count != 0)
+                return new(unavailable, null, null);
+            return astrometryTerminal ? WithoutAstrometry(pin) : new(unavailable, null, null, CausalSatelliteReason.PredictionUnavailable);
+        }
         if (measured.Solution is null)
             return WithoutAstrometry(pin);
 
@@ -164,7 +168,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
         if (!await execution.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return false;
         try
         {
-            var job = await journal.ReadNextAsync(clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+            var job = await journal.ReadNextAsync(clock.GetUtcNow(), cancellationToken, logger).ConfigureAwait(false);
             if (job is null) return false;
             return await ProcessAsync(job, cancellationToken).ConfigureAwait(false);
         }
@@ -177,48 +181,59 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
         try
         {
             var remaining = job.ExpiresUtc - clock.GetUtcNow();
-            var resolved = new CausalSatelliteInputs(null, null, null);
             if (remaining <= TimeSpan.Zero)
             {
-                var reason = job.Waiting ?? CausalSatelliteReason.Deadline;
-                var unavailable = job.WaitingPin is { } pin ? new CausalSatellitePredictionEvidence(pin, null, reason) : null;
-                var expired = CausalSatelliteAssociation.Assess(job.Input, unavailable, null, null, reason, cancellationToken);
+                var expired = AssessUnavailable(job, job.WaitingPin, job.Waiting ?? CausalSatelliteReason.Deadline, cancellationToken);
                 await CompleteAsync(expired, started, cancellationToken).ConfigureAwait(false);
                 return true;
             }
             using var timer = new CancellationTokenSource(remaining < ExecutionLimit ? remaining : ExecutionLimit, clock);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, cancellationToken);
-            CausalSatelliteAssessmentV1 result;
+            CausalSatelliteInputs? resolved = null;
+            CausalSatelliteAssessmentV1? result = null;
             try
             {
                 resolved = await inputs.ReadAsync(job.Input.Capture, budget.Token, job.WaitingPin).ConfigureAwait(false);
                 budget.Token.ThrowIfCancellationRequested();
-                if (resolved.Waiting is { } waiting)
+                if (resolved.Waiting is null)
                 {
-                    await journal.DeferAsync(job, clock.GetUtcNow() + PollInterval, waiting, resolved.Prediction?.Pin, cancellationToken).ConfigureAwait(false);
-                    return false;
+                    result = CausalSatelliteAssociation.Assess(job.Input, resolved.Prediction, resolved.Solution,
+                        resolved.Mapping, budget.Token);
+                    budget.Token.ThrowIfCancellationRequested();
                 }
-                result = CausalSatelliteAssociation.Assess(job.Input, resolved.Prediction, resolved.Solution,
-                    resolved.Mapping, budget.Token);
-                budget.Token.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException) when (timer.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
-                result = CausalSatelliteAssociation.Assess(job.Input, resolved.Prediction, resolved.Solution, resolved.Mapping,
+                var prediction = resolved?.Prediction ?? UnavailablePrediction(job.WaitingPin, CausalSatelliteReason.Deadline);
+                result = CausalSatelliteAssociation.Assess(job.Input, prediction, resolved?.Solution, resolved?.Mapping,
                     CausalSatelliteReason.Deadline, cancellationToken);
             }
-            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested && IsStorageFailure(error))
+            {
+                InputStorageFailed(logger, job.Input.Capture.CaptureId, error);
+            }
+            catch (Exception error) when (error is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
             {
                 Failed(logger, error);
-                const CausalSatelliteReason reason = CausalSatelliteReason.PredictionUnavailable;
-                var failedPin = resolved.Prediction?.Pin ?? job.WaitingPin;
-                var unavailable = failedPin is null ? null : new CausalSatellitePredictionEvidence(failedPin, null, reason);
-                result = CausalSatelliteAssociation.Assess(job.Input, unavailable, null, null, reason, cancellationToken);
+                result = AssessUnavailable(job, resolved?.Prediction?.Pin ?? job.WaitingPin,
+                    CausalSatelliteReason.PredictionUnavailable, cancellationToken);
+            }
+            if (result is null)
+            {
+                var now = clock.GetUtcNow();
+                var waiting = resolved?.Waiting ?? job.Waiting ?? CausalSatelliteReason.Deadline;
+                var pin = resolved?.Prediction?.Pin ?? job.WaitingPin;
+                if (now < job.ExpiresUtc)
+                {
+                    await journal.DeferAsync(job, now + PollInterval, waiting, pin, cancellationToken).ConfigureAwait(false);
+                    return false;
+                }
+                result = AssessUnavailable(job, pin, waiting, cancellationToken);
             }
             await CompleteAsync(result, started, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is not (SqliteException or IOException or UnauthorizedAccessException))
+        catch (Exception error) when (error is not OperationCanceledException && !cancellationToken.IsCancellationRequested && !IsStorageFailure(error))
         {
             Failed(logger, error);
             await journal.FailAsync(job, cancellationToken).ConfigureAwait(false);
@@ -226,6 +241,15 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
             return true;
         }
     }
+
+    private static bool IsStorageFailure(Exception error) => error is SqliteException or IOException or UnauthorizedAccessException;
+
+    private static CausalSatelliteAssessmentV1 AssessUnavailable(CausalSatelliteJob job, CausalSatellitePredictionPinV1? pin,
+        CausalSatelliteReason reason, CancellationToken cancellationToken) =>
+        CausalSatelliteAssociation.Assess(job.Input, UnavailablePrediction(pin, reason), null, null, reason, cancellationToken);
+
+    private static CausalSatellitePredictionEvidence? UnavailablePrediction(CausalSatellitePredictionPinV1? pin, CausalSatelliteReason reason) =>
+        pin is null ? null : new(pin, null, reason);
 
     public async ValueTask<string> AppendAsync(CausalSatelliteExtractionV1 input, CausalSatellitePredictionEvidence? prediction,
         MeasuredAstrometrySolutionV1? solution, AstrometricMapping? mapping, CancellationToken cancellationToken)
@@ -261,4 +285,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
 
     [LoggerMessage(EventId = 5751, Level = LogLevel.Warning, Message = "Causal satellite evidence work failed.")]
     private static partial void Failed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 5752, Level = LogLevel.Warning, Message = "Causal satellite input storage failed for capture {CaptureId}.")]
+    private static partial void InputStorageFailed(ILogger logger, Guid captureId, Exception exception);
 }

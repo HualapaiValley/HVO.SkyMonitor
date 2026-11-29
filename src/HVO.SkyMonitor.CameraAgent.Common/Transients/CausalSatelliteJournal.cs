@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Sqlite;
 using HVO.SkyMonitor.LocalFiles;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Transients;
 
@@ -22,7 +23,7 @@ public interface ICausalSatelliteAssessmentJournal
 internal sealed record CausalSatelliteJob(CausalSatelliteExtractionV1 Input, DateTimeOffset ExpiresUtc, CausalSatelliteReason? Waiting, CausalSatellitePredictionPinV1? WaitingPin);
 
 /// <summary>Independent V1 journal. The queue and original assessment commit share one FULL SQLite transaction.</summary>
-internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSatelliteAssessmentJournal, IDisposable
+internal sealed partial class CausalSatelliteJournal(string rawIngressRoot) : ICausalSatelliteAssessmentJournal, IDisposable
 {
     internal const int QueueCapacity = 16;
     private const string Filename = "journal/causal-satellite-v1.db";
@@ -76,7 +77,7 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
         return (next, true);
     }
 
-    internal async ValueTask<CausalSatelliteJob?> ReadNextAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    internal async ValueTask<CausalSatelliteJob?> ReadNextAsync(DateTimeOffset now, CancellationToken cancellationToken, ILogger? logger = null)
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         while (true)
@@ -112,10 +113,14 @@ internal sealed class CausalSatelliteJournal(string rawIngressRoot) : ICausalSat
                 using var quarantine = Command(connection, null, """
                     UPDATE work SET state = $failed, payload = NULL, waiting_pin = NULL WHERE rowid = $row AND state = 0
                     """, ("$row", rowId), ("$failed", (int)CausalSatelliteWorkState.Failed));
-                await quarantine.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                if (await quarantine.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0 && logger is not null)
+                    Quarantined(logger, rowId, error);
             }
         }
     }
+
+    [LoggerMessage(EventId = 5753, Level = LogLevel.Warning, Message = "Quarantined corrupt causal satellite work row {RowId}.")]
+    private static partial void Quarantined(ILogger logger, long rowId, Exception exception);
 
     internal async ValueTask FailAsync(CausalSatelliteJob job, CancellationToken cancellationToken)
     {
