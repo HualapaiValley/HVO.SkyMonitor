@@ -86,42 +86,104 @@ before declaring recovery.
 
 Record the incident, approving operator, UTC interval, workload, instance
 build identity, and specific question in the private incident record. Keep one
-diagnostic active at a time. Stop it if capture cadence, backlog, free space,
-pressure or OOM indicators worsen. Match the target by its exact process and
-instance before attaching. On an installed Linux container, use the host PID
-from `docker inspect --format '{{.State.Pid}}' "$container"` only if the app is
-the container's initial process. Otherwise select the actual runtime process
-from the container's process list. Check `/proc/$pid/stat` start time and cgroup
-identity again before each attach. For a native host service use its verified
-service PID. Run tools from a separate, preapproved diagnostic host context or
-ephemeral workload with matching architecture/libc and a verified .NET 10
-tool version. Do not install them into the application image.
+diagnostic active at a time, in the foreground. Follow capture cadence, local
+publication, pending age, disk headroom, pressure and OOM signals throughout
+the window. Stop collection if they degrade. Keep diagnostic I/O on its own
+quota-controlled volume outside ingress and Silo. Run diagnostic tools out of
+process in an approved same-UID context with matching architecture/libc.
+Keep attachment and upload out of the capture and publication paths. Keep the
+SDK, diagnostic tools, elevated capabilities, scheduled dumps and continuous
+profiler sessions out of the application deployment.
 
-Use a dedicated private disk volume outside capture, with a quota and headroom.
-In a restricted administrative shell (no history or shell tracing), create a
-fresh directory with `umask 077` and
-`bundle=$(mktemp -d "$diagnostic_root/cameraagent.XXXXXXXX")`. Check mode 0700 and
-use mode 0600 for output. For PID-based EventPipe tools, run as the app UID
-with access to the target PID and the runtime's Unix diagnostic socket in its
-mount namespace. Alternatively use the approved same-UID shared Unix socket
-with `--diagnostic-port "$socket"` (for a tool listening on the socket, configure
-the runtime port as `connect,nosuspend` on the diagnostic instance). If these
-conditions cannot be met, stay with host/Tier 1 signals until access is approved.
-A diagnostics socket conveys process access. Never forward it over the network
-or share it with routine collectors.
+| Symptom | Start with these Tier 1 signals | Collect when aggregate signals leave a question |
+| --- | --- | --- |
+| Slow exposure start, capture, or processing | Compare stage latency and throughput with ingress and lane pending age, CPU and quota. | Use `linux` for throttling and I/O pressure or `counters` for CPU/GC pressure. Use a sampled managed thread trace when sustained CPU or wait costs need attribution. |
+| SQLite locks or WAL pressure | Compare `sqlite_write` and `sqlite_checkpoint` latency, busy/locked outcomes, incomplete checkpoints, ingress age and selected lock waits. | Use `linux` for I/O pressure to distinguish slow storage from contention. If storage is quiet and waits recur, use a short threading/contention trace. Diagnose with timings and outcomes, with SQL text, parameters and database files excluded. |
+| Silo fsync or filesystem latency | Compare publication/readiness latency with ingress atomic writes, write throughput, oldest pending age and I/O PSI. | Use `linux` for PID I/O and cgroup stall deltas, then correlate with device latency from `iostat`. For syscall attribution use the separately approved Tier 4 summary. |
+| Sustained working set or cgroup memory growth | Compare RSS, cgroup usage/OOM events, allocation rate, GC pause and post-collection heap/LOH/POH. | Pair two `linux` snapshots with a separate `counters` window. If managed allocation spikes, use a short GC trace. If the post-collection managed heap keeps growing, evaluate an isolated GC dump. |
+| ThreadPool starvation or lock pressure | Compare pool queue/workers, monitor contention, selected application waits, CPU saturation and cgroup throttling. | Use `counters` for queue and contention rates and `linux` for CPU pressure in separate windows. Confirm repeated wait stacks with the Tier 3 procedure if the cause remains unclear. |
 
-### Tier 2. Counters and Linux pressure
+### Tier 2. Bounded helper
 
-Run up to 60 seconds. Compare CPU use and wait, allocation/LOH/GC movement,
-ThreadPool growth and process or device I/O with the actual symptom.
+Use [`scripts/profile:cameraagent`](../../scripts/profile:cameraagent) from
+the repository on an authorized Linux diagnostic host. It needs Python 3.9
+or newer. Run with the CameraAgent process UID and verify the exact service
+or container identity before collecting. A dry run works off-host. It prints
+the planned mode, target kind, limits and artifact name without probing the
+PID, contacting Docker, attaching a tool or writing a bundle.
 
 ```bash
-timeout --signal=INT --kill-after=5s 60s dotnet-counters collect --process-id "$pid" \
-  --refresh-interval 2 --counters System.Runtime --format csv --output "$bundle/runtime.csv"
-pidstat -u -r -d -w -t -p "$pid" 2 30 > "$bundle/pidstat.txt"
-iostat -xz 2 30 > "$bundle/iostat.txt"
-vmstat 2 30 > "$bundle/vmstat.txt"
-sar -n DEV,TCP,ETCP 2 30 > "$bundle/network.txt"
+./scripts/profile:cameraagent --dry-run --mode linux --pid 1234 --duration 30
+./scripts/profile:cameraagent --mode linux --pid "$pid" --duration 30 --output-dir "$diagnostic_root"
+./scripts/profile:cameraagent --mode linux --container "$container" --duration 30 --output-dir "$diagnostic_root"
+./scripts/profile:cameraagent --mode counters --pid "$pid" --duration 30 --output-dir "$diagnostic_root"
+```
+
+- `--pid` takes the PID visible to the helper. It accepts the standalone
+  apphost or `dotnet HVO.SkyMonitor.CameraAgent.dll`. The helper checks the
+  executable, UID, process start time and cgroup identity around collection.
+  `--container` uses Docker and `prlimit` on the Linux host, inspects only
+  the ID and initial PID through the local Unix socket, and verifies the
+  container ID against the PID's cgroup v2 membership. For a wrapper or init
+  process use the CameraAgent PID after verifying it from the local process
+  list. Use Docker access already granted by the host policy.
+- `linux` reads two samples separated by the configured window. It records
+  process CPU ticks, RSS in KiB, threads, and I/O counters. On a readable
+  cgroup v2 mount at `/sys/fs/cgroup` it adds CPU quota and throttling,
+  current/maximum memory and OOM events, aggregate device I/O and cumulative
+  pressure totals in microseconds. Compare the start/end deltas with the
+  elapsed time and host PSI. Missing readings appear as omitted fields, empty
+  objects, or a null cgroup or `cpu.max`. A null `memory.max` or
+  `cpu.max.quota_usec` denotes an unlimited controller. Check access and
+  cgroup mount visibility before drawing conclusions.
+- `counters` requires `prlimit` from util-linux and a verified .NET 10
+  `dotnet-counters` in the diagnostic tool path. The helper was exercised
+  with `dotnet-counters` 10.0.750501. Run in the same PID and mount
+  namespaces as the process, with the same diagnostic socket directory
+  (`TMPDIR` if configured). In Docker, plan that access separately and
+  use `--pid` from the approved diagnostic context. The tool polls a fixed
+  `System.Runtime` instrument list every two seconds. Compare CPU time,
+  working set, total allocation, collections, last-collection heap by
+  generation, GC pauses, ThreadPool size/queue and monitor contention with
+  the workload. Use the protected scrape for exception rates.
+- Set `--duration` to 5–60 seconds (default 30) and `--max-bytes` to
+  16,384–1,048,576 bytes including the manifest (default 1 MiB). The helper
+  allows up to ten extra seconds for target checks, collector setup and
+  finalization. The helper watches the temporary counter export during
+  collection and checks its size again before reading it. A write can cross
+  the requested budget between checks, so enforce a hard quota on the private
+  diagnostic volume for staging. Published bundles have a hard size cap.
+  Ctrl-C or SIGTERM cancels the helper, terminates its collector group and
+  discards staging. If any limit is hit, review pressure and headroom before
+  choosing a new capture.
+- Use a pre-existing mode 0700 directory owned by the operator. A successful
+  capture publishes a new mode 0700 `cameraagent-*` directory with two mode
+  0600 files, `profile-manifest.json` and `linux.json` or `runtime.json`.
+  The manifest records the capture mode, numeric PID and start ticks, UTC
+  interval, limits, artifact length and SHA-256. Verify length and digest
+  before analysis. Keep the incident-to-bundle association in the private
+  incident record.
+- The bundle contains a fixed schema of numbers, timestamps and known
+  instrument names and values. The helper drops all runtime dimensions
+  except the allowlisted CPU modes and GC generations. It excludes tool
+  logs, raw counters, credentials, cookies, SQL, process arguments and
+  environment, filesystem paths and container names/IDs. Staging holds the
+  temporary tool export and is cleaned on success, ordinary failure and
+  handled cancellation. After a forced kill or host crash, check for and
+  remove stale private `.cameraagent-*` staging after confirming its
+  collector has exited.
+
+### Tier 2. Additional Linux triage
+
+Run up to 60 seconds in the private diagnostic shell. Compare the target's
+CPU and context switches with device and network activity. Keep raw terminal
+output out of the helper bundle.
+
+```bash
+timeout --kill-after=2s 60s pidstat -u -r -d -w -t -p "$pid" 2 30
+timeout --kill-after=2s 60s iostat -xz 2 30
+timeout --kill-after=2s 60s vmstat 2 30
+timeout --kill-after=2s 60s sar -n DEV,TCP,ETCP 2 30
 ```
 
 Check `/proc/$pid/io` before and after the interval. On cgroup v2, inspect
@@ -136,19 +198,37 @@ environment, mount listings and full container inspection from the bundle.
 
 ### Tier 3. Short attribution
 
-Collect one 30–60 second trace per question. An EventPipe sample represents
-managed thread wall time, which includes waits. Compare it with true on-CPU
-samples before attributing CPU use. Select one EventPipe command:
+Check the process start time and cgroup again before each manual attach. For
+a PID-based EventPipe tool, use the target UID with access to the target PID
+and its Unix diagnostic socket. For a preapproved ephemeral diagnostic
+workload with a shared socket, configure the runtime port as
+`connect,nosuspend` and follow the installed tool's `--diagnostic-port`
+procedure. Keep diagnostics sockets off the network and out of routine
+collectors.
+
+Collect one 30–60 second trace per question. Use a second private directory on
+the quota-controlled diagnostic volume for raw artifacts, separate from the
+helper's output. Check that volume has headroom and enforce a 64 MiB
+filesystem quota for the Tier 3 collection. The manual tools can record
+paths, symbols and event payloads. Restrict raw artifacts to the incident
+team and share only reviewed, redacted derived observations. An EventPipe
+sample represents managed thread wall time, which includes waits. Compare
+with true on-CPU samples before attributing CPU use. Select one EventPipe
+command below.
 
 ```bash
-timeout --signal=INT --kill-after=10s 60s dotnet-trace collect --process-id "$pid" \
-  --profile dotnet-sampled-thread-time,dotnet-common --duration 00:00:40 \
-  --buffersize 32 --output "$bundle/threads.nettrace"
-timeout --signal=INT --kill-after=10s 60s dotnet-trace collect --process-id "$pid" \
-  --profile gc-verbose --duration 00:00:40 --buffersize 32 --output "$bundle/alloc.nettrace"
-timeout --signal=INT --kill-after=10s 60s dotnet-trace collect --process-id "$pid" \
+umask 077
+raw_bundle=$(mktemp -d "$raw_diagnostic_root/cameraagent.XXXXXXXX")
+timeout --signal=INT --kill-after=5s 55s \
+  dotnet-trace collect --process-id "$pid" --profile dotnet-sampled-thread-time \
+  --duration 00:00:40 --buffersize 32 --output "$raw_bundle/threads.nettrace"
+timeout --signal=INT --kill-after=5s 55s \
+  dotnet-trace collect --process-id "$pid" --profile gc-verbose \
+  --duration 00:00:40 --buffersize 32 --output "$raw_bundle/alloc.nettrace"
+timeout --signal=INT --kill-after=5s 55s \
+  dotnet-trace collect --process-id "$pid" \
   --providers Microsoft-Windows-DotNETRuntime:0x14000:4 --duration 00:00:40 \
-  --buffersize 32 --output "$bundle/locks.nettrace"
+  --buffersize 32 --output "$raw_bundle/locks.nettrace"
 ```
 
 Use the fixed threading/contention provider for lock and starvation questions.
@@ -161,10 +241,10 @@ and a growing queue justify looking at the waiting boundary.
 
 For native/kernel CPU attribution, on a Linux host where the operator already
 allows performance events, use
-`timeout --signal=INT --kill-after=5s 60s perf record -F 49 -g -p "$pid" -o "$bundle/cpu.data" -- sleep 40`.
+`prlimit --fsize=67108864:67108864 -- timeout --signal=INT --kill-after=5s 55s perf record -F 49 -g -p "$pid" -o "$raw_bundle/cpu.data" -- sleep 40`.
 Alternative on supported .NET 10/Linux x64 or ARM64 glibc hosts with
 tracefs, kernel 6.4+, `CONFIG_USER_EVENTS`, and approved root access:
-`timeout --signal=INT --kill-after=5s 60s dotnet-trace collect-linux --process-id "$pid" --duration 00:00:40 --output "$bundle/linux.nettrace"`.
+`timeout --signal=INT --kill-after=5s 55s dotnet-trace collect-linux --process-id "$pid" --duration 00:00:40 --output "$raw_bundle/linux.nettrace"`.
 Check managed symbolization in the qualification environment before trusting
 missing frames. When host policy allows BCC, use a PID-scoped aggregate such as
 `offcputime -p "$pid" 40`, `runqlat -p "$pid" 10 4`, or
@@ -177,20 +257,24 @@ filename, command-line, or per-packet tracing.
 ### Tier 4. Intrusive escalation
 
 Use a GC dump only after heap trends support retained managed memory and a
-pause is tolerable. Obtain a separate decision for a process dump, LLDB/SOS,
-native allocation profiling or `strace` and for any required ptrace/perf/BPF
-permissions. Record the expected pause, heap/RSS and headroom, disk quota,
-permission scope, OOM impact and sensitive-data risk. Prefer an isolated
-reproduction. Run only one approved command with an operator-selected
-deadline and an output quota larger than the expected artifact.
+pause is tolerable. It induces a full collection. The collector deadline
+limits the tool and the target GC may continue independently. Obtain a
+separate decision for a process dump, LLDB/SOS, native allocation profiling
+or `strace` and for any required ptrace/perf/BPF permissions. Record the
+expected pause, heap/RSS and headroom, disk quota, permission scope, OOM
+impact and sensitive-data risk. Prefer an isolated reproduction. Run one
+approved command at a time, with a maximum of 60 seconds for the collector
+including its shutdown grace and a hard per-incident volume quota chosen
+before attachment. Skip collection if the expected output exceeds that
+quota or available headroom.
 
 On Linux, CameraAgent resolves the `dotnet-dump --output` path in its own
-mount namespace. Before attaching, verify that the exact `$bundle` path in
+mount namespace. Before attaching, verify that the exact `$raw_bundle` path in
 the target container or process resolves to the same directory on the private,
 quota-controlled artifact volume seen by the diagnostic shell. Verify write
 access there with a create-and-remove probe in the target mount namespace as
 the CameraAgent process UID. Skip the dump if either check fails. After
-collection, verify that `$bundle/process.dmp` resolves to a file on that same
+collection, verify that `$raw_bundle/process.dmp` resolves to a file on that same
 private volume and is accessible to the authorized retention and cleanup process.
 
 Attaching `strace` only to the leader PID misses `fsync` and `fdatasync` calls
@@ -205,19 +289,22 @@ or disk headroom drops below the incident limit.
 Examples:
 
 ```bash
-timeout --signal=INT --kill-after=5s 60s dotnet-gcdump collect --process-id "$pid" --output "$bundle/heap.gcdump"
-timeout --signal=INT --kill-after=5s 60s dotnet-dump collect --process-id "$pid" --type Heap --output "$bundle/process.dmp"
-timeout --signal=INT --kill-after=5s 40s strace -f -c -e trace=fsync,fdatasync -p "$pid" \
-  2> "$bundle/sync-summary.txt"
+timeout --signal=INT --kill-after=5s 55s \
+  dotnet-gcdump collect --process-id "$pid" --output "$raw_bundle/heap.gcdump"
+timeout --signal=INT --kill-after=5s 55s dotnet-dump collect --process-id "$pid" \
+  --type Heap --output "$raw_bundle/process.dmp"
+prlimit --fsize=67108864:67108864 -- timeout --signal=INT --kill-after=5s 40s \
+  strace -f -c -e trace=fsync,fdatasync -p "$pid" 2> "$raw_bundle/sync-summary.txt"
 ```
 
 A dump can contain credentials, image buffers and user data even with narrow
 tool settings. Analyze it offline with a restricted debugger account. Keep
-raw artifacts in the private volume. Share derived counts and redacted
-attribution only. Retain raw incident files for at most seven days unless a
+raw artifacts in the private volume. Keep them out of helper bundles, routine
+telemetry, tickets and chat. Share derived counts and redacted attribution
+only. Retain incident files and bundles for at most seven days unless a
 documented incident hold requires an expiry extension. Record collection end
-and artifact hashes in the private incident record. Remove every raw copy and
-confirm deletion at expiry. On closeout, stop the diagnostic workload and
+and artifact hashes in the private incident record. Remove every retained copy
+and confirm deletion at expiry. On closeout, stop the diagnostic workload and
 remove temporary mounts, sockets and grants. Revoke any time-limited keys and
 verify application liveness, current capture and local publication.
 
