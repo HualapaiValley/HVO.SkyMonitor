@@ -16,17 +16,23 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Endpoints;
 public sealed class SiloRetentionEndpointsTests
 {
     [TestMethod]
-    [DataRow("dry-run", false)]
-    [DataRow("dry-run", true)]
-    [DataRow("policy", false)]
-    [DataRow("policy", true)]
-    [DataRow("pin", false)]
-    [DataRow("pin", true)]
-    public async Task StorageFailuresReturnUnavailableWithoutExceptionDetails(string route, bool sqlite)
+    [DataRow("dry-run", "silo-format")]
+    [DataRow("dry-run", "sqlite")]
+    [DataRow("dry-run", "invalid-data")]
+    [DataRow("policy", "silo-format")]
+    [DataRow("policy", "sqlite")]
+    [DataRow("policy", "invalid-data")]
+    [DataRow("pin", "silo-format")]
+    [DataRow("pin", "sqlite")]
+    [DataRow("pin", "invalid-data")]
+    public async Task StorageFailuresReturnUnavailableWithoutExceptionDetails(string route, string failureKind)
     {
-        Exception failure = sqlite
-            ? new SqliteException("private SQLite error details", 11)
-            : new SiloFormatRefusedException("private Silo subject", "old", "current");
+        Exception failure = failureKind switch
+        {
+            "sqlite" => new SqliteException("private SQLite error details", 11),
+            "invalid-data" => new InvalidDataException("private retention path"),
+            _ => new SiloFormatRefusedException("private Silo subject", "old", "current")
+        };
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddSingleton<ICameraAgentSiloRetention>(new FailingRetention(failure));
         var app = builder.Build();

@@ -94,8 +94,11 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         PreviewCoreAsync(asOfUtc, underPressure, cancellationToken);
 
     public ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
-        CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken) =>
-        PreviewCoreAsync(request.AsOfUtc, request.UnderPressure, cancellationToken, ToInternalPolicy(request.Policy));
+        CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return PreviewCoreAsync(request.AsOfUtc, request.UnderPressure, cancellationToken, ToInternalPolicy(request.Policy));
+    }
 
     private async ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewCoreAsync(
         DateTimeOffset asOfUtc, bool underPressure, CancellationToken cancellationToken, SiloRetentionPolicy? proposed = null)
@@ -203,13 +206,15 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     internal ValueTask<string> RunAsync(CancellationToken cancellationToken)
     {
-        var headroom = storage.DiskBudget.ReadCapacity();
+        var (headroom, statePressureCapacity, admissionHeld) = storage.DiskBudget.ReadCapacity();
         Volatile.Write(ref _capacity, headroom);
         if (headroom is not null) SiloOperationsTelemetry.RecordHeadroom(headroom.AvailableBytes);
-        var capacity = headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default;
+        var capacity = statePressureCapacity ??
+            (headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default);
         var root = options.Value.RawIngressRoot;
+        // Keep the capture-admission snapshot under the root resolved by local operations.
         services.GetRequiredService<StoragePressureState>().Set(new(
-            root, capacity, storage.DiskBudget.AdmissionRelease is not null, EffectiveRetentionDays: 0,
+            root, capacity, admissionHeld, EffectiveRetentionDays: 0,
             clock.GetUtcNow(), headroom is null ? "silo-capacity-unavailable" : null));
         if (!storage.BindingVerified) return ValueTask.FromResult("awaiting-storage");
 

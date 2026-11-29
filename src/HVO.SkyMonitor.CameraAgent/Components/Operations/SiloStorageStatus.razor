@@ -63,7 +63,7 @@
                     <div><dt>Physical headroom</dt><dd>Unavailable</dd></div>
                 }
                 <div><dt>Raw admission staging</dt><dd>@Bytes(status.RawStagedBytes) of @Bytes(status.StagingMaximumBytes)</dd></div>
-                <div><dt>Publication staging</dt><dd>@Bytes(status.PublicationStagedBytes) of @Bytes(status.StagingMaximumBytes) · @status.StagingMaximumFiles.ToString("N0") file limit</dd></div>
+                <div><dt>Publication staging</dt><dd>@Bytes(status.PublicationStagedBytes) of @Bytes(status.StagingMaximumBytes) · @status.StagingMaximumFiles.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) file limit</dd></div>
                 <div><dt>Verified restore cache</dt><dd>@Bytes(status.RestoreCacheBytes) of @Bytes(status.RestoreCacheMaximumBytes)</dd></div>
                 @if (status.Reclamation is { } reclaim)
                 {

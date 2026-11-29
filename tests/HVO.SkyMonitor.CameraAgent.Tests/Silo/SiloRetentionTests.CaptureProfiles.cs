@@ -20,6 +20,24 @@ public sealed partial class SiloRetentionTests
         """;
 
     [TestMethod]
+    public async Task PreviewRejectsNullBeforeReadingRetentionState()
+    {
+        var root = Directory.CreateTempSubdirectory("hvo-silo-preview-");
+        try
+        {
+            using var services = SiloInfrastructureFixture.OpenStore(root.FullName);
+            var retention = services.GetRequiredService<ICameraAgentSiloRetention>();
+            var error = await Assert.ThrowsExactlyAsync<ArgumentNullException>(
+                () => retention.PreviewAsync(null!, CancellationToken.None).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual("request", error.ParamName);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task CapturePolicyPutRejectsInvalidAndUnmappedFieldsWithoutChangingPolicy()
     {
         var token = TestContext.CancellationToken;

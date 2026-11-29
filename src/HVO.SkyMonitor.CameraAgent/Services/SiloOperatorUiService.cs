@@ -68,7 +68,7 @@ internal sealed class SiloOperatorUiService(AuthenticationStateProvider authenti
         {
             return OperatorUiResult<T>.Failure(OperatorUiResultKind.Conflict, "The request conflicts with current Silo state. Refresh before retrying.");
         }
-        catch (Exception exception) when (exception is IOException or SiloDataException or System.Data.Common.DbException or
+        catch (Exception exception) when (exception is IOException or InvalidDataException or SiloDataException or System.Data.Common.DbException or
             UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             return OperatorUiResult<T>.Failure(OperatorUiResultKind.Unavailable, "Silo evidence is temporarily unavailable.");

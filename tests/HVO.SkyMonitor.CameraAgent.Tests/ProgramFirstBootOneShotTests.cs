@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests;
 
@@ -65,6 +66,24 @@ public sealed class ProgramFirstBootOneShotTests
         {
             root.Delete(recursive: true);
         }
+    }
+
+    [TestMethod]
+    public async Task SiloRecoveryWithInvalidArgumentsReturnsAStableRefusalCode()
+    {
+        var (exit, output) = await RunMainAsync([SiloRecoveryInitializer.Argument]).ConfigureAwait(false);
+
+        Assert.AreEqual(2, exit, output);
+        Assert.AreEqual("{\"outcome\":\"refused\",\"reason\":\"invalid-data\"}", output.Trim());
+    }
+
+    [TestMethod]
+    public void SiloRecoveryRefusalCodesPreserveFailureCategories()
+    {
+        Assert.AreEqual("invalid-silo-data", Program.SiloRecoveryRefusalReason(new SiloFormatRefusedException("private", "old", "current")));
+        Assert.AreEqual("access-denied", Program.SiloRecoveryRefusalReason(new UnauthorizedAccessException("private")));
+        Assert.AreEqual("io-failure", Program.SiloRecoveryRefusalReason(new IOException("private")));
+        Assert.AreEqual("recovery-failed", Program.SiloRecoveryRefusalReason(new InvalidOperationException("private")));
     }
 
     private static async Task<(int ExitCode, string Output)> RunMainAsync(string[] args)

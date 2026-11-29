@@ -31,6 +31,23 @@ public sealed class GalleryPageTests
     }
 
     [TestMethod]
+    public void PageSizeAloneStillShowsEmptyHistory()
+    {
+        using var context = new BunitContext();
+        Configure(context);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        navigation.NavigateTo("/gallery?pageSize=50");
+
+        var cut = context.Render<GalleryPage>();
+
+        cut.WaitForAssertion(() =>
+        {
+            StringAssert.Contains(cut.Markup, "No retained captures yet", StringComparison.Ordinal);
+            Assert.IsTrue(cut.Find(".advanced-filters").HasAttribute("open"));
+        });
+    }
+
+    [TestMethod]
     public void BoundedPage_RendersImageLedCardsAndCollapsedAdvancedFilters()
     {
         using var context = new BunitContext();

@@ -488,10 +488,6 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
             false);
     }
 
-    /// <summary>
-    /// The value of the label <paramref name="name"/> the image Docker holds as <paramref name="reference"/> carries, or
-    /// <see langword="null"/> when it carries none. Only reads; an image Docker cannot inspect is a failure.
-    /// </summary>
     internal async Task<ImageInstallationIdentity> ResolveRecoveryImageAsync(ImageInstallationIdentity retained,
         CancellationToken cancellationToken)
     {
@@ -508,13 +504,14 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         using var document = JsonDocument.Parse(inspected.StandardOutput);
         var image = document.RootElement[0];
         var id = image.GetProperty("Id").GetString();
-        var sameRepositoryDigest = reference == retained.ImmutableReference && reference.Contains('@', StringComparison.Ordinal) &&
-            image.GetProperty("RepoDigests").EnumerateArray().Any(item => item.GetString() == reference);
         if (id is null || image.GetProperty("Os").GetString() != "linux" ||
             NormalizeArchitecture(image.GetProperty("Architecture").GetString()) != retained.Architecture)
             throw InstallerException.Refused("The replacement daemon's CameraAgent image differs from the sealed image platform.");
         if (id == retained.ImageId) return retained;
 
+        var sameRepositoryDigest = reference == retained.ImmutableReference && reference.Contains('@', StringComparison.Ordinal) &&
+            image.TryGetProperty("RepoDigests", out var digests) && digests.ValueKind == JsonValueKind.Array &&
+            digests.EnumerateArray().Any(item => item.ValueKind == JsonValueKind.String && item.GetString() == reference);
         var labels = image.GetProperty("Config").TryGetProperty("Labels", out var source) ? source : default;
         if (!sameRepositoryDigest || CameraAgentImageLabels.Identity(retained.Source, retained.ImmutableReference, id,
             retained.Architecture, retained.ArchiveSha256, labels) != (retained with { ImageId = id }))
@@ -522,6 +519,10 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         return retained with { ImageId = id };
     }
 
+    /// <summary>
+    /// Reads the value of <paramref name="name"/> on the image identified by <paramref name="reference"/>.
+    /// Returns <see langword="null"/> if the label is absent. An image Docker cannot inspect is a failure.
+    /// </summary>
     public async Task<string?> ReadImageLabelAsync(string reference, string name, CancellationToken cancellationToken)
     {
         var inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false)
