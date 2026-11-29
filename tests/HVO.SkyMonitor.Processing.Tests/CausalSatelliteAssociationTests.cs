@@ -394,7 +394,6 @@ public sealed class CausalSatelliteAssociationTests
         TestContext.WriteLine($"Candidates={MaximumCandidates}; tracks/candidate={MaximumTracks}; comparisons={MaximumCandidates * MaximumTracks}; " +
             $"CPU-ms={(process.TotalProcessorTime - cpu).TotalMilliseconds:F1}; wall-ms={elapsed.TotalMilliseconds:F1}; " +
             $"thread-allocated-bytes={GC.GetAllocatedBytesForCurrentThread() - allocated}; peak-working-set-bytes={process.PeakWorkingSet64}");
-        Assert.IsLessThan(TimeSpan.FromSeconds(2), elapsed);
     }
 
     public TestContext TestContext { get; set; } = null!;

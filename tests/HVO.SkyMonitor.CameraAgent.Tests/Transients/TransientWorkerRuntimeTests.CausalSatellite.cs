@@ -205,6 +205,62 @@ public sealed partial class TransientWorkerRuntimeTests
         finally { Cleanup(root); }
     }
 
+    [TestMethod]
+    public async Task CausalSatellite_HostedWorkerRunsAndObservesJournalFailure()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
+        var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+        var clock = new ExposureTestTimeProvider(epoch.AddMinutes(10));
+        var token = CancellationToken.None;
+        var guard = TimeSpan.FromSeconds(5);
+        try
+        {
+            using var fixture = CreateProvider(root, timeProvider: clock, causalSatellites: true);
+            var configuration = CreateConfiguration(CreateOneFrameScenario(epoch));
+            fixture.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+            await StageVirtualFramesAsync(fixture, configuration, epoch, 7).ConfigureAwait(false);
+            for (var i = 0; i < 7; i++)
+                Assert.IsTrue(await fixture.GetRequiredService<TransientWorkerService>().ProcessFrameAsync(token).ConfigureAwait(false));
+            var journal = fixture.GetRequiredService<CausalSatelliteJournal>();
+            var job = await journal.ReadNextAsync(clock.GetUtcNow(), token).ConfigureAwait(false);
+            Assert.IsNotNull(job);
+            var options = fixture.GetRequiredService<IOptions<CameraAgentHostOptions>>();
+            var reader = new PresetInputReader(new(null, null, null));
+            using (var hosted = new CausalSatelliteCoordinator(journal, reader, options, clock, NullLogger<CausalSatelliteCoordinator>.Instance))
+            {
+                await hosted.StartAsync(token).ConfigureAwait(false);
+                using var deadline = new CancellationTokenSource(guard);
+                do
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token).ConfigureAwait(false);
+                }
+                while (await journal.ReadWorkStateAsync(job.Input.Capture.CaptureId,
+                    job.Input.Extraction.ExtractionIdentitySha256, deadline.Token).ConfigureAwait(false) != CausalSatelliteWorkState.Completed);
+                await hosted.StopAsync(deadline.Token).ConfigureAwait(false);
+            }
+
+            var blocked = Path.Combine(root, "blocked");
+            Directory.CreateDirectory(blocked);
+            await File.WriteAllTextAsync(Path.Combine(blocked, "journal"), "directory unavailable", token).ConfigureAwait(false);
+            using var unavailable = new CausalSatelliteJournal(blocked);
+            var recoveryTime = new ExposureTestTimeProvider(clock.GetUtcNow());
+            using var faulting = new CausalSatelliteCoordinator(unavailable, reader, options, recoveryTime,
+                NullLogger<CausalSatelliteCoordinator>.Instance);
+            await faulting.AdmitAsync(job.Input, token).ConfigureAwait(false);
+            await faulting.StartAsync(token).ConfigureAwait(false);
+            await recoveryTime.TimerCreated.Task.WaitAsync(guard).ConfigureAwait(false);
+            await faulting.StopAsync(token).ConfigureAwait(false);
+
+            using var disabled = new CausalSatelliteCoordinator(journal, reader, Options.Create(new CameraAgentHostOptions
+            {
+                TransientDetection = new() { CausalSatelliteAssociationEnabled = true, Mode = TransientOperatingMode.Off }
+            }), clock, NullLogger<CausalSatelliteCoordinator>.Instance);
+            await disabled.StartAsync(token).ConfigureAwait(false);
+            await disabled.ExecuteTask!.WaitAsync(guard).ConfigureAwait(false);
+        }
+        finally { Cleanup(root); }
+    }
+
     private sealed class PresetInputReader(CausalSatelliteInputs? result) : ICausalSatelliteInputReader
     {
         public ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken)
