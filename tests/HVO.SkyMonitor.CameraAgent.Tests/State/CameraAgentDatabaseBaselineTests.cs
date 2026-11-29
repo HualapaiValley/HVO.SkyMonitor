@@ -353,8 +353,70 @@ public sealed class CameraAgentDatabaseBaselineTests
 
         var error = await AssertRecoveryFilesUntouchedAsync(path, "-journal", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
         Assert.IsInstanceOfType<InvalidDataException>(error);
+        Assert.IsNull(error.InnerException, "Inspection should refuse the recovered schema.");
+    }
+
+    [TestMethod]
+    public async Task CurrentIdentitySchemaCanRecoverFromHotRollbackJournal()
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync("identity").ConfigureAwait(false);
+        var path = harness.StorePath(Identity);
+        var current = harness.OpenIdentity();
+        await using (current.ConfigureAwait(false))
+        {
+            current.Users.Add(new ApplicationUser { Id = "baseline-user", UserName = "committed" });
+            await current.SaveChangesAsync().ConfigureAwait(false);
+        }
+        MakeHotRollbackJournal(path, version: 0, spilledVersion: 1, uncommittedChanges: """
+            UPDATE "__EFMigrationsHistory" SET "MigrationId" = '20990101000000_ForeignIdentity';
+            UPDATE AspNetUsers SET UserName = 'uncommitted' WHERE Id = 'baseline-user';
+            """);
+
+        await harness.OpenStoreAsync("identity").ConfigureAwait(false);
+        Assert.IsFalse(File.Exists(path + "-journal"));
+        using var recovered = Open(path);
+        Assert.AreEqual(InitialIdentityId, Scalar(recovered, "SELECT MigrationId FROM __EFMigrationsHistory;"));
+        Assert.AreEqual("committed", Scalar(recovered, "SELECT UserName FROM AspNetUsers WHERE Id = 'baseline-user';"));
+        Assert.AreEqual(0L, Scalar(recovered, "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'rollback_probe';"));
+    }
+
+    [TestMethod]
+    public async Task IdentityRefusesUnsupportedHistoryInWalWithoutCreatingSharedMemory()
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync("identity").ConfigureAwait(false);
+        var path = harness.StorePath(Identity);
+        var snapshot = Directory.CreateTempSubdirectory();
+        try
+        {
+            var copy = Path.Combine(snapshot.FullName, "writer.db");
+            File.Copy(path, copy);
+            using var writer = Open(copy);
+            Assert.AreEqual("wal", Scalar(writer, "PRAGMA journal_mode=WAL;"));
+            _ = Scalar(writer, "PRAGMA wal_autocheckpoint=0;");
+            _ = Scalar(writer, "UPDATE __EFMigrationsHistory SET MigrationId = '20990101000000_ForeignIdentity';");
+            File.Copy(copy, path, overwrite: true);
+            File.Copy(copy + "-wal", path + "-wal");
+        }
+        finally { snapshot.Delete(recursive: true); }
+
+        var error = await AssertRecoveryFilesUntouchedAsync(path, "-wal", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
+        Assert.IsInstanceOfType<InvalidDataException>(error);
+        Assert.IsNull(error.InnerException, "Inspection should see the unsupported migration committed in the WAL.");
+    }
+
+    [TestMethod]
+    public async Task IdentityRefusesNonSqliteFileWithoutMutation()
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var path = harness.StorePath(Identity);
+        await File.WriteAllTextAsync(path, "Not an SQLite database.").ConfigureAwait(false);
+
+        var error = await AssertRecoveryFilesUntouchedAsync(path, "", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
+        Assert.IsInstanceOfType<InvalidDataException>(error);
         Assert.IsInstanceOfType<SqliteException>(error.InnerException);
-        Assert.AreEqual(SQLitePCL.raw.SQLITE_READONLY_ROLLBACK, ((SqliteException)error.InnerException).SqliteExtendedErrorCode);
+        Assert.AreEqual(SQLitePCL.raw.SQLITE_NOTADB, ((SqliteException)error.InnerException).SqliteErrorCode);
     }
 
     [TestMethod]
@@ -389,7 +451,7 @@ public sealed class CameraAgentDatabaseBaselineTests
 
     private static int ReadHeaderVersion(string path) => BinaryPrimitives.ReadInt32BigEndian(File.ReadAllBytes(path).AsSpan(60, 4));
 
-    private static void MakeHotRollbackJournal(string path, int version, int spilledVersion)
+    private static void MakeHotRollbackJournal(string path, int version, int spilledVersion, string? uncommittedChanges = null)
     {
         var applicationId = ReadApplicationId(path);
         var snapshot = Directory.CreateTempSubdirectory();
@@ -403,6 +465,8 @@ public sealed class CameraAgentDatabaseBaselineTests
                 WriteUnsupportedVersion(writer, "rollback probe", version, version == 0 ? 0 : applicationId);
                 _ = Scalar(writer, "PRAGMA cache_size=1; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;");
                 WriteUnsupportedVersion(writer, "rollback probe", spilledVersion, spilledApplicationId);
+                if (uncommittedChanges is not null)
+                    _ = Scalar(writer, uncommittedChanges);
                 _ = Scalar(writer, "CREATE TABLE rollback_probe(bytes BLOB); INSERT INTO rollback_probe VALUES(randomblob(32768));");
                 // Copy the spilled pages and journal before closing the live transaction rolls it back.
                 File.Copy(path, copy);
