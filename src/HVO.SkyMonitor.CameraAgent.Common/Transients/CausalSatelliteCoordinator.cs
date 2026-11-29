@@ -70,7 +70,8 @@ internal sealed class RetainedCausalSatelliteInputReader(SqliteCaptureProcessing
                 return new(null, null, null, CausalSatelliteReason.PredictionUnavailable);
         }
 
-        var pinned = CausalSatellitePredictionEvidence.Read(bytes, prediction is null ? null : new ReadOnlyMemory<byte>(prediction), snapshot);
+        var predictionBytes = prediction is null ? (ReadOnlyMemory<byte>?)null : new ReadOnlyMemory<byte>(prediction);
+        var pinned = CausalSatellitePredictionEvidence.Read(bytes, predictionBytes, snapshot);
         if (pinned.Product is null)
             return new(pinned, null, null);
         if (pinned.Product.Input.Availability.Mode != CaptureOrbitalAssessmentMode.OriginalAvailability)
