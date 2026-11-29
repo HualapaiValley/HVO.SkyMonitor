@@ -87,7 +87,8 @@ internal sealed class SiloArchiveHealthCheck(ICameraAgentSiloArchive archive) : 
         var status = archive.Status;
         return Task.FromResult(status.State switch
         {
-            "disabled" => HealthCheckResult.Healthy("Optional Silo archive verification is disabled."),
+            "disabled" => HealthCheckResult.Healthy("Optional Silo archive verification is disabled.",
+                new Dictionary<string, object>(StringComparer.Ordinal) { ["Availability"] = "Disabled" }),
             "reachable" => HealthCheckResult.Healthy("Optional Silo archive verification is reachable."),
             "pending" => HealthCheckResult.Degraded("Optional Silo archive verification has pending work."),
             _ => HealthCheckResult.Degraded("Optional Silo archive verification is unavailable.")

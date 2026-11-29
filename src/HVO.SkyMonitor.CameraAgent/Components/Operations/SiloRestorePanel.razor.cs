@@ -62,12 +62,16 @@ public sealed partial class SiloRestorePanel : ComponentBase, IAsyncDisposable
         };
     }, restoring: true);
 
-    private ValueTask ReportProgressAsync(CameraAgentSiloRestoreProgress progress) => new(InvokeAsync(() =>
+    private ValueTask ReportProgressAsync(CameraAgentSiloRestoreProgress progress)
     {
-        if (_disposed || _operation?.IsCancellationRequested != false) return;
-        _progress = progress;
-        StateHasChanged();
-    }));
+        if (_disposed) return ValueTask.CompletedTask;
+        return new(InvokeAsync(() =>
+        {
+            if (_disposed || _operation?.IsCancellationRequested != false) return;
+            _progress = progress;
+            StateHasChanged();
+        }));
+    }
 
     private async Task RunAsync(Func<SiloOperatorUiService, CancellationToken, Task> action, bool restoring = false)
     {

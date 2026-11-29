@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.TimeSync;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.TimeSync;
@@ -120,6 +121,32 @@ public sealed partial class CameraAgentSystemUiServiceTests
         var degraded = (await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false)).Value!;
 
         Assert.AreEqual(SystemCheckState.Degraded, Check(degraded, "space-weather").State);
+    }
+
+    [TestMethod]
+    [DataRow("disabled", "Disabled")]
+    [DataRow("reachable", "Healthy")]
+    [DataRow("pending", "Degraded")]
+    [DataRow("failed", "Degraded")]
+    public async Task Health_LinksSiloChecksToStorageAndProjectsArchiveAvailability(string archiveState, string expected)
+    {
+        var archive = new Mock<ICameraAgentSiloArchive>();
+        archive.SetupGet(value => value.Status).Returns(new CameraAgentSiloArchiveStatus(archiveState, null));
+        var health = await new SiloArchiveHealthCheck(archive.Object).CheckHealthAsync(new()).ConfigureAwait(false);
+        using var fixture = new Fixture();
+        fixture.Report(("silo-storage", Entry(HealthStatus.Healthy)),
+            ("silo-archive", new HealthReportEntry(health.Status, health.Description, TimeSpan.Zero, health.Exception, health.Data)));
+
+        var view = (await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false)).Value!;
+
+        Assert.AreEqual("Silo storage", Check(view, "silo-storage").Label);
+        Assert.AreEqual("Silo archive", Check(view, "silo-archive").Label);
+        Assert.AreEqual(expected, Check(view, "silo-archive").State.ToString());
+        foreach (var name in new[] { "silo-storage", "silo-archive" })
+        {
+            Assert.AreEqual("Local", Check(view, name).Scope);
+            Assert.AreEqual("/operations/storage", Check(view, name).Href);
+        }
     }
 
     [TestMethod]

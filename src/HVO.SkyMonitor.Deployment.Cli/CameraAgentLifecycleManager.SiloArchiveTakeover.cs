@@ -260,6 +260,8 @@ internal sealed partial class CameraAgentLifecycleManager
             File.Delete(Path.Combine(input, name));
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "The best-effort replication hold must preserve the original verification failure.")]
     internal static async Task ResumeVerifiedArchiveAsync(SiloCommandRequest request, DockerClient docker, string siloId,
         InstallationPaths paths, string sourceBucket, string stage, int generation, SiloArchiveRetirement archive,
         SiloActivationIntent intent, CancellationToken cancellationToken)
@@ -369,9 +371,16 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         catch
         {
-            var held = await docker.ExecSiloScriptAsync(siloId, SiloRuntimeProfile.DisableArchiveRuleScript(sourceBucket), CancellationToken.None)
-                .ConfigureAwait(false);
-            _ = SiloRuntimeProfile.ParseScriptResult(held, "disabled", "replacement replication hold after failed verification");
+            try
+            {
+                var held = await docker.ExecSiloScriptAsync(siloId, SiloRuntimeProfile.DisableArchiveRuleScript(sourceBucket), CancellationToken.None)
+                    .ConfigureAwait(false);
+                _ = SiloRuntimeProfile.ParseScriptResult(held, "disabled", "replacement replication hold after failed verification");
+            }
+            catch
+            {
+                // Preserve the verification failure that prevented the recovery from completing.
+            }
             throw;
         }
 

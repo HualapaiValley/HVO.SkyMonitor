@@ -1943,8 +1943,9 @@ while capture is paused. If final settlement is interrupted, rerun the exact com
 ### Backup and restore
 
 `backup` copies the entire instance, including bulk captures. Upgrades and their checkpoint
-recovery keep bulk capture files in place. Silo backup and restore are tracked in
-[#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
+recovery keep bulk capture files in place. Follow the
+[Silo backup and recovery procedure](cameraagent-silo-runtime.md#seal-a-backup-and-retain-its-receipt)
+to seal a backup, stage it after loss, and activate a replacement.
 
 ```bash
 hvo-sky-install cameraagent backup --instance-id <uuid> [--plan] [--json] [--resume] [--abort] [--allow-quarantined-readiness]

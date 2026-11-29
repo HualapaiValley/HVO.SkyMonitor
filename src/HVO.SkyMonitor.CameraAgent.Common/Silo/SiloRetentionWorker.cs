@@ -94,8 +94,11 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         PreviewCoreAsync(asOfUtc, underPressure, cancellationToken);
 
     public ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
-        CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken) =>
-        PreviewCoreAsync(request.AsOfUtc, request.UnderPressure, cancellationToken, ToInternalPolicy(request.Policy));
+        CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return PreviewCoreAsync(request.AsOfUtc, request.UnderPressure, cancellationToken, ToInternalPolicy(request.Policy));
+    }
 
     private async ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewCoreAsync(
         DateTimeOffset asOfUtc, bool underPressure, CancellationToken cancellationToken, SiloRetentionPolicy? proposed = null)

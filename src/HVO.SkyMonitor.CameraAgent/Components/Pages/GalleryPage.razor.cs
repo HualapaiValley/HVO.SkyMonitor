@@ -387,18 +387,19 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     internal static string PreviewUrl(Guid artifactId) =>
         FormattableString.Invariant($"/api/v1/operations/artifacts/{artifactId:D}/preview");
 
-    private bool HasHistoryFilters => HasAdvancedFilters || SearchIsActive ||
+    private bool HasHistoryFilters => HasAdvancedHistoryFilters || SearchIsActive ||
         From is not null || To is not null || Outcome is not null || Product is not null || Cursor is not null;
 
-    private bool HasAdvancedFilters =>
+    private bool HasAdvancedFilters => HasAdvancedHistoryFilters || PageSize is not null and not 24;
+
+    private bool HasAdvancedHistoryFilters =>
         !string.IsNullOrWhiteSpace(Origin) ||
         !string.IsNullOrWhiteSpace(Role) ||
         !string.IsNullOrWhiteSpace(Recipe) ||
         !string.IsNullOrWhiteSpace(Status) ||
         !string.IsNullOrWhiteSpace(RawState) ||
         MinimumSequence is not null ||
-        MaximumSequence is not null ||
-        PageSize is not null and not 24;
+        MaximumSequence is not null;
 
     private Uri DetailUrl(Guid captureId)
     {

@@ -1,4 +1,7 @@
+using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.CameraAgent.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Storage;
 
@@ -40,6 +43,26 @@ public sealed class StorageRootIdentityTests
         Assert.HasCount(1, pressure.Snapshots);
 
 
+    }
+
+    [TestMethod]
+    public async Task StateMountPressureReportsItsOwnCapacityWhileSiloHasHeadroom()
+    {
+        var pressure = new StoragePressureState();
+        var root = Path.GetTempPath();
+        pressure.Set(new(Path.Combine(root, "silo"), new(100, 70), false, 0, DateTimeOffset.UnixEpoch));
+        var state = new StoragePressureSnapshot(Path.Combine(root, "state"), new(100, 5), true, 0, DateTimeOffset.UnixEpoch);
+        pressure.Set(state);
+
+        var check = new DiskPressureHealthCheck(pressure);
+        var result = await check.CheckHealthAsync(new()).ConfigureAwait(false);
+
+        Assert.AreEqual(HealthStatus.Unhealthy, result.Status);
+        Assert.AreEqual($"Silo is holding capture admission for disk pressure ({5d.ToString("F2", CultureInfo.CurrentCulture)}% available).",
+            result.Description);
+
+        pressure.Set(state with { IsUnderPressure = false });
+        Assert.AreEqual(HealthStatus.Healthy, (await check.CheckHealthAsync(new()).ConfigureAwait(false)).Status);
     }
 
     [TestMethod]

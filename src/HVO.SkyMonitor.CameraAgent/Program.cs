@@ -103,10 +103,19 @@ public class Program
         catch (Exception exception)
         {
             await Console.Out.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(
-                new { outcome = "refused", reason = exception.GetType().Name }, FirstBootJson)).ConfigureAwait(false);
+                new { outcome = "refused", reason = SiloRecoveryRefusalReason(exception) }, FirstBootJson)).ConfigureAwait(false);
             return 2;
         }
     }
+
+    internal static string SiloRecoveryRefusalReason(Exception exception) => exception switch
+    {
+        InvalidDataException => "invalid-data",
+        SiloDataException => "invalid-silo-data",
+        UnauthorizedAccessException => "access-denied",
+        IOException => "io-failure",
+        _ => "recovery-failed"
+    };
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "The one-shot initializer reports every failure as a refusal line and a non-zero exit.")]
     private static async Task<int> InitializeFirstBootStateAsync(string[] args)

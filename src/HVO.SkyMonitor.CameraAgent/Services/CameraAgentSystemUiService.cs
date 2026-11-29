@@ -178,6 +178,8 @@ internal sealed class CameraAgentSystemUiService(
             ["space-weather"] = ("Space weather", "Local", "/operations/space-weather"),
             ["deployment-location"] = ("Deployment location", "Local", "/operations/site"),
             ["disk-pressure"] = ("Storage capacity", "Local", "/operations/storage"),
+            ["silo-storage"] = ("Silo storage", "Local", "/operations/storage"),
+            ["silo-archive"] = ("Silo archive", "Local", "/operations/storage"),
             ["operator-notifications"] = ("Operator notifications", "Local", "/operations/notifications"),
             ["camera-configuration"] = ("Camera configuration", "Acquisition", "/operations/camera"),
             ["capture-admission"] = ("Capture admission", "Acquisition", "/operations/control"),

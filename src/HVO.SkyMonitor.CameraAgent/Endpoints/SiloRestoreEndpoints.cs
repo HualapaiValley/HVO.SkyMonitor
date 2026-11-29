@@ -61,7 +61,7 @@ internal static class SiloRestoreEndpoints
         {
             return Results.Conflict();
         }
-        catch (Exception exception) when (exception is IOException or System.Data.Common.DbException or SiloDataException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or InvalidDataException or System.Data.Common.DbException or SiloDataException or UnauthorizedAccessException)
         {
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         }

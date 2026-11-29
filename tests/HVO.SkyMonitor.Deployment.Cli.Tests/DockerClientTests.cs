@@ -165,6 +165,39 @@ public sealed class DockerClientTests
     }
 
     [TestMethod]
+    [DataRow("null")]
+    [DataRow("{}")]
+    [DataRow("[]")]
+    [DataRow("[null,42]")]
+    [DataRow(null)]
+    public async Task ResolveRecoveryImageAsync_RequiresDigestProofOnlyForADifferentImageId(string? repoDigests)
+    {
+        var reference = $"ghcr.io/example/cameraagent@sha256:{new string('a', 64)}";
+        var retained = new ImageInstallationIdentity("registry", reference, $"sha256:{new string('b', 64)}", "amd64", null);
+        var digestProperty = repoDigests is null ? "" : $",\"RepoDigests\":{repoDigests}";
+        string Inspect(string id) => $$"""[{"Id":"{{id}}","Architecture":"amd64","Os":"linux","Config":{}{{digestProperty}}}]""";
+
+        var matching = new DockerClient(new FakeProcessRunner(Inspect(retained.ImageId)));
+        Assert.AreEqual(retained, await matching.ResolveRecoveryImageAsync(retained, CancellationToken.None));
+
+        var changed = new DockerClient(new FakeProcessRunner(Inspect($"sha256:{new string('c', 64)}")));
+        var refused = await Assert.ThrowsExactlyAsync<InstallerException>(
+            () => changed.ResolveRecoveryImageAsync(retained, CancellationToken.None));
+        Assert.IsTrue(refused.IsRefusal);
+        StringAssert.Contains(refused.Message, "differs from the sealed image identity", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task ReadImageLabelAsync_ReturnsTheInspectedLabelValue()
+    {
+        const string inspect = """[{"Config":{"Labels":{"org.opencontainers.image.revision":"retained"}}}]""";
+        var docker = new DockerClient(new FakeProcessRunner(inspect, inspect));
+
+        Assert.AreEqual("retained", await docker.ReadImageLabelAsync("cameraagent:fixture", "org.opencontainers.image.revision", CancellationToken.None));
+        Assert.IsNull(await docker.ReadImageLabelAsync("cameraagent:fixture", "absent", CancellationToken.None));
+    }
+
+    [TestMethod]
     public async Task PrepareImageAsync_ValidDigest_BindsDaemonAndImageIdentity()
     {
         var digest = $"ghcr.io/example/cameraagent@sha256:{new string('a', 64)}";

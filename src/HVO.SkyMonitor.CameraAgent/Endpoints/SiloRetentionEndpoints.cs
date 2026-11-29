@@ -58,7 +58,7 @@ internal static class SiloRetentionEndpoints
         {
             return Results.Conflict();
         }
-        catch (Exception exception) when (exception is IOException or SiloDataException or SqliteException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        catch (Exception exception) when (exception is IOException or InvalidDataException or SiloDataException or SqliteException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         }

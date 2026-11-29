@@ -289,9 +289,10 @@ authentication, outages, and copies that remain pending through bounded retries,
 `failed` means the evidence or configuration was refused. Backlog bytes include known referenced logical bytes
 and can count shared data more than once. The cutoff advances across expiry only after the manifest and
 each required member and reopen dependency have either verified or been authoritatively settled. It waits
-at any unsettled gap. A settled publication transitions to `policy-expired` once the manifest and all required
-roles are authoritatively expired. It keeps any historical receipt. A partially expired publication stays
-`reachable` with a receipt recording the verified surviving copies and the expired roles.
+at any unsettled gap. A settled publication transitions to `policy-expired` only when no verified surviving
+copies remain. It keeps any historical receipt. If an optional member still has a verified copy after the
+manifest and all required roles expire, the publication stays `reachable`. Its partial-expiry receipt records
+the surviving copies, the expired roles, and `ManifestState: "policy-expired"`.
 Each receipt reports its verification time. Retain exact receipt identities and digests with
 recovery records for selected restores.
 
