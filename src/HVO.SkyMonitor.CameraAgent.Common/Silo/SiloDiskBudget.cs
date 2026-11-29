@@ -53,15 +53,20 @@ internal sealed class SiloDiskBudget(
         }
     }
 
-    internal CameraAgentSiloCapacity? ReadCapacity()
+    internal (CameraAgentSiloCapacity? Capacity, StorageCapacity? StatePressureCapacity, bool AdmissionHeld) ReadCapacity()
     {
         lock (_gate)
         {
-            if (ObserveLocked() is not { } sample) return null;
-            return new(sample.TotalBytes, sample.AvailableBytes, InstallerReserve(sample.TotalBytes),
+            if (ObserveLocked(out var siloMargin, out var stateMargin) is not { } sample) return (null, null, true);
+            var capacity = new CameraAgentSiloCapacity(sample.TotalBytes, sample.AvailableBytes, InstallerReserve(sample.TotalBytes),
                 sample.StateCapacity?.AvailableBytes, sample.StateCapacity is { } state ? InstallerReserve(state.TotalBytes) : null,
                 captureReserve, catalogReserve, cleanupReserve, recoveryMargin, _reserved, _nextCapture,
                 Math.Min(sample.TotalBytes / 20, ReclaimCaptureHourBytes));
+            var admissionHeld = _release is not null;
+            // Prefer Silo at its admission floor. If Silo has recovered and admission is still held, State is blocking it.
+            var stateHoldsAdmission = admissionHeld && siloMargin > 0 &&
+                (stateMargin <= 0 || siloMargin >= recoveryMargin);
+            return (capacity, stateHoldsAdmission ? sample.StateCapacity : null, admissionHeld);
         }
     }
 
@@ -84,8 +89,11 @@ internal sealed class SiloDiskBudget(
             : null;
     }
 
-    private SiloPhysicalHeadroom? ObserveLocked()
+    private SiloPhysicalHeadroom? ObserveLocked() => ObserveLocked(out _, out _);
+
+    private SiloPhysicalHeadroom? ObserveLocked(out decimal siloMargin, out decimal stateMargin)
     {
+        siloMargin = stateMargin = 0;
         SiloPhysicalHeadroom sample;
         try
         {
@@ -103,15 +111,14 @@ internal sealed class SiloDiskBudget(
             return null;
         }
 
-        var available = (decimal)sample.AvailableBytes - _reserved;
-        var floor = (decimal)InstallerReserve(sample.TotalBytes) + catalogReserve + cleanupReserve + _nextCapture;
-        var stateMargin = sample.StateCapacity is { } state
-            ? (decimal)state.AvailableBytes - _reserved -
-              ((decimal)InstallerReserve(state.TotalBytes) + catalogReserve + cleanupReserve + _nextCapture)
+        var committed = (decimal)_reserved + catalogReserve + cleanupReserve + _nextCapture;
+        siloMargin = sample.AvailableBytes - committed - InstallerReserve(sample.TotalBytes);
+        stateMargin = sample.StateCapacity is { } state
+            ? state.AvailableBytes - committed - InstallerReserve(state.TotalBytes)
             : decimal.MaxValue;
-        if (available <= floor || stateMargin <= 0)
+        if (siloMargin <= 0 || stateMargin <= 0)
             Hold();
-        else if (_release is { } release && available >= floor + recoveryMargin && stateMargin >= recoveryMargin)
+        else if (_release is { } release && siloMargin >= recoveryMargin && stateMargin >= recoveryMargin)
         {
             _release = null;
             _nextCapture = 0;

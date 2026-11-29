@@ -17,7 +17,7 @@ public sealed partial class SiloRestorePanel : ComponentBase, IAsyncDisposable
     private CameraAgentSiloRestoreProgress? _progress;
     private string? _message;
     private bool _restoring;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     [Inject] private IServiceProvider Services { get; set; } = default!;
     [Parameter] public Guid CaptureId { get; set; }
