@@ -43,6 +43,130 @@ public sealed class SiloAuthorityTests
     private static string SegmentKey(long generation, long sequence) => SiloObjectNamespace.SegmentKey(new(generation, sequence));
 
     [TestMethod]
+    public async Task RestartAppliesTheDurableTailWithoutReadingPreCursorHistory()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        for (var capture = 1; capture <= 16; capture++)
+            await silo.PublishAsync(SiloDrafts.Capture(silo.Payloads, capture)).ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 17);
+        await silo.Publisher.StageAsync(draft, CancellationToken.None).ConfigureAwait(false);
+        silo.Faults.Armed = SiloFaultPoint.AfterSegmentCommitted;
+        var crash = () => silo.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, CancellationToken.None).AsTask();
+        await crash.Should().ThrowAsync<InvalidOperationException>().WithMessage("simulated crash*").ConfigureAwait(false);
+        var historic = silo.Local.Keys(SiloObjectNamespace.JournalPrefix).Take(16).ToDictionary(
+            static key => key, key => silo.Local.BytesServed(key), StringComparer.Ordinal);
+        await silo.RestartAsync().ConfigureAwait(false);
+        await silo.Publisher.ResumeAsync(16, CancellationToken.None).ConfigureAwait(false);
+        (await silo.Index.ReadAuthorityAsync(CancellationToken.None).ConfigureAwait(false)).PrefixEnd.Should().Be(new SiloJournalPosition(1, 18));
+        foreach (var (key, bytes) in historic)
+            silo.Local.BytesServed(key).Should().Be(bytes, "the cursor does not reread sealed journal objects in committed history");
+        silo.JournalRecords().OfType<SiloPublishRecord>().Should().ContainSingle(record => record.GroupId == draft.GroupId);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ShortExactReadsFailClosedForProductAndSealedJournal(bool sealedJournal)
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 1);
+        await silo.PublishAsync(draft).ConfigureAwait(false);
+        var member = silo.MemberLocator(draft.GroupId, SiloDrafts.Raw(1));
+        var key = SegmentKey(1, 2);
+        var truncated = sealedJournal ? silo.Local.Locator(key, silo.Local.Current(key)!) : member;
+        var bytes = silo.Local.Read(truncated.Key, truncated.VersionId);
+        silo.Local.ReadContentOverride = locator => locator == truncated
+            ? new MemoryStream(bytes[..^1], writable: false) : null;
+
+        if (sealedJournal)
+        {
+            var recovered = await silo.DeleteCatalogAndRebuildAsync().ConfigureAwait(false);
+            recovered.Authority.PrefixEnd.Should().Be(new SiloJournalPosition(1, 1));
+            recovered.Authority.EndReason.Should().Be(SiloPrefixEnd.Invalid);
+            recovered.Authority.UnknownInterval.Should().BeTrue();
+            (await silo.Index.ReadPublicationAsync(draft.GroupId, draft.RevisionId, CancellationToken.None).ConfigureAwait(false))
+                .Should().BeNull();
+        }
+        else
+        {
+            var recovered = await silo.Catalog.ReopenAsync(draft.GroupId, draft.RevisionId, CancellationToken.None).ConfigureAwait(false);
+            recovered.Reopenable.Should().BeFalse();
+            var row = (await silo.Index.ReadRoleAsync(new(SiloIdentityKind.Member, SiloDrafts.Raw(1), "1"), CancellationToken.None)
+                .ConfigureAwait(false))!.Locators.Single(locator => locator.Locator == member);
+            row.ProbeDetail.Should().Be("length-mismatch");
+        }
+        silo.Local.Read(truncated.Key, truncated.VersionId).Should().Equal(bytes, "recovery never substitutes or edits the exact version");
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ALeftoverSuffixCannotHideOrAuthenticateANextGeneration(bool witnessed)
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        await silo.PublishAsync(SiloDrafts.Capture(silo.Payloads, 1)).ConfigureAwait(false);
+        var prior = await silo.State.ReadHeadAsync(CancellationToken.None).ConfigureAwait(false);
+        var opening = await silo.Journal.OpenGenerationAsync(new(2, "restore", 1,
+            new Dictionary<string, long> { ["capture-sequence"] = 100 }, prior.Position, prior.Sha256,
+            Witnesses: SiloJson.SerializeToElement(WitnessSet)),
+            CancellationToken.None).ConfigureAwait(false);
+
+        // The previous primary left a correctly linked segment after the takeover cutoff.
+        var suffix = new SiloJournalSegment(SiloFormats.JournalSegment, silo.Binding.InstanceId, silo.Binding.BindingId, 1, 3,
+            silo.Clock.GetUtcNow(), [new SiloLiveIssueRecord("camera-1", "camera-1/run-1/generation-1",
+                SiloDrafts.CaptureGroup(1), "r1", 7, SiloHarness.Start)], prior.Position, prior.Sha256);
+        silo.Local.Plant(SegmentKey(1, 3), SiloJson.Serialize(suffix));
+        if (witnessed)
+            silo.Authority.WitnessedOpenings.Add((2, opening.Sha256));
+
+        var rebuilt = await silo.DeleteCatalogAndRebuildAsync(new(silo.Local)).ConfigureAwait(false);
+        rebuilt.Authority.PrefixEnd.Should().Be(witnessed ? new SiloJournalPosition(2, 1) : null);
+        rebuilt.Authority.EndReason.Should().Be(witnessed ? SiloPrefixEnd.PossiblyIncompleteTail : SiloPrefixEnd.ChainMismatch);
+        rebuilt.Authority.UnknownInterval.Should().BeTrue("the witnessed opening is no proof of the latest issued publication");
+        var floors = await silo.Index.ReadIdentityFloorsAsync(CancellationToken.None).ConfigureAwait(false);
+        if (witnessed)
+            floors["capture-sequence"].Should().Be(100);
+        else
+            floors.Should().BeEmpty();
+    }
+
+    [TestMethod]
+    public async Task ALaggingCheckpointDoesNotProveTheEndOfTheJournal()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 1);
+        await silo.PublishAsync(draft).ConfigureAwait(false);
+        var raw = new SiloRoleKey(SiloIdentityKind.Member, SiloDrafts.Raw(1), "1");
+        var anchor = await new SiloCheckpointWriter(silo.Index, silo.StateRoot.Spool, silo.Local, silo.Binding, silo.Clock)
+            .WriteAsync(CancellationToken.None).ConfigureAwait(false);
+        await silo.AppendAsync(anchor with { SealEvidence = SiloJson.SerializeToElement(new { backup = "sealed-1" }) }).ConfigureAwait(false);
+        var head = await silo.State.ReadHeadAsync(CancellationToken.None).ConfigureAwait(false);
+        var opening = await silo.Journal.OpenGenerationAsync(new(2, "restore", 1,
+            new Dictionary<string, long> { ["capture-sequence"] = 100 }, head.Position, head.Sha256,
+            Witnesses: SiloJson.SerializeToElement(WitnessSet)),
+            CancellationToken.None).ConfigureAwait(false);
+        silo.Authority.WitnessedOpenings.Add((2, opening.Sha256));
+        silo.Authority.TrustAnchors = true;
+        silo.Local.Delete(silo.MemberLocator(draft.GroupId, raw.Id));
+        silo.Local.Delete(silo.ManifestLocator(draft.GroupId));
+
+        var lagging = await silo.DeleteCatalogAndRebuildAsync(new(silo.Local)).ConfigureAwait(false);
+        await silo.Catalog.VerifyRolesAsync(100, CancellationToken.None).ConfigureAwait(false);
+        lagging.Authority.PrefixEnd.Should().Be(opening.Position);
+        lagging.Authority.UnknownInterval.Should().BeTrue();
+        lagging.Authority.EndReason.Should().Be(SiloPrefixEnd.PossiblyIncompleteTail);
+        lagging.Authority.FirstIncompletePublication.Should().Be(new SiloPublicationRef(draft.GroupId, draft.RevisionId, new(1, 2), 0));
+        (await silo.Index.ReadRoleAsync(raw, CancellationToken.None).ConfigureAwait(false))!.Disposition.Should().Be(SiloDisposition.Unverified);
+
+        var bound = await silo.DeleteCatalogAndRebuildAsync().ConfigureAwait(false);
+        await silo.Catalog.VerifyRolesAsync(100, CancellationToken.None).ConfigureAwait(false);
+        bound.Authority.PrefixEnd.Should().Be(opening.Position);
+        bound.Authority.UnknownInterval.Should().BeFalse();
+        bound.Authority.FirstIncompletePublication.Should().Be(lagging.Authority.FirstIncompletePublication);
+        (await silo.Index.ReadRoleAsync(raw, CancellationToken.None).ConfigureAwait(false))!.Disposition.Should().Be(SiloDisposition.Missing);
+    }
+
+    [TestMethod]
     public async Task TheFrontierStopsBeforeAnUnreplicatedManifestWhileAnArchivedRevisionReopens()
     {
         using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);

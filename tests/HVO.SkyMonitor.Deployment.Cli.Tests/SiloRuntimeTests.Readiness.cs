@@ -20,6 +20,77 @@ public sealed partial class SiloRuntimeTests
     ];
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task RecoveryRebindsTheCameraAgentImageOnlyWhenItsRepositoryDigestMatches(bool sameDigest)
+    {
+        var reference = "cameraagent@sha256:" + new string('a', 64);
+        var updatedId = "sha256:" + new string('b', 64);
+        using var labels = System.Text.Json.JsonDocument.Parse("""{"io.hvo.skymonitor.component":"CameraAgent"}""");
+        var retained = CameraAgentImageLabels.Identity("registry", reference, "sha256:" + new string('c', 64),
+            "amd64", archiveSha256: null, labels.RootElement);
+        var docker = new DockerClient(new ScriptedDocker((args, _) =>
+            args is ["image", "inspect", var image] && image == reference
+                ? ScriptedDocker.Ok(System.Text.Json.JsonSerializer.Serialize(new[]
+                {
+                    new
+                    {
+                        Id = updatedId,
+                        Os = "linux",
+                        Architecture = "amd64",
+                        RepoDigests = new[] { sameDigest ? reference : "cameraagent@sha256:" + new string('d', 64) },
+                        Config = new { Labels = labels.RootElement }
+                    }
+                }))
+                : null));
+        if (sameDigest)
+            Assert.AreEqual(retained with { ImageId = updatedId }, await docker.ResolveRecoveryImageAsync(retained, CancellationToken.None));
+        else
+            await Assert.ThrowsExactlyAsync<InstallerException>(() => docker.ResolveRecoveryImageAsync(retained, CancellationToken.None));
+    }
+
+    [TestMethod]
+    [DataRow("classic")]
+    [DataRow("manifest")]
+    [DataRow("index")]
+    [DataRow("foreign-child")]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task IsolatedRecoveryAcceptsEachPinnedStoreFormatAndRefusesTheWrongChild(string imageStore)
+    {
+        using var harness = new SiloHarness();
+        var child = SiloHarness.Amd64;
+        harness.SiloImage = imageStore switch
+        {
+            "classic" => child.ConfigDigest,
+            "manifest" => child.ManifestDigest,
+            _ => SiloImagePin.IndexDigest
+        };
+        harness.SiloManifest = imageStore switch
+        {
+            "classic" => null,
+            "foreign-child" => (SiloHarness.Arm64.ManifestDigest, "arm64"),
+            _ => (child.ManifestDigest, "amd64")
+        };
+        var runner = new ScriptedDocker((args, input) =>
+        {
+            var result = harness.Answer(args, input);
+            if (args is not ["container", "inspect", _]) return result;
+            var container = harness.SiloContainer();
+            container["HostConfig"]!["NetworkMode"] = "none";
+            return ScriptedDocker.Ok(new System.Text.Json.Nodes.JsonArray(container));
+        });
+        var docker = new DockerClient(runner);
+        var local = new SiloImageIdentity(SiloImagePin.Reference, child.ConfigDigest, "amd64", child.ManifestDigest,
+            SiloImagePin.Release, SiloImagePin.SourceRevision);
+        if (imageStore == "foreign-child")
+            await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+                docker.RequireIsolatedSiloAsync(harness.SiloName, local, harness.DataRoot, CancellationToken.None));
+        else
+            await docker.RequireIsolatedSiloAsync(harness.SiloName, local, harness.DataRoot, CancellationToken.None);
+    }
+
+    [TestMethod]
     [DataRow(32L * GiB, 10L * GiB)]
     [DataRow(200L * GiB, 10L * GiB)]
     [DataRow(204L * GiB, 204L * GiB / 100 * 5)]

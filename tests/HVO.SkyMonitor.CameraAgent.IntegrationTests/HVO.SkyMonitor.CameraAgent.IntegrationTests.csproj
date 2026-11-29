@@ -26,6 +26,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\HVO.SkyMonitor.CameraAgent\HVO.SkyMonitor.CameraAgent.csproj" />
     <ProjectReference Include="..\..\src\HVO.SkyMonitor.CameraAgent.Cli\HVO.SkyMonitor.CameraAgent.Cli.csproj" />
+    <ProjectReference Include="..\..\src\HVO.SkyMonitor.Deployment.Cli\HVO.SkyMonitor.Deployment.Cli.csproj" />
     <ProjectReference Include="..\..\src\HVO.SkyMonitor.TestSupport\HVO.SkyMonitor.TestSupport.csproj" />
   </ItemGroup>
 

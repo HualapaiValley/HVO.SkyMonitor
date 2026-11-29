@@ -220,6 +220,30 @@ internal sealed partial class DockerClient
         }
     }
 
+    internal async Task RequireIsolatedSiloAsync(string containerName, SiloImageIdentity image, string dataRoot, CancellationToken cancellationToken)
+    {
+        var raw = await RunDockerAsync(["container", "inspect", containerName], cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(raw.StandardOutput);
+        var container = document.RootElement[0];
+        var host = container.GetProperty("HostConfig");
+        var platform = SiloImagePin.ForArchitecture(image.Architecture)!;
+        var descriptor = container.TryGetProperty("ImageManifestDescriptor", out var manifest) ? manifest : default;
+        var child = descriptor.ValueKind == JsonValueKind.Object &&
+            descriptor.TryGetProperty("platform", out var target) ? target : default;
+        if (host.GetProperty("NetworkMode").GetString() != "none" ||
+            host.GetProperty("PublishAllPorts").GetBoolean() ||
+            host.TryGetProperty("PortBindings", out var ports) && ports.ValueKind == JsonValueKind.Object &&
+                ports.EnumerateObject().Any(static port => port.Value.ValueKind == JsonValueKind.Array && port.Value.GetArrayLength() > 0) ||
+            !SiloImagePin.RunsPinnedChild(container.GetProperty("Image").GetString(), Text(descriptor, "digest"),
+                Text(child, "architecture"), Text(child, "os"), platform) ||
+            !container.GetProperty("Mounts").EnumerateArray().Any(mount =>
+                mount.GetProperty("Destination").GetString() == "/data" && mount.GetProperty("Source").GetString() == dataRoot))
+            throw InstallerException.Refused("The restored Silo is not isolated on its verified image and data root.");
+
+        static string? Text(JsonElement element, string name) =>
+            element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value.GetString() : null;
+    }
+
     /// <summary>Reads the Silo container's runtime shape, or null when it does not exist. Changes nothing.</summary>
     public async Task<SiloContainerObservation?> ObserveSiloContainerAsync(string containerName, CancellationToken cancellationToken)
     {

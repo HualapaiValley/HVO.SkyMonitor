@@ -5,14 +5,15 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 internal sealed record SiloArchiveReceiptEvidence(IReadOnlyList<SiloCopyRecord> Copies, IReadOnlyDictionary<SiloRoleKey, string> Unverified);
 
 internal sealed record SiloArchivePublicationEvidence(SiloCommittedSegment Publication, SiloGroupManifest Manifest,
-    IReadOnlyList<SiloJournalRecord> Records, long LocalExpirySequence, IReadOnlyDictionary<SiloRoleKey, SiloCopyRecord> Copies);
+    IReadOnlyList<SiloJournalRecord> Records, SiloJournalPosition LocalExpiryPosition, IReadOnlyDictionary<SiloRoleKey, SiloCopyRecord> Copies);
 
 internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProvider clock)
 {
     private const int CandidateLimit = 32;
 
     internal async ValueTask<SiloArchivePublicationEvidence> VerifyPublicationAsync(
-        SiloPublicationRef reference, SiloCommittedSegment commit, SiloCatalogIndex index, long prefix, CancellationToken cancellationToken)
+        SiloPublicationRef reference, SiloCommittedSegment commit, SiloCatalogIndex index, SiloJournalPosition prefix,
+        CancellationToken cancellationToken)
     {
         var journal = await archive.ReadSegmentAsync(commit, cancellationToken).ConfigureAwait(false);
         var publish = GetPublication(journal, reference);
@@ -24,7 +25,7 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
         var copies = new Dictionary<SiloRoleKey, SiloCopyRecord>();
         var unverified = new Dictionary<SiloRoleKey, SiloArchiveMemberAvailability>();
         var verified = new Dictionary<(SiloExactLocator, long, string), SiloProbe>();
-        var localExpirySequence = 0L;
+        SiloJournalPosition localExpiryPosition = default;
         var manifestLocator = archive.ReplicaOf(publish.Manifest.Locator);
         byte[] manifestBytes;
         try
@@ -50,10 +51,10 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
 
         async ValueTask<bool> IsLocallyExpiredAsync(SiloObjectIdentity identity)
         {
-            if (await index.ReadRoleExpiryAsync(identity, cancellationToken).ConfigureAwait(false) is not { Generation: 1 } expiry ||
-                expiry.Sequence > prefix)
+            if (await index.ReadRoleExpiryAsync(identity, cancellationToken).ConfigureAwait(false) is not { } expiry || expiry > prefix)
                 return false;
-            localExpirySequence = Math.Max(localExpirySequence, expiry.Sequence);
+            if (expiry > localExpiryPosition)
+                localExpiryPosition = expiry;
             return true;
         }
 
@@ -135,12 +136,12 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
         }
 
         if (copies.Count == 0)
-            return new(commit, manifest, [], localExpirySequence, copies);
+            return new(commit, manifest, [], localExpiryPosition, copies);
 
         var receipt = new SiloArchiveReceiptRecord(archive.Marker.StoreId, archive.Marker.Bucket, publish.GroupId, publish.RevisionId,
             commit.Position, reference.Index, commit.VersionId, commit.Sha256, clock.GetUtcNow(),
             unverified.Count == 0 ? null : unverified.Values.ToArray(), hasManifest ? null : "policy-expired");
-        return new(commit, manifest, [receipt, .. copies.Values], localExpirySequence, copies);
+        return new(commit, manifest, [receipt, .. copies.Values], localExpiryPosition, copies);
     }
 
     internal async ValueTask<SiloArchiveReceiptEvidence> ReadReceiptAsync(SiloCommittedSegment commit, SiloPublicationRef reference,
@@ -321,7 +322,7 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
         return publish;
     }
 
-    private static SiloGroupManifest ReadManifest(byte[] bytes, SiloJournalSegment segment, SiloPublishRecord publish)
+    internal static SiloGroupManifest ReadManifest(byte[] bytes, SiloJournalSegment segment, SiloPublishRecord publish)
     {
         var manifest = SiloJson.ReadManifest(bytes, "archive manifest");
         if (manifest.InstanceId != segment.InstanceId || manifest.StorageBindingId != segment.StorageBindingId ||

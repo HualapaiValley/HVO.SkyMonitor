@@ -147,6 +147,22 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalElementsStore, 
             (connection, token) => ReadStateAsync(connection, null, token), cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask HoldAfterRecoveryAsync(CancellationToken cancellationToken)
+    {
+        await ExecuteGatedAsync(async (connection, token) =>
+        {
+            using var transaction = BeginImmediate(connection);
+            await ExecuteAsync(connection, transaction, """
+                UPDATE orbital_provider_state
+                SET halt_since_unix_ms = $now, halt_reason = 'orbital.recovery-provider-authority-unknown',
+                    revision = revision + 1
+                WHERE provider = 'celestrak' AND halt_since_unix_ms IS NULL;
+                """, token, ("$now", ToUnixMilliseconds(Truncate(Now())))).ConfigureAwait(false);
+            await transaction.CommitAsync(token).ConfigureAwait(false);
+            return true;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <inheritdoc />
     public async ValueTask<OrbitalAttemptAdmission> TryBeginAttemptAsync(
         string runKey,

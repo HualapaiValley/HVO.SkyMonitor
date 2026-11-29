@@ -96,6 +96,22 @@ internal static class CommandLine
         new(["cameraagent", "silo-verify"], null,
             "Check, changing nothing, a Silo-layout instance's store, binding, listeners, data root, headroom, archive and first-boot pause.",
             ["--instance-id", "--product-root"], ["--json"]),
+        new(["cameraagent", "silo-verify-backup"], null,
+            "Authenticate a sealed Silo backup against its independently kept receipt SHA-256 and report its cutoff.",
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256"], ["--json"]),
+        new(["cameraagent", "silo-stage-recovery"], null,
+            "Stage an authenticated Silo backup on the selected recovery host with all workloads held.",
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id"], ["--json"]),
+        new(["cameraagent", "silo-retire-primary"], null,
+            "Fence the installed Silo writer and record its final authority for the authorized recovery target.",
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory",
+                "--archive-admin-credential-file", "--former-replication-credential-file"], ["--json"]),
+        new(["cameraagent", "silo-activate-recovery"], null,
+            "Verify and activate a staged Silo backup behind an installer-owned admission pause.",
+            ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
+                "--retirement-directory", "--retirement-sha256", "--witness-directory", "--archive-admin-credential-file",
+                "--former-replication-credential-file", "--replacement-replication-credential-file", "--archive-receipt-file",
+                "--archive-receipt-sha256", "--confirm-primary-loss"], ["--json"]),
         new(["cameraagent", "reset-state"], null,
             "Delete an uninstalled instance's local runtime state, keeping its configuration.",
             StateResetValueOptions, StateResetFlags),
@@ -188,6 +204,18 @@ internal static class CommandLine
         ["--json"] = (null, "Write the result, or the error, as JSON."),
         ["--repair"] = (null, "Re-record the current mount, keeping the product root already named by the host policy."),
         ["--acknowledge-plaintext-http"] = (null, "Accept plain HTTP on a --bind-address other than loopback."),
+        ["--backup"] = ("<archive>", "Name of the committed backup in the owner backup vault."),
+        ["--receipt-sha256"] = ("<sha256>", "Receipt digest retained independently when the Silo backup committed."),
+        ["--target-daemon-id"] = ("<id>", "Authorized Docker daemon ID for the replacement Silo instance."),
+        ["--witness-directory"] = ("<path>", "The instance's live writer witness directory on independent storage."),
+        ["--retirement-directory"] = ("<path>", "The owner-only retirement evidence produced by the previous writer's installer."),
+        ["--retirement-sha256"] = ("<sha256>", "The retirement digest retained independently when the former primary was fenced."),
+        ["--confirm-primary-loss"] = ("<instance-id>", "Confirm the former primary and its storage are permanently lost. Requires live archive fencing and witnesses in place of retirement evidence."),
+        ["--archive-admin-credential-file"] = ("<path>", "Owner-only archive administrator credential file for fencing and generation witnesses."),
+        ["--former-replication-credential-file"] = ("<path>", "Owner-only credential file for the retired source's native replication user."),
+        ["--replacement-replication-credential-file"] = ("<path>", "Owner-only credential file for the fresh replacement replication user."),
+        ["--archive-receipt-file"] = ("<path>", "Independently retained JSON receipt from the bound archive's verified cutoff."),
+        ["--archive-receipt-sha256"] = ("<sha256>", "SHA-256 retained independently for the archive receipt file."),
         ["--no-download"] = (null, "Pull nothing: the image must already be on this host or in an offline archive."),
     };
 
@@ -426,18 +454,53 @@ internal static class CommandLine
         {
             return ParseStatePreflight(args, allowTestProductRoot, production);
         }
-        if (args.Length >= 2 && args[0] == "cameraagent" && args[1] is "first-resume" or "silo-verify")
+        if (args.Length >= 2 && args[0] == "cameraagent" &&
+            args[1] is "first-resume" or "silo-verify" or "silo-verify-backup" or "silo-stage-recovery" or
+                "silo-retire-primary" or "silo-activate-recovery")
         {
             var (values, flags) = ParseOptions(args, 2, ["--json"]);
-            RejectUnknown(values, ["--instance-id", "--product-root"]);
+            var kind = args[1] switch
+            {
+                "first-resume" => SiloCommandKind.FirstResume,
+                "silo-verify" => SiloCommandKind.Verify,
+                "silo-verify-backup" => SiloCommandKind.VerifyBackup,
+                "silo-stage-recovery" => SiloCommandKind.StageRecovery,
+                "silo-retire-primary" => SiloCommandKind.RetirePrimary,
+                _ => SiloCommandKind.ActivateRecovery
+            };
+            RejectUnknown(values, kind switch
+            {
+                SiloCommandKind.VerifyBackup => ["--instance-id", "--product-root", "--backup", "--receipt-sha256"],
+                SiloCommandKind.StageRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id"],
+                SiloCommandKind.RetirePrimary =>
+                    ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id", "--witness-directory",
+                        "--archive-admin-credential-file", "--former-replication-credential-file"],
+                SiloCommandKind.ActivateRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
+                    "--retirement-directory", "--retirement-sha256", "--witness-directory", "--archive-admin-credential-file",
+                    "--former-replication-credential-file", "--replacement-replication-credential-file", "--archive-receipt-file",
+                    "--archive-receipt-sha256", "--confirm-primary-loss"],
+                _ => ["--instance-id", "--product-root"]
+            });
             var silo = new SiloCommandRequest(
-                args[1] == "first-resume" ? SiloCommandKind.FirstResume : SiloCommandKind.Verify,
+                kind,
                 ParseGuid(Get(values, "--instance-id"), "--instance-id"),
                 Get(values, "--product-root") ?? production,
                 flags.Contains("--json"))
             {
                 AllowTestProductRoot = allowTestProductRoot,
-                ProductionProductRoot = production
+                ProductionProductRoot = production,
+                Backup = Get(values, "--backup"),
+                ReceiptSha256 = Get(values, "--receipt-sha256"),
+                TargetDaemonId = Get(values, "--target-daemon-id"),
+                RetirementDirectory = Get(values, "--retirement-directory"),
+                RetirementSha256 = Get(values, "--retirement-sha256"),
+                ConfirmPrimaryLoss = ParseGuid(Get(values, "--confirm-primary-loss"), "--confirm-primary-loss"),
+                WitnessDirectory = Get(values, "--witness-directory"),
+                ArchiveAdminCredentialFile = Get(values, "--archive-admin-credential-file"),
+                FormerReplicationCredentialFile = Get(values, "--former-replication-credential-file"),
+                ReplacementReplicationCredentialFile = Get(values, "--replacement-replication-credential-file"),
+                ArchiveReceiptFile = Get(values, "--archive-receipt-file"),
+                ArchiveReceiptSha256 = Get(values, "--archive-receipt-sha256")
             };
             silo.Validate();
             return silo;

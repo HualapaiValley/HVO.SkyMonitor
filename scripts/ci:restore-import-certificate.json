@@ -1470,7 +1470,7 @@
       }
     },
     "tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj": {
-      "graphSha256": "710814e0a931bb74c98032d31f87a3ecba599997cee3db59fabc3d46ee0e0019",
+      "graphSha256": "ff6422d1555a6ce6d5f2cec29f1046f7d20fb8f040e2e1f12f947d0b0bb7c7f8",
       "props": {
         "imports": [
           "onigwrap/1.0.11/buildTransitive/netstandard1.0/Onigwrap.props",
@@ -1906,6 +1906,6 @@
     "sha256": "4ef9f528ca027157ca455a5b7bd54deddaae38be12827581255c8204d23dd72f",
     "version": "10.0.402"
   },
-  "sourceSha256": "4bc7aa2bfcf32e24c34066512dbfbf483e779d2f2010c4d09da0f66bbc7ba3e8",
+  "sourceSha256": "3aab2633586f5a6b2b68a458295868b4f4475b2c2eb6a3fb31058e65002b1f3b",
   "version": 1
 }

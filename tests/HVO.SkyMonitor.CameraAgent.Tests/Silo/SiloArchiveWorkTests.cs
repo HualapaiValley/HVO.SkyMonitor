@@ -33,17 +33,25 @@ public sealed class SiloArchiveWorkTests
         Assert.HasCount(3, work);
         var first = new SiloCommittedSegment(new(1, 5), new string('a', 64), "receipt-1");
         var second = new SiloCommittedSegment(new(1, 6), new string('b', 64), "receipt-2");
-        var third = new SiloCommittedSegment(new(1, 7), new string('c', 64), "receipt-3");
+        var third = new SiloCommittedSegment(new(2, 2), new string('c', 64), "receipt-3");
         await index.CompleteAttemptAsync(work[0], "reachable", null, now, first, now, resetAttempts: true, token).ConfigureAwait(false);
         await index.CompleteAttemptAsync(work[2], "reachable", null, now, third, now, resetAttempts: true, token).ConfigureAwait(false);
-        await index.SavePrefixAsync(7, third.Sha256, token).ConfigureAwait(false);
+        await index.SavePrefixAsync(second.Position, second.Sha256, token).ConfigureAwait(false);
         Assert.AreEqual(work[0].Publication.GroupId, (await index.ReadBacklogAsync(token).ConfigureAwait(false)).Cutoff?.GroupId);
-        await index.CompleteAttemptAsync(work[0], "policy-expired", null, now, null, now, resetAttempts: false, token, expirySequence: 7)
+        await index.CompleteAttemptAsync(work[0], "policy-expired", null, now, null, now, resetAttempts: false, token, expiryPosition: second.Position)
             .ConfigureAwait(false);
         Assert.IsNull((await index.ReadBacklogAsync(token).ConfigureAwait(false)).Cutoff);
         await index.CompleteAttemptAsync(work[1], "reachable", null, now, second, now, resetAttempts: true, token).ConfigureAwait(false);
+        Assert.AreEqual(work[1].Publication.GroupId, (await index.ReadBacklogAsync(token).ConfigureAwait(false)).Cutoff?.GroupId);
 
-        var caughtUp = await index.ReadBacklogAsync(token).ConfigureAwait(false);
+        await index.SavePrefixAsync(third.Position, third.Sha256, token).ConfigureAwait(false);
+        var reopened = new SiloArchiveIndex(Path.Combine(silo.RootPath, "archive.db"), Marker(silo.Binding));
+        await reopened.InitializeAsync(token).ConfigureAwait(false);
+        Assert.AreEqual((third.Position, third.Sha256), await reopened.ReadPrefixAsync(token).ConfigureAwait(false));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            reopened.SavePrefixAsync(second.Position, second.Sha256, token).AsTask()).ConfigureAwait(false);
+
+        var caughtUp = await reopened.ReadBacklogAsync(token).ConfigureAwait(false);
         Assert.AreEqual(0L, caughtUp.Count);
         Assert.AreEqual(work[2].Publication.GroupId, caughtUp.Cutoff?.GroupId);
         var expired = await index.FindAsync(work[0].Publication.GroupId, work[0].Publication.RevisionId, token).ConfigureAwait(false);
@@ -511,7 +519,7 @@ public sealed class SiloArchiveWorkTests
         var work = (await ownCatalog.ReadDueAsync(now, 10, token).ConfigureAwait(false)).Single();
         var commit = new SiloCommittedSegment(new(1, 3), new string('e', 64), "persisted-receipt");
         await ownCatalog.CompleteAttemptAsync(work, "reachable", null, now, commit, now, resetAttempts: true, token).ConfigureAwait(false);
-        await ownCatalog.SavePrefixAsync(commit.Position.Sequence, commit.Sha256, token).ConfigureAwait(false);
+        await ownCatalog.SavePrefixAsync(commit.Position, commit.Sha256, token).ConfigureAwait(false);
 
         section["StoreId"] = marker.StoreId;
         section["Bucket"] = marker.Bucket;
@@ -577,7 +585,7 @@ public sealed class SiloArchiveWorkTests
         Assert.AreEqual("reachable", (await worker.RunCycleAsync(token).ConfigureAwait(false)).State);
         Assert.AreEqual(3, fixture.Gets(key));
         var index = new SiloArchiveIndex(installed.PhysicalState.Resolve(fixture.Marker.StoreId + ".db"), fixture.Marker);
-        Assert.AreEqual((anchored.Position.Sequence, anchored.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
+        Assert.AreEqual((anchored.Position, anchored.Sha256), await index.ReadPrefixAsync(token).ConfigureAwait(false));
     }
 
     private static async Task<(string Main, string Wal)> FingerprintAsync(string path, CancellationToken token) =>

@@ -46,6 +46,56 @@ internal static class SiloBootstrapStore
             .ConfigureAwait(false));
     }
 
+    internal static async Task<(string AccessKey, string SecretKey)> ReplaceRecoveredWriterAsync(
+        Func<string, Task<ProcessResult>> execute, string bucket, int generation, string rootUser, string formerWriter,
+        CancellationToken cancellationToken)
+    {
+        var inventory = await ReadAsync(execute, bucket, cancellationToken).ConfigureAwait(false);
+        if (inventory.BucketNames is not [var observed] || observed != bucket + "/" || !inventory.VersioningEnabled ||
+            inventory.AnyTemporaryKey || inventory.AnyInheritsPolicy ||
+            inventory.AccessKeys.Any(key => !SiloRuntimeProfile.IsGeneratedKey(key)))
+            throw Refused("recovery-store-not-bound");
+        if (inventory.AccessKeys.Count != 0)
+        {
+            var response = SiloRuntimeProfile.ParseScriptResult(await execute(SiloRuntimeProfile.KeyInfoScript(inventory.AccessKeys))
+                .ConfigureAwait(false), "key-info", "recovered writer");
+            var infos = response.GetProperty("info").EnumerateArray().ToArray();
+            if (infos.Length != inventory.AccessKeys.Count)
+                throw Refused("recovery-writers-unreadable");
+            for (var index = 0; index < infos.Length; index++)
+            {
+                var key = inventory.AccessKeys[index];
+                var info = Decode(infos[index].GetString());
+                var expected = key == formerWriter ? InitialWriterKeyGeneration(info, generation - 1) : generation;
+                if (expected == 0 || !IsOwnWriter(info, key, bucket, expected, rootUser))
+                    throw Refused("recovery-store-holds-foreign-writer");
+            }
+        }
+        return Created(await execute(SiloRuntimeProfile.ApplyBootstrapScript(
+            bucket, generation, Sha256(inventory), inventory.AccessKeys, "none", inventory.AccessKeys)).ConfigureAwait(false));
+    }
+
+    // A partial witness reservation can consume a generation before the new key is used.
+    // The verified checkpoint still identifies its exact key, even if that key's label names a lower generation.
+    private static int InitialWriterKeyGeneration(string info, int maximum)
+    {
+        const string prefix = "hvo-writer-g";
+        return Object(info) is { } row && Text(row, "name") is { } name && name.StartsWith(prefix, StringComparison.Ordinal) &&
+               int.TryParse(name.AsSpan(prefix.Length), System.Globalization.NumberStyles.None,
+                   System.Globalization.CultureInfo.InvariantCulture, out var generation) && generation > 0 && generation <= maximum
+            ? generation : 0;
+    }
+
+    internal static async Task ProveRetirementWritersAsync(Func<string, Task<ProcessResult>> execute, string bucket, string writer,
+        bool mayBeRevoked, CancellationToken cancellationToken)
+    {
+        var inventory = await ReadAsync(execute, bucket, cancellationToken).ConfigureAwait(false);
+        if (inventory.BucketNames is not [var observed] || observed != bucket + "/" || !inventory.VersioningEnabled ||
+            inventory.AnyTemporaryKey || inventory.AnyInheritsPolicy || inventory.AccessKeys.Any(key => key != writer) ||
+            (!mayBeRevoked && inventory.AccessKeys.Count != 1))
+            throw Refused("retirement-unknown-writer");
+    }
+
     /// <summary>
     /// Resumes an interrupted creation under this instance's own bootstrap intent. The store may hold nothing but this
     /// instance's bucket, empty, and earlier writer keys of this generation: each with the shape Silo generates, the root

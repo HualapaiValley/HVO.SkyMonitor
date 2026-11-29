@@ -14,6 +14,33 @@ public sealed partial class LifecycleContractTests
 {
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ReplacementGenerationRequiresItsPinnedAuthority(bool withAuthority)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Uninstalled);
+        var digest = new string('c', 64);
+        var silo = fixture.Manifest.Silo! with
+        {
+            WriterGeneration = 2,
+            WriterAuthoritySha256 = withAuthority ? digest : null
+        };
+        await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ManifestPath, fixture.Manifest with { Silo = silo },
+            DeploymentJsonContext.Default.InstanceManifest, CancellationToken.None);
+        var read = () => CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, CancellationToken.None, allowSiloLayout: true);
+        if (!withAuthority)
+        {
+            await Assert.ThrowsExactlyAsync<InstallerException>(read);
+            return;
+        }
+        var installed = await read();
+        var settings = SiloRuntimeProfile.BindingSettings(installed.Silo!);
+        Assert.AreEqual("2", settings[SiloRuntimeProfile.WriterGenerationSetting]);
+        Assert.AreEqual(digest, settings[SiloRuntimeProfile.WriterAuthoritySetting]);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow("operator-healthy", null)]
     [DataRow("settings-mount-missing", "CameraAgent")]
     [DataRow("settings-mount-from-elsewhere", "CameraAgent")]

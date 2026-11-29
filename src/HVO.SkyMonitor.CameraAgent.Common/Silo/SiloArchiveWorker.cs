@@ -22,7 +22,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
     private int _downloadInProgress;
     private PrefixRetry? _prefixRetry;
 
-    private sealed record PrefixRetry(SiloArchiveMarker Marker, long Sequence, int Attempts, DateTimeOffset Next, SiloArchiveException Fault);
+    private sealed record PrefixRetry(SiloArchiveMarker Marker, SiloJournalPosition Position, int Attempts, DateTimeOffset Next, SiloArchiveException Fault);
     private SiloArchiveIndex? _index;
     private CameraAgentSiloArchiveStatus _status = new("disabled", null);
 
@@ -92,8 +92,13 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
             ArgumentNullException.ThrowIfNull(index);
             using var archive = SiloArchiveStore.Create(settings, marker, clock);
-            await index.DiscoverAsync(source.Index, DiscoverLimit, stoppingToken).ConfigureAwait(false);
             await archive.VerifyAsync(stoppingToken).ConfigureAwait(false);
+            var (verifiedPrefix, verifiedSha) = await index.ReadPrefixAsync(stoppingToken).ConfigureAwait(false);
+            var writerHead = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position;
+            if (verifiedPrefix != default && (writerHead is null || verifiedPrefix > writerHead ||
+                await source.State.CommittedSha256Async(verifiedPrefix, stoppingToken).ConfigureAwait(false) != verifiedSha))
+                throw new SiloArchiveException("failed", "archive-prefix-outside-writer-history");
+            await index.DiscoverAsync(source.Index, DiscoverLimit, stoppingToken).ConfigureAwait(false);
             var verification = new SiloArchiveVerification(archive, clock);
             var due = await index.ReadDueAsync(clock.GetUtcNow(), VerifyLimit, stoppingToken).ConfigureAwait(false);
             foreach (var work in due)
@@ -102,7 +107,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 await VerifyAttemptAsync(source, archive, verification, index, work, stoppingToken).ConfigureAwait(false);
             }
 
-            if (await AdvancePrefixAsync(source, archive, index, stoppingToken).ConfigureAwait(false) is { } prefix)
+            if (await AdvancePrefixAsync(source, archive, index, verifiedPrefix, verifiedSha, stoppingToken).ConfigureAwait(false) is { } prefix)
                 (state, reason) = (prefix.State, prefix.Reason);
         }
         catch (SiloArchiveException exception)
@@ -231,14 +236,14 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         string? reason = null;
         SiloCommittedSegment? receipt = null;
         var awaitingRefresh = false;
-        long? expirySequence = null;
+        SiloJournalPosition? expiryPosition = null;
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
         {
             deadline.CancelAfter(AttemptLimit);
             try
             {
                 var retentionEpoch = SiloRetentionState.Read(source.PhysicalState).LastSettledAttemptId;
-                var prefix = (await index.ReadPrefixAsync(deadline.Token).ConfigureAwait(false)).Sequence;
+                var prefix = (await index.ReadPrefixAsync(deadline.Token).ConfigureAwait(false)).Position;
                 var position = work.Publication.Position;
                 var committed = await source.State.ReadCommittedSegmentAsync(position, deadline.Token).ConfigureAwait(false)
                     ?? throw new SiloArchiveException("failed", "archive-source-commit-missing");
@@ -250,7 +255,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 if (evidence.Records.Count == 0)
                 {
                     state = "policy-expired";
-                    expirySequence = evidence.LocalExpirySequence;
+                    expiryPosition = evidence.LocalExpiryPosition;
                 }
                 else
                 {
@@ -283,7 +288,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         var retry = now + (resetAttempts
             ? TimeSpan.FromDays(1)
             : TimeSpan.FromSeconds(2 << Math.Min(work.Attempts, 7)));
-        await index.CompleteAttemptAsync(work, state, reason, retry, receipt, now, resetAttempts, stoppingToken, expirySequence)
+        await index.CompleteAttemptAsync(work, state, reason, retry, receipt, now, resetAttempts, stoppingToken, expiryPosition)
             .ConfigureAwait(false);
     }
 
@@ -321,7 +326,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
     private static async ValueTask<(SiloCommittedSegment? Receipt, bool AwaitingRefresh, bool Current)> VerifyReceiptAsync(
         SiloInstalledStorage source, SiloArchiveStore archive, SiloArchiveVerification verification, SiloArchiveWork work,
-        SiloArchivePublicationEvidence evidence, long prefix, string? retentionEpoch, CancellationToken cancellationToken)
+        SiloArchivePublicationEvidence evidence, SiloJournalPosition prefix, string? retentionEpoch, CancellationToken cancellationToken)
     {
         var position = work.Publication.Position;
         var previous = work.Receipt;
@@ -353,7 +358,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                 () => source.ArchiveJournal.AppendAsync(evidence.Records, operation, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
 
-        if (previous is not null && (receipt.Position.Generation != 1 || receipt.Position.Sequence > prefix))
+        if (previous is not null && receipt.Position > prefix)
         {
             historical ??= await verification.ReadReceiptAsync(previous, work.Publication, verifyCopies: false, cancellationToken, evidence)
                 .ConfigureAwait(false);
@@ -391,24 +396,22 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
             verified.Locator == copy.Locator && verified.Identity == copy.Identity);
 
     private async ValueTask<SiloArchiveException?> AdvancePrefixAsync(SiloInstalledStorage source, SiloArchiveStore archive,
-        SiloArchiveIndex index, CancellationToken stoppingToken)
+        SiloArchiveIndex index, SiloJournalPosition position, string? sha, CancellationToken stoppingToken)
     {
-        var (sequence, sha) = await index.ReadPrefixAsync(stoppingToken).ConfigureAwait(false);
-        if (_prefixRetry is { } retry && retry.Marker == archive.Marker && retry.Sequence == sequence &&
+        if (_prefixRetry is { } retry && retry.Marker == archive.Marker && retry.Position == position &&
             clock.GetUtcNow() < retry.Next)
             return retry.Fault;
-        var head = await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false);
+        var head = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position ?? default;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         deadline.CancelAfter(AttemptLimit);
         try
         {
-            for (var count = 0; count < PrefixLimit && sequence < head.Sequence && head.Generation == 1; count++)
+            for (var count = 0; count < PrefixLimit && position < head; count++)
             {
-                var next = new SiloJournalPosition(1, sequence + 1);
-                var committed = await source.State.ReadCommittedSegmentAsync(next, deadline.Token).ConfigureAwait(false)
+                var committed = await source.State.ReadNextCommittedSegmentAsync(position, deadline.Token).ConfigureAwait(false)
                     ?? throw new SiloArchiveException("failed", "archive-source-commit-missing");
                 var journal = await archive.ReadSegmentAsync(committed, deadline.Token).ConfigureAwait(false);
-                if (journal.Previous != (sequence > 0 ? new SiloJournalPosition(1, sequence) : null) || journal.PreviousSha256 != sha)
+                if (journal.Previous != (position == default ? null : position) || journal.PreviousSha256 != sha)
                     throw new SiloArchiveException("failed", "archive-journal-chain-mismatch");
                 foreach (var anchor in journal.Records.OfType<SiloAnchorRecord>())
                 {
@@ -423,33 +426,31 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                             _ => "pending"
                         }, "archive-checkpoint-not-verified");
                 }
-                sequence = next.Sequence;
-                sha = committed.Sha256;
-                await index.SavePrefixAsync(sequence, sha, deadline.Token).ConfigureAwait(false);
+                await index.SavePrefixAsync(committed.Position, committed.Sha256, deadline.Token).ConfigureAwait(false);
+                (position, sha) = (committed.Position, committed.Sha256);
             }
             _prefixRetry = null;
-            return head.Generation > 1 ? new("blocked", "archive-unsupported-writer-generation")
-                : sequence < head.Sequence ? new("pending", "archive-journal-verification-pending") : null;
+            return position < head ? new("pending", "archive-journal-verification-pending") : null;
         }
         catch (SiloArchiveException exception)
         {
-            return DeferPrefix(archive.Marker, sequence, exception);
+            return DeferPrefix(archive.Marker, position, exception);
         }
         catch (Exception exception) when (exception is IOException ||
             exception is OperationCanceledException && !stoppingToken.IsCancellationRequested)
         {
             stoppingToken.ThrowIfCancellationRequested();
-            return DeferPrefix(archive.Marker, sequence, new("blocked", "archive-journal-unavailable"));
+            return DeferPrefix(archive.Marker, position, new("blocked", "archive-journal-unavailable"));
         }
     }
 
-    private SiloArchiveException DeferPrefix(SiloArchiveMarker marker, long sequence, SiloArchiveException fault)
+    private SiloArchiveException DeferPrefix(SiloArchiveMarker marker, SiloJournalPosition position, SiloArchiveException fault)
     {
-        var attempts = _prefixRetry is { } retry && retry.Marker == marker && retry.Sequence == sequence
+        var attempts = _prefixRetry is { } retry && retry.Marker == marker && retry.Position == position
             ? Math.Min(retry.Attempts + 1, 7) : 0;
         if (fault.State == "pending" && attempts >= 5)
             fault = new("blocked", fault.Reason);
-        _prefixRetry = new(marker, sequence, attempts, clock.GetUtcNow() + TimeSpan.FromSeconds(2 << attempts), fault);
+        _prefixRetry = new(marker, position, attempts, clock.GetUtcNow() + TimeSpan.FromSeconds(2 << attempts), fault);
         return fault;
     }
 

@@ -61,6 +61,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="HVO.SkyMonitor.Deployment.Cli.Tests" />
+    <InternalsVisibleTo Include="HVO.SkyMonitor.CameraAgent.IntegrationTests" />
     <InternalsVisibleTo Include="HVO.SkyMonitor.CameraAgent.Tests" />
   </ItemGroup>
 </Project>

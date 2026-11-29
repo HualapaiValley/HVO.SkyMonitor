@@ -26,6 +26,8 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
 
     internal sealed record ContainerRuntimeIdentity(bool Exists, bool Running, bool Healthy, string? ImageId)
     {
+        public int? ProcessId { get; init; }
+
         internal string? ContainerId { get; init; }
 
         // Ephemeral Docker observation: only an explicit failed /alive check proves a running host unavailable.
@@ -490,6 +492,36 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     /// The value of the label <paramref name="name"/> the image Docker holds as <paramref name="reference"/> carries, or
     /// <see langword="null"/> when it carries none. Only reads; an image Docker cannot inspect is a failure.
     /// </summary>
+    internal async Task<ImageInstallationIdentity> ResolveRecoveryImageAsync(ImageInstallationIdentity retained,
+        CancellationToken cancellationToken)
+    {
+        var reference = retained.ImmutableReference;
+        var inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false);
+        if (inspected is null && reference != retained.ImageId)
+        {
+            reference = retained.ImageId;
+            inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false);
+        }
+        if (inspected is null)
+            throw InstallerException.Refused("The sealed CameraAgent image could not be resolved on the replacement Docker daemon.");
+
+        using var document = JsonDocument.Parse(inspected.StandardOutput);
+        var image = document.RootElement[0];
+        var id = image.GetProperty("Id").GetString();
+        var sameRepositoryDigest = reference == retained.ImmutableReference && reference.Contains('@', StringComparison.Ordinal) &&
+            image.GetProperty("RepoDigests").EnumerateArray().Any(item => item.GetString() == reference);
+        if (id is null || image.GetProperty("Os").GetString() != "linux" ||
+            NormalizeArchitecture(image.GetProperty("Architecture").GetString()) != retained.Architecture)
+            throw InstallerException.Refused("The replacement daemon's CameraAgent image differs from the sealed image platform.");
+        if (id == retained.ImageId) return retained;
+
+        var labels = image.GetProperty("Config").TryGetProperty("Labels", out var source) ? source : default;
+        if (!sameRepositoryDigest || CameraAgentImageLabels.Identity(retained.Source, retained.ImmutableReference, id,
+            retained.Architecture, retained.ArchiveSha256, labels) != (retained with { ImageId = id }))
+            throw InstallerException.Refused("The replacement daemon's CameraAgent image differs from the sealed image identity.");
+        return retained with { ImageId = id };
+    }
+
     public async Task<string?> ReadImageLabelAsync(string reference, string name, CancellationToken cancellationToken)
     {
         var inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false)
@@ -561,12 +593,14 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
         string environmentFile,
         string projectName,
         IReadOnlyList<string> command,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? overrideFile = null)
     {
         var arguments = new List<string>
         {
             "compose", "--project-name", projectName, "--env-file", environmentFile, "--file", composeFile
         };
+        if (overrideFile is not null) arguments.AddRange(["--file", overrideFile]);
         arguments.AddRange(command);
         return RunDockerAsync(arguments, cancellationToken);
     }
@@ -782,10 +816,31 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
             container.GetProperty("Image").GetString())
         {
             ContainerId = container.TryGetProperty("Id", out var id) ? id.GetString() : null,
+            ProcessId = state.TryGetProperty("Pid", out var pid) && pid.TryGetInt32(out var processId) ? processId : null,
             Limits = container.TryGetProperty("HostConfig", out var host) ? ReadLimits(host) : null,
             LivenessStatus = state.TryGetProperty("Health", out var observedHealth)
                 ? observedHealth.GetProperty("Status").GetString() : null
         };
+    }
+
+    internal async Task RetireContainerAsync(string id, int processId, CancellationToken cancellationToken)
+    {
+        if (id.Length != 64 || !id.All(char.IsAsciiHexDigit) || processId <= 0)
+            throw new InstallerException("The verified container has no usable process identity.");
+        var observed = await InspectContainerAsync(id, cancellationToken).ConfigureAwait(false);
+        if (observed.Running)
+        {
+            if (observed.ProcessId != processId || !Directory.Exists($"/proc/{processId}"))
+                throw InstallerException.Refused("The verified container process changed or is not visible on this host.");
+            await RunDockerAsync(["container", "stop", "--timeout", "30", id], cancellationToken).ConfigureAwait(false);
+            observed = await InspectContainerAsync(id, cancellationToken).ConfigureAwait(false);
+        }
+        if (Directory.Exists($"/proc/{processId}") || observed.Exists && (observed.Running || observed.ProcessId != 0))
+            throw InstallerException.Refused("The verified container process has not exited.");
+        if (observed.Exists)
+            await RunDockerAsync(["container", "rm", id], cancellationToken).ConfigureAwait(false);
+        if ((await InspectContainerAsync(id, cancellationToken).ConfigureAwait(false)).Exists)
+            throw InstallerException.Refused("Docker did not prove removal of the verified container.");
     }
 
     /// <summary>Probe the fixed container-local liveness endpoint; cached Docker health never proves current unreachability.</summary>

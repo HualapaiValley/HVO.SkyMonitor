@@ -88,7 +88,7 @@ public sealed partial class CameraAgentLifecycleEndpointsTests
         }
         using var archive = SiloArchiveStore.Create(upstream.Settings, silo.Clock);
         var records = await new SiloArchiveVerification(archive, silo.Clock)
-            .VerifyPublicationAsync(reference, commit, silo.Index, prefix: 0, token).ConfigureAwait(false);
+            .VerifyPublicationAsync(reference, commit, silo.Index, prefix: default, token).ConfigureAwait(false);
         var journal = await silo.AppendAsync([.. records.Records]).ConfigureAwait(false);
         upstream.Replicate(silo.Local, journal);
 

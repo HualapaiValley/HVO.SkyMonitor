@@ -107,7 +107,11 @@ internal sealed record CameraAgentStatePreflightRequest(
 internal enum SiloCommandKind
 {
     FirstResume,
-    Verify
+    Verify,
+    VerifyBackup,
+    StageRecovery,
+    RetirePrimary,
+    ActivateRecovery
 }
 
 internal sealed record SiloCommandRequest(
@@ -116,10 +120,64 @@ internal sealed record SiloCommandRequest(
     string ProductRoot,
     bool Json) : DeploymentCommand(Json)
 {
+    public string? Backup { get; init; }
+
+    public string? ReceiptSha256 { get; init; }
+
+    public string? TargetDaemonId { get; init; }
+
+    public string? RetirementDirectory { get; init; }
+
+    public string? RetirementSha256 { get; init; }
+
+    public Guid? ConfirmPrimaryLoss { get; init; }
+
+    public string? WitnessDirectory { get; init; }
+
+    public string? ArchiveAdminCredentialFile { get; init; }
+
+    public string? FormerReplicationCredentialFile { get; init; }
+
+    public string? ReplacementReplicationCredentialFile { get; init; }
+
+    public string? ArchiveReceiptFile { get; init; }
+
+    public string? ArchiveReceiptSha256 { get; init; }
+
     public void Validate()
     {
         if (InstanceId is null) throw new InstallUsageException("--instance-id is required.");
         ProductRootAdmission.Validate(ProductRoot, ProductionProductRoot, AllowTestProductRoot);
+        if (Kind is SiloCommandKind.VerifyBackup or SiloCommandKind.StageRecovery or SiloCommandKind.RetirePrimary or SiloCommandKind.ActivateRecovery)
+        {
+            if (Backup is null || !BackupVaultFiles.IsName(Backup) || !SiloBackupPoint.Digest(ReceiptSha256))
+                throw new InstallUsageException("Silo backup intake requires --backup and the independent --receipt-sha256.");
+        }
+        if (Kind is SiloCommandKind.StageRecovery or SiloCommandKind.RetirePrimary or SiloCommandKind.ActivateRecovery &&
+            (string.IsNullOrWhiteSpace(TargetDaemonId) ||
+            TargetDaemonId.Length > 128 || TargetDaemonId.Any(char.IsControl)))
+            throw new InstallUsageException("Silo recovery requires the authorized --target-daemon-id.");
+        if (Kind is SiloCommandKind.RetirePrimary or SiloCommandKind.ActivateRecovery &&
+            (WitnessDirectory is null || !Path.IsPathFullyQualified(WitnessDirectory) ||
+             WitnessDirectory.Any(static c => c is ':' or ',' || char.IsControl(c))))
+            throw new InstallUsageException("Silo takeover requires an absolute --witness-directory path.");
+        if (ConfirmPrimaryLoss is { } confirmation &&
+            (Kind != SiloCommandKind.ActivateRecovery || confirmation == Guid.Empty || confirmation != InstanceId ||
+             RetirementDirectory is not null || RetirementSha256 is not null || ArchiveAdminCredentialFile is null))
+            throw new InstallUsageException("Total primary loss requires the exact instance ID, archive proof and no retirement inputs.");
+        if (Kind == SiloCommandKind.ActivateRecovery && ConfirmPrimaryLoss is null &&
+            (!SiloBackupPoint.Digest(RetirementSha256) || RetirementDirectory is null || !Path.IsPathFullyQualified(RetirementDirectory)))
+            throw new InstallUsageException("Activation requires --retirement-sha256 and an absolute --retirement-directory path.");
+        if ((ArchiveAdminCredentialFile is null) != (FormerReplicationCredentialFile is null) ||
+            ArchiveAdminCredentialFile is not null &&
+            (!Path.IsPathFullyQualified(ArchiveAdminCredentialFile) || !Path.IsPathFullyQualified(FormerReplicationCredentialFile!)))
+            throw new InstallUsageException("Archive fencing requires absolute archive administrator and former replication credential file paths.");
+        if (Kind == SiloCommandKind.ActivateRecovery &&
+            (ArchiveAdminCredentialFile is null
+                ? ReplacementReplicationCredentialFile is not null || ArchiveReceiptFile is not null || ArchiveReceiptSha256 is not null
+                : ReplacementReplicationCredentialFile is null || !Path.IsPathFullyQualified(ReplacementReplicationCredentialFile) ||
+                  ArchiveReceiptFile is null || !Path.IsPathFullyQualified(ArchiveReceiptFile) || !SiloBackupPoint.Digest(ArchiveReceiptSha256)))
+            throw new InstallUsageException("Archive activation requires the replacement replication credential and archive receipt files, and the independent archive receipt SHA-256.");
     }
 }
 

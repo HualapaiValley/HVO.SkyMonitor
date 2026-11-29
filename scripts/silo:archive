@@ -149,7 +149,7 @@ def bucket_profile(args):
 
 def policy(bucket, replication):
     resource = f"arn:aws:s3:::{bucket}"
-    protected = [f"{resource}/{MARKER}", f"{resource}/meta/archive-expiry/*"]
+    protected = [f"{resource}/{MARKER}", f"{resource}/meta/archive-expiry/*", f"{resource}/meta/recovery-witness/*"]
     bucket_actions = ["s3:GetBucketVersioning", "s3:GetBucketLocation", "s3:ListBucket", "s3:GetBucketObjectLockConfiguration"]
     object_actions = ["s3:GetObject", "s3:GetObjectVersion"]
     if replication:

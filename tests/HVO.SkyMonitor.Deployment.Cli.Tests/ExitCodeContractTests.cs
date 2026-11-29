@@ -24,6 +24,7 @@ public sealed class ExitCodeContractTests
     private const string Id = "5a3f7c1e-2b4d-4e6f-8a9b-0c1d2e3f4a5b";
     private const string Archive = "hvo-sky-5a3f7c1e2b4d4e6f8a9b0c1d2e3f4a5b-20261018T073000Z-11223344.tar.gz";
     private static readonly string ImageRef = $"sha256:{new string('b', 64)}";
+    private static readonly string Receipt = new('a', 64);
 
     /// <summary>Every command the parser accepts, with arguments it accepts.</summary>
     private static readonly (string Name, string[] Arguments)[] Commands =
@@ -36,6 +37,18 @@ public sealed class ExitCodeContractTests
         ("cameraagent preflight", ["cameraagent", "preflight", "--instance-id", Id, "--image-ref", ImageRef]),
         ("cameraagent first-resume", ["cameraagent", "first-resume", "--instance-id", Id]),
         ("cameraagent silo-verify", ["cameraagent", "silo-verify", "--instance-id", Id]),
+        ("cameraagent silo-verify-backup",
+            ["cameraagent", "silo-verify-backup", "--instance-id", Id, "--backup", Archive, "--receipt-sha256", Receipt]),
+        ("cameraagent silo-stage-recovery",
+            ["cameraagent", "silo-stage-recovery", "--instance-id", Id, "--backup", Archive, "--receipt-sha256", Receipt,
+                "--target-daemon-id", "test-daemon"]),
+        ("cameraagent silo-retire-primary",
+            ["cameraagent", "silo-retire-primary", "--instance-id", Id, "--backup", Archive, "--receipt-sha256", Receipt,
+                "--target-daemon-id", "test-daemon", "--witness-directory", "/srv/silo-witness"]),
+        ("cameraagent silo-activate-recovery",
+            ["cameraagent", "silo-activate-recovery", "--instance-id", Id, "--backup", Archive, "--receipt-sha256", Receipt,
+                "--target-daemon-id", "test-daemon", "--witness-directory", "/srv/silo-witness",
+                "--retirement-directory", "/srv/silo-retirement", "--retirement-sha256", Receipt]),
         ("cameraagent reset-state", ["cameraagent", "reset-state", "--instance-id", Id, "--confirm-instance-id", Id]),
         ("cameraagent upgrade", ["cameraagent", "upgrade", "--instance-id", Id, "--image-ref", ImageRef]),
         ("cameraagent rollback", ["cameraagent", "rollback", "--instance-id", Id]),
@@ -92,6 +105,22 @@ public sealed class ExitCodeContractTests
     [DataRow("cameraagent silo-verify", "failed", 1)]
     [DataRow("cameraagent silo-verify", "refused", 3)]
     [DataRow("cameraagent silo-verify", "interrupted", 130)]
+    [DataRow("cameraagent silo-verify-backup", "done", 0)]
+    [DataRow("cameraagent silo-verify-backup", "failed", 1)]
+    [DataRow("cameraagent silo-verify-backup", "refused", 3)]
+    [DataRow("cameraagent silo-verify-backup", "interrupted", 130)]
+    [DataRow("cameraagent silo-stage-recovery", "done", 0)]
+    [DataRow("cameraagent silo-stage-recovery", "failed", 1)]
+    [DataRow("cameraagent silo-stage-recovery", "refused", 3)]
+    [DataRow("cameraagent silo-stage-recovery", "interrupted", 130)]
+    [DataRow("cameraagent silo-retire-primary", "done", 0)]
+    [DataRow("cameraagent silo-retire-primary", "failed", 1)]
+    [DataRow("cameraagent silo-retire-primary", "refused", 3)]
+    [DataRow("cameraagent silo-retire-primary", "interrupted", 130)]
+    [DataRow("cameraagent silo-activate-recovery", "done", 0)]
+    [DataRow("cameraagent silo-activate-recovery", "failed", 1)]
+    [DataRow("cameraagent silo-activate-recovery", "refused", 3)]
+    [DataRow("cameraagent silo-activate-recovery", "interrupted", 130)]
     [DataRow("cameraagent reset-state", "done", 0)]
     [DataRow("cameraagent reset-state", "failed", 1)]
     [DataRow("cameraagent reset-state", "refused", 3)]
@@ -163,6 +192,10 @@ public sealed class ExitCodeContractTests
     [DataRow("cameraagent preflight")]
     [DataRow("cameraagent first-resume")]
     [DataRow("cameraagent silo-verify")]
+    [DataRow("cameraagent silo-verify-backup")]
+    [DataRow("cameraagent silo-stage-recovery")]
+    [DataRow("cameraagent silo-retire-primary")]
+    [DataRow("cameraagent silo-activate-recovery")]
     [DataRow("cameraagent reset-state")]
     [DataRow("cameraagent upgrade")]
     [DataRow("cameraagent rollback")]
@@ -196,6 +229,10 @@ public sealed class ExitCodeContractTests
     [DataRow("cameraagent preflight")]
     [DataRow("cameraagent first-resume")]
     [DataRow("cameraagent silo-verify")]
+    [DataRow("cameraagent silo-verify-backup")]
+    [DataRow("cameraagent silo-stage-recovery")]
+    [DataRow("cameraagent silo-retire-primary")]
+    [DataRow("cameraagent silo-activate-recovery")]
     [DataRow("cameraagent reset-state")]
     [DataRow("cameraagent upgrade")]
     [DataRow("cameraagent rollback")]
@@ -230,6 +267,10 @@ public sealed class ExitCodeContractTests
     [DataRow("cameraagent preflight")]
     [DataRow("cameraagent first-resume")]
     [DataRow("cameraagent silo-verify")]
+    [DataRow("cameraagent silo-verify-backup")]
+    [DataRow("cameraagent silo-stage-recovery")]
+    [DataRow("cameraagent silo-retire-primary")]
+    [DataRow("cameraagent silo-activate-recovery")]
     [DataRow("cameraagent reset-state")]
     [DataRow("cameraagent upgrade")]
     [DataRow("cameraagent rollback")]

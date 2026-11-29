@@ -78,6 +78,36 @@ public class Program
     /// </summary>
     private static readonly System.Text.Json.JsonSerializerOptions FirstBootJson = new(System.Text.Json.JsonSerializerDefaults.Web);
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Recovery is an offline operation and reports a refusal without writing credentials or configuration.")]
+    private static async Task<int> OpenSiloRecoveryAsync(string[] args)
+    {
+        try
+        {
+            var at = Array.IndexOf(args, SiloRecoveryInitializer.Argument);
+            if (at != 0 || args.Length != 5 ||
+                !Guid.TryParseExact(args[1], "D", out var operationId) || operationId == Guid.Empty ||
+                !int.TryParse(args[3], System.Globalization.CultureInfo.InvariantCulture, out var predecessor) ||
+                !DateTimeOffset.TryParseExact(args[4], "O", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var activationUtc))
+                throw new InvalidDataException("The offline recovery operation identity is invalid.");
+            var builder = WebApplication.CreateBuilder([]);
+            DeploymentLocalSettings.AddConfiguredFile(builder.Configuration, builder.Environment.ContentRootPath);
+            DeploymentKeyPerFile.AddConfiguredDirectory(builder.Configuration);
+            var options = builder.Configuration.GetSection("CameraAgent").Get<HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions>() ??
+                throw new InvalidDataException("The offline recovery instance settings are missing.");
+            var result = await SiloRecoveryInitializer.OpenAsync(options, builder.Configuration, operationId, args[2], predecessor, activationUtc,
+                CancellationToken.None).ConfigureAwait(false);
+            await Console.Out.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(result, FirstBootJson)).ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            await Console.Out.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(
+                new { outcome = "refused", reason = exception.GetType().Name }, FirstBootJson)).ConfigureAwait(false);
+            return 2;
+        }
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "The one-shot initializer reports every failure as a refusal line and a non-zero exit.")]
     private static async Task<int> InitializeFirstBootStateAsync(string[] args)
     {
@@ -89,8 +119,8 @@ public class Program
             var options = builder.Configuration.GetSection("CameraAgent").Get<HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions>() ?? new HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions();
             var seed = options.FirstBootPause.Identity
                 ?? throw new InvalidOperationException("No first-boot pause is configured.");
-            var status = await HVO.SkyMonitor.CameraAgent.Common.Capture.FirstBootStateInitializer.InitializeAsync(
-                options.RawIngressRoot, options.RawIngressSqliteBusyTimeoutSeconds, seed, CancellationToken.None).ConfigureAwait(false);
+            var status = await FirstBootStateInitializer.InitializeAsync(options, builder.Configuration, seed, CancellationToken.None)
+                .ConfigureAwait(false);
             await Console.Out.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(new
             {
                 outcome = "seeded",
@@ -115,6 +145,11 @@ public class Program
     public static async Task Main(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
+        if (args.Contains(SiloRecoveryInitializer.Argument, StringComparer.Ordinal))
+        {
+            Environment.ExitCode = await OpenSiloRecoveryAsync(args).ConfigureAwait(false);
+            return;
+        }
         if (args.Contains(HVO.SkyMonitor.CameraAgent.Common.Capture.FirstBootStateInitializer.Argument, StringComparer.Ordinal))
         {
             Environment.ExitCode = await InitializeFirstBootStateAsync(

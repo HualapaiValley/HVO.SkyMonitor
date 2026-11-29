@@ -111,6 +111,7 @@ internal static partial class SiloRuntimeProfile
     public const string StoreIdSetting = "CameraAgent__Silo__StoreId";
     public const string StorageBindingIdSetting = "CameraAgent__Silo__StorageBindingId";
     public const string WriterGenerationSetting = "CameraAgent__Silo__WriterGeneration";
+    public const string WriterAuthoritySetting = "CameraAgent__Silo__WriterAuthoritySha256";
 
     /// <summary>The setting files CameraAgent reads to find and authenticate its installed store.</summary>
     public static IReadOnlyDictionary<string, string> CameraAgentSettings(Guid instanceId, Guid firstBootPauseId)
@@ -137,7 +138,7 @@ internal static partial class SiloRuntimeProfile
     public static IReadOnlyDictionary<string, string> BindingSettings(SiloInstallationIdentity silo)
     {
         ArgumentNullException.ThrowIfNull(silo);
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        var settings = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [StateContractSetting] = silo.StateContract,
             [BucketSetting] = silo.Bucket,
@@ -145,6 +146,9 @@ internal static partial class SiloRuntimeProfile
             [StorageBindingIdSetting] = silo.StorageBindingId,
             [WriterGenerationSetting] = silo.WriterGeneration.ToString(CultureInfo.InvariantCulture)
         };
+        if (silo.WriterAuthoritySha256 is { } digest)
+            settings.Add(WriterAuthoritySetting, digest);
+        return settings;
     }
 
     /// <summary>The writer credential's setting files, written only after the server generates it.</summary>
@@ -172,7 +176,7 @@ internal static partial class SiloRuntimeProfile
       io.hvo.skymonitor.component: Silo
       io.hvo.skymonitor.instance-id: ${HVO_INSTANCE_ID:?instance id required}
     user: "${HVO_RUNTIME_UID:?uid required}:${HVO_RUNTIME_GID:?gid required}"
-    command: [server, /data, --address, ":9000"]
+    command: [server, /data, --address, ":9000", --certs-dir, /run/hvo-silo/certs]
     environment:
       MINIO_BROWSER: "off"
       MINIO_FS_OSYNC: "on"
@@ -281,7 +285,7 @@ networks:
     }
 
     /// <summary>The generation-1 writer fence (contract 4.3, 7.2): the current writer generation and its credential identity.</summary>
-    public static byte[] Fence(Guid instanceId, string writerAccessKeyId, DateTimeOffset createdUtc)
+    public static byte[] Fence(Guid instanceId, string writerAccessKeyId, DateTimeOffset createdUtc, int generation = WriterGeneration)
     {
         var bucket = BucketFor(instanceId);
         return Canonical(new JsonObject
@@ -289,7 +293,7 @@ networks:
             ["format"] = FenceFormat,
             ["instanceId"] = instanceId.ToString("D"),
             ["storageBindingId"] = StorageBindingIdFor(instanceId, StoreIdFor(instanceId), bucket),
-            ["writerGeneration"] = WriterGeneration,
+            ["writerGeneration"] = generation,
             ["writerAccessKeyId"] = writerAccessKeyId,
             ["createdUtc"] = createdUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
         });
@@ -439,6 +443,202 @@ networks:
         trap 'rm -rf "$MC_CONFIG_DIR" "$work"' EXIT
         fail() { printf '{"outcome":"refused","reason":"%s"}\n' "$1"; exit 3; }
 
+        """;
+
+    internal static string BackupInventoryScript(string bucket) => ScriptPrelude + $$"""
+        # Fail closed if the installed version inventory exceeds the bounded transport.
+        mcli ls --versions --recursive --json 'root/{{bucket}}' 2>/dev/null | head -c 16777217
+        """;
+
+    internal static string ReadReplicationRulesScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            rules="$(mcli replicate export 'root/{{bucket}}' --json 2>/dev/null)" || fail 'replication-unreadable'
+            printf '{"outcome":"replication-rules","rules":"%s"}\n' "$(printf '%s' "$rules" | base64 -w0)"
+            """;
+    }
+
+    internal static string ReadReplicationTargetsScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            targets="$(mcli replicate status 'root/{{bucket}}' --json 2>/dev/null)" || fail 'replication-target-unreadable'
+            printf '{"outcome":"replication-targets","targets":"%s"}\n' "$(printf '%s' "$targets" | base64 -w0)"
+            """;
+    }
+
+    internal static string DisableArchiveRuleScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            mcli replicate update 'root/{{bucket}}' --id hvo-independent-archive-v1 --state disable >/dev/null 2>&1 ||
+              fail 'replication-disable-failed'
+            printf '{"outcome":"disabled"}\n'
+            """;
+    }
+
+    internal static string ClearArchiveRuleScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            mcli replicate rm 'root/{{bucket}}' --all --force >/dev/null 2>&1 || true
+            # The pinned server deletes the rule before removing the remote. An isolated cold copy may have
+            # no registered remote and report an error after the rule is already gone.
+            rules="$(mcli replicate export 'root/{{bucket}}' --json 2>/dev/null)" || fail 'replication-unreadable'
+            [[ $rules =~ \"Rules\":[[:space:]]*(null|\[\]) ]] || fail 'replication-removal-failed'
+            printf '{"outcome":"cleared"}\n'
+            """;
+    }
+
+    internal static string ProveArchiveCredentialRevokedScript(Uri endpoint, string access, string secret, string formerKey, bool revoke)
+    {
+        var action = revoke ? $$"""
+            mcli admin user disable archive '{{formerKey}}' >/dev/null 2>&1 || fail 'archive-user-disable-failed'
+            """ : string.Empty;
+        return ArchiveControlPrelude(endpoint, access, secret) + $$"""
+            {{action}}
+            user="$(mcli admin user info archive '{{formerKey}}' --json 2>/dev/null)" || fail 'archive-user-unreadable'
+            printf '{"outcome":"archive-user","user":"%s"}\n' "$(printf '%s' "$user" | base64 -w0)"
+            """;
+    }
+
+    internal static string ReadArchiveRoleScript(Uri endpoint, string admin, string adminSecret, string key, string policy, string bucket) =>
+        ArchiveControlPrelude(endpoint, admin, adminSecret) + $$"""
+            user="$(mcli admin user info archive '{{key}}' --json 2>/dev/null)" || fail 'archive-user-unreadable'
+            policy="$(mcli admin policy info archive '{{policy}}' --json 2>/dev/null)" || fail 'archive-policy-unreadable'
+            rules="$(mcli replicate export 'archive/{{bucket}}' --json 2>/dev/null)" || fail 'archive-rules-unreadable'
+            printf '{"outcome":"archive-role","user":"%s","policy":"%s","rules":"%s"}\n' \
+              "$(printf '%s' "$user" | base64 -w0)" "$(printf '%s' "$policy" | base64 -w0)" "$(printf '%s' "$rules" | base64 -w0)"
+            """;
+
+    internal static string EnableArchiveRuleScript(string sourceBucket, string targetBucket, Uri endpoint,
+        string admin, string adminSecret, string key, string secret, string policy, bool install, bool attachPolicy = true)
+    {
+        RequireBucket(sourceBucket);
+        var add = install ? $$"""
+            mcli replicate add 'root/{{sourceBucket}}' --id hvo-independent-archive-v1 --priority 1 \
+              --remote-bucket 'replica/{{targetBucket}}' --replicate existing-objects --disable-proxy --path on --disable \
+              >/dev/null 2>&1 || fail 'replication-add-failed'
+            """ : string.Empty;
+        var attach = attachPolicy ? $$"""
+            mcli admin policy attach archive '{{policy}}' --user '{{key}}' >/dev/null 2>&1 || fail 'archive-policy-attach-failed'
+            """ : string.Empty;
+        return ArchiveControlPrelude(endpoint, admin, adminSecret, (key, secret)) + $$"""
+            {{attach}}
+            {{add}}
+            mcli replicate update 'root/{{sourceBucket}}' --id hvo-independent-archive-v1 --priority 1 \
+              --remote-bucket 'replica/{{targetBucket}}' --replicate existing-objects --proxy disable --sync disable --path on \
+              --state enable >/dev/null 2>&1 || fail 'replication-enable-failed'
+            printf '{"outcome":"enabled"}\n'
+            """;
+    }
+
+    internal static string ArchiveResyncScript(string bucket, string archiveTargetArn) =>
+        ScriptPrelude + $$"""
+            mcli replicate resync start 'root/{{bucket}}' --remote-bucket '{{archiveTargetArn}}' >/dev/null 2>&1 ||
+              fail 'replication-resync-failed'
+            printf '{"outcome":"resync"}\n'
+            """;
+
+    internal static string ArchiveVersionsScript(Uri endpoint, string admin, string secret, string bucket) =>
+        ArchiveControlPrelude(endpoint, admin, secret) + $$"""
+            mcli ls --versions --recursive --json 'archive/{{bucket}}' 2>/dev/null | head -c 16777217
+            """;
+
+    internal static string ArchiveVersionHashesScript(Uri endpoint, string admin, string secret, string bucket,
+        IReadOnlyList<SiloBackupVersion> versions)
+    {
+        return ArchiveControlPrelude(endpoint, admin, secret) + string.Join('\n', versions.Select(version =>
+            $"mcli cat --version-id '{version.VersionId}' 'archive/{bucket}/{version.Key}' 2>/dev/null | sha256sum | cut -d ' ' -f 1"));
+    }
+
+    private static string ArchiveControlPrelude(Uri endpoint, string access, string secret,
+        (string Access, string Secret)? replica = null) => ScriptPrelude + $$"""
+        unset MC_HOST_archive MC_HOST_replica
+        printf '%s' '{{ArchiveAliasConfiguration(endpoint, access, secret, replica)}}' | base64 -d > "$MC_CONFIG_DIR/config.json"
+        unset MC_INSECURE MC_DEBUG MC_RESOLVE HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+        mkdir -p "$MC_CONFIG_DIR/certs/CAs"
+        cp /run/hvo-silo/certs/CAs/archive.pem "$MC_CONFIG_DIR/certs/CAs/archive.pem"
+
+        """;
+
+    internal static string ArchiveAliasConfiguration(Uri endpoint, string access, string secret,
+        (string Access, string Secret)? replica = null)
+    {
+        var aliases = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["archive"] = Alias(access, secret)
+        };
+        if (replica is { } credentials)
+            aliases.Add("replica", Alias(credentials.Access, credentials.Secret));
+        return Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { version = "10", aliases }));
+
+        object Alias(string accessKey, string secretKey) =>
+            new { url = endpoint.GetLeftPart(UriPartial.Authority), accessKey, secretKey, api = "S3v4", path = "on" };
+    }
+
+    internal static string RevokeWriterScript(string accessKey)
+    {
+        RequireCandidateKeys([accessKey]);
+        return ScriptPrelude + $$"""
+            keys="$(mcli admin accesskey ls root/ --json 2>/dev/null)" || fail 'writers-unreadable'
+            if [[ "$keys" == *'"accessKey":"{{accessKey}}"'* ]]; then
+              mcli admin accesskey rm root/ '{{accessKey}}' >/dev/null 2>&1 || fail 'writer-revocation-failed'
+            fi
+            keys="$(mcli admin accesskey ls root/ --json 2>/dev/null)" || fail 'writers-unreadable'
+            [[ "$keys" != *'"accessKey":"{{accessKey}}"'* ]] || fail 'writer-still-enabled'
+            printf '{"outcome":"revoked"}\n'
+            """;
+    }
+
+    internal static string ReadFenceScript(string bucket)
+    {
+        RequireBucket(bucket);
+        return ScriptPrelude + $$"""
+            key='root/{{bucket}}/{{FenceKey}}'
+            {{ReadCurrentFence}}
+            printf '{"outcome":"current-fence","versionId":"%s","sha256":"%s"}\n' "$version" "${hash%% *}"
+            """;
+    }
+
+    private const string ReadCurrentFence = """
+        stat="$(mcli stat "$key" --json 2>/dev/null)" || fail 'fence-unreadable'
+        [[ $stat =~ \"versionID\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-version-missing'
+        version="${BASH_REMATCH[1]}"
+        hash="$(mcli cat --version-id "$version" "$key" 2>/dev/null | sha256sum)" || fail 'fence-unreadable'
+        """;
+
+    internal static string AdvanceFenceScript(string bucket, string previousVersionId, string previousSha256, byte[] next)
+    {
+        RequireBucket(bucket);
+        if (!SiloBackupPoint.ValidVersionId(previousVersionId) || !Sha256Pattern().IsMatch(previousSha256))
+            throw new InstallerException("The recovered fence has no verified predecessor digest.");
+        var nextSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(next));
+        return ScriptPrelude + $$"""
+            key='root/{{bucket}}/{{FenceKey}}'
+            {{ReadCurrentFence}}
+            if [ "${hash%% *}" != '{{nextSha256}}' ]; then
+              [ "$version" = '{{previousVersionId}}' ] && [ "${hash%% *}" = '{{previousSha256}}' ] || fail 'fence-predecessor-changed'
+              [[ $stat =~ \"etag\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-etag-missing'
+              etag="${BASH_REMATCH[1]}"
+              printf '%s' '{{Convert.ToBase64String(next)}}' | base64 -d > "$work/fence.json"
+              mcli put --json --disable-multipart --checksum SHA256 -H "If-Match: $etag" "$work/fence.json" "$key" >/dev/null 2>&1 ||
+                fail 'fence-conflict'
+              {{ReadCurrentFence}}
+            fi
+            [ "${hash%% *}" = '{{nextSha256}}' ] || fail 'fence-unverified'
+            printf '{"outcome":"fenced","versionId":"%s","sha256":"%s"}\n' "$version" '{{nextSha256}}'
+            """;
+    }
+
+    internal static string BackupVersionHashesScript(string bucket, IReadOnlyList<SiloBackupVersion> versions) => ScriptPrelude + $$"""
+        while IFS=$'\t' read -r key version; do
+          hash="$(mcli cat --version-id "$version" "root/{{bucket}}/$key" | sha256sum)"
+          printf '%s\n' "${hash%% *}"
+        done <<'HVO_EXACT_VERSIONS'
+        {{string.Join('\n', versions.Select(static version => $"{version.Key}\t{version.VersionId}"))}}
+        HVO_EXACT_VERSIONS
         """;
 
     private const string ScriptPrelude = """
@@ -652,7 +852,7 @@ networks:
     [GeneratedRegex("^[A-Z0-9]{20}$", RegexOptions.CultureInvariant)]
     private static partial Regex GeneratedKeyPattern();
 
-    [GeneratedRegex("^CameraAgent__Silo__[A-Za-z]{1,40}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^CameraAgent__Silo__[A-Za-z][A-Za-z0-9]{0,39}$", RegexOptions.CultureInvariant)]
     private static partial Regex BindingSettingPattern();
 
     [GeneratedRegex("^[A-Za-z0-9-]{1,64}$", RegexOptions.CultureInvariant)]

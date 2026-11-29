@@ -298,8 +298,9 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
-    private static async Task InitializeSiloLaneRecoveryHostAsync(CameraAgentIntegrationFixture host,
-        Dictionary<string, string?> settings, string root, InterruptRawRecovery fault, CancellationToken token)
+    private static async Task InitializeSiloLaneRecoveryHostAsync<TFault>(CameraAgentIntegrationFixture host,
+        Dictionary<string, string?> settings, string root, TFault fault, CancellationToken token)
+        where TFault : class, IRawIngressFaultInjector, ISiloFaults
     {
         var keyDirectory = Directory.CreateDirectory(Path.Combine(root, "settings")).FullName;
         foreach (var (key, value) in settings)

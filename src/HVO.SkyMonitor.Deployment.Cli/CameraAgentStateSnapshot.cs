@@ -125,7 +125,7 @@ internal static partial class CameraAgentStateSnapshot
     /// Copies one store through the online backup API into a self-contained file, makes it durable, and proves the
     /// copy intact and equal to its source before it is recorded.
     /// </summary>
-    private static async Task<StateSnapshotDatabase> SnapshotStoreAsync(
+    internal static async Task<StateSnapshotDatabase> SnapshotStoreAsync(
         string source,
         string relative,
         string root,
@@ -174,7 +174,7 @@ internal static partial class CameraAgentStateSnapshot
     /// Proves a recorded snapshot is the one its reference names and that every file in it is intact: the manifest
     /// hash, each file's hash, <c>PRAGMA integrity_check</c>, and the schema and row counts recorded at creation.
     /// </summary>
-    public static async Task<StateSnapshotManifest> VerifyAsync(
+    public static Task<StateSnapshotManifest> VerifyAsync(
         InstallationPaths paths,
         Guid instanceId,
         LifecycleStateSnapshot snapshot,
@@ -182,7 +182,13 @@ internal static partial class CameraAgentStateSnapshot
     {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(snapshot);
-        var root = SnapshotRoot(paths, snapshot.OperationId, snapshot.SnapshotId);
+        return VerifyDirectoryAsync(SnapshotRoot(paths, snapshot.OperationId, snapshot.SnapshotId), instanceId, snapshot, cancellationToken);
+    }
+
+    internal static async Task<StateSnapshotManifest> VerifyDirectoryAsync(
+        string root, Guid instanceId, LifecycleStateSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
         var manifestPath = Path.Combine(root, ManifestFileName);
         SafeFileSystem.EnsureSafeExistingAncestors(root);
         if (!File.Exists(manifestPath))

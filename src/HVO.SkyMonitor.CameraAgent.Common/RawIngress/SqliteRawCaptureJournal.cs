@@ -6,6 +6,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Processing;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -27,7 +28,8 @@ internal sealed partial class SqliteRawCaptureJournal(
     CenteredExposureProductChanges? centeredProductChanges = null,
     CenteredWindowWakeup? centeredWindowWakeup = null,
     FirstBootPauseIdentity? firstBootPause = null,
-    bool usesSilo = false)
+    bool usesSilo = false,
+    long writerGeneration = 1)
 {
     internal const int CurrentSchemaVersion = 1;
     internal const int ApplicationId = 0x48565249; // HVRI
@@ -438,15 +440,22 @@ internal sealed partial class SqliteRawCaptureJournal(
         long allocatedSequence;
         using (var allocate = connection.CreateCommand())
         {
+            var firstSequence = usesSilo && writerGeneration > 1 ? SiloGenerationWitnessRecord.FirstIdentity(writerGeneration) : 1;
+            var lastSequence = usesSilo ? SiloGenerationWitnessRecord.FirstIdentity(writerGeneration + 1) - 1 : long.MaxValue;
             allocate.Transaction = transaction;
             allocate.CommandText = """
                 INSERT INTO raw_capture_sequences(agent_id, last_sequence)
-                VALUES ($agent_id, 1)
-                ON CONFLICT(agent_id) DO UPDATE SET last_sequence = last_sequence + 1
+                VALUES ($agent_id, $first)
+                ON CONFLICT(agent_id) DO UPDATE SET last_sequence = MAX(last_sequence + 1, $first)
+                WHERE last_sequence < $last
                 RETURNING last_sequence;
                 """;
             allocate.Parameters.AddWithValue("$agent_id", agentId);
-            allocatedSequence = Convert.ToInt64(await allocate.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
+            allocate.Parameters.AddWithValue("$first", firstSequence);
+            allocate.Parameters.AddWithValue("$last", lastSequence);
+            var result = await allocate.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            allocatedSequence = result is long sequence ? sequence :
+                throw new RawIngressConflictException("The installed writer exhausted its capture identity range.");
         }
         using (var insert = connection.CreateCommand())
         {

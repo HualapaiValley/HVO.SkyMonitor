@@ -135,7 +135,7 @@ internal sealed record SiloOrphanCandidate(SiloExactLocator Locator, string Sha2
 /// Non-rebuildable publication state (<c>hvo.cameraagent.silo.publication-state/1</c>). Staged work and orphan
 /// cleanup live here, apart from published revisions, and the instance backup covers it.
 /// </summary>
-internal sealed class SiloPublicationState(string path, SiloStorageBinding binding, TimeProvider clock) : ISiloWriterRecords
+internal sealed partial class SiloPublicationState(string path, SiloStorageBinding binding, TimeProvider clock) : ISiloWriterRecords
 {
     internal const int ApplicationId = 0x48535053; // "HSPS"
 
@@ -395,6 +395,21 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
             ? new(position, reader.GetString(0), reader.GetString(1)) : null;
     }
 
+    internal async ValueTask<SiloCommittedSegment?> ReadNextCommittedSegmentAsync(
+        SiloJournalPosition after, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT generation, sequence, sha256, version_id FROM journal_operations
+            WHERE (generation, sequence) > ($g, $s)
+            ORDER BY generation, sequence LIMIT 1;
+            """, ("$g", after.Generation), ("$s", after.Sequence));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(new(reader.GetInt64(0), reader.GetInt64(1)), reader.GetString(2), reader.GetString(3))
+            : null;
+    }
+
     /// <summary>Whether this writer made the publication visible: its own proof that the first P4 happened.</summary>
     public async ValueTask<bool> ReachedFirstP4Async(string groupId, string revisionId, CancellationToken cancellationToken)
     {
@@ -575,6 +590,14 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
                 : throw new SiloConflictException("silo.revision-conflict",
                     $"Group revision {draft.GroupId}/{draft.RevisionId} is already staged with different content.");
         }
+        await InsertStagedDraftAsync(connection, transaction, draft, draftJson, draftSha256, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async ValueTask InsertStagedDraftAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SiloGroupDraft draft, string draftJson, string draftSha256, CancellationToken cancellationToken)
+    {
         foreach (var member in draft.Members)
         {
             var other = await ScalarStringAsync(connection, transaction, """
@@ -604,8 +627,6 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
                 ("$artifact", member.ArtifactId), ("$artifactRevision", member.ArtifactRevision), ("$sha", member.Sha256),
                 ("$length", member.Length), ("$facts", member.Facts().Sha256()), ("$token", member.SourceToken)).ConfigureAwait(false);
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return true;
     }
 
     public async ValueTask<SiloStagedGroup?> ReadGroupAsync(string groupId, string revisionId, CancellationToken cancellationToken)

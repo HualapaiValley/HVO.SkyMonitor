@@ -194,7 +194,8 @@ CameraAgent verification are explicit maintenance steps after the source bucket 
   versioned.
 - Install refuses unless the archive is verified. The installer keeps owner-only copies of the authority and
   credential under `config/silo-archive/`. The manifest records the endpoint, bucket, authority SHA-256, access key ID
-  and the server certificate SHA-256 seen at install, never the secret.
+  and the server certificate SHA-256 seen at install, never the secret. The installer also supplies the public CA to the
+  stock Silo process through its read-only certificate directory, so a restart retains archive trust.
 - `silo-verify` probes again and reports the archive's state and a fixed reason; it never prints server text.
 
 | State | Reasons | Readiness |
@@ -207,8 +208,9 @@ CameraAgent verification are explicit maintenance steps after the source bucket 
 
 Use the same pinned November 12, 2026 stock image for both Silo servers and use `mc` from that image. The archive
 has a separate Silo deployment identity, failure domain, ext4 data root and credentials. Run both stores with
-`MINIO_FS_OSYNC=on`. Give the source Silo an outbound route to the archive's HTTPS name and trust its CA in
-Silo's `certs/CAs` directory. For an installed source on an internal Docker network, one option is an
+`MINIO_FS_OSYNC=on`. Give the source Silo an outbound route to the archive's HTTPS name. On installer-managed
+stock Silo, the archive CA comes from `config/silo-root/certs/CAs/archive.pem` and is visible only to Silo and the
+runtime account. For an installed source on an internal Docker network, one option is an
 operator-managed TCP relay bound to the private bridge gateway. Resolve the archive's canonical name to that
 gateway inside the source Silo, forward only to the archive, and pass TLS through. CameraAgent separately needs
 direct HTTPS access to the same archive. Its leaf certificate must match the configured name or IP in its
@@ -233,7 +235,7 @@ binding from the installed Silo record. Allocate a permanent archive store ID of
 The setup checks the server pairing and versioning, writes the archive binding marker on the empty bucket, and
 installs bucket-scoped stock Silo policies. The replication user can receive replicas and tags. Explicit denies
 exclude delete markers, exact version deletes, replicated deletes, lifecycle changes, holds, and retention
-changes. Archive binding and expiry evidence are writable only by archive administration. CameraAgent uses the
+changes. Archive binding, expiry evidence and generation witnesses are writable only by archive administration. CameraAgent uses the
 separate reader user. The tool verifies the rule, target, and credential scope after setup and on rerun. Rule
 readback must show asynchronous one-way existing-object replication, both delete options disabled, replica
 metadata modification sync disabled, and proxy reads disabled.
@@ -874,8 +876,167 @@ The 312 Mb/s comparison remains open for installed workload qualification. [#196
 - `catalog select` and `catalog rollback` manage the instance's catalog selection.
 - Run `cameraagent lifecycle-worker` for Drain and scheduled Restart. Use `cameraagent recover-owner`
   as the recorded runtime account to recover the local owner on an installed instance.
-- `cameraagent backup`, `cameraagent restore` and `cameraagent reset-state` refuse the Silo layout.
-  Silo backup and restore are tracked in [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
+- Use `cameraagent backup` for a sealed cold backup. The `0.10.0-beta.1` baseline supports the same-contract
+  image and lifecycle operations above, backup intake, and the local-only replacement procedure below. Activation
+  requires evidence of the previous writer's retirement.
+
+### Seal a backup and retain its receipt
+
+Run as the installed instance's runtime user on the verified local daemon. The app must be running.
+`backup --plan` checks the source binding and measures space.
+
+```bash
+hvo-sky-install cameraagent backup --instance-id "$ID" --product-root "$P"
+```
+
+The command pauses admission, drains work, and stops CameraAgent and its replay runner. It stops stock Silo
+and proves process exit and data-root exclusivity to drain any accepted mutations. It then restarts Silo alone
+on the same volume, inventories version IDs and delete markers, and reads each listed live version by exact ID
+to record its SHA-256. It stops Silo again and backs up the state and cold volume at that cutoff. Capture stays
+paused for the full census and copy. The backup includes configuration, credentials,
+protected keys, pending work, catalog selection, the admission ledger and the exact Silo journal head. It
+includes all exact versions present on the primary. Archive-only payloads remain in their separate custody.
+The source instance resumes only after its normal readiness and Silo binding verify. An interrupted operation
+is settled with `backup --resume` or, before publication, abandoned with `backup --abort`.
+
+Copy the committed `.tar.gz` and companion `.tar.gz.json` off the primary into owner-only storage. Retain the
+reported receipt SHA-256 through a separately controlled channel. Both backup files are sensitive because
+the archive includes identity and storage credentials. The cutoff reports the last admission and the highest
+admitted capture sequence that the sealed State can prove, plus the committed journal position. More recent
+admissions must be accounted for separately using surviving State or verified archive evidence.
+
+### Verify and stage a sealed backup after loss
+
+Place the backup pair in the selected host's owner-only product backup vault. Use the receipt digest retained
+at sealing, and independently confirm the target host and its local daemon ID. Staging binds the cut to that
+daemon and publishes a fresh offline directory under `operations/recovery/<backup-operation-id>`.
+
+```bash
+hvo-sky-install cameraagent silo-verify-backup --instance-id "$ID" --product-root "$P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256"
+hvo-sky-install cameraagent silo-stage-recovery --instance-id "$ID" --product-root "$P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256" --target-daemon-id "$TARGET_DAEMON_ID"
+```
+
+The staging report is `restoring`. Keep CameraAgent and Silo off the staged volume and keep admission,
+expiry and replication held until takeover authority, identity floors and archive validity have been proved.
+An interrupted or corrupt extraction cannot publish a staging directory. A killed installer can leave an
+owner-only `.partial-<id>` directory, which can be discarded after confirming that process exited. Keep the
+sealed backup pair and receipt so staging can be retried. A stage is separate from an installed runtime and
+only establishes the backup cutoff. Record any independently evidenced admissions later than that cutoff
+as the recovery gap.
+
+### Retire the writer and activate the replacement
+
+Prepare the approved catalog versions and the exact images from the backup on the replacement daemon. The replacement
+uses the same runtime UID, GID, CPU architecture, binding address, and port. Its instance directory must be empty.
+Provide a dedicated live witness directory on independent storage, writable only by the runtime user and accessible on
+both hosts. Keep using that directory for subsequent takeovers of the same instance.
+
+On the original host, use its local Docker daemon. Retirement drains CameraAgent, removes its verified container,
+records the surviving counter floors, provider ledgers and orbital content, revokes its Silo writer credential, and proves that the
+former stock Silo process and container have exited. It verifies that no remaining Docker container holds the instance
+or Silo data root. Treat retirement as a permanent transfer of writer authority.
+
+```bash
+hvo-sky-install cameraagent silo-retire-primary --instance-id "$ID" --product-root "$SOURCE_P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256" --target-daemon-id "$TARGET_DAEMON_ID" \
+  --witness-directory "$SOURCE_WITNESS"
+```
+
+Transfer the reported retirement directory through owner-only storage and retain its reported SHA-256 separately.
+Point both commands at the same live witness ledger even if its mount path differs. Copying a sealed backup and its
+receipt alone provides the offline cutoff. A local-only stage needs authenticated retirement evidence before activation.
+
+```bash
+hvo-sky-install cameraagent silo-activate-recovery --instance-id "$ID" --product-root "$TARGET_P" \
+  --backup "$BACKUP" --receipt-sha256 "$RECEIPT_SHA256" --target-daemon-id "$TARGET_DAEMON_ID" \
+  --retirement-directory "$RETIREMENT" --retirement-sha256 "$RETIREMENT_SHA256" \
+  --witness-directory "$TARGET_WITNESS"
+hvo-sky-install cameraagent silo-verify --instance-id "$ID" --product-root "$TARGET_P"
+hvo-sky-install cameraagent first-resume --instance-id "$ID" --product-root "$TARGET_P"
+```
+
+Activation rechecks the sealed files and every exact object version, restores the surviving counters and provider
+ledgers, and rebuilds the catalog through the authenticated journal prefix. It carries forward later environmental
+poll deadlines, such as a surviving NWS Retry-After, while keeping the sealed observation history. It opens a witnessed generation and
+verifies the replacement's image, storage binding, configuration, and health. At `resume-ready` the recovered capture
+pause, provider holds, and expiry hold are in force. A receipt with newer surviving admissions reports the observed gap.
+Check the cutoff and gap before sending the separate first resume. Rerun activation with the same inputs after
+interruption. Keep both sets of evidence and the live witness directory while recovery is in progress.
+
+### Take over an archive-enabled instance
+
+Keep the sealed backup and its independent digest, and retain the authenticated lifecycle archive status's
+`verifiedCutoff` receipt as a separate owner-only JSON file. Record its SHA-256 independently. A newer receipt
+from the same writer generation can extend the sealed SQLite cutoff. An older matching receipt verifies archive
+history while the sealed backup provides the newer local cutoff. Keep the configured archive identity, TLS
+origin and authority reachable from the source, replacement and maintenance host.
+
+On the archive, provision a fresh enabled replication user with no groups or attached policies. Keep the
+archive administrator, former replication credential and replacement replication credential in separate owner-only
+files, each containing the access key and secret on two lines. Continue to use the installed scoped reader for
+receipt verification. Use the retirement and activation commands above with these additional options.
+
+| Command | Additional options |
+| --- | --- |
+| `silo-retire-primary` | `--archive-admin-credential-file "$ARCHIVE_ADMIN"` and `--former-replication-credential-file "$FORMER_REPLICA"` |
+| `silo-activate-recovery` | Both retirement options, plus `--replacement-replication-credential-file "$REPLACEMENT_REPLICA"`, `--archive-receipt-file "$ARCHIVE_RECEIPT"`, and `--archive-receipt-sha256 "$ARCHIVE_RECEIPT_SHA256"` |
+
+Retirement binds the actual former replication key to the sealed receipt and authorized daemon. It disables
+the native rule, verifies the archive rejects the retired user, and retains the retired writer's SQLite operation
+evidence alongside its counter floors and provider state. Keep the archived receipts and exact versions under
+archive-owner retention throughout the operation.
+
+The replacement starts the copied Silo volume with networking disabled to clear the saved rule. It verifies the
+archive receipt and journal chain against the sealed cutoff and retired commit evidence, intakes verified copies at
+their original stock Silo version IDs, and records exact locator remaps. A live witness on the independent archive
+must agree with the external backup witness before the new generation opens. The activation report preserves
+archive prefix uncertainty and the complete-publication frontier separately from the replacement writer's head.
+
+Only then does the installer attach the qualified bucket-scoped policy to the new user and enable one-way,
+non-delete replication. Activation checks the retained archive's exact version census and SHA-256 hashes,
+including the receipt objects, and verifies that the replacement's opening replicated under its exact version ID.
+Check `archiveReplicationVerified` and `archiveAuthority` in the `resume-ready` report. Run `silo-verify`
+and authorize `first-resume` separately. Expiry stays held for the operator's review of retained holds and gaps.
+
+### Recover after total primary loss
+
+Permanently fence the destroyed primary and its storage. On the independent archive, identify and disable
+the former native replication user. Keep the archive reachable and provision the fresh replication user
+described above. Use the original live backup witness directory. For the first generation, the installer
+can bind an unused witness directory and the live archive from the authenticated backup's exact initial opening.
+Subsequent generations require the existing records on both witnesses.
+
+Stage the sealed backup on empty replacement storage. Confirm the backup verification report shows
+`archiveTakeoverKeySealed`. Run `silo-activate-recovery` with the archive options
+in the table above and replace both retirement options with `--confirm-primary-loss "$ID"`. The installer
+checks that the sealed backup names the supplied former replication credential, reads back the independently
+disabled user, and verifies that the archive rejects it. Both live witnesses must agree before the installer
+opens the new writer. Missing archive reachability, a conflicting receipt, a different replication user, or a
+conflicting witness keeps admission fenced. Retry the same activation inputs after correcting the underlying problem.
+
+The replacement imports the verified suffix through the archive receipt, including exact object versions and
+publication identities. The report sets `primaryLossConfirmed` and reports admissions beyond the cutoff as
+unknown. Compare `archiveAuthority` with the retained receipt before the separate `first-resume`. Local-only
+backups and unavailable archives provide an offline inspection cutoff while the primary-loss stage stays fenced.
+
+### Recovery point, time and workspace for #1972
+
+| Scenario | Recoverable point | Time and temporary storage |
+| --- | --- | --- |
+| Local-only cold backup | The sealed admission/SQLite cutoff and exact Silo census. Any admission after the cutoff is a gap unless the original runtime/volume survives. | Capture pauses while work drains, SQLite snapshots and the stopped Silo volume are sealed, and services restart. Budget for the incoming backup, extracted instance and Silo data, SQLite snapshots, and a rebuilt index to coexist on the replacement. |
+| Archive-enabled backup | The later authenticated, verified prefix of the sealed backup and same-generation archive receipt. An unproved or unreplicated suffix remains a gap. | Allow additional verified-copy intake space and time for archive readback and replication catch-up. Keep the sealed backup, witness records and independently retained archive receipt until activation and readback finish. |
+| Disposable stock runtime replacement | Retained-volume repair reopened both fixture admissions. Empty-volume recovery reopened the sealed admission and reported a gap of one, about 1.62 s after the cutoff. | Measured 1.30 s cold backup pause, 1.40 s retained repair, and 1.24 s empty-volume restore/readback. The tar and staged databases occupied 1,396,224 logical bytes. |
+| Disposable archive rebuild | An older SQLite checkpoint at g1/1 extended to the verified archive receipt at g1/7. The suffix beyond it remained unknown. | Index rebuild and exact historical reopen took 192 ms. |
+| Disposable archive takeover with and without a surviving primary | The newer receipt extended the sealed SQLite checkpoint. Both drills verified a new generation opening and kept the existing archive versions intact. | About 18 s from empty-volume extraction through replication readback, including a deliberate archive outage and retry. Each cold volume tar was 81,920 logical bytes. |
+| Disposable #1059 interruption matrix | Seven process exits across staging, fsync/rename, SQLite, publication, acknowledgement, late update and retention deletion. The fixtures verified exact versions and reconciled acknowledged admissions, including replay and retention interactions. | Recovery took 411–546 ms and total measured pause took 423–642 ms. Peak sampled allocated storage was 3,313,664 bytes. Peak RSS was about 319 MiB for the interrupted worker and 1,019 MiB for the recovery test process. |
+
+Measurements are from the pinned Stock Silo integration fixtures on a Linux x86-64 development host with
+local ext4 and a disposable Docker daemon. The crash runs use one or two admissions and report test-process
+RSS with accumulated suite memory. They exclude image or catalog transfer, operator time and production-scale
+history. Measure the actual archive bandwidth, volume size and publication backlog before using these timings
+as an operational RTO.
 
 ## Stock image replacement on the retained data root
 
@@ -1140,11 +1301,17 @@ echo "Replaced: $(wc -l < "$W/after") object versions read back by version and S
 rm -rf -- "$W"
 ```
 
+If the replacement fails to start, keep CameraAgent stopped. Keep the original version census and the
+retained data root together. Once Docker proves the failed container has exited and the data root is exclusive,
+remove the failed container and start the previously verified pinned runtime on the retained volume. Compare
+every listed version and SHA-256 with the saved census, then run `silo-verify` after restarting CameraAgent.
+When the runtime/volume pair cannot be established, keep both processes stopped and use the sealed backup
+intake on empty staging storage.
+
 **Replica pairing.** The optional archive (#1969) runs a separately qualified Silo on another host over authenticated
 TLS. See [Provision one-way replication](#provision-one-way-replication) and
-[Archive retention and expiry](#archive-retention-and-expiry) for setup and custody operations. The
-[cutover §12 archive generation witness](../planning/cameraagent-silo-cutover.md#12-downstream-contract-slices)
-is deferred to [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
+[Archive retention and expiry](#archive-retention-and-expiry) for setup and custody operations.
+[Archive-enabled takeover](#take-over-an-archive-enabled-instance) describes the live generation witnesses.
 
 ## Qualification
 

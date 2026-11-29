@@ -14,6 +14,20 @@ namespace HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Storage;
 
 public sealed partial class SqliteSwpcStore
 {
+    internal async Task HoldAfterRecoveryAsync(Guid commandId, CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var state = await ReadAsync(now, cancellationToken).ConfigureAwait(false);
+        if (state.ProviderHalt is not null)
+            return;
+        var result = await ChangeHaltAsync(new SwpcHaltCommand(commandId, state.Revision, now,
+            new(null, new("space-weather.recovery-provider-authority-unknown", now)),
+            state.Products.ToImmutableDictionary(static item => item.Key, static item => item.Value.Checkpoint)),
+            cancellationToken).ConfigureAwait(false);
+        if (result.View.ProviderHalt is null)
+            throw new InvalidDataException("The space-weather provider could not be held during recovery.");
+    }
+
     public ValueTask<SwpcWriteResult> ChangeHaltAsync(SwpcHaltCommand request, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
