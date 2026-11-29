@@ -283,7 +283,6 @@ public sealed partial class LifecycleContractTests
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner,
             daemonArchitecture: daemonArchitecture);
         using var release = CandidateRelease(fixture, out var candidateImageId, platforms: [$"linux/{daemonArchitecture}"]);
-        fixture.Runner.CandidateRawIngressSchema = "13";
         var owner = QuarantinedOwner(fixture);
         fixture.Runner.ApplicationHealth = new(0, "503", string.Empty);
 

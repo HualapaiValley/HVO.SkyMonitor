@@ -24,7 +24,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("apply-closed", "", null, DisplayName = "a closed copy that no longer passes its integrity check")]
     public async Task UpgradeAsync_ACarryThatFailsOnTheStagedCopy_LeavesTheLiveStoreByteForByteTheSnapshot(string step, string sidecar, string? fault)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         fixture.Runner.OnComposeUp = image =>
@@ -73,7 +73,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_APureCopyThatFailsAfterAFailedCarry_LeavesTheRestorePendingAndResumeCompletesIt()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         fixture.Runner.OnComposeUp = image =>

@@ -575,7 +575,7 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
                      'aggregate = data.get("aggregate")',
                      'if not isinstance(files, dict) or not files:',
                      'sorted(retired_list) != pinned_retired',
-                     'if not all(item in files for item in retired):',
+                     'if any(source_relpath(path) in source_entries and path not in files for path in retired):',
                      'if not all(item in files for item in below_aggregate_escapes):',
                      'if not is_ratio(floor.get("line")) or not is_ratio(floor.get("branch")):',
                      'if path != local_only_allowlist or not isinstance(local_only_reason, str) or not local_only_reason.strip():',
@@ -1823,8 +1823,6 @@ exit "$FAKE_EXIT"
     baseline_blank_local_only_allowlisted["files"]["tools/HVO.SkyMonitor.Deployment.ReleaseTool/Program.cs"]["developmentV1LocalOnlyReason"] = "   "
     policy_unauthorized_retired = json.loads(real_coverage_policy)
     policy_unauthorized_retired["retiredSourcePaths"].append("HVO.SkyMonitor.Deployment.Cli/Missing.cs")
-    baseline_missing_pinned_retired = json.loads(real_coverage_baseline)
-    del baseline_missing_pinned_retired["files"]["HVO.SkyMonitor.AgentCore/ArtifactUploadManifest.cs"]
 
     # Delta3 Sol M1/M2/M3 probes: missing non-retired shared source file, removed required
     # ArtifactManifestV2.cs canonical floor, component-baseline parity violations, duplicate
@@ -1903,7 +1901,6 @@ exit "$FAKE_EXIT"
         ("null developmentV1LocalOnlyReason on allowlisted ReleaseTool fails closed", json.dumps(baseline_null_local_only_allowlisted), None, deploy_floor_invalid_reason),
         ("blank developmentV1LocalOnlyReason on allowlisted ReleaseTool fails closed", json.dumps(baseline_blank_local_only_allowlisted), None, deploy_floor_invalid_reason),
         ("unauthorized retiredSourcePaths addition in policy fails closed", json.dumps(baseline_with_missing_deploy_floor), json.dumps(policy_unauthorized_retired), deploy_floor_invalid_reason),
-        ("missing pinned retired floor in baseline fails closed", json.dumps(baseline_missing_pinned_retired), None, deploy_floor_invalid_reason),
         ("missing non-retired shared source path floor in baseline fails closed", json.dumps(baseline_missing_non_retired_shared), None, deploy_floor_invalid_reason),
         ("removed required ArtifactManifestV2.cs canonical floor fails closed", json.dumps(baseline_missing_artifact_manifest_v2), None, deploy_floor_invalid_reason),
         ("duplicate floor key in baseline.json fails closed", baseline_duplicate_floor_key, None, deploy_floor_invalid_reason),
@@ -2025,6 +2022,10 @@ exit "$FAKE_EXIT"
         (
             "git symlink (120000) non-retired shared source file fails closed",
             lambda: stage_blob("120000", "src/HVO.SkyMonitor.Astronomy/CameraGeometry.cs", "Projection.cs"),
+        ),
+        (
+            "reintroduced retired Deployment.Cli source file without its floor fails closed",
+            lambda: stage_blob("100644", "src/HVO.SkyMonitor.Deployment.Cli/DistributionCatalogAcquirer.cs", "// Fixture"),
         ),
         (
             "git symlink (120000) retired Deployment.Cli source file fails closed",

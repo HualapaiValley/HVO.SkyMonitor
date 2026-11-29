@@ -3,7 +3,6 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Catalog.Sqlite;
 using HVO.SkyMonitor.Deployment;
 using HVO.SkyMonitor.Deployment.Contracts;
-using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
@@ -67,7 +66,6 @@ public sealed partial class LifecycleContractTests
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner,
             daemonArchitecture: daemonArchitecture);
         using var release = CandidateRelease(fixture, out var candidateImageId, platforms: [$"linux/{daemonArchitecture}"]);
-        fixture.Runner.CandidateRawIngressSchema = "13";
 
         var result = await CameraAgentLifecycleManager.ExecuteAsync(
             fixture.Request(LifecycleOperationKind.Upgrade) with
@@ -361,7 +359,6 @@ public sealed partial class LifecycleContractTests
             InstanceLifecycleCondition.Installed,
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner);
         using var release = CandidateRelease(fixture, out var candidateImageId, notes: [("1.1.0", "Eleven."), ("1.2.0", "Twelve.")]);
-        fixture.Runner.CandidateRawIngressSchema = "13";
         await RecordInstalledReleaseAsync(fixture, "1.1.0");
         using var output = new StringWriter();
 
@@ -392,7 +389,6 @@ public sealed partial class LifecycleContractTests
         // A pulled image is inspected by the digest reference it was pulled by.
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             release.DigestReference, candidateImageId, fixture.Uid, fixture.Gid);
-        fixture.Runner.CandidateRawIngressSchema = "13";
         fixture.Runner.Registry = new FakeRegistry(release.RegistryContent);
 
         var result = await CameraAgentLifecycleManager.ExecuteAsync(
@@ -1231,7 +1227,6 @@ public sealed partial class LifecycleContractTests
             InstanceLifecycleCondition.Installed,
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner);
         using var release = CandidateRelease(fixture, out var candidateImageId);
-        fixture.Runner.CandidateRawIngressSchema = "13";
         var lifecycle = new FakeLifecycleClient { RejectNextResume = true };
         var request = fixture.Request(LifecycleOperationKind.Upgrade) with
         {
@@ -1270,7 +1265,6 @@ public sealed partial class LifecycleContractTests
             InstanceLifecycleCondition.Installed,
             HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile.LocalRunner);
         using var release = CandidateRelease(fixture, out var signedImageId);
-        fixture.Runner.CandidateRawIngressSchema = "13";
         var lifecycle = new FakeLifecycleClient();
         var evidencePath = Path.Combine(fixture.Paths.DeploymentStateRoot, "image-distribution.json");
 
@@ -2219,8 +2213,8 @@ public sealed partial class LifecycleContractTests
                 Component: "CameraAgent", ConfigurationContract: "cameraagent-install-v1",
                 CatalogContract: CameraAgentImageContract.CatalogContract,
                 ReplayRunnerContract: localRunner ? "local-replay-runner-v1" : null,
-                RawIngressSchema: recoveryState ? "13" : "12",
-                IdentityMigration: recoveryState ? "20261128144428_InitialIdentity" : null,
+                RawIngressSchema: BaselineStateFixture.RawIngressVersion,
+                IdentityMigration: BaselineStateFixture.IdentityMigration,
                 CatalogManifestVersion: recoveryState ? "2" : null);
             if (installedImage is not null) image = installedImage(image);
             var installationId = Guid.NewGuid();
@@ -2254,23 +2248,13 @@ public sealed partial class LifecycleContractTests
                 SafeFileSystem.WriteTextAtomic(Path.Combine(paths.ConfigRoot, "camera-module.json"), "{}");
                 foreach (var directory in ComposeDeployment.WritableStateDirectories(paths.StateRoot))
                     SafeFileSystem.CreateRuntimeDirectory(directory, uid, gid);
-                foreach (var databasePath in new[]
-                         {
-                             CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot),
-                             CameraAgentStateLayout.IdentityDatabasePath(paths.StateRoot)
-                         })
-                {
-                    SafeFileSystem.CreateOwnerDirectory(Path.GetDirectoryName(databasePath)!);
-                    await using var connection = new SqliteConnection($"Data Source={databasePath};Pooling=False");
-                    await connection.OpenAsync();
-                    using var command = connection.CreateCommand();
-                    if (databasePath == CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot))
-                        command.CommandText = "CREATE TABLE sentinel(value); PRAGMA user_version=13;";
-                    else
-                        command.CommandText = "CREATE TABLE __EFMigrationsHistory(MigrationId TEXT); INSERT INTO __EFMigrationsHistory VALUES('20261128144428_InitialIdentity');";
-                    await command.ExecuteNonQueryAsync();
-                    File.SetUnixFileMode(databasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
+                var raw = CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot);
+                BaselineStateFixture.CreateRawIngress(raw);
+                File.SetUnixFileMode(raw, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                var identity = CameraAgentStateLayout.IdentityDatabasePath(paths.StateRoot);
+                Execute(identity, "CREATE TABLE __EFMigrationsHistory(MigrationId TEXT);" +
+                    $"INSERT INTO __EFMigrationsHistory VALUES('{BaselineStateFixture.IdentityMigration}');");
+                File.SetUnixFileMode(identity, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
             var result = new InstallationResult(
                 DeploymentSchemaVersions.InstallationResult, InstallationOutcome.Installed, installationId, instanceId, applicationIdentity, "Test Camera",
@@ -2382,7 +2366,6 @@ public sealed partial class LifecycleContractTests
         public bool RetainOwnedOrphanAfterDown { get; set; }
         public bool OmitOwnershipLabel { get; set; }
         public bool RejectNextStop { get; set; }
-        public string CandidateRawIngressSchema { get; set; } = "12";
         /// <summary>Candidate image labels to set, or with a null value to remove, over the defaults below.</summary>
         public Dictionary<string, string?> CandidateLabels { get; } = new(StringComparer.Ordinal);
 
@@ -2397,7 +2380,7 @@ public sealed partial class LifecycleContractTests
                 [SiloInstallation.FirstBootContractLabel] = SiloInstallation.FirstBootContract,
                 ["io.hvo.skymonitor.minimum-compatible-revision"] = new string('7', 40),
                 ["io.hvo.skymonitor.identity-migration"] = "20261128144428_InitialIdentity",
-                ["io.hvo.skymonitor.raw-ingress-schema"] = isCandidate ? CandidateRawIngressSchema : "12",
+                ["io.hvo.skymonitor.raw-ingress-schema"] = BaselineStateFixture.RawIngressVersion,
                 ["io.hvo.skymonitor.catalog-manifest-version"] = "2",
                 ["org.opencontainers.image.revision"] = isCandidate ? new string('9', 40) : new string('8', 40),
                 ["io.hvo.skymonitor.component"] = "CameraAgent",

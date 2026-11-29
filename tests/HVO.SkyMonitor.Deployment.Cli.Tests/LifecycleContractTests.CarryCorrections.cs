@@ -13,9 +13,9 @@ public sealed partial class LifecycleContractTests
     [DataRow(true)]
     public async Task Review1460_ReasonContainingKeyIsTerminalSafe(bool json)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         const string key = "agent\u001b[31m\"";
         SaveDefinition(target, key, 1);
         ExecuteSql(target, "UPDATE automation_definition_revisions SET definition_json='{}';" +
@@ -53,7 +53,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeShortOfCheckpointSpace_IsRefusedBeforeMutation()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var identity = CameraAgentStateLayout.IdentityDatabasePath(fixture.Paths.StateRoot);
         ExecuteSql(identity,
             "CREATE TABLE __EFMigrationsHistory(MigrationId TEXT);" +

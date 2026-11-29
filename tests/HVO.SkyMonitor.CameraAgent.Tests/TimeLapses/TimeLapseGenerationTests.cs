@@ -243,50 +243,6 @@ public sealed class TimeLapseGenerationTests
         finally { Directory.Delete(root, true); }
     }
 
-    [TestMethod]
-    [TestCategory("Manual")]
-    public async Task ZeroNineStoredJobResumesAndProducesItsOriginalFrames()
-    {
-        if (!OperatingSystem.IsLinux() || !File.Exists("/usr/bin/ffmpeg")) Assert.Inconclusive("Requires qualified Linux FFmpeg.");
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-upgrade-native");
-        try
-        {
-            await SqliteTimeLapseStoreTests.RestoreZeroNineAsync(root);
-            using var provider = Provider(root);
-            var (_, captures) = await CaptureAsync(provider);
-            var store = provider.GetRequiredService<SqliteTimeLapseStore>();
-            using var lease = await store.AcquireWorkerAsync(CancellationToken.None);
-            var job = await store.ClaimAsync(CancellationToken.None);
-            Assert.IsNotNull(job);
-            var capability = await provider.GetRequiredService<HVO.SkyMonitor.Video.FFmpeg.FFmpegTimeLapseEncoder>()
-                .QualifyAsync(HVO.SkyMonitor.Video.FFmpeg.TimeLapseEncoderProfile.Software, CancellationToken.None);
-            Assert.IsTrue(capability.Available, capability.ReasonCode);
-            await provider.GetRequiredService<TimeLapseGenerator>().RunAsync(job, CancellationToken.None);
-            var day = await store.GetDayAsync(job.Window.ReportingPeriod.ReportDate, CancellationToken.None);
-            Assert.AreEqual(CameraAgentTimeLapseState.Produced, day.Jobs.Single().State);
-            var product = day.Products.Single();
-            Assert.AreEqual(job.Preset.IdentitySha256, product.PresetIdentitySha256);
-            CollectionAssert.AreEqual(captures.Select(capture => capture.Manifest.Descriptor.Artifact.ArtifactId).ToArray(),
-                product.Frames.Select(frame => frame.ArtifactId).ToArray());
-            using var file = await store.OpenVideoAsync(product.ProductId, CancellationToken.None);
-            Assert.IsNotNull(file);
-            Assert.IsGreaterThan(1000L, file.Length);
-            var plan = await store.GetPlanAsync(job.JobId, CancellationToken.None);
-            Assert.IsNotNull(plan);
-            var source = await provider.GetRequiredService<TimeLapseSourceReader>().RestoreAsync(plan.Sources[0], CancellationToken.None);
-            var size = TimeLapseFrameRenderer.Fit(source.Layout!.Width, source.Layout.Height, job.Preset.MaximumDimension);
-            var daytime = provider.GetRequiredService<TimeLapseSourceReader>().IsDaytime(job, source.ObservationStartedUtc!.Value);
-            var original = TimeLapseFrameRenderer.Render([source], job.Preset.Rig, job.Preset.Frames, daytime, size.Width, size.Height,
-                rendererVersion: TimeLapseFrameRenderer.LegacyVersion);
-            Assert.AreEqual(original.RenderingIdentitySha256, product.Frames[0].RenderingIdentitySha256);
-            Assert.AreNotEqual(TimeLapseFrameRenderer.Render([source], job.Preset.Rig, job.Preset.Frames, daytime, size.Width, size.Height)
-                .RenderingIdentitySha256, product.Frames[0].RenderingIdentitySha256);
-            Console.WriteLine(FormattableString.Invariant($"Upgrade fixture: {captures.Length} sources, {product.Frames.Count} frames, {file.Length} MP4 bytes, {product.Encoding.PayloadSha256}"));
-            await TimeLapseAccessTests.VerifyActualMediaAsync(store, product);
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
     private static ServiceProvider Provider(string root, bool missingEncoder = false, int? saturationGate = null, long publicationBudget = 32L * 1024 * 1024 * 1024,
         ObservingDayCalendar? calendar = null, int compression = 180, ObservatoryLocation? observatory = null)
     {

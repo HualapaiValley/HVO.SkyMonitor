@@ -15,7 +15,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 [TestCategory("Integration")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "The returned harness owns both disposable services.")]
-[SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "SQL comes only from a frozen repository fixture and a fixed table allowlist.")]
+[SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "SQL uses fixed statements and a fixed table allowlist.")]
 [SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "Focused integration tests.")]
 public sealed partial class DailySummaryIntegrationTests : IDisposable
 {
@@ -374,36 +374,28 @@ public sealed partial class DailySummaryIntegrationTests : IDisposable
     }
 
     [TestMethod]
-    public async Task SchemaTwoIsRefusedWithoutChangingItsReferences()
+    public async Task UnsupportedSchemaDoesNotModifyRetainedProductReferences()
     {
-        Directory.CreateDirectory(Path.Combine(_root, SqliteNightlyProductStore.DirectoryName));
+        _reader.Add(NightlyProductFixture.Frame(1, NightlyProductFixture.DayStartUtc.AddHours(16)));
+        using (var initial = Create())
+            await initial.Generator.RunAsync(NightlyProductFixture.Occurrence(NightlyProductKind.StarTrail), CancellationToken.None);
+
         var database = Path.Combine(_root, SqliteNightlyProductStore.DirectoryName, SqliteNightlyProductStore.FileName);
-        using (var connection = new SqliteConnection("Data Source=" + database))
+        using (var connection = new SqliteConnection($"Data Source={database};Pooling=False"))
         {
             await connection.OpenAsync();
             using var command = connection.CreateCommand();
-            command.CommandText = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "nightly-products-schema-v2.sql"));
+            command.CommandText = "PRAGMA journal_mode=DELETE; PRAGMA user_version=2;";
             await command.ExecuteNonQueryAsync();
-            command.CommandText = """
-                PRAGMA foreign_keys = OFF;
-                INSERT INTO nightly_product_sources VALUES (
-                    '00000000000000000000000000000001', 0, 'PreviewFrame', '00000000000000000000000000000002',
-                    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', NULL, 1);
-                """;
-            await command.ExecuteNonQueryAsync();
+            command.CommandText = "SELECT COUNT(*) FROM nightly_product_sources;";
+            Assert.IsGreaterThan(0L, (long)(await command.ExecuteScalarAsync())!);
         }
-        using (var harness = Create())
-            await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await harness.Store.GetDayAsync(
+        var before = await File.ReadAllBytesAsync(database);
+        using (var reopened = Create())
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await reopened.Store.GetDayAsync(
                 NightlyProductFixture.ObservingDate, CancellationToken.None));
-        using var verify = new SqliteConnection("Data Source=" + database);
-        await verify.OpenAsync();
-        using var check = verify.CreateCommand();
-        check.CommandText = "PRAGMA user_version;";
-        Assert.AreEqual(2L, await check.ExecuteScalarAsync());
-        check.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE '%_v3';";
-        Assert.AreEqual(0L, await check.ExecuteScalarAsync());
-        check.CommandText = "SELECT COUNT(*) FROM nightly_product_sources;";
-        Assert.AreEqual(1L, await check.ExecuteScalarAsync());
+
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(database));
     }
 
     [TestMethod]

@@ -10,14 +10,13 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 [DoNotParallelize]
 public sealed partial class UpgradePreflightTests
 {
-    private const string LegacyIdentityMigration = "20251125021552_CreateLocalIdentity";
-    private const string CurrentIdentityMigration = "20261128144428_InitialIdentity";
+    private const string CurrentIdentityMigration = BaselineStateFixture.IdentityMigration;
 
     private static readonly uint RuntimeUid = NativeLinux.getuid();
     private static readonly uint RuntimeGid = NativeLinux.getgid();
 
     private static readonly CameraAgentStateRequirements CurrentRequirements = new(
-        CameraAgentStateContract.Current, CurrentIdentityMigration, 13, 2);
+        CameraAgentStateContract.Current, CurrentIdentityMigration, RawIngressBaselineSchema.Version, 2);
 
     private static readonly string[] ExpectedTightenedModes = ["0500", "0600"];
 
@@ -28,12 +27,12 @@ public sealed partial class UpgradePreflightTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public void Render_ConvertibleStateWithOnlyLooseBindPermissionsDoesNotRecommendReset()
+    public void Render_BaselineStateWithOnlyLooseBindPermissionsDoesNotRecommendReset()
     {
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
         fixture.RelaxBindSourceMode(CameraAgentStateLayout.DataProtectionDirectoryName);
         var report = Evaluate(fixture);
@@ -52,7 +51,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         var report = Evaluate(fixture);
@@ -73,7 +72,7 @@ public sealed partial class UpgradePreflightTests
         // a lineage the preflight could not read, in the same consolidated report, never an exception.
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
         var path = CameraAgentStateLayout.IdentityDatabasePath(fixture.Paths.StateRoot);
         SafeFileSystem.CreateOwnerDirectory(Path.GetDirectoryName(path)!);
@@ -108,7 +107,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         var report = Evaluate(fixture, CurrentRequirements with { CatalogManifestVersion = 3 });
@@ -131,7 +130,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 3);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         var report = Evaluate(fixture, CurrentRequirements with { CatalogManifestVersion = 2 });
@@ -158,7 +157,7 @@ public sealed partial class UpgradePreflightTests
         Directory.CreateSymbolicLink(
             Path.Combine(paths.CatalogRoot, "current"), "versions/hyg-v4.4-openngc-v20260501-p5-s4-r1");
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         var report = CameraAgentStatePreflight.Evaluate(
@@ -185,7 +184,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         var report = Evaluate(fixture, CurrentRequirements with { CatalogManifestVersion = null });
@@ -216,55 +215,48 @@ public sealed partial class UpgradePreflightTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public void Evaluate_Schema12IsRejectedBeforeUpgradeAndExact13IsAccepted()
+    [DataRow(12)]
+    [DataRow(2)]
+    public void Evaluate_RefusesUnsupportedRawIngressVersionsAndAcceptsTheBaseline(int unsupportedVersion)
     {
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
         fixture.CreateBindSources();
-        fixture.WriteRawIngressDatabase(schemaVersion: 12);
-        var legacy = Evaluate(fixture);
-        Assert.IsFalse(legacy.Compatible);
-        var finding = legacy.Findings.Single(static value => value.Blocking);
+        fixture.WriteBaselineRawIngress();
+        fixture.SetRawIngressVersion(unsupportedVersion);
+        var incompatible = Evaluate(fixture);
+        Assert.IsFalse(incompatible.Compatible);
+        var finding = incompatible.Findings.Single(static value => value.Blocking);
         Assert.AreEqual("raw-ingress-schema", finding.Code);
-        Assert.AreEqual("12", finding.Observed);
-        Assert.AreEqual("13", finding.Expected);
-        Assert.AreEqual(12L, CameraAgentStatePreflight.ReadRawIngressVersion(
+        Assert.AreEqual(unsupportedVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), finding.Observed);
+        Assert.AreEqual(BaselineStateFixture.RawIngressVersion, finding.Expected);
+        StringAssert.Contains(finding.Remediation, "fresh install required", StringComparison.Ordinal);
+        Assert.AreEqual((long)unsupportedVersion, CameraAgentStatePreflight.ReadRawIngressVersion(
             CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot)));
-        var otherForward = Evaluate(fixture, CurrentRequirements with { RawIngressSchema = 14 });
-        Assert.IsFalse(otherForward.Compatible);
-        Assert.AreEqual("raw-ingress-schema", otherForward.Findings.Single(static finding => finding.Blocking).Code);
-        var oldImage = CurrentRequirements with { RawIngressSchema = 12 };
-        fixture.SetRawIngressVersion(13);
-        Assert.IsTrue(Evaluate(fixture).Compatible);
-        var rollback = Evaluate(fixture, oldImage);
-        Assert.IsFalse(rollback.Compatible);
-        Assert.AreEqual("raw-ingress-schema", rollback.Findings.Single(static finding => finding.Blocking).Code);
-        fixture.SetRawIngressVersion(11);
-        Assert.IsFalse(Evaluate(fixture).Compatible);
-    }
 
-    private static void AssertRawIngressRejected(CameraAgentStatePreflightReport report)
-    {
-        Assert.IsFalse(report.Compatible);
-        Assert.AreEqual("raw-ingress-schema", report.Findings.Single(static finding => finding.Blocking).Code);
+        fixture.SetRawIngressVersion(RawIngressBaselineSchema.Version);
+        Assert.IsTrue(Evaluate(fixture).Compatible);
     }
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public async Task EnsureCompatibleAsync_Schema12BlocksDeploymentWithoutChangingTheJournal()
+    public async Task EnsureCompatibleAsync_RecognizedVersionWithSchemaDriftBlocksDeploymentWithoutChangingTheJournal()
     {
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 12);
+        fixture.WriteBaselineRawIngress();
+        fixture.ChangeRawIngressSchema("CREATE TABLE unexpected_drift(value INTEGER);");
+        var journal = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot);
+        var before = await File.ReadAllBytesAsync(journal);
         fixture.CreateBindSources();
         var candidate = new ImageInstallationIdentity(
             "registry", $"cameraagent@sha256:{new string('b', 64)}",
             $"sha256:{new string('c', 64)}", "amd64", null,
             StateContract: CameraAgentStateContract.Current,
             IdentityMigration: CurrentIdentityMigration,
-            RawIngressSchema: "13",
+            RawIngressSchema: BaselineStateFixture.RawIngressVersion,
             CatalogManifestVersion: "2");
 
         var exception = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
@@ -274,8 +266,7 @@ public sealed partial class UpgradePreflightTests
                 persist: true, renderToStandardError: false, CancellationToken.None));
 
         StringAssert.Contains(exception.Message, "raw-ingress-schema", StringComparison.Ordinal);
-        Assert.AreEqual(12L, CameraAgentStatePreflight.ReadRawIngressVersion(
-            CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot)));
+        CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(journal));
     }
 
     [TestMethod]
@@ -285,7 +276,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteEmptyIdentityDatabase();
-        fixture.WriteRawIngressDatabase(schemaVersion: 0, createTable: false);
+        fixture.WriteEmptyRawIngress();
         fixture.CreateBindSources();
 
         var report = Evaluate(fixture);
@@ -303,13 +294,13 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteIdentityDatabase(CurrentIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
         var candidate = new ImageInstallationIdentity(
             "registry", $"cameraagent@sha256:{new string('b', 64)}", $"sha256:{new string('c', 64)}", "amd64", null,
             StateContract: CameraAgentStateContract.Current,
             IdentityMigration: CurrentIdentityMigration,
-            RawIngressSchema: "13",
+            RawIngressSchema: BaselineStateFixture.RawIngressVersion,
             CatalogManifestVersion: "2");
 
         var report = await CameraAgentStatePreflight.EnsureCompatibleAsync(
@@ -332,7 +323,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteUnmigratedIdentityDatabase(createIdentityTable: false);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         // The runtime materializes the file on its first connection and creates the history table only during
@@ -350,7 +341,7 @@ public sealed partial class UpgradePreflightTests
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 2);
         fixture.WriteUnmigratedIdentityDatabase(createIdentityTable: true);
-        fixture.WriteRawIngressDatabase(schemaVersion: 13);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
 
         var report = Evaluate(fixture);
@@ -437,7 +428,7 @@ public sealed partial class UpgradePreflightTests
         "registry", $"cameraagent@sha256:{new string('b', 64)}", $"sha256:{new string('c', 64)}", "amd64", null,
         StateContract: CameraAgentStateContract.Current,
         IdentityMigration: CurrentIdentityMigration,
-        RawIngressSchema: "12",
+        RawIngressSchema: BaselineStateFixture.RawIngressVersion,
         CatalogManifestVersion: "2");
 
     [TestMethod]
@@ -533,9 +524,9 @@ public sealed partial class UpgradePreflightTests
     public async Task ResetStateAsync_DeletesOnlyCameraAgentRuntimeStateAndPreservesDeploymentConfiguration()
     {
         using var fixture = new PreflightFixture();
-        fixture.WriteCatalogManifest(manifestVersion: 1);
-        fixture.WriteIdentityDatabase(LegacyIdentityMigration);
-        fixture.WriteRawIngressDatabase(schemaVersion: 11);
+        fixture.WriteCatalogManifest(manifestVersion: 2);
+        fixture.WriteIdentityDatabase(CurrentIdentityMigration);
+        fixture.WriteBaselineRawIngress();
         fixture.CreateBindSources();
         await fixture.WriteInstalledStateAsync(InstanceLifecycleCondition.Uninstalled);
         var secret = Path.Combine(fixture.Paths.ConfigRoot, "secrets", "LocalIdentity__DatabasePath");
@@ -589,7 +580,7 @@ public sealed partial class UpgradePreflightTests
     {
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 1);
-        fixture.WriteIdentityDatabase(LegacyIdentityMigration);
+        fixture.WriteIdentityDatabase(CurrentIdentityMigration);
         fixture.CreateBindSources();
         await fixture.WriteInstalledStateAsync(InstanceLifecycleCondition.Uninstalled);
         var settingsPath = CameraAgentStateLayout.OperatorSettingsPath(fixture.Paths.StateRoot);
@@ -618,7 +609,7 @@ public sealed partial class UpgradePreflightTests
     {
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 1);
-        fixture.WriteIdentityDatabase(LegacyIdentityMigration);
+        fixture.WriteIdentityDatabase(CurrentIdentityMigration);
         fixture.CreateBindSources();
         await fixture.WriteInstalledStateAsync(InstanceLifecycleCondition.Uninstalled);
         // An earlier reset stopped after deleting the Identity mount and before writing the settings back, so the
@@ -652,7 +643,7 @@ public sealed partial class UpgradePreflightTests
     {
         using var fixture = new PreflightFixture();
         fixture.WriteCatalogManifest(manifestVersion: 1);
-        fixture.WriteIdentityDatabase(LegacyIdentityMigration);
+        fixture.WriteIdentityDatabase(CurrentIdentityMigration);
         fixture.CreateBindSources();
         await fixture.WriteInstalledStateAsync(InstanceLifecycleCondition.Uninstalled);
         File.CreateSymbolicLink(
@@ -807,19 +798,15 @@ public sealed partial class UpgradePreflightTests
             command.ExecuteNonQuery();
         }
 
-        public void WriteRawIngressDatabase(int schemaVersion, bool createTable = true)
+        public void WriteBaselineRawIngress()
+            => BaselineStateFixture.CreateRawIngress(CameraAgentStateLayout.RawIngressDatabasePath(Paths.StateRoot));
+
+        public void WriteEmptyRawIngress()
         {
             var path = CameraAgentStateLayout.RawIngressDatabasePath(Paths.StateRoot);
             SafeFileSystem.CreateOwnerDirectory(Path.GetDirectoryName(path)!);
-            using var connection = new SqliteConnection($"Data Source={path}");
+            using var connection = new SqliteConnection($"Data Source={path};Pooling=False");
             connection.Open();
-            using var command = connection.CreateCommand();
-#pragma warning disable CA2100 // PRAGMA user_version cannot be parameterized; the value is a test constant.
-            command.CommandText =
-                (createTable ? "CREATE TABLE raw_capture (id INTEGER PRIMARY KEY);" : string.Empty) +
-                $"PRAGMA user_version = {schemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)};";
-#pragma warning restore CA2100
-            command.ExecuteNonQuery();
         }
 
         public void SetRawIngressVersion(int schemaVersion)

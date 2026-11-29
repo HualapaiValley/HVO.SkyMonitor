@@ -38,9 +38,9 @@ public sealed partial class LifecycleContractTests
     {
         ArgumentNullException.ThrowIfNull(diagnostic);
         ArgumentNullException.ThrowIfNull(expected);
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(target, "review-agent", 1);
         ExecuteSql(target, "UPDATE automation_definition_revisions SET definition_json='{}';" +
             "CREATE TRIGGER refuse_update BEFORE UPDATE ON automation_definitions BEGIN " +

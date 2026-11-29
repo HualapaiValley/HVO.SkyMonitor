@@ -13,10 +13,6 @@
       "line": 0.87,
       "branch": 0.69
     },
-    "HVO.SkyMonitor.Deployment.Cli/DistributionCatalogAcquirer.cs": {
-      "line": 0.74,
-      "branch": 0.54
-    },
     "HVO.SkyMonitor.Deployment.Cli/DockerClient.cs": {
       "line": 0.91,
       "branch": 0.66
@@ -24,10 +20,6 @@
     "HVO.SkyMonitor.Deployment.Contracts/InstallationContracts.cs": {
       "line": 0.94,
       "branch": 0.9
-    },
-    "HVO.SkyMonitor.Deployment.Distribution/DistributionVerifier.cs": {
-      "line": 0.85,
-      "branch": 0.58
     },
     "tools/HVO.SkyMonitor.Deployment.ReleaseTool/Program.cs": {
       "line": 0.59,

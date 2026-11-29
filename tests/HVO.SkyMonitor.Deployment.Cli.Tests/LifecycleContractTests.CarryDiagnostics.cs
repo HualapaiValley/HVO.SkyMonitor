@@ -18,7 +18,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("apply", true)]
     public async Task UpgradeAsync_WholeStoreCarryFailure_NamesEveryFloorAndEscapesKeys(string phase, bool json)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         const string key = "agent'\n\u001b[31m\\\"";
@@ -70,9 +70,9 @@ public sealed partial class LifecycleContractTests
     [DataRow(true)]
     public async Task PlanCarry_RefusedDefinitions_NameEachEscapedKey(bool json)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         StateCounterFloor[] floors =
         [
             new(AutomationStore, "automation-definition-version", "first\0", 2),
@@ -97,11 +97,11 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task PlanCarry_LargeTriggerJournal_IsBudgetedBeforeTrialAndLeavesRestoreSpace()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(target, "journal-budget", 1);
         ExecuteSql(target,
             "CREATE TABLE padding(value BLOB);" +

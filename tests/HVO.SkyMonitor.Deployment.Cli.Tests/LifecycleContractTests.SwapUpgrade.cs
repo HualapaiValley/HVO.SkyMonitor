@@ -15,7 +15,6 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 /// </summary>
 public sealed partial class LifecycleContractTests
 {
-    private const string RawSentinelTable = "sentinel";
     private const string CandidateMigrationTable = "candidate_migration";
     private static readonly string[] SnapshotEntries =
         ["00-cameraagent_identity.db", "01-raw-ingress.db", "02-environmental-observations.db", "manifest.json"];
@@ -76,7 +75,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_CheckpointsOnlySmallDatabasesBeforeTheCandidateStarts()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var before = ReadStoreFacts(fixture.Paths);
         var bulk = SeedBulk(fixture.Paths);
@@ -129,7 +128,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_PreLedgerCandidateFailureRestoresOriginalStateBeforeRestart()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var before = ReadStoreFacts(fixture.Paths);
         var bulk = SeedBulk(fixture.Paths);
@@ -171,7 +170,7 @@ public sealed partial class LifecycleContractTests
     [DataRow(true)]
     public async Task UpgradeAsync_FailedCandidate_RestoresTheSnapshotBeforeThePreviousImageStartsAndWarns(bool json)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var before = ReadStoreFacts(fixture.Paths);
         var bulk = SeedBulk(fixture.Paths);
@@ -234,7 +233,7 @@ public sealed partial class LifecycleContractTests
         // acknowledged, so the journal still holds the recovery. The original captures more before the operator
         // resumes the upgrade. --resume must not put the snapshot back over those captures: the restore was recorded
         // before the original started on the restored stores.
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         fixture.Runner.OnComposeUp = image =>
         {
@@ -284,7 +283,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_PowerLossAtEveryDurableStep_ResumeConvergesOnTheMigratedCandidate()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var before = ReadStoreFacts(fixture.Paths);
         var bulk = SeedBulk(fixture.Paths, filesPerTree: 3);
@@ -326,7 +325,7 @@ public sealed partial class LifecycleContractTests
         // A power loss after the candidate migrated the stores is resumed by restoring the snapshot. A second power
         // loss at any durable step of that restore (a stale sidecar removed, a store replaced, the directories synced,
         // the restore recorded) is resumed again, and the original still starts only on fully restored stores.
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var before = ReadStoreFacts(fixture.Paths);
         var violations = new List<string>();
@@ -379,10 +378,9 @@ public sealed partial class LifecycleContractTests
     /// <summary>What a power loss at one durable step leaves: the product root on disk and the container Docker restarts.</summary>
     private sealed record CrashImage(string Step, string Copy, string? ActiveImageId, bool Running);
 
-    private static async Task<LifecycleFixture> MigratingFixtureAsync()
+    private static async Task<LifecycleFixture> BaselineUpgradeFixtureAsync()
     {
         var fixture = await LifecycleFixture.CreateAsync(InstanceLifecycleCondition.Installed, installedImage: CurrentStateContract);
-        // One boundary label differs, so the candidate declares a migration without changing what the preflight reads.
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
         return fixture;
@@ -489,11 +487,8 @@ public sealed partial class LifecycleContractTests
             "INSERT INTO __EFMigrationsHistory VALUES('20261128144428_InitialIdentity', '10.0.0');" +
             "CREATE TABLE AspNetUsers(Id TEXT PRIMARY KEY, Email TEXT);" +
             "INSERT INTO AspNetUsers VALUES('1', 'owner@example.test'), ('2', 'operator@example.test');");
-        Execute(RawIngressPath(paths),
-            "PRAGMA journal_mode=WAL;" +
-            $"CREATE TABLE {RawSentinelTable}(id INTEGER PRIMARY KEY, value TEXT NOT NULL);" +
-            string.Concat(Enumerable.Range(1, 40).Select(static index => $"INSERT INTO {RawSentinelTable}(value) VALUES('capture-{index}');")) +
-            "PRAGMA user_version=12;");
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(paths));
+        Execute(RawIngressPath(paths), "PRAGMA journal_mode=WAL;" + ProbeRows("capture", 40));
         Execute(CameraAgentStateSnapshot.StorePath(paths.StateRoot, EnvironmentStore),
             "CREATE TABLE fixture_observations(id INTEGER PRIMARY KEY, observation TEXT NOT NULL);" +
             "INSERT INTO fixture_observations(observation) VALUES('a'), ('b'), ('c');");
@@ -524,8 +519,13 @@ public sealed partial class LifecycleContractTests
             File.Exists(path) && File.ReadAllBytes(path).AsSpan().StartsWith(CandidateSidecarMarker));
 
     private static void AddRawRows(InstallationPaths paths, int count)
-        => Execute(RawIngressPath(paths), string.Concat(Enumerable.Range(1, count)
-            .Select(static index => $"INSERT INTO {RawSentinelTable}(value) VALUES('later-{index}');")));
+        => Execute(RawIngressPath(paths), ProbeRows("later", count));
+
+    private static string ProbeRows(string prefix, int count) => string.Concat(Enumerable.Range(1, count).Select(index =>
+        FormattableString.Invariant($"""
+            INSERT INTO raw_ingress_reconciliation(evidence_key, source_relative_path, outcome, reason, operation_state, observed_unix_ms)
+            VALUES('{prefix}-{index}', 'fixture/{prefix}-{index}', 'cleaned', 'checkpoint-probe', 'completed', 0);
+            """)));
 
     private static void Execute(string database, string sql)
     {
@@ -559,8 +559,12 @@ public sealed partial class LifecycleContractTests
         }
         using (var rows = connection.CreateCommand())
         {
-            rows.CommandText = $"SELECT group_concat(value, ',') FROM (SELECT value FROM {RawSentinelTable} ORDER BY id);";
-            facts.Add($"{RawSentinelTable}={rows.ExecuteScalar()}");
+            rows.CommandText = """
+                SELECT group_concat(evidence_key, ',') FROM (
+                    SELECT evidence_key FROM raw_ingress_reconciliation ORDER BY reconciliation_id
+                );
+                """;
+            facts.Add($"reconciliation={rows.ExecuteScalar()}");
         }
         using (var tables = connection.CreateCommand())
         {
@@ -578,7 +582,7 @@ public sealed partial class LifecycleContractTests
     private sealed record BulkFile(ulong Inode, long Length, string Sha256);
 
     /// <summary>Frames, archived products and derived products in their bulk trees, as a retained instance holds them.</summary>
-    private static Dictionary<string, BulkFile> SeedBulk(InstallationPaths paths, int filesPerTree = 12)
+    private static Dictionary<string, BulkFile> SeedBulk(InstallationPaths paths, int filesPerTree = 16)
     {
         var files = new Dictionary<string, BulkFile>(StringComparer.Ordinal);
         foreach (var tree in new[] { "raw/frames/2026-10-16", "archive/2026/10/16", "raw/derived/2026-10-16" })

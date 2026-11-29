@@ -53,7 +53,6 @@
 
   <ItemGroup>
     <None Update="Fixtures/scripts/*.c" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="Fixtures/legacy-local-archive/**/*" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/retained-astrometry/*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/virtual-sky/installer-controlled-night.json" Link="Fixtures/installer-controlled-night.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../HVO.SkyMonitor.Processing.Tests/CaptureSatelliteFixture.cs" Link="Capture/Processing/CaptureSatelliteFixture.cs" />
@@ -66,15 +65,11 @@
     <None Include="../fixtures/orbital-prediction-v1/time/leap-seconds.list" Link="Fixtures/Nominal/leap-seconds.list" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/tracks/iss/track-03.json" Link="Fixtures/Nominal/iss/track-03.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/space-weather/swpc-v1/**/*" Link="Fixtures/space-weather/swpc-v1/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="../fixtures/time-lapse-v090/working-job.sql" Link="Fixtures/time-lapse-v090/working-job.sql" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/settings-hvo.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/optical-5s.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/time/*" Link="Fixtures/orbital-prediction-v1/time/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/snapshots/six-facts/*" Link="Fixtures/orbital-prediction-v1/virtual-camera/snapshots/six-facts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/snapshots/two-starlinks/*" Link="Fixtures/orbital-prediction-v1/virtual-camera/snapshots/two-starlinks/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="..\fixtures\state-compatibility\previous-release\*" Link="Fixtures\previous-release\%(Filename)%(Extension)">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
     <None Include="..\fixtures\virtual-sky\cloud-scenarios-v1.json" Link="Fixtures\cloud-scenarios-v1.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

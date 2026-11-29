@@ -15,7 +15,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_ARetriedRestoreSyncsADirectoryAnInterruptedAttemptCreatedBeforeRecordingCompletion()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var automation = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
         var automationDirectory = Path.GetDirectoryName(automation)!;
@@ -73,7 +73,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_FailedCandidateRecoveryAuthenticatesItsSnapshotBeforeStoppingTheCandidate()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var stopsAtCandidate = -1;
         fixture.Runner.OnComposeUp = image =>
@@ -102,7 +102,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_FailedCandidateThatLeftTheJournalUnreadable_StillRecoversAndSaysWhatItCouldNotRead()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         fixture.Runner.OnComposeUp = image =>
         {
@@ -121,7 +121,8 @@ public sealed partial class LifecycleContractTests
         // The original runs again on its restored journal.
         Assert.AreEqual(fixture.Manifest.Image.ImageId, fixture.Runner.ActiveImageId);
         Assert.IsTrue(fixture.Runner.Running);
-        Assert.IsTrue(TableExists(RawIngressPath(fixture.Paths), RawSentinelTable));
+        Assert.AreEqual(40, ReadCounter(fixture.Paths, "raw/journal/raw-ingress.db",
+            "SELECT COUNT(*) FROM raw_ingress_reconciliation WHERE reason = 'checkpoint-probe';"));
         StringAssert.Contains(error.ToString(), "could not read", StringComparison.Ordinal);
         StringAssert.Contains(error.ToString(), "raw/journal/raw-ingress.db", StringComparison.Ordinal);
     }
