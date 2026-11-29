@@ -235,41 +235,22 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
             reader, 6, 7, 8, TransientContractJson.MaximumCandidateBytes, cancellationToken).ConfigureAwait(false);
         var finalizationPayload = await ReadPayloadAsync(
             reader, 9, 10, 11, TransientCandidateDeliveryJson.MaximumFinalizationBytes, cancellationToken).ConfigureAwait(false);
-        var submissionPayload = await ReadPayloadAsync(
-            reader, 12, 13, 14, TransientCandidateDeliveryJson.MaximumSubmissionBytes, cancellationToken).ConfigureAwait(false);
-        var acknowledgementPayload = await ReadPayloadAsync(
-            reader, 15, 16, 17, TransientCandidateDeliveryJson.MaximumAcknowledgementBytes, cancellationToken).ConfigureAwait(false);
-
         var causalPayload = await ReadPayloadAsync(
-            reader, 18, 19, 20, MaximumExtractionBytes, cancellationToken).ConfigureAwait(false);
+            reader, 12, 13, 14, MaximumExtractionBytes, cancellationToken).ConfigureAwait(false);
         var centeredPayload = await ReadPayloadAsync(
-            reader, 21, 22, 23, MaximumExtractionBytes, cancellationToken).ConfigureAwait(false);
+            reader, 15, 16, 17, MaximumExtractionBytes, cancellationToken).ConfigureAwait(false);
         var assessmentPayload = await ReadPayloadAsync(
-            reader, 24, 25, 26, MaximumAssessmentBytes, cancellationToken).ConfigureAwait(false);
+            reader, 18, 19, 20, MaximumAssessmentBytes, cancellationToken).ConfigureAwait(false);
 
         var candidate = ParseCandidate(candidatePayload, candidateId, eventId);
         var finalization = ParseFinalization(finalizationPayload, candidateId, eventId);
-        var submission = ParseSubmission(submissionPayload, candidateId, eventId);
-        var acknowledgement = ParseAcknowledgement(acknowledgementPayload, candidateId, eventId);
-        var candidateStateNull = await reader.IsDBNullAsync(27, cancellationToken).ConfigureAwait(false);
+        var candidateStateNull = await reader.IsDBNullAsync(21, cancellationToken).ConfigureAwait(false);
         if (candidate is null && phase is not ("reserved" or "quarantined") ||
             (candidate is null) != candidateStateNull ||
             candidate is not null && !string.Equals(
-                candidate.State.ToString(), reader.GetString(27), StringComparison.Ordinal) ||
+                candidate.State.ToString(), reader.GetString(21), StringComparison.Ordinal) ||
             phase is "finalized" && finalization is null ||
-            phase is "handoff_pending" && submission is null ||
-            phase is "acknowledged" && (submission is null || acknowledgement is null) ||
-            finalization is not null && !string.Equals(finalization.Event.State.ToString(), eventState, StringComparison.Ordinal) ||
-            submission is not null && (candidatePayload is null ||
-                !string.Equals(
-                    ComputeSha256(TransientContractJson.Serialize(submission.Candidate)),
-                    candidatePayload.Identity,
-                    StringComparison.Ordinal)) ||
-            acknowledgement is not null && (submission is null ||
-                !string.Equals(
-                    acknowledgement.SubmissionIdentitySha256,
-                    submission.SubmissionIdentitySha256,
-                    StringComparison.Ordinal)))
+            finalization is not null && !string.Equals(finalization.Event.State.ToString(), eventState, StringComparison.Ordinal))
         {
             throw Corrupt();
         }
@@ -314,14 +295,10 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         }
         var hasCandidate = reader.GetBoolean(7);
         var hasFinalization = reader.GetBoolean(8);
-        var hasSubmission = reader.GetBoolean(9);
-        var hasAcknowledgement = reader.GetBoolean(10);
         if (!hasCandidate && phase is not ("reserved" or "quarantined") ||
             hasCandidate && await reader.IsDBNullAsync(6, cancellationToken).ConfigureAwait(false) ||
             !hasCandidate && !await reader.IsDBNullAsync(6, cancellationToken).ConfigureAwait(false) ||
-            phase == "finalized" && !hasFinalization ||
-            phase == "handoff_pending" && !hasSubmission ||
-            phase == "acknowledged" && (!hasSubmission || !hasAcknowledgement))
+            phase == "finalized" && !hasFinalization)
         {
             throw Corrupt();
         }
@@ -338,9 +315,9 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
             phase,
             created,
             updated,
+            StageState(reader.GetBoolean(9), phase),
+            StageState(reader.GetBoolean(10), phase),
             StageState(reader.GetBoolean(11), phase),
-            StageState(reader.GetBoolean(12), phase),
-            StageState(reader.GetBoolean(13), phase),
             StageState(hasFinalization, phase));
         return new SummaryRow(candidate, created, candidateId);
     }
@@ -403,47 +380,6 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
             string.Equals(receipt.ReceiptIdentitySha256, payload.Identity, StringComparison.Ordinal)
                 ? receipt
                 : throw Corrupt();
-    }
-
-    private static TransientCandidateSubmissionEnvelopeV1? ParseSubmission(
-        Payload? payload,
-        Guid candidateId,
-        Guid eventId)
-    {
-        if (payload is null)
-        {
-            return null;
-        }
-        var parsed = TransientCandidateDeliveryJson.ParseSubmission(payload.Bytes);
-        if (!parsed.Validation.IsValid || parsed.Value is not { } submission ||
-            submission.CandidateId != candidateId || submission.EventId != eventId ||
-            !string.Equals(submission.SubmissionIdentitySha256, payload.Identity, StringComparison.Ordinal))
-        {
-            throw Corrupt();
-        }
-        return submission;
-    }
-
-    private static TransientCandidateSubmissionAcknowledgementV1? ParseAcknowledgement(
-        Payload? payload,
-        Guid candidateId,
-        Guid eventId)
-    {
-        if (payload is null)
-        {
-            return null;
-        }
-        if (!string.Equals(ComputeSha256(payload.Bytes), payload.Identity, StringComparison.Ordinal))
-        {
-            throw Corrupt();
-        }
-        var parsed = TransientCandidateDeliveryJson.ParseAcknowledgement(payload.Bytes);
-        if (!parsed.Validation.IsValid || parsed.Value is not { } acknowledgement ||
-            acknowledgement.CandidateId != candidateId || acknowledgement.EventId != eventId)
-        {
-            throw Corrupt();
-        }
-        return acknowledgement;
     }
 
     private static TransientCandidateExtractionDescriptorV1? ParseExtraction(
@@ -597,7 +533,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
 
     private static string StageState(bool available, string phase) => available
         ? "Available"
-        : phase is "finalized" or "acknowledged" or "quarantined" ? "Absent" : "Pending";
+        : phase is "finalized" or "quarantined" ? "Absent" : "Pending";
 
     private static string ReadEventState(string value) => value switch
     {
@@ -614,8 +550,6 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         "reserved" => "reserved",
         "candidate_persisted" => "candidate_persisted",
         "finalized" => "finalized",
-        "handoff_pending" => "handoff_pending",
-        "acknowledged" => "acknowledged",
         "quarantined" => "quarantined",
         _ => throw Corrupt()
     };
@@ -765,8 +699,6 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
                    j.candidate_state,
                    j.candidate_payload IS NOT NULL,
                    j.finalization_payload IS NOT NULL,
-                   j.submission_payload IS NOT NULL,
-                   j.acknowledgement_payload IS NOT NULL,
                    {runtimeColumns}
             FROM transient_candidates j
             {runtimeJoin}
@@ -810,8 +742,6 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
                    j.created_unix_ms, j.updated_unix_ms,
                    j.candidate_payload_sha256, length(j.candidate_payload), j.candidate_payload,
                    j.finalization_receipt_identity_sha256, length(j.finalization_payload), j.finalization_payload,
-                   j.submission_identity_sha256, length(j.submission_payload), j.submission_payload,
-                   j.acknowledgement_payload_sha256, length(j.acknowledgement_payload), j.acknowledgement_payload,
                    {runtimeColumns}, j.candidate_state
             FROM transient_candidates j
             {runtimeJoin}

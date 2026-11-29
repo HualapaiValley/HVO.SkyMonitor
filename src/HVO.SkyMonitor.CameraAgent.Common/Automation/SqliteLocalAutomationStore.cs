@@ -301,7 +301,7 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
             cancellationToken).ConfigureAwait(false);
         if (schemaObjects != ExpectedSchemaObjectCount)
         {
-            throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted.");
+            throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted; fresh install required.");
         }
         var integrity = await ScalarStringAsync(
             connection, transaction, "PRAGMA integrity_check;", cancellationToken).ConfigureAwait(false);

@@ -139,7 +139,7 @@ public sealed class SqliteTransientCandidateJournalTests
             await fixture.CreateRuntimeStore().InitializeAsync(CancellationToken.None).ConfigureAwait(false))
             .ConfigureAwait(false);
 
-        StringAssert.Contains(exception.Message, "state-disposition", StringComparison.Ordinal);
+        StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
         AssertDatabaseFilesUnchanged(filesBefore, ReadDatabaseFiles(databasePath));
         using var verify = new SqliteConnection($"Data Source={databasePath};Mode=ReadOnly;Pooling=False");
         await verify.OpenAsync().ConfigureAwait(false);
@@ -179,7 +179,7 @@ public sealed class SqliteTransientCandidateJournalTests
             await fixture.CreateRuntimeStore().InitializeAsync(CancellationToken.None).ConfigureAwait(false))
             .ConfigureAwait(false);
 
-        StringAssert.Contains(exception.Message, "state-disposition", StringComparison.Ordinal);
+        StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
         AssertDatabaseFilesUnchanged(filesBefore, ReadDatabaseFiles(databasePath));
         using var verify = new SqliteConnection($"Data Source={databasePath};Mode=ReadOnly;Pooling=False");
         await verify.OpenAsync().ConfigureAwait(false);

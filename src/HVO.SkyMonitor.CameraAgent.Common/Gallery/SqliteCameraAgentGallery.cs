@@ -1001,14 +1001,15 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         return (sources, truncated);
     }
 
-    private static async Task<IReadOnlyList<CameraAgentProductPredecessor>> ReadProductPredecessorsAsync(
+    private async Task<IReadOnlyList<CameraAgentProductPredecessor>> ReadProductPredecessorsAsync(
         SqliteConnection connection,
         CameraAgentProduct product,
         CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
         command.CommandText = $"""
-            SELECT output.artifact_id, output.output_identity_sha256, output.committed_unix_ms, output.availability_state
+            SELECT output.artifact_id, output.output_identity_sha256, output.committed_unix_ms,
+                   output.availability_state, output.availability_reason
             FROM processing_outputs output
             WHERE output.capture_id = $capture_id AND output.node_id = $node_id
               AND output.output_identity_sha256 <> $identity
@@ -1021,16 +1022,27 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         command.Parameters.AddWithValue("$identity", product.OutputIdentitySha256);
         command.Parameters.AddWithValue("$limit", MaximumProductPredecessors);
         var predecessors = new List<CameraAgentProductPredecessor>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            predecessors.Add(new CameraAgentProductPredecessor(
-                Guid.ParseExact(reader.GetString(0), "N"),
-                reader.GetString(1),
-                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
-                reader.GetString(3)));
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                predecessors.Add(new CameraAgentProductPredecessor(
+                    Guid.ParseExact(reader.GetString(0), "N"),
+                    reader.GetString(1),
+                    DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
+                    reader.GetString(3))
+                {
+                    AvailabilityReason = await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false)
+                        ? null : reader.GetString(4)
+                });
+            }
         }
-        return predecessors;
+        if (_silo is null || predecessors.Count == 0) return predecessors;
+        var expired = await _silo.ReadPolicyExpiredArtifactsAsync(
+            predecessors.Select(static predecessor => predecessor.ArtifactId).ToArray(), cancellationToken).ConfigureAwait(false);
+        return predecessors.Select(predecessor => expired.Contains(predecessor.ArtifactId)
+            ? predecessor with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+            : predecessor).ToArray();
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "All appended SQL clauses are fixed statements selected by normalized filters; values remain parameterized.")]

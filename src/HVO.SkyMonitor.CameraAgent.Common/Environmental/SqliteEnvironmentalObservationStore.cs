@@ -1931,7 +1931,7 @@ public sealed class SqliteEnvironmentalObservationStore(
             actual.Keys.Any(name => !expectedDefinitions.ContainsKey(name)))
         {
             throw new InvalidDataException(
-                "Environmental observation schema is unsupported; archive the database and complete an explicit state-disposition procedure before starting this CameraAgent.");
+                "Environmental observation schema is unsupported; fresh install required.");
         }
         var integrity = await ExecuteScalarStringAsync(
             connection, "PRAGMA integrity_check;", transaction, cancellationToken).ConfigureAwait(false);

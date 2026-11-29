@@ -712,7 +712,7 @@ public sealed partial class RawCaptureIngressTests
             var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
                 ingress.InitializeAsync(CancellationToken.None).AsTask()).ConfigureAwait(false);
 
-            StringAssert.Contains(exception.Message, "state-disposition", StringComparison.Ordinal);
+            StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
             AssertDatabaseFilesUnchanged(filesBefore, ReadDatabaseFiles(databasePath));
         }
         finally

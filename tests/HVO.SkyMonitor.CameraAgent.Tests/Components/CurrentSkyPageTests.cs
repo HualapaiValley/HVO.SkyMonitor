@@ -37,6 +37,26 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
+    [DataRow("ProcessingFailed", "Processing could not create a displayable image")]
+    [DataRow("ArtifactUnavailable", "Preview unavailable")]
+    public void ArchiveCardPrioritizesUnexpectedFailuresOverPolicyExpiry(string reason, string title)
+    {
+        using var context = new BunitContext();
+        Configure(context);
+        CameraAgentPresentationSlot[] stages =
+        [
+            new(CameraAgentPresentationStage.Raw, "Raw", CameraAgentPresentationSlotAvailability.Unavailable, "PolicyExpired"),
+            new(CameraAgentPresentationStage.Annotated, "Annotated", CameraAgentPresentationSlotAvailability.Unavailable, reason)
+        ];
+        var card = context.Render<ArchiveCard>(parameters => parameters
+            .Add(component => component.Capture, OperatorUiTestData.Capture())
+            .Add(component => component.Presentation, new CameraAgentCapturePresentation(null, stages))
+            .Add(component => component.DetailUrl, new Uri("/gallery/capture", UriKind.Relative)));
+
+        StringAssert.Contains(card.Find(".capture-image-placeholder").TextContent, title, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public void ConstellationSettingsLinkTargetsTheActiveGraphOverlaySection()
     {
         using var context = new BunitContext();

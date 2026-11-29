@@ -27,7 +27,21 @@ public sealed partial class CameraAgentStateCountersAuditTests
     {
         using var harness = CameraAgentStateStoreHarness.Create();
         await harness.InitializeStoresAsync().ConfigureAwait(false);
-        var columns = CounterLikeColumns(harness);
+        var columns = CounterLikeColumns(harness, out var auditedTables);
+        string[] newerTables =
+        [
+            "automation_script_stops", "environmental_location_held_polls", "silo_raw_admissions", "AspNetUserPasskeys",
+            "centered_acquisition_owners", "centered_exposure_runs", "centered_exposure_attempts",
+            "centered_exposure_products", "centered_exposure_holds",
+            "processing_centered_registration_input_failures", "processing_centered_windows",
+            "processing_centered_attempt_calendar", "processing_centered_product_clock", "processing_centered_window_holds",
+            "processing_centered_output_availability", "processing_centered_view_window_work",
+            "processing_centered_view_cursors", "processing_centered_view_retry", "processing_centered_view_trail_work",
+            "processing_centered_view_bases", "processing_centered_view_changes", "processing_centered_view_revisions",
+            "processing_centered_view_members", "processing_centered_view_intervals", "processing_centered_view_selections"
+        ];
+        Assert.IsEmpty(newerTables.Where(table => !auditedTables.Contains(table)).ToArray(),
+            "The audit must inspect newer runtime tables, including those without counter-like columns.");
         Assert.IsGreaterThan(50, columns.Count, "The DDL scan found too few counter-like columns to be reading the stores.");
         var unclassified = new List<string>();
         var both = new List<string>();
@@ -52,7 +66,7 @@ public sealed partial class CameraAgentStateCountersAuditTests
     {
         using var harness = CameraAgentStateStoreHarness.Create();
         await harness.InitializeStoresAsync().ConfigureAwait(false);
-        var columns = CounterLikeColumns(harness);
+        var columns = CounterLikeColumns(harness, out _);
         var stale = CameraAgentStateCounters.Local.Keys
             .Where(key => !columns.Any(column => $"{column.Table}.{column.Column}" == key))
             .ToList();
@@ -87,8 +101,9 @@ public sealed partial class CameraAgentStateCountersAuditTests
     }
 
     private static List<(string Location, string Table, string Column, bool AutoIncrement)> CounterLikeColumns(
-        CameraAgentStateStoreHarness harness)
+        CameraAgentStateStoreHarness harness, out HashSet<string> auditedTables)
     {
+        auditedTables = new HashSet<string>(StringComparer.Ordinal);
         var columns = new List<(string, string, string, bool)>();
         foreach (var location in CameraAgentStateLayout.SqliteStores)
         {
@@ -99,6 +114,7 @@ public sealed partial class CameraAgentStateCountersAuditTests
             while (tables.Read())
             {
                 var table = tables.GetString(0);
+                auditedTables.Add(table);
                 var sql = tables.GetString(1);
                 var tableBody = sql[(sql.IndexOf('(', StringComparison.Ordinal) + 1)..sql.LastIndexOf(')')];
                 foreach (var definition in SplitTopLevel(tableBody))

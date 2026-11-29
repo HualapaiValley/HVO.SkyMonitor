@@ -246,7 +246,7 @@ public sealed class LocalAutomationRunnerServiceTests : IDisposable
         {
             await Task.Yield();
             Initialized = true;
-            throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted.");
+            throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted; fresh install required.");
         }
 
         public ValueTask<LocalAutomationOperatorState> GetStateAsync(CancellationToken cancellationToken)

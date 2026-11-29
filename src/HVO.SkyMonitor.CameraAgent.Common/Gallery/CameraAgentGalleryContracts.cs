@@ -387,7 +387,10 @@ public sealed record CameraAgentProductPredecessor(
     Guid ArtifactId,
     string OutputIdentitySha256,
     DateTimeOffset CommittedUtc,
-    string Availability);
+    string Availability)
+{
+    public string? AvailabilityReason { get; init; }
+}
 
 public sealed record CameraAgentProductDetail(
     CameraAgentProduct Product,

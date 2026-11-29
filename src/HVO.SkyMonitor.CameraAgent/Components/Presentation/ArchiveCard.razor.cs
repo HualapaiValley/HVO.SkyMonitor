@@ -254,13 +254,15 @@ public sealed partial class ArchiveCard : SiteTimeComponent
         get
         {
             var reasons = Presentation.Stages.Select(static slot => slot.Reason).ToArray();
-            if (reasons.Contains("PolicyExpired", StringComparer.Ordinal))
-            {
-                return "Preview expired by storage policy";
-            }
             if (reasons.Contains("ProcessingFailed", StringComparer.Ordinal))
             {
                 return "Processing could not create a displayable image";
+            }
+            if (reasons.Contains("PolicyExpired", StringComparer.Ordinal))
+            {
+                return reasons.Contains("ArtifactUnavailable", StringComparer.Ordinal)
+                    ? "Preview unavailable"
+                    : "Preview expired by storage policy";
             }
             if (reasons.Contains("ProcessingSkipped", StringComparer.Ordinal))
             {

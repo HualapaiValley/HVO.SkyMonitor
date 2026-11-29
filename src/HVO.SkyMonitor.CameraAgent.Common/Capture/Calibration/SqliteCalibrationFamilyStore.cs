@@ -535,7 +535,7 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
         if (expected.Count != actual.Count ||
             expected.Any(pair => !actual.TryGetValue(pair.Key, out var sql) || !string.Equals(sql, pair.Value, StringComparison.Ordinal)))
         {
-            throw new InvalidDataException("The calibration-family schema differs from its canonical version.");
+            throw new InvalidDataException("The calibration-family schema differs from its canonical version; fresh install required.");
         }
         if (!Equals(Scalar(connection, transaction, "PRAGMA integrity_check;"), "ok") ||
             Convert.ToInt64(Scalar(connection, transaction, "SELECT count(*) FROM pragma_foreign_key_check;"), CultureInfo.InvariantCulture) != 0)
