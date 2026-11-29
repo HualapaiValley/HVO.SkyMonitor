@@ -111,7 +111,7 @@ internal static class CommandLine
             ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
                 "--retirement-directory", "--retirement-sha256", "--witness-directory", "--archive-admin-credential-file",
                 "--former-replication-credential-file", "--replacement-replication-credential-file", "--archive-receipt-file",
-                "--archive-receipt-sha256"], ["--json"]),
+                "--archive-receipt-sha256", "--confirm-primary-loss"], ["--json"]),
         new(["cameraagent", "reset-state"], null,
             "Delete an uninstalled instance's local runtime state, keeping its configuration.",
             StateResetValueOptions, StateResetFlags),
@@ -210,6 +210,7 @@ internal static class CommandLine
         ["--witness-directory"] = ("<path>", "The instance's live writer witness directory on independent storage."),
         ["--retirement-directory"] = ("<path>", "The owner-only retirement evidence produced by the previous writer's installer."),
         ["--retirement-sha256"] = ("<sha256>", "The retirement digest retained independently when the former primary was fenced."),
+        ["--confirm-primary-loss"] = ("<instance-id>", "Confirm the former primary and its storage are permanently lost. Requires live archive fencing and witnesses in place of retirement evidence."),
         ["--archive-admin-credential-file"] = ("<path>", "Owner-only archive administrator credential file for fencing and generation witnesses."),
         ["--former-replication-credential-file"] = ("<path>", "Owner-only credential file for the retired source's native replication user."),
         ["--replacement-replication-credential-file"] = ("<path>", "Owner-only credential file for the fresh replacement replication user."),
@@ -477,7 +478,7 @@ internal static class CommandLine
                 SiloCommandKind.ActivateRecovery => ["--instance-id", "--product-root", "--backup", "--receipt-sha256", "--target-daemon-id",
                     "--retirement-directory", "--retirement-sha256", "--witness-directory", "--archive-admin-credential-file",
                     "--former-replication-credential-file", "--replacement-replication-credential-file", "--archive-receipt-file",
-                    "--archive-receipt-sha256"],
+                    "--archive-receipt-sha256", "--confirm-primary-loss"],
                 _ => ["--instance-id", "--product-root"]
             });
             var silo = new SiloCommandRequest(
@@ -493,6 +494,7 @@ internal static class CommandLine
                 TargetDaemonId = Get(values, "--target-daemon-id"),
                 RetirementDirectory = Get(values, "--retirement-directory"),
                 RetirementSha256 = Get(values, "--retirement-sha256"),
+                ConfirmPrimaryLoss = ParseGuid(Get(values, "--confirm-primary-loss"), "--confirm-primary-loss"),
                 WitnessDirectory = Get(values, "--witness-directory"),
                 ArchiveAdminCredentialFile = Get(values, "--archive-admin-credential-file"),
                 FormerReplicationCredentialFile = Get(values, "--former-replication-credential-file"),

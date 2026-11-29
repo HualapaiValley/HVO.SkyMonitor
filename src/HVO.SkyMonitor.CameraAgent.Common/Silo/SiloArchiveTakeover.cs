@@ -10,7 +10,6 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 internal sealed class SiloArchiveTakeover : IDisposable
 {
     internal const string Mount = "/run/hvo-silo-takeover";
-    private const string PreviewName = "archive-recovery-preview.json";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private readonly SiloArchiveStore _archive;
@@ -18,29 +17,34 @@ internal sealed class SiloArchiveTakeover : IDisposable
     private readonly SiloReplicaIntake _intake;
     private readonly SiloCommittedSegment _cutoff;
     private readonly CameraAgentSiloArchiveReceipt _receipt;
+    private readonly PhysicalRoot _input;
 
     private SiloArchiveTakeover(SiloArchiveStore archive, SiloArchiveStore authority, SiloReplicaIntake intake,
-        SiloCommittedSegment cutoff, CameraAgentSiloArchiveReceipt receipt)
+        SiloCommittedSegment cutoff, CameraAgentSiloArchiveReceipt receipt, PhysicalRoot input, string? lostSourceDaemonId)
     {
         _archive = archive;
         _authority = authority;
         _intake = intake;
         _cutoff = cutoff;
         _receipt = receipt;
+        _input = input;
+        LostSourceDaemonId = lostSourceDaemonId;
     }
 
     private sealed record IntakeRequest(long Generation, long Sequence, string HeadSha256, string HeadVersionId,
-        CameraAgentSiloArchiveReceipt Receipt);
+        CameraAgentSiloArchiveReceipt Receipt, string? LostSourceDaemonId = null);
+
+    internal string? LostSourceDaemonId { get; }
 
     internal sealed record Promotion(JsonElement Authority, IReadOnlyList<SiloRemapRecord> Remaps);
 
     internal SiloArchiveGenerationLedger Ledger(Guid id, TimeProvider clock) => new(_authority.Objects, id, clock);
 
     internal static async ValueTask<SiloArchiveTakeover?> OpenAsync(IConfiguration configuration, SiloInstalledSettings settings,
-        TimeProvider clock, CancellationToken cancellationToken)
+        TimeProvider clock, string mount, CancellationToken cancellationToken)
     {
-        if (!Directory.Exists(Mount)) return null;
-        var root = PhysicalRoot.Open(Mount);
+        if (!Directory.Exists(mount)) return null;
+        var root = PhysicalRoot.Open(mount);
         var input = JsonSerializer.Deserialize<IntakeRequest>(
             await SiloGenerationWitnesses.ReadFileAsync(root, "input.json", cancellationToken).ConfigureAwait(false), Json)
             ?? throw new InvalidDataException("The archive takeover request is missing.");
@@ -65,7 +69,7 @@ internal sealed class SiloArchiveTakeover : IDisposable
                 var access = await File.ReadAllTextAsync(root.Resolve("root-user"), cancellationToken).ConfigureAwait(false);
                 var secret = await File.ReadAllTextAsync(root.Resolve("root-password"), cancellationToken).ConfigureAwait(false);
                 return new(archive, authority, new SiloReplicaIntake(settings.Endpoint, access.Trim(), secret.Trim()),
-                    new(new(input.Generation, input.Sequence), input.HeadSha256, input.HeadVersionId), input.Receipt);
+                    new(new(input.Generation, input.Sequence), input.HeadSha256, input.HeadVersionId), input.Receipt, root, input.LostSourceDaemonId);
             }
             catch
             {
@@ -108,7 +112,8 @@ internal sealed class SiloArchiveTakeover : IDisposable
         var writer = await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false);
         var checkpoint = writer with { Head = _cutoff.Position, HeadSha256 = _cutoff.Sha256 };
         var certificate = checkpoint with { Head = through, HeadSha256 = exactReceipt.Sha256 };
-        var preview = root.Root.Resolve(PreviewName);
+        var previewName = $"archive-recovery-{_cutoff.Sha256}-{exactReceipt.Sha256}.json";
+        var preview = root.Root.Resolve(previewName);
         var stores = new SiloStoreSet(local, _archive.Objects);
         if (through <= _cutoff.Position)
         {
@@ -133,15 +138,19 @@ internal sealed class SiloArchiveTakeover : IDisposable
         if (end.Reason != SiloPrefixEnd.Tail || end.Last != through || end.LastSha256 != exactReceipt.Sha256 ||
             suffix.Count == 0 || suffix[^1].VersionId != exactReceipt.VersionId)
             throw new InvalidDataException("The archive does not extend the sealed cutoff through the authenticated exact receipt.");
-        var intakeRoot = PhysicalRoot.Open(Mount);
-        using var retired = new SqliteConnection(new SqliteConnectionStringBuilder
+        using var retired = LostSourceDaemonId is not null ? null : new SqliteConnection(new SqliteConnectionStringBuilder
         {
-            DataSource = intakeRoot.Resolve("retired.db"),
+            DataSource = _input.Resolve("retired.db"),
             Mode = SqliteOpenMode.ReadOnly,
             Pooling = false
         }.ToString());
-        await retired.OpenAsync(cancellationToken).ConfigureAwait(false);
-        var operations = await ReadFormerOperationsAsync(retired, through, cancellationToken).ConfigureAwait(false);
+        List<SiloCommittedOperation>? operations = null;
+        if (retired is not null)
+        {
+            await retired.OpenAsync(cancellationToken).ConfigureAwait(false);
+            operations = await ReadFormerOperationsAsync(retired, through, cancellationToken).ConfigureAwait(false);
+        }
+        var manifests = new Dictionary<(string GroupId, string RevisionId), SiloGroupManifest>();
 
         if (head.Position == _cutoff.Position && !File.Exists(preview))
         {
@@ -161,8 +170,19 @@ internal sealed class SiloArchiveTakeover : IDisposable
             await RestoreAsync(locator, bytes.LongLength, segment.Sha256).ConfigureAwait(false);
             foreach (var publication in entry.Segment.Records.OfType<SiloPublishRecord>())
             {
-                await RestoreNamedAsync(publication.Manifest.Locator, publication.Manifest.Length, publication.Manifest.Sha256)
-                    .ConfigureAwait(false);
+                var manifest = publication.Manifest;
+                if (retired is null)
+                {
+                    var replica = _archive.ReplicaOf(manifest.Locator);
+                    var manifestBytes = await SiloVerifier.ReadExactMetadataAsync(_archive.Objects, replica, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (manifestBytes is null || manifestBytes.LongLength != manifest.Length ||
+                        SiloHash.Sha256(manifestBytes) != manifest.Sha256)
+                        throw new InvalidDataException("An archived publication has no exact manifest for recovering its staged identity.");
+                    var verified = SiloArchiveVerification.ReadManifest(manifestBytes, entry.Segment, publication);
+                    manifests.Add((publication.GroupId, publication.RevisionId), verified);
+                }
+                await RestoreNamedAsync(manifest.Locator, manifest.Length, manifest.Sha256).ConfigureAwait(false);
                 foreach (var member in publication.Members)
                     await RestoreNamedAsync(member.Locator, member.Length, member.Sha256).ConfigureAwait(false);
             }
@@ -183,13 +203,13 @@ internal sealed class SiloArchiveTakeover : IDisposable
             }
         }
 
-        await state.AdoptArchivePrefixAsync(_cutoff, suffix, retired, operations, cancellationToken).ConfigureAwait(false);
+        await state.AdoptArchivePrefixAsync(_cutoff, suffix, retired, operations, manifests, cancellationToken).ConfigureAwait(false);
         return new(archiveAuthority, remaps.Values.ToArray());
 
         async ValueTask SavePreviewAsync(SiloAuthorityReport authority)
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(authority, Json);
-            await AtomicPublisher.PublishAsync(root.Root, PreviewName, PublishMode.CreateNew,
+            await AtomicPublisher.PublishAsync(root.Root, previewName, PublishMode.CreateNew,
                 (stream, token) => stream.WriteAsync(bytes, token).AsTask(), cancellationToken).ConfigureAwait(false);
         }
 

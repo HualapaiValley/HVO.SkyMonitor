@@ -130,6 +130,8 @@ internal sealed record SiloCommandRequest(
 
     public string? RetirementSha256 { get; init; }
 
+    public Guid? ConfirmPrimaryLoss { get; init; }
+
     public string? WitnessDirectory { get; init; }
 
     public string? ArchiveAdminCredentialFile { get; init; }
@@ -159,7 +161,11 @@ internal sealed record SiloCommandRequest(
             (WitnessDirectory is null || !Path.IsPathFullyQualified(WitnessDirectory) ||
              WitnessDirectory.Any(static c => c is ':' or ',' || char.IsControl(c))))
             throw new InstallUsageException("Silo takeover requires an absolute --witness-directory path.");
-        if (Kind == SiloCommandKind.ActivateRecovery &&
+        if (ConfirmPrimaryLoss is { } confirmation &&
+            (Kind != SiloCommandKind.ActivateRecovery || confirmation == Guid.Empty || confirmation != InstanceId ||
+             RetirementDirectory is not null || RetirementSha256 is not null || ArchiveAdminCredentialFile is null))
+            throw new InstallUsageException("Total primary loss requires the exact instance ID, archive proof and no retirement inputs.");
+        if (Kind == SiloCommandKind.ActivateRecovery && ConfirmPrimaryLoss is null &&
             (!SiloBackupPoint.Digest(RetirementSha256) || RetirementDirectory is null || !Path.IsPathFullyQualified(RetirementDirectory)))
             throw new InstallUsageException("Activation requires --retirement-sha256 and an absolute --retirement-directory path.");
         if ((ArchiveAdminCredentialFile is null) != (FormerReplicationCredentialFile is null) ||

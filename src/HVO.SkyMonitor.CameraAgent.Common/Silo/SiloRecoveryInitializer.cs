@@ -12,7 +12,13 @@ public static class SiloRecoveryInitializer
     public const string WitnessMount = "/run/hvo-silo-witness";
 
     public static async Task<object> OpenAsync(CameraAgentHostOptions options, IConfiguration configuration,
-        Guid operationId, string target, int predecessor, CancellationToken cancellationToken)
+        Guid operationId, string target, int predecessor, DateTimeOffset activationUtc, CancellationToken cancellationToken) =>
+        await OpenAsync(options, configuration, operationId, target, predecessor, activationUtc, WitnessMount,
+            SiloArchiveTakeover.Mount, cancellationToken).ConfigureAwait(false);
+
+    internal static async Task<object> OpenAsync(CameraAgentHostOptions options, IConfiguration configuration,
+        Guid operationId, string target, int predecessor, DateTimeOffset activationUtc, string witnessMount, string archiveMount,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -23,17 +29,21 @@ public static class SiloRecoveryInitializer
         using var installed = new SiloInstalledStore(settings);
         var state = new SiloPublicationState(root.PublicationDatabasePath, binding, clock);
         using var writer = new SiloJournalWriter(state, root.Spool, installed.Store, binding, clock);
-        var witnessRoot = PhysicalRoot.Open(WitnessMount);
+        var witnessRoot = PhysicalRoot.Open(witnessMount);
         var instanceId = Guid.Parse(binding.InstanceId);
         var backupLedger = new SiloBackupGenerationLedger("backup-target", witnessRoot);
-        using var archive = await SiloArchiveTakeover.OpenAsync(configuration, settings, clock, cancellationToken).ConfigureAwait(false);
-        if (archive is not null)
-            await archive.BindGenesisAsync(instanceId, witnessRoot, clock, cancellationToken).ConfigureAwait(false);
+        using var archive = await SiloArchiveTakeover.OpenAsync(configuration, settings, clock, archiveMount, cancellationToken).ConfigureAwait(false);
         var set = new SiloGenerationWitnesses(binding, instanceId,
             archive is null ? [backupLedger] : [backupLedger, archive.Ledger(instanceId, clock)]);
+        var genesis = await state.ReadCommittedSegmentAsync(new(1, 1), cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidDataException("The sealed writer has no initial journal opening.");
+        if (archive?.LostSourceDaemonId is { } source)
+            await set.BindLossGenesisAsync(predecessor, source, genesis.Sha256, cancellationToken).ConfigureAwait(false);
+        else if (archive is not null)
+            await archive.BindGenesisAsync(instanceId, witnessRoot, clock, cancellationToken).ConfigureAwait(false);
         var observed = await set.ReadAsync(cancellationToken).ConfigureAwait(false);
-        var genesis = await state.ReadCommittedSegmentAsync(new(1, 1), cancellationToken).ConfigureAwait(false);
-        if (genesis is null || !observed.Complete.Any(record => record.Generation == 1 && record.OpeningSha256 == genesis.Sha256))
+        SiloGenerationWitnesses.RequireActivationWitnesses(observed, predecessor, operationId, target);
+        if (!observed.Complete.Any(record => record.Generation == 1 && record.OpeningSha256 == genesis.Sha256))
             throw new InvalidDataException("The recovery witness ledger has no proved initial binding.");
         var head = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
         var promotion = archive is null ? null :
@@ -64,13 +74,13 @@ public static class SiloRecoveryInitializer
                 new(installed.Store, Writer: oldWriter, RequireVerifiedPrefix: true), cancellationToken).ConfigureAwait(false);
             using var index = new SiloCatalogIndex(root.IndexDatabasePath, binding, clock);
             policy = await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
-            var floor = SiloGenerationWitnessRecord.FirstIdentity(checked(evidence.Highest + 1));
+            var floor = SiloGenerationWitnessRecord.FirstIdentity(checked(predecessor + 1));
             var opened = await set.OpenAfterFenceAsync(writer, head, operationId, target,
                 new Dictionary<string, long>
                 {
                     ["capture-sequence"] = floor,
                     ["capture-control-version"] = floor
-                }, cancellationToken).ConfigureAwait(false);
+                }, cancellationToken, activationUtc).ConfigureAwait(false);
             evidence = opened.Evidence;
             head = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
         }

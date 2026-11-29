@@ -8,6 +8,7 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed partial class LifecycleContractTests
 {
     private static readonly string[] SealedSiloVersionIds = ["a", "b", "c"];
+    private static readonly string[] RecoveredPollFloors = ["cleared:900:checkpoint", "hvo:200:checkpoint", "new:700:-", "nws:4600:checkpoint"];
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
@@ -149,6 +150,28 @@ public sealed partial class LifecycleContractTests
     }
 
     [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloActivationKeepsALocalOnlyBackupFencedAfterTotalPrimaryLoss()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var token = CancellationToken.None;
+        var vault = new OwnerBackupVault(new BackupVaultFiles(Path.Combine(fixture.Root, BackupVault.FolderName)));
+        var record = await SealSiloFixtureAsync(fixture, vault, 50, token);
+        var request = new SiloCommandRequest(SiloCommandKind.ActivateRecovery, fixture.InstanceId, fixture.Root, Json: true)
+        {
+            AllowTestProductRoot = true,
+            Backup = record.Name,
+            ReceiptSha256 = record.ReceiptSha256(),
+            ConfirmPrimaryLoss = fixture.InstanceId
+        };
+        var docker = new ScriptedDocker((_, _) => throw new InvalidOperationException("No Docker mutation is authorized."));
+        var error = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+            CameraAgentLifecycleManager.ActivateSiloRecoveryAsync(request, new DockerClient(docker), token));
+        StringAssert.Contains(error.Message, "requires the exact instance and an independent archive", StringComparison.Ordinal);
+        Assert.IsEmpty(docker.Calls);
+    }
+
+    [TestMethod]
     public void SiloInventoryPreservesExactVersionsAndDeleteMarkersAndRejectsUnsafeKeys()
     {
         const string inventory = """
@@ -164,8 +187,73 @@ public sealed partial class LifecycleContractTests
             SiloBackupInventory.ParseVersions(inventory.Replace("\"b\"", "\"b\\n\"", StringComparison.Ordinal)));
     }
 
+    [TestMethod]
+    public void SiloFencePredecessorUsesTheCurrentExactVersionRatherThanVersionIdOrder()
+    {
+        var old = new SiloBackupVersion(CameraAgentSiloBinding.FenceKey, "111-old", 100, false, new string('a', 64));
+        var latest = old with { VersionId = "fff-new", Sha256 = new string('b', 64) };
+        ProcessResult Current(string version, string digest) =>
+            new(0, $$"""{"outcome":"current-fence","versionId":"{{version}}","sha256":"{{digest}}"}""", "");
+        Assert.AreEqual(latest, CameraAgentLifecycleManager.SelectSealedFence(Current(latest.VersionId, latest.Sha256!), [old, latest]));
+        Assert.ThrowsExactly<InstallerException>(() =>
+            CameraAgentLifecycleManager.SelectSealedFence(Current(latest.VersionId, old.Sha256!), [old, latest]));
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The database fixtures use literal SQL and no external input.")]
+    public async Task EnvironmentalRecoveryCarriesLaterNwsRetryAfterAndPreservesCheckpointState()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        const string schema = """
+            CREATE TABLE environmental_source_runtime(source_id TEXT PRIMARY KEY, observation_kind TEXT NOT NULL,
+                required INTEGER NOT NULL, consecutive_failures INTEGER NOT NULL, next_poll_unix_ms INTEGER, last_reason TEXT);
+            CREATE TABLE observation_history(id TEXT PRIMARY KEY);
+            """;
+        var live = Path.Combine(fixture.Root, "live.db");
+        var cutoff = Path.Combine(fixture.Root, "cutoff.db");
+        await WriteAsync(live, """
+            INSERT INTO environmental_source_runtime VALUES
+                ('nws', 'weather', 1, 2, 4600, 'retry-after'), ('hvo', 'volcano', 1, 0, 100, 'surviving'),
+                ('new', 'weather', 0, 1, 700, 'surviving'), ('cleared', 'weather', 1, 1, NULL, 'surviving');
+            INSERT INTO observation_history VALUES ('post-cutoff');
+            """);
+        await WriteAsync(cutoff, """
+            INSERT INTO environmental_source_runtime VALUES
+                ('nws', 'weather', 1, 0, 4000, 'checkpoint'), ('hvo', 'volcano', 1, 0, 200, 'checkpoint'),
+                ('cleared', 'weather', 1, 0, 900, 'checkpoint');
+            INSERT INTO observation_history VALUES ('sealed-observation');
+            """);
+        await CameraAgentLifecycleManager.CarryEnvironmentalPollFloorsAsync(live, cutoff, CancellationToken.None);
+        await CameraAgentLifecycleManager.CarryEnvironmentalPollFloorsAsync(live, cutoff, CancellationToken.None);
+        using var database = new SqliteConnection($"Data Source={cutoff};Pooling=False");
+        await database.OpenAsync();
+        using var read = database.CreateCommand();
+        read.CommandText = """
+            SELECT source_id || ':' || next_poll_unix_ms || ':' || COALESCE(last_reason, '-') FROM environmental_source_runtime ORDER BY source_id;
+            """;
+        using (var rows = await read.ExecuteReaderAsync())
+        {
+            var actual = new List<string>();
+            while (await rows.ReadAsync()) actual.Add(rows.GetString(0));
+            CollectionAssert.AreEqual(RecoveredPollFloors, actual);
+        }
+        read.CommandText = "SELECT group_concat(id) FROM observation_history;";
+        Assert.AreEqual("sealed-observation", await read.ExecuteScalarAsync());
+
+        static async Task WriteAsync(string path, string data)
+        {
+            using var db = new SqliteConnection($"Data Source={path};Pooling=False");
+            await db.OpenAsync();
+            using var write = db.CreateCommand();
+            write.CommandText = schema + data;
+            await write.ExecuteNonQueryAsync();
+        }
+    }
+
     private static async Task<BackupRecord> SealSiloFixtureAsync(
-        LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token)
+        LifecycleFixture fixture, OwnerBackupVault vault, long admittedSequence, CancellationToken token, bool rotated = false)
     {
         var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var operation = Guid.NewGuid();
@@ -178,8 +266,14 @@ public sealed partial class LifecycleContractTests
             new(CameraAgentSiloBinding.FenceKey, "fence", 150, false, silo.FenceSha256),
             new(CameraAgentSiloBinding.MarkerKey, "marker", 160, false, silo.MarkerSha256)
         ];
+        if (rotated)
+            versions = [versions[0], new(CameraAgentSiloBinding.FenceKey, "aaa-old-fence", 150, false, new string('d', 64)), .. versions.Skip(1)];
         var point = new SiloBackupPoint(silo.StorageBindingId, false, now, now.AddSeconds(-1), 50, 1, 4, headHash, "head",
-            versions.Length, SiloBackupInventory.HashVersions(versions));
+            versions.Length, SiloBackupInventory.HashVersions(versions))
+        {
+            FenceVersionId = rotated ? "fence" : null,
+            FenceSha256 = rotated ? silo.FenceSha256 : null
+        };
         var databaseDirectory = Directory.CreateDirectory(Path.Combine(fixture.Paths.StateRoot, "raw", ".silo")).FullName;
         using (var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder
         {
@@ -193,6 +287,8 @@ public sealed partial class LifecycleContractTests
                 CREATE TABLE journal_head (head_key INTEGER PRIMARY KEY, writer_generation INTEGER NOT NULL,
                     generation INTEGER NOT NULL, sequence INTEGER NOT NULL, sha256 TEXT NOT NULL, version_id TEXT NOT NULL);
                 INSERT INTO journal_head VALUES (1, 1, 1, 4, $digest, 'head');
+                CREATE TABLE journal_operations(generation INTEGER, sequence INTEGER, sha256 TEXT);
+                INSERT INTO journal_operations VALUES (1, 1, $digest);
                 """;
             command.Parameters.AddWithValue("$digest", headHash);
             await command.ExecuteNonQueryAsync(token);

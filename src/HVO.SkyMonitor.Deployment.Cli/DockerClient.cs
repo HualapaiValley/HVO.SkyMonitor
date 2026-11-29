@@ -492,6 +492,36 @@ internal sealed partial class DockerClient(IProcessRunner processRunner)
     /// The value of the label <paramref name="name"/> the image Docker holds as <paramref name="reference"/> carries, or
     /// <see langword="null"/> when it carries none. Only reads; an image Docker cannot inspect is a failure.
     /// </summary>
+    internal async Task<ImageInstallationIdentity> ResolveRecoveryImageAsync(ImageInstallationIdentity retained,
+        CancellationToken cancellationToken)
+    {
+        var reference = retained.ImmutableReference;
+        var inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false);
+        if (inspected is null && reference != retained.ImageId)
+        {
+            reference = retained.ImageId;
+            inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false);
+        }
+        if (inspected is null)
+            throw InstallerException.Refused("The sealed CameraAgent image could not be resolved on the replacement Docker daemon.");
+
+        using var document = JsonDocument.Parse(inspected.StandardOutput);
+        var image = document.RootElement[0];
+        var id = image.GetProperty("Id").GetString();
+        var sameRepositoryDigest = reference == retained.ImmutableReference && reference.Contains('@', StringComparison.Ordinal) &&
+            image.GetProperty("RepoDigests").EnumerateArray().Any(item => item.GetString() == reference);
+        if (id is null || image.GetProperty("Os").GetString() != "linux" ||
+            NormalizeArchitecture(image.GetProperty("Architecture").GetString()) != retained.Architecture)
+            throw InstallerException.Refused("The replacement daemon's CameraAgent image differs from the sealed image platform.");
+        if (id == retained.ImageId) return retained;
+
+        var labels = image.GetProperty("Config").TryGetProperty("Labels", out var source) ? source : default;
+        if (!sameRepositoryDigest || CameraAgentImageLabels.Identity(retained.Source, retained.ImmutableReference, id,
+            retained.Architecture, retained.ArchiveSha256, labels) != (retained with { ImageId = id }))
+            throw InstallerException.Refused("The replacement daemon's CameraAgent image differs from the sealed image identity.");
+        return retained with { ImageId = id };
+    }
+
     public async Task<string?> ReadImageLabelAsync(string reference, string name, CancellationToken cancellationToken)
     {
         var inspected = await TryInspectImageAsync(reference, cancellationToken).ConfigureAwait(false)

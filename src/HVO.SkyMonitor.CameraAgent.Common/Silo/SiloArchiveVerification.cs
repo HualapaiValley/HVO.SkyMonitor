@@ -322,7 +322,7 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
         return publish;
     }
 
-    private static SiloGroupManifest ReadManifest(byte[] bytes, SiloJournalSegment segment, SiloPublishRecord publish)
+    internal static SiloGroupManifest ReadManifest(byte[] bytes, SiloJournalSegment segment, SiloPublishRecord publish)
     {
         var manifest = SiloJson.ReadManifest(bytes, "archive manifest");
         if (manifest.InstanceId != segment.InstanceId || manifest.StorageBindingId != segment.StorageBindingId ||

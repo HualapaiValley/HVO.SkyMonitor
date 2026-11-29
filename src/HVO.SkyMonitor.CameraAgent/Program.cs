@@ -84,16 +84,18 @@ public class Program
         try
         {
             var at = Array.IndexOf(args, SiloRecoveryInitializer.Argument);
-            if (at != 0 || args.Length != 4 ||
+            if (at != 0 || args.Length != 5 ||
                 !Guid.TryParseExact(args[1], "D", out var operationId) || operationId == Guid.Empty ||
-                !int.TryParse(args[3], System.Globalization.CultureInfo.InvariantCulture, out var predecessor))
+                !int.TryParse(args[3], System.Globalization.CultureInfo.InvariantCulture, out var predecessor) ||
+                !DateTimeOffset.TryParseExact(args[4], "O", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var activationUtc))
                 throw new InvalidDataException("The offline recovery operation identity is invalid.");
             var builder = WebApplication.CreateBuilder([]);
             DeploymentLocalSettings.AddConfiguredFile(builder.Configuration, builder.Environment.ContentRootPath);
             DeploymentKeyPerFile.AddConfiguredDirectory(builder.Configuration);
             var options = builder.Configuration.GetSection("CameraAgent").Get<HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions>() ??
                 throw new InvalidDataException("The offline recovery instance settings are missing.");
-            var result = await SiloRecoveryInitializer.OpenAsync(options, builder.Configuration, operationId, args[2], predecessor,
+            var result = await SiloRecoveryInitializer.OpenAsync(options, builder.Configuration, operationId, args[2], predecessor, activationUtc,
                 CancellationToken.None).ConfigureAwait(false);
             await Console.Out.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(result, FirstBootJson)).ConfigureAwait(false);
             return 0;

@@ -47,7 +47,7 @@ internal sealed partial class CameraAgentLifecycleManager
     private static string ReadArchiveAuthority(InstallationPaths paths) =>
         SiloArchiveProbe.ReadAuthorityText(Path.Combine(paths.ConfigRoot, "secrets", "CameraAgent__SiloArchive__AuthorityPem"));
 
-    private static async Task ProveArchiveAccessAsync(SiloCommandRequest request, InstallationPaths paths,
+    internal static async Task ProveArchiveAccessAsync(SiloCommandRequest request, InstallationPaths paths,
         SiloArchiveRetirement archive, bool revoked, CancellationToken cancellationToken)
     {
         var admin = SiloArchiveProbe.ReadCredential(request.ArchiveAdminCredentialFile!);
@@ -70,6 +70,27 @@ internal sealed partial class CameraAgentLifecycleManager
         }
     }
 
+    internal static async Task<string?> ReadBackupArchiveKeyAsync(DockerClient docker, string id, string sourceBucket,
+        SiloArchiveIdentity archive, CancellationToken cancellationToken)
+    {
+        var rules = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.ReadReplicationRulesScript(sourceBucket), cancellationToken)
+            .ConfigureAwait(false);
+        var configured = ParseArchiveControl(rules, "replication-rules", "rules");
+        if (configured["config"]?["Rules"] is null or JsonArray { Count: 0 })
+            return null;
+        var targets = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.ReadReplicationTargetsScript(sourceBucket), cancellationToken)
+            .ConfigureAwait(false);
+        if (targets.ExitCode != 0) return null;
+        var targetDocument = ParseArchiveControl(targets, "replication-targets", "targets");
+        var remote = targetDocument["remoteTargets"];
+        var key = remote is JsonArray { Count: 1 } ? (string?)remote[0]?["credentials"]?["accessKey"] : null;
+        if (!SiloBackupPoint.ValidArchiveKey(key))
+            throw InstallerException.Refused("The protected backup cannot bind the former archive replication user.");
+        RequireQualifiedArchiveRule(configured, targetDocument, sourceBucket,
+            new(string.Empty, archive.Bucket, archive.Endpoint, archive.AuthoritySha256, key!), enabled: null);
+        return key;
+    }
+
     private static async Task<string> RequireQualifiedArchiveRuleAsync(DockerClient docker, string id, string sourceBucket,
         SiloArchiveRetirement archive, bool? enabled, CancellationToken cancellationToken)
     {
@@ -79,6 +100,12 @@ internal sealed partial class CameraAgentLifecycleManager
             .ConfigureAwait(false);
         var ruleDocument = ParseArchiveControl(settings, "replication-rules", "rules");
         var targetDocument = ParseArchiveControl(targets, "replication-targets", "targets");
+        return RequireQualifiedArchiveRule(ruleDocument, targetDocument, sourceBucket, archive, enabled);
+    }
+
+    private static string RequireQualifiedArchiveRule(JsonNode ruleDocument, JsonNode targetDocument, string sourceBucket,
+        SiloArchiveRetirement archive, bool? enabled)
+    {
         if (ruleDocument["config"]?["Rules"] is not JsonArray { Count: 1 } rules ||
             targetDocument["remoteTargets"] is not JsonArray { Count: 1 } remotes)
             throw InstallerException.Refused("The source must have exactly one qualified native archive rule and target.");
@@ -104,7 +131,7 @@ internal sealed partial class CameraAgentLifecycleManager
         return status;
     }
 
-    private static async Task RetireArchiveRuleAsync(SiloCommandRequest request, DockerClient docker, string id,
+    internal static async Task RetireArchiveRuleAsync(SiloCommandRequest request, DockerClient docker, string id,
         InstallationPaths paths, string sourceBucket, SiloArchiveRetirement archive, CancellationToken cancellationToken)
     {
         if (await RequireQualifiedArchiveRuleAsync(docker, id, sourceBucket, archive, enabled: null, cancellationToken)
@@ -115,20 +142,25 @@ internal sealed partial class CameraAgentLifecycleManager
             _ = SiloRuntimeProfile.ParseScriptResult(disabled, "disabled", "formerly active replication rule");
         }
         await RequireQualifiedArchiveRuleAsync(docker, id, sourceBucket, archive, enabled: false, cancellationToken).ConfigureAwait(false);
+        await RequireArchiveCredentialDisabledAsync(request, docker, id, archive, cancellationToken, revoke: true).ConfigureAwait(false);
+        await ProveArchiveAccessAsync(request, paths, archive, revoked: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task RequireArchiveCredentialDisabledAsync(SiloCommandRequest request, DockerClient docker, string id,
+        SiloArchiveRetirement archive, CancellationToken cancellationToken, bool revoke = false)
+    {
         var (access, secret) = SiloArchiveProbe.ReadCredential(request.ArchiveAdminCredentialFile!);
         var user = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.ProveArchiveCredentialRevokedScript(
-            new Uri(archive.Endpoint), access, secret, archive.FormerReplicationKey, revoke: true), cancellationToken)
-            .ConfigureAwait(false);
+            new Uri(archive.Endpoint), access, secret, archive.FormerReplicationKey, revoke), cancellationToken).ConfigureAwait(false);
         var proof = ParseArchiveControl(user, "archive-user", "user");
         if ((string?)proof["userStatus"] != "disabled" ||
             (string?)proof["policyName"] != $"hvo-{archive.StoreId}-replication" ||
             proof["memberOf"] is JsonArray { Count: > 0 })
             throw InstallerException.Refused("The archive did not prove retirement of its dedicated replication user.");
-        await ProveArchiveAccessAsync(request, paths, archive, revoked: true, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ClearFrozenArchiveRuleAsync(DockerClient docker, ComposeFiles compose, string stage,
-        string siloName, string dataRoot, string imageId, string bucket, CancellationToken cancellationToken)
+    internal static async Task ClearFrozenArchiveRuleAsync(DockerClient docker, ComposeFiles compose, string stage,
+        string siloName, string dataRoot, SiloImageIdentity image, string bucket, CancellationToken cancellationToken)
     {
         var cleared = Path.Combine(stage, "copied-rule-cleared.json");
         if (File.Exists(cleared)) return;
@@ -142,20 +174,25 @@ internal sealed partial class CameraAgentLifecycleManager
             """);
         var existing = await docker.InspectContainerAsync(siloName, cancellationToken).ConfigureAwait(false);
         if (existing.Exists)
-            await docker.RequireIsolatedSiloAsync(siloName, imageId, dataRoot, cancellationToken).ConfigureAwait(false);
+            await docker.RequireIsolatedSiloAsync(siloName, image, dataRoot, cancellationToken).ConfigureAwait(false);
         await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
             ["up", "--detach", "--no-deps", "--no-recreate", SiloRuntimeProfile.ServiceName], cancellationToken, overlay)
             .ConfigureAwait(false);
-        await docker.RequireIsolatedSiloAsync(siloName, imageId, dataRoot, cancellationToken).ConfigureAwait(false);
+        await docker.RequireIsolatedSiloAsync(siloName, image, dataRoot, cancellationToken).ConfigureAwait(false);
         var observed = await docker.InspectContainerAsync(siloName, cancellationToken).ConfigureAwait(false);
         if (observed is not { Running: true, ContainerId: { } id, ProcessId: > 0 })
             throw InstallerException.Refused("The isolated restored Silo did not start.");
-        var result = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.ClearArchiveRuleScript(bucket), cancellationToken)
+        await docker.WaitForSiloHealthyAsync(siloName, TimeSpan.FromMinutes(2), cancellationToken).ConfigureAwait(false);
+        var state = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.ReadReplicationRulesScript(bucket), cancellationToken)
             .ConfigureAwait(false);
-        _ = SiloRuntimeProfile.ParseScriptResult(result, "cleared", "copied archive replication rule removal");
-        await RequireReplicationHeldAsync(docker, id, bucket, cancellationToken).ConfigureAwait(false);
+        if (ParseArchiveControl(state, "replication-rules", "rules")["config"]?["Rules"] is JsonArray { Count: > 0 })
+        {
+            var result = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.ClearArchiveRuleScript(bucket), cancellationToken)
+                .ConfigureAwait(false);
+            _ = SiloRuntimeProfile.ParseScriptResult(result, "cleared", "copied archive replication rule removal");
+        }
         await docker.RetireContainerAsync(id, observed.ProcessId.Value, cancellationToken).ConfigureAwait(false);
-        WriteRecoveryFile(cleared, new { imageId, bucket });
+        WriteRecoveryFile(cleared, new { image.ImageId, bucket });
     }
 
     private static async Task<JsonObject> ReadTakeoverArchiveReceiptAsync(SiloCommandRequest request, SiloBackupPoint cutoff,
@@ -173,20 +210,24 @@ internal sealed partial class CameraAgentLifecycleManager
     }
 
     private static async Task<string> StageArchiveTakeoverInputAsync(SiloCommandRequest request, InstallationPaths paths, string stage,
-        string retirementRoot, SiloRetirementProof retired, SiloBackupPoint cutoff, JsonObject receipt, CancellationToken cancellationToken)
+        string? retirementRoot, SiloRetirementProof? retired, SiloBackupPoint cutoff, JsonObject receipt,
+        string? lostSourceDaemonId, CancellationToken cancellationToken)
     {
-        var survivor = retired.SurvivingStores.SingleOrDefault(store => store.RelativePath == SiloPublicationDatabase);
-        if (survivor?.SnapshotFile is not { } snapshot || Path.GetFileName(snapshot) != snapshot || !SiloBackupPoint.Digest(survivor.Sha256))
-            throw InstallerException.Refused("The archived journal requires the retired writer's committed operation evidence.");
         var input = Path.Combine(stage, "archive-takeover");
         SafeFileSystem.CreateOwnerDirectory(input);
         try
         {
             ClearArchiveTakeoverSecrets(input);
-            var digest = await SafeFileSystem.CopyPrivateFileAsync(Path.Combine(retirementRoot, snapshot),
-                Path.Combine(input, "retired.db"), cancellationToken).ConfigureAwait(false);
-            if (digest != survivor.Sha256)
-                throw InstallerException.Refused("The retired publication state failed its authenticated digest.");
+            if (retired is not null)
+            {
+                var survivor = retired.SurvivingStores.SingleOrDefault(store => store.RelativePath == SiloPublicationDatabase);
+                if (survivor?.SnapshotFile is not { } snapshot || Path.GetFileName(snapshot) != snapshot || !SiloBackupPoint.Digest(survivor.Sha256))
+                    throw InstallerException.Refused("The archived journal requires the retired writer's committed operation evidence.");
+                var digest = await SafeFileSystem.CopyPrivateFileAsync(Path.Combine(retirementRoot!, snapshot),
+                    Path.Combine(input, "retired.db"), cancellationToken).ConfigureAwait(false);
+                if (digest != survivor.Sha256)
+                    throw InstallerException.Refused("The retired publication state failed its authenticated digest.");
+            }
             var (admin, secret) = SiloArchiveProbe.ReadCredential(request.ArchiveAdminCredentialFile!);
             SafeFileSystem.WriteTextAtomic(Path.Combine(input, "archive-admin"), $"{admin}\n{secret}\n");
             foreach (var key in new[] { "root-user", "root-password" })
@@ -201,6 +242,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 cutoff.Sequence,
                 cutoff.HeadSha256,
                 cutoff.HeadVersionId,
+                lostSourceDaemonId,
                 Receipt = receipt
             });
             return input;
@@ -218,7 +260,7 @@ internal sealed partial class CameraAgentLifecycleManager
             File.Delete(Path.Combine(input, name));
     }
 
-    private static async Task ResumeVerifiedArchiveAsync(SiloCommandRequest request, DockerClient docker, string siloId,
+    internal static async Task ResumeVerifiedArchiveAsync(SiloCommandRequest request, DockerClient docker, string siloId,
         InstallationPaths paths, string sourceBucket, string stage, int generation, SiloArchiveRetirement archive,
         SiloActivationIntent intent, CancellationToken cancellationToken)
     {
@@ -288,7 +330,7 @@ internal sealed partial class CameraAgentLifecycleManager
         try
         {
             var enabled = await RunAsync(SiloRuntimeProfile.EnableArchiveRuleScript(sourceBucket, archive.Bucket, endpoint,
-                admin, adminSecret, key, secret, policy, install)).ConfigureAwait(false);
+                admin, adminSecret, key, secret, policy, install, attachPolicy: (string?)user["policyName"] != policy)).ConfigureAwait(false);
             _ = SiloRuntimeProfile.ParseScriptResult(enabled, "enabled", "replacement replication rule");
             await RequireQualifiedArchiveRuleAsync(docker, siloId, sourceBucket, native, enabled: true, cancellationToken).ConfigureAwait(false);
             var exported = await RunAsync(SiloRuntimeProfile.ReadReplicationTargetsScript(sourceBucket)).ConfigureAwait(false);

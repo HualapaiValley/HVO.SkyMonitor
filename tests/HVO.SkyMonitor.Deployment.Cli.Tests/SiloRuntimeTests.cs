@@ -20,6 +20,42 @@ public sealed partial class SiloRuntimeTests
         """;
 
     [TestMethod]
+    [DataRow('/')]
+    [DataRow('@')]
+    [DataRow(':')]
+    [DataRow('#')]
+    [DataRow('?')]
+    [DataRow('\\')]
+    public void ArchiveAliasConfigPreservesLiteralMcliCredentials(char character)
+    {
+        var endpoint = new Uri("https://archive.invalid:19443");
+        var admin = $"admin{character}secret";
+        var replica = $"replica{character}secret";
+        using var document = System.Text.Json.JsonDocument.Parse(Convert.FromBase64String(
+            SiloRuntimeProfile.ArchiveAliasConfiguration(endpoint, "adminuser", admin, ("replicauser", replica))));
+        var config = document.RootElement;
+        Assert.AreEqual("10", config.GetProperty("version").GetString());
+        var aliases = config.GetProperty("aliases");
+        AssertAlias("archive", "adminuser", admin);
+        AssertAlias("replica", "replicauser", replica);
+        var script = SiloRuntimeProfile.EnableArchiveRuleScript(SiloRuntimeProfile.BucketFor(Guid.NewGuid()), "hvo-archive", endpoint, "adminuser", admin,
+            "replicauser", replica, "test-policy", install: true);
+        StringAssert.Contains(script, "> \"$MC_CONFIG_DIR/config.json\"", StringComparison.Ordinal);
+        Assert.IsFalse(script.Contains(admin, StringComparison.Ordinal));
+        Assert.IsFalse(script.Contains(replica, StringComparison.Ordinal));
+
+        void AssertAlias(string alias, string access, string secret)
+        {
+            var entry = aliases.GetProperty(alias);
+            Assert.AreEqual("https://archive.invalid:19443", entry.GetProperty("url").GetString());
+            Assert.AreEqual(access, entry.GetProperty("accessKey").GetString());
+            Assert.AreEqual(secret, entry.GetProperty("secretKey").GetString());
+            Assert.AreEqual("S3v4", entry.GetProperty("api").GetString());
+            Assert.AreEqual("on", entry.GetProperty("path").GetString());
+        }
+    }
+
+    [TestMethod]
     public void Profile_PinsTheQualifiedReleaseByIndexAndPlatformDigests()
     {
         Assert.AreEqual("docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",

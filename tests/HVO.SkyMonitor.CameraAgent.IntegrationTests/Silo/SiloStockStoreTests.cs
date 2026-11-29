@@ -99,7 +99,7 @@ public sealed partial class SiloStockStoreTests
 
     private static IContainer BuildStockContainer(string accessKey, string secretKey, string sync,
         INetwork? network = null, string? certificateDirectory = null, string? dataRoot = null, string? user = null,
-        string? entrypoint = null)
+        string? entrypoint = null, string? recoverySecrets = null)
     {
         var builder = new ContainerBuilder(StockImage)
             .WithEnvironment("MINIO_ROOT_USER", accessKey)
@@ -135,6 +135,8 @@ public sealed partial class SiloStockStoreTests
         {
             builder = builder.WithBindMount(dataRoot, "/data").WithEnvironment("MC_CONFIG_DIR", "/tmp/mcli");
         }
+        if (recoverySecrets is not null)
+            builder = builder.WithBindMount(recoverySecrets, "/run/hvo-silo", AccessMode.ReadOnly);
         if (entrypoint is not null)
         {
             builder = builder.WithEntrypoint(entrypoint);

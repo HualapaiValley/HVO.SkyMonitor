@@ -12,7 +12,7 @@ internal sealed partial class CameraAgentLifecycleManager
     private const string GenesisWitnessFile = "000001.json";
     private static readonly JsonSerializerOptions RecoveryJson = new(JsonSerializerDefaults.Web) { MaxDepth = 32 };
     private static readonly string[] RecoveryProviderStores =
-        [CameraAgentStateLayout.OrbitalElementsStore, CameraAgentStateLayout.SpaceWeatherStore];
+        [CameraAgentStateLayout.OrbitalElementsStore, CameraAgentStateLayout.SpaceWeatherStore, CameraAgentStateLayout.EnvironmentalObservationsStore];
     private static readonly string[] LocalRecoveryWitnessMembers = ["backup-target"];
     private static readonly string[] OrbitalContentDirectories = ["manifests", "payloads", "raw", "quarantine", "staging"];
 
@@ -21,7 +21,7 @@ internal sealed partial class CameraAgentLifecycleManager
         string ApplicationContainerId, int ApplicationProcessId, string SiloContainerId, int SiloProcessId, string WitnessDirectory,
         SiloArchiveRetirement? Archive = null);
 
-    private sealed record SiloArchiveRetirement(string StoreId, string Bucket, string Endpoint, string AuthoritySha256,
+    internal sealed record SiloArchiveRetirement(string StoreId, string Bucket, string Endpoint, string AuthoritySha256,
         string FormerReplicationKey);
 
     private sealed record SiloRetirementProof(SiloRetirementIntent Intent, DateTimeOffset RetiredUtc,
@@ -32,7 +32,8 @@ internal sealed partial class CameraAgentLifecycleManager
     private sealed record SiloRetirementFile(string RelativePath, string SavedFile, string Sha256);
 
     internal static async Task<JsonObject> RetireSiloPrimaryAsync(
-        SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken)
+        SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken,
+        Func<Uri, ICameraAgentLifecycleClient>? lifecycleClientFactory = null)
     {
         var vault = BackupVault.ForProductRoot(request.ProductRoot);
         var captured = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -105,7 +106,7 @@ internal sealed partial class CameraAgentLifecycleManager
             var token = await ReadLifecycleControlTokenAsync(paths, cancellationToken).ConfigureAwait(false);
             ValidateLifecycleControlToken(manifest, token);
             await EnsureControlSettledAsync(paths, cancellationToken).ConfigureAwait(false);
-            await CreateLifecycleClient(result.Url, null).PauseAndDrainAsync(receipt.OperationId, token, cancellationToken).ConfigureAwait(false);
+            await CreateLifecycleClient(result.Url, lifecycleClientFactory).PauseAndDrainAsync(receipt.OperationId, token, cancellationToken).ConfigureAwait(false);
             intent = new(receipt.InstanceId, receipt.OperationId, request.ReceiptSha256!, silo.StorageBindingId,
                 silo.WriterGeneration, manifest.DockerDaemon.Id, request.TargetDaemonId!, verification.WriterAccessKeyId,
                 appId, application.ProcessId.Value, siloId, storage.ProcessId.Value, witness, archive);
@@ -154,6 +155,7 @@ internal sealed partial class CameraAgentLifecycleManager
             ? (DateTimeOffset?)null : DateTimeOffset.FromUnixTimeMilliseconds(row.GetInt64(1));
         var witnessSha = await BindRetirementWitnessAsync(paths.StateRoot, witness, intent, cancellationToken).ConfigureAwait(false);
 
+        var revokedPath = Path.Combine(directory, "revoked.json");
         if ((await docker.InspectContainerAsync(intent.SiloContainerId, cancellationToken).ConfigureAwait(false)).Running)
         {
             if (archive is not null)
@@ -167,13 +169,13 @@ internal sealed partial class CameraAgentLifecycleManager
                 cancellationToken).ConfigureAwait(false);
             _ = SiloRuntimeProfile.ParseScriptResult(revoked, "revoked", "previous writer revocation");
         }
-        else if (await ReadRecoveryFileAsync<SiloRetirementIntent>(Path.Combine(directory, "revoked.json"), cancellationToken)
+        else if (!File.Exists(revokedPath) || await ReadRecoveryFileAsync<SiloRetirementIntent>(revokedPath, cancellationToken)
                 .ConfigureAwait(false) != intent)
         {
             // A stopped process alone cannot prove that its saved credential was revoked before it stopped.
             throw InstallerException.Refused("The former writer's credential revocation cannot be proved.");
         }
-        WriteRecoveryFile(Path.Combine(directory, "revoked.json"), intent);
+        WriteRecoveryFile(revokedPath, intent);
         await docker.RetireContainerAsync(intent.SiloContainerId, intent.SiloProcessId, cancellationToken).ConfigureAwait(false);
         await VerifyRetiredAsync().ConfigureAwait(false);
         var proof = new SiloRetirementProof(intent, DateTimeOffset.UtcNow, floors, stores, providerFiles, count, last, witnessSha);

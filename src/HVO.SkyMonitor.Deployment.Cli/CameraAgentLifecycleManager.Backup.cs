@@ -213,6 +213,8 @@ internal sealed partial class CameraAgentLifecycleManager
         {
             SiloBackupPoint? siloPoint = null;
             IReadOnlyList<SiloBackupVersion>? siloVersions = null;
+            SiloBackupVersion? siloFence = null;
+            string? archiveReplicationKey = null;
             if (running)
             {
                 // Admission held the backup to the host's limits only if the instance was running then (PR-1369-R2 F19);
@@ -240,7 +242,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 }, cancellationToken).ConfigureAwait(false);
                 EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
                 if (manifest.Silo is { } siloSource)
-                    siloVersions = await StopSiloForBackupAsync(compose, docker, manifest, siloSource, cancellationToken)
+                    (siloVersions, siloFence, archiveReplicationKey) = await StopSiloForBackupAsync(compose, docker, manifest, siloSource, cancellationToken)
                         .ConfigureAwait(false);
                 else
                     await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName, ["stop"], cancellationToken)
@@ -254,7 +256,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 operation = await RecordAsync(paths, operation with { MutationStarted = true }, cancellationToken).ConfigureAwait(false);
             }
             if (manifest.Silo is { } siloBinding)
-                siloPoint = ReadSiloBackupPoint(paths.StateRoot, siloBinding, siloVersions!, DateTimeOffset.UtcNow);
+                siloPoint = ReadSiloBackupPoint(paths.StateRoot, siloBinding, siloVersions!, DateTimeOffset.UtcNow,
+                    siloFence, archiveReplicationKey);
             // The archive work index can first appear while the running instance is draining.
             var stores = BackupStores(paths, manifest);
             var snapshot = await CameraAgentStateSnapshot.CreateAsync(

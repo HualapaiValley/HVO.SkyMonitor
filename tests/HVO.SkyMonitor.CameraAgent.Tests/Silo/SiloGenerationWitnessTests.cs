@@ -62,6 +62,43 @@ public sealed class SiloGenerationWitnessTests
         }
     }
 
+    [TestMethod]
+    public async Task ActivationRetryCompletesOnlyItsOwnInterruptedWitnessReservation()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var witnessRoot = Directory.CreateDirectory(Path.Combine(silo.RootPath, "witness")).FullName;
+        var set = Guid.NewGuid();
+        var backup = new SiloBackupGenerationLedger("backup-target", PhysicalRoot.Open(witnessRoot));
+        var remote = new SwitchableLedger("remote-archive", new SiloArchiveGenerationLedger(silo.Archive, set, silo.Clock));
+        var witnesses = new SiloGenerationWitnesses(silo.Binding, set, [backup, remote]);
+        var genesis = await silo.State.ReadHeadAsync(token).ConfigureAwait(false);
+        await witnesses.BindLossGenesisAsync(1, "source-daemon", genesis.Sha256!, token).ConfigureAwait(false);
+        var operation = Guid.NewGuid();
+        var started = silo.Clock.GetUtcNow();
+        var floor = SiloGenerationWitnessRecord.FirstIdentity(2);
+        var floors = new Dictionary<string, long>
+        {
+            ["capture-sequence"] = floor,
+            ["capture-control-version"] = floor
+        };
+
+        remote.RefuseWrites = true;
+        await Assert.ThrowsExactlyAsync<IOException>(() => OpenAsync(operation, "replacement-daemon")).ConfigureAwait(false);
+        Assert.AreEqual(genesis, await silo.State.ReadHeadAsync(token).ConfigureAwait(false));
+        var partial = (await witnesses.ReadAsync(token).ConfigureAwait(false)).Observed.Single(record => record.Generation == 2);
+        remote.RefuseWrites = false;
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => OpenAsync(Guid.NewGuid(), "competing-daemon")).ConfigureAwait(false);
+        var opened = await OpenAsync(operation, "replacement-daemon").ConfigureAwait(false);
+        Assert.AreEqual(partial.OpeningSha256, opened.Opening.Sha256);
+        Assert.AreEqual(new SiloJournalPosition(2, 1), opened.Opening.Position);
+        Assert.AreEqual(2, opened.Evidence.Complete.Count);
+        return;
+
+        Task<(SiloCommittedSegment Opening, SiloGenerationEvidence Evidence)> OpenAsync(Guid id, string target) =>
+            witnesses.OpenAfterFenceAsync(silo.Journal, genesis, id, target, floors, token, started).AsTask();
+    }
+
     private sealed class SwitchableLedger(string id, ISiloGenerationWitnessLedger inner) : ISiloGenerationWitnessLedger
     {
         public bool RefuseWrites { get; set; }

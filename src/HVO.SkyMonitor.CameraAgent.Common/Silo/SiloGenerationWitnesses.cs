@@ -78,7 +78,30 @@ internal sealed class SiloGenerationWitnesses
         var highest = observations.Keys.DefaultIfEmpty(0).Max();
         if (highest > 1 && !complete.Any(static item => item.Generation == 1))
             throw new SiloConflictException("silo.generation-witness-unbound", "The live witness set lost its first binding.");
-        return new(highest, complete);
+        return new(highest, complete) { Observed = observations.Values.Select(static item => item.Record).ToArray() };
+    }
+
+    internal async ValueTask BindLossGenesisAsync(long predecessor, string source, string openingSha256,
+        CancellationToken cancellationToken)
+    {
+        var before = await ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (before.Complete.Any(record => record.Generation == 1 && record.OpeningSha256 == openingSha256))
+            return;
+        if (predecessor != 1 || before.Highest > 1)
+            throw new InvalidDataException("The lost primary's initial generation is unproved by its independent witnesses.");
+        var genesis = before.Observed.SingleOrDefault() ??
+            new SiloGenerationWitnessRecord(_binding.BindingId, _setId, 1, 0, _setId, source, openingSha256, _members);
+        if (genesis.Target != source || genesis.OpeningSha256 != openingSha256)
+            throw new InvalidDataException("A live witness names a different initial writer.");
+        await ReserveAsync(0, genesis.OperationId, genesis.Target, genesis.OpeningSha256, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static void RequireActivationWitnesses(SiloGenerationEvidence evidence, long predecessor, Guid operationId, string target)
+    {
+        if (evidence.Complete.LongCount(record => record.Generation <= predecessor) != predecessor ||
+            evidence.Highest > predecessor + 1 ||
+            evidence.Observed.Any(record => record.Generation > predecessor && (record.OperationId != operationId || record.Target != target)))
+            throw new InvalidDataException("The complete live witnesses do not authorize this recovery and predecessor.");
     }
 
     internal async ValueTask ReserveAsync(long highest, Guid operationId, string target, string openingSha256,
@@ -96,30 +119,38 @@ internal sealed class SiloGenerationWitnesses
     /// <summary>Open only after the previous writer and its mutations have been fenced by the installer.</summary>
     internal async ValueTask<(SiloCommittedSegment Opening, SiloGenerationEvidence Evidence)> OpenAfterFenceAsync(
         SiloJournalWriter writer, SiloJournalHead predecessor, Guid operationId, string target,
-        IReadOnlyDictionary<string, long> identityFloors, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, long> identityFloors, CancellationToken cancellationToken, DateTimeOffset? activationUtc = null)
     {
         var before = await ReadAsync(cancellationToken).ConfigureAwait(false);
         if (predecessor.Position is not { } prefixEnd || !SiloHash.IsValid(predecessor.Sha256) ||
-            !before.Complete.Any(record => record.Generation == predecessor.WriterGeneration) ||
-            before.Highest >= SiloGenerationWitnessRecord.MaximumGeneration)
+            !before.Complete.Any(record => record.Generation == predecessor.WriterGeneration))
             throw new SiloConflictException("silo.generation-unproven", "The stopped writer's generation is not proven by its independent witnesses.");
-        var generation = checked(before.Highest + 1);
+        var highest = before.Highest;
+        if (activationUtc is not null)
+        {
+            RequireActivationWitnesses(before, predecessor.WriterGeneration, operationId, target);
+            // The journal segment is stable across an interruption between witness reservation and SQLite staging.
+            highest = predecessor.WriterGeneration;
+        }
+        if (highest >= SiloGenerationWitnessRecord.MaximumGeneration)
+            throw new SiloConflictException("silo.generation-exhausted", "The Silo writer generation range is exhausted.");
+        var generation = checked(highest + 1);
         var floor = SiloGenerationWitnessRecord.FirstIdentity(generation);
         var upperBound = SiloGenerationWitnessRecord.FirstIdentity(generation + 1);
         if (!identityFloors.TryGetValue("capture-sequence", out var capture) || capture != floor ||
             !identityFloors.TryGetValue("capture-control-version", out var control) || control != floor ||
             identityFloors.Values.Any(value => value < floor || value >= upperBound))
             throw new SiloConflictException("silo.generation-floors-unproven", "The recovered writer's identity floors must be inside its reserved generation.");
-        var opening = new SiloGenerationOpenRecord(generation, "recovery", before.Highest, identityFloors, prefixEnd,
+        var opening = new SiloGenerationOpenRecord(generation, "recovery", highest, identityFloors, prefixEnd,
             predecessor.Sha256, Witnesses: JsonSerializer.SerializeToElement(new { setId = _setId, operationId, target, members = _members }, Json));
         SiloGenerationEvidence? published = null;
         var committed = await writer.OpenGenerationAsync(opening, async (segment, digest, token) =>
         {
-            await ReserveAsync(before.Highest, operationId, target, digest, token).ConfigureAwait(false);
+            await ReserveAsync(highest, operationId, target, digest, token).ConfigureAwait(false);
             published = await ReadAsync(token).ConfigureAwait(false);
             if (published.Highest != generation || !published.IsWitnessed(opening, segment.Position, digest))
                 throw new SiloConflictException("silo.generation-witness-incomplete", "The generation opening did not read back from its complete live witness set.");
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, activationUtc).ConfigureAwait(false);
         return (committed, published ?? await ReadAsync(cancellationToken).ConfigureAwait(false));
     }
 
@@ -160,6 +191,8 @@ internal sealed class SiloGenerationWitnesses
 
 internal sealed record SiloGenerationEvidence(long Highest, IReadOnlyList<SiloGenerationWitnessRecord> Complete) : ISiloGenerationWitness
 {
+    internal IReadOnlyList<SiloGenerationWitnessRecord> Observed { get; init; } = Complete;
+
     public bool IsWitnessed(SiloGenerationOpenRecord open, SiloJournalPosition position, string openingSegmentSha256) =>
         open.Generation == position.Generation && position.Sequence == 1 &&
         Complete.Any(record => record.Generation == position.Generation && record.OpeningSha256 == openingSegmentSha256 &&

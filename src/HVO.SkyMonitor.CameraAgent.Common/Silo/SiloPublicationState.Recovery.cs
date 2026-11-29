@@ -7,7 +7,8 @@ internal sealed partial class SiloPublicationState
 {
     /// <summary>Adopt only the verified successor history. A matching pending publication settles with its original commit.</summary>
     internal async ValueTask AdoptArchivePrefixAsync(SiloCommittedSegment cutoff, IReadOnlyList<SiloWalkedSegment> suffix,
-        SqliteConnection retired, IReadOnlyList<SiloCommittedOperation> formerOperations, CancellationToken cancellationToken)
+        SqliteConnection? retired, IReadOnlyList<SiloCommittedOperation>? formerOperations,
+        IReadOnlyDictionary<(string GroupId, string RevisionId), SiloGroupManifest> manifests, CancellationToken cancellationToken)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = BeginImmediate(connection);
@@ -21,7 +22,7 @@ internal sealed partial class SiloPublicationState
             if (imported == suffix[^1].Sha256) return;
         }
         if (head.Position != cutoff.Position || head.Sha256 != cutoff.Sha256 || head.VersionId != cutoff.VersionId ||
-            head.WriterGeneration != cutoff.Position.Generation || suffix.Count != formerOperations.Count)
+            head.WriterGeneration != cutoff.Position.Generation || formerOperations is not null && suffix.Count != formerOperations.Count)
             throw new InvalidDataException("The publication state is not at the authenticated archive recovery cutoff.");
         var pending = await ReadPendingAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         var previous = cutoff.Position;
@@ -29,23 +30,32 @@ internal sealed partial class SiloPublicationState
         for (var index = 0; index < suffix.Count; index++)
         {
             var found = suffix[index];
-            var operation = formerOperations[index];
+            var fingerprint = SiloJournalWriter.Fingerprint(found.Segment.Records);
+            var operation = formerOperations is null
+                ? new SiloCommittedOperation(
+                    pending?.OperationId ?? FormattableString.Invariant($"archive-recovery:{found.Position.Generation}:{found.Position.Sequence}:{found.Sha256}"),
+                    found.Position, found.Sha256, found.VersionId, fingerprint)
+                : formerOperations[index];
             if (found.Position != new SiloJournalPosition(previous.Generation, previous.Sequence + 1) ||
                 found.Segment.Previous != previous || found.Segment.PreviousSha256 != previousSha ||
                 operation.Position != found.Position || operation.Sha256 != found.Sha256 || operation.VersionId != found.VersionId ||
-                operation.OperationSha256 != SiloJournalWriter.Fingerprint(found.Segment.Records))
+                operation.OperationSha256 != fingerprint)
                 throw new InvalidDataException("The archive segment conflicts with the retired writer's exact commit evidence.");
             if (pending is not null)
             {
-                if (pending.Position != found.Position || pending.Sha256 != found.Sha256 || pending.OperationId != operation.OperationId)
+                if (pending.Position != found.Position || pending.Sha256 != found.Sha256 || pending.OperationId != operation.OperationId ||
+                    pending.OperationSha256 != fingerprint)
                     throw new InvalidDataException("A staged journal write conflicts with the authenticated archive prefix.");
                 await ExecuteAsync(connection, transaction, "DELETE FROM journal_pending WHERE pending_key = 1;", cancellationToken)
                     .ConfigureAwait(false);
                 pending = null;
             }
             foreach (var publication in found.Segment.Records.OfType<SiloPublishRecord>())
-                await AdoptStagedPublicationAsync(connection, transaction, retired, publication, found.Position, cancellationToken)
-                    .ConfigureAwait(false);
+            {
+                manifests.TryGetValue((publication.GroupId, publication.RevisionId), out var manifest);
+                await AdoptStagedPublicationAsync(connection, transaction, retired, manifest, publication, found.Position,
+                    cancellationToken).ConfigureAwait(false);
+            }
             await ExecuteAsync(connection, transaction, """
                 INSERT INTO journal_operations(operation_id, generation, sequence, sha256, version_id, operation_sha256)
                 VALUES($operation, $g, $s, $sha, $version, $fingerprint);
@@ -58,8 +68,8 @@ internal sealed partial class SiloPublicationState
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask AdoptStagedPublicationAsync(SqliteConnection connection, SqliteTransaction transaction, SqliteConnection retired,
-        SiloPublishRecord publication, SiloJournalPosition position, CancellationToken cancellationToken)
+    private async ValueTask AdoptStagedPublicationAsync(SqliteConnection connection, SqliteTransaction transaction, SqliteConnection? retired,
+        SiloGroupManifest? manifest, SiloPublishRecord publication, SiloJournalPosition position, CancellationToken cancellationToken)
     {
         var args = new (string, object?)[]
         {
@@ -68,20 +78,43 @@ internal sealed partial class SiloPublicationState
         var existing = await ScalarStringAsync(connection, transaction, """
             SELECT draft_sha256 FROM staged_groups WHERE group_id = $group AND revision_id = $revision;
             """, cancellationToken, args).ConfigureAwait(false);
-        using var lookup = CreateCommand(retired, null, """
-            SELECT draft_json, draft_sha256, state FROM staged_groups
-            WHERE group_id = $group AND revision_id = $revision AND journal_generation = $g AND journal_sequence = $s
-                AND manifest_sha256 = $sha AND manifest_length = $length AND manifest_version_id = $version
-                AND state IN ('visible', 'recorded');
-            """, [.. args, ("$g", position.Generation), ("$s", position.Sequence), ("$sha", publication.Manifest.Sha256),
-                ("$length", publication.Manifest.Length), ("$version", publication.Manifest.Locator.VersionId)]);
-        using var row = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false))
-            throw new InvalidDataException("The retired writer's draft does not match the exact archived publication.");
-        var json = row.GetString(0);
-        var draftSha = row.GetString(1);
-        var settlement = row.GetString(2);
-        var draft = System.Text.Json.JsonSerializer.Deserialize<SiloGroupDraft>(json, SiloJson.Options);
+        SiloGroupDraft? draft;
+        string json;
+        string draftSha;
+        string settlement;
+        if (retired is null)
+        {
+            if (manifest is null)
+                throw new InvalidDataException("The archived publication's staged identity has no verified manifest.");
+            draft = new SiloGroupDraft(manifest.GroupKind, manifest.GroupId, manifest.RevisionId, manifest.PublishedUtc,
+                manifest.FromUtc, manifest.ToUtc, manifest.Members.Select(static member => new SiloDraftMember(
+                    member.ArtifactId, member.ArtifactRevision, member.Role, member.RetentionClass, member.MediaType,
+                    member.Length, member.Sha256, member.Required, SiloFilePayloadSpool.TokenOf(member.Sha256),
+                    member.ContentIdentitySha256, member.OutputIdentitySha256, member.Producer, member.RecipeIdentitySha256,
+                    member.Variant)).ToArray(), manifest.Dependencies, manifest.Provenance, manifest.PreviousRevisionId,
+                manifest.CameraId, manifest.View, publication.Capture);
+            var bytes = SiloJson.Serialize(draft);
+            json = System.Text.Encoding.UTF8.GetString(bytes);
+            draftSha = SiloHash.Sha256(bytes);
+            settlement = "recorded";
+        }
+        else
+        {
+            using var lookup = CreateCommand(retired, null, """
+                SELECT draft_json, draft_sha256, state FROM staged_groups
+                WHERE group_id = $group AND revision_id = $revision AND journal_generation = $g AND journal_sequence = $s
+                    AND manifest_sha256 = $sha AND manifest_length = $length AND manifest_version_id = $version
+                    AND state IN ('visible', 'recorded');
+                """, [.. args, ("$g", position.Generation), ("$s", position.Sequence), ("$sha", publication.Manifest.Sha256),
+                    ("$length", publication.Manifest.Length), ("$version", publication.Manifest.Locator.VersionId)]);
+            using var row = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false))
+                throw new InvalidDataException("The retired writer's draft does not match the exact archived publication.");
+            json = row.GetString(0);
+            draftSha = row.GetString(1);
+            settlement = row.GetString(2);
+            draft = System.Text.Json.JsonSerializer.Deserialize<SiloGroupDraft>(json, SiloJson.Options);
+        }
         if (draft is null || draft.GroupId != publication.GroupId || draft.RevisionId != publication.RevisionId ||
             draftSha != SiloHash.Sha256(System.Text.Encoding.UTF8.GetBytes(json)) || existing is not null && existing != draftSha ||
             draft.GroupKind != publication.GroupKind || draft.Capture != publication.Capture ||

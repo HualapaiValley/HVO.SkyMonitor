@@ -231,7 +231,8 @@ internal sealed class SiloJournalWriter(
         OpenGenerationAsync(open, beforeCommit: null, cancellationToken);
 
     internal async ValueTask<SiloCommittedSegment> OpenGenerationAsync(SiloGenerationOpenRecord open,
-        Func<SiloJournalSegment, string, CancellationToken, ValueTask>? beforeCommit, CancellationToken cancellationToken)
+        Func<SiloJournalSegment, string, CancellationToken, ValueTask>? beforeCommit, CancellationToken cancellationToken,
+        DateTimeOffset? openingUtc = null)
     {
         ArgumentNullException.ThrowIfNull(open);
         var operation = GenerationOpenOperation(open);
@@ -252,7 +253,7 @@ internal sealed class SiloJournalWriter(
             {
                 throw new InvalidOperationException("A new writer generation is above every issued generation.");
             }
-            return await AppendLockedAsync(records, operation, null, null, open.Generation, cancellationToken, beforeCommit)
+            return await AppendLockedAsync(records, operation, null, null, open.Generation, cancellationToken, beforeCommit, openingUtc)
                 .ConfigureAwait(false);
         }
         finally
@@ -344,7 +345,8 @@ internal sealed class SiloJournalWriter(
 
     private async ValueTask<SiloCommittedSegment> AppendLockedAsync(
         IReadOnlyList<SiloJournalRecord> records, string operationId, string? groupId, string? revisionId, long? openGeneration,
-        CancellationToken cancellationToken, Func<SiloJournalSegment, string, CancellationToken, ValueTask>? beforeCommit = null)
+        CancellationToken cancellationToken, Func<SiloJournalSegment, string, CancellationToken, ValueTask>? beforeCommit = null,
+        DateTimeOffset? openingUtc = null)
     {
         var head = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
         var position = openGeneration is { } opening
@@ -353,7 +355,7 @@ internal sealed class SiloJournalWriter(
                 ? new SiloJournalPosition(head.WriterGeneration, head.Sequence + 1)
                 : new SiloJournalPosition(head.WriterGeneration, 1);
         var segment = new SiloJournalSegment(SiloFormats.JournalSegment, binding.InstanceId, binding.BindingId,
-            position.Generation, position.Sequence, clock.GetUtcNow().ToUniversalTime(), records, head.Position, head.Sha256);
+            position.Generation, position.Sequence, (openingUtc ?? clock.GetUtcNow()).ToUniversalTime(), records, head.Position, head.Sha256);
         try
         {
             SiloJson.ValidateSegment(segment);

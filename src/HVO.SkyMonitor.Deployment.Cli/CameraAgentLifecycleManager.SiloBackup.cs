@@ -76,7 +76,9 @@ internal sealed partial class CameraAgentLifecycleManager
                 throw InstallerException.Refused("The sealed backup does not contain its bound stock Silo volume and instance.");
             await RestoreStagedDatabasesAsync(temporary, instance, receipt.InstanceId, manifest.StateSnapshot, cancellationToken)
                 .ConfigureAwait(false);
-            var extractedPoint = ReadSiloBackupPoint(Path.Combine(instance, "state"), silo, manifest.Silo!.Versions, receipt.Silo.CutoffUtc);
+            var inventory = manifest.Silo!;
+            var extractedPoint = ReadSiloBackupPoint(Path.Combine(instance, "state"), silo, inventory.Versions,
+                receipt.Silo.CutoffUtc, inventory.SealedFence, inventory.Point.ArchiveReplicationKey);
             if (extractedPoint != receipt.Silo)
                 throw InstallerException.Refused("The staged admission ledger and Silo checkpoint do not match the authenticated cutoff.");
             await RequireAuthorizedDaemonAsync().ConfigureAwait(false);
@@ -177,6 +179,7 @@ internal sealed partial class CameraAgentLifecycleManager
             ["journalSequence"] = point.Sequence,
             ["exactVersions"] = point.VersionCount,
             ["archiveConfigured"] = point.HasArchive,
+            ["archiveTakeoverKeySealed"] = point.ArchiveReplicationKey is not null,
             ["receiptSha256"] = receiptSha256,
             ["archiveSha256"] = record.ArchiveSha256
         };
@@ -194,7 +197,7 @@ internal sealed partial class CameraAgentLifecycleManager
         await SiloInstallation.VerifyAsync(docker, paths, manifest.InstanceId, silo, manifest.Image, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<IReadOnlyList<SiloBackupVersion>> StopSiloForBackupAsync(
+    private static async Task<(IReadOnlyList<SiloBackupVersion> Versions, SiloBackupVersion Fence, string? ArchiveReplicationKey)> StopSiloForBackupAsync(
         ComposeFiles compose, DockerClient docker, InstanceManifest manifest, SiloInstallationIdentity silo,
         CancellationToken cancellationToken)
     {
@@ -224,8 +227,12 @@ internal sealed partial class CameraAgentLifecycleManager
         if (local is not { ProcessId: > 0, ContainerId: { } containerId })
             throw new InstallerException("The verified stock Silo container changed while capture was draining.");
 
+        string? archiveReplicationKey = null;
         if (silo.Archive is null)
             await RequireReplicationHeldAsync(docker, containerId, silo.Bucket, cancellationToken).ConfigureAwait(false);
+        else
+            archiveReplicationKey = await ReadBackupArchiveKeyAsync(docker, containerId, silo.Bucket, silo.Archive, cancellationToken)
+                .ConfigureAwait(false);
         var result = await docker.ExecSiloScriptAsync(containerId, SiloRuntimeProfile.BackupInventoryScript(silo.Bucket), cancellationToken)
             .ConfigureAwait(false);
         if (result.ExitCode != 0)
@@ -252,8 +259,11 @@ internal sealed partial class CameraAgentLifecycleManager
             !versions.Any(static version => version is { DeleteMarker: false, Key: CameraAgentSiloBinding.FenceKey }))
             throw new InstallerException("The Silo version inventory lacks the installed namespace marker or writer fence.");
 
+        var current = await docker.ExecSiloScriptAsync(containerId, SiloRuntimeProfile.ReadFenceScript(silo.Bucket), cancellationToken)
+            .ConfigureAwait(false);
+        var fence = SelectSealedFence(current, versions);
         await StopSiloAsync(local).ConfigureAwait(false);
-        return versions;
+        return (versions, fence, archiveReplicationKey);
 
         async Task StopSiloAsync(SiloContainerObservation runtime)
         {
@@ -279,7 +289,7 @@ internal sealed partial class CameraAgentLifecycleManager
     }
 
     private static SiloBackupPoint ReadSiloBackupPoint(
-        string stateRoot, SiloInstallationIdentity silo, IReadOnlyList<SiloBackupVersion> versions, DateTimeOffset cutoff)
+        string stateRoot, SiloInstallationIdentity silo, IReadOnlyList<SiloBackupVersion> versions, DateTimeOffset cutoff, SiloBackupVersion? fence, string? archiveReplicationKey)
     {
         using var state = OpenColdDatabase(stateRoot, SiloPublicationDatabase);
         using var head = state.CreateCommand();
@@ -296,7 +306,12 @@ internal sealed partial class CameraAgentLifecycleManager
         var point = new SiloBackupPoint(silo.StorageBindingId, silo.Archive is not null, cutoff,
             admitted.IsDBNull(0) ? null : DateTimeOffset.FromUnixTimeMilliseconds(admitted.GetInt64(0)), admitted.GetInt64(1),
             reader.GetInt64(1), reader.GetInt64(2), reader.GetString(3), reader.GetString(4),
-            versions.Count, SiloBackupInventory.HashVersions(versions));
+            versions.Count, SiloBackupInventory.HashVersions(versions))
+        {
+            FenceVersionId = fence?.VersionId,
+            FenceSha256 = fence?.Sha256,
+            ArchiveReplicationKey = archiveReplicationKey
+        };
         if (!new SiloBackupInventory(point, versions).IsValid())
             throw new InstallerException("The stopped application's committed Silo head is absent from the exact version inventory.");
         return point;
@@ -332,7 +347,18 @@ internal sealed record SiloBackupPoint(
     string BindingId, bool HasArchive, DateTimeOffset CutoffUtc, DateTimeOffset? LastAdmissionUtc, long HighestCaptureSequence,
     long Generation, long Sequence, string HeadSha256, string HeadVersionId, int VersionCount, string InventorySha256)
 {
-    public bool IsValid() => Digest(BindingId) && CutoffUtc.Offset == TimeSpan.Zero && CutoffUtc != default &&
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? FenceVersionId { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? FenceSha256 { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ArchiveReplicationKey { get; init; }
+
+    public bool IsValid() => (ArchiveReplicationKey is null || HasArchive && ValidArchiveKey(ArchiveReplicationKey)) &&
+        (FenceVersionId is null && FenceSha256 is null || ValidVersionId(FenceVersionId) && Digest(FenceSha256)) &&
+        Digest(BindingId) && CutoffUtc.Offset == TimeSpan.Zero && CutoffUtc != default &&
         (LastAdmissionUtc is null || LastAdmissionUtc.Value.Offset == TimeSpan.Zero) &&
         HighestCaptureSequence >= 0 && Generation is > 0 and <= 999_999 && Sequence is > 0 and <= 999_999_999_999 &&
         Digest(HeadSha256) && ValidVersionId(HeadVersionId) && VersionCount >= 3 && Digest(InventorySha256);
@@ -340,12 +366,20 @@ internal sealed record SiloBackupPoint(
     internal static bool Digest(string? value) => value is { Length: 64 } &&
         value.All(static c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
+    internal static bool ValidArchiveKey(string? value) =>
+        value is { Length: >= 3 and <= 128 } && value.All(char.IsAsciiLetterOrDigit);
+
     internal static bool ValidVersionId(string? value) => value is { Length: > 0 and <= 64 } &&
         value.All(static c => char.IsAsciiLetterOrDigit(c) || c == '-');
 }
 
 internal sealed record SiloBackupInventory(SiloBackupPoint Point, IReadOnlyList<SiloBackupVersion> Versions)
 {
+    internal SiloBackupVersion? SealedFence => Point.FenceVersionId is { } version
+        ? Versions.SingleOrDefault(item => item.Key == CameraAgentSiloBinding.FenceKey && !item.DeleteMarker &&
+            item.VersionId == version && item.Sha256 == Point.FenceSha256)
+        : null;
+
     public bool IsValid()
     {
         if (Point is null || !Point.IsValid() || Versions is null || Versions.Count != Point.VersionCount)
@@ -358,7 +392,7 @@ internal sealed record SiloBackupInventory(SiloBackupPoint Point, IReadOnlyList<
             Versions.Any(static version => version is { DeleteMarker: false, Key: CameraAgentSiloBinding.FenceKey }) &&
             Versions.Any(version => !version.DeleteMarker && version.Key == head && version.VersionId == Point.HeadVersionId &&
                 version.Sha256 == Point.HeadSha256) &&
-            HashVersions(Versions) == Point.InventorySha256;
+            (Point.FenceVersionId is null || SealedFence is not null) && HashVersions(Versions) == Point.InventorySha256;
     }
 
     internal static IReadOnlyList<SiloBackupVersion> ParseVersions(string output)

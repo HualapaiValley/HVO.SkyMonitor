@@ -3,19 +3,24 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Deployment.Contracts;
+using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.Deployment;
 
 internal sealed partial class CameraAgentLifecycleManager
 {
-    private sealed record SiloActivationIntent(string ReceiptSha256, string RetirementSha256, string TargetDaemonId,
+    internal sealed record SiloActivationIntent(string ReceiptSha256, string? RetirementSha256, string TargetDaemonId,
         string WitnessDirectory, Guid PauseId, DateTimeOffset StartedUtc, string? ArchiveReceiptSha256 = null,
-        string? ReplacementReplicationKey = null);
+        string? ReplacementReplicationKey = null, bool PrimaryLoss = false, string? FormerReplicationKey = null);
+
+    private sealed record SiloActivationInventory(SiloActivationIntent Intent, SiloBackupVersion Fence);
 
     private sealed record SiloActivationCredential(string Access, string Secret);
 
     internal static async Task<JsonObject> ActivateSiloRecoveryAsync(
-        SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken)
+        SiloCommandRequest request, DockerClient docker, CancellationToken cancellationToken,
+        Func<Uri, IOwnerBootstrapClient>? ownerClientFactory = null, Func<Uri, SiloFirstBootClient>? pauseClientFactory = null,
+        Action<InstallationPaths, CatalogInstallationIdentity>? validateCatalog = null)
     {
         var started = Stopwatch.GetTimestamp();
         var captured = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -26,18 +31,21 @@ internal sealed partial class CameraAgentLifecycleManager
                 await CaptureArchivedRecordAsync(captured, entry, data, token).ConfigureAwait(false);
             }).ConfigureAwait(false);
         var point = receipt.Silo!;
-        var retirementRoot = Path.GetFullPath(request.RetirementDirectory!);
-        var retired = await ReadRecoveryFileAsync<SiloRetirementProof>(Path.Combine(retirementRoot, RetirementProofFile),
-            cancellationToken, request.RetirementSha256).ConfigureAwait(false);
-        var old = retired.Intent;
-        if (old.InstanceId != receipt.InstanceId || old.BackupOperationId != receipt.OperationId ||
+        var primaryLoss = request.ConfirmPrimaryLoss is not null;
+        if (primaryLoss && (request.ConfirmPrimaryLoss != receipt.InstanceId || !point.HasArchive ||
+            request.RetirementDirectory is not null || request.RetirementSha256 is not null))
+            throw InstallerException.Refused("Confirmed primary loss requires the exact instance and an independent archive.");
+        var retirementRoot = primaryLoss ? null : Path.GetFullPath(request.RetirementDirectory!);
+        var retired = retirementRoot is null ? null : await ReadRecoveryFileAsync<SiloRetirementProof>(
+            Path.Combine(retirementRoot, RetirementProofFile), cancellationToken, request.RetirementSha256).ConfigureAwait(false);
+        var old = retired?.Intent;
+        if (old is not null && (old.InstanceId != receipt.InstanceId || old.BackupOperationId != receipt.OperationId ||
             old.ReceiptSha256 != request.ReceiptSha256 || old.BindingId != point.BindingId ||
-            old.Generation != point.Generation || old.TargetDaemonId != request.TargetDaemonId)
+            old.Generation != point.Generation || old.TargetDaemonId != request.TargetDaemonId))
             throw InstallerException.Refused("The independently authenticated retirement does not authorize this backup and target.");
-        if (point.HasArchive != (request.ArchiveReceiptFile is not null) || point.HasArchive != (old.Archive is not null))
-            throw InstallerException.Refused("Archive activation requires the corresponding verified retirement and independent archive receipt.");
-        var archiveReceipt = old.Archive is null ? null :
-            await ReadTakeoverArchiveReceiptAsync(request, point, old.Archive, cancellationToken).ConfigureAwait(false);
+        if (point.HasArchive != (request.ArchiveReceiptFile is not null) ||
+            old is not null && point.HasArchive != (old.Archive is not null))
+            throw InstallerException.Refused("Archive activation requires the independently authenticated archive receipt.");
         var newReplicaKey = request.ReplacementReplicationCredentialFile is { } replicaFile
             ? SiloArchiveProbe.ReadCredential(replicaFile).AccessKey : null;
         var daemon = await RequireTargetAsync().ConfigureAwait(false);
@@ -46,12 +54,16 @@ internal sealed partial class CameraAgentLifecycleManager
         var retainedResult = await ArchivedRecordAsync(captured, InstallationResultEntry,
             DeploymentJsonContext.Default.InstallationResult, cancellationToken).ConfigureAwait(false);
         ValidateCanonicalManifest(retainedManifest, allowSiloLayout: true);
-        if (retainedManifest.Silo is not { } retainedSilo || retainedManifest.DockerDaemon.Id != old.SourceDaemonId ||
+        if (retainedManifest.Silo is not { } retainedSilo || old is not null && retainedManifest.DockerDaemon.Id != old.SourceDaemonId ||
+            primaryLoss && retainedManifest.DockerDaemon.Id == daemon.Id ||
             retainedManifest.DockerDaemon.Architecture != daemon.Architecture || retainedManifest.InstanceId != receipt.InstanceId ||
             retainedSilo.StorageBindingId != point.BindingId || retainedSilo.WriterGeneration != point.Generation)
             throw InstallerException.Refused("The retired source and staged Silo identities do not correlate.");
         EnsureCorrelated(InstallationPaths.Create(retainedManifest.ProductRoot, receipt.InstanceId, retainedManifest.Catalog.CatalogId),
             receipt.InstanceId, retainedManifest, retainedResult, allowTransactionalDrift: false);
+        var siloImage = await docker.PrepareSiloImageAsync(daemon.Architecture, allowPull: false, archive: null, cancellationToken)
+            .ConfigureAwait(false);
+        var applicationImage = await docker.ResolveRecoveryImageAsync(retainedManifest.Image, cancellationToken).ConfigureAwait(false);
         var paths = InstallationPaths.Create(request.ProductRoot, receipt.InstanceId, retainedManifest.Catalog.CatalogId);
         using var productLock = OperationLock.Acquire(Path.Combine(paths.OperationsRoot, "deployment.lock"),
             cancellationToken: cancellationToken);
@@ -63,18 +75,26 @@ internal sealed partial class CameraAgentLifecycleManager
             (string?)stageReport["targetDaemonId"] != daemon.Id)
             throw InstallerException.Refused("The staged recovery is not authorized for this backup and daemon.");
         var witness = RequireIndependentWitnessDirectory(request, paths);
-        if (!SiloBackupPoint.Digest(retired.GenesisWitnessSha256))
-            throw InstallerException.Refused("The retirement does not record the live witness binding.");
-        _ = await ReadRecoveryFileAsync<JsonObject>(Path.Combine(witness, GenesisWitnessFile), cancellationToken,
-            retired.GenesisWitnessSha256).ConfigureAwait(false);
+        if (retired is not null)
+        {
+            if (!SiloBackupPoint.Digest(retired.GenesisWitnessSha256))
+                throw InstallerException.Refused("The retirement does not record the live witness binding.");
+            _ = await ReadRecoveryFileAsync<JsonObject>(Path.Combine(witness, GenesisWitnessFile), cancellationToken,
+                retired.GenesisWitnessSha256).ConfigureAwait(false);
+        }
+        var formerKey = request.FormerReplicationCredentialFile is { } formerFile
+            ? SiloArchiveProbe.ReadCredential(formerFile).AccessKey : null;
+        if (primaryLoss && (point.ArchiveReplicationKey is null || point.ArchiveReplicationKey != formerKey))
+            throw InstallerException.Refused("The sealed backup does not bind the former archive replication key supplied for primary loss.");
         var intentPath = Path.Combine(stage, "activation.json");
         var intent = File.Exists(intentPath)
             ? await ReadRecoveryFileAsync<SiloActivationIntent>(intentPath, cancellationToken).ConfigureAwait(false)
             : new(request.ReceiptSha256!, request.RetirementSha256!, daemon.Id, witness, Guid.NewGuid(), DateTimeOffset.UtcNow,
-                request.ArchiveReceiptSha256, newReplicaKey);
+                request.ArchiveReceiptSha256, newReplicaKey, primaryLoss, formerKey);
         if (intent.ReceiptSha256 != request.ReceiptSha256 || intent.RetirementSha256 != request.RetirementSha256 ||
             intent.TargetDaemonId != daemon.Id || intent.WitnessDirectory != witness ||
-            intent.ArchiveReceiptSha256 != request.ArchiveReceiptSha256 || intent.ReplacementReplicationKey != newReplicaKey)
+            intent.ArchiveReceiptSha256 != request.ArchiveReceiptSha256 || intent.ReplacementReplicationKey != newReplicaKey ||
+            intent.PrimaryLoss != primaryLoss || intent.FormerReplicationKey != formerKey)
             throw InstallerException.Refused("This staged activation already binds different recovery authority.");
 
         if (Directory.Exists(stagedInstance))
@@ -83,9 +103,10 @@ internal sealed partial class CameraAgentLifecycleManager
                 throw InstallerException.Refused("Recovery activation requires an empty instance root.");
             await docker.EnsureNoInstanceReferencesAsync(receipt.InstanceId, paths.InstanceRoot, cancellationToken).ConfigureAwait(false);
             await VerifyStagedInstanceAsync(stage, stagedInstance, receipt, archive, cancellationToken).ConfigureAwait(false);
-            CatalogLifecycleManager.ValidateInstalled(paths, RebindCatalog(retainedManifest.Catalog));
+            var verifyCatalog = validateCatalog ?? CatalogLifecycleManager.ValidateInstalled;
+            verifyCatalog(paths, RebindCatalog(retainedManifest.Catalog));
             if (retainedManifest.DeepSkyCatalog is { } deepSky)
-                CatalogLifecycleManager.ValidateInstalled(paths, RebindCatalog(deepSky));
+                verifyCatalog(paths, RebindCatalog(deepSky));
             await RequireTargetAsync().ConfigureAwait(false);
             SafeFileSystem.CreateOwnerDirectory(Path.GetDirectoryName(paths.InstanceRoot)!);
             WriteRecoveryFile(intentPath, intent);
@@ -125,11 +146,12 @@ internal sealed partial class CameraAgentLifecycleManager
             ConfigRoot = paths.ConfigRoot,
             StateRoot = paths.StateRoot,
             DockerDaemon = daemon,
+            Image = applicationImage,
             Catalog = RebindCatalog(retainedManifest.Catalog),
             PreviousCatalog = retainedManifest.PreviousCatalog is { } previous ? RebindCatalog(previous) : null,
             DeepSkyCatalog = retainedManifest.DeepSkyCatalog is { } deep ? RebindCatalog(deep) : null,
             PreviousDeepSkyCatalog = retainedManifest.PreviousDeepSkyCatalog is { } previousDeep ? RebindCatalog(previousDeep) : null,
-            Silo = retainedSilo with { DataRoot = dataRoot, DataRootFileSystem = fileSystem, DataRootDevice = device }
+            Silo = retainedSilo with { ImageId = siloImage.ImageId, DataRoot = dataRoot, DataRootFileSystem = fileSystem, DataRootDevice = device }
         };
         var result = retainedResult with
         {
@@ -138,14 +160,17 @@ internal sealed partial class CameraAgentLifecycleManager
             ConfigRoot = paths.ConfigRoot,
             StateRoot = paths.StateRoot,
             DockerDaemon = daemon,
+            Image = applicationImage,
             Catalog = manifest.Catalog,
             DeepSkyCatalog = manifest.DeepSkyCatalog,
             PasswordFile = passwordFile
         };
         var compose = ComposeFrom(paths, manifest, result);
         var takeover = await ReadArchiveRetirementAsync(request, paths, retainedSilo, cancellationToken).ConfigureAwait(false);
-        if (takeover != old.Archive)
+        if (point.HasArchive != (takeover is not null) || old is not null && takeover != old.Archive)
             throw InstallerException.Refused("The restored archive binding differs from the retired replication authority.");
+        var archiveReceipt = takeover is null ? null :
+            await ReadTakeoverArchiveReceiptAsync(request, point, takeover, cancellationToken).ConfigureAwait(false);
         var application = await docker.InspectContainerAsync(compose.ContainerName, cancellationToken).ConfigureAwait(false);
         var openedPath = Path.Combine(stage, "opened.json");
         if (!File.Exists(openedPath) && application.Exists)
@@ -156,7 +181,8 @@ internal sealed partial class CameraAgentLifecycleManager
             foreach (var (key, value) in new (string, string)[]
             {
                 ("HVO_CONFIG_ROOT", paths.ConfigRoot), ("HVO_STATE_ROOT", paths.StateRoot), ("HVO_CATALOG_ROOT", paths.CatalogRoot),
-                ("HVO_PASSWORD_FILE", passwordFile), ("HVO_SILO_DATA_ROOT", dataRoot)
+                ("HVO_PASSWORD_FILE", passwordFile), ("HVO_SILO_DATA_ROOT", dataRoot),
+                ("CAMERAAGENT_IMAGE", applicationImage.ImageId), ("HVO_SILO_IMAGE", siloImage.ImageId)
             })
                 environment = ReplaceEnvironmentValue(environment, key, value);
             if (manifest.DeepSkyCatalog is { } deepCatalog)
@@ -172,16 +198,13 @@ internal sealed partial class CameraAgentLifecycleManager
         var lifecycleToken = await ReadLifecycleControlTokenAsync(paths, cancellationToken).ConfigureAwait(false);
         ValidateLifecycleControlToken(manifest, lifecycleToken);
         var siloName = SiloRuntimeProfile.ContainerNameFor(receipt.InstanceId);
-        var platform = SiloImagePin.ForArchitecture(daemon.Architecture)!;
-        var siloImage = new SiloImageIdentity(retainedSilo.ImageReference, retainedSilo.ImageId, platform.Architecture,
-            retainedSilo.ImagePlatformDigest, retainedSilo.ImageRelease, retainedSilo.ImageRevision);
         await RequireTargetAsync().ConfigureAwait(false);
         await docker.EnsureSiloDataRootExclusiveAsync(dataRoot, siloName, cancellationToken).ConfigureAwait(false);
         var replicationIntentPath = Path.Combine(stage, "replication-intent.json");
         if (takeover is not null)
         {
             await ProveArchiveAccessAsync(request, paths, takeover, revoked: true, cancellationToken).ConfigureAwait(false);
-            await ClearFrozenArchiveRuleAsync(docker, compose, stage, siloName, dataRoot, siloImage.ImageId, retainedSilo.Bucket,
+            await ClearFrozenArchiveRuleAsync(docker, compose, stage, siloName, dataRoot, siloImage, retainedSilo.Bucket,
                 cancellationToken).ConfigureAwait(false);
         }
         if (!application.Exists)
@@ -191,17 +214,35 @@ internal sealed partial class CameraAgentLifecycleManager
         var storage = await SiloInstallation.VerifyContainerAsync(docker, receipt.InstanceId, siloName, dataRoot, siloImage,
             expectApplication: application.Running, cancellationToken).ConfigureAwait(false);
         var storageId = storage.ContainerId!;
+        if (takeover is not null && primaryLoss)
+            await RequireArchiveCredentialDisabledAsync(request, docker, storageId, takeover, cancellationToken).ConfigureAwait(false);
         if (takeover is null || !File.Exists(replicationIntentPath))
             await RequireReplicationHeldAsync(docker, storageId, retainedSilo.Bucket, cancellationToken).ConfigureAwait(false);
 
         var credentialPath = Path.Combine(stage, "writer.json");
         var preparedInventoryPath = Path.Combine(stage, "inventory-verified.json");
+        SiloActivationInventory inventory;
         if (!File.Exists(preparedInventoryPath))
         {
             await VerifyRecoveredSiloVersionsAsync(docker, storageId, retainedSilo.Bucket, archive.Silo!.Versions, cancellationToken)
                 .ConfigureAwait(false);
-            await CarrySurvivingSiloAuthorityAsync(paths, stage, retirementRoot, retired, cancellationToken).ConfigureAwait(false);
-            WriteRecoveryFile(preparedInventoryPath, intent);
+            if (retired is not null)
+                await CarrySurvivingSiloAuthorityAsync(paths, stage, retirementRoot!, retired, cancellationToken).ConfigureAwait(false);
+            var readFence = await docker.ExecSiloScriptAsync(storageId, SiloRuntimeProfile.ReadFenceScript(retainedSilo.Bucket),
+                cancellationToken).ConfigureAwait(false);
+            var currentFence = SelectSealedFence(readFence, archive.Silo.Versions);
+            if (archive.Silo.SealedFence is { } sealedFence && currentFence != sealedFence)
+                throw InstallerException.Refused("The restored current writer fence differs from the sealed predecessor.");
+            inventory = new(intent, currentFence);
+            WriteRecoveryFile(preparedInventoryPath, inventory);
+        }
+        else
+        {
+            inventory = await ReadRecoveryFileAsync<SiloActivationInventory>(preparedInventoryPath, cancellationToken).ConfigureAwait(false);
+            if (inventory.Intent != intent || !archive.Silo!.Versions.Contains(inventory.Fence) ||
+                inventory.Fence.Key != CameraAgentSiloBinding.FenceKey || inventory.Fence.DeleteMarker ||
+                archive.Silo.SealedFence is { } sealedFence && inventory.Fence != sealedFence)
+                throw InstallerException.Refused("The verified recovery inventory does not bind the sealed predecessor.");
         }
         SiloActivationCredential credential;
         if (File.Exists(credentialPath))
@@ -232,10 +273,10 @@ internal sealed partial class CameraAgentLifecycleManager
             SafeFileSystem.WriteTextAtomic(Path.Combine(secretDirectory, SiloRuntimeProfile.WriterSecretKeySetting), credential.Secret);
             var command = new List<string> { "run", "--rm", "--no-deps", "--no-TTY", "--volume", $"{witness}:/run/hvo-silo-witness" };
             var input = archiveReceipt is null ? null : await StageArchiveTakeoverInputAsync(request, paths, stage, retirementRoot,
-                retired, point, archiveReceipt, cancellationToken).ConfigureAwait(false);
+                retired, point, archiveReceipt, primaryLoss ? retainedManifest.DockerDaemon.Id : null, cancellationToken).ConfigureAwait(false);
             if (input is not null) command.AddRange(["--volume", $"{input}:/run/hvo-silo-takeover:ro"]);
             command.AddRange(["cameraagent", "--hvo-open-recovery-generation", receipt.OperationId.ToString("D"), daemon.Id,
-                retainedSilo.WriterGeneration.ToString(CultureInfo.InvariantCulture)]);
+                retainedSilo.WriterGeneration.ToString(CultureInfo.InvariantCulture), intent.StartedUtc.ToString("O", CultureInfo.InvariantCulture)]);
             ProcessResult opened;
             try
             {
@@ -251,10 +292,9 @@ internal sealed partial class CameraAgentLifecycleManager
         }
         var generation = (int)opening["generation"]!;
         var nextFence = SiloRuntimeProfile.Fence(receipt.InstanceId, credential.Access, intent.StartedUtc, generation);
-        var previousFence = await ReadRecoveredFenceDigestAsync(docker, storageId, retainedSilo.Bucket, archive.Silo!.Versions,
-            cancellationToken).ConfigureAwait(false);
         var fence = SiloRuntimeProfile.ParseScriptResult(
-            await ExecuteOnSiloAsync(SiloRuntimeProfile.AdvanceFenceScript(retainedSilo.Bucket, previousFence, nextFence)).ConfigureAwait(false),
+            await ExecuteOnSiloAsync(SiloRuntimeProfile.AdvanceFenceScript(retainedSilo.Bucket,
+                inventory.Fence.VersionId, inventory.Fence.Sha256!, nextFence)).ConfigureAwait(false),
             "fenced", "writer fence");
         var replacement = manifest.Silo! with
         {
@@ -281,9 +321,11 @@ internal sealed partial class CameraAgentLifecycleManager
         if (!application.Running)
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
                 ["up", "--detach", "--no-deps", "cameraagent"], cancellationToken).ConfigureAwait(false);
-        var ownerState = await VerifyCandidateAsync(new OwnerBootstrapClient(result.Url), docker, compose, paths, manifest, result,
+        var owner = ownerClientFactory?.Invoke(result.Url) ?? new OwnerBootstrapClient(result.Url);
+        var ownerState = await VerifyCandidateAsync(owner, docker, compose, paths, manifest, result,
             manifest.Image, verificationToken, receipt.RuntimeUid, receipt.RuntimeGid, cancellationToken).ConfigureAwait(false);
-        var status = await new SiloFirstBootClient(result.Url).ReadAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
+        var pauseClient = pauseClientFactory?.Invoke(result.Url) ?? new SiloFirstBootClient(result.Url);
+        var status = await pauseClient.ReadAsync(lifecycleToken, cancellationToken).ConfigureAwait(false);
         if (status.Id != intent.PauseId || !status.InForce || status.Resumed || !status.Seeded)
             throw InstallerException.Refused("The replacement is not held by its own recovery admission pause.");
         var verified = await SiloInstallation.VerifyAsync(docker, paths, receipt.InstanceId, replacement, manifest.Image, cancellationToken)
@@ -306,10 +348,12 @@ internal sealed partial class CameraAgentLifecycleManager
         report["writerGeneration"] = generation;
         report["admissionPaused"] = true;
         report["expiryHeld"] = true;
-        report["admissionsAfterCutoff"] = retired.AdmissionsAfterCutoff;
-        report["lastAdmissionAfterCutoffUtc"] = retired.LastAdmissionUtc;
-        report["observedAdmissionGapMs"] = retired.LastAdmissionUtc is { } last
-            ? Math.Max(0, (last - point.CutoffUtc).TotalMilliseconds) : 0;
+        report["admissionsAfterCutoff"] = retired is null ? JsonValue.Create("unknown") : JsonValue.Create(retired.AdmissionsAfterCutoff);
+        report["lastAdmissionAfterCutoffUtc"] = retired?.LastAdmissionUtc;
+        if (retired is not null)
+            report["observedAdmissionGapMs"] = retired.LastAdmissionUtc is { } last
+                ? Math.Max(0, (last - point.CutoffUtc).TotalMilliseconds) : 0;
+        report["primaryLossConfirmed"] = primaryLoss;
         report["verifiedJournal"] = opening["authority"]?.DeepClone();
         if (takeover is not null)
         {
@@ -405,18 +449,14 @@ internal sealed partial class CameraAgentLifecycleManager
         }
     }
 
-    private static async Task<string> ReadRecoveredFenceDigestAsync(DockerClient docker, string id, string bucket,
-        IReadOnlyList<SiloBackupVersion> census, CancellationToken cancellationToken)
+    internal static SiloBackupVersion SelectSealedFence(ProcessResult current, IReadOnlyList<SiloBackupVersion> census)
     {
-        var listed = await docker.ExecSiloScriptAsync(id, SiloRuntimeProfile.BackupInventoryScript(bucket), cancellationToken)
-            .ConfigureAwait(false);
-        if (listed.ExitCode != 0)
-            throw InstallerException.Refused("The restored Silo fence version inventory could not be read.");
-        var versions = SiloBackupInventory.ParseVersions(listed.StandardOutput);
-        var prior = versions.FirstOrDefault(version => version.Key == CameraAgentSiloBinding.FenceKey &&
-            census.Any(item => item.Key == version.Key && item.VersionId == version.VersionId));
-        return census.FirstOrDefault(item => item.Key == prior?.Key && item.VersionId == prior.VersionId)?.Sha256 ??
-            throw InstallerException.Refused("The restored Silo has no sealed previous writer fence.");
+        var fence = SiloRuntimeProfile.ParseScriptResult(current, "current-fence", "writer fence");
+        var versionId = fence.GetProperty("versionId").GetString();
+        var sha256 = fence.GetProperty("sha256").GetString();
+        return census.SingleOrDefault(item => item.Key == CameraAgentSiloBinding.FenceKey && !item.DeleteMarker &&
+            item.VersionId == versionId && item.Sha256 == sha256) ??
+            throw InstallerException.Refused("The current writer fence is absent from the sealed version census.");
     }
 
     private static async Task CarrySurvivingSiloAuthorityAsync(InstallationPaths paths, string stage, string retiredRoot,
@@ -447,7 +487,8 @@ internal sealed partial class CameraAgentLifecycleManager
             var source = Path.Combine(retiredRoot, name);
             var target = CameraAgentStateSnapshot.StorePath(paths.StateRoot, store.RelativePath);
             if (!isProvider && File.Exists(target)) continue;
-            await CopyVerifiedSurvivorAsync(source, target, store.Sha256!, sqlite: true).ConfigureAwait(false);
+            await CopyVerifiedSurvivorAsync(source, target, store.Sha256!, sqlite: true,
+                mergeEnvironment: store.RelativePath == CameraAgentStateLayout.EnvironmentalObservationsStore).ConfigureAwait(false);
         }
         var plan = CameraAgentStateCounters.PlanCarry(floors,
             relative => File.Exists(CameraAgentStateSnapshot.StorePath(paths.StateRoot, relative))
@@ -463,7 +504,7 @@ internal sealed partial class CameraAgentLifecycleManager
             CameraAgentStateCounters.CarryStaged(path, store, plan.Floors);
         }
 
-        async Task CopyVerifiedSurvivorAsync(string source, string target, string expected, bool sqlite)
+        async Task CopyVerifiedSurvivorAsync(string source, string target, string expected, bool sqlite, bool mergeEnvironment = false)
         {
             var temporary = target + $".recovery-store-{Guid.NewGuid():N}";
             var directory = Path.GetDirectoryName(target)!;
@@ -474,6 +515,11 @@ internal sealed partial class CameraAgentLifecycleManager
                 var digest = await SafeFileSystem.CopyPrivateFileAsync(source, temporary, cancellationToken).ConfigureAwait(false);
                 if (digest != expected)
                     throw InstallerException.Refused("The surviving file failed its retirement digest.");
+                if (mergeEnvironment && File.Exists(target))
+                {
+                    await CarryEnvironmentalPollFloorsAsync(temporary, target, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
                 if (sqlite)
                 {
                     foreach (var suffix in CameraAgentStateLayout.SqliteSidecarSuffixes)
@@ -487,6 +533,53 @@ internal sealed partial class CameraAgentLifecycleManager
                 File.Delete(temporary);
             }
         }
+    }
+
+    internal static async Task CarryEnvironmentalPollFloorsAsync(string source, string target, CancellationToken cancellationToken)
+    {
+        using var restored = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = target,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        await restored.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var survivor = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = source,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString());
+        await survivor.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var read = survivor.CreateCommand();
+        read.CommandText = """
+            SELECT source_id, observation_kind, required, next_poll_unix_ms FROM environmental_source_runtime
+            WHERE next_poll_unix_ms IS NOT NULL;
+            """;
+        await using var floors = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        await using var transaction = await restored.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        using var carry = restored.CreateCommand();
+        carry.Transaction = (SqliteTransaction)transaction;
+        carry.CommandText = """
+            INSERT INTO environmental_source_runtime(source_id, observation_kind, required, consecutive_failures, next_poll_unix_ms)
+            VALUES ($source, $kind, $required, 0, $floor)
+            ON CONFLICT(source_id) DO UPDATE SET next_poll_unix_ms = excluded.next_poll_unix_ms
+            WHERE next_poll_unix_ms IS NULL OR next_poll_unix_ms < excluded.next_poll_unix_ms;
+            """;
+        var id = carry.Parameters.Add("$source", SqliteType.Text);
+        var kind = carry.Parameters.Add("$kind", SqliteType.Text);
+        var required = carry.Parameters.Add("$required", SqliteType.Integer);
+        var floor = carry.Parameters.Add("$floor", SqliteType.Integer);
+        while (await floors.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            id.Value = floors.GetString(0);
+            kind.Value = floors.GetString(1);
+            required.Value = floors.GetInt64(2);
+            floor.Value = floors.GetInt64(3);
+            await carry.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task SeedRecoveryPauseAsync(DockerClient docker, ComposeFiles compose, Guid pause,

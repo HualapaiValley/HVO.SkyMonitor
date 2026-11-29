@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
@@ -88,15 +87,6 @@ public static class FirstBootStateInitializer
 
         using var weather = new SqliteSwpcStore(SpaceWeatherServiceCollectionExtensions.CreateStoreSettings(options),
             NullLogger<SqliteSwpcStore>.Instance);
-        var now = DateTimeOffset.UtcNow;
-        var state = await weather.ReadAsync(now, cancellationToken).ConfigureAwait(false);
-        if (state.ProviderHalt is not null)
-            return;
-        var result = await weather.ChangeHaltAsync(new SwpcHaltCommand(seed.Id, state.Revision, now,
-            new(null, new("space-weather.recovery-provider-authority-unknown", now)),
-            state.Products.ToImmutableDictionary(static item => item.Key, static item => item.Value.Checkpoint)),
-            cancellationToken).ConfigureAwait(false);
-        if (result.View.ProviderHalt is null)
-            throw new InvalidDataException("The space-weather provider could not be held during recovery.");
+        await weather.HoldAfterRecoveryAsync(seed.Id, cancellationToken).ConfigureAwait(false);
     }
 }

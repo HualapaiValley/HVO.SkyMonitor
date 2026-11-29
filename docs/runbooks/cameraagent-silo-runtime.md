@@ -853,7 +853,7 @@ hvo-sky-install cameraagent silo-retire-primary --instance-id "$ID" --product-ro
 
 Transfer the reported retirement directory through owner-only storage and retain its reported SHA-256 separately.
 Point both commands at the same live witness ledger even if its mount path differs. Copying a sealed backup and its
-receipt alone provides the offline cutoff. If the old daemon's retirement cannot be proved, keep the stage offline.
+receipt alone provides the offline cutoff. A local-only stage needs authenticated retirement evidence before activation.
 
 ```bash
 hvo-sky-install cameraagent silo-activate-recovery --instance-id "$ID" --product-root "$TARGET_P" \
@@ -865,7 +865,8 @@ hvo-sky-install cameraagent first-resume --instance-id "$ID" --product-root "$TA
 ```
 
 Activation rechecks the sealed files and every exact object version, restores the surviving counters and provider
-ledgers, and rebuilds the catalog through the authenticated journal prefix. It opens a witnessed generation and
+ledgers, and rebuilds the catalog through the authenticated journal prefix. It carries forward later environmental
+poll deadlines, such as a surviving NWS Retry-After, while keeping the sealed observation history. It opens a witnessed generation and
 verifies the replacement's image, storage binding, configuration, and health. At `resume-ready` the recovered capture
 pause, provider holds, and expiry hold are in force. A receipt with newer surviving admissions reports the observed gap.
 Check the cutoff and gap before sending the separate first resume. Rerun activation with the same inputs after
@@ -905,6 +906,44 @@ non-delete replication. Activation checks the retained archive's exact version c
 including the receipt objects, and verifies that the replacement's opening replicated under its exact version ID.
 Check `archiveReplicationVerified` and `archiveAuthority` in the `resume-ready` report. Run `silo-verify`
 and authorize `first-resume` separately. Expiry stays held for the operator's review of retained holds and gaps.
+
+### Recover after total primary loss
+
+Permanently fence the destroyed primary and its storage. On the independent archive, identify and disable
+the former native replication user. Keep the archive reachable and provision the fresh replication user
+described above. Use the original live backup witness directory. For the first generation, the installer
+can bind an unused witness directory and the live archive from the authenticated backup's exact initial opening.
+Subsequent generations require the existing records on both witnesses.
+
+Stage the sealed backup on empty replacement storage. Confirm the backup verification report shows
+`archiveTakeoverKeySealed`. Run `silo-activate-recovery` with the archive options
+in the table above and replace both retirement options with `--confirm-primary-loss "$ID"`. The installer
+checks that the sealed backup names the supplied former replication credential, reads back the independently
+disabled user, and verifies that the archive rejects it. Both live witnesses must agree before the installer
+opens the new writer. Missing archive reachability, a conflicting receipt, a different replication user, or a
+conflicting witness keeps admission fenced. Retry the same activation inputs after correcting the underlying problem.
+
+The replacement imports the verified suffix through the archive receipt, including exact object versions and
+publication identities. The report sets `primaryLossConfirmed` and reports admissions beyond the cutoff as
+unknown. Compare `archiveAuthority` with the retained receipt before the separate `first-resume`. Local-only
+backups and unavailable archives provide an offline inspection cutoff while the primary-loss stage stays fenced.
+
+### Recovery point, time and workspace for #1972
+
+| Scenario | Recoverable point | Time and temporary storage |
+| --- | --- | --- |
+| Local-only cold backup | The sealed admission/SQLite cutoff and exact Silo census. Any admission after the cutoff is a gap unless the original runtime/volume survives. | Capture pauses while work drains, SQLite snapshots and the stopped Silo volume are sealed, and services restart. Budget for the incoming backup, extracted instance and Silo data, SQLite snapshots, and a rebuilt index to coexist on the replacement. |
+| Archive-enabled backup | The later authenticated, verified prefix of the sealed backup and same-generation archive receipt. An unproved or unreplicated suffix remains a gap. | Allow additional verified-copy intake space and time for archive readback and replication catch-up. Keep the sealed backup, witness records and independently retained archive receipt until activation and readback finish. |
+| Disposable stock runtime replacement | Retained-volume repair reopened both fixture admissions. Empty-volume recovery reopened the sealed admission and reported a gap of one, about 1.62 s after the cutoff. | Measured 1.30 s cold backup pause, 1.40 s retained repair, and 1.24 s empty-volume restore/readback. The tar and staged databases occupied 1,396,224 logical bytes. |
+| Disposable archive rebuild | An older SQLite checkpoint at g1/1 extended to the verified archive receipt at g1/7. The suffix beyond it remained unknown. | Index rebuild and exact historical reopen took 192 ms. |
+| Disposable archive takeover with and without a surviving primary | The newer receipt extended the sealed SQLite checkpoint. Both drills verified a new generation opening and kept the existing archive versions intact. | About 18 s from empty-volume extraction through replication readback, including a deliberate archive outage and retry. Each cold volume tar was 81,920 logical bytes. |
+| Disposable #1059 interruption matrix | Seven process exits across staging, fsync/rename, SQLite, publication, acknowledgement, late update and retention deletion. The fixtures verified exact versions and reconciled acknowledged admissions, including replay and retention interactions. | Recovery took 411–546 ms and total measured pause took 423–642 ms. Peak sampled allocated storage was 3,313,664 bytes. Peak RSS was about 319 MiB for the interrupted worker and 1,019 MiB for the recovery test process. |
+
+Measurements are from the pinned Stock Silo integration fixtures on a Linux x86-64 development host with
+local ext4 and a disposable Docker daemon. The crash runs use one or two admissions and report test-process
+RSS with accumulated suite memory. They exclude image or catalog transfer, operator time and production-scale
+history. Measure the actual archive bandwidth, volume size and publication backlog before using these timings
+as an operational RTO.
 
 ## Stock image replacement on the retained data root
 
@@ -1178,9 +1217,8 @@ intake on empty staging storage.
 
 **Replica pairing.** The optional archive (#1969) runs a separately qualified Silo on another host over authenticated
 TLS. See [Provision one-way replication](#provision-one-way-replication) and
-[Archive retention and expiry](#archive-retention-and-expiry) for setup and custody operations. The
-[cutover §12 archive generation witness](../planning/cameraagent-silo-cutover.md#12-downstream-contract-slices)
-is deferred to [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
+[Archive retention and expiry](#archive-retention-and-expiry) for setup and custody operations.
+[Archive-enabled takeover](#take-over-an-archive-enabled-instance) describes the live generation witnesses.
 
 ## Qualification
 

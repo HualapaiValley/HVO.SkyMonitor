@@ -482,7 +482,11 @@ networks:
     {
         RequireBucket(bucket);
         return ScriptPrelude + $$"""
-            mcli replicate rm 'root/{{bucket}}' --all --force >/dev/null 2>&1 || fail 'replication-removal-failed'
+            mcli replicate rm 'root/{{bucket}}' --all --force >/dev/null 2>&1 || true
+            # The pinned server deletes the rule before removing the remote. An isolated cold copy may have
+            # no registered remote and report an error after the rule is already gone.
+            rules="$(mcli replicate export 'root/{{bucket}}' --json 2>/dev/null)" || fail 'replication-unreadable'
+            [[ $rules =~ \"Rules\":[[:space:]]*(null|\[\]) ]] || fail 'replication-removal-failed'
             printf '{"outcome":"cleared"}\n'
             """;
     }
@@ -509,18 +513,19 @@ networks:
             """;
 
     internal static string EnableArchiveRuleScript(string sourceBucket, string targetBucket, Uri endpoint,
-        string admin, string adminSecret, string key, string secret, string policy, bool install)
+        string admin, string adminSecret, string key, string secret, string policy, bool install, bool attachPolicy = true)
     {
         RequireBucket(sourceBucket);
-        var targetAlias = CredentialedArchiveAlias(endpoint, key, secret);
         var add = install ? $$"""
             mcli replicate add 'root/{{sourceBucket}}' --id hvo-independent-archive-v1 --priority 1 \
               --remote-bucket 'replica/{{targetBucket}}' --replicate existing-objects --disable-proxy --path on --disable \
               >/dev/null 2>&1 || fail 'replication-add-failed'
             """ : string.Empty;
-        return ArchiveControlPrelude(endpoint, admin, adminSecret) + $$"""
-            export MC_HOST_replica="$(printf '%s' '{{targetAlias}}' | base64 -d)"
+        var attach = attachPolicy ? $$"""
             mcli admin policy attach archive '{{policy}}' --user '{{key}}' >/dev/null 2>&1 || fail 'archive-policy-attach-failed'
+            """ : string.Empty;
+        return ArchiveControlPrelude(endpoint, admin, adminSecret, (key, secret)) + $$"""
+            {{attach}}
             {{add}}
             mcli replicate update 'root/{{sourceBucket}}' --id hvo-independent-archive-v1 --priority 1 \
               --remote-bucket 'replica/{{targetBucket}}' --replicate existing-objects --proxy disable --sync disable --path on \
@@ -548,16 +553,30 @@ networks:
             $"mcli cat --version-id '{version.VersionId}' 'archive/{bucket}/{version.Key}' 2>/dev/null | sha256sum | cut -d ' ' -f 1"));
     }
 
-    private static string ArchiveControlPrelude(Uri endpoint, string access, string secret) => ScriptPrelude + $$"""
-        export MC_HOST_archive="$(printf '%s' '{{CredentialedArchiveAlias(endpoint, access, secret)}}' | base64 -d)"
+    private static string ArchiveControlPrelude(Uri endpoint, string access, string secret,
+        (string Access, string Secret)? replica = null) => ScriptPrelude + $$"""
+        unset MC_HOST_archive MC_HOST_replica
+        printf '%s' '{{ArchiveAliasConfiguration(endpoint, access, secret, replica)}}' | base64 -d > "$MC_CONFIG_DIR/config.json"
         unset MC_INSECURE MC_DEBUG MC_RESOLVE HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
         mkdir -p "$MC_CONFIG_DIR/certs/CAs"
         cp /run/hvo-silo/certs/CAs/archive.pem "$MC_CONFIG_DIR/certs/CAs/archive.pem"
 
         """;
 
-    private static string CredentialedArchiveAlias(Uri endpoint, string access, string secret) =>
-        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(new UriBuilder(endpoint) { UserName = access, Password = secret }.Uri.AbsoluteUri));
+    internal static string ArchiveAliasConfiguration(Uri endpoint, string access, string secret,
+        (string Access, string Secret)? replica = null)
+    {
+        var aliases = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["archive"] = Alias(access, secret)
+        };
+        if (replica is { } credentials)
+            aliases.Add("replica", Alias(credentials.Access, credentials.Secret));
+        return Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { version = "10", aliases }));
+
+        object Alias(string accessKey, string secretKey) =>
+            new { url = endpoint.GetLeftPart(UriPartial.Authority), accessKey, secretKey, api = "S3v4", path = "on" };
+    }
 
     internal static string RevokeWriterScript(string accessKey)
     {
@@ -573,29 +592,40 @@ networks:
             """;
     }
 
-    internal static string AdvanceFenceScript(string bucket, string previousSha256, byte[] next)
+    internal static string ReadFenceScript(string bucket)
     {
         RequireBucket(bucket);
-        if (!Sha256Pattern().IsMatch(previousSha256))
+        return ScriptPrelude + $$"""
+            key='root/{{bucket}}/{{FenceKey}}'
+            {{ReadCurrentFence}}
+            printf '{"outcome":"current-fence","versionId":"%s","sha256":"%s"}\n' "$version" "${hash%% *}"
+            """;
+    }
+
+    private const string ReadCurrentFence = """
+        stat="$(mcli stat "$key" --json 2>/dev/null)" || fail 'fence-unreadable'
+        [[ $stat =~ \"versionID\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-version-missing'
+        version="${BASH_REMATCH[1]}"
+        hash="$(mcli cat --version-id "$version" "$key" 2>/dev/null | sha256sum)" || fail 'fence-unreadable'
+        """;
+
+    internal static string AdvanceFenceScript(string bucket, string previousVersionId, string previousSha256, byte[] next)
+    {
+        RequireBucket(bucket);
+        if (!SiloBackupPoint.ValidVersionId(previousVersionId) || !Sha256Pattern().IsMatch(previousSha256))
             throw new InstallerException("The recovered fence has no verified predecessor digest.");
         var nextSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(next));
         return ScriptPrelude + $$"""
             key='root/{{bucket}}/{{FenceKey}}'
-            stat="$(mcli stat "$key" --json 2>/dev/null)" || fail 'fence-unreadable'
-            [[ $stat =~ \"versionID\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-version-missing'
-            version="${BASH_REMATCH[1]}"
-            hash="$(mcli cat --version-id "$version" "$key" | sha256sum)"
+            {{ReadCurrentFence}}
             if [ "${hash%% *}" != '{{nextSha256}}' ]; then
-              [ "${hash%% *}" = '{{previousSha256}}' ] || fail 'fence-predecessor-changed'
+              [ "$version" = '{{previousVersionId}}' ] && [ "${hash%% *}" = '{{previousSha256}}' ] || fail 'fence-predecessor-changed'
               [[ $stat =~ \"etag\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-etag-missing'
               etag="${BASH_REMATCH[1]}"
               printf '%s' '{{Convert.ToBase64String(next)}}' | base64 -d > "$work/fence.json"
               mcli put --json --disable-multipart --checksum SHA256 -H "If-Match: $etag" "$work/fence.json" "$key" >/dev/null 2>&1 ||
                 fail 'fence-conflict'
-              stat="$(mcli stat "$key" --json 2>/dev/null)" || fail 'fence-unreadable'
-              [[ $stat =~ \"versionID\":\"([A-Za-z0-9-]+)\" ]] || fail 'fence-version-missing'
-              version="${BASH_REMATCH[1]}"
-              hash="$(mcli cat --version-id "$version" "$key" | sha256sum)"
+              {{ReadCurrentFence}}
             fi
             [ "${hash%% *}" = '{{nextSha256}}' ] || fail 'fence-unverified'
             printf '{"outcome":"fenced","versionId":"%s","sha256":"%s"}\n' "$version" '{{nextSha256}}'
