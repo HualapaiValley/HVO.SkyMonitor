@@ -13,14 +13,13 @@ services:
       OTEL_SERVICE_NAME: hvo-camera
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:?OTEL_EXPORTER_OTLP_ENDPOINT must be set}
       OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:?OTEL_EXPORTER_OTLP_PROTOCOL must be set}
-      CameraAgent__CentralIntegration__Mode: Disabled
       LocalIdentity__DatabasePath: ${CAMERA_AGENT_IDENTITY_DB_PATH:-/app/App_Data/identity/cameraagent_identity.db}
       LocalIdentity__AdminEmail: ${CAMERA_AGENT_ADMIN_EMAIL:-owner@cameraagent.local}
       LocalIdentity__AdminPassword: ${CAMERA_AGENT_ADMIN_PASSWORD:?CAMERA_AGENT_ADMIN_PASSWORD must be set}
       DeviceProvisioning__StateDirectory: /app/data/provisioning
       CameraAgent__RawIngressRoot: /workspaces/HVO.SkyMonitor/data/agent
       Catalog__Root: /app/catalog
-      Catalog__RequiredCatalogId: hyg-v42-production
+      Catalog__RequiredCatalogId: hyg-v44-production
       Catalog__RequiredPackageKind: Production
     ports:
       - "${CAMERA_AGENT_HTTP_PORT:-5130}:8080"
@@ -41,7 +40,7 @@ services:
         source: ${HVO_RUNTIME_DATA_ROOT:-./data}/archive
         target: /workspaces/HVO.SkyMonitor/data/archive
       - type: bind
-        source: ${HVO_RUNTIME_DATA_ROOT:-./data}/catalog
+        source: ${HVO_RUNTIME_DATA_ROOT:-./data}/catalogs/hyg-v44-production
         target: /app/catalog
         read_only: true
     restart: unless-stopped

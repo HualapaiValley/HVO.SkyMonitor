@@ -6,10 +6,12 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.Gallery;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.TestSupport;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -300,6 +302,33 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
+    public void CenteredEmptySatellitePredictionHasItsOwnReadinessState()
+    {
+        using var context = new BunitContext();
+        var (service, clock) = ConfigurePolling(context);
+        var reference = CenteredExposure(103, clock.GetUtcNow().AddSeconds(-10));
+        var layers = new CenteredViewLayer[]
+        {
+            new(new("predicted-satellites", CenteredViewLayerScope.Contributor, reference.Capture.CaptureId), 1,
+                EvidencePin("satellite"), clock.GetUtcNow(), CenteredViewReadiness.AssessedEmpty,
+                nameof(CaptureSatelliteReason.NoExposureSegments), null),
+            new(new("MeasuredTransientTrails", CenteredViewLayerScope.Contributor, reference.Capture.CaptureId), 1,
+                EvidencePin("trails"), clock.GetUtcNow(), CenteredViewReadiness.AssessedEmpty, null, null)
+        };
+        var view = CenteredSingle(reference, 1, layers);
+        service.CenteredCurrentSkyHandler = (_, _) =>
+            ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(
+                CenteredSkyView(view, reference, CenteredViewLiveState.Ready, clock.GetUtcNow())));
+
+        var cut = context.Render<CurrentSkyPage>();
+        var prediction = cut.WaitForElement("[data-layer-kind='predicted-satellites'][data-layer-readiness='NoSegment']");
+        Assert.AreEqual("No segment", prediction.QuerySelector(".layer-readiness-tag")?.TextContent);
+        Assert.AreEqual("No predicted segment for this exposure", prediction.QuerySelector("small")?.TextContent);
+        Assert.IsTrue(prediction.QuerySelector("input")!.HasAttribute("disabled"));
+        Assert.AreEqual("No detection", cut.Find("[data-layer-kind='MeasuredTransientTrails'] .layer-readiness-tag").TextContent);
+    }
+
+    [TestMethod]
     [DataRow(OrbitalTrackPresentation.LayerKind)]
     [DataRow("predicted-satellites")]
     public void CenteredPredictedSatelliteTrackKindsRenderTheSameDiagnosticCopy(string layerKind)
@@ -323,6 +352,56 @@ public sealed partial class CurrentSkyPageTests
             StringAssert.StartsWith(row.QuerySelector("strong")?.TextContent, "Predicted satellite tracks · #103", StringComparison.Ordinal);
             Assert.AreEqual("predicted / exact exposure segment; geometry only, not a detection or visibility claim",
                 row.QuerySelector("small")?.TextContent);
+            Assert.Contains("US Space Force / Space-Track public GP data via CelesTrak",
+                cut.Find("[aria-label='Diagnostics layers'] .satellite-source-credit").TextContent, StringComparison.Ordinal);
+        });
+    }
+
+    [TestMethod]
+    [DataRow("astrometry.capture-cadence", true, "Cadence skipped", "This exposure was outside the configured fit cadence.")]
+    [DataRow("processing.dependency-unavailable", true, "Unavailable", "Measured associations or the catalog prediction were unavailable for this exposure.")]
+    [DataRow("astrometry.capture-cadence", false, "Cadence skipped", "This exposure was outside the configured fit cadence.")]
+    [DataRow("processing.dependency-unavailable", false, "Unavailable", "Measured associations or the catalog prediction were unavailable for this exposure.")]
+    public async Task CenteredAstrometryShowsThePersistedSkipReason(string reason, bool productUnavailable, string status, string explanation)
+    {
+        using var fixture = await CameraAgentArtifactServiceTests.ArtifactFixture.CreateAsync().ConfigureAwait(false);
+        using var context = new BunitContext();
+        var (service, clock) = ConfigurePolling(context);
+        var now = clock.GetUtcNow();
+        var reference = CenteredExposure(103, now.AddSeconds(-10));
+        var definition = CenteredSingle(reference, 1).Base.Definition;
+        var views = new SqliteCenteredViews(fixture.ProcessingStore, clock, NullLogger<SqliteCenteredViews>.Instance);
+        var initial = await views.RegisterBaseAsync(definition, []).ConfigureAwait(false);
+        var key = new CenteredViewLayerKey(AstrometricDiagnosticPresentation.ResidualsLayer,
+            CenteredViewLayerScope.Reference, reference.Capture.CaptureId);
+        if (productUnavailable)
+        {
+            var slot = new ExposureProductSlot(reference.ExecutionId, BuiltInProcessingRecipes.MeasuredAstrometry,
+                MeasuredAstrometrySolutionV1.CurrentSchemaVersion, "assessment");
+            await views.PublishUnavailableProductLayerAsync(initial.Base.BaseId, key,
+                new(reference.Input.Key, slot, ExposureProductAvailability.Unavailable, 1, null, reason),
+                now, CancellationToken.None).ConfigureAwait(false);
+        }
+        else
+        {
+            await views.PublishLayerAsync(initial.Base.BaseId,
+                new(key, 1, null, now, CenteredViewReadiness.Incompatible, reason, null)).ConfigureAwait(false);
+        }
+
+        var view = await views.ReadLatestSingleAsync(definition.Stream).ConfigureAwait(false);
+        Assert.IsNotNull(view);
+        Assert.AreEqual(productUnavailable ? $"centered.product-unavailable/{reason}" : reason,
+            view.Revision.Layers.Single(layer => layer.Key == key).Reason);
+        service.CenteredCurrentSkyHandler = (_, _) =>
+            ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(
+                CenteredSkyView(view, reference, CenteredViewLiveState.Ready, now)));
+
+        var cut = context.Render<CurrentSkyPage>();
+        cut.WaitForAssertion(() =>
+        {
+            Assert.AreEqual(status, cut.Find(".astrometry-card .state-chip").TextContent);
+            Assert.AreEqual(explanation, cut.Find(".astrometry-card .astrometry-reason").TextContent);
+            Assert.IsTrue(cut.Find(".pixel-sky-calculator button").HasAttribute("disabled"));
         });
     }
 
@@ -1877,38 +1956,46 @@ public sealed partial class CurrentSkyPageTests
         };
 
         var cut = context.Render<CurrentSkyPage>();
-        cut.WaitForAssertion(() =>
+        var timeout = TimeSpan.FromSeconds(5);
+        await cut.WaitForAssertionAsync(() => cut.InvokeAsync(() =>
         {
             Assert.AreEqual(1, Volatile.Read(ref presentationCalls));
             Assert.AreEqual(1, Volatile.Read(ref bindCount));
+            Assert.IsTrue(clock.HasTimer(TimeSpan.FromSeconds(15)));
+            Assert.IsNotNull(cut.Find(".sky-layer-canvas--verified"));
             Assert.AreEqual("Ready", cut.Find("[data-layer-kind='star-annotations'] .layer-readiness-tag").TextContent);
             Assert.IsFalse(cut.Find("[data-layer-kind='star-annotations'] input").HasAttribute("disabled"));
             Assert.AreEqual("Unavailable", cut.Find("[data-layer-kind='scene-constellations'] .layer-readiness-tag").TextContent);
             Assert.IsTrue(cut.Find("[data-layer-kind='scene-constellations'] input").HasAttribute("disabled"));
-        });
+        }), timeout).ConfigureAwait(false);
 
         // Recover scene-constellations on the EXACT SAME (BaseId, RevisionId) through the production deferred path
         // via either automatic poll OR manual refresh!
         if (manualRefresh)
         {
-            await cut.Find("button.refresh-link").ClickAsync().ConfigureAwait(false);
+            await cut.InvokeAsync(() => cut.Find("button.refresh-link").ClickAsync()).ConfigureAwait(false);
         }
         else
         {
             clock.Advance(TimeSpan.FromSeconds(15));
         }
 
-        cut.WaitForAssertion(() =>
+        await cut.WaitForAssertionAsync(() => cut.InvokeAsync(() =>
         {
-            Assert.IsGreaterThanOrEqualTo(2, Volatile.Read(ref presentationCalls));
+            Assert.AreEqual(2, Volatile.Read(ref presentationCalls));
+            Assert.AreEqual(2, Volatile.Read(ref bindCount));
+            Assert.IsNotNull(cut.Find(".sky-layer-canvas--verified"));
             Assert.AreEqual("Ready", cut.Find("[data-layer-kind='scene-constellations'] .layer-readiness-tag").TextContent);
             Assert.IsFalse(cut.Find("[data-layer-kind='scene-constellations'] input").HasAttribute("disabled"));
             Assert.IsTrue(cut.Find("[data-layer-kind='scene-constellations'] input").HasAttribute("checked"));
-            Assert.IsGreaterThanOrEqualTo(2, Volatile.Read(ref bindCount));
-        });
+        }), timeout).ConfigureAwait(false);
 
-        await cut.Find("[data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(false);
-        Assert.IsFalse(cut.Find("[data-layer-kind='scene-constellations'] input").HasAttribute("checked"));
+        // Resolve the checkbox and dispatch onchange atomically on the renderer so background renders cannot retire its handler first.
+        await cut.InvokeAsync(async () =>
+        {
+            await cut.Find("[data-layer-kind='scene-constellations'] input").ChangeAsync(false).ConfigureAwait(true);
+            Assert.IsFalse(cut.Find("[data-layer-kind='scene-constellations'] input").HasAttribute("checked"));
+        }).ConfigureAwait(false);
     }
 
     [TestMethod]
@@ -2044,7 +2131,10 @@ public sealed partial class CurrentSkyPageTests
         current = rev2;
         await cut.Find("button.refresh-link").ClickAsync().ConfigureAwait(false);
         Assert.AreEqual(0, Volatile.Read(ref rev2Calls), "Paused live view must NOT load or advance to rev2.");
-        Assert.AreEqual(1, Volatile.Read(ref rev1Calls), "Refreshing must keep the in-flight load for the displayed revision.");
+        // A replacement cancels the original load before the queued replacement can reach the service.
+        var rev1Load = (Calls: Volatile.Read(ref rev1Calls), Canceled: rev1Token.IsCancellationRequested);
+        Assert.AreEqual((Calls: 1, Canceled: false), rev1Load,
+            "Refreshing must keep the original in-flight load for the displayed revision.");
 
         var firstRead = retryFailedLoad
             ? new CameraAgentCenteredPresentationRead(CameraAgentLayeredPresentationStatus.Unavailable, null, "Temporary overlay outage.")
@@ -2396,8 +2486,13 @@ public sealed partial class CurrentSkyPageTests
         descriptor = descriptor with
         {
             Capture = descriptor.Capture with { AgentId = "agent-test", CaptureId = captureId, CaptureSequence = sequence },
-            Timing = descriptor.Timing with { ExposureStartedUtc = startedUtc, ExposureEndedUtc = startedUtc.AddSeconds(2) },
-            Artifact = descriptor.Artifact with { ArtifactId = Guid.Parse($"19231000-0000-0000-0000-{sequence:D12}") }
+            Timing = new(startedUtc.AddSeconds(-1), startedUtc, startedUtc.AddSeconds(2),
+                startedUtc.AddSeconds(3), startedUtc.AddSeconds(4)),
+            Artifact = descriptor.Artifact with
+            {
+                ArtifactId = Guid.Parse($"19231000-0000-0000-0000-{sequence:D12}"),
+                CreatedUtc = startedUtc.AddSeconds(4)
+            }
         };
         var input = new ExposureInputV1(
             new(CenteredStream.Camera, CenteredStream.RunId, captureId),

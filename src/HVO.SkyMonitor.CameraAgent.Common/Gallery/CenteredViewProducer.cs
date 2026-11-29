@@ -27,7 +27,7 @@ internal sealed partial class CenteredViewProducer(
             !input.Raw.Validate().IsValid || input.Geometry.Layout != input.Raw.Layout)
             throw new InvalidDataException("The single preview source does not belong to the admitted camera run.");
 
-        var retained = await views.ReadRegisteredBaseAsync(stream, input.Key.CaptureId, CenteredViewKind.Single, cancellationToken)
+        var retained = await views.ReadRegisteredBaseAsync(stream, input.Key.CaptureId, CenteredViewKind.Single, cancellationToken, includePending: true)
             .ConfigureAwait(false);
         if (retained is not null)
         {
@@ -94,7 +94,7 @@ internal sealed partial class CenteredViewProducer(
         if (configured is null)
             return [];
 
-        var present = configured.Values.ToHashSet();
+        var present = configured.Values.SelectMany(static list => list).ToHashSet();
         var reference = definition.Reference.Capture.CaptureId;
         var layers = new List<CenteredViewLayer>();
         foreach (var binding in CenteredViewLayerBindings.Known)
@@ -107,7 +107,7 @@ internal sealed partial class CenteredViewProducer(
         }
 
         var trailsEnabled = hostOptions.Value.ArtifactRead.MeasuredTransientTrailsEnabled &&
-            hostOptions.Value.TransientDetection.Mode is TransientOperatingMode.Edge or TransientOperatingMode.Hybrid;
+            hostOptions.Value.TransientDetection.Mode == TransientOperatingMode.Edge;
         layers.AddRange(definition.Contributors.Select(member => Initial(
             new(TransientTrailPresentation.LayerKind, CenteredViewLayerScope.Contributor, member.Exposure.Capture.CaptureId), trailsEnabled)));
         return layers;

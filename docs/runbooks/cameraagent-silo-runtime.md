@@ -1,9 +1,9 @@
 # CameraAgent stock Silo runtime
 
 This runbook covers the stock Silo runtime that a Silo-layout CameraAgent instance installs with (#1966). The
-[CameraAgent Silo storage and cutover contract](../planning/cameraagent-silo-cutover.md) defines the layout. Until
-#1968 the CameraAgent store does not yet write to Silo; this runtime provisions, binds and verifies the store and
-holds capture paused until it is authorized.
+[CameraAgent Silo storage and cutover contract](../planning/cameraagent-silo-cutover.md) defines the layout. The
+installer provisions, binds and verifies the store and holds capture paused until it is authorized. CameraAgent
+checks the installed bucket marker and writer fence before using the scoped credential.
 
 The first Silo release uses the centered profile and launches only under the launch hold of contract section 9. Use
 this runtime for qualification and disposable installs until then.
@@ -72,12 +72,13 @@ this runtime for qualification and disposable installs until then.
 ## Install
 
 ```bash
-hvo-sky-install cameraagent install --storage-layout silo --friendly-name "North Camera" \
+hvo-sky-install cameraagent install --friendly-name "North Camera" \
   --catalog-bundle /path/to/catalog.bundle --release /path/to/release   # or --image-ref for an image-only install
 ```
 
-The interactive install wizard does not ask for the Silo layout. It refuses `--storage-layout silo` and every
-`--silo-*` option before it opens, so give every answer on the command line as above.
+Silo is the default for the command line, answers files, and the interactive wizard. The wizard
+keeps an explicit `--silo-image-archive` or the full group of optional Silo archive arguments in
+the answers it checks and saves. Supply these options when starting the wizard.
 
 Before anything is created, the installer refuses an install when any of the following holds:
 - the instance already exists in the other layout, or is an installed Silo-layout instance given any other input (an
@@ -172,12 +173,12 @@ headroom and optional archive again, and confirms that CameraAgent reports the f
 - **Re-run of a completed install.** With the same inputs, the installer verifies the instance as `silo-verify` does:
   container, store, binding, listeners, headroom and archive. It reports every item unchanged and changes nothing.
   With any other input, it refuses and names `silo-verify` as the supported check. A Silo-layout instance is never
-  upgraded, reconfigured or converted in place in this release.
+  reconfigured or converted in place. Image upgrades use the same state contract.
 
 ## Optional archive configuration
 
-An instance may name one archive store for #1969's replication, held to this boundary: the installer verifies it
-read-only and sets up no replication, hold or copy.
+An instance may use one independent archive. The installer offers a read-only admission probe. Archive setup and
+CameraAgent verification are explicit maintenance steps after the source bucket exists.
 
 ```bash
   --silo-archive-endpoint https://archive.example:9443 --silo-archive-bucket hvo-archive \
@@ -202,8 +203,399 @@ read-only and sets up no replication, hold or copy.
 | temporarily unavailable | `archive-unreachable`, `archive-timeout`, `archive-server-error` | degraded: local capture is unaffected |
 | refused | `archive-tls-untrusted`, `archive-tls-failed`, `archive-credential-refused`, `archive-bucket-missing`, `archive-versioning-not-enabled`, `archive-unexpected-response`, `archive-authority-changed`, `archive-credential-changed` | not ready |
 
-**Replica version pairing.** The archive should run the same qualified Silo release as the instance. This boundary
-verifies the archive's identity, authentication and versioning, not its release. #1969 qualifies the pairing.
+### Provision one-way replication
+
+Use the same pinned November 12, 2026 stock image for both Silo servers and use `mc` from that image. The archive
+has a separate Silo deployment identity, failure domain, ext4 data root and credentials. Run both stores with
+`MINIO_FS_OSYNC=on`. Give the source Silo an outbound route to the archive's HTTPS name and trust its CA in
+Silo's `certs/CAs` directory. For an installed source on an internal Docker network, one option is an
+operator-managed TCP relay bound to the private bridge gateway. Resolve the archive's canonical name to that
+gateway inside the source Silo, forward only to the archive, and pass TLS through. CameraAgent separately needs
+direct HTTPS access to the same archive. Its leaf certificate must match the configured name or IP in its
+subject alternative names, carry the TLS Server Authentication extended key usage, and chain to the configured
+archive CA. Keep the local Silo listener private.
+
+On the maintenance system, set `MC_HOST_source`, `MC_HOST_archive`, `MC_HOST_replica` and `MC_HOST_reader` using
+protected service credentials. Use three distinct identities at the archive. Give the stock clients the
+archive CA, for example through `SSL_CERT_FILE` on a private maintenance session. Create an empty dedicated archive
+bucket with `mc mb --with-lock` and two dedicated enabled archive users with no group memberships or attached
+policies. Use the archive administrator for object holds and exact version expiry. Export the source bucket and
+binding from the installed Silo record. Allocate a permanent archive store ID of the form
+`silo-archive-<32 lowercase hexadecimal UUID digits>` and retain it when the endpoint moves.
+
+```bash
+./scripts/silo:archive enable --source-bucket "$source_bucket" --archive-bucket "$archive_bucket" \
+  --store-id "$archive_store_id" --binding "$source_binding_id"
+./scripts/silo:archive verify-enabled --source-bucket "$source_bucket" --archive-bucket "$archive_bucket" \
+  --store-id "$archive_store_id" --binding "$source_binding_id"
+```
+
+The setup checks the server pairing and versioning, writes the archive binding marker on the empty bucket, and
+installs bucket-scoped stock Silo policies. The replication user can receive replicas and tags. Explicit denies
+exclude delete markers, exact version deletes, replicated deletes, lifecycle changes, holds, and retention
+changes. Archive binding and expiry evidence are writable only by archive administration. CameraAgent uses the
+separate reader user. The tool verifies the rule, target, and credential scope after setup and on rerun. Rule
+readback must show asynchronous one-way existing-object replication, both delete options disabled, replica
+metadata modification sync disabled, and proxy reads disabled.
+
+### Activate CameraAgent verification
+
+Configure `CameraAgent:SiloArchive` with the following keys. On an installed instance the existing KeyPerFile
+mount accepts these as owner-only files named `CameraAgent__SiloArchive__<Key>`. Apply the settings before starting
+the app. Use the same values as the verified archive binding and the dedicated read credential.
+
+| Key | Value |
+| --- | --- |
+| `StoreId`, `Bucket`, `SourceBindingId` | The qualified archive store and original source binding |
+| `Endpoint`, `AuthorityPem` | The HTTPS origin and PEM CA content |
+| `AccessKey`, `SecretKey` | The scoped archive reader |
+| `ReplicationEnabled` | `true` after successful rule readback, `false` for archive-only reads |
+| `ReadScratchRoot` | Optional absolute writable physical directory for checked downloads. Defaults to CameraAgent's raw state directory. |
+| `MaximumReadBytes` | Optional per-download limit. Defaults to 512 MiB and can be set up to 5 GiB. |
+
+CameraAgent publishes and opens local captures independently of the archive. The verifier reads the archived
+publication journal entry, manifest, payloads and dependencies by exact version, computes lengths and SHA-256
+from returned bytes, then appends copy receipts to the instance journal. Stock Silo preserves the source
+version ID on this qualified pairing. A current object, ETag, replication status, or replica arriving ahead of
+one of its required reopen dependencies cannot prove a copy. The manifest, required members and required
+reopen dependencies need exact copy proof or an authorized policy-expiry disposition. Local last-copy
+expiry counts after the archive has verified the journal prefix through its settlement. A partial-expiry
+receipt preserves verified surviving copies and records the expired roles. The worker continues to recheck
+any surviving manifest or required copy after restart. Optional members and compute inputs have their own
+availability.
+When a late copy verifies, the publication lookup adopts a new receipt after its journal version joins the
+verified prefix. Previously issued receipt identities remain valid for the evidence they record. The verifier
+confirms the receipt segment and rechecks the required closure at the archive before reporting the publication
+reachable. The worker backs off while a replacement receipt awaits prefix coverage. Local SQLite keeps the
+retry and receipt index. The archive prefix check includes journal segments
+and any referenced checkpoints.
+
+### Inspect, disable and restore
+
+Use the instance lifecycle token in `X-HVO-Installation-Token` for these routes under
+`/api/internal/deployment/lifecycle/silo/archive`.
+
+| Method and route | Result |
+| --- | --- |
+| `GET` | Archive state, qualified store ID and bucket, backlog count, age and logical bytes, latest receipt, and the verified cutoff across the contiguous publication history |
+| `GET /publication?groupId=<id>&revisionId=<revision>` | Status and exact receipt identity for that publication |
+| `POST /read` | Verified bytes for one artifact, with `X-HVO-Content-Sha256`. Send `receipt` from the publication response, `artifactId` and `artifactRevision`. |
+
+`disabled` means verification of new work is off. `pending` means a local publication still needs archive proof.
+`reachable` means the archive answered and the discovered backlog verified. `blocked` covers failed
+authentication, outages, and copies that remain pending through bounded retries, including a capped target.
+`failed` means the evidence or configuration was refused. Backlog bytes include known referenced logical bytes
+and can count shared data more than once. The cutoff advances across expiry only after the manifest and
+each required member and reopen dependency have either verified or been authoritatively settled. It waits
+at any unsettled gap. A settled publication with an expiry shows `policy-expired` and keeps any historical
+receipt. Each receipt reports its verification time. Retain exact receipt identities and digests with
+recovery records for selected restores.
+
+### Local operator workflow
+
+Sign in as this CameraAgent's site owner. **Operations** shows local publication,
+display and storage admission separately from archive verification. Open
+**Storage & retention** to see the installed storage profile, physical headroom,
+reserves, raw and publication staging, restore-cache use, retention reason and
+alarms. The archive row shows whether replication is disabled, waiting on proof,
+reachable, or blocked, with the backlog and contiguous verification cutoff when
+available. Backlog bytes are logical estimates. A reachable archive and an
+empty backlog do not establish backup or recovery readiness.
+
+For a local-only installation, omit `CameraAgent:SiloArchive`. Confirm **Local-only
+Silo** and **Disabled** archive verification. Start with expiry held. The Archive
+gallery is empty until the first capture is published. In **Storage & retention
+→ Retention policy**, inspect the policy document and active exact-version pins.
+Paste a proposed policy, select **Simulate disk pressure** if needed, then run
+**Dry run**. Review the totals and exact version decisions before applying the
+previewed policy. Adding or releasing a pin invalidates the preview. Use the
+artifact ID and revision or the manifest group ID and revision from capture
+detail. Both identify roles owned by this instance.
+
+The same owner controls are available under `/api/v1/operations/silo`. Use a local
+owner API key with read access for inspection and read-write access for changes
+or downloading into the cache. Browser-session mutations require antiforgery
+validation. Keep keys out of URLs and logs.
+
+| Method and route | Result |
+| --- | --- |
+| `GET /status` | Local readiness, physical capacity and reserves, staging and cache use, archive verification, and bounded alarm codes |
+| `GET /retention?afterPin=<cursor>` | Current policy and one page of active exact-version pins |
+| `POST /retention/preview` | Evaluate the proposed `policy` with `asOfUtc` and `underPressure`, without installing it |
+| `GET /retention/dry-run` | Evaluate the installed policy at the requested time and pressure scenario |
+| `PUT /retention/policy`, `PUT /retention/pin` | Journal a policy or update an exact-version pin |
+| `POST /restore/plan`, `/restore/batch`, `/restore/file` | Plan, verify or read a bounded selection through the same restore contract below |
+
+Keep the dry-run timestamp fixed when comparing policies. `within-policy` means
+the version is not due. `held-reference` covers holds, shared retained references,
+leases, staging and unsettled authority. `verify-survivor` requires the worker to
+prove and protect an archive copy before local eviction.
+`last-copy-policy-or-survivor-required` needs explicit expiry authorization or a
+protected survivor. `expire-role` proposes permanent role expiry.
+`confirmed-abandoned` describes an unreferenced exact version. These forecasts
+do not authorize a deletion. The sweep rechecks holds, authority, protection and
+physical reclaim budget before acting. The dry run can show eligibility while
+the policy's expiry hold is on.
+
+For capacity triage, measure actual allocated growth over representative day,
+twilight and night windows. Divide free bytes above the installer, catalog,
+cleanup and in-flight reserves by measured net allocated bytes per hour.
+Account separately for the Silo and State filesystems when they differ. Size
+staging and restore-cache limits for the real cadence and expected outage or
+restore window. Use the smaller usable margin. Avoid treating logical expiry
+bytes as free space. If storage admission pauses, check the physical margin,
+staging fill and reclaim alarms before changing retention. If reclamation is
+waiting, check for actual free-space recovery or trash drain. Follow the Silo
+lifecycle procedure for any restart and leave manually managed bucket contents
+alone. During an archive outage, check target capacity, TLS, credentials and
+replication on the qualified pairing while local publication and display
+continue where their own requirements are met.
+
+In Archive, open a capture and select **Inspect capture revisions**. The existing
+preview and revision navigation is preserved. The Silo inspection lists exact
+published groups and revision identities and the available roles, including
+raw. A centered view can also be inspected by its selected base and revision.
+Local and archived describe a transfer source. Temporarily unavailable means
+the source could not be checked. Expired means a policy disposition exists,
+and missing means an expected version could not be found. An archived delayed
+copy can require retrieval before a transfer is possible.
+
+Review the estimated online bytes before selecting **Restore this page**.
+Progress counts checked objects and verified logical bytes. A partial result
+keeps the page available for retry and reports each unavailable input. Cancel
+to interrupt the current restore. Already verified cache entries can be reused
+when retrying the same selection. A completed batch can move to the next page
+using its cursor. A changed selection requires a fresh inspection.
+
+For incident recovery, leave capture paused or fenced while you check writer
+binding, exact local history and surviving backup evidence. Use `silo-verify`
+and the instance recovery procedure for the installed release. A selected
+restore populates a bounded cache for inspection and reuse. Instance recovery
+requires the verified backup, generation witnesses and recovery cutoffs
+described in the [cutover contract](../planning/cameraagent-silo-cutover.md#75-recovery).
+The archive cutoff here measures replication verification. Read admission,
+authority and complete-publication cutoffs from recovery evidence when available
+in the installed release (#1972). After recovery, verify local publication and
+display, physical reserves and any archive gap before resuming capture.
+
+### Restore through the instance cache
+
+Use the instance lifecycle token in `X-HVO-Installation-Token` on these POST routes under
+`/api/internal/deployment/lifecycle/silo/restore`.
+
+| Route | Request and result |
+| --- | --- |
+| `/plan` | Send a `selection` containing a `captureId`, an `artifactId` with an optional `revisionId`, a stack `baseId` and `revisionId`, a `fromUtc` and exclusive `toUtc`, or an `observingDate`. UTC ranges can be up to seven days. An observing date uses the deployed sunrise calendar. |
+| `/batch` | Send the same request with `cursor` set to the plan's `page`, plus its `selectionSha256` and `availabilitySha256`. The response lists the exact verified objects and any inputs that became unavailable. |
+| `/file` | Send one planned `input` and its `bytes`. The response streams the checked file with `X-HVO-Content-Sha256`. |
+
+Plans list the exact required roles, source tiers and versions, and expected byte counts before downloading
+payloads. Set `purpose` to `Display` for the reopen set, `Reprocess` for the compute set, or `All` for both.
+An optional `roles` array selects publication members by role name. Associated sidecars and required
+dependencies are included. `transfer-ready` means exact-version metadata permits a transfer. The batch
+verifies the actual bytes. A delayed tier reports `retrieval-required`.
+
+Keep the current request and its `page` cursor to retry an interrupted or incomplete batch. A complete
+batch supplies `next` when the frozen selection has more pages. Save that cursor before advancing so a
+client can resume after a CameraAgent restart. If the selection digest changes, preview that page again.
+A complete batch means its required objects verified. Read a file through `/file` to keep that file pinned
+while consuming it. Later batches can evict an earlier file and a later read checks it again.
+
+The cache lives in the instance State directory at `.silo/restore-cache`. Set
+`CameraAgent:Silo:RestoreCacheMaximumBytes` (default 1 GiB) and
+`CameraAgent:Silo:RestoreCacheMaximumAgeMinutes` (default 60) in the installed settings. Transfers reserve
+space through the Silo disk budget and lease the exact versions they read. The cache also serves exact
+time-lapse inputs and archive fallback for historical artifact reads.
+
+### Archive verification and receipt reads
+
+The worker uses at most four publication attempts per pass, a 45-second deadline per attempt, and exponential
+retry from two seconds to about four minutes per publication. A verified publication becomes due for a repeat
+check after one day. Restore reads are serialized and use one bounded scratch file. Use a scratch filesystem with
+headroom for the configured limit. When connectivity, credentials or headroom recover, the worker rechecks the same versions.
+Silo retries asynchronous replication through its scanner. Check archive capacity and the source's replication
+target separately, then use the stock resync command only for an authorized catch-up. Resync can re-transfer
+previously expired versions, so archive disposition remains authoritative for the exact version.
+
+To disable new replication, use `scripts/silo:archive disable` with the same arguments and verify with
+`verify-disabled`. Set `ReplicationEnabled=false` and keep the reader settings. A replacement CameraAgent can
+use those reader settings with replication disabled and the retained receipt identity. It reads the archive
+directly after complete source loss, rechecks the receipt and manifest, and streams the selected artifact
+only after its exact byte length and digest verify. This selected restore path is separate from backup and
+instance recovery.
+
+### Archive retention and expiry
+
+Source delete markers suppress the source's current object. An explicit source version deletion removes that
+version at the source. Both operations leave an already verified archive version intact under the installed
+rule. Treat source lifecycle results as source-only. The pinned release has separate lifecycle actions for
+current versions, noncurrent versions and delete markers. The qualified archive uses no bucket lifecycle
+rules. It keeps journal, checkpoint, manifest and disposition metadata; payload expiry uses exact versions
+under the archive owner's independent policy.
+
+Each copy receipt records archive custody, the exact-version retention policy, and observed Object Lock
+protection. An archive administrator can qualify protection with an exact-version legal hold. Archive expiry
+must wait for applicable holds and all references to a shared payload. After that review, use the archive
+administrator's protected alias to run the explicit expiry operation:
+
+```bash
+./scripts/silo:archive expire --archive-bucket "$archive_bucket" --store-id "$archive_store_id" \
+  --binding "$source_binding_id" --key "$payload_key" --version-id "$version_id"
+```
+
+The tool records an immutable intent before deleting the exact version, and a completion entry after it
+confirms absence. A rerun completes an interrupted operation. A selected read returns `policy-expired` for that
+version after completion. An absent version without completed disposition is missing. A newer version of the
+same key has its own custody, and a late arrival of the exact expired version remains expired until the archive
+administrator resolves it under the policy. Keep instance backups on their existing schedule.
+
+### Local tier retention
+
+New installations start with expiry held. Use the authenticated lifecycle routes under
+`/api/internal/deployment/lifecycle/silo/retention` to inspect and control Silo retention.
+
+| Request | Parameters or body |
+| --- | --- |
+| `GET /` | Current policy and a page of active pins. Pass the returned `nextPin` as `afterPin` to continue. |
+| `POST /preview` | Supply `policy`, `asOfUtc` and `underPressure` to preview a proposed policy. |
+| `GET /dry-run` | Supply `asOfUtc` and `underPressure`. The response identifies physical versions, participating roles, and candidate decisions. |
+| `PUT /policy` | Supply `expiryHeld` and `roles`. Each role may specify `maximumAge` as a .NET duration, `expireUnderPressure`, and `allowLastCopyExpiry`. Use a role name for a specific rule or `full`, `display`, or `metadata` for a tier default. |
+| `PUT /pin` | Supply `pinId`, `kind` (`member` or `manifest`), `artifactId`, `revision`, `active`, and `reason`. Use the same pin ID with `active: false` to release it. |
+
+For a canary, inspect a dry run at a fixed time while expiry is held. Enable a
+role's last-copy expiry only when losing its last usable copy is intentional.
+Keep display and manifest policies independent of full-fidelity payloads when
+maintaining display history.
+
+| Optional setting | Effect |
+| --- | --- |
+| `CameraAgent:Silo:DataRoot` | Set this to the Silo data directory as seen by CameraAgent. A read-only mount is sufficient. On Linux, CameraAgent can then measure allocated blocks in `.minio.sys/tmp/.trash` as well as filesystem headroom. When omitted, CameraAgent uses the State filesystem's headroom and has no trash sample. Use that default when State and Silo share a filesystem. |
+| `CameraAgent:Silo:ReclaimCaptureHourBytes` | Set this positive byte count from the allocation budget for one hour of capture at the installed cadence. It defaults to half of `MaximumStagedBytes`. The pending measured-allocation limit is the smaller of this setting and 5% of Silo filesystem capacity. |
+
+After a resize or data-root change, CameraAgent starts measuring from the new
+baseline. A jump in free space or a smaller trash count at that point earns no
+reclaim credit. Pending entries can still settle on later physical progress or
+an applicable empty-trash sample. When exact allocation is unknown and trash is
+observed, CameraAgent keeps the pending count until it observes trash empty.
+This prevents a small object's allocated `xl.meta` blocks from being credited
+as several drained objects.
+
+The archive reader verifies each survivor's exact version and its non-expiring
+legal hold. Optional `CameraAgent:SiloArchive:CustodyAccessKey` and
+`CustodySecretKey` credentials can establish that hold. Scope this separate
+credential to legal-hold updates on the intended versions. The archive owner
+manages subsequent release of the physical legal hold.
+
+### Capture storage profiles
+
+Add `captureProfiles` to the body of `PUT /policy`. Silo journals the policy and
+applies it to retained captures as well as new ones. A weekly or date-exception
+window ID from the capture's admission evidence takes precedence over its
+`Day`, `Twilight`, or `Night` condition. The condition uses retained
+acquisition evidence when available. Otherwise CameraAgent uses the geometric
+solar altitude at exposure start for the capture's verified deployment-location
+version. Day begins at 0°, night includes −12° and below, and twilight lies
+between. A capture with no matching evidence uses the global role and tier rules.
+
+Each profile rule selects a role and can narrow it by `mediaType`, `variant`,
+or both. The most specific matching rule wins, with a named variant taking
+precedence over a media-type-only rule. Unspecified roles use the global rules.
+The age begins at the Silo publication's recorded time. A zero age makes the
+role eligible as soon as its holds release. A profile rule authorizes expiry
+of the last copy, so inspect `GET /dry-run` with `expiryHeld` still enabled
+before enabling expiry.
+
+This example keeps JPEG previews for seven days after daytime captures. It
+releases full-size and packed presentation copies after their holds settle.
+The `centered-archive` rule gives a Storage step's archive selection one hour
+of required dependency protection. Use a longer interval if that selection
+must remain reopenable longer.
+
+```json
+{
+  "expiryHeld": true,
+  "roles": [],
+  "captureProfiles": [
+    {
+      "name": "daytime",
+      "skyConditions": ["Day"],
+      "variants": [
+        { "role": "raw", "maximumAge": "00:00:00" },
+        { "role": "calibrated", "maximumAge": "00:00:00" },
+        { "role": "combined", "maximumAge": "00:00:00" },
+        { "role": "preview", "maximumAge": "00:00:00" },
+        { "role": "annotatedPreview", "maximumAge": "00:00:00" },
+        { "role": "preview", "mediaType": "image/jpeg", "maximumAge": "7.00:00:00" },
+        { "role": "annotatedPreview", "mediaType": "image/jpeg", "maximumAge": "7.00:00:00" },
+        { "role": "centered-view", "maximumAge": "7.00:00:00" },
+        { "role": "centered-archive", "maximumAge": "01:00:00" }
+      ]
+    }
+  ]
+}
+```
+
+Use `"windowIds": ["morning"]` to bind a profile to a configured schedule
+window named `morning`. Window IDs and variant names are case-sensitive.
+Profile role and media-type matches are case-insensitive.
+
+#### JPEG output in the capture graph
+
+Use the `JpegEncoding` processing step with `durable-local` publication for
+each presentation output. This example takes its packed inputs from the
+installer graph's `CombinedPreview` and `PresentationMaterializer` nodes.
+Add the JPEG node IDs to the Storage node's dependencies if its archive
+selection should include them.
+
+```json
+[
+  {
+    "id": "PreviewJpeg",
+    "type": "JpegEncoding",
+    "order": 82,
+    "dependsOn": ["CombinedPreview"],
+    "publication": { "persistence": "durable-local" },
+    "options": { "sourceRole": "Preview", "outputVariant": "preview-jpeg", "jpegQuality": 85 }
+  },
+  {
+    "id": "AnnotatedPreviewJpeg",
+    "type": "JpegEncoding",
+    "order": 83,
+    "dependsOn": ["PresentationMaterializer"],
+    "publication": { "persistence": "durable-local" },
+    "options": { "outputVariant": "annotated-preview-jpeg", "jpegQuality": 85 }
+  }
+]
+```
+
+`sourceRole` defaults to `AnnotatedPreview`, and JPEG quality accepts 1–100.
+Use `memory-only` for packed intermediates when they are needed only inside
+the graph. Keep them durable if an operator must render those exact layers
+again from the packed pixels. Raw, calibrated, and combined artifacts retain
+their original precision. The centered live view preview has its own JPEG
+encoding and retains the quality recorded with the view.
+
+#### Holds and reopening
+
+Every accepted capture first commits its raw bytes and evidence durably. The
+initial Silo publication is required even for a zero-age raw rule. Pending lanes,
+recent inputs, in-flight centered windows and their actual stack contributors,
+replay choices, pending publication, and exact restore leases can extend the
+time bytes remain. A shared Silo version remains while any reference needs it.
+Archive replication and archive-owner custody apply independently. CameraAgent
+records role expiry only after all authoritative copies are proven absent under
+the authorized intent. Archive detail identifies settled roles as **Policy
+expired**.
+
+With the example policy, a single or stack and each of its published layer
+revisions can be reopened for seven days from that revision's publication.
+During that period the manifest holds its exact required preview, closed-window
+evidence, displayed science, and required layers. A current live revision or
+an explicitly saved selection pins that exact revision beyond the age limit.
+A later layer revision has its own publication time and hold. Optional science
+and the source inputs needed to recompute a view can expire sooner once their
+own holds release. Set a longer age or pin exact revisions to keep those
+sources. The archive owner must honor applicable holds when expiring copies.
 
 ## Credentials
 
@@ -211,7 +603,9 @@ verifies the archive's identity, authentication and versioning, not its release.
 | --- | --- | --- |
 | Silo root user and password | `config/silo-root/` (0600), mounted read-only at `/run/hvo-silo` | Silo only |
 | Writer access key and secret | `config/secrets/CameraAgent__Silo__AccessKey`, `__SecretKey` (0600) | CameraAgent only |
-| Archive authority and credential | `config/silo-archive/authority.pem`, `credential` (0600) | The installer only, until #1969 |
+| Read-only installer probe | `config/silo-archive/authority.pem`, `credential` (0600) | Installer |
+| Runtime archive reader | Archive KeyPerFile settings (0600) | CameraAgent |
+| Archive replication user | Stock source Silo's target configuration | Source Silo |
 
 - No secret is ever on a command line. The installer runs its scripts inside the Silo container through standard
   input. Silo itself generates the writer key.
@@ -401,9 +795,13 @@ Never disable the old key before step 6 shows the new key ready.
   `--json` also reports `headroom` (`availableBytes`, `totalBytes`, `requiredBytes`, `state`), `archive` (`state`,
   `reason`, `certificateMatchesInstall`), `writerAccessKeyId`, `writerRotated` (the fence has changed since install)
   and `fenceVersionId`.
-- **Health:** the Compose health check calls Silo's `/minio/health/live`. CameraAgent's own health is unchanged.
-- **Capacity:** the headroom reserve above is the readiness signal. Silo trash is under `.minio.sys/tmp/.trash` and is
-  purged on Silo restart (contract 7.4). Spool and reclaim budgets and the pressure pause belong to #1970 and #1973.
+- **Health** uses Silo's `/minio/health/live` in Compose. CameraAgent's `/alive`
+  reports process liveness. Its `/health` dependency checks report local Silo
+  publication readiness, disk pressure and capture admission. The optional
+  archive check can be degraded independently of local publication. A healthy
+  process does not imply that capture can continue under disk pressure.
+- **Capacity** uses the installer headroom reserve and the CameraAgent staging limits below. Silo purges
+  `.minio.sys/tmp/.trash` on Silo restart (contract 7.4). Reclaim budgets and policy are tracked in #1970 and #1973.
 
 ## Durability setting
 
@@ -414,23 +812,70 @@ Never disable the old key before step 6 shows the new key ready.
   then issues `sync(2)` before returning.
 - With it on, an acknowledged version is meant to survive power loss on ext4 that honors flush (contract 5.2). That is
   the design, not a measured guarantee. A process crash (SIGKILL) has been qualified. A physical power cut has not been
-  measured, and that proof is #1968/#1974 work.
+  measured. Physical host power-loss testing is tracked in #2126.
 - `scripts/qualify:silo-runtime` measures the cost (`osync-cost`). `sync(2)` is host-wide, so the cost depends on other
   dirty data on the host. The native ARM64 measurement on physical storage is the relevant one.
 
-## Uninstall, purge and unsupported operations
+### CameraAgent payload and verification limits
 
+- Each object is written in one create-only PUT with a supplied SHA-256. The ceiling is 5 GiB per object. CameraAgent
+  does not initiate multipart uploads. The installed writer policy grants no multipart cleanup authority.
+- CameraAgent checks length and SHA-256 via exact-version GET. A lost response body reports store unavailability and
+  can be retried. A completed read with the wrong bytes reports an integrity failure. A confirmed missing version is
+  reported separately.
+- Raw ingress syncs the local payload and evidence before it commits admission and the pending Silo publication row.
+  Publication advances independently. `CameraAgent:Silo:MaximumStagedBytes` and `MaximumStagedFiles` default to
+  2 GiB and 4,096 files. Pending raw admission and the publication spool each enforce those limits. The raw pressure
+  fence stops new exposures while pending admissions drain. It leaves operator and installer controls in effect.
+  Allow roughly twice the configured staging byte limit at peak while raw admission files and publication-spool copies
+  coexist. The local raw pair is reclaimed after P4 and directory synchronization.
+- The `silo-storage` health check reports the writer binding, journal-head probe, and publication recovery status. The authorized
+  `POST /api/internal/deployment/lifecycle/silo/verify-history` route checks the local admission database, verifies the
+  journal through its indexed cutoff, and reads retained roles by exact version. The response reports the cutoff and
+  counts for verified, unavailable, expired, damaged and missing roles. Damaged bytes return HTTP 409, missing
+  required versions return 410, and temporary unavailability returns 503. Full verification can take time proportional to retained
+  history.
+- Centered archive receipts bind selected output revisions and their evidence. The Silo catalog verifies those exact
+  dependencies before the receipt becomes visible. Current Sky follows the catalog's open live interval during
+  publication and recovery.
+
+### #1968 publication measurement
+
+On 2026-11-26, the `MeasureStockSiloDurabilityCost` test in `CameraAgent.IntegrationTests` ran on Linux amd64 on
+`hvo-dev-04`, using the pinned stock image, Linux Docker overlay storage and a loopback endpoint. Each setting started
+with a fresh bucket and State directory. Each serial sample staged and committed 144 groups with 288 payloads totaling
+1,017,004,032 bytes. Each direct-I/O sample transferred 24 objects of 6,996,992 bytes.
+
+| Measurement | Sync off | Sync on | #1964 Pi baseline |
+| --- | ---: | ---: | ---: |
+| Committed ingest (Mb/s) | 64.04 | 75.82 | 312 |
+| PUTs / GETs per 144 commits | 576 / 1,728 | 576 / 1,728 | 720 / 1,440 |
+| Commit latency p95 / p99 (ms) | 1,706 / 3,237 | 1,271 / 1,430 | — |
+| Direct PUT, one / eight workers (Mb/s) | 1,966 / 7,727 | 1,239 / 1,482 | 1,038 / 1,580 |
+| Exact GET + SHA-256, eight workers (Mb/s) | 4,550 | 11,416 | 1,972 direct GET |
+| Client CPU time / peak working set | 58.66 s / 421.67 MiB | 47.32 s / 443.76 MiB | — |
+
+The sync-on sample used four PUTs and twelve GETs per group. The group path adds local fsync, serialized journal and
+catalog transactions, and independent payload and manifest verification around group commit. Direct sync-on loopback
+I/O sustained enough throughput to exceed committed ingest. The higher sync-on committed rate in this single pair is
+inconclusive given the host-wide effects of `sync(2)`, the nonmatching topology and the separate #1964 import path.
+The 312 Mb/s comparison remains open for installed workload qualification. [#1964 baseline](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
+
+## Silo lifecycle operations
+
+- Use `status` to inspect a Silo instance, `cameraagent silo-verify` to verify it, and
+  `cameraagent first-resume` to lift the first-boot pause after verification.
+- `cameraagent upgrade` changes the CameraAgent image within the
+  [baseline state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
+  `cameraagent rollback` starts the retained compatible image on the live state.
 - `cameraagent uninstall` pauses capture, then `compose down` removes both containers and both networks. It keeps the
-  state root and the Silo data root. The Silo image stays in Docker.
-- `cameraagent purge` deletes the whole instance root, including the Silo data root.
-- `upgrade`, `rollback`, `reinstall`, `backup`, `restore`, `reset-state` and the catalog commands refuse a Silo-layout
-  instance before changing anything. Installers released before #1966 refuse it as well, because its manifest declares
-  `cameraagent-silo-install-v1`.
-- `cameraagent owner-recovery` and the lifecycle control worker refuse a Silo-layout instance as well. Only status,
-  `first-resume`, `silo-verify`, `uninstall` and `purge` act on one.
-- **An uninstalled Silo-layout instance cannot be started again in this release.** No command starts it, and an install
-  re-run refuses it because it is no longer installed. Keep its state and data root for #1972's recovery, or purge it.
-- New-layout backup and recovery are #1972.
+  state root, the Silo data root and the Docker image. Use `cameraagent reinstall` to start the preserved instance.
+- `cameraagent purge` deletes the whole instance root, including the Silo data root, after exact instance confirmation.
+- `catalog select` and `catalog rollback` manage the instance's catalog selection.
+- Run `cameraagent lifecycle-worker` for Drain and scheduled Restart. Use `cameraagent recover-owner`
+  as the recorded runtime account to recover the local owner on an installed instance.
+- `cameraagent backup`, `cameraagent restore` and `cameraagent reset-state` refuse the Silo layout.
+  Silo backup and restore are tracked in [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
 
 ## Stock image replacement on the retained data root
 
@@ -446,10 +891,9 @@ uses the same storage drain:
 
 On an installed instance, as the user that installed it, with `jq` on the host:
 
-- **No other writer.** Before the stop it records every object version in the bucket with the SHA-256 of its bytes,
-  read through the store. After the replacement it reads them again and requires the same versions with the same bytes
-  (step 4). That assumes nothing writes to the store meanwhile, which holds in this release: CameraAgent does not write
-  to Silo until #1968. Reading every version takes time in proportion to the data stored.
+- **No other writer.** Keep every additional bucket writer stopped through step 4. The procedure stops CameraAgent
+  before recording every object version and its SHA-256. It compares the full inventory after replacement, then
+  starts CameraAgent. Reading every version takes time in proportion to the data stored.
 - **Exclusivity, proved before the stop and after it.** The installer's own check makes the same proof (above), so
   `silo-verify` refuses what it refuses. Step 2 lists every other container, running or not, and refuses unless each
   of its mounts is proved apart from the data root. It runs once before the stop, so a refusal then changes nothing,
@@ -481,7 +925,8 @@ On an installed instance, as the user that installed it, with `jq` on the host:
   - A file hard-linked from inside the data root is another name for that one file, not a mount of the data root, and
     is not detected.
 - **What a stop leaves.** Any failed step stops the procedure once, names what failed, and says what the step it reached
-  leaves and how to recover. Nothing has changed before the stop. After it, Silo stays stopped, its original container
+  leaves and how to recover. The opening verification runs before stopping CameraAgent. If the replacement inventory
+  fails, CameraAgent stays stopped. Silo stays stopped, its original container
   kept, whenever its data root is not proved its own; start it only once nothing else references the data root. When
   the original container is removed, the message gives the command that starts the replacement. A completed inventory
   taken before the stop is kept, and the message names it; remove its folder when done. An inventory that did not
@@ -491,7 +936,7 @@ On an installed instance, as the user that installed it, with `jq` on the host:
 
 ```bash
 ID='<instance-id>'; P='<product-root>'; HVO=hvo-sky-install
-N=${ID//-/}; I=$P/cameraagents/$ID; SILO=hvo-skymonitor-$N-silo; DATA=$I/silo; BUCKET=hvo-$N; set -Eeuo pipefail; umask 077
+N=${ID//-/}; I=$P/cameraagents/$ID; APP=hvo-skymonitor-$N; SILO=$APP-silo; DATA=$I/silo; BUCKET=hvo-$N; set -Eeuo pipefail; umask 077
 ROOT_ENV='export MC_HOST_root="http://$(cat /run/hvo-silo/root-user):$(cat /run/hvo-silo/root-password)@127.0.0.1:9000"'
 COMPOSE=(docker compose --project-name "hvo-skymonitor-$N" --env-file "$I/config/compose/instance.env"
   --file "$I/config/compose/compose.yml")
@@ -503,6 +948,8 @@ fail() {   # prints, once, what failed and what the phase reached leaves, then s
     echo "Stopped: $1"
     case $phase in
       unchanged) echo "Nothing was changed; Silo is still running." ;;
+      stopping-app) echo "CameraAgent may still run; inspect $APP. Silo was left running." ;;
+      app-stopped) echo "CameraAgent is stopped and Silo was left running. Restart CameraAgent after resolving the inventory failure." ;;
       stopping) echo "The stop did not prove Silo's process exited, and Silo may still run; check it with: docker inspect $SILO" ;;
       stopped) echo "Silo stays stopped and its original container is kept: its data root is not proved its own."
                echo "Start it only once no other container references $DATA: docker start $SILO" ;;
@@ -514,6 +961,7 @@ fail() {   # prints, once, what failed and what the phase reached leaves, then s
       started) echo "The replacement Silo started but is not healthy; read its log with: docker logs $SILO" ;;
       replaced) echo "The replacement Silo runs but did not verify as the original. Stop it (docker stop $SILO) and keep it"
                 echo "stopped until this is resolved." ;;
+      restarting-app) echo "The replacement version inventory matched. Check CameraAgent and run silo-verify again." ;;
     esac
     if [[ -s $W/before ]]; then echo "The version inventory taken before the stop is $W/before; remove $W when done."; fi
   } >&2
@@ -651,6 +1099,9 @@ exclusive() {   # fails unless every mount of every other container, running or 
 opening=$("$HVO" cameraagent silo-verify --instance-id "$ID" --product-root "$P" --json | jq -er .readiness)
 if [[ $opening == not-ready ]]; then fail "silo-verify reports this instance not-ready."; fi
 exclusive                                                                            # step 2, before the stop
+phase=stopping-app; "${COMPOSE[@]}" stop cameraagent
+if [[ "$(docker inspect --format '{{.State.Running}} {{.State.Pid}}' "$APP")" != "false 0" ]]; then fail "CameraAgent still runs."; fi
+phase=app-stopped
 versions before
 if [[ ! -s $W/before ]]; then fail "the store listed no object version (the marker and fence at least)."; fi
 PID=$(docker inspect --format '{{.State.Pid}}' "$SILO")
@@ -668,6 +1119,16 @@ if [[ "$(docker inspect --format '{{.State.Health.Status}}' "$SILO")" != healthy
 phase=replaced
 versions after                                                                       # step 4
 if ! diff "$W/before" "$W/after" >&2; then fail "the object versions read back differ from those before the stop."; fi
+phase=restarting-app; "${COMPOSE[@]}" start cameraagent
+app_ready=false
+for _ in $(seq 30); do
+  if docker exec "$APP" curl --max-time 2 --fail --silent http://localhost:8080/health > /dev/null; then
+    app_ready=true
+    break
+  fi
+  sleep 2
+done
+if [[ $app_ready != true ]]; then fail "CameraAgent did not report ready."; fi
 "$HVO" cameraagent silo-verify --instance-id "$ID" --product-root "$P" --json > "$W/verify.json"
 case "$(jq -er .readiness "$W/verify.json")" in
   ready) result="silo-verify ready" ;;
@@ -680,7 +1141,10 @@ rm -rf -- "$W"
 ```
 
 **Replica pairing.** The optional archive (#1969) runs a separately qualified Silo on another host over authenticated
-TLS. This installer only verifies its configuration read-only (above); replication and holds are #1969's.
+TLS. See [Provision one-way replication](#provision-one-way-replication) and
+[Archive retention and expiry](#archive-retention-and-expiry) for setup and custody operations. The
+[cutover §12 archive generation witness](../planning/cameraagent-silo-cutover.md#12-downstream-contract-slices)
+is deferred to [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972).
 
 ## Qualification
 
@@ -762,5 +1226,4 @@ is removed only after a complete, empty final inventory.
   - One amd64 run was on a virtual disk, which does not establish the cost for physical storage.
 - **Trusted host.** All three hosts recorded `hostBridgeReachable`: processes on the host itself reach the instance's
   bridge address. See the topology caveat above.
-- **Power loss.** No run cut power. That an acknowledged version survives an abrupt power cut on ext4 that honors
-  flush is the contract's design (5.2), not a measured result; the physical power-cut proof is #1968/#1974.
+- **Power loss.** Physical testing of acknowledged versions on ext4 that honors flush is tracked in #2126.

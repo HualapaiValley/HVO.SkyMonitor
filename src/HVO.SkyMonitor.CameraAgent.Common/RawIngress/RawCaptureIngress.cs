@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
@@ -17,7 +18,6 @@ namespace HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 internal sealed partial class RawCaptureIngress :
     IRawCaptureIngress,
     IRawEvidenceOperations,
-    IRawIngressRetentionHolds,
     IRawIngressRecoveryControl,
     IRawIngressPressureReporter,
     IRawIngressWakeupReporter,
@@ -60,6 +60,10 @@ internal sealed partial class RawCaptureIngress :
     private readonly ProjectedSceneStageLifecycleCoordinator? _projectedSceneLifecycle;
     private readonly ProcessingGraphOperationsCoordinator? _graphOperations;
     private readonly SqliteCaptureProcessingStore? _processingStore;
+    private readonly SiloInstalledStorage? _silo;
+    private readonly SiloInstalledSettings? _siloSettings;
+    private readonly SiloArtifactStorage? _siloArtifacts;
+    private readonly IServiceProvider? _storagePolicyServices;
 
     public RawCaptureIngress(
         IOptions<CameraAgentHostOptions> options,
@@ -80,7 +84,11 @@ internal sealed partial class RawCaptureIngress :
         Capture.CaptureMaintenanceGate? maintenanceGate = null,
         CenteredExposureProductChanges? centeredProductChanges = null,
         CenteredWindowWakeup? centeredWindowWakeup = null,
-        SqliteCaptureProcessingStore? processingStore = null)
+        SqliteCaptureProcessingStore? processingStore = null,
+        SiloInstalledStorage? silo = null,
+        SiloInstalledSettings? siloSettings = null,
+        SiloArtifactStorage? siloArtifacts = null,
+        IServiceProvider? storagePolicyServices = null)
     {
         _options = options.Value;
         _capacityProvider = capacityProvider;
@@ -97,6 +105,10 @@ internal sealed partial class RawCaptureIngress :
         _projectedSceneLifecycle = projectedSceneLifecycle;
         _graphOperations = graphOperations;
         _processingStore = processingStore;
+        _silo = silo;
+        _siloSettings = siloSettings;
+        _siloArtifacts = siloArtifacts;
+        _storagePolicyServices = storagePolicyServices;
         _maintenanceGate = maintenanceGate;
         if (maintenanceGate is not null) maintenanceGate.CaptureRunning += RunDeferredMaintenance;
         var resolvedLaneFaultInjector = laneFaultInjector ?? new NullCaptureLaneFaultInjector();
@@ -113,7 +125,8 @@ internal sealed partial class RawCaptureIngress :
             timeProvider.GetUtcNow,
             _options.TransientDetection, centeredProductChanges: centeredProductChanges,
             centeredWindowWakeup: centeredWindowWakeup,
-            firstBootPause: _options.FirstBootPause.Identity);
+            firstBootPause: _options.FirstBootPause.Identity,
+            usesSilo: silo is not null);
         _files = new RawIngressFileStore(
             root,
             faultInjector,
@@ -129,7 +142,8 @@ internal sealed partial class RawCaptureIngress :
             laneTelemetry is null ? null : new Action<TimeSpan>(laneTelemetry.RecordLockWait),
             InvalidateEvidence,
             centeredProductChanges,
-            processingStore is null ? null : processingStore.NotifyLiveAstrometryPublished);
+            processingStore is null ? null : processingStore.NotifyLiveAstrometryPublished,
+            siloArtifacts);
     }
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
@@ -185,6 +199,7 @@ internal sealed partial class RawCaptureIngress :
                 // in this process runs again only if it left work for later or a failure invalidated it since.
                 var requests = Interlocked.Read(ref _reconciliationRequests);
                 var reconcileRaw = requests != Volatile.Read(ref _reconciledRequests);
+                var siloIntents = reconcileRaw ? await ReadSiloRawIntentsAsync(cancellationToken).ConfigureAwait(false) : null;
                 var reconciliation = reconcileRaw
                     ? await new RawIngressReconciler(
                         _options.RawIngressRoot,
@@ -193,9 +208,13 @@ internal sealed partial class RawCaptureIngress :
                         _telemetry.RecordDirectorySync,
                         _lanePolicy.Definitions,
                         _faultInjector.OpenPayloadForVerification,
-                        PrepareRecoveredCenteredAdmissionAsync)
+                        PrepareRecoveredCenteredAdmissionAsync, siloIntents, _siloSettings?.MaximumStagedFiles)
                          .RunAsync(EnterInitializationMaintenanceAsync, cancellationToken, interruptionToken).ConfigureAwait(false)
                     : new RawIngressReconciliationSummary(0, 0, 0, 0, 0, 0);
+                if (siloIntents is not null && reconciliation.MaintenanceDeferred == 0)
+                {
+                    foreach (var (artifactId, _) in siloIntents) ReleaseSiloRawIntent(artifactId);
+                }
                 var projectedSceneBacklog = 0;
                 var heldBy = HeldBy();
                 if (reconciliation.MaintenanceDeferred > 0)
@@ -203,7 +222,7 @@ internal sealed partial class RawCaptureIngress :
                     _logger.MaintenanceHeld("Raw-ingress evidence quarantine", heldBy);
                 }
                 var stagesHeld = false;
-                if (_projectedSceneStaging is not null)
+                if (_projectedSceneStaging is not null && _silo is null)
                 {
                     // Stage cleanup deletes unowned stages, so it runs only under the maintenance barrier, as the
                     // background reconciliation does.
@@ -249,16 +268,14 @@ internal sealed partial class RawCaptureIngress :
                 RevalidateCapacityAfterFailure();
                 var baseAvailability = health.FailureCount > 0
                     ? RawIngressAvailability.Unhealthy
-                    : health.QuarantineCount > 0 || reconciliation.IndexProjectionFailures > 0 || reconciliation.MaintenanceDeferred > 0
+                    : health.QuarantineCount > 0 || reconciliation.MaintenanceDeferred > 0
                         ? RawIngressAvailability.Degraded
                         : RawIngressAvailability.Accepting;
                 var baseReason = baseAvailability == RawIngressAvailability.Accepting
                     ? "accepting"
-                    : reconciliation.IndexProjectionFailures > 0
-                        ? "index-projection-failed"
-                        : reconciliation.MaintenanceDeferred > 0 && health.QuarantineCount == 0
-                            ? "reconciliation-held"
-                            : "reconciliation-findings";
+                    : reconciliation.MaintenanceDeferred > 0 && health.QuarantineCount == 0
+                        ? "reconciliation-held"
+                        : "reconciliation-findings";
                 _state.Set(
                     baseAvailability,
                     baseReason,
@@ -267,6 +284,7 @@ internal sealed partial class RawCaptureIngress :
                     health.QuarantineCount,
                     health.QuarantineBytes,
                     held.Oldest);
+                CheckSiloPressure(held.Count, held.Bytes, held.Count > 0 ? checked(held.LargestAdmissionBytes + 64) : 0);
                 _state.SetProjectedSceneBacklog(projectedSceneBacklog);
                 if (baseAvailability == RawIngressAvailability.Unhealthy)
                 {
@@ -286,17 +304,13 @@ internal sealed partial class RawCaptureIngress :
                 {
                     _logger.RawIngressQuarantined(reconciliation.Quarantined, reconciliation.QuarantineBytes);
                 }
-                if (reconciliation.IndexProjectionFailures > 0)
-                {
-                    _logger.RawIngressIndexProjectionFailed();
-                }
                 _logger.RawIngressInitialized(SqliteRawCaptureJournal.CurrentSchemaVersion, held.Count);
                 if (wasUnhealthy)
                 {
                     _logger.RawIngressRecovered();
                 }
-                // A held quarantine or an unrepaired index is found again by the next pass.
-                if (reconcileRaw && reconciliation.MaintenanceDeferred == 0 && reconciliation.IndexProjectionFailures == 0)
+                // A held quarantine is found again by the next pass.
+                if (reconcileRaw && reconciliation.MaintenanceDeferred == 0)
                     Volatile.Write(ref _reconciledRequests, requests);
                 Interlocked.Increment(ref _completedInitializations);
                 Volatile.Write(ref _initialized, true);
@@ -391,13 +405,19 @@ internal sealed partial class RawCaptureIngress :
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         var ids = RawCaptureDescriptorFactory.CreateStableIds(configuration, submission);
         var paths = _files.GetPaths(RawCaptureDescriptorFactory.ResolveExposureStartedUtc(submission, frame), ids.ArtifactId);
-        RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, paths.SidecarAbsolutePath);
-        var published = File.Exists(paths.SidecarAbsolutePath);
-        var revisionId = frame.Metadata.Scene?.CaptureGraphRevisionId;
-        if (published)
+        var entry = _silo is null ? null :
+            await _journal.ReadSiloAdmissionByArtifactAsync(ids.ArtifactId, cancellationToken).ConfigureAwait(false);
+        var evidence = entry?.ManifestJson;
+        if (evidence is null)
         {
-            var parsed = CaptureContractJson.ParseManifest(
-                await File.ReadAllBytesAsync(paths.SidecarAbsolutePath, cancellationToken).ConfigureAwait(false));
+            RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, paths.SidecarAbsolutePath);
+            if (File.Exists(paths.SidecarAbsolutePath))
+                evidence = await File.ReadAllBytesAsync(paths.SidecarAbsolutePath, cancellationToken).ConfigureAwait(false);
+        }
+        var revisionId = frame.Metadata.Scene?.CaptureGraphRevisionId;
+        if (evidence is not null)
+        {
+            var parsed = CaptureContractJson.ParseManifest(evidence);
             if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest ||
                 manifest.Descriptor.Capture.CaptureId != ids.CaptureId ||
                 manifest.Descriptor.Artifact.ArtifactId != ids.ArtifactId ||
@@ -410,7 +430,7 @@ internal sealed partial class RawCaptureIngress :
         }
         var revision = await _graphOperations.SelectLiveRevisionAsync(
             configuration, retainedCapture: false, cancellationToken, revisionId).ConfigureAwait(false);
-        return new(revision, published);
+        return new(revision, evidence is not null);
     }
 
     public ValueTask<RawCaptureReceipt?> AcceptAsync(
@@ -482,8 +502,10 @@ internal sealed partial class RawCaptureIngress :
             {
                 throw new InvalidDataException("Raw ingress requires reconciliation before accepting another capture.");
             }
+            using var siloSpace = existingCapture.Exists ? null : ReserveSiloCaptureSpace(frame.PixelData.Length);
             if (!existingCapture.Exists)
             {
+                EnsureSiloBinding();
                 EnsureCapacity(frame.PixelData.Length);
             }
             var centeredRequest = centered is null ? null : await _journal.ReadCenteredRequestAsync(
@@ -491,6 +513,23 @@ internal sealed partial class RawCaptureIngress :
             if (centeredRequest is not null && centeredRequest != submission.Request.RequestedSetpoint)
                 throw new RawIngressConflictException("The centered retry differs from the dispatched settings request.");
             var payloadSha256 = Convert.ToHexString(SHA256.HashData(frame.PixelData.Span));
+            if (_silo is not null && !existingCapture.Exists)
+            {
+                var previewIdentity = new RawCaptureIdentity(configuration.AgentId, long.MaxValue, stableIds.CaptureId, stableIds.ArtifactId);
+                var preview = RawCaptureDescriptorFactory.Create(configuration, submission, previewIdentity, payloadSha256,
+                    _timeProvider.GetUtcNow(), centered is null ? null : binding!.Revision.Pipeline);
+                var previewPaths = _files.GetPaths(preview.Timing.ExposureStartedUtc, stableIds.ArtifactId);
+                if (!File.Exists(previewPaths.SidecarAbsolutePath))
+                {
+                    var capacityManifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, preview,
+                        previewPaths.PayloadRelativePath, frame.Metadata.Scene)
+                    {
+                        CaptureGraphRevisionId = binding?.Revision.State.RevisionId,
+                        CenteredExposure = centered
+                    };
+                    await EnsureSiloCapacityAsync(frame.PixelData.Length, capacityManifest, cancellationToken).ConfigureAwait(false);
+                }
+            }
             _faultInjector.Inject(RawIngressFaultPoint.BeforeIdentityReservation);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -508,13 +547,17 @@ internal sealed partial class RawCaptureIngress :
                 identity.ArtifactId);
             ArtifactManifestV2 manifest;
             byte[] manifestJson;
-            if (File.Exists(paths.PayloadAbsolutePath) || File.Exists(paths.SidecarAbsolutePath))
+            if (_silo is not null && existingCapture.Exists ||
+                File.Exists(paths.PayloadAbsolutePath) || File.Exists(paths.SidecarAbsolutePath))
             {
-                manifest = await RawIngressFileStore.ReadAndValidateExistingAsync(
-                    paths,
-                    frame.PixelData,
-                    identity,
-                    CancellationToken.None).ConfigureAwait(false);
+                var pendingSilo = _silo is not null && existingCapture.Exists &&
+                    await _journal.HasPendingSiloAdmissionAsync(identity.CaptureId, CancellationToken.None).ConfigureAwait(false);
+                manifest = _silo is not null && existingCapture.Exists &&
+                    (!pendingSilo || !File.Exists(paths.PayloadAbsolutePath) || !File.Exists(paths.SidecarAbsolutePath))
+                    ? await ReadSiloRetryManifestAsync(identity.ArtifactId, payloadSha256, frame.PixelData.Length,
+                        pendingSilo, CancellationToken.None).ConfigureAwait(false)
+                    : await RawIngressFileStore.ReadAndValidateExistingAsync(paths, frame.PixelData, identity,
+                        CancellationToken.None).ConfigureAwait(false);
                 if (manifest.CenteredExposure != centered)
                     throw new RawIngressConflictException("Existing immutable capture differs from the centered attempt binding.");
                 if (manifest.CaptureGraphRevisionId is not null && frame.Metadata.Scene is { } retryScene &&
@@ -612,6 +655,7 @@ internal sealed partial class RawCaptureIngress :
                     throw new InvalidOperationException($"Raw ingress descriptor is invalid ({validation.ReasonCode}).");
                 }
                 _faultInjector.Inject(RawIngressFaultPoint.ValidationCompleted);
+                await RecordSiloRawIntentAsync(identity.ArtifactId, previewDescriptor.Timing.ExposureStartedUtc).ConfigureAwait(false);
                 using (var payloadActivity = RawIngressTelemetry.ActivitySource.StartActivity("payload.publish"))
                 {
                     await _files.PublishPayloadAsync(paths, frame.PixelData, CancellationToken.None).ConfigureAwait(false);
@@ -726,12 +770,14 @@ internal sealed partial class RawCaptureIngress :
                     }
                 }
                 _faultInjector.Inject(RawIngressFaultPoint.AfterJournalCommit);
+                ReleaseSiloRawIntent(identity.ArtifactId);
                 commitActivity?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
             }
             _logger.RawIngressSqliteSucceeded("commit");
             var held = await _journal.ReadHeldTotalsAsync(CancellationToken.None).ConfigureAwait(false);
             _state.UpdateBaseHeldData(held.Count, held.Bytes, held.Oldest);
-            var prior = _state.GetBaseSnapshot();
+            CheckSiloPressure(held.Count, held.Bytes,
+                outcome == RawIngressOutcome.Committed ? checked(entry.PayloadLength + entry.ManifestJson.LongLength + 64) : 0);
             var receipt = new RawCaptureReceipt(
                 outcome,
                 manifest with { Scene = null },
@@ -741,35 +787,6 @@ internal sealed partial class RawCaptureIngress :
                     committedDescriptor.Timing.ExposureStartedUtc,
                     FrameArtifactRole.Raw),
                 manifestSha256);
-            if (outcome == RawIngressOutcome.Committed || prior.Availability == RawIngressAvailability.Degraded)
-            {
-                try
-                {
-                    _faultInjector.Inject(RawIngressFaultPoint.BeforeIndexProjection);
-                    if (outcome == RawIngressOutcome.Committed)
-                    {
-                        await RawIngressFileStore.AppendCompatibilityIndexAsync(
-                            _options.RawIngressRoot,
-                            receipt,
-                            CancellationToken.None,
-                            _telemetry.RecordFileFlush).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await RawIngressFileStore.EnsureCompatibilityIndexAsync(
-                            _options.RawIngressRoot,
-                            manifestJson,
-                            CancellationToken.None,
-                            _telemetry.RecordFileFlush).ConfigureAwait(false);
-                    }
-                    _faultInjector.Inject(RawIngressFaultPoint.AfterIndexProjection);
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    _state.UpdateBaseStatus(RawIngressAvailability.Degraded, "index-projection-failed");
-                    _logger.RawIngressIndexProjectionFailed();
-                }
-            }
             _faultInjector.Inject(RawIngressFaultPoint.BeforeWakeUpNotification);
             var duration = System.Diagnostics.Stopwatch.GetElapsedTime(started);
             _telemetry.RecordCommit(outcome, frame.PixelData.Length, duration);
@@ -993,34 +1010,21 @@ internal sealed partial class RawCaptureIngress :
         }
     }
 
-    public async ValueTask<IReadOnlyList<RawIngressRetentionHold>> GetRetentionHoldsAsync(
-        string storageRoot,
-        CancellationToken cancellationToken)
+    internal async ValueTask<IReadOnlyList<Guid>> GetRetentionHoldsAsync(CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(storageRoot);
-        if (!PathsEqual(storageRoot, _options.RawIngressRoot))
-        {
-            return Array.Empty<RawIngressRetentionHold>();
-        }
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        return await _journal.ReadRetentionHoldsAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadRetentionHoldsAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    internal async ValueTask<IReadOnlyList<RawIngressRetentionHold>> GetRetentionHoldsUnderLifecycleLockAsync(
-        string storageRoot,
+    internal async ValueTask<IReadOnlyList<Guid>> GetRetentionHoldsUnderLifecycleLockAsync(
         CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(storageRoot);
-        if (!PathsEqual(storageRoot, _options.RawIngressRoot))
-        {
-            return Array.Empty<RawIngressRetentionHold>();
-        }
         if (!Volatile.Read(ref _journalValidated))
         {
             throw new InvalidOperationException(
                 "Raw ingress must be initialized before retention reads are made under the lifecycle lock.");
         }
-        return await _journal.ReadRetentionHoldsAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadRetentionHoldsAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public void InvalidateEvidence()
@@ -1045,11 +1049,12 @@ internal sealed partial class RawCaptureIngress :
         {
             return;
         }
-        var degraded = underPressure || baseline.QuarantineCount > 0 ||
-                       baseline.Reason is "index-projection-failed" or "reconciliation-held";
+        var stagingPressure = SiloPressureRelease is not null;
+        var degraded = underPressure || stagingPressure || baseline.QuarantineCount > 0 ||
+                       baseline.Reason == "reconciliation-held";
         _state.UpdateBaseStatus(
             degraded ? RawIngressAvailability.Degraded : RawIngressAvailability.Accepting,
-            underPressure ? "disk-pressure" : degraded ? baseline.Reason : "accepting");
+            underPressure ? "disk-pressure" : stagingPressure ? "silo-staging-pressure" : degraded ? baseline.Reason : "accepting");
     }
 
     public void ReportWakeup(bool queued) => _telemetry.RecordWakeup(queued);
@@ -1105,13 +1110,17 @@ internal sealed partial class RawCaptureIngress :
         CancellationToken cancellationToken)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var actualOutcome = await _laneStore.FailAsync(lease, result, cancellationToken).ConfigureAwait(false);
+        var (actualOutcome, siloEvidenceRestored) = await _laneStore.FailAsync(lease, result, cancellationToken).ConfigureAwait(false);
         var reason = NormalizeLaneReason(result.Reason);
         // This outcome is what makes the raw pass verify the capture's payload in full. It commits after the handler
         // reported the evidence, so a pass that report started can have run before it.
         if (actualOutcome == CaptureLaneHandlerOutcome.TerminalFailure && reason == "evidence-unavailable")
             RequireReconciliation();
-        if (actualOutcome is CaptureLaneHandlerOutcome.RetryableFailure or CaptureLaneHandlerOutcome.Deferred)
+        if (siloEvidenceRestored && actualOutcome == CaptureLaneHandlerOutcome.RetryableFailure)
+        {
+            _logger.CaptureLaneSiloEvidenceRestored(lease.Lane);
+        }
+        else if (actualOutcome is CaptureLaneHandlerOutcome.RetryableFailure or CaptureLaneHandlerOutcome.Deferred)
         {
             _logger.CaptureLaneRetryScheduled(
                 lease.Lane,
@@ -1122,7 +1131,7 @@ internal sealed partial class RawCaptureIngress :
         {
             // Abandonment can repeat for every frame while a superseded plan stays active; the condition itself is
             // reported once through processing health, so the per-frame record stays at Debug.
-            _logger.CaptureLaneAbandoned(lease.Lane, reason);
+            _logger.CaptureLaneAbandoned(lease.Lane, siloEvidenceRestored ? "raw-evidence-revalidated" : reason);
         }
         else
         {
@@ -1132,8 +1141,8 @@ internal sealed partial class RawCaptureIngress :
             lease,
             actualOutcome,
             System.Diagnostics.Stopwatch.GetElapsedTime(started));
+        await RefreshLaneStateAsync(CancellationToken.None).ConfigureAwait(false);
         await RefreshHeldStateAsync(cancellationToken).ConfigureAwait(false);
-        await RefreshLaneStateAsync(cancellationToken).ConfigureAwait(false);
         return actualOutcome;
     }
 
@@ -1159,9 +1168,6 @@ internal sealed partial class RawCaptureIngress :
         _ => "unexpected"
     };
 
-    private static bool PathsEqual(string left, string right)
-        => StorageRootIdentity.AreEqual(left, right);
-
     private FileStream AcquireProcessLock()
     {
         var path = Path.Combine(Path.GetFullPath(_options.RawIngressRoot), "journal", "raw-ingress.lock");
@@ -1182,6 +1188,7 @@ internal sealed partial class RawCaptureIngress :
 
     private void EnsureCapacity(long payloadLength)
     {
+        _state.RecordCapturePayloadBytes(payloadLength);
         StorageCapacity capacity;
         try
         {
@@ -1288,6 +1295,7 @@ internal sealed partial class RawCaptureIngress :
         }
         try
         {
+            _faultInjector.BeforeLaneStateRefresh();
             var prior = _laneState.Snapshot;
             _laneState.Update(await _laneStore.ReadBacklogsAsync(cancellationToken).ConfigureAwait(false));
             _laneState.ClearUnhealthy("lane-state-unavailable");

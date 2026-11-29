@@ -138,7 +138,9 @@ public sealed record CenteredViewCurrent(CenteredView View, CenteredViewLiveInte
 public sealed record CenteredViewArchiveBase(
     CenteredViewBase Base, string InitialRevisionId, string LatestRevisionId, string? LastLiveRevisionId)
 {
-    public string DefaultRevisionId => LastLiveRevisionId ?? InitialRevisionId;
+    internal bool InitialRevisionVisible { get; init; } = true;
+
+    public string DefaultRevisionId => LastLiveRevisionId ?? (InitialRevisionVisible ? InitialRevisionId : LatestRevisionId);
 }
 
 public sealed record CenteredViewChange(
@@ -146,6 +148,19 @@ public sealed record CenteredViewChange(
 
 public sealed record CenteredViewSavedSelection(
     Guid SelectionId, string BaseId, string RevisionId, IReadOnlyList<string> EnabledLayerIds, DateTimeOffset SavedUtc);
+
+/// <summary>The exact revision was published and its required evidence could not be reopened.</summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1032:Implement standard exception constructors",
+    Justification = "Every reopen failure carries a reference identity and a typed read status.")]
+public sealed class CenteredViewReopenException(Guid referenceCaptureId, CameraAgentArtifactReadStatus status, bool policyExpired = false)
+    : IOException("Required centered-view evidence could not be reopened.")
+{
+    public Guid ReferenceCaptureId { get; } = referenceCaptureId;
+
+    public CameraAgentArtifactReadStatus Status { get; } = status;
+
+    public bool PolicyExpired { get; } = policyExpired;
+}
 
 public interface ICenteredViewReadIndex
 {
@@ -178,6 +193,7 @@ public interface ICenteredViewReadIndex
     ValueTask<IReadOnlyList<CenteredViewChange>> ReadChangesAsync(
         CenteredViewStream stream, long afterOrder, int limit, CancellationToken cancellationToken = default);
 
+    /// <summary>Reads the account's saved target. Reopen the exact revision to determine evidence availability.</summary>
     ValueTask<CenteredViewSavedSelection?> ReadSavedAsync(
         string owner, Guid selectionId, CancellationToken cancellationToken = default);
 }

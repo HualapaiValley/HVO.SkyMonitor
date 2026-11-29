@@ -13,21 +13,16 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed partial class CameraAgentStateSnapshotTests
 {
     private static readonly ImageInstallationIdentity Image = new(
-        "registry", $"cameraagent@sha256:{new string('b', 64)}", $"sha256:{new string('c', 64)}", "amd64", null);
+        "registry", $"cameraagent@sha256:{new string('b', 64)}", $"sha256:{new string('c', 64)}", "amd64", null, StateContract: CameraAgentStateContract.Current);
 
     /// <summary>
-    /// The stores an installer released before the calibration-family store (#1475) snapshots. A snapshot or backup it
-    /// took names exactly these, and this installer must still verify and restore it.
+    /// The stores in the initial lifecycle checkpoint. Calibration families are backed up separately.
     /// </summary>
-    private static readonly string[] StoresBeforeCalibrationFamilies =
+    private static readonly string[] BaselineCheckpointStores =
     [
         "identity/cameraagent_identity.db",
         "raw/journal/raw-ingress.db",
-        "raw/outbox/artifact-outbox.db",
-        "archive/outbox/artifact-outbox.db",
-        "raw/.fleet/fleet-status.db",
-        "raw/.environment/environmental-observation-outbox.db",
-        "raw/evidence/execution-evidence-outbox.db",
+        "raw/.environment/environmental-observations.db",
         "raw/.time-lapses/time-lapses.db",
         "raw/.nightly-products/nightly-products.db",
         "raw/.automation/local-automations.db"
@@ -59,13 +54,13 @@ public sealed partial class CameraAgentStateSnapshotTests
     {
         using var root = new SnapshotRoot();
         var raw = CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, "raw/journal/raw-ingress.db");
-        var outbox = CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, "raw/outbox/artifact-outbox.db");
+        var environment = CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, CameraAgentStateLayout.EnvironmentalObservationsStore);
         CreateDatabase(raw, 25);
         var operationId = Guid.NewGuid();
         var snapshot = await CameraAgentStateSnapshot.CreateAsync(root.Paths, root.InstanceId, operationId, Image, CameraAgentStateLayout.SqliteStores, CancellationToken.None);
         var expected = Rows(raw);
         // A candidate writes to the journal, creates a store the snapshot recorded as absent, and leaves sidecars.
-        CreateDatabase(outbox, 3);
+        CreateDatabase(environment, 3);
         await using (var connection = new SqliteConnection($"Data Source={raw};Pooling=False"))
         {
             await connection.OpenAsync();
@@ -82,7 +77,7 @@ public sealed partial class CameraAgentStateSnapshotTests
         CollectionAssert.AreEqual(expected, Rows(raw));
         Assert.AreEqual(once, await SafeFileSystem.ComputeSha256Async(raw, CancellationToken.None));
         Assert.IsFalse(File.Exists(raw + "-journal"));
-        Assert.IsFalse(File.Exists(outbox));
+        Assert.IsFalse(File.Exists(environment));
         Assert.IsFalse(Directory.EnumerateFiles(Path.GetDirectoryName(raw)!, "*.tmp").Any());
     }
 
@@ -137,15 +132,13 @@ public sealed partial class CameraAgentStateSnapshotTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public async Task VerifyAsync_AcceptsASnapshotAnEarlierInstallerTookWithoutTheCalibrationFamiliesStore()
+    public async Task VerifyAsync_RejectsAnEarlierCheckpointWithoutProtectedState()
     {
-        // Verification requires every store SqliteStores lists, so listing the calibration-family store would make this
-        // installer refuse every snapshot and backup an earlier installer took (#1475).
         Assert.DoesNotContain(CameraAgentStateLayout.CalibrationFamiliesStore, CameraAgentStateLayout.SqliteStores);
         using var root = new SnapshotRoot();
         CreateDatabase(CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, "raw/journal/raw-ingress.db"), 5);
         var snapshot = await CameraAgentStateSnapshot.CreateAsync(
-            root.Paths, root.InstanceId, Guid.NewGuid(), Image, StoresBeforeCalibrationFamilies, CancellationToken.None);
+            root.Paths, root.InstanceId, Guid.NewGuid(), Image, BaselineCheckpointStores, CancellationToken.None);
 
         // Reconstruct the actual earlier wire shape, not a new snapshot with an old input inventory.
         var current = await CameraAgentStateSnapshot.VerifyAsync(root.Paths, root.InstanceId, snapshot, CancellationToken.None);
@@ -155,8 +148,9 @@ public sealed partial class CameraAgentStateSnapshotTests
             ProtectedFiles = null
         };
         snapshot = await RewriteSnapshotManifestAsync(root, snapshot, earlier);
-        var manifest = await CameraAgentStateSnapshot.VerifyAsync(root.Paths, root.InstanceId, snapshot, CancellationToken.None);
-        CollectionAssert.AreEquivalent(StoresBeforeCalibrationFamilies, manifest.Databases.Select(static database => database.RelativePath).ToArray());
+        var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+            CameraAgentStateSnapshot.VerifyAsync(root.Paths, root.InstanceId, snapshot, CancellationToken.None));
+        StringAssert.Contains(refusal.Message, "protected-state inventory", StringComparison.Ordinal);
         var original = await SafeFileSystem.ComputeSha256Async(CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, "raw/journal/raw-ingress.db"), CancellationToken.None);
         CreateDatabase(CameraAgentStateSnapshot.StorePath(root.Paths.StateRoot, CameraAgentStateSnapshot.RetainedIntegrityStore), 1);
         await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentStateSnapshot.PlanRestoreAsync(root.Paths, root.InstanceId, snapshot, [], CancellationToken.None));
@@ -233,7 +227,7 @@ public sealed partial class CameraAgentStateSnapshotTests
         {
             Root = Path.Combine(Path.GetTempPath(), $"hvo-snapshot-{Guid.NewGuid():N}");
             InstanceId = Guid.NewGuid();
-            Paths = InstallationPaths.Create(Root, InstanceId, HygV42.CatalogId);
+            Paths = InstallationPaths.Create(Root, InstanceId, HygV44.CatalogId);
             foreach (var directory in new[] { Paths.InstanceRoot, Paths.StateRoot, Paths.OperationsRoot })
                 SafeFileSystem.CreateOwnerDirectory(directory);
             SafeFileSystem.CreateOwnerDirectory(Path.Combine(Paths.OperationsRoot, "lifecycle"));

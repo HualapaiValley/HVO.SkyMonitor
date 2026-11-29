@@ -112,12 +112,14 @@ internal static class SiloJson
         SiloPublishRecord => SiloRecordTypes.Publish,
         SiloLiveIssueRecord => SiloRecordTypes.LiveIssue,
         SiloCopyRecord => SiloRecordTypes.Copy,
+        SiloArchiveReceiptRecord => SiloRecordTypes.ArchiveReceipt,
         SiloReserveSurvivorRecord => SiloRecordTypes.ReserveSurvivor,
         SiloReleaseSurvivorRecord => SiloRecordTypes.ReleaseSurvivor,
         SiloRemapRecord => SiloRecordTypes.Remap,
         SiloPinRecord => SiloRecordTypes.Pin,
         SiloPolicyRecord => SiloRecordTypes.Policy,
         SiloExpiryIntentRecord => SiloRecordTypes.ExpiryIntent,
+        SiloExpiryAttemptRecord => SiloRecordTypes.ExpiryAttempt,
         SiloExpiryDispositionRecord => SiloRecordTypes.ExpiryDisposition,
         SiloAvailabilityRecord => SiloRecordTypes.Availability,
         SiloAnchorRecord => SiloRecordTypes.Anchor,
@@ -216,6 +218,17 @@ internal static class SiloJson
         RequireElements(manifest.Members, nameof(manifest.Members));
         RequireElements(manifest.Dependencies, nameof(manifest.Dependencies));
         RequireElements(manifest.Provenance.RecipeInputIdentities, nameof(manifest.Provenance.RecipeInputIdentities));
+        if (manifest.Provenance.CaptureCondition is { } condition)
+        {
+            if (manifest.GroupKind != "raw-capture")
+                throw new ArgumentException("Capture conditions belong to raw admission.", nameof(manifest));
+            condition.Validate();
+        }
+        if (manifest.Provenance.RetentionCaptureId is { } captureId &&
+            (manifest.GroupKind is not ("processing-products" or "centered-archive") ||
+                !Guid.TryParseExact(captureId, "N", out var parsedCaptureId) || parsedCaptureId == Guid.Empty ||
+                parsedCaptureId.ToString("N") != captureId))
+            throw new ArgumentException("Invalid retention capture identity.", nameof(manifest));
         if (manifest.View is { } section)
         {
             RequireElements(section.Layers, nameof(section.Layers));
@@ -227,6 +240,7 @@ internal static class SiloJson
             SiloText.RequireText(member.ArtifactRevision, nameof(member.ArtifactRevision), 256);
             SiloText.RequireText(member.Role, nameof(member.Role), 128);
             SiloText.RequireText(member.MediaType, nameof(member.MediaType), 256);
+            if (member.Variant is not null) SiloText.RequireText(member.Variant, nameof(member.Variant), 256);
             SiloHash.Require(member.Sha256, nameof(member.Sha256));
             ArgumentOutOfRangeException.ThrowIfNegative(member.Length);
             member.Locator.Validate();
@@ -248,6 +262,19 @@ internal static class SiloJson
             if (!dependencies.Add((dependency.ArtifactId, dependency.ArtifactRevision, dependency.Kind)))
             {
                 throw new ArgumentException("A manifest names each dependency once per kind.", nameof(manifest));
+            }
+        }
+        if (manifest.Provenance.ComputeInputs is { } computeInputs)
+        {
+            RequireElements(computeInputs, nameof(manifest.Provenance.ComputeInputs));
+            var mapped = new HashSet<(string, string)>();
+            foreach (var input in computeInputs)
+            {
+                if (!members.Contains((input.ArtifactId, input.ArtifactRevision)) || !mapped.Add((input.ArtifactId, input.ArtifactRevision)))
+                    throw new ArgumentException("Compute inputs must name a member exactly once.", nameof(manifest));
+                RequireElements(input.SourceArtifactIds, nameof(input.SourceArtifactIds));
+                foreach (var source in input.SourceArtifactIds)
+                    SiloText.RequireText(source, nameof(input.SourceArtifactIds), 256);
             }
         }
         ArgumentNullException.ThrowIfNull(manifest.Provenance.RecipeInputIdentities);
@@ -480,6 +507,39 @@ internal static class SiloJson
                 SiloText.RequireToken(copy.Custody, nameof(copy.Custody), 64);
                 RequireMethod(copy.Method);
                 RequireUtc(copy.VerifiedUtc, nameof(copy.VerifiedUtc));
+                if (copy.RetentionPolicy is { } retentionPolicy)
+                    SiloText.RequireToken(retentionPolicy, nameof(copy.RetentionPolicy), 128);
+                if (copy.ArchiveRetention is { } retention)
+                {
+                    if (copy.StoreClass != SiloStoreClass.Archive || (retention.Mode is null) != (retention.RetainUntilUtc is null) ||
+                        retention.Mode is not (null or "GOVERNANCE" or "COMPLIANCE"))
+                        throw new ArgumentException("The copy has invalid archive retention.");
+                    if (retention.RetainUntilUtc is { } until) RequireUtc(until, nameof(retention.RetainUntilUtc));
+                }
+                break;
+            case SiloArchiveReceiptRecord receipt:
+                SiloText.RequireStoreId(receipt.ArchiveStoreId);
+                SiloText.RequireToken(receipt.ArchiveBucket, nameof(receipt.ArchiveBucket), 63);
+                SiloText.RequireToken(receipt.GroupId, nameof(receipt.GroupId), 128);
+                SiloText.RequireToken(receipt.RevisionId, nameof(receipt.RevisionId), 128);
+                _ = SiloObjectNamespace.SegmentKey(receipt.Publication);
+                ArgumentOutOfRangeException.ThrowIfNegative(receipt.PublicationIndex);
+                SiloText.RequireText(receipt.PublicationVersionId, nameof(receipt.PublicationVersionId), 1024);
+                SiloHash.Require(receipt.PublicationSha256, nameof(receipt.PublicationSha256));
+                RequireUtc(receipt.VerifiedUtc, nameof(receipt.VerifiedUtc));
+                if (receipt.ManifestState is not (null or "policy-expired"))
+                    throw new ArgumentException("The receipt has invalid manifest availability.");
+                if (receipt.UnverifiedMembers is { } unavailable)
+                {
+                    RequireElements(unavailable, nameof(receipt.UnverifiedMembers));
+                    foreach (var member in unavailable)
+                    {
+                        SiloText.RequireText(member.ArtifactId, nameof(member.ArtifactId), 256);
+                        SiloText.RequireText(member.ArtifactRevision, nameof(member.ArtifactRevision), 256);
+                        if (member.State is not ("blocked" or "failed" or "policy-expired"))
+                            throw new ArgumentException("The receipt has invalid member availability.");
+                    }
+                }
                 break;
             case SiloRemapRecord remap:
                 remap.Identity.Validate();
@@ -506,6 +566,8 @@ internal static class SiloJson
                 break;
             case SiloPolicyRecord policy:
                 SiloText.RequireToken(policy.PolicyId, nameof(policy.PolicyId), 128);
+                if (policy.PolicyId == SiloRetentionPolicy.PolicyId)
+                    SiloRetentionPolicy.Read(policy.Policy.GetRawText());
                 break;
             case SiloExpiryIntentRecord intent:
                 SiloText.RequireToken(intent.IntentId, nameof(intent.IntentId), 128);
@@ -528,6 +590,16 @@ internal static class SiloJson
                 disposition.Locator.Validate();
                 RequireUtc(disposition.ObservedUtc, nameof(disposition.ObservedUtc));
                 SiloText.RequireText(disposition.Evidence, nameof(disposition.Evidence), 1024);
+                break;
+            case SiloExpiryAttemptRecord attempt:
+                SiloText.RequireToken(attempt.AttemptId, nameof(attempt.AttemptId), 128);
+                attempt.Locator.Validate();
+                if (attempt.Phase is not ("prepared" or "issued" or "observed") ||
+                    (attempt.Phase == "observed") != attempt.Outcome.HasValue)
+                    throw new ArgumentException("The exact Silo delete attempt has an invalid phase or outcome.", nameof(record));
+                RequireElements(attempt.IntentIds, nameof(attempt.IntentIds));
+                foreach (var intentId in attempt.IntentIds)
+                    SiloText.RequireToken(intentId, nameof(attempt.IntentIds), 128);
                 break;
             case SiloAvailabilityRecord availability:
                 availability.Identity.Validate();

@@ -1,4 +1,4 @@
-using HVO.SkyMonitor.Storage.FileSystem;
+using HVO.SkyMonitor.LocalFiles;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
@@ -19,6 +19,7 @@ internal sealed class SiloStateRoot : IDisposable
     public const string PublicationDatabaseFileName = "publication-state.db";
     public const string IndexDatabaseFileName = "catalog-index.db";
     public const string SpoolDirectoryName = "spool";
+    private const int MaximumStartupMetadataPartials = 256;
 
     private FileStream? _lock;
 
@@ -54,14 +55,24 @@ internal sealed class SiloStateRoot : IDisposable
         }
         try
         {
-            AtomicPublisher.EnsureDirectory(root, root.Resolve(SpoolDirectoryName));
-            return new SiloStateRoot(root, lockStream);
+            var state = new SiloStateRoot(root, lockStream);
+            state.PrepareSpool();
+            return state;
         }
         catch
         {
             lockStream.Dispose();
             throw;
         }
+    }
+
+    private void PrepareSpool()
+    {
+        var directory = Root.Resolve(SpoolDirectoryName);
+        AtomicPublisher.EnsureDirectory(Root, directory);
+        // The process lock is held and no metadata writer has started.
+        if (AtomicPublisher.CleanupTemporaries(Root, directory, MaximumStartupMetadataPartials) > 0)
+            DurableSync.Directory(directory);
     }
 
     public void Dispose()
@@ -99,16 +110,19 @@ internal sealed class SiloObjectSpool(PhysicalRoot root, string directoryName)
     }
 
     /// <summary>The intact bytes, or null when absent or damaged.</summary>
-    public async ValueTask<byte[]?> ReadAsync(string name, string expectedSha256, CancellationToken cancellationToken)
+    public async ValueTask<byte[]?> ReadAsync(string name, string expectedSha256, CancellationToken cancellationToken,
+        long? expectedLength = null)
     {
         var path = root.Resolve(Relative(name));
-        if (!File.Exists(path))
+        var file = new FileInfo(path);
+        if (!file.Exists || expectedLength is { } length && file.Length != length)
         {
             return null;
         }
         root.Verify(path, "silo-spool-read");
         var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-        return string.Equals(SiloHash.Sha256(bytes), expectedSha256, StringComparison.Ordinal) ? bytes : null;
+        return (expectedLength is null || bytes.LongLength == expectedLength) &&
+            string.Equals(SiloHash.Sha256(bytes), expectedSha256, StringComparison.Ordinal) ? bytes : null;
     }
 
     public void Delete(string name)
@@ -119,6 +133,14 @@ internal sealed class SiloObjectSpool(PhysicalRoot root, string directoryName)
             root.Verify(path, "silo-spool-delete");
             File.Delete(path);
         }
+    }
+
+    internal int CleanupTemporaries(int limit)
+    {
+        var directory = root.Resolve(directoryName);
+        var removed = AtomicPublisher.CleanupTemporaries(root, directory, limit);
+        if (removed > 0) DurableSync.Directory(directory);
+        return removed;
     }
 
     public IReadOnlyList<string> Names()

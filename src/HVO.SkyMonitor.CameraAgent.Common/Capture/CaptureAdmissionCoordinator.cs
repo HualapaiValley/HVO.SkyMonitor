@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
-using HVO.SkyMonitor.CameraAgent.Common.Fleet;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture;
 
@@ -17,6 +17,14 @@ public enum CaptureAdmissionState
     PauseRequested,
     Paused,
     Unavailable
+}
+
+internal enum CaptureBoundaryKind
+{
+    Exposure,
+    Motor,
+    MotorCleanup,
+    Configuration
 }
 
 public sealed record CaptureAdmissionSnapshot(
@@ -103,7 +111,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     private readonly IRawCaptureIngress _rawCaptureIngress;
     private readonly SqliteCaptureControlStore _store;
     private readonly CaptureControlTelemetry _telemetry;
-    private readonly FleetRuntimeState? _fleetRuntimeState;
+    private readonly CaptureRuntimeState? _captureRuntimeState;
     private readonly CaptureMaintenanceGate? _maintenance;
     private readonly bool _pauseFreshOnStartup;
     private readonly SemaphoreSlim _initializeGate = new(1, 1);
@@ -120,6 +128,8 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     private TaskCompletionSource? _maintenanceDrainedSignal;
     private int _failedPublicationDuringDrain;
     private int _failClosed;
+    // Written only under the command gate. A sweep defers normal exposures between its bounded operations.
+    private bool _focusHold;
     private bool _awaitingEvidenceRecovery;
     private bool _disposed;
     private readonly FirstBootPauseIdentity? _firstBootPause;
@@ -132,7 +142,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         IOptions<CameraAgentHostOptions> options,
         TimeProvider timeProvider,
         CaptureControlTelemetry telemetry,
-        FleetRuntimeState? fleetRuntimeState = null,
+        CaptureRuntimeState? captureRuntimeState = null,
         CaptureMaintenanceGate? maintenanceGate = null,
         CameraAgentControlStore? lifecycleControls = null)
     {
@@ -142,7 +152,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(telemetry);
         _rawCaptureIngress = rawCaptureIngress;
         _telemetry = telemetry;
-        _fleetRuntimeState = fleetRuntimeState;
+        _captureRuntimeState = captureRuntimeState;
         _maintenance = maintenanceGate;
         _lifecycleControls = lifecycleControls;
         var configured = options.Value;
@@ -323,21 +333,6 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             reason,
             cancellationToken);
 
-    /// <summary>Resumes only the last effective direct-upgrade pause, checked inside the resume transaction.</summary>
-    public Task<CaptureControlCommandResult> ResumeOwnedUpgradeAsync(
-        Guid upgradeOperationId, Guid pauseCommandId, Guid resumeCommandId, long expectedVersion,
-        CancellationToken cancellationToken)
-        => ExecuteCommandAsync(
-            CaptureControlTarget.Running,
-            $"lifecycle:{resumeCommandId:D}:resume-owned-upgrade",
-            expectedVersion,
-            $"installer-lifecycle:{resumeCommandId:D}",
-            $"transactional lifecycle operation {upgradeOperationId:D} resume for pause {pauseCommandId:D}",
-            cancellationToken,
-            new CapturePauseOwnership(
-                $"lifecycle:{pauseCommandId:D}:pause", null, $"installer-lifecycle:{pauseCommandId:D}",
-                $"transactional lifecycle operation {upgradeOperationId:D} pause"));
-
     /// <summary>
     /// Reads the most recent durable pause and resume commands, newest first. The read is bounded by
     /// <paramref name="limit"/> through the table's insertion order and never scans the full command history.
@@ -388,15 +383,54 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
     }
 
     internal Task<T> ExecuteCaptureBoundaryAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken)
-        => ExecuteBoundaryAsync(action, requireLifecycleAdmission: true, cancellationToken);
+        => ExecuteBoundaryAsync(CaptureBoundaryKind.Exposure, action, cancellationToken);
+
+    internal async Task FailFocusClosedAsync()
+    {
+        await _commandGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            FailClosed();
+            _captureRuntimeState?.CaptureFailed("focus-restoration-unverified");
+        }
+        finally { _commandGate.Release(); }
+    }
+
+    internal async Task WithFocusHoldAsync(Func<Task> operation, CancellationToken cancellationToken)
+    {
+        await ExecuteCaptureBoundaryAsync(token =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (_focusHold || Snapshot.State == CaptureAdmissionState.Unavailable)
+                throw new CaptureControlConflictException("Capture admission is unavailable for motorized focus.");
+            _focusHold = true;
+            return Task.FromResult(true);
+        }, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await operation().ConfigureAwait(false);
+        }
+        finally
+        {
+            await _commandGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                _focusHold = false;
+                if (Snapshot.State == CaptureAdmissionState.Running) OpenGate();
+            }
+            finally
+            {
+                _commandGate.Release();
+            }
+        }
+    }
 
     /// <summary>Serializes configuration publication without admitting an exposure, including module startup during verification.</summary>
     internal Task<T> ExecuteConfigurationBoundaryAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken)
-        => ExecuteBoundaryAsync(action, requireLifecycleAdmission: false, cancellationToken);
+        => ExecuteBoundaryAsync(CaptureBoundaryKind.Configuration, action, cancellationToken);
 
-    private async Task<T> ExecuteBoundaryAsync<T>(
-        Func<CancellationToken, Task<T>> action, bool requireLifecycleAdmission,
-        CancellationToken cancellationToken)
+    internal async Task<T> ExecuteBoundaryAsync<T>(CaptureBoundaryKind kind,
+        Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(action);
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -405,6 +439,12 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         var reopen = Snapshot.State == CaptureAdmissionState.Running;
         try
         {
+            var motorOperation = kind is CaptureBoundaryKind.Motor or CaptureBoundaryKind.MotorCleanup;
+            var requireLifecycleAdmission = kind is not (CaptureBoundaryKind.Configuration or CaptureBoundaryKind.MotorCleanup);
+            if (motorOperation && Snapshot.State == CaptureAdmissionState.Unavailable)
+                throw new CaptureAdmissionUnavailableException();
+            if (kind != CaptureBoundaryKind.Configuration && _focusHold != motorOperation)
+                throw new CaptureControlConflictException("A motorized focus session has exclusive capture admission.");
             if (requireLifecycleAdmission) ThrowIfLifecycleAdmissionHeld();
             Interlocked.Exchange(ref _failedPublicationDuringDrain, 0);
             CloseGate();
@@ -412,7 +452,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             if (Volatile.Read(ref _failedPublicationDuringDrain) != 0)
             {
                 FailClosed();
-                _fleetRuntimeState?.CaptureFailed("activation-publication-failed");
+                _captureRuntimeState?.CaptureFailed("activation-publication-failed");
                 throw new CaptureAdmissionUnavailableException();
             }
             // A lifecycle claim may arrive while scheduled exposures finish draining. This is the admission boundary;
@@ -519,7 +559,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             if (Volatile.Read(ref _failedPublicationDuringDrain) != 0)
             {
                 FailClosed();
-                _fleetRuntimeState?.CaptureFailed("pause-publication-failed");
+                _captureRuntimeState?.CaptureFailed("pause-publication-failed");
                 _telemetry.RecordAdmissionCommand("Paused", "unavailable");
                 throw new CaptureAdmissionUnavailableException();
             }
@@ -555,14 +595,19 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
         }
     }
 
+    private Task? StoragePressureRelease => (_rawCaptureIngress as RawCaptureIngress)?.SiloAdmissionPressureRelease;
+
+    private bool CanEnter() => Volatile.Read(ref _gateState) == GateRunning &&
+        _lifecycleControls?.AdmissionHeld != true && StoragePressureRelease is null;
+
     private bool TryEnter()
     {
-        if (Volatile.Read(ref _gateState) != GateRunning || _lifecycleControls?.AdmissionHeld == true)
+        if (!CanEnter())
         {
             return false;
         }
         Interlocked.Increment(ref _inFlight);
-        if (Volatile.Read(ref _gateState) == GateRunning && _lifecycleControls?.AdmissionHeld != true)
+        if (CanEnter())
         {
             return true;
         }
@@ -586,6 +631,11 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
             }
             if (_lifecycleControls?.AdmissionHeld == true)
                 await _lifecycleControls.WaitForAdmissionReleaseAsync(cancellationToken).ConfigureAwait(false);
+            if (StoragePressureRelease is { } pressureRelease)
+            {
+                await pressureRelease.WaitAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
             var signal = Volatile.Read(ref _runningSignal).Task;
             if (TryEnter())
             {
@@ -613,7 +663,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
 
     private void OpenGate()
     {
-        if (Volatile.Read(ref _failClosed) != 0)
+        if (_focusHold || Volatile.Read(ref _failClosed) != 0)
         {
             return;
         }
@@ -999,10 +1049,17 @@ internal sealed class SqliteCaptureControlStore(
             "completed", CaptureAdmissionState.Paused, 1, true, now, now, cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task<FirstBootPauseStatus> ReadFirstBootPauseAsync(FirstBootPauseIdentity seed, CancellationToken cancellationToken)
+    internal async Task<FirstBootPauseStatus> ReadFirstBootPauseAsync(FirstBootPauseIdentity seed, CancellationToken cancellationToken,
+        bool readOnly = false)
     {
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = readOnly
+            ? await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false)
+            : await OpenAsync(cancellationToken).ConfigureAwait(false);
+#pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes deferred transactions only through the synchronous overload.
+        using var transaction = readOnly
+            ? connection.BeginTransaction(deferred: true)
+            : (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+#pragma warning restore CA1849
         var state = await ReadStateAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         var latest = await ReadLatestCommandKeyAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
@@ -1274,6 +1331,27 @@ internal sealed class SqliteCaptureControlStore(
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
         return connection;
+    }
+
+    private async Task<SqliteConnection> OpenReadOnlyAsync(CancellationToken cancellationToken)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = _databasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false,
+            DefaultTimeout = _busyTimeoutSeconds
+        }.ToString());
+        try
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static SqliteTransaction BeginImmediate(SqliteConnection connection)

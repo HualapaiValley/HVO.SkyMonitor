@@ -62,38 +62,23 @@ internal sealed partial class SqliteCaptureProcessingStore
         """;
 
     private static SqliteCommand CreateCommittedArchivePublicationsQuery(
-        SqliteConnection connection, Guid executionId, string nodeId)
+        SqliteConnection connection, Guid executionId, string nodeId,
+        string schema = SiloCaptureProcessingStep.SiloArchiveEvidenceVersion)
     {
         var command = connection.CreateCommand();
         command.Parameters.AddWithValue("$execution", executionId.ToString("N"));
         command.Parameters.AddWithValue("$node", nodeId);
-        command.Parameters.AddWithValue("$schema", Storage.FileSystemFrameStorageService.ArchiveEvidenceVersion);
+        command.Parameters.AddWithValue("$schema", schema);
         return command;
     }
 
-    internal static bool IsCommittedArchivePublication(
-        SqliteConnection connection, Guid executionId, Guid captureId, string nodeId, string path, string identity)
-    {
-        using var command = CreateCommittedArchivePublicationsQuery(connection, executionId, nodeId);
-        // The exact copy input was written by Storage after saving, then committed under the live lease.
-        // Merely selecting a derivative can result in a successful Storage node with no exported copy.
-        command.CommandText = CommittedArchivePublicationsSql + """
-
-             AND raw.capture_id = $capture AND input.variant = $path AND input.identity_sha256 = $identity
-            LIMIT 1;
-            """;
-        command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
-        command.Parameters.AddWithValue("$path", path);
-        command.Parameters.AddWithValue("$identity", identity);
-        return command.ExecuteScalar() is string;
-    }
-
     internal async ValueTask<IReadOnlyList<(string RelativePath, string Identity)>> ReadCommittedArchivePublicationsAsync(
-        Guid executionId, string nodeId, CancellationToken cancellationToken)
+        Guid executionId, string nodeId, CancellationToken cancellationToken,
+        string schema = SiloCaptureProcessingStep.SiloArchiveEvidenceVersion)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = CreateCommittedArchivePublicationsQuery(connection, executionId, nodeId);
+        using var command = CreateCommittedArchivePublicationsQuery(connection, executionId, nodeId, schema);
         command.CommandText = CommittedArchivePublicationsSql + """
 
             ORDER BY input.input_ordinal;
@@ -207,8 +192,12 @@ internal sealed partial class SqliteCaptureProcessingStore
         command.Parameters.AddWithValue("$content", (object?)settlement.ContentIdentitySha256 ?? DBNull.Value);
         command.Parameters.AddWithValue("$disposition", settlement.Availability.ToString());
         command.Parameters.AddWithValue("$reason", (object?)settlement.Reason ?? DBNull.Value);
-        command.Parameters.AddWithValue("$provenance",
-            settlement.Linear is null ? DBNull.Value : JsonSerializer.SerializeToUtf8Bytes(settlement.Linear));
+        object provenanceValue = settlement.Linear is not null
+            ? JsonSerializer.SerializeToUtf8Bytes(settlement.Linear)
+            : settlement.Semantics is not null
+                ? settlement.Semantics.Serialize()
+                : DBNull.Value;
+        command.Parameters.AddWithValue("$provenance", provenanceValue);
         if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long revision)
         {
             await TrackCenteredProductClockAsync(command, revision, cancellationToken).ConfigureAwait(false);
@@ -317,6 +306,9 @@ internal sealed partial class SqliteCaptureProcessingStore
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return observed || holdsRecovered;
     }
+
+    internal async ValueTask<bool> IsCenteredProductExpiredAsync(Guid artifactId, CancellationToken cancellationToken)
+        => _silo is { } silo && !await silo.IsArtifactRetainedAsync(artifactId, cancellationToken).ConfigureAwait(false);
 
     internal async Task<ExposureProductLookup?> ReadCenteredProductAsync(
         ExposureKey key, ExposureProductSlot slot, CancellationToken cancellationToken)

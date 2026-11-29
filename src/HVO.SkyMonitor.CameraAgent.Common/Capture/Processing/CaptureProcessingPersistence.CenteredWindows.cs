@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.Processing;
 
@@ -38,8 +39,7 @@ internal sealed partial class CaptureProcessingPersistence
                 ValidateProductForPublication(product);
                 if (product.Layout is not { } layout)
                 {
-                    outputs.Add(await PersistMetadataProductAsync(_storageRoot, reference, CenteredWindowCoordinator.RegistrationProducer,
-                        product, BeforeMetadataDirectorySyncForTest, provisionStorageRoot: false, cancellationToken).ConfigureAwait(false));
+                    outputs.Add(DescribeMetadataProduct(reference, CenteredWindowCoordinator.RegistrationProducer, product));
                     continue;
                 }
 
@@ -53,14 +53,21 @@ internal sealed partial class CaptureProcessingPersistence
                 var artifact = new FrameArtifact(artifactId, product.Role, frame, product.SourceArtifactIds,
                     product.Recipe.Descriptor.ImplementationVersion);
                 var descriptor = DerivativeDescriptorFactory.Create(reference, artifactId, producer, product);
-                var stored = await _frameStorage.SaveAsync(_storageRoot, artifact, descriptor, producer, cancellationToken).ConfigureAwait(false);
-                var path = NormalizeRelativePath(stored.RelativePath);
+                var path = GetRasterPublicationReference(artifact, descriptor);
                 var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, descriptor, path, null, producer);
                 outputs.Add(new(product.OutputIdentitySha256, artifactId, path, NormalizeRelativePath(Path.ChangeExtension(path, ".json")),
                     CaptureContractJson.Serialize(manifest), descriptor, null, product.Recipe.IdentitySha256, product.Algorithms,
                     product.Compatibility, product.TotalIntegration, reference.Capture.CaptureSequence,
                     FrameArtifactRecipeVersion: artifact.RecipeVersion));
             }
+            var inputs = result.Evidence.Plan.Slots.Select(static slot => slot.Exposure).OfType<CenteredStackExposurePin>().ToArray();
+            // Registration regenerates these masks from the exact raw and linear inputs and checks the frozen pins.
+            var generatedMasks = inputs.Select(static input => input.ValidityMask.ArtifactId).ToHashSet();
+            // A contributor can still be in the raw spool when registration finishes. The plan already pins its exact version identity.
+            var rawBindings = inputs.Select(static input => new SiloManifestDependency(input.Raw.ArtifactId.ToString("D"),
+                input.Raw.DescriptorSha256!, SiloCenteredViews.LowerHex(input.Raw.PayloadSha256), SiloDependencyKind.Compute, true)).ToArray();
+            await PersistSiloOutputsAsync(reference, outputs, result.Products, CenteredWindowCoordinator.RegistrationProducer,
+                null, cancellationToken, generatedMasks, rawBindings).ConfigureAwait(false);
             _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, CenteredWindowCoordinator.RegistrationProducer);
             return await _store.PublishCenteredWindowAsync(result, outputs, journal, cancellationToken).ConfigureAwait(false);
         }

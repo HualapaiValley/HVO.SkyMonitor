@@ -4,12 +4,14 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.TestSupport;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Logging;
@@ -30,54 +32,6 @@ public sealed partial class RawCaptureIngressTests
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
 
     [TestMethod]
-    [DataRow(-1)]
-    [DataRow((int)RawIngressFaultPoint.AfterMigrationTransactionBegan)]
-    [DataRow((int)RawIngressFaultPoint.BeforeMigrationCommit)]
-    public async Task InitializeAsync_PopulatedV13MigrationIsAtomicAndPreservesSchedule(int faultValue)
-    {
-        var root = CreateRoot();
-        try
-        {
-            var path = Path.Combine(root, "journal", "raw-ingress.db");
-            await new SqliteRawCaptureJournal(path, 1).InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            using (var setup = await OpenJournalAsync(root).ConfigureAwait(false))
-            {
-                await ExecuteTestSqlAsync(setup, """
-                    INSERT INTO capture_schedule_revisions(revision_id, revision_number, profile_json, profile_sha256, schedule_sha256, source, actor, created_unix_ms)
-                    VALUES ('installed-revision', 1, x'0001FF20', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-                            'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', 'installed', 'owner', 1234);
-                    INSERT INTO capture_schedule_state(state_key, active_revision_id, version, updated_unix_ms)
-                    VALUES (1, 'installed-revision', 2, 1234);
-                    """).ConfigureAwait(false);
-                await RevertProfilesToV13Async(setup).ConfigureAwait(false);
-            }
-            if (faultValue >= 0)
-            {
-                await Assert.ThrowsExactlyAsync<InjectedRawIngressFaultException>(() =>
-                    new SqliteRawCaptureJournal(path, 1, faultInjector: new OneShotFaultInjector((RawIngressFaultPoint)faultValue))
-                        .InitializeAsync(CancellationToken.None)).ConfigureAwait(false);
-                using var rolledBack = await OpenJournalAsync(root).ConfigureAwait(false);
-                Assert.AreEqual(13L, await ScalarLongAsync(rolledBack, "PRAGMA user_version;").ConfigureAwait(false));
-                Assert.AreEqual(0L, await ScalarLongAsync(rolledBack, "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'named_rig_profiles';").ConfigureAwait(false));
-            }
-            await new SqliteRawCaptureJournal(path, 1).InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            await new SqliteRawCaptureJournal(path, 1).InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            using var verify = await OpenJournalAsync(root).ConfigureAwait(false);
-            Assert.AreEqual((long)SqliteRawCaptureJournal.CurrentSchemaVersion, await ScalarLongAsync(verify, "PRAGMA user_version;").ConfigureAwait(false));
-            Assert.AreEqual("installed-revision", await ScalarStringAsync(verify, "SELECT active_revision_id FROM capture_schedule_state;").ConfigureAwait(false));
-            CollectionAssert.AreEqual(new byte[] { 0, 1, 255, 32 }, await ScalarBytesAsync(verify, "SELECT profile_json FROM capture_schedule_revisions;").ConfigureAwait(false));
-            Assert.AreEqual(new string('A', 64), await ScalarStringAsync(verify, "SELECT profile_sha256 FROM capture_schedule_revisions;").ConfigureAwait(false));
-            Assert.AreEqual(new string('B', 64), await ScalarStringAsync(verify, "SELECT schedule_sha256 FROM capture_schedule_revisions;").ConfigureAwait(false));
-            Assert.AreEqual(1L, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM named_rig_selection WHERE state_key = 1 AND version = 0 AND active_revision_id IS NULL AND pending_command_key IS NULL AND pending_schedule_revision_id IS NULL AND pending_schedule_version IS NULL;").ConfigureAwait(false));
-            Assert.AreEqual(0L, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM pragma_foreign_key_check;").ConfigureAwait(false));
-        }
-        finally
-        {
-            DeleteRoot(root);
-        }
-    }
-
-    [TestMethod]
     public async Task InitializeAsync_DriftedV13DoesNotMigrateOrChangeSchedule()
     {
         var root = CreateRoot();
@@ -90,9 +44,9 @@ public sealed partial class RawCaptureIngressTests
                 await RevertProfilesToV13Async(setup).ConfigureAwait(false);
                 await ExecuteTestSqlAsync(setup, "ALTER TABLE capture_schedule_revisions ADD COLUMN drift TEXT;").ConfigureAwait(false);
             }
-            var failure = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            var failure = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
                 new SqliteRawCaptureJournal(path, 1).InitializeAsync(CancellationToken.None)).ConfigureAwait(false);
-            StringAssert.Contains(failure.Message, "canonical schema 13", StringComparison.Ordinal);
+            StringAssert.Contains(failure.Message, "fresh install required", StringComparison.Ordinal);
             using var verify = await OpenJournalAsync(root).ConfigureAwait(false);
             Assert.AreEqual(13L, await ScalarLongAsync(verify, "PRAGMA user_version;").ConfigureAwait(false));
             Assert.AreEqual(0L, await ScalarLongAsync(verify, "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'named_rig_profiles';").ConfigureAwait(false));
@@ -139,7 +93,7 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
-    public async Task InitializeAsync_EmptyDatabaseCreatesCanonicalV17AndAcceptsEquivalentLegacyFormatting()
+    public async Task InitializeAsync_EmptyDatabaseCreatesBaselineAndAcceptsEquivalentFormatting()
     {
         var root = CreateRoot();
         try
@@ -402,6 +356,7 @@ public sealed partial class RawCaptureIngressTests
                 command.CommandText = $"""
                     CREATE TABLE unsupported_schema_sentinel(value TEXT NOT NULL);
                     INSERT INTO unsupported_schema_sentinel(value) VALUES ('unchanged');
+                    PRAGMA application_id = 0;
                     PRAGMA user_version = {version};
                     """;
                 await command.ExecuteNonQueryAsync().ConfigureAwait(false);
@@ -410,8 +365,7 @@ public sealed partial class RawCaptureIngressTests
             var exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
                 journal.InitializeAsync(CancellationToken.None)).ConfigureAwait(false);
 
-            StringAssert.Contains(exception.Message, "archive the database", StringComparison.Ordinal);
-            StringAssert.Contains(exception.Message, "state-disposition", StringComparison.Ordinal);
+            StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
             using var verify = await OpenJournalAsync(root).ConfigureAwait(false);
             Assert.AreEqual(version, await ScalarLongAsync(verify, "PRAGMA user_version;").ConfigureAwait(false));
             Assert.AreEqual("unchanged", await ScalarStringAsync(
@@ -509,7 +463,7 @@ public sealed partial class RawCaptureIngressTests
                     // including the read-only inspection source, is refused with SQLITE_BUSY.
                     command.CommandText = "PRAGMA locking_mode = EXCLUSIVE;";
                     Assert.AreEqual("exclusive", await command.ExecuteScalarAsync().ConfigureAwait(false));
-                    command.CommandText = "PRAGMA user_version = 17;";
+                    command.CommandText = "PRAGMA user_version = 1;";
                     await command.ExecuteNonQueryAsync().ConfigureAwait(false);
                 }
 
@@ -553,7 +507,7 @@ public sealed partial class RawCaptureIngressTests
             Assert.AreEqual("wal", await command.ExecuteScalarAsync().ConfigureAwait(false));
             // A committed write that leaves the canonical schema alone, so the write-ahead log holds real frames
             // the inspection must still see after this connection closes.
-            command.CommandText = "PRAGMA user_version = 17;";
+            command.CommandText = "PRAGMA user_version = 1;";
             await command.ExecuteNonQueryAsync().ConfigureAwait(false);
         }
         Assert.IsTrue(
@@ -810,68 +764,6 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
-    public async Task AcceptAsync_PublishesV2EvidenceBeforeWalCommitAndIsIdempotent()
-    {
-        var root = CreateRoot();
-        try
-        {
-            var state = new RawIngressState(TimeProvider.System);
-            using var ingress = CreateIngress(root, state);
-            var location = DeploymentLocationSnapshot.Create(
-                "siding-spring-synthetic", 1, "synthetic test", null,
-                DateTimeOffset.UnixEpoch, null, -31.2733, 149.0700, 1165, "Australia/Sydney");
-            var configuration = CreateConfiguration() with { DeploymentLocation = location };
-            var submission = CreateSubmission(Timestamp(2), [1, 2, 3, 4]);
-
-            var first = await ingress.AcceptAsync(configuration, submission, CancellationToken.None).ConfigureAwait(false);
-            var duplicate = await ingress.AcceptAsync(configuration, submission, CancellationToken.None).ConfigureAwait(false);
-
-            Assert.IsNotNull(first);
-            Assert.IsNotNull(duplicate);
-            Assert.AreEqual(RawIngressOutcome.Committed, first.Outcome);
-            Assert.AreEqual(RawIngressOutcome.Existing, duplicate.Outcome);
-            CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, await File.ReadAllBytesAsync(first.StoredFrame.AbsolutePath).ConfigureAwait(false));
-            var sidecarPath = Path.ChangeExtension(first.StoredFrame.AbsolutePath, ".json");
-            var parsed = CaptureContractJson.ParseManifest(await File.ReadAllBytesAsync(sidecarPath).ConfigureAwait(false));
-            Assert.IsTrue(parsed.IsValid, parsed.Validation.ReasonCode);
-            Assert.AreEqual(first.Manifest.IdempotencyKey, parsed.Document!.Manifest!.IdempotencyKey);
-            Assert.AreEqual(location.ToProvenance(), first.Manifest.Descriptor.Location);
-            Assert.AreEqual(RawIngressAvailability.Accepting, state.Snapshot.Availability);
-            Assert.AreEqual(1, state.Snapshot.PendingCount);
-            Assert.AreEqual(4, state.Snapshot.PendingBytes);
-
-            using var connection = await OpenJournalAsync(root).ConfigureAwait(false);
-            Assert.AreEqual("wal", await ScalarStringAsync(connection, "PRAGMA journal_mode;").ConfigureAwait(false));
-            Assert.AreEqual(2L, await ScalarLongAsync(connection, "PRAGMA synchronous;").ConfigureAwait(false));
-            Assert.AreEqual(1L, await ScalarLongAsync(connection, "PRAGMA foreign_keys;").ConfigureAwait(false));
-            Assert.AreEqual((long)SqliteRawCaptureJournal.CurrentSchemaVersion, await ScalarLongAsync(connection, "PRAGMA user_version;").ConfigureAwait(false));
-            Assert.AreEqual(1L, await ScalarLongAsync(connection, "SELECT COUNT(*) FROM raw_captures;").ConfigureAwait(false));
-            var contextJson = await ScalarBytesAsync(
-                connection, "SELECT context_json FROM capture_lane_contexts;").ConfigureAwait(false);
-            var contextText = System.Text.Encoding.UTF8.GetString(contextJson);
-            Assert.IsFalse(contextText.Contains("-31.2733", StringComparison.Ordinal));
-            Assert.IsFalse(contextText.Contains("149.07", StringComparison.Ordinal));
-            Assert.IsFalse(contextText.Contains("Australia/Sydney", StringComparison.Ordinal));
-            var contextSha256 = await ScalarStringAsync(
-                connection, "SELECT context_sha256 FROM capture_lane_contexts;").ConfigureAwait(false);
-            var envelope = CaptureLaneEnvelopeSerializer.Deserialize(contextJson, contextSha256);
-            Assert.IsNull(envelope.Configuration.DeploymentLocation);
-            Assert.IsTrue(envelope.Configuration.DeploymentLocationRedacted);
-            Assert.AreEqual(new ObservatoryLocation(0, 0, 0, "UTC"), envelope.Configuration.Observatory);
-
-            using var browser = new FileSystemFrameStorageService(
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<FileSystemFrameStorageService>.Instance);
-            var listed = browser.List(root, DateOnly.FromDateTime(first.Manifest.Descriptor.Timing.ExposureStartedUtc.UtcDateTime), FrameArtifactRole.Raw, 10);
-            Assert.HasCount(1, listed);
-            Assert.AreEqual(first.Manifest.Descriptor.Artifact.ArtifactId, parsed.Document.Manifest.Descriptor.Artifact.ArtifactId);
-        }
-        finally
-        {
-            DeleteRoot(root);
-        }
-    }
-
-    [TestMethod]
     public async Task AcceptAsync_BacklogOverlayUpdatesTotalsWithoutReplacingAcceptingBase()
     {
         var root = CreateRoot();
@@ -909,7 +801,7 @@ public sealed partial class RawCaptureIngressTests
             var state = new RawIngressState(TimeProvider.System);
             using var ingress = CreateIngress(root, state);
             await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-            state.Set(RawIngressAvailability.Degraded, "index-projection-failed");
+            state.Set(RawIngressAvailability.Degraded, "reconciliation-held");
             state.SetProjectedSceneBacklog(3);
             var configuration = CreateConfiguration();
             var receipt = await ingress.AcceptAsync(
@@ -925,7 +817,7 @@ public sealed partial class RawCaptureIngressTests
             state.SetProjectedSceneBacklog(0);
 
             Assert.AreEqual(RawIngressAvailability.Degraded, state.Snapshot.Availability);
-            Assert.AreEqual("index-projection-failed", state.Snapshot.Reason);
+            Assert.AreEqual("reconciliation-held", state.Snapshot.Reason);
             Assert.AreEqual(1, state.Snapshot.PendingCount);
         }
         finally
@@ -1006,6 +898,42 @@ public sealed partial class RawCaptureIngressTests
                 verify, "SELECT manifest_sha256 FROM raw_captures;").ConfigureAwait(false));
             Assert.AreEqual(1L, await ScalarLongAsync(
                 verify, "SELECT COUNT(*) FROM raw_captures;").ConfigureAwait(false));
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task AcceptAsync_DoesNotReadRecordedPathsOutsideSiloAdmissionStaging()
+    {
+        var root = CreateRoot();
+        try
+        {
+            using var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System));
+            var configuration = CreateConfiguration();
+            var submission = CreateSubmission(Timestamp(2), [1, 2, 3, 4]);
+            var receipt = await ingress.AcceptAsync(configuration, submission, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsNotNull(receipt);
+
+            var stagePayload = receipt.StoredFrame.AbsolutePath;
+            var stageEvidence = Path.ChangeExtension(stagePayload, ".json");
+            var retired = Directory.CreateDirectory(Path.Combine(root, "frames")).FullName;
+            File.Move(stagePayload, Path.Combine(retired, "raw.bin"));
+            File.Move(stageEvidence, Path.Combine(retired, "raw.json"));
+            using (var connection = await OpenJournalAsync(root).ConfigureAwait(false))
+            {
+                await ExecuteTestSqlAsync(connection, """
+                    UPDATE raw_captures
+                    SET payload_relative_path = 'frames/raw.bin', sidecar_relative_path = 'frames/raw.json';
+                    """).ConfigureAwait(false);
+            }
+
+            await Assert.ThrowsExactlyAsync<RawIngressConflictException>(() =>
+                ingress.AcceptAsync(configuration, submission, CancellationToken.None).AsTask()).ConfigureAwait(false);
+            Assert.IsFalse(File.Exists(stagePayload));
+            Assert.IsFalse(File.Exists(stageEvidence));
         }
         finally
         {
@@ -1212,8 +1140,8 @@ public sealed partial class RawCaptureIngressTests
             Assert.IsNull(await ingress.AcceptAsync(
                 CreateConfiguration(), failed, CancellationToken.None).ConfigureAwait(false));
 
-            Assert.IsFalse(Directory.Exists(Path.Combine(root, "frames")) &&
-                Directory.EnumerateFiles(Path.Combine(root, "frames"), "*.json", SearchOption.AllDirectories).Any());
+            var staging = Path.Combine(root, ".silo", "raw-admissions");
+            Assert.IsFalse(Directory.Exists(staging) && Directory.EnumerateFiles(staging, "*.json").Any());
             using var connection = await OpenJournalAsync(root).ConfigureAwait(false);
             Assert.AreEqual(0L, await ScalarLongAsync(
                 connection, "SELECT COUNT(*) FROM raw_captures;").ConfigureAwait(false));
@@ -1338,118 +1266,17 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
-    public async Task RawIngressRecovery_RepairsMissingAndMismatchedCompatibilityIndex()
-    {
-        var root = CreateRoot();
-        try
-        {
-            RawCaptureReceipt accepted;
-            using (var original = CreateIngress(root, new RawIngressState(TimeProvider.System)))
-            {
-                accepted = (await original.AcceptAsync(
-                    CreateConfiguration(),
-                    CreateSubmission(Timestamp(5), [5, 5, 5, 5]),
-                    CancellationToken.None).ConfigureAwait(false))!;
-            }
-            SqliteConnection.ClearAllPools();
-            foreach (var suffix in new[] { string.Empty })
-            {
-                File.Delete(Path.Combine(root, "journal", string.Concat("raw-ingress.db", suffix)));
-            }
-            var indexPath = Path.Combine(root, "index", "frames_2026-07-14.jsonl");
-            File.Delete(indexPath);
-            var recoveryUtc = new DateTimeOffset(2030, 1, 2, 8, 9, 10, TimeSpan.FromHours(5));
-            var timeProvider = new FixedTimeProvider(recoveryUtc);
-            var state = new RawIngressState(timeProvider);
-            using (var recovered = CreateIngress(root, state, timeProvider: timeProvider))
-            {
-                await recovered.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-
-                Assert.AreEqual(RawIngressAvailability.Accepting, state.Snapshot.Availability);
-                Assert.AreEqual(1, state.Snapshot.PendingCount);
-                Assert.IsTrue(File.Exists(indexPath));
-                StringAssert.Contains(await File.ReadAllTextAsync(indexPath).ConfigureAwait(false),
-                    accepted.Manifest.Descriptor.Artifact.ArtifactId.ToString(), StringComparison.OrdinalIgnoreCase);
-            }
-            using var connection = await OpenJournalAsync(root).ConfigureAwait(false);
-            Assert.AreEqual(1L, await ScalarLongAsync(connection, "SELECT COUNT(*) FROM raw_captures;").ConfigureAwait(false));
-            Assert.AreEqual(
-                recoveryUtc.ToUniversalTime().ToUnixTimeMilliseconds(),
-                await ScalarLongAsync(connection, "SELECT committed_unix_ms FROM raw_captures;").ConfigureAwait(false));
-
-            var descriptor = accepted.Manifest.Descriptor;
-            var mismatchedLines = new[]
-            {
-                "{ malformed",
-                CreateCompatibilityIndexLine(descriptor, descriptor.Layout.Height,
-                    descriptor.Layout.PixelFormat.ToString(), timestampUtc: 1),
-                CreateCompatibilityIndexLine(descriptor, descriptor.Layout.Height,
-                    descriptor.Layout.PixelFormat.ToString(),
-                    width: descriptor.Layout.Width.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                CreateCompatibilityIndexLine(
-                    descriptor,
-                    descriptor.Layout.Height.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    descriptor.Layout.PixelFormat.ToString()),
-                CreateCompatibilityIndexLine(descriptor, 1.5, descriptor.Layout.PixelFormat.ToString()),
-                CreateCompatibilityIndexLine(descriptor, descriptor.Layout.Height + 1, descriptor.Layout.PixelFormat.ToString()),
-                CreateCompatibilityIndexLine(descriptor, descriptor.Layout.Height, null, includePixelFormat: false),
-                CreateCompatibilityIndexLine(descriptor, descriptor.Layout.Height, 1),
-                CreateCompatibilityIndexLine(descriptor, descriptor.Layout.Height, CameraPixelFormat.Mono16.ToString())
-            };
-            foreach (var line in mismatchedLines.Skip(1))
-            {
-                using var document = JsonDocument.Parse(line);
-                Assert.IsFalse(RawIngressFileStore.MatchesIndexEntry(document.RootElement, descriptor));
-            }
-            await File.WriteAllLinesAsync(indexPath, mismatchedLines).ConfigureAwait(false);
-            var manifestJson = CaptureContractJson.Serialize(accepted.Manifest);
-
-            await RawIngressFileStore.EnsureCompatibilityIndexAsync(
-                root, manifestJson, CancellationToken.None).ConfigureAwait(false);
-
-            var repairedLines = await File.ReadAllLinesAsync(indexPath).ConfigureAwait(false);
-            Assert.HasCount(mismatchedLines.Length + 1, repairedLines);
-            CollectionAssert.AreEqual(mismatchedLines, repairedLines[..mismatchedLines.Length]);
-            using (var document = JsonDocument.Parse(repairedLines[^1]))
-            {
-                Assert.IsTrue(RawIngressFileStore.MatchesIndexEntry(document.RootElement, descriptor));
-            }
-            Assert.AreEqual(1, repairedLines.Count(line =>
-            {
-                try
-                {
-                    using var document = JsonDocument.Parse(line);
-                    return RawIngressFileStore.MatchesIndexEntry(document.RootElement, descriptor);
-                }
-                catch (JsonException)
-                {
-                    return false;
-                }
-            }));
-
-            await RawIngressFileStore.EnsureCompatibilityIndexAsync(
-                root, manifestJson, CancellationToken.None).ConfigureAwait(false);
-
-            CollectionAssert.AreEqual(
-                repairedLines,
-                await File.ReadAllLinesAsync(indexPath).ConfigureAwait(false));
-        }
-        finally
-        {
-            DeleteRoot(root);
-        }
-    }
-
-    [TestMethod]
     public async Task InitializeAsync_CleansTemporaryAndQuarantinesPublishedPartialEvidence()
     {
         var root = CreateRoot();
         try
         {
-            var rawDirectory = Path.Combine(root, "frames", "2026", "07", "14", "Raw");
-            Directory.CreateDirectory(rawDirectory);
-            var temporaryPath = Path.Combine(rawDirectory, "capture.bin.temporary.tmp");
-            var orphanPath = Path.Combine(rawDirectory, "capture.bin");
+            var id = Guid.NewGuid();
+            var paths = RawIngressFileStore.GetPaths(root, Timestamp(4), id);
+            Directory.CreateDirectory(Path.GetDirectoryName(paths.PayloadAbsolutePath)!);
+            var temporaryPath = Path.ChangeExtension(paths.PayloadAbsolutePath, ".partial.tmp");
+            var orphanPath = paths.PayloadAbsolutePath;
+            await WriteRawAdmissionIntentAsync(root, id, Timestamp(4)).ConfigureAwait(false);
             await File.WriteAllBytesAsync(temporaryPath, [1, 2]).ConfigureAwait(false);
             await File.WriteAllBytesAsync(orphanPath, [3, 4]).ConfigureAwait(false);
             var state = new RawIngressState(TimeProvider.System);
@@ -1461,7 +1288,7 @@ public sealed partial class RawCaptureIngressTests
                 Assert.AreEqual(RawIngressAvailability.Degraded, state.Snapshot.Availability);
                 Assert.AreEqual(1, state.Snapshot.QuarantineCount);
                 Assert.AreEqual(2, state.Snapshot.QuarantineBytes);
-                Assert.HasCount(1, Directory.EnumerateFiles(Path.Combine(root, "quarantine"), "capture.bin", SearchOption.AllDirectories));
+                Assert.HasCount(1, Directory.EnumerateFiles(Path.Combine(root, "quarantine"), Path.GetFileName(orphanPath), SearchOption.AllDirectories));
                 using var connection = await OpenJournalAsync(root).ConfigureAwait(false);
                 Assert.AreEqual(2L, await ScalarLongAsync(connection, "SELECT COUNT(*) FROM raw_ingress_reconciliation;").ConfigureAwait(false));
             }
@@ -1617,8 +1444,6 @@ public sealed partial class RawCaptureIngressTests
                     RawIngressFaultPoint.BeforeJournalCommit => "raw-boundary-before-journal-transaction",
                     RawIngressFaultPoint.AfterJournalTransactionBegan => "raw-boundary-journal-transaction-began",
                     RawIngressFaultPoint.AfterJournalRowInserted => "raw-boundary-journal-row-inserted",
-                    RawIngressFaultPoint.BeforeIndexProjection => "raw-boundary-before-index-projection",
-                    RawIngressFaultPoint.AfterIndexProjection => "raw-boundary-after-index-projection",
                     _ => null
                 };
                 if (scenarioId is not null)
@@ -1647,7 +1472,6 @@ public sealed partial class RawCaptureIngressTests
                      (RawIngressFaultPoint.SidecarDirectorySynced, RawCapturePublicationState.Unknown),
                      (RawIngressFaultPoint.BeforeJournalCommit, RawCapturePublicationState.Unknown),
                      (RawIngressFaultPoint.AfterJournalCommit, RawCapturePublicationState.Committed),
-                     (RawIngressFaultPoint.BeforeIndexProjection, RawCapturePublicationState.Committed),
                      (RawIngressFaultPoint.BeforeWakeUpNotification, RawCapturePublicationState.Committed)
                  })
         {
@@ -1695,7 +1519,7 @@ public sealed partial class RawCaptureIngressTests
                                 new string('B', 64), "rig-v1", "catalog", "1", new string('C', 64),
                                 "EquidistantFisheye", "projection-v1", "astronomy-v1", "sensor-v1",
                                 ProjectedSceneStageSchemaVersion: "projected-scene-stage-v2",
-                                ProjectedSceneStageKey: stageKey)
+                                ProjectedSceneStageKey: stageKey, CatalogId: "test-catalog")
                         }
                     }
                 }
@@ -1819,7 +1643,7 @@ public sealed partial class RawCaptureIngressTests
             var state = new RawIngressState(TimeProvider.System);
             using var ingress = CreateIngress(root, state);
 
-            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+            await Assert.ThrowsAsync<IOException>(async () =>
                 await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
 
             Assert.AreEqual(RawIngressAvailability.Unhealthy, state.Snapshot.Availability);
@@ -1856,7 +1680,8 @@ public sealed partial class RawCaptureIngressTests
                 Artifact = accepted.Manifest.Descriptor.Artifact with { ArtifactId = Guid.NewGuid() }
             };
             var conflicting = accepted.Manifest with { Descriptor = descriptor };
-            var extraSidecar = Path.Combine(Path.GetDirectoryName(accepted.StoredFrame.AbsolutePath)!, "conflicting.json");
+            var extraSidecar = RawIngressFileStore.GetPaths(root, descriptor.Timing.ExposureStartedUtc, descriptor.Artifact.ArtifactId).SidecarAbsolutePath;
+            await WriteRawAdmissionIntentAsync(root, descriptor.Artifact.ArtifactId, descriptor.Timing.ExposureStartedUtc).ConfigureAwait(false);
             await File.WriteAllBytesAsync(extraSidecar, CaptureContractJson.Serialize(conflicting)).ConfigureAwait(false);
             var state = new RawIngressState(TimeProvider.System);
             using var restarted = CreateIngress(root, state);
@@ -1911,6 +1736,8 @@ public sealed partial class RawCaptureIngressTests
                     CreateConfiguration(), CreateSubmission(Timestamp(12), [12, 12, 12, 12]),
                     CancellationToken.None).ConfigureAwait(false);
                 sidecarPath = Path.ChangeExtension(accepted!.StoredFrame.AbsolutePath, ".json");
+                var descriptor = accepted.Manifest.Descriptor;
+                await WriteRawAdmissionIntentAsync(root, descriptor.Artifact.ArtifactId, descriptor.Timing.ExposureStartedUtc).ConfigureAwait(false);
                 File.Delete(accepted.StoredFrame.AbsolutePath);
             }
             SqliteConnection.ClearAllPools();
@@ -2054,14 +1881,14 @@ public sealed partial class RawCaptureIngressTests
         var target = string.Concat(root, "-target");
         try
         {
-            Directory.CreateDirectory(Path.Combine(root, "frames"));
+            Directory.CreateDirectory(Path.Combine(root, ".silo"));
             Directory.CreateDirectory(target);
             var marker = Path.Combine(target, "marker.bin");
             await File.WriteAllBytesAsync(marker, [1]).ConfigureAwait(false);
-            Directory.CreateSymbolicLink(Path.Combine(root, "frames", "2026"), target);
+            Directory.CreateSymbolicLink(Path.Combine(root, ".silo", "raw-admissions"), target);
             using var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System));
 
-            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+            await Assert.ThrowsAsync<IOException>(async () =>
                 await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
 
             Assert.IsTrue(File.Exists(marker));
@@ -2102,6 +1929,8 @@ public sealed partial class RawCaptureIngressTests
                     Capture = accepted.Manifest.Descriptor.Capture with { AgentId = "conflicting-agent" }
                 }
             };
+            await WriteRawAdmissionIntentAsync(root, accepted.Manifest.Descriptor.Artifact.ArtifactId,
+                accepted.Manifest.Descriptor.Timing.ExposureStartedUtc).ConfigureAwait(false);
             await File.WriteAllBytesAsync(sidecarPath, CaptureContractJson.Serialize(conflicting)).ConfigureAwait(false);
             var state = new RawIngressState(TimeProvider.System);
             using var restarted = CreateIngress(root, state);
@@ -2183,7 +2012,7 @@ public sealed partial class RawCaptureIngressTests
             File.CreateSymbolicLink(Path.Combine(root, "journal", "raw-ingress.db"), target);
             using var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System));
 
-            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+            await Assert.ThrowsAsync<IOException>(async () =>
                 await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
 
             CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, await File.ReadAllBytesAsync(target).ConfigureAwait(false));
@@ -2196,7 +2025,7 @@ public sealed partial class RawCaptureIngressTests
     }
 
     [TestMethod]
-    public async Task AcceptAsync_UsesExposureStartForCanonicalEvidencePath()
+    public async Task AcceptAsync_RetainsExposureStartInStagedEvidence()
     {
         var root = CreateRoot();
         try
@@ -2225,8 +2054,9 @@ public sealed partial class RawCaptureIngressTests
             var receipt = await ingress.AcceptAsync(CreateConfiguration(), submission, CancellationToken.None).ConfigureAwait(false);
 
             Assert.IsNotNull(receipt);
-            StringAssert.Contains(receipt.StoredFrame.RelativePath, "2026-07-14_12-10-00.000Z", StringComparison.Ordinal);
-            Assert.AreEqual(exposureStarted, receipt.StoredFrame.TimestampUtc);
+            Assert.AreEqual(exposureStarted, receipt.Manifest.Descriptor.Timing.ExposureStartedUtc);
+            Assert.AreEqual(receipt.Manifest.Descriptor.Artifact.ArtifactId.ToString("N") + ".bin",
+                Path.GetFileName(receipt.StoredFrame.RelativePath));
         }
         finally
         {
@@ -2250,7 +2080,7 @@ public sealed partial class RawCaptureIngressTests
             File.CreateSymbolicLink(Path.Combine(root, "journal", "raw-ingress.lock"), target);
             using var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System));
 
-            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+            await Assert.ThrowsAsync<IOException>(async () =>
                 await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
 
             CollectionAssert.AreEqual(new byte[] { 4, 5, 6 }, await File.ReadAllBytesAsync(target).ConfigureAwait(false));
@@ -2268,10 +2098,12 @@ public sealed partial class RawCaptureIngressTests
         var root = CreateRoot();
         try
         {
-            var rawDirectory = Path.Combine(root, "frames", "2026", "07", "14", "Raw");
-            Directory.CreateDirectory(rawDirectory);
-            var payloadPath = Path.Combine(rawDirectory, "malformed.bin");
-            var sidecarPath = Path.Combine(rawDirectory, "malformed.json");
+            var id = Guid.NewGuid();
+            var paths = RawIngressFileStore.GetPaths(root, Timestamp(4), id);
+            var payloadPath = paths.PayloadAbsolutePath;
+            var sidecarPath = paths.SidecarAbsolutePath;
+            Directory.CreateDirectory(Path.GetDirectoryName(payloadPath)!);
+            await WriteRawAdmissionIntentAsync(root, id, Timestamp(4)).ConfigureAwait(false);
             await File.WriteAllBytesAsync(payloadPath, [1, 2]).ConfigureAwait(false);
             await File.WriteAllTextAsync(sidecarPath, """
                 {"artifactId":null,"role":"Raw","timestampUtc":"invalid","width":0,"height":2,"pixelFormat":"Mono8"}
@@ -2752,7 +2584,7 @@ public sealed partial class RawCaptureIngressTests
             File.CreateSymbolicLink(Path.Combine(root, "journal", fileName), target);
             using var ingress = CreateIngress(root, new RawIngressState(TimeProvider.System));
 
-            await Assert.ThrowsExactlyAsync<IOException>(async () =>
+            await Assert.ThrowsAsync<IOException>(async () =>
                 await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
 
             Assert.IsFalse(File.Exists(target));
@@ -2792,9 +2624,9 @@ public sealed partial class RawCaptureIngressTests
                 Assert.IsFalse(File.Exists(GetNotificationMarker(root)), point.ToString());
                 var temporaryFiles = Directory.EnumerateFiles(root, "*.tmp", SearchOption.AllDirectories).ToArray();
                 var publishedPayloads = Directory.EnumerateFiles(
-                    Path.Combine(root, "frames"), "*.bin", SearchOption.AllDirectories).ToArray();
+                    Path.Combine(root, ".silo", RawIngressFileStore.AdmissionStageDirectory), "*.bin", SearchOption.AllDirectories).ToArray();
                 var publishedSidecars = Directory.EnumerateFiles(
-                    Path.Combine(root, "frames"), "*.json", SearchOption.AllDirectories).ToArray();
+                    Path.Combine(root, ".silo", RawIngressFileStore.AdmissionStageDirectory), "*.json", SearchOption.AllDirectories).ToArray();
                 long preRestartJournalRows;
                 using (var crashedJournal = await OpenJournalAsync(root).ConfigureAwait(false))
                 {
@@ -2838,7 +2670,7 @@ public sealed partial class RawCaptureIngressTests
                     point.ToString());
                 Assert.HasCount(
                     2,
-                    Directory.EnumerateFiles(Path.Combine(root, "frames"), "*", SearchOption.AllDirectories).ToArray(),
+                    Directory.EnumerateFiles(Path.Combine(root, ".silo", RawIngressFileStore.AdmissionStageDirectory), "*", SearchOption.AllDirectories).ToArray(),
                     point.ToString());
                 long postRestartJournalRows;
                 using var connection = await OpenJournalAsync(root).ConfigureAwait(false);
@@ -3374,7 +3206,7 @@ public sealed partial class RawCaptureIngressTests
             Assert.AreEqual(RawIngressAvailability.Accepting, state.Snapshot.Availability);
             Assert.AreEqual(0L, state.Snapshot.QuarantineCount);
             Assert.IsEmpty(Directory.EnumerateFiles(Path.Combine(root, "quarantine"), "*", SearchOption.AllDirectories));
-            Assert.IsEmpty(Directory.EnumerateFiles(Path.Combine(root, "frames"), "*.tmp", SearchOption.AllDirectories));
+            Assert.IsEmpty(Directory.EnumerateFiles(Path.GetDirectoryName(receipt.StoredFrame.AbsolutePath)!, "*.tmp"));
             await Phase14ScenarioEvidence.RecordAsync(
                 "raw-boundary-before-initialization-lifecycle-lock",
                 "forced-initialization-waits-for-publication",
@@ -3409,6 +3241,14 @@ public sealed partial class RawCaptureIngressTests
         }
     }
 
+    internal static Task WriteRawAdmissionIntentAsync(string root, Guid artifactId, DateTimeOffset exposureStartedUtc)
+    {
+        var directory = Path.Combine(root, ".silo", "raw-admission-intents");
+        Directory.CreateDirectory(directory);
+        return File.WriteAllBytesAsync(Path.Combine(directory, $"{artifactId:N}.json"),
+            JsonSerializer.SerializeToUtf8Bytes(new { ArtifactId = artifactId, ExposureStartedUtc = exposureStartedUtc }));
+    }
+
     private static RawCaptureIngress CreateIngress(
         string root,
         RawIngressState state,
@@ -3416,7 +3256,9 @@ public sealed partial class RawCaptureIngressTests
         TimeProvider? timeProvider = null,
         ILogger<RawCaptureIngress>? logger = null,
         CaptureMaintenanceGate? maintenanceGate = null,
-        HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky.IProjectedSceneStagingReconciler? projectedSceneStaging = null)
+        HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky.IProjectedSceneStagingReconciler? projectedSceneStaging = null,
+        IServiceProvider? siloProvider = null,
+        IServiceProvider? storagePolicyServices = null)
     {
         return new RawCaptureIngress(
             Options.Create(new CameraAgentHostOptions
@@ -3432,7 +3274,11 @@ public sealed partial class RawCaptureIngressTests
             logger ?? NullLogger<RawCaptureIngress>.Instance,
             faultInjector ?? new NullRawIngressFaultInjector(),
             projectedSceneStaging: projectedSceneStaging,
-            maintenanceGate: maintenanceGate);
+            maintenanceGate: maintenanceGate,
+            silo: siloProvider?.GetRequiredService<SiloInstalledStorage>(),
+            siloSettings: siloProvider?.GetRequiredService<SiloInstalledSettings>(),
+            siloArtifacts: siloProvider?.GetRequiredService<SiloArtifactStorage>(),
+            storagePolicyServices: storagePolicyServices);
     }
 
     private static CameraModuleConfig CreateConfiguration()

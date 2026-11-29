@@ -22,7 +22,7 @@
         <div class="gallery-heading-facts">
             <span aria-live="polite" aria-atomic="true"><strong>@VisibleItems.Count</strong> on this page</span>
             <span><strong>@ArtifactCount</strong> artifacts on this page</span>
-            <span title="Prospectively recorded local candidate links; central event review is unavailable"><strong>@(CandidateLinksAvailable ? LinkedCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture) : LinkedCandidateCount > 0 ? $"{LinkedCandidateCount}+" : "Unavailable")</strong> linked local candidates on this page</span>
+            <span title="Prospectively recorded local candidate links"><strong>@(CandidateLinksAvailable ? LinkedCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture) : LinkedCandidateCount > 0 ? $"{LinkedCandidateCount}+" : "Unavailable")</strong> linked local candidates on this page</span>
         </div>
     </header>
 
@@ -91,6 +91,12 @@
     else if (_errorMessage is not null)
     {
         <section class="gallery-state gallery-state--error" role="alert"><div><strong>Gallery unavailable</strong><p>@_errorMessage</p></div><button type="button" class="button secondary small" @onclick="ReloadAsync">Try again</button></section>
+    }
+    else if (VisibleItems.Count == 0 && _page?.Items.Count == 0 && !HasHistoryFilters)
+    {
+        <section id="galleryEmpty" class="gallery-empty" role="status">
+            <strong>No retained captures yet</strong><p>Published captures will appear here after CameraAgent starts acquiring and processing them.</p>
+        </section>
     }
     else if (VisibleItems.Count == 0)
     {

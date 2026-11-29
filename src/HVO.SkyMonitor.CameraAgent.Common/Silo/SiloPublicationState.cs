@@ -32,9 +32,11 @@ internal sealed record SiloDraftMember(
     string? ContentIdentitySha256 = null,
     string? OutputIdentitySha256 = null,
     string? Producer = null,
-    string? RecipeIdentitySha256 = null)
+    string? RecipeIdentitySha256 = null,
+    string? Variant = null)
 {
-    public SiloMemberFacts Facts() => new(Role, RetentionClass, MediaType, ContentIdentitySha256, OutputIdentitySha256, Producer, RecipeIdentitySha256);
+    public SiloMemberFacts Facts() => new(Role, RetentionClass, MediaType, ContentIdentitySha256, OutputIdentitySha256, Producer,
+        RecipeIdentitySha256, Variant);
 }
 
 /// <summary>
@@ -44,9 +46,16 @@ internal sealed record SiloDraftMember(
 /// </summary>
 internal interface ISiloPayloadSpool
 {
+    void RequireWithinCapacity();
+
+    ValueTask StageAsync(SiloDraftMember member, Func<SiloDraftMember, CancellationToken, ValueTask<Stream>> open,
+        CancellationToken cancellationToken);
+
     ValueTask<Stream> OpenAsync(string sourceToken, CancellationToken cancellationToken);
 
     ValueTask ReleaseAsync(string sourceToken, CancellationToken cancellationToken);
+
+    ValueTask ReconcileAsync(IReadOnlySet<string> claimedTokens, CancellationToken cancellationToken);
 }
 
 /// <summary>Publication states (#1965 5.3). Only <see cref="Visible"/> is browsable.</summary>
@@ -302,15 +311,10 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
 
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
-        if (new FileInfo(Path + "-wal") is { Exists: true, Length: > 0 })
-        {
-            // Committed pages still in a WAL are judged on a copy first, so a foreign or newer database is never written.
-            await InspectAsync(Path, Format, BindingMetadata(binding), System.IO.Path.GetDirectoryName(Path)!, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        RefuseUnsupportedHeader(Path, Format);
+        var metadata = BindingMetadata(binding);
+        await CheckBeforeOpenAsync(Path, Format, metadata, cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(Path, cancellationToken).ConfigureAwait(false);
-        await EnsureSchemaAsync(connection, Format, BindingMetadata(binding), cancellationToken).ConfigureAwait(false);
+        await EnsureSchemaAsync(connection, Format, metadata, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, null, """
             INSERT INTO journal_head(head_key, writer_generation, generation, sequence) VALUES(1, 1, 0, 0)
             ON CONFLICT(head_key) DO NOTHING;
@@ -379,6 +383,18 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
             cancellationToken, ("$g", position.Generation), ("$s", position.Sequence)).ConfigureAwait(false);
     }
 
+    internal async ValueTask<SiloCommittedSegment?> ReadCommittedSegmentAsync(
+        SiloJournalPosition position, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null,
+            "SELECT sha256, version_id FROM journal_operations WHERE generation = $g AND sequence = $s;",
+            ("$g", position.Generation), ("$s", position.Sequence));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(position, reader.GetString(0), reader.GetString(1)) : null;
+    }
+
     /// <summary>Whether this writer made the publication visible: its own proof that the first P4 happened.</summary>
     public async ValueTask<bool> ReachedFirstP4Async(string groupId, string revisionId, CancellationToken cancellationToken)
     {
@@ -391,7 +407,13 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
     public async ValueTask<SiloPendingSegment?> ReadPendingAsync(CancellationToken cancellationToken)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var command = CreateCommand(connection, null, """
+        return await ReadPendingAsync(connection, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<SiloPendingSegment?> ReadPendingAsync(SqliteConnection connection,
+        SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        using var command = CreateCommand(connection, transaction, """
             SELECT generation, sequence, sha256, length, operation_id, operation_sha256, purpose_group_id, purpose_revision_id,
                 attempt_in_flight, may_have_landed
             FROM journal_pending WHERE pending_key = 1;
@@ -629,24 +651,31 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
 
     /// <summary>Open staged work, oldest first: everything not yet visible or abandoned.</summary>
     public ValueTask<IReadOnlyList<(string GroupId, string RevisionId)>> ListOpenAsync(int limit, CancellationToken cancellationToken) =>
+        ListOpenAsync(limit, skipRawAdmissions: false, cancellationToken);
+
+    internal ValueTask<IReadOnlyList<(string GroupId, string RevisionId)>> ListOpenAsync(
+        int limit, bool skipRawAdmissions, CancellationToken cancellationToken) =>
         ListGroupsAsync("""
             SELECT group_id, revision_id FROM staged_groups WHERE state NOT IN ('visible', 'abandoned')
+                AND ($skip_raw = 0 OR group_kind <> 'raw-capture')
             ORDER BY staged_unix_ms, group_id, revision_id LIMIT $limit;
-            """, limit, cancellationToken);
+            """, limit, cancellationToken, ("$skip_raw", skipRawAdmissions));
 
     /// <summary>Visible or abandoned groups that still have members whose spooled bytes were not released.</summary>
     public ValueTask<IReadOnlyList<(string GroupId, string RevisionId)>> ListUnreleasedAsync(int limit, CancellationToken cancellationToken) =>
         ListGroupsAsync("""
-            SELECT g.group_id, g.revision_id FROM staged_groups g
+            SELECT g.group_id, g.revision_id
+            FROM (SELECT DISTINCT group_id, revision_id FROM staged_members WHERE released = 0) pending
+            JOIN staged_groups g USING (group_id, revision_id)
             WHERE g.state IN ('visible', 'abandoned')
-                AND EXISTS (SELECT 1 FROM staged_members m WHERE m.group_id = g.group_id AND m.revision_id = g.revision_id AND m.released = 0)
             ORDER BY g.updated_unix_ms, g.group_id, g.revision_id LIMIT $limit;
             """, limit, cancellationToken);
 
-    private async ValueTask<IReadOnlyList<(string GroupId, string RevisionId)>> ListGroupsAsync(string sql, int limit, CancellationToken cancellationToken)
+    private async ValueTask<IReadOnlyList<(string GroupId, string RevisionId)>> ListGroupsAsync(string sql, int limit,
+        CancellationToken cancellationToken, params (string Name, object? Value)[] parameters)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var command = CreateCommand(connection, null, sql, ("$limit", limit));
+        using var command = CreateCommand(connection, null, sql, [("$limit", limit), .. parameters]);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var result = new List<(string, string)>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -882,6 +911,32 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
             """, cancellationToken, ("$group", groupId), ("$revision", revisionId), ("$ordinal", ordinal)).ConfigureAwait(false);
     }
 
+    /// <summary>Whether another unsettled release still owns these staged bytes. Only unreleased rows are searched.</summary>
+    public async ValueTask<bool> HasOtherPayloadOwnerAsync(
+        string groupId, string revisionId, SiloStagedMember member, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT 1 FROM staged_members
+            WHERE released = 0 AND source_token = $token AND (group_id, revision_id, ordinal) <> ($group, $revision, $ordinal)
+            LIMIT 1;
+            """, ("$token", member.Draft.SourceToken), ("$group", groupId), ("$revision", revisionId), ("$ordinal", member.Ordinal));
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
+    }
+
+    public async ValueTask<IReadOnlySet<string>> ListClaimedPayloadTokensAsync(CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, "SELECT DISTINCT source_token FROM staged_members WHERE released = 0;");
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            tokens.Add(reader.GetString(0));
+        }
+        return tokens;
+    }
+
     /// <summary>
     /// Abandon staged work before P3 and hand every version it created, or may have created through an uncertain write,
     /// to retention as orphan candidates: each recorded version exactly, and each unresolved write as the exact version
@@ -974,6 +1029,28 @@ internal sealed class SiloPublicationState(string path, SiloStorageBinding bindi
                 reader.GetString(4), reader.GetInt64(5), reader.GetString(6), NullableString(reader, 7), NullableString(reader, 8)));
         }
         return result;
+    }
+
+    internal async ValueTask ResolveRetentionOrphanAsync(SiloOrphanCandidate orphan, string version, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginImmediate(connection);
+        await InsertOrphanAsync(connection, transaction, orphan with { Locator = orphan.Locator with { VersionId = version } },
+            clock.GetUtcNow().ToUnixTimeMilliseconds(), cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(connection, transaction, """
+            DELETE FROM orphan_candidates WHERE store_id = $store AND bucket = $bucket AND key = $key AND version_id = '';
+            """, cancellationToken, ("$store", orphan.Locator.StoreId), ("$bucket", orphan.Locator.Bucket), ("$key", orphan.Locator.Key))
+            .ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask RemoveRetentionOrphanAsync(SiloExactLocator locator, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(connection, null, """
+            DELETE FROM orphan_candidates WHERE store_id = $store AND bucket = $bucket AND key = $key AND version_id = $version;
+            """, cancellationToken, ("$store", locator.StoreId), ("$bucket", locator.Bucket), ("$key", locator.Key),
+            ("$version", locator.VersionId)).ConfigureAwait(false);
     }
 
     /// <summary>Spool names still needed: the pending segment and every manifest of work not yet visible or abandoned.</summary>

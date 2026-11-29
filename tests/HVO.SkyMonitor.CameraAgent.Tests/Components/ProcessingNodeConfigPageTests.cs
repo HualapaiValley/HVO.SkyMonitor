@@ -1185,6 +1185,150 @@ public sealed class ProcessingNodeConfigPageTests
         }
     }
 
+    [TestMethod]
+    public void ConfigPageSwitcherDisablesNavigationForUnsavedAutoAddedNodesAndHandlesMissingNodeCleanly()
+    {
+        const string measurementAlias = ExposureMeasurementProducts.StepAlias;
+        const string predictionAlias = ExposureCatalogPredictionProducts.StepAlias;
+        var durable = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal);
+        var pipelineWithoutPrediction = new CapturePipelineConfig(
+        [
+            new(measurementAlias, measurementAlias, 4, null, ["$raw"], Required: false, Enabled: true, Publication: durable),
+            new(RegionalStellarVisibilityProducts.StepAlias, "regional", 30, null,
+                ["$raw", measurementAlias], Required: false, Enabled: false, Publication: durable)
+        ]);
+
+        using var context = new BunitContext();
+        Configure(context, pipelineWithoutPrediction);
+
+        // 1. Enabling regional auto-adds ExposureCatalogPrediction in memory; the switcher must not link to a missing node in rev-active.
+        var cut = context.Render<ProcessingNodeConfigPage>(parameters => parameters
+            .Add(static page => page.RevisionId, "rev-active")
+            .Add(static page => page.NodeId, "regional"));
+        cut.WaitForElement("#node-options-1-enabled");
+        cut.Find("#node-options-1-enabled").Change(true);
+
+        var switcherItems = cut.FindAll(".node-switcher__item");
+        var measurementItem = switcherItems.Single(item => item.TextContent.Contains(measurementAlias, StringComparison.Ordinal));
+        Assert.AreEqual("A", measurementItem.TagName);
+        Assert.AreEqual($"/operations/pipeline/graphs/rev-active/nodes/{measurementAlias}", measurementItem.GetAttribute("href"));
+
+        var regionalItem = switcherItems.Single(item => item.TextContent.Contains("regional", StringComparison.Ordinal));
+        Assert.AreEqual("A", regionalItem.TagName);
+        Assert.AreEqual("page", regionalItem.GetAttribute("aria-current"));
+
+        var predictionItem = switcherItems.Single(item => item.TextContent.Contains(predictionAlias, StringComparison.Ordinal));
+        Assert.AreNotEqual("A", predictionItem.TagName,
+            "An unsaved auto-added node missing from rev-active must not render as a navigating anchor in the switcher.");
+        Assert.IsNull(predictionItem.GetAttribute("href"));
+        Assert.AreEqual("true", predictionItem.GetAttribute("aria-disabled"));
+        StringAssert.Contains(predictionItem.ClassName, "node-switcher__item--unsaved", StringComparison.Ordinal);
+        StringAssert.Contains(predictionItem.TextContent, "Unsaved draft", StringComparison.Ordinal);
+
+        // 1b. After saving the draft, the switcher badge updates from 'Unsaved draft' to post-save wording.
+        cut.Find("form").Submit();
+        Assert.IsFalse(cut.Find("button.btn-primary").HasAttribute("disabled"));
+        predictionItem = cut.FindAll(".node-switcher__item")
+            .Single(item => item.TextContent.Contains(predictionAlias, StringComparison.Ordinal));
+        Assert.AreNotEqual("A", predictionItem.TagName);
+        Assert.IsNull(predictionItem.GetAttribute("href"));
+        Assert.AreEqual("true", predictionItem.GetAttribute("aria-disabled"));
+        StringAssert.Contains(predictionItem.TextContent, "Unsaved draft", StringComparison.Ordinal);
+        cut.Find("button.btn-primary").Click();
+        cut.WaitForAssertion(() => StringAssert.Contains(cut.Markup, "saved as an immutable revision", StringComparison.Ordinal));
+        var savedPredictionItem = cut.FindAll(".node-switcher__item")
+            .Single(item => item.TextContent.Contains(predictionAlias, StringComparison.Ordinal));
+        Assert.AreNotEqual("A", savedPredictionItem.TagName);
+        Assert.AreEqual("true", savedPredictionItem.GetAttribute("aria-disabled"));
+        StringAssert.Contains(savedPredictionItem.TextContent, "Saved in new draft", StringComparison.Ordinal);
+        Assert.IsFalse(savedPredictionItem.TextContent.Contains("Unsaved draft", StringComparison.Ordinal),
+            "Post-save switcher badge must not keep 'Unsaved draft' wording after saving.");
+        var savedTooltip = savedPredictionItem.GetAttribute("title") ?? string.Empty;
+        StringAssert.Contains(savedTooltip, "save banner", StringComparison.Ordinal);
+        Assert.IsFalse(savedTooltip.Contains("above", StringComparison.OrdinalIgnoreCase),
+            "Post-save switcher tooltip must not point 'above' when the save banner renders below the switcher.");
+
+        // 2. Navigating directly to a missing node renders the clean fallback list without broken switcher/form state,
+        //    and switching to a valid node in the revision recovers cleanly.
+        cut.Render(parameters => parameters
+            .Add(static page => page.RevisionId, "rev-active")
+            .Add(static page => page.NodeId, predictionAlias));
+        cut.WaitForElement(".missing-node-list");
+        StringAssert.Contains(cut.Markup, "Filter or overlay not found", StringComparison.Ordinal);
+        Assert.IsEmpty(cut.FindAll(".node-switcher"));
+        Assert.IsEmpty(cut.FindAll(".config-form"));
+        var fallbackHrefs = cut.FindAll(".missing-node-list a")
+            .Select(static link => link.GetAttribute("href"))
+            .ToArray();
+        CollectionAssert.AreEquivalent(
+            new[]
+            {
+                $"/operations/pipeline/graphs/rev-active/nodes/{measurementAlias}",
+                "/operations/pipeline/graphs/rev-active/nodes/regional"
+            },
+            fallbackHrefs);
+
+        cut.Render(parameters => parameters
+            .Add(static page => page.RevisionId, "rev-active")
+            .Add(static page => page.NodeId, "regional"));
+        cut.WaitForElement(".config-form");
+        Assert.IsEmpty(cut.FindAll(".missing-node-list"));
+        Assert.AreEqual("page", cut.Find(".node-switcher__item--current").GetAttribute("aria-current"));
+    }
+
+    [TestMethod]
+    public void ConfigPageExactRegionalToggleReversalRestoresSwitcherLinkAfterNoOpPreview()
+    {
+        const string measurementAlias = ExposureMeasurementProducts.StepAlias;
+        const string predictionAlias = ExposureCatalogPredictionProducts.StepAlias;
+        var durable = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal);
+        var pipeline = new CapturePipelineConfig(
+        [
+            new(measurementAlias, measurementAlias, 4, null, ["$raw"], Required: false, Enabled: true, Publication: durable),
+            new(RegionalStellarVisibilityProducts.StepAlias, "regional", 30, null,
+                ["$raw", measurementAlias, predictionAlias], Required: false, Enabled: true, Publication: durable),
+            new(predictionAlias, predictionAlias, DependsOn: ["$raw"], Required: false, Publication: durable)
+        ]);
+
+        using var context = new BunitContext();
+        Configure(context, pipeline);
+
+        var cut = context.Render<ProcessingNodeConfigPage>(parameters => parameters
+            .Add(static page => page.RevisionId, "rev-active")
+            .Add(static page => page.NodeId, "regional"));
+        cut.WaitForElement("#node-options-1-enabled");
+
+        // Toggling regional off and back on regenerates ExposureCatalogPrediction as an unsaved switcher item prior to preview.
+        cut.Find("#node-options-1-enabled").Change(false);
+        Assert.IsFalse(cut.FindAll(".node-switcher__item").Any(static item =>
+            item.TextContent.Contains(predictionAlias, StringComparison.Ordinal)));
+        cut.Find("#node-options-1-enabled").Change(true);
+
+        var predictionItem = cut.FindAll(".node-switcher__item")
+            .Single(static item => item.TextContent.Contains(predictionAlias, StringComparison.Ordinal));
+        Assert.AreNotEqual("A", predictionItem.TagName);
+        StringAssert.Contains(predictionItem.TextContent, "Unsaved draft", StringComparison.Ordinal);
+
+        // Previewing the exact reversal confirms no graph changes (Save disabled) and restores the source switcher link.
+        cut.Find("form").Submit();
+        StringAssert.Contains(cut.Find(".config-banner[role='status']").TextContent, "No graph changes.", StringComparison.Ordinal);
+        Assert.IsTrue(cut.Find("button.btn-primary").HasAttribute("disabled"),
+            "Save must remain disabled when preview confirms no graph changes.");
+        predictionItem = cut.FindAll(".node-switcher__item")
+            .Single(static item => item.TextContent.Contains(predictionAlias, StringComparison.Ordinal));
+        Assert.AreEqual("A", predictionItem.TagName,
+            "An exact toggle reversal confirmed unchanged by preview must restore the source-revision switcher link instead of telling the operator to save.");
+        Assert.AreEqual($"/operations/pipeline/graphs/rev-active/nodes/{predictionAlias}", predictionItem.GetAttribute("href"));
+        Assert.IsFalse(predictionItem.TextContent.Contains("Unsaved draft", StringComparison.Ordinal));
+
+        // Making a real edit afterward clears the unchanged preview and returns the regenerated stage to the unsaved badge.
+        cut.Find("#node-options-1-gridColumns").Change("6");
+        predictionItem = cut.FindAll(".node-switcher__item")
+            .Single(static item => item.TextContent.Contains(predictionAlias, StringComparison.Ordinal));
+        Assert.AreNotEqual("A", predictionItem.TagName);
+        StringAssert.Contains(predictionItem.TextContent, "Unsaved draft", StringComparison.Ordinal);
+    }
+
     private static ProcessingExecutionPagesTests.GraphUiService Configure(BunitContext context, CapturePipelineConfig pipeline)
     {
         context.JSInterop.Mode = JSRuntimeMode.Loose;

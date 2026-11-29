@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 
@@ -288,13 +289,11 @@ internal sealed partial class RawCaptureIngress : ICenteredExposureRuntimeReader
     internal Task<CenteredRawEvidence?> ReadCenteredRawAsync(ExposureKey key, CancellationToken cancellationToken)
         => _journal.ReadCenteredRawAsync(key, cancellationToken);
 
-    internal bool CenteredFrameFilesExist(ReconstructionDescriptor descriptor)
-    {
-        var paths = _files.GetPaths(descriptor.Timing.ExposureStartedUtc, descriptor.Artifact.ArtifactId);
-        RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, paths.SidecarAbsolutePath);
-        RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, paths.PayloadAbsolutePath);
-        return File.Exists(paths.SidecarAbsolutePath) && File.Exists(paths.PayloadAbsolutePath);
-    }
+    private SiloArtifactStorage CenteredArtifactStorage =>
+        _siloArtifacts ?? throw new InvalidOperationException("Centered raw evidence requires Silo.");
+
+    internal ValueTask<bool> CenteredFrameEvidenceExistsAsync(ReconstructionDescriptor descriptor, CancellationToken cancellationToken)
+        => CenteredArtifactStorage.HasLiveRawEvidenceAsync(descriptor, cancellationToken);
 
     internal async Task<CameraFrame> ReadCenteredFrameAsync(CenteredRawEvidence evidence, CancellationToken cancellationToken)
     {
@@ -302,15 +301,19 @@ internal sealed partial class RawCaptureIngress : ICenteredExposureRuntimeReader
             throw new InvalidDataException("The centered raw source is not available as committed evidence.");
 
         var descriptor = evidence.Manifest.Descriptor;
-        var paths = _files.GetPaths(descriptor.Timing.ExposureStartedUtc, descriptor.Artifact.ArtifactId);
-        RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, paths.SidecarAbsolutePath);
-        RawIngressFileStore.EnsureNoSymbolicLinks(_options.RawIngressRoot, paths.PayloadAbsolutePath);
-        var sidecar = await File.ReadAllBytesAsync(paths.SidecarAbsolutePath, cancellationToken).ConfigureAwait(false);
-        if (PayloadChecksum.ComputeSha256(sidecar) != evidence.ManifestSha256 ||
-            new FileInfo(paths.PayloadAbsolutePath).Length != descriptor.Layout.ByteLength)
+        var storage = CenteredArtifactStorage;
+        var sidecar = await storage.ReadRawEvidenceAsync(descriptor.Artifact.ArtifactId, evidence.ManifestSha256, allowStaged: true,
+            cancellationToken).ConfigureAwait(false) ?? throw new InvalidDataException("The centered raw source has no retained evidence.");
+        var bytes = await storage.ReadLiveRawAsync(descriptor, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidDataException("The centered raw source has no retained payload.");
+        if (PayloadChecksum.ComputeSha256(sidecar) != evidence.ManifestSha256 || bytes.LongLength != descriptor.Layout.ByteLength)
             throw new InvalidDataException("Centered raw frame evidence differs from its committed identity.");
 
-        var bytes = await File.ReadAllBytesAsync(paths.PayloadAbsolutePath, cancellationToken).ConfigureAwait(false);
+        return ReconstructCenteredFrame(descriptor, bytes);
+    }
+
+    private static CameraFrame ReconstructCenteredFrame(ReconstructionDescriptor descriptor, byte[] bytes)
+    {
         var validation = FrameReconstructor.TryReconstruct(descriptor, bytes, out var frame);
         return validation.IsValid && frame is not null
             ? frame

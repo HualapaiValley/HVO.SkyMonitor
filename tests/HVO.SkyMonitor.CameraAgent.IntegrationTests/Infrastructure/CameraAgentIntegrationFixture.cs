@@ -1,10 +1,10 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
-using HVO.SkyMonitor.CameraAgent.Common.Options;
-using HVO.SkyMonitor.CameraAgent.Common.Upload;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using HVO.SkyMonitor.CameraAgent.Data;
-using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.TestSupport;
 using Microsoft.AspNetCore.Authentication;
@@ -13,15 +13,18 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 
 namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 
 /// <summary>
-/// Boots one CameraAgent with no LogicHost or external service dependencies.
+/// Boots one CameraAgent with isolated local state.
 /// </summary>
 internal sealed class CameraAgentIntegrationFixture : IDisposable
 {
+    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
+        Justification = "The base WebApplicationFactory owns and disposes its derived factories.")]
     private WebApplicationFactory<Program>? _agentFactory;
     private WebApplicationFactory<Program>? _agentBaseFactory;
     private string? _configurationPath;
@@ -40,9 +43,10 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
     public async Task InitializeAsync(
         Action<IServiceCollection>? configureServices = null,
         IReadOnlyDictionary<string, string?>? settings = null,
-        string? storageRoot = null)
+        string? storageRoot = null,
+        Func<string, string>? configureCamera = null)
     {
-        _storageRoot = storageRoot ?? Path.Combine(Path.GetTempPath(), $"hvo-cameraagent-standalone-integration-{Guid.NewGuid():N}");
+        _storageRoot = Path.GetFullPath(storageRoot ?? Path.Combine(Path.GetTempPath(), $"hvo-cameraagent-standalone-integration-{Guid.NewGuid():N}"));
         Directory.CreateDirectory(_storageRoot);
         var provisioningRoot = Path.Combine(_storageRoot, "provisioning");
         Directory.CreateDirectory(provisioningRoot);
@@ -51,31 +55,32 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
             JsonSerializer.Serialize(new
             {
                 deviceId = "cameraagent-integration-test",
-                verificationCode = "INTEG2TEST",
                 createdUtc = DateTimeOffset.UtcNow
             })).ConfigureAwait(false);
         _catalogFixture = CatalogFixtureInstallation.Create(
-            Path.Combine(AppContext.BaseDirectory, "Fixtures", "hyg-v42-bright-stars.sqlite"));
+            Path.Combine(AppContext.BaseDirectory, "Fixtures", "hyg-v44-subset.sqlite"));
         _configurationPath = Path.Combine(_storageRoot, "cameraagent.integration.json");
         var transientEpochUtc = DateTimeOffset.UtcNow.AddMinutes(-1).ToUniversalTime();
         var template = await File.ReadAllTextAsync(
             Path.Combine(AppContext.BaseDirectory, "Fixtures", "cameraagent.integration.json")).ConfigureAwait(false);
-        await File.WriteAllTextAsync(
-            _configurationPath,
-            template
-                .Replace("__STORAGE_ROOT__", JsonSerializer.Serialize(_storageRoot), StringComparison.Ordinal)
-                .Replace("__TRANSIENT_EPOCH_UTC__", JsonSerializer.Serialize(transientEpochUtc), StringComparison.Ordinal))
+        var rendered = template
+            .Replace("__STORAGE_ROOT__", JsonSerializer.Serialize(_storageRoot), StringComparison.Ordinal)
+            .Replace("__TRANSIENT_EPOCH_UTC__", JsonSerializer.Serialize(transientEpochUtc), StringComparison.Ordinal);
+        await File.WriteAllTextAsync(_configurationPath, configureCamera?.Invoke(rendered) ?? rendered)
             .ConfigureAwait(false);
+
+        var overrides = BuildConfigurationOverrides(provisioningRoot);
+        foreach (var setting in settings ?? new Dictionary<string, string?>())
+            overrides[setting.Key] = setting.Value;
+        var fixtureBucket = overrides.ContainsKey("CameraAgent:Silo:StoreId")
+            ? null
+            : SiloInfrastructureFixture.GetOrCreateBucket(_storageRoot);
+        fixtureBucket?.Configure(overrides);
 
         _agentBaseFactory = new WebApplicationFactory<Program>();
         _agentFactory = _agentBaseFactory.WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Development");
-            var overrides = BuildConfigurationOverrides(provisioningRoot);
-            foreach (var setting in settings ?? new Dictionary<string, string?>())
-            {
-                overrides[setting.Key] = setting.Value;
-            }
             foreach (var setting in overrides.Where(static setting =>
                          setting.Key.StartsWith("LocalIdentity:", StringComparison.Ordinal)))
             {
@@ -94,13 +99,7 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
                         IntegrationUserAuthenticationHandler.SchemeName,
                         _ => { });
 
-                var drainService = services.SingleOrDefault(descriptor =>
-                    descriptor.ServiceType == typeof(IHostedService)
-                    && descriptor.ImplementationType == typeof(ArtifactOutboxDrainService));
-                if (drainService is not null)
-                {
-                    services.Remove(drainService);
-                }
+                fixtureBucket?.RegisterInstalledStorage(services);
                 configureServices?.Invoke(services);
             });
         });
@@ -140,7 +139,9 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
     {
         ArgumentNullException.ThrowIfNull(configureServices);
         EnsureInitialized();
-        return _agentFactory!.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        var parent = _agentFactory!;
+        var installedStorage = parent.Services.GetRequiredService<SiloInstalledStorage>();
+        return parent.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
         {
             foreach (var hostedService in services
                          .Where(static descriptor => descriptor.ServiceType == typeof(IHostedService))
@@ -148,6 +149,12 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
             {
                 services.Remove(hostedService);
             }
+            // Endpoint-only hosts share the parent's state root and its installed Silo owner.
+            // Register both aliases as instances so the endpoint host does not dispose the shared owner.
+            services.RemoveAll<SiloInstalledStorage>();
+            services.AddSingleton(installedStorage);
+            services.RemoveAll<ICameraAgentSiloVerification>();
+            services.AddSingleton<ICameraAgentSiloVerification>(installedStorage);
             configureServices(services);
         }));
     }
@@ -169,6 +176,8 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
     {
         _agentFactory?.Dispose();
         _agentBaseFactory?.Dispose();
+        _agentFactory = null;
+        _agentBaseFactory = null;
         _catalogFixture?.Dispose();
         if (!KeepStorageOnDispose && _storageRoot is not null && Directory.Exists(_storageRoot))
         {
@@ -178,15 +187,12 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
 
     private Dictionary<string, string?> BuildConfigurationOverrides(string provisioningRoot) => new(StringComparer.Ordinal)
     {
-        ["CameraAgent:CentralIntegration:Mode"] = "Disabled",
         ["CameraAgent:ConfigFilePath"] = _configurationPath,
         ["CameraAgent:RawIngressRoot"] = _storageRoot,
-        ["CameraAgent:DiskPressureThresholdPercent"] = "1",
-        ["CameraAgent:DiskPressureRecoveryPercent"] = "2",
         // The shared host must never stop itself: a restart request is refused as unsupervised, wherever the tests run.
         ["CameraAgent:Restart:Supervised"] = "false",
         ["Catalog:Root"] = _catalogFixture?.Root,
-        ["Catalog:RequiredCatalogId"] = "hyg-v42-fixture",
+        ["Catalog:RequiredCatalogId"] = "hyg-v44-fixture",
         ["Catalog:RequiredPackageKind"] = "Fixture",
         ["DeviceProvisioning:StateDirectory"] = provisioningRoot,
         ["LocalIdentity:AdminEmail"] = "owner@cameraagent.integration",
@@ -194,8 +200,7 @@ internal sealed class CameraAgentIntegrationFixture : IDisposable
         ["LocalIdentity:AdminPasswordFile"] = string.Empty,
         ["LocalIdentity:AllowMissingAdminPassword"] = "false",
         ["LocalIdentity:DatabasePath"] = Path.Combine(_storageRoot!, "cameraagent_identity.db"),
-        ["LocalIdentity:CookieName"] = "CameraAgent.Integration.Auth",
-        ["SkyMonitor:BaseUrl"] = "http://127.0.0.1:1"
+        ["LocalIdentity:CookieName"] = "CameraAgent.Integration.Auth"
     };
 
     private void EnsureInitialized()

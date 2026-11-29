@@ -18,8 +18,8 @@ internal sealed partial class SiloCatalogIndex
     internal static SiloIdentityKind ParseKind(string kind) => kind == "member" ? SiloIdentityKind.Member : SiloIdentityKind.Manifest;
 
     /// <summary>
-    /// Apply one authenticated segment after the cursor and advance the cursor to it, atomically. A segment that does
-    /// not continue the cursor is refused, so the index never skips or reorders authority.
+    /// Apply one authenticated segment and advance the cursor atomically. Overlapping catch-up can replay the exact
+    /// current segment. A different hash at the cursor, or a segment that does not extend it, is refused.
     /// </summary>
     public async ValueTask ApplySegmentAsync(
         SiloJournalPosition position, string sha256, string? previousSha256, IReadOnlyList<SiloPositionedRecord> records,
@@ -31,6 +31,10 @@ internal sealed partial class SiloCatalogIndex
             using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginImmediate(connection);
             var (cursor, cursorSha) = await ReadCursorAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            if (cursor == position && string.Equals(cursorSha, sha256, StringComparison.Ordinal))
+            {
+                return;
+            }
             var continues = cursor is null
                 ? position == new SiloJournalPosition(1, 1) && previousSha256 is null
                 : string.Equals(previousSha256, cursorSha, StringComparison.Ordinal) &&
@@ -107,6 +111,7 @@ internal sealed partial class SiloCatalogIndex
             SiloLiveIssueRecord live => await ApplyLiveIssueAsync(connection, transaction, live, at, cancellationToken).ConfigureAwait(false),
             SiloCopyRecord copy => await ApplyLocatorRecordAsync(connection, transaction, copy.Identity, copy.Locator, "copy", at,
                 copy.StoreClass, copy.Retrieval, copy.Custody, qualified: true, cancellationToken).ConfigureAwait(false),
+            SiloArchiveReceiptRecord => null,
             SiloRemapRecord remap => await ApplyLocatorRecordAsync(connection, transaction, remap.Identity, remap.To, "remap", at,
                 null, null, "remap", remap.PersistenceQualified, cancellationToken).ConfigureAwait(false),
             SiloReserveSurvivorRecord reserve => await ApplyReserveAsync(connection, transaction, reserve, at, cancellationToken).ConfigureAwait(false),
@@ -114,6 +119,7 @@ internal sealed partial class SiloCatalogIndex
             SiloPinRecord pin => await ApplyPinAsync(connection, transaction, pin, at, cancellationToken).ConfigureAwait(false),
             SiloPolicyRecord policy => await ApplyPolicyAsync(connection, transaction, policy, at, cancellationToken).ConfigureAwait(false),
             SiloExpiryIntentRecord intent => await ApplyIntentAsync(connection, transaction, intent, at, cancellationToken).ConfigureAwait(false),
+            SiloExpiryAttemptRecord => null,
             SiloExpiryDispositionRecord disposition => await ApplyDispositionAsync(connection, transaction, disposition, at, cancellationToken).ConfigureAwait(false),
             SiloAvailabilityRecord availability => await ApplyAvailabilityAsync(connection, transaction, availability, at, cancellationToken).ConfigureAwait(false),
             SiloAnchorRecord anchor => await ApplyAnchorAsync(connection, transaction, anchor, at, cancellationToken).ConfigureAwait(false),
@@ -447,7 +453,7 @@ internal sealed partial class SiloCatalogIndex
     /// authorized intent. A copy found unexpectedly missing stays a member until an intent covers it and proves it absent.
     /// </summary>
     private static async ValueTask<HashSet<SiloExactLocator>> AuthoritativeCopiesAsync(
-        SqliteConnection connection, SqliteTransaction transaction, SiloRoleKey role, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, SiloRoleKey role, CancellationToken cancellationToken)
     {
         using var command = CreateCommand(connection, transaction, """
             SELECT store_id, bucket, key, version_id FROM locators
@@ -662,7 +668,8 @@ internal sealed partial class SiloCatalogIndex
     /// intent's earlier disposition of a copy that has since returned, original target or not, is stale.
     /// </summary>
     private static async ValueTask<string?> RoleExpirySettledAsync(
-        SqliteConnection connection, SqliteTransaction transaction, SiloRoleKey role, string? intentId, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, SiloRoleKey role, string? intentId, CancellationToken cancellationToken,
+        SiloExactLocator? settlingTarget = null)
     {
         if (intentId is null)
         {
@@ -694,19 +701,25 @@ internal sealed partial class SiloCatalogIndex
                 SELECT COUNT(*) FROM locators l
                 WHERE l.kind = $kind AND l.id = $id AND l.revision = $revision AND l.eligible = 1
                     AND (l.entered_generation, l.entered_sequence, l.entered_index) > ($g, $s, $i)
+                    AND ($store IS NULL OR (l.store_id, l.bucket, l.key, l.version_id) <> ($store, $bucket, $key, $version))
                     AND NOT {FreshAbsenceUnderIntent};
                 """, cancellationToken, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision),
-                ("$g", intentGeneration), ("$s", intentSequence), ("$i", intentIndex), ("$intent", intentId)).ConfigureAwait(false) != 0)
+                ("$g", intentGeneration), ("$s", intentSequence), ("$i", intentIndex), ("$intent", intentId),
+                ("$store", settlingTarget?.StoreId), ("$bucket", settlingTarget?.Bucket), ("$key", settlingTarget?.Key),
+                ("$version", settlingTarget?.VersionId)).ConfigureAwait(false) != 0)
         {
             return "role-expiry-copy-arrived-after-intent";
         }
         if (await ScalarLongAsync(connection, transaction, """
-                SELECT COUNT(*) FROM expiry_targets WHERE intent_id = $intent AND COALESCE(outcome, '') NOT IN ('deleted', 'already-absent');
-                """, cancellationToken, ("$intent", intentId)).ConfigureAwait(false) != 0)
+                SELECT COUNT(*) FROM expiry_targets WHERE intent_id = $intent AND COALESCE(outcome, '') NOT IN ('deleted', 'already-absent')
+                    AND ($store IS NULL OR (store_id, bucket, key, version_id) <> ($store, $bucket, $key, $version));
+                """, cancellationToken, ("$intent", intentId), ("$store", settlingTarget?.StoreId), ("$bucket", settlingTarget?.Bucket),
+                ("$key", settlingTarget?.Key), ("$version", settlingTarget?.VersionId)).ConfigureAwait(false) != 0)
         {
             return "role-expiry-unsettled";
         }
         var remaining = await AuthoritativeCopiesAsync(connection, transaction, role, cancellationToken).ConfigureAwait(false);
+        if (settlingTarget is not null) remaining.Remove(settlingTarget);
         return remaining.Count == 0 ? null : "role-expiry-copy-outside-intent";
     }
 
@@ -729,12 +742,14 @@ internal sealed partial class SiloCatalogIndex
     /// implies a role state, and absence is concluded only when no authority-unknown interval could hold a later copy.
     /// </summary>
     private async ValueTask<string> RecomputeRoleAsync(
-        SqliteConnection connection, SqliteTransaction? transaction, SiloRoleKey role, bool unknownInterval, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, SiloRoleKey role, bool unknownInterval, CancellationToken cancellationToken,
+        SiloStoreSet? stores = null, bool reportConfiguredStoresOnly = false)
     {
         var journaled = await ScalarStringAsync(connection, transaction,
             "SELECT journaled FROM roles WHERE kind = $kind AND id = $id AND revision = $revision;",
             cancellationToken, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)).ConfigureAwait(false);
         var probes = new List<(SiloExactLocator Locator, string? Status, long? ProbedUnixMs)>();
+        var hasUnconfiguredActive = false;
         using (var command = CreateCommand(connection, transaction, """
             SELECT store_id, bucket, key, version_id, probe_status, probe_unix_ms FROM locators
             WHERE kind = $kind AND id = $id AND revision = $revision AND eligible = 1 AND copy_state = 'active'
@@ -744,15 +759,19 @@ internal sealed partial class SiloCatalogIndex
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                probes.Add((new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)),
-                    NullableString(reader, 4), NullableLong(reader, 5)));
+                var locator = new SiloExactLocator(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3));
+                // An archive copy stays in custody history even when this reader has no route to it.
+                if (stores is null || stores.TryResolve(locator.StoreId, locator.Bucket, out _))
+                    probes.Add((locator, NullableString(reader, 4), NullableLong(reader, 5)));
+                else
+                    hasUnconfiguredActive = true;
             }
         }
         // Settled authority first, then present physical evidence. A journaled or earlier `missing` observation is only
         // evidence of absence: it never outranks a source that could not be checked, an unprobed source, or an
         // authority-unknown interval in which a later copy may exist.
         var verified = probes.FirstOrDefault(static probe => probe.Status == "verified");
-        var disposition = journaled switch
+        var configuredDisposition = journaled switch
         {
             "policy-expired" => SiloDisposition.PolicyExpired,
             "conflict" => SiloDisposition.Conflict,
@@ -761,6 +780,9 @@ internal sealed partial class SiloCatalogIndex
             _ when probes.Any(static probe => probe.Status is null) => SiloDisposition.Unverified,
             _ => unknownInterval ? SiloDisposition.Unverified : SiloDisposition.Missing
         };
+        // Installed history verification reports its own physical routes while the catalog tracks all eligible copies.
+        var disposition = hasUnconfiguredActive && configuredDisposition is (SiloDisposition.Missing or SiloDisposition.Unverified)
+            ? SiloDisposition.TemporarilyUnavailable : configuredDisposition;
         var available = disposition == SiloDisposition.Available ? verified.Locator : null;
         await ExecuteAsync(connection, transaction, """
             UPDATE roles SET disposition = $disposition, available_store = $store, available_bucket = $bucket, available_key = $key,
@@ -769,6 +791,6 @@ internal sealed partial class SiloCatalogIndex
             """, cancellationToken, ("$disposition", disposition), ("$store", available?.StoreId), ("$bucket", available?.Bucket),
             ("$key", available?.Key), ("$version", available?.VersionId), ("$verified", available is null ? null : verified.ProbedUnixMs),
             ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)).ConfigureAwait(false);
-        return disposition;
+        return reportConfiguredStoresOnly ? configuredDisposition : disposition;
     }
 }

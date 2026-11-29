@@ -586,8 +586,10 @@ public sealed partial class CurrentSkyPage
         }
 
         var astrometryPin = FindCenteredAstrometryEvidence(nextDisplay.View);
+        var astrometryOutcome = astrometryPin is null ? CenteredAstrometryWithoutEvidence(nextDisplay.View) : null;
         var retryTransient = astrometryPin is not null && IsTransientCenteredAstrometryFailure(_astrometry);
-        if (captureChanged || !_centeredAstrometryEvidenceSet || _centeredAstrometryEvidence != astrometryPin || retryTransient)
+        if (captureChanged || !_centeredAstrometryEvidenceSet || _centeredAstrometryEvidence != astrometryPin || retryTransient ||
+            astrometryOutcome is not null && _astrometry?.Reason != astrometryOutcome.Reason)
         {
             _centeredAstrometryEvidence = astrometryPin;
             _centeredAstrometryEvidenceSet = true;
@@ -598,7 +600,7 @@ public sealed partial class CurrentSkyPage
             }
             else if (astrometryPin is null)
             {
-                _astrometry = new(referenceCaptureId, "NotRetained", "centered-evidence-not-pinned");
+                _astrometry = astrometryOutcome;
             }
         }
     }
@@ -879,6 +881,24 @@ public sealed partial class CurrentSkyPage
                 layer.Key.Kind is AstrometricDiagnosticPresentation.ResidualsLayer or AstrometricDiagnosticPresentation.AssociationsLayer &&
                 layer.Evidence is not null)
             ?.Evidence;
+    }
+
+    private static CameraAgentRetainedAstrometry CenteredAstrometryWithoutEvidence(CenteredView view)
+    {
+        var captureId = view.Base.Definition.Reference.Capture.CaptureId;
+        var reason = view.Revision.Layers.FirstOrDefault(layer => layer.Key is
+        { Scope: CenteredViewLayerScope.Reference, Kind: AstrometricDiagnosticPresentation.ResidualsLayer } &&
+            layer.Key.SourceCaptureId == captureId)?.Reason;
+        const string unavailablePrefix = "centered.product-unavailable/";
+        if (reason?.StartsWith(unavailablePrefix, StringComparison.Ordinal) == true)
+            reason = reason[unavailablePrefix.Length..];
+
+        return reason switch
+        {
+            "astrometry.capture-cadence" => new(captureId, "CadenceSkipped", reason),
+            "processing.dependency-unavailable" => new(captureId, "Unavailable", "astrometry.inputs-unavailable"),
+            _ => new(captureId, "NotRetained", "centered-evidence-not-pinned")
+        };
     }
 
     private static string CenteredVisibilityScopeKey(CenteredViewBase viewBase)
@@ -1236,6 +1256,7 @@ public sealed partial class CurrentSkyPage
                     CenteredViewReadiness.Ready => ("Ready", "Ready"),
                     CenteredViewReadiness.Partial => ("Partial", "Partial"),
                     CenteredViewReadiness.Waiting => ("Pending", "Pending"),
+                    CenteredViewReadiness.AssessedEmpty when IsSatelliteLayer(layer.Key.Kind) => ("No segment", "NoSegment"),
                     CenteredViewReadiness.AssessedEmpty => ("No detection", "NoDetection"),
                     CenteredViewReadiness.Incompatible => ("Incompatible", "Incompatible"),
                     CenteredViewReadiness.NotConfigured => ("Disabled", "Disabled"),
@@ -1266,17 +1287,18 @@ public sealed partial class CurrentSkyPage
     {
         var baseDescription = LayerDescription(layer.Key.Kind);
         var satelliteDetail = SatelliteDescription(presentationLayer?.Satellite);
+        if (!string.IsNullOrWhiteSpace(satelliteDetail))
+            baseDescription = $"{baseDescription} {satelliteDetail}";
         var reasonDetail = FormatCenteredLayerReason(layer.Reason);
 
         return layer.Readiness switch
         {
-            CenteredViewReadiness.Ready => string.IsNullOrWhiteSpace(satelliteDetail)
-                ? baseDescription
-                : $"{baseDescription} {satelliteDetail}",
+            CenteredViewReadiness.Ready => baseDescription,
             CenteredViewReadiness.Partial => string.IsNullOrWhiteSpace(reasonDetail)
                 ? $"Partial · {baseDescription}"
                 : $"Partial ({reasonDetail}) · {baseDescription}",
             CenteredViewReadiness.Waiting => "Pending · waiting for optional evidence",
+            CenteredViewReadiness.AssessedEmpty when IsSatelliteLayer(layer.Key.Kind) => "No predicted segment for this exposure",
             CenteredViewReadiness.AssessedEmpty => string.IsNullOrWhiteSpace(reasonDetail)
                 ? "No detection · assessed empty for this base"
                 : $"No detection · {reasonDetail}",
@@ -1302,6 +1324,13 @@ public sealed partial class CurrentSkyPage
             "centered.segments-outside-registration" => "segments outside registered domain",
             "centered.rich-text-preview-too-small" => "preview too small for corner text",
             "centered.trail-geometry-unavailable" => "trail geometry unavailable",
+            MeasuredAssociationPresentation.EmptyMeasuredReason => "no measured sources on this reference exposure",
+            MeasuredAssociationPresentation.EmptyExpectedAllMatchedReason => "all expected catalog predictions matched",
+            MeasuredAssociationPresentation.EmptyExpectedFilteredReason => "unmatched predictions excluded by display filter or aperture",
+            MeasuredAssociationPresentation.EmptyExpectedNoPredictionsReason => "no expected catalog predictions in scene",
+            MeasuredAssociationPresentation.EmptyExpectedPlanetsUnassessedReason => "stars matched; point-source planets not assessed by retained v1 evidence",
+            "centered.association-parent-invalid" => "measured association parent verification failed",
+            MeasuredStellarAssociationReasonCodes.MeasurementIncomplete => "exposure measurement incomplete",
             _ => reason.StartsWith("centered.", StringComparison.Ordinal)
                 ? OperationsPage.SplitWords(reason["centered.".Length..].Replace('-', ' '))
                 : reason
@@ -1310,7 +1339,7 @@ public sealed partial class CurrentSkyPage
 
     private static string CenteredLayerGroup(string kind) => kind switch
     {
-        "measured-deep-sky" or "MeasuredTransientTrails" or "measured-source-markers" or AstrometricDiagnosticPresentation.AssociationsLayer => "Measured",
+        "measured-deep-sky" or "MeasuredTransientTrails" or "measured-source-markers" or MeasuredAssociationPresentation.MeasuredLayerKind or AstrometricDiagnosticPresentation.AssociationsLayer => "Measured",
         "scene-deep-sky" or "scene-annotation" or "star-annotations" or "scene-constellations" or "constellations" or "scene-cardinals" or "cardinal-directions" => "Sky context",
         _ => "Diagnostics"
     };

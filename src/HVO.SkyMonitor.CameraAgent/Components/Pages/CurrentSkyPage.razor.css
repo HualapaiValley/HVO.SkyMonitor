@@ -211,6 +211,8 @@
 .layer-swatch.cloud-labels { background: #ffffff; }
 .layer-swatch.environment, .layer-swatch.corner-annotations { background: #ffffff; }
 .layer-swatch.expected { border: 1px dashed var(--amber); background: transparent; }
+.layer-swatch.expected-not-detected { border: 1px dashed var(--amber); background: transparent; }
+.layer-swatch.measured-stellar-associations { background: #78dbff; }
 .layer-swatch.residuals { background: #f1c96f; }
 .layer-swatch.satellites, .layer-swatch.PredictedSatelliteTracks { border: 1px dashed #ffa64d; background: transparent; }
 .layer-swatch.meteor { border: 1px solid #ff9f43; background: transparent; }
@@ -343,5 +345,5 @@
 .layer-readiness-tag--ready { color: #8fe49c; background: var(--green-soft); }
 .layer-readiness-tag--partial { color: #e6bd62; background: var(--amber-soft); }
 .layer-readiness-tag--pending { color: var(--blue); background: var(--blue-soft); }
-.layer-readiness-tag--nodetection, .layer-readiness-tag--disabled { color: var(--muted-strong); background: var(--surface-raised); }
+.layer-readiness-tag--nodetection, .layer-readiness-tag--nosegment, .layer-readiness-tag--disabled { color: var(--muted-strong); background: var(--surface-raised); }
 .layer-readiness-tag--incompatible, .layer-readiness-tag--unavailable { color: #ff9b95; background: var(--red-soft); }

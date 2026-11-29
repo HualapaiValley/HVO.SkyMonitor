@@ -17,6 +17,7 @@ readonly DOCS=(
     docs/runbooks/space-weather-refresh.md
     docs/runbooks/cameraagent-retention.md
     docs/runbooks/cameraagent-arm64-ci.md
+    docs/runbooks/cameraagent-production-profiling.md
     docs/runbooks/infra-operations.md
     docs/runbooks/local-dev.md
     docs/runbooks/smoke-test.md
@@ -25,7 +26,6 @@ readonly DOCS=(
     docs/runbooks/releases.md
     docs/runbooks/prereleases.md
     docs/catalog/production-install.md
-    docs/catalog/hyg-v42.md
     docs/planning/standalone-cameraagent-course-correction.md
     docs/validation/ci-reduced-mode.md
     docs/validation/issue-331-production-like-install-findings.md
@@ -102,13 +102,12 @@ LC_ALL=C printf -v coverage_line_percent '%.4f' "$coverage_line"
 LC_ALL=C printf -v coverage_branch_percent '%.4f' "$coverage_branch"
 require_source_reference 'X-API-Key' src/HVO.SkyMonitor.Common/Security/ApiKeyAuthenticationOptions.cs
 require_source_reference 'DeviceProvisioning__StateDirectory: /app/data/provisioning' docker-compose.apps.yml
-require_source_reference 'CameraAgent__CentralIntegration__Mode: Disabled' docker-compose.apps.yml
 require_source_reference 'LocalIdentity__AdminPassword:' docker-compose.apps.yml
 require_source_reference './scripts/test:silo-runtime-qualification' docs/runbooks/ci-pipeline.md
 require_source_reference "The Coverlet 10.0.1 baseline is $coverage_line_percent% line and $coverage_branch_percent% branch coverage." docs/runbooks/ci-pipeline.md
 require_source_reference "aggregate baseline is $coverage_line_percent percent line and $coverage_branch_percent percent branch" docs/planning/performance-validation.md
 # shellcheck disable=SC2016 # Backticks are literal Markdown.
-require_source_reference 'canonical builder for package `hyg-v4.2-p3-s2-r1` is Ubuntu 24.04 on' docs/catalog/production-install.md
+require_source_reference 'canonical builder for package `hyg-v4.4-p4-s3-r1` is Ubuntu 24.04 on' docs/catalog/production-install.md
 require_source_reference 'ARM64 operators must install the' docs/catalog/production-install.md
 require_source_reference 'name: Catalog Contracts' .github/workflows/ci.yml
 require_source_reference 'name: Deployment Contracts' .github/workflows/ci.yml

@@ -9,19 +9,15 @@ internal sealed partial class RetainedIntegrityLedger
 {
     private void ValidateLayout()
     {
-        var path = Path.Combine(_directory, DatabaseName);
-        if (!File.Exists(path) || new FileInfo(path).Length == 0) return;
-        using var read = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = path,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false,
-            DefaultTimeout = 1
-        }.ToString());
-        read.Open();
-        using var command = read.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND NOT (type='table' AND name IN ('entries','scan_entries','pending','metadata'));";
-        if (Convert.ToInt64(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture) != 0)
+        using var command = _database.CreateCommand();
+        command.CommandText = """
+            SELECT COUNT(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'
+              AND type = 'table' AND name IN ('entries', 'scan_entries', 'pending', 'metadata');
+            """;
+        if (command.ExecuteScalar() is not 4L)
+            throw new InvalidDataException("Retained integrity ledger has an incomplete layout.");
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*';";
+        if (command.ExecuteScalar() is not 4L)
             throw new InvalidDataException("Retained integrity ledger has an unexpected layout.");
     }
 
@@ -35,7 +31,19 @@ internal sealed partial class RetainedIntegrityLedger
             Execute("PRAGMA synchronous=FULL;");
             Execute("PRAGMA cache_size=-4096;");
         });
-        Execute(SchemaSql);
+        using var transaction = _database.BeginTransaction(deferred: false);
+        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(_database, transaction, "Retained integrity ledger", SchemaVersion, DatabaseApplicationId,
+            static message => new Sqlite.UnsupportedSqliteSchemaException(message)))
+        {
+            using var command = _database.CreateCommand();
+            command.Transaction = transaction;
+#pragma warning disable CA2100 // Internal schema and numeric baseline markers.
+            command.CommandText = SchemaSql + Sqlite.SqliteSchemaBaseline.Stamp(SchemaVersion, DatabaseApplicationId);
+#pragma warning restore CA2100
+            command.ExecuteNonQuery();
+        }
+        transaction.Commit();
+        ValidateLayout();
     }
 
     private bool ReadMetadata()
@@ -236,7 +244,7 @@ internal sealed partial class RetainedIntegrityLedger
         try
         {
             using var command = _database.CreateCommand();
-            command.CommandText = "SELECT key,digest,kind,generation,auth FROM entries WHERE key >= $prefix AND key < $end LIMIT $limit;";
+            command.CommandText = "SELECT key,digest,kind,generation,auth FROM entries WHERE kind<>0 AND key >= $prefix AND key < $end LIMIT $limit;";
             command.Parameters.AddWithValue("$prefix", prefix);
             command.Parameters.AddWithValue("$end", PrefixEnd(prefix));
             command.Parameters.AddWithValue("$limit", limit + 1);

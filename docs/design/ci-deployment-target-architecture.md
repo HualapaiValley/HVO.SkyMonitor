@@ -1,5 +1,8 @@
 # Requirements-Driven CI and Deployment Target Architecture
 
+> Historical record of the earlier two-host topology and its qualification.
+> Use the [current project plan](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/development/v1/docs/project-plan.md) for standalone CameraAgent.
+
 This proposal records the former split-host CI topology. See the [current CI runbook](../runbooks/ci-pipeline.md) for the active gates.
 
 Issue #877. Parent epic #876. This document is the approved current-state evidence map and target design that must precede any change to protected CI or deployment authority. It writes design and evidence only; it does not rewrite CI and does not translate the deployment harness.
@@ -11,7 +14,7 @@ Issue #877. Parent epic #876. This document is the approved current-state eviden
 | Job | Runner | Selector | Role |
 | --- | --- | --- | --- |
 | Change Classification | hosted | not draft | Emits the selection plan consumed by every other job |
-| Catalog Contracts | hosted | `mode == full` | Produces the `hyg-v42-contracts` artifact consumed by four jobs |
+| Catalog Contracts | hosted | `mode == full` | Produces the `hyg-v44-contracts` artifact consumed by four jobs |
 | Quality | hosted | always, inner steps `mode == full` | Format, package audit, shell syntax, CI-control guards |
 | Deployment Contracts | self-hosted | `deployment == true` | Catalog, shard, and installer deployment gates |
 | Build | self-hosted | `mode == full` | Warning-clean Debug and Release solution build |

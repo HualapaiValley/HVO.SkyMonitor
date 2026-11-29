@@ -1,36 +1,29 @@
+using HVO.SkyMonitor.Deployment.Contracts;
 using ContractReplayProfile = HVO.SkyMonitor.Deployment.Contracts.CameraAgentReplayProfile;
 
 namespace HVO.SkyMonitor.Deployment;
 
 /// <summary>
-/// Names the durable CameraAgent state contract an image reads and writes.
+/// Names the durable CameraAgent contract for deployment admission. The new image label and
+/// baseline deployment record schemas distinguish it from the pre-baseline Silo binding.
 /// </summary>
-/// <remarks>
-/// The <c>io.hvo.skymonitor.state-compatibility</c> label previously claimed unbounded
-/// <c>backward-compatible</c> migration. That claim was untrue for CameraAgent state produced before the
-/// image's declared minimum compatible revision, so the label now names a contract identity instead of a
-/// promise, and the persisted-state boundaries decide whether a specific instance may be upgraded in place.
-/// </remarks>
 internal static class CameraAgentStateContract
 {
-    /// <summary>The durable state contract every supported CameraAgent image reads and writes.</summary>
-    public const string Current = "cameraagent-state-v2";
-
-    /// <summary>The superseded unbounded claim retained only so already installed images stay readable.</summary>
-    public const string LegacyUnbounded = "backward-compatible";
+    public const string Current = CameraAgentSiloBinding.StateContract;
+    public const string BaselineRelease = "0.10.0-beta.1";
+    public const string FreshInstallRequired =
+        $"This installation has an unsupported CameraAgent state contract; fresh install required. Install {BaselineRelease} or later as a new instance on empty storage.";
 
     public static bool IsCurrent(string? declaration)
         => string.Equals(declaration, Current, StringComparison.Ordinal);
 
-    /// <summary>
-    /// A declaration this deployment understands. The legacy value carries no boundary, so an instance that
-    /// declares it is admitted only after the persisted-state preflight proves the actual boundaries match.
-    /// </summary>
-    public static bool IsKnown(string? declaration)
-        => IsCurrent(declaration) || string.Equals(declaration, LegacyUnbounded, StringComparison.Ordinal);
-
     public static string Describe(string? declaration)
         => string.IsNullOrWhiteSpace(declaration) ? "none" : declaration;
+
+    public static void RequireCurrent(string? declaration)
+    {
+        if (!IsCurrent(declaration)) throw InstallerException.Refused(FreshInstallRequired);
+    }
 }
 
 /// <summary>
@@ -117,31 +110,22 @@ internal static class CameraAgentStateLayout
     /// <summary>The calibration-family store's location under the state root.</summary>
     public const string CalibrationFamiliesStore = RawDirectoryName + "/.calibration-families/calibration-families.db";
 
+    /// <summary>The environmental observation journal's location under the state root.</summary>
+    public const string EnvironmentalObservationsStore = RawDirectoryName + "/.environment/environmental-observations.db";
+
     /// <summary>
-    /// Every SQLite store CameraAgent keeps, relative to the state root, with <c>/</c> separators, except the orbital
-    /// elements, space-weather and calibration-family stores. These are the small databases a migrating upgrade snapshots. None lies inside a bulk frame,
-    /// archive or derived tree, so the snapshot never reads bulk data. The artifact outbox lives in each storage root
-    /// the generated pipeline writes to. <see cref="OrbitalElementsStore"/> is deliberately not listed: it holds the
-    /// provider's attempt floor and any halt, and a restore must never rewind them, or the release rolled back to could
-    /// request inside the floor or after the provider refused. <see cref="SpaceWeatherStore"/> is also excluded:
-    /// restoring an older copy would rewind per-product Retry-After floors, backoff and provider/product halts.
-    /// <see cref="CalibrationFamiliesStore"/> is also excluded. A snapshot or backup that an earlier installer took names
-    /// only the stores listed here then, and verification requires every listed store, so listing a new store would make
-    /// this installer refuse those snapshots and backups. No earlier release opens the store, so a rollback needs no copy
-    /// of it, and a full backup still archives it with the instance's other files.
+    /// Small application databases in a lifecycle checkpoint. Retained integrity travels together with
+    /// protected location state. Orbital and space-weather provider ledgers must keep their live request
+    /// floors through recovery. The Silo stores and calibration families have their own recovery boundaries.
     /// </summary>
     public static IReadOnlyList<string> SqliteStores { get; } =
     [
         $"{IdentityDirectoryName}/{IdentityDatabaseFileName}",
         $"{RawDirectoryName}/journal/raw-ingress.db",
-        $"{RawDirectoryName}/outbox/artifact-outbox.db",
-        $"{ArchiveDirectoryName}/outbox/artifact-outbox.db",
-        $"{RawDirectoryName}/.fleet/fleet-status.db",
-        $"{RawDirectoryName}/.environment/environmental-observation-outbox.db",
-        $"{RawDirectoryName}/evidence/execution-evidence-outbox.db",
+        EnvironmentalObservationsStore,
         $"{RawDirectoryName}/.time-lapses/time-lapses.db",
         $"{RawDirectoryName}/.nightly-products/nightly-products.db",
-        $"{RawDirectoryName}/.automation/local-automations.db"
+        AutomationStore
     ];
 
     /// <summary>The files SQLite keeps beside a database while it has uncheckpointed or uncommitted content.</summary>

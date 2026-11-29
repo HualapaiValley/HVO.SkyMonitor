@@ -18,15 +18,29 @@ internal static class SiloSqlite
 {
     private const int BusyTimeoutSeconds = 5;
 
+    internal static async ValueTask CheckBeforeOpenAsync(string path, SiloSqliteFormat format,
+        IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (HasRecoveryFiles(path, path + "-wal"))
+        {
+            await InspectAsync(path, format, metadata, Path.GetDirectoryName(path)!, cancellationToken).ConfigureAwait(false);
+        }
+        else if (HasUnversionedHeader(path, format))
+        {
+            SqliteSchemaBaseline.CheckBeforeOpen(path, format.Subject, format.UserVersion, format.ApplicationId,
+                BusyTimeoutSeconds, _ => new SiloFormatRefusedException(format.Subject, "unversioned schema objects", format.Format, sqlite: true));
+        }
+    }
+
     /// <summary>
-    /// Refuse a file of another or newer format by reading its header bytes only. Nothing is opened for write, so a
-    /// refused file is left byte-for-byte unchanged (#1967 acceptance 5).
+    /// Refuse an unsupported header and identify unversioned files that need an emptiness check.
     /// </summary>
-    public static void RefuseUnsupportedHeader(string path, SiloSqliteFormat format)
+    private static bool HasUnversionedHeader(string path, SiloSqliteFormat format)
     {
         if (!File.Exists(path))
         {
-            return;
+            return false;
         }
         var header = new byte[100];
         int read;
@@ -34,28 +48,31 @@ internal static class SiloSqlite
         {
             if (stream.Length == 0)
             {
-                return;
+                return false;
             }
             read = stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
         }
         if (read < header.Length || !header.AsSpan(0, 16).SequenceEqual("SQLite format 3\0"u8))
         {
-            throw new SiloFormatRefusedException(format.Subject, "not an SQLite database", format.Format);
+            throw new SiloFormatRefusedException(format.Subject, "not an SQLite database", format.Format, sqlite: true);
         }
         var applicationId = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(68, 4));
         var userVersion = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(60, 4));
         if ((applicationId, userVersion) is (0, 0))
         {
-            // Unversioned: accepted only when it holds no schema, which the in-transaction check proves.
-            return;
+            return true;
         }
         if (applicationId != format.ApplicationId || userVersion != format.UserVersion)
         {
             throw new SiloFormatRefusedException(format.Subject,
                 string.Create(CultureInfo.InvariantCulture, $"application_id 0x{applicationId:X8}, user_version {userVersion}"),
-                format.Format);
+                format.Format, sqlite: true);
         }
+        return false;
     }
+
+    private static bool HasRecoveryFiles(string path, string wal)
+        => File.Exists(wal) || File.Exists(path + "-journal") || File.Exists(path + "-shm");
 
     private static readonly string BusyTimeoutPragma =
         string.Create(CultureInfo.InvariantCulture, $"PRAGMA busy_timeout = {BusyTimeoutSeconds * 1000};");
@@ -146,23 +163,23 @@ internal static class SiloSqlite
             return await ScalarLongAsync(connection, transaction,
                 "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%';", cancellationToken).ConfigureAwait(false) == 0
                 ? false
-                : throw new SiloFormatRefusedException(format.Subject, "unversioned schema objects", format.Format);
+                : throw new SiloFormatRefusedException(format.Subject, "unversioned schema objects", format.Format, sqlite: true);
         }
         if (applicationId != format.ApplicationId || userVersion != format.UserVersion)
         {
             throw new SiloFormatRefusedException(format.Subject,
                 string.Create(CultureInfo.InvariantCulture, $"application_id 0x{applicationId:X8}, user_version {userVersion}"),
-                format.Format);
+                format.Format, sqlite: true);
         }
         var actual = await ReadDefinitionsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (!actual.SequenceEqual(format.Definitions, StringComparer.Ordinal))
         {
-            throw new SiloFormatRefusedException(format.Subject, "a drifted schema", format.Format);
+            throw new SiloFormatRefusedException(format.Subject, "a drifted schema", format.Format, sqlite: true);
         }
         var stored = await ReadMetadataAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (!stored.TryGetValue("format", out var storedFormat) || !string.Equals(storedFormat, format.Format, StringComparison.Ordinal))
         {
-            throw new SiloFormatRefusedException(format.Subject, storedFormat, format.Format);
+            throw new SiloFormatRefusedException(format.Subject, storedFormat, format.Format, sqlite: true);
         }
         foreach (var (key, value) in metadata)
         {
@@ -176,25 +193,29 @@ internal static class SiloSqlite
     }
 
     /// <summary>
-    /// Judge an existing database without touching it: its main file and its WAL, which may hold committed pages the
-    /// main file's header does not yet show, are copied into a scratch directory and the copy is validated. Returns false
+    /// Judge an existing database without touching it: its main file and any WAL or rollback journal are copied
+    /// into a scratch directory so SQLite can recover the committed pages there before validation. Returns false
     /// when there is no database or it is empty; refuses any other format or binding. The original is never opened. The
     /// copy is named for the file it inspects (<c>&lt;file&gt;.inspect-&lt;id&gt;</c>), so scratch a crash leaves is
     /// attributable and recovery removes it. A WAL still beside another name, as an interrupted retirement leaves it, is
-    /// named explicitly.
+    /// named explicitly. An optional copy callback runs after the validation connection closes, so it can reopen the
+    /// scratch database with the normal catalog APIs.
     /// </summary>
     public static async ValueTask<bool> InspectAsync(
         string path, SiloSqliteFormat format, IReadOnlyDictionary<string, string> metadata, string scratchDirectory,
-        CancellationToken cancellationToken, string? walPath = null)
+        CancellationToken cancellationToken, string? walPath = null,
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, ValueTask>? inspect = null,
+        Func<string, CancellationToken, ValueTask>? inspectCopy = null)
     {
         if (!File.Exists(path))
         {
             return false;
         }
-        RefuseUnsupportedHeader(path, format);
+        var wal = walPath ?? path + "-wal";
+        if (!HasRecoveryFiles(path, wal))
+            _ = HasUnversionedHeader(path, format);
         Directory.CreateDirectory(scratchDirectory);
         var copy = Path.Combine(scratchDirectory, Path.GetFileName(path) + SiloCatalogFiles.InspectionInfix + Guid.NewGuid().ToString("N"));
-        var wal = walPath ?? path + "-wal";
         try
         {
             File.Copy(path, copy);
@@ -202,12 +223,22 @@ internal static class SiloSqlite
             {
                 File.Copy(wal, copy + "-wal");
             }
+            if (File.Exists(path + "-journal"))
+            {
+                File.Copy(path + "-journal", copy + "-journal");
+            }
             var connection = await OpenAsync(copy, cancellationToken).ConfigureAwait(false);
             await using (connection.ConfigureAwait(false))
             {
                 using var transaction = BeginImmediate(connection);
-                return await ValidateAsync(connection, transaction, format, metadata, cancellationToken).ConfigureAwait(false);
+                if (!await ValidateAsync(connection, transaction, format, metadata, cancellationToken).ConfigureAwait(false))
+                    return false;
+                if (inspect is not null)
+                    await inspect(connection, transaction, cancellationToken).ConfigureAwait(false);
             }
+            if (inspectCopy is not null)
+                await inspectCopy(copy, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         finally
         {
@@ -273,6 +304,10 @@ internal static class SiloSqlite
     [SuppressMessage("Reliability", "CA1849:Call async methods when in an async method",
         Justification = "Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.")]
     public static SqliteTransaction BeginImmediate(SqliteConnection connection) => connection.BeginTransaction(deferred: false);
+
+    [SuppressMessage("Reliability", "CA1849:Call async methods when in an async method",
+        Justification = "Only this overload lets a read snapshot defer locking until its first read.")]
+    internal static SqliteTransaction BeginReadSnapshot(SqliteConnection connection) => connection.BeginTransaction(deferred: true);
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities",
         Justification = "Only internal constant statement text is passed; values remain parameterized.")]

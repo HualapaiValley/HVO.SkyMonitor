@@ -1,0 +1,92 @@
+@using HVO.SkyMonitor.CameraAgent.Components.Pages
+
+@if (_silo is not null)
+{
+    <section class="silo-retention" aria-labelledby="silo-policy-heading" aria-busy="@_busy.ToString().ToLowerInvariant()">
+        <h3 id="silo-policy-heading">Silo expiry policy</h3>
+        @if (_message is not null)
+        {
+            <p role="status">@_message</p>
+        }
+        @if (_settings is null)
+        {
+            @if (_busy) { <p role="status">Loading Silo policy and pins.</p> }
+            else { <button type="button" class="button secondary" @onclick="LoadAsync">Retry</button> }
+        }
+        else
+        {
+            <p>Expiry @( _settings.Policy.ExpiryHeld ? "held" : "enabled")</p>
+            <label for="silo-policy-json">Policy document</label>
+            <textarea id="silo-policy-json" class="form-control" rows="9" disabled="@_busy" spellcheck="false"
+                      value="@_policyJson" @oninput="EditPolicy"></textarea>
+            <div class="silo-actions">
+                <label><input type="checkbox" @bind="_underPressure" @bind:after="ClearPreview" disabled="@_busy" /> Simulate disk pressure</label>
+                <button type="button" class="button secondary" disabled="@_busy" @onclick="PreviewAsync">Dry run</button>
+                <button type="button" class="button primary" disabled="@(_busy || _previewedPolicy is null)" @onclick="ApplyAsync">Apply previewed policy</button>
+            </div>
+            @if (_candidates is { } candidates)
+            {
+                <p role="status">Dry run at @_asOfUtc.ToString("u"). @candidates.Count version decisions. No changes applied.</p>
+                @if (_previewedPolicy?.ExpiryHeld == true)
+                {
+                    <p>Expiry remains held with this policy. Decisions show which versions would be eligible after the hold is lifted.</p>
+                }
+                @if (candidates.Count > 0)
+                {
+                    <ul aria-label="Dry run totals">
+                        @foreach (var decision in candidates.GroupBy(static candidate => candidate.Decision))
+                        {
+                            <li>@SiloStorageStatus.StateLabel(decision.Key) · @decision.Count() versions · @OperationsPage.FormatBytes(decision.Sum(static candidate => candidate.LogicalBytes)) logical</li>
+                        }
+                    </ul>
+                    <details>
+                        <summary>Exact version decisions (first @Math.Min(candidates.Count, 50))</summary>
+                        <ul class="silo-versions">
+                            @foreach (var candidate in candidates.Take(50))
+                            {
+                                <li><code>@candidate.Key</code> / <code>@candidate.Version</code> · @SiloStorageStatus.StateLabel(candidate.Decision) · @string.Join(", ", candidate.Roles)
+                                    @if (candidate.CaptureProfiles is { Count: > 0 } profiles)
+                                    {
+                                        <span> · Profile @string.Join(", ", profiles)</span>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                    </details>
+                }
+            }
+            <h3>Active pins</h3>
+            @if (_settings.Pins.Count == 0)
+            {
+                <p>No active pins.</p>
+            }
+            else
+            {
+                <ul class="silo-versions">
+                    @foreach (var pin in _settings.Pins)
+                    {
+                        <li><strong>@pin.PinId</strong> · @pin.Kind <code>@pin.ArtifactId</code> / <code>@pin.Revision</code>
+                            <button type="button" class="button secondary" aria-label="@($"Release pin {pin.PinId}")" disabled="@_busy" @onclick="() => ReleasePinAsync(pin)">Release</button>
+                        </li>
+                    }
+                </ul>
+                @if (_settings.NextPin is { } next)
+                {
+                    <button type="button" class="button secondary" disabled="@_busy" @onclick="() => ReadPinsAsync(next)">Next pins</button>
+                }
+            }
+            @if (_paged)
+            {
+                <button type="button" class="button secondary" disabled="@_busy" @onclick="() => ReadPinsAsync(null)">First pins</button>
+            }
+            <fieldset disabled="@_busy" class="silo-pin">
+                <legend>Add an exact-version pin</legend>
+                <label>Pin ID <input class="form-control" @bind="_pinId" maxlength="128" /></label>
+                <label>Kind <select class="form-select" @bind="_pinKind"><option value="member">Artifact</option><option value="manifest">Manifest</option></select></label>
+                <label>Artifact or group ID <input class="form-control" @bind="_artifactId" maxlength="256" /></label>
+                <label>Revision <input class="form-control" @bind="_revision" maxlength="256" /></label>
+                <button type="button" class="button secondary" @onclick="AddPinAsync">Pin revision</button>
+            </fieldset>
+        }
+    </section>
+}

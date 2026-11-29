@@ -44,19 +44,16 @@ instance ID. Its record and `instance-manifest.json` must agree with the
 installed configuration. Release upgrades retain the instance identity.
 
 Each CameraAgent has a UUID-derived cookie name, container name and Compose
-project, with its own port, state and owner. Existing retired `logichosts`
-entries can still block host-root changes or catalog garbage collection
-because they may hold state or catalog references.
+project, with its own port, state and owner.
 
 ## Catalog Identity
 
 `catalogId` is a stable logical identifier declared by the catalog specification,
 required as `catalog.id` in manifest version 2,
-for example `hyg-v42-production`. It is not a random installation UUID and is
-never inferred from a package filename or display name. The approved specifications
-are embedded in `src/HVO.SkyMonitor.Catalog.Sqlite/ApprovedCatalogSpecifications.json`:
-HYG v4.2 assigns `hyg-v42-production` (package lineage `hyg-v4.2-p3-s2-r<N>`) and
-HYG v4.4 assigns `hyg-v44-production` (package lineage `hyg-v4.4-p4-s3-r<N>`).
+for example `hyg-v44-production` (package lineage `hyg-v44-production-p4-s3`).
+The embedded approved registry defines the catalog ID, package version prefix
+and pinned content in
+`src/HVO.SkyMonitor.Catalog.Sqlite/ApprovedCatalogSpecifications.json`.
 The installer validates IDs against the approved specifications. Exact snapshots remain identified by
 package version, schema/preprocessing versions, database SHA-256, byte length,
 and row count. The source bundle, installed manifest, ledger and selected version must agree.
@@ -89,7 +86,7 @@ singular product layout.
 
 ## Upgrade Recovery Boundary (Approved Target)
 
-The [SkyMonitor recovery contract](../hvo-install-contract.md#skymonitor-approved-target-upgrade-time-checkpoint-recovery)
+The [SkyMonitor recovery contract](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/7719263037a631fad37b4edcbf6aaffb3d7aa2a5/docs/hvo-install-contract.md#skymonitor-approved-target-upgrade-time-checkpoint-recovery)
 in #1606 is approved target behavior, not a new snapshot backend or a change to
 the host policy enforced today. The single-mount rule and separate instance and
 catalog binds above remain in force; #1292 owns host-policy implementation.

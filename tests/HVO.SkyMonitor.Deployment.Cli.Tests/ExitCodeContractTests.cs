@@ -45,7 +45,7 @@ public sealed class ExitCodeContractTests
         ("cameraagent backup", ["cameraagent", "backup", "--instance-id", Id]),
         ("cameraagent restore", ["cameraagent", "restore", Archive, "--instance-id", Id]),
         ("catalog install", ["catalog", "install", "--catalog-bundle", "/srv/hvo/catalog.bundle"]),
-        ("catalog select", ["catalog", "select", "--instance-id", Id, "--catalog-version", "hyg-v4.2-p3-s2-r1"]),
+        ("catalog select", ["catalog", "select", "--instance-id", Id, "--catalog-version", "hyg-v4.4-p4-s3-r1"]),
         ("catalog rollback", ["catalog", "rollback", "--instance-id", Id]),
         ("catalog gc", ["catalog", "gc", "--dry-run"]),
         ("host set-product-root", ["host", "set-product-root", "/srv/data/hvo-skymonitor"])
@@ -366,26 +366,6 @@ public sealed class ExitCodeContractTests
     }
 
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public async Task RunAsync_DeprecatedOptionWithJson_IsAWarningInTheResultAndWithoutJsonOnStandardError()
-    {
-        using var host = new PolicyHost();
-        var services = Substituted(host, "done");
-        string[] upgrade = [.. Arguments("cameraagent upgrade"), "--migration-backward-compatible"];
-
-        var json = await RunAsync([.. upgrade, "--json"], services, CancellationToken.None);
-        var human = await RunAsync(upgrade, services, CancellationToken.None);
-
-        Assert.AreEqual(0, json.ExitCode);
-        Assert.AreEqual(string.Empty, json.Error);
-        using var document = JsonDocument.Parse(json.Output);
-        var warning = document.RootElement.GetProperty("warnings")[0];
-        Assert.AreEqual("option-deprecated", warning.GetProperty("code").GetString());
-        Assert.AreEqual(0, human.ExitCode);
-        StringAssert.StartsWith(human.Error, "Warning: --migration-backward-compatible is deprecated", StringComparison.Ordinal);
-    }
-
-    [TestMethod]
     public async Task RunAsync_LifecycleWorkerOnceJson_ReportsAPollWithoutInventingOperationSuccess()
     {
         using var host = new PolicyHost();
@@ -434,12 +414,12 @@ public sealed class ExitCodeContractTests
 
     private static CameraAgentStatePreflightReport Report(Guid instanceId, bool compatible)
         => new(1, compatible ? "compatible" : "incompatible", instanceId, "/var/lib/hvo-sky/cameraagents/x", ImageRef, null,
-            "cameraagent-state-v2", null, "cameraagent-state-v2", compatible, [], DateTimeOffset.UtcNow);
+            "cameraagent-silo-state-v1", "cameraagent-silo-state-v1", compatible, [], DateTimeOffset.UtcNow);
 
     private static InstallationResult Installation(InstallRequest request)
     {
         var catalog = new CatalogInstallationIdentity(
-            HygV42.CatalogId, "hyg-v4.2-p3-s2-r1", "1", "1", new string('a', 64), 1, 1, "/var/lib/hvo-sky/catalogs/x",
+            HygV44.CatalogId, "hyg-v4.4-p4-s3-r1", "1", "1", new string('a', 64), 1, 1, "/var/lib/hvo-sky/catalogs/x",
             new string('a', 64), "local-offline");
         return new InstallationResult(
             1, InstallationOutcome.Installed, Guid.NewGuid(), request.InstanceId ?? Guid.NewGuid(), Guid.NewGuid(),

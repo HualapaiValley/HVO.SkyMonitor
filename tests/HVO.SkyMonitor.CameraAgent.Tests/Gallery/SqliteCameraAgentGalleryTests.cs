@@ -1,5 +1,7 @@
 using HVO.SkyMonitor.Astronomy;
 using System.Diagnostics.CodeAnalysis;
+using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -9,9 +11,15 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Tests.Contracts;
 using HVO.SkyMonitor.Processing;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Moq;
 
@@ -47,9 +55,71 @@ public sealed class SqliteCameraAgentGalleryTests
     }
 
     private static readonly string[] SourceDependency = ["source"];
-    private static readonly string[] ExpectedDeliveryStatuses = ["Pending", "Retry", "Acknowledged", "Quarantined"];
-    private static readonly string[] ExpectedTwoRootDeliveryStatuses = ["raw-ingress:Pending", "storage-1:Acknowledged"];
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+
+    [TestMethod]
+    public async Task GalleryCaptureAndProductEndpointsProjectSettledSiloPolicyExpiry()
+    {
+        using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
+        var token = CancellationToken.None;
+        var raw = await fixture.AddRawAsync(Utc(1), "Physical", null).ConfigureAwait(false);
+        var preview = await fixture.AddProcessingOutputAsync(raw, "Preview", DurableProcessingNodeStatus.Completed,
+            encodedWidth: 2, encodedHeight: 2).ConfigureAwait(false);
+        var captureId = raw.Descriptor.Capture.CaptureId;
+        var rawId = raw.Descriptor.Artifact.ArtifactId;
+        var productId = preview.Artifact.ArtifactId;
+        await fixture.ExpireSiloArtifactsAsync(rawId, productId).ConfigureAwait(false);
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddAuthorizationBuilder().AddPolicy(CameraAgentAuthorizationPolicyNames.OperationsReadV1,
+            policy => policy.RequireClaim(ClaimTypes.NameIdentifier, "reader"));
+        var projector = new CameraAgentCapturePresentationProjector(Options.Create(new CameraAgentHostOptions()));
+        builder.Services.AddSingleton<ICameraAgentGallery>(fixture.Gallery);
+        builder.Services.AddSingleton<ICameraAgentArchive>(fixture.Gallery);
+        builder.Services.AddSingleton<ICameraAgentCapturePresentationProjector>(projector);
+        builder.Services.AddSingleton(Mock.Of<ICameraAgentCurrentImagePresentationService>());
+        builder.Services.AddSingleton(Mock.Of<ICameraAgentLayeredPresentationService>());
+        builder.Services.AddSingleton(Mock.Of<ICameraAgentPresentationMaterializer>());
+        builder.Services.AddSingleton(Mock.Of<ICameraAgentRetainedAstrometryService>());
+        var app = builder.Build();
+        await using var appLease = app.ConfigureAwait(false);
+        app.Use((context, next) =>
+        {
+            context.User = new ClaimsPrincipal(new ClaimsIdentity([new(ClaimTypes.NameIdentifier, "reader")], "test"));
+            return next(context);
+        });
+        app.UseAuthorization();
+        app.MapCameraAgentGalleryEndpoints();
+        await app.StartAsync(token).ConfigureAwait(false);
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        const string route = "/api/v1/operations/gallery";
+        var capture = await client.GetFromJsonAsync<CameraAgentGalleryCapture>(
+            new Uri($"{route}/{captureId:D}", UriKind.Relative), token).ConfigureAwait(false);
+        Assert.IsNotNull(capture);
+        Assert.HasCount(2, capture.Artifacts);
+        foreach (var artifact in capture.Artifacts)
+        {
+            Assert.AreEqual("Expired", artifact.Availability);
+            Assert.AreEqual("policy-expired", artifact.AvailabilityReason);
+        }
+        var slots = projector.Project(capture).Stages;
+        Assert.AreEqual("PolicyExpired", slots.Single(static slot => slot.Stage == CameraAgentPresentationStage.Raw).Reason);
+        Assert.AreEqual("PolicyExpired", slots.Single(static slot => slot.Stage == CameraAgentPresentationStage.Annotated).Reason);
+
+        var page = await client.GetFromJsonAsync<CameraAgentProductPage>(
+            new Uri($"{route}/products", UriKind.Relative), token).ConfigureAwait(false);
+        var detail = await client.GetFromJsonAsync<CameraAgentProductDetail>(
+            new Uri($"{route}/products/{productId:D}", UriKind.Relative), token).ConfigureAwait(false);
+        Assert.IsNotNull(page);
+        Assert.IsNotNull(detail);
+        foreach (var product in new[] { Assert.ContainsSingle(page.Items), detail.Product })
+        {
+            Assert.AreEqual(productId, product.ArtifactId);
+            Assert.AreEqual("Expired", product.Availability);
+            Assert.AreEqual("policy-expired", product.AvailabilityReason);
+        }
+    }
 
     [TestMethod]
     public async Task CaptureProfileReadsOnlyTheOriginalBoundEnvelopeAndRejectsRecoveredSettings()
@@ -243,7 +313,6 @@ public sealed class SqliteCameraAgentGalleryTests
         Assert.IsNull(legacyNode.StartedUtc);
         Assert.IsNull(legacyNode.DurationMilliseconds);
         Assert.IsNull(legacyNode.Outcome);
-        Assert.AreEqual("Unavailable", detail.Detail.ArtifactStates[0].DeliveryAvailability);
         Assert.AreEqual("Unavailable", detail.Detail.CloudAssessment.Availability);
         Assert.AreEqual("Unavailable", detail.CanonicalSceneAvailability);
         var json = JsonSerializer.Serialize(detail);
@@ -561,12 +630,7 @@ public sealed class SqliteCameraAgentGalleryTests
         var optionalNode = AssertSingle(optional!.Detail!.ProcessingNodes);
         Assert.IsFalse(AssertSingle(optional.ProcessingNodes).Required);
         Assert.AreEqual("calibration.library.corrupt", optionalNode.FailureCategory);
-        var delivery = required.Detail.ArtifactStates.Single(state =>
-            state.ArtifactId == requiredRaw.Descriptor.Artifact.ArtifactId);
-        CollectionAssert.AreEqual(
-            ExpectedDeliveryStatuses,
-            delivery.DeliveryStatuses.Select(static item => item.Status).ToArray());
-        Assert.IsTrue(delivery.DeliveryStatuses.All(static item => item.StorageAlias == "raw-ingress"));
+
     }
 
     [TestMethod]
@@ -639,33 +703,6 @@ public sealed class SqliteCameraAgentGalleryTests
     }
 
     [TestMethod]
-    public async Task DetailAggregatesDeliveryStatusAcrossConfiguredStorageAliasesAsync()
-    {
-        using var fixture = await GalleryFixture.CreateAsync(twoStorageRoots: true).ConfigureAwait(false);
-        var raw = await fixture.AddRawAsync(Utc(7), "Physical", null).ConfigureAwait(false);
-        await GalleryFixture.SetDeliveryStatusesAsync(
-            fixture.Root,
-            raw.Descriptor.Artifact.ArtifactId,
-            ["pending"]).ConfigureAwait(false);
-        await GalleryFixture.SetDeliveryStatusesAsync(
-            fixture.SecondaryRoot!,
-            raw.Descriptor.Artifact.ArtifactId,
-            ["acknowledged"]).ConfigureAwait(false);
-
-        var detail = await fixture.Gallery.GetCaptureAsync(
-            raw.Descriptor.Capture.CaptureId, CancellationToken.None).ConfigureAwait(false);
-
-        var delivery = detail!.Detail!.ArtifactStates.Single(state =>
-            state.ArtifactId == raw.Descriptor.Artifact.ArtifactId);
-        CollectionAssert.AreEqual(
-            ExpectedTwoRootDeliveryStatuses,
-            delivery.DeliveryStatuses.Select(static item => $"{item.StorageAlias}:{item.Status}").ToArray());
-        var json = JsonSerializer.Serialize(detail);
-        Assert.IsFalse(json.Contains(fixture.Root, StringComparison.Ordinal));
-        Assert.IsFalse(json.Contains(fixture.SecondaryRoot!, StringComparison.Ordinal));
-    }
-
-    [TestMethod]
     [DataRow(CloudAssessmentStatus.Quantified, true, "Quantified", true)]
     [DataRow(CloudAssessmentStatus.Contaminated, true, "Contaminated", true)]
     [DataRow(CloudAssessmentStatus.Quantified, false, "Quantified", false)]
@@ -675,7 +712,7 @@ public sealed class SqliteCameraAgentGalleryTests
         string expectedStatus,
         bool expectedMask)
     {
-        using var fixture = await GalleryFixture.CreateAsync().ConfigureAwait(false);
+        using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
         var raw = await fixture.AddRawAsync(Utc(8), "Physical", null).ConfigureAwait(false);
         var assessment = CreateCloudAssessment(raw, status, includeMask);
         await fixture.AddCloudAssessmentAsync(raw, assessment).ConfigureAwait(false);
@@ -705,7 +742,7 @@ public sealed class SqliteCameraAgentGalleryTests
     [DataRow(2)]
     [DataRow(3)]
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The selected unsupported-schema fixture statements are fixed test SQL.")]
-    public async Task PopulatedOlderProcessingSchemasAreRejectedWithoutMutationAsync(int schemaVersion)
+    public async Task PopulatedUnsupportedProcessingSchemasAreRejectedWithoutMutationAsync(int schemaVersion)
     {
         var root = Path.Combine(Path.GetTempPath(), $"hvo-gallery-processing-migration-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -877,8 +914,9 @@ public sealed class SqliteCameraAgentGalleryTests
 
             using (var rejected = new SqliteCaptureProcessingStore(options))
             {
-                await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+                var exception = await Assert.ThrowsAsync<Exception>(async () =>
                     await rejected.InitializeAsync(CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+                StringAssert.Contains(exception.Message, "fresh install required", StringComparison.Ordinal);
             }
 
             using var verify = new SqliteConnection(
@@ -1054,7 +1092,7 @@ public sealed class SqliteCameraAgentGalleryTests
         "projection",
         "projection-v1",
         "astronomy-v1",
-        "sensor-v1");
+        "sensor-v1", CatalogId: "test-catalog");
 
     private static CloudAssessmentV1 CreateCloudAssessment(
         ArtifactManifestV2 raw,
@@ -1456,17 +1494,20 @@ public sealed class SqliteCameraAgentGalleryTests
     {
         private readonly SqliteRawCaptureJournal _journal;
         private readonly SqliteCaptureProcessingStore _processingStore;
+        private readonly ServiceProvider? _siloProvider;
 
         private GalleryFixture(
             string root,
             SqliteRawCaptureJournal journal,
             SqliteCaptureProcessingStore processingStore,
-            SqliteCameraAgentGallery gallery)
+            SqliteCameraAgentGallery gallery,
+            ServiceProvider? siloProvider)
         {
             Root = root;
             _journal = journal;
             _processingStore = processingStore;
             Gallery = gallery;
+            _siloProvider = siloProvider;
         }
 
         internal string Root { get; }
@@ -1475,8 +1516,49 @@ public sealed class SqliteCameraAgentGalleryTests
 
         internal SqliteCameraAgentGallery Gallery { get; }
 
+        internal async Task ExpireSiloArtifactsAsync(Guid rawId, Guid productId)
+        {
+            var token = CancellationToken.None;
+            var services = _siloProvider!;
+            var storage = services.GetRequiredService<SiloInstalledStorage>();
+            var clock = services.GetRequiredService<TimeProvider>();
+            var now = clock.GetUtcNow();
+            var spool = (SiloFilePayloadSpool)storage.Spool;
+            var members = new List<SiloDraftMember>();
+            foreach (var (id, role, payload) in new (Guid, string, byte[])[]
+            {
+                (rawId, "raw", [1, 0, 2, 0, 3, 0, 4, 0]),
+                (productId, "preview", [1, 2, 3, 4])
+            })
+            {
+                var sha = SiloHash.Sha256(payload);
+                var member = new SiloDraftMember(id.ToString("D"), "r1", role, SiloRetentionClass.Full,
+                    "application/octet-stream", payload.Length, sha, false, SiloFilePayloadSpool.TokenOf(sha));
+                await spool.StageAsync(member, (_, _) => ValueTask.FromResult<Stream>(new MemoryStream(payload)), token)
+                    .ConfigureAwait(false);
+                members.Add(member);
+            }
+            var draft = new SiloGroupDraft("gallery-test", "gallery-evidence", "r1", now, now.AddSeconds(-1), now,
+                members, [], new([]));
+            await storage.Publisher.StageAsync(draft, token).ConfigureAwait(false);
+            await storage.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, token).ConfigureAwait(false);
+            var retention = SiloRetentionTests.OpenForFixture(storage, services.GetRequiredService<SiloTestStore>(), clock);
+            await retention.SetPolicyAsync(new(false, [new("raw", TimeSpan.Zero, false, true),
+                new("preview", TimeSpan.Zero, false, true)]), token).ConfigureAwait(false);
+            foreach (var member in members)
+            {
+                var status = await storage.Index.ReadRoleAsync(new(SiloIdentityKind.Member, member.ArtifactId, member.ArtifactRevision),
+                    token).ConfigureAwait(false);
+                Assert.IsNotNull(status);
+                var locator = Assert.ContainsSingle(status.Locators).Locator;
+                Assert.AreEqual("deleted", await retention.SweepAsync(true,
+                    static _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]),
+                    null, token, select: target => target == locator).ConfigureAwait(false));
+            }
+        }
+
         internal static async Task<GalleryFixture> CreateAsync(bool twoStorageRoots = false,
-            IDeploymentLocationStore? deploymentLocation = null)
+            IDeploymentLocationStore? deploymentLocation = null, bool withSilo = false)
         {
             var root = Path.Combine(Path.GetTempPath(), $"hvo-gallery-{Guid.NewGuid():N}");
             Directory.CreateDirectory(root);
@@ -1496,11 +1578,14 @@ public sealed class SqliteCameraAgentGalleryTests
                     new("raw-ingress", root),
                     new("storage-1", secondaryRoot)
                 ]);
+            var siloProvider = withSilo ? SiloInfrastructureFixture.OpenStore(root) : null;
             return new GalleryFixture(
                 root,
                 journal,
                 processingStore,
-                new SqliteCameraAgentGallery(options, processingStore, resolver, deploymentLocation: deploymentLocation))
+                new SqliteCameraAgentGallery(options, processingStore, deploymentLocation: deploymentLocation,
+                    silo: siloProvider?.GetRequiredService<SiloArtifactStorage>()),
+                siloProvider)
             {
                 SecondaryRoot = secondaryRoot
             };
@@ -1538,7 +1623,7 @@ public sealed class SqliteCameraAgentGalleryTests
         }
 
         internal SqliteCameraAgentGallery OpenArchive(ObservingDayCalendar calendar)
-            => new(CreateOptions(Root), _processingStore, null, new FixedObservingDayCalendarProvider(calendar));
+            => new(CreateOptions(Root), _processingStore, new FixedObservingDayCalendarProvider(calendar));
 
         internal RestartedGallery OpenRestartedGallery()
         {
@@ -1803,10 +1888,12 @@ public sealed class SqliteCameraAgentGalleryTests
                     productSchemaVersion,
                     new string('D', 64));
             var evidence = DurableProcessingProductManifestJson.Serialize(manifest);
-            var path = Path.Combine(Root, relativePath);
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllBytesAsync(path, payload).ConfigureAwait(false);
-            await File.WriteAllBytesAsync(Path.ChangeExtension(path, ".manifest.json"), evidence).ConfigureAwait(false);
+            if (_siloProvider is not null)
+            {
+                await SiloInfrastructureFixture.PublishArtifactAsync(_siloProvider.GetRequiredService<SiloArtifactStorage>(),
+                    raw.Descriptor with { Artifact = artifact }, outputIdentity, payload,
+                    SiloArtifactStorage.ProductEvidenceRevision, evidence, CancellationToken.None).ConfigureAwait(false);
+            }
 
             using var connection = await OpenAsync().ConfigureAwait(false);
             using (var node = connection.CreateCommand())
@@ -1888,7 +1975,7 @@ public sealed class SqliteCameraAgentGalleryTests
         private sealed class FixedStorageResolver(IReadOnlyList<CameraAgentStorageLocation> locations)
             : ICameraAgentStorageResolver
         {
-            public ValueTask<IReadOnlyList<CameraAgentStorageLocation>> GetUploadLocationsAsync(
+            public ValueTask<IReadOnlyList<CameraAgentStorageLocation>> GetStorageLocationsAsync(
                 CancellationToken cancellationToken) => ValueTask.FromResult(locations);
 
             public ValueTask<CameraAgentStorageLocation?> ResolveAliasAsync(
@@ -1925,6 +2012,7 @@ public sealed class SqliteCameraAgentGalleryTests
 
         public void Dispose()
         {
+            _siloProvider?.Dispose();
             _processingStore.Dispose();
             SqliteConnection.ClearAllPools();
             if (Directory.Exists(Root))

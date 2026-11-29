@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
@@ -115,7 +116,7 @@ public sealed class CenteredPipelineQualificationTests
             var clock = new QualificationClock { UtcNow = BaseUtc };
             using var provider = CreateProvider(root, clock);
             var options = provider.GetRequiredService<IOptions<CameraAgentHostOptions>>();
-            var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 15);
+            var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 15, usesSilo: true);
             await journal.InitializeAsync(token).ConfigureAwait(false);
             var processingStore = provider.GetRequiredService<SqliteCaptureProcessingStore>();
             await processingStore.InitializeAsync(token).ConfigureAwait(false);
@@ -140,6 +141,7 @@ public sealed class CenteredPipelineQualificationTests
                 var phaseRaw = await CommitRawArtifactAsync(
                     root, journal, phaseLayout, phaseBytes, BaseUtc.AddSeconds(i * 2), token).ConfigureAwait(false);
 
+                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
                 var preview = await artifactService.GetPreviewAsync(phaseRaw.Artifact.ArtifactId, token)
                     .ConfigureAwait(false);
                 Assert.AreEqual(CameraAgentArtifactReadStatus.Found, preview.Status);
@@ -170,6 +172,7 @@ public sealed class CenteredPipelineQualificationTests
                     root, journal, aliasLayout, bggrBytes, BaseUtc.AddSeconds(20 + i * 2), token).ConfigureAwait(false);
                 Assert.AreEqual(samePayloadSha, aliasRaw.Artifact.ChecksumSha256);
 
+                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
                 var aliasPreview = await artifactService.GetPreviewAsync(aliasRaw.Artifact.ArtifactId, token)
                     .ConfigureAwait(false);
                 Assert.AreEqual(CameraAgentArtifactReadStatus.Found, aliasPreview.Status);
@@ -269,8 +272,7 @@ public sealed class CenteredPipelineQualificationTests
                 var exposureKey = new ExposureKey(stream.Camera, stream.RunId, descriptor.Capture.CaptureId);
                 admitted.Add((descriptor.Capture.CaptureId, exposureKey, descriptor, expectedSha));
 
-                // Reopen BOTH the durable journal record AND the actual raw payload bytes from disk,
-                // hashing the reopened payload stream directly and verifying bit-for-bit equality!
+                // Reopen the durable journal record and verify the exact payload version byte for byte.
                 var reopenedRaw = await ingress.ReadCenteredRawAsync(exposureKey, token).ConfigureAwait(false);
                 Assert.IsNotNull(reopenedRaw);
                 Assert.IsTrue(reopenedRaw.IsCommitted);
@@ -280,6 +282,7 @@ public sealed class CenteredPipelineQualificationTests
                 Assert.AreEqual(descriptor.Controls, reopenedRaw.Manifest.Descriptor.Controls);
                 Assert.AreEqual(expectedSha, reopenedRaw.Manifest.Descriptor.Artifact.ChecksumSha256);
 
+                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
                 var openedRaw = await artifactService.OpenContentAsync(descriptor.Artifact.ArtifactId, token)
                     .ConfigureAwait(false);
                 Assert.AreEqual(CameraAgentArtifactReadStatus.Found, openedRaw.Status);
@@ -364,6 +367,7 @@ public sealed class CenteredPipelineQualificationTests
                 await coordinator.CloseReadyAsync(token).ConfigureAwait(false);
                 await registration.RegisterPendingAsync(token).ConfigureAwait(false);
                 await windowPublisher.PublishReadyAsync(token).ConfigureAwait(false);
+                await SiloInfrastructureFixture.SettleViewChangesAsync(provider, token).ConfigureAwait(false);
             }
 
             Assert.IsNotNull(stream);
@@ -485,6 +489,7 @@ public sealed class CenteredPipelineQualificationTests
             await PublishMovingTrailOnSourceAsync(
                 persistence, layerProducer, admitted[4].Key, admitted[4].Descriptor, layout,
                 trailStart105, trailEnd105, token).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleViewChangesAsync(provider, token).ConfigureAwait(false);
 
             var enriched103 = (await views.ReadArchiveAsync(stream, admitted[2].CaptureId, token).ConfigureAwait(false))
                 .Single(item => item.Base.BaseId == stack103Archive.Base.BaseId);
@@ -604,6 +609,7 @@ public sealed class CenteredPipelineQualificationTests
             await coordinator.CloseReadyAsync(token).ConfigureAwait(false);
             await registration.RegisterPendingAsync(token).ConfigureAwait(false);
             await windowPublisher.PublishReadyAsync(token).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleViewChangesAsync(provider, token).ConfigureAwait(false);
 
             var refId = ref103.Manifest.Descriptor.Capture.CaptureId;
             var disposition = await processing.ReadCenteredWindowByReferenceAsync(refId, token).ConfigureAwait(false);
@@ -717,6 +723,7 @@ public sealed class CenteredPipelineQualificationTests
                 await coordinator.CloseReadyAsync(token).ConfigureAwait(false);
                 await registration.RegisterPendingAsync(token).ConfigureAwait(false);
                 await windowPublisher.PublishReadyAsync(token).ConfigureAwait(false);
+                await SiloInfrastructureFixture.SettleViewChangesAsync(provider, token).ConfigureAwait(false);
             }
 
             Assert.IsNotNull(stream);
@@ -1489,21 +1496,18 @@ public sealed class CenteredPipelineQualificationTests
                 ChecksumSha256 = PayloadChecksum.ComputeSha256(payload)
             }
         };
-        var relativePath = $"frames/{artifactId:N}.bin";
-        var sidecarRelativePath = $"frames/{artifactId:N}.json";
-        var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, descriptor, relativePath);
+        var paths = RawIngressFileStore.GetPaths(root, startedUtc, artifactId);
+        var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, descriptor, paths.PayloadRelativePath);
         var sidecar = CaptureContractJson.Serialize(manifest);
-        var payloadPath = Path.Combine(root, relativePath);
-        var sidecarPath = Path.Combine(root, sidecarRelativePath);
-        Directory.CreateDirectory(Path.GetDirectoryName(payloadPath)!);
-        await File.WriteAllBytesAsync(payloadPath, payload, token).ConfigureAwait(false);
-        await File.WriteAllBytesAsync(sidecarPath, sidecar, token).ConfigureAwait(false);
+        Directory.CreateDirectory(Path.GetDirectoryName(paths.PayloadAbsolutePath)!);
+        await File.WriteAllBytesAsync(paths.PayloadAbsolutePath, payload, token).ConfigureAwait(false);
+        await File.WriteAllBytesAsync(paths.SidecarAbsolutePath, sidecar, token).ConfigureAwait(false);
         await journal.CommitAsync(new RawIngressJournalEntry(
             identity.AgentId, identity.CaptureSequence, identity.CaptureId, identity.ArtifactId,
             CaptureContractJson.ComputeDescriptorSha256(descriptor),
             CaptureContractJson.ComputeManifestSha256(sidecar),
             descriptor.Artifact.ChecksumSha256, descriptor.Layout.ByteLength,
-            relativePath, sidecarRelativePath, sidecar,
+            paths.PayloadRelativePath, paths.SidecarRelativePath, sidecar,
             descriptor.Timing.ExposureStartedUtc, descriptor.Timing.DurableIngressUtc), token)
             .ConfigureAwait(false);
         return descriptor;
@@ -1614,58 +1618,35 @@ public sealed class CenteredPipelineQualificationTests
 
             await RunRetainedNovemberMonoEndToEndAsync(corpusRoot, token).ConfigureAwait(false);
 
-            // 3. Negative regressions for Mono16 manifest exposureSeconds: omitting exposureSeconds, setting null,
-            // or changing it to 19s must fail loudly before admission!
-            var missingExposureJson = JsonSerializer.Serialize(new[]
+            // Reject missing, null, and non-20-second exposures before admission, including a sub-tick difference.
+            var invalidManifest = JsonNode.Parse(monoManifestJson)!.AsArray();
+            var invalidEntry = invalidManifest[0]!.AsObject();
+            (string? ExposureJson, string ExpectedDiagnostic)[] invalidExposures =
+            [
+                (null, "must explicitly declare numeric exposureSeconds"),
+                ("null", "must explicitly declare numeric exposureSeconds"),
+                ("19.0", "must declare exposureSeconds=20"),
+                ("20.0000000005", "must declare exposureSeconds=20")
+            ];
+            foreach (var (exposureJson, expectedDiagnostic) in invalidExposures)
             {
-                new
+                if (exposureJson is null)
                 {
-                    artifact = "study-mono-1.bin",
-                    captureId = Guid.Parse("19280001-1111-4111-8111-192800010001"),
-                    rawSha256 = PayloadChecksum.ComputeSha256(monoBytes),
-                    width = Width,
-                    height = Height,
-                    blackLevel = (double)BlackLevel,
-                    whiteLevel = (double)WhiteLevel,
-                    pixelCount = monoStats.SampleCount,
-                    minAdu = monoStats.Minimum,
-                    maxAdu = monoStats.Maximum,
-                    sumAdu = monoStats.Sum,
-                    zeroCount = monoStats.ZeroCount,
-                    whiteLevelCount = monoStats.SaturatedCount
+                    invalidEntry.Remove("exposureSeconds");
                 }
-            });
-            await File.WriteAllTextAsync(Path.Combine(monoDir, "expected-mono.json"), missingExposureJson, token)
-                .ConfigureAwait(false);
-            await Assert.ThrowsExactlyAsync<AssertFailedException>(async () =>
-                await RunRetainedNovemberMonoEndToEndAsync(corpusRoot, token).ConfigureAwait(false))
-                .ConfigureAwait(false);
+                else
+                {
+                    invalidEntry["exposureSeconds"] = JsonNode.Parse(exposureJson);
+                }
 
-            var wrongExposureJson = JsonSerializer.Serialize(new[]
-            {
-                new
-                {
-                    artifact = "study-mono-1.bin",
-                    captureId = Guid.Parse("19280001-1111-4111-8111-192800010001"),
-                    rawSha256 = PayloadChecksum.ComputeSha256(monoBytes),
-                    width = Width,
-                    height = Height,
-                    blackLevel = (double)BlackLevel,
-                    whiteLevel = (double)WhiteLevel,
-                    exposureSeconds = 19.0,
-                    pixelCount = monoStats.SampleCount,
-                    minAdu = monoStats.Minimum,
-                    maxAdu = monoStats.Maximum,
-                    sumAdu = monoStats.Sum,
-                    zeroCount = monoStats.ZeroCount,
-                    whiteLevelCount = monoStats.SaturatedCount
-                }
-            });
-            await File.WriteAllTextAsync(Path.Combine(monoDir, "expected-mono.json"), wrongExposureJson, token)
-                .ConfigureAwait(false);
-            await Assert.ThrowsExactlyAsync<AssertFailedException>(async () =>
-                await RunRetainedNovemberMonoEndToEndAsync(corpusRoot, token).ConfigureAwait(false))
-                .ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(monoDir, "expected-mono.json"), invalidManifest.ToJsonString(), token)
+                    .ConfigureAwait(false);
+                var failure = await Assert.ThrowsExactlyAsync<AssertFailedException>(
+                    () => RunRetainedNovemberMonoEndToEndAsync(corpusRoot, token),
+                    $"Expected rejection for exposureSeconds {exposureJson ?? "(omitted)"}.")
+                    .ConfigureAwait(false);
+                StringAssert.Contains(failure.Message, expectedDiagnostic, StringComparison.Ordinal);
+            }
         }
         finally
         {
@@ -1781,6 +1762,7 @@ public sealed class CenteredPipelineQualificationTests
                     reopenedRaw.Manifest.Descriptor.Timing.ExposureEndedUtc - reopenedRaw.Manifest.Descriptor.Timing.ExposureStartedUtc);
                 Assert.AreEqual(monoLayout, reopenedRaw.Manifest.Descriptor.Layout);
 
+                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
                 var reopenedBytes = await ReadReopenedArtifactBytesAsync(artifactService, descriptor.Artifact.ArtifactId, payload.Length, token)
                     .ConfigureAwait(false);
                 Assert.AreEqual(expectedSha, PayloadChecksum.ComputeSha256(reopenedBytes));
@@ -1822,6 +1804,7 @@ public sealed class CenteredPipelineQualificationTests
 
                 await singlePublisher.DrainCameraAsync(stream.Camera, stream, CancellationToken.None, token)
                     .ConfigureAwait(false);
+                await SiloInfrastructureFixture.SettleViewChangesAsync(provider, token).ConfigureAwait(false);
                 var single = (await views.ReadArchiveAsync(stream, descriptor.Capture.CaptureId, token)
                     .ConfigureAwait(false)).Single(item => item.Base.Definition.Kind == CenteredViewKind.Single);
                 var decoded = await DecodePublishedPreviewAsync(reader, single, token).ConfigureAwait(false);
@@ -1952,6 +1935,7 @@ public sealed class CenteredPipelineQualificationTests
                 var descriptor = receipt.Manifest.Descriptor;
                 Assert.AreEqual(expectedSha, descriptor.Artifact.ChecksumSha256);
 
+                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
                 var reopenedBytes = await ReadReopenedArtifactBytesAsync(artifactService, descriptor.Artifact.ArtifactId, bytes.Length, token)
                     .ConfigureAwait(false);
                 Assert.AreEqual(expectedSha, PayloadChecksum.ComputeSha256(reopenedBytes));
@@ -1984,6 +1968,7 @@ public sealed class CenteredPipelineQualificationTests
                 await coordinator.CloseReadyAsync(token).ConfigureAwait(false);
                 await registration.RegisterPendingAsync(token).ConfigureAwait(false);
                 await windowPublisher.PublishReadyAsync(token).ConfigureAwait(false);
+                await SiloInfrastructureFixture.SettleViewChangesAsync(provider, token).ConfigureAwait(false);
 
                 var single = (await views.ReadArchiveAsync(stream, descriptor.Capture.CaptureId, token)
                     .ConfigureAwait(false)).Single(item => item.Base.Definition.Kind == CenteredViewKind.Single);
@@ -2145,7 +2130,6 @@ public sealed class CenteredPipelineQualificationTests
         Assert.AreEqual(
             expectedExposure.TotalSeconds,
             exposureSeconds,
-            1e-9,
             $"Manifest entry '{artifact}' must declare exposureSeconds={expectedExposure.TotalSeconds:0.###}, got {exposureSeconds}.");
         return TimeSpan.FromSeconds(exposureSeconds);
     }

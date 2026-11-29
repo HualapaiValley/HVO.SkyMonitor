@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
-using HVO.SkyMonitor.Storage.FileSystem;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Win32.SafeHandles;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.TimeSync;
@@ -25,10 +25,9 @@ internal sealed class LinuxGpsSerialDevice : IGpsSerialDevice
         if (!Supported) throw new PlatformNotSupportedException();
         if (settings.Validate() is not null || !settings.Enabled)
             throw new ArgumentException("Invalid serial receiver settings.", nameof(settings));
-        const int nonBlocking = 0x800;
         const int noControllingTerminal = 0x100;
         _handle = Open(settings.Device, LinuxOpenFlags.ReadOnly | LinuxOpenFlags.CloseOnExec |
-            LinuxOpenFlags.NoFollow | nonBlocking | noControllingTerminal);
+            LinuxOpenFlags.NoFollow | LinuxOpenFlags.NonBlock | noControllingTerminal);
         try
         {
             if (_handle.IsInvalid || Ioctl(_handle, 0x5401, _original) < 0) throw new IOException("Serial device unavailable.");

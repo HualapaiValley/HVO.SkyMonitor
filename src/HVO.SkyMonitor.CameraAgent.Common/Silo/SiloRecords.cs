@@ -39,7 +39,8 @@ internal sealed record SiloManifestMember(
     string? ContentIdentitySha256 = null,
     string? OutputIdentitySha256 = null,
     string? Producer = null,
-    string? RecipeIdentitySha256 = null);
+    string? RecipeIdentitySha256 = null,
+    string? Variant = null);
 
 /// <summary>An exact dependency on an artifact revision, for reopen (R) or recompute (C) (#1965 6.1).</summary>
 internal sealed record SiloManifestDependency(
@@ -55,7 +56,13 @@ internal sealed record SiloManifestProvenance(
     string? GraphIdentitySha256 = null,
     string? RigRevision = null,
     string? SiteRevision = null,
-    JsonElement? ImportSource = null);
+    JsonElement? ImportSource = null,
+    SiloCaptureCondition? CaptureCondition = null,
+    string? RetentionCaptureId = null,
+    IReadOnlyList<SiloMemberComputeInputs>? ComputeInputs = null);
+
+/// <summary>Which exact group dependency bindings belong to an individual output's compute closure.</summary>
+internal sealed record SiloMemberComputeInputs(string ArtifactId, string ArtifactRevision, IReadOnlyList<string> SourceArtifactIds);
 
 /// <summary>
 /// A centered view revision. The base and revision documents are kept verbatim as their producer serialized them, so
@@ -97,12 +104,13 @@ internal sealed record SiloMemberFacts(
     string? ContentIdentitySha256,
     string? OutputIdentitySha256,
     string? Producer,
-    string? RecipeIdentitySha256)
+    string? RecipeIdentitySha256,
+    string? Variant = null)
 {
     public string Sha256() => SiloHash.Sha256(SiloJson.Serialize(this));
 
     public static SiloMemberFacts Of(SiloManifestMember member) => new(member.Role, member.RetentionClass, member.MediaType,
-        member.ContentIdentitySha256, member.OutputIdentitySha256, member.Producer, member.RecipeIdentitySha256);
+        member.ContentIdentitySha256, member.OutputIdentitySha256, member.Producer, member.RecipeIdentitySha256, member.Variant);
 }
 
 internal sealed record SiloCaptureSequence(string AgentId, long CaptureSequence);
@@ -153,12 +161,14 @@ internal sealed record SiloCheckpointEntry(long Generation, long Sequence, int I
 [JsonDerivedType(typeof(SiloPublishRecord), SiloRecordTypes.Publish)]
 [JsonDerivedType(typeof(SiloLiveIssueRecord), SiloRecordTypes.LiveIssue)]
 [JsonDerivedType(typeof(SiloCopyRecord), SiloRecordTypes.Copy)]
+[JsonDerivedType(typeof(SiloArchiveReceiptRecord), SiloRecordTypes.ArchiveReceipt)]
 [JsonDerivedType(typeof(SiloReserveSurvivorRecord), SiloRecordTypes.ReserveSurvivor)]
 [JsonDerivedType(typeof(SiloReleaseSurvivorRecord), SiloRecordTypes.ReleaseSurvivor)]
 [JsonDerivedType(typeof(SiloRemapRecord), SiloRecordTypes.Remap)]
 [JsonDerivedType(typeof(SiloPinRecord), SiloRecordTypes.Pin)]
 [JsonDerivedType(typeof(SiloPolicyRecord), SiloRecordTypes.Policy)]
 [JsonDerivedType(typeof(SiloExpiryIntentRecord), SiloRecordTypes.ExpiryIntent)]
+[JsonDerivedType(typeof(SiloExpiryAttemptRecord), SiloRecordTypes.ExpiryAttempt)]
 [JsonDerivedType(typeof(SiloExpiryDispositionRecord), SiloRecordTypes.ExpiryDisposition)]
 [JsonDerivedType(typeof(SiloAvailabilityRecord), SiloRecordTypes.Availability)]
 [JsonDerivedType(typeof(SiloAnchorRecord), SiloRecordTypes.Anchor)]
@@ -170,20 +180,22 @@ internal static class SiloRecordTypes
     public const string Publish = "publish";
     public const string LiveIssue = "live-issue";
     public const string Copy = "copy";
+    public const string ArchiveReceipt = "archive-receipt";
     public const string ReserveSurvivor = "reserve-survivor";
     public const string ReleaseSurvivor = "release-survivor";
     public const string Remap = "remap";
     public const string Pin = "pin";
     public const string Policy = "policy";
     public const string ExpiryIntent = "expiry-intent";
+    public const string ExpiryAttempt = "expiry-attempt";
     public const string ExpiryDisposition = "expiry-disposition";
     public const string Availability = "availability";
     public const string Anchor = "anchor";
 
     public static readonly IReadOnlySet<string> All = new HashSet<string>(StringComparer.Ordinal)
     {
-        GenerationOpen, Publish, LiveIssue, Copy, ReserveSurvivor, ReleaseSurvivor, Remap, Pin, Policy,
-        ExpiryIntent, ExpiryDisposition, Availability, Anchor
+        GenerationOpen, Publish, LiveIssue, Copy, ArchiveReceipt, ReserveSurvivor, ReleaseSurvivor, Remap, Pin, Policy,
+        ExpiryIntent, ExpiryAttempt, ExpiryDisposition, Availability, Anchor
     };
 }
 
@@ -244,7 +256,30 @@ internal sealed record SiloCopyRecord(
     string Custody,
     DateTimeOffset VerifiedUtc,
     string Method,
-    string? Endpoint = null) : SiloJournalRecord;
+    string? Endpoint = null,
+    string? RetentionPolicy = null,
+    SiloArchiveRetention? ArchiveRetention = null) : SiloJournalRecord;
+
+internal sealed record SiloArchiveRetention(bool LegalHold, string? Mode = null, DateTimeOffset? RetainUntilUtc = null);
+
+/// <summary>Completes one archive verification. The exact copies are the other records in this same segment.</summary>
+internal sealed record SiloArchiveReceiptRecord(
+    string ArchiveStoreId,
+    string ArchiveBucket,
+    string GroupId,
+    string RevisionId,
+    SiloJournalPosition Publication,
+    int PublicationIndex,
+    string PublicationVersionId,
+    string PublicationSha256,
+    DateTimeOffset VerifiedUtc,
+    IReadOnlyList<SiloArchiveMemberAvailability>? UnverifiedMembers = null,
+    string? ManifestState = null) : SiloJournalRecord;
+
+internal sealed record SiloArchiveMemberAvailability(string ArtifactId, string ArtifactRevision, string State)
+{
+    internal SiloRoleKey Role => new(SiloIdentityKind.Member, ArtifactId, ArtifactRevision);
+}
 
 internal sealed record SiloReserveSurvivorRecord(
     string ReservationId,
@@ -291,6 +326,10 @@ internal sealed record SiloExpiryTarget(
     string Custody,
     string? AllocationId = null,
     long? AllocatedBytes = null);
+
+/// <summary>Orders one physical request, including requests against unpublished orphan versions.</summary>
+internal sealed record SiloExpiryAttemptRecord(string AttemptId, SiloExactLocator Locator, string Phase,
+    IReadOnlyList<string> IntentIds, SiloExpiryOutcome? Outcome = null) : SiloJournalRecord;
 
 internal sealed record SiloExpiryDispositionRecord(
     string IntentId,

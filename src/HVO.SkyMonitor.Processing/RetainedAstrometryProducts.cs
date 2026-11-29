@@ -9,7 +9,7 @@ public sealed record AstrometryCatalogSnapshotV1(CatalogMetadata Metadata, IRead
     AstrometricCatalogProvenance Package, bool Complete, double CompletenessMagnitudeLimit,
     string CoordinateModel = AstrometricConventions.CoordinateModel);
 
-/// <summary>Shared edge/central reconstruction of the same frozen request. No scheduling or persistence ownership.</summary>
+/// <summary>Shared reconstruction of the same frozen request. No scheduling or persistence ownership.</summary>
 public static class RetainedAstrometryProducts
 {
     public const string ContextRecipe = "retained-astrometry-context";
@@ -132,5 +132,20 @@ public static class RetainedAstrometryProducts
                 solution.ContentIdentitySha256, solution.Recipe.IdentitySha256, solution.Algorithms, cancellationToken))
             throw new ArgumentException("Retained astrometry differs from its frozen evidence.");
         return MeasuredAstrometryJson.Parse(solution.Payload);
+    }
+
+    /// <summary>Converts verified retained associations into native-session input without remeasuring pixels.</summary>
+    public static OpticalCalibrationFrame CreateOpticalCalibrationFrame(MeasuredAstrometryContextV1 context,
+        FrameLayoutDescriptor layout, MeasuredStellarAssociationsV1 measured)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(measured);
+        if (layout.Readout is not { } readout ||
+            !MeasuredAstrometryJson.Same(context.ReadoutIdentitySha256, MeasuredAstrometryJson.ComputeReadoutIdentity(layout)) ||
+            !MeasuredAstrometryJson.Same(context.MeasuredIdentitySha256, measured.AssociationIdentitySha256))
+            throw new ArgumentException("Optical calibration requires the capture's exact associations and documented readout geometry.");
+        return new(context.Frame, readout, context.ReadoutIdentitySha256,
+            Array.AsReadOnly(MeasuredAstrometryRecipe.Detections(MeasuredAstrometryRecipe.Qualified(measured, scientific: true))));
     }
 }

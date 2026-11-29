@@ -387,6 +387,9 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     internal static string PreviewUrl(Guid artifactId) =>
         FormattableString.Invariant($"/api/v1/operations/artifacts/{artifactId:D}/preview");
 
+    private bool HasHistoryFilters => HasAdvancedFilters || SearchIsActive ||
+        From is not null || To is not null || Outcome is not null || Product is not null || Cursor is not null;
+
     private bool HasAdvancedFilters =>
         !string.IsNullOrWhiteSpace(Origin) ||
         !string.IsNullOrWhiteSpace(Role) ||

@@ -40,7 +40,8 @@ internal sealed record SiloIndexedPublication(
     string? CameraId,
     string? StreamId,
     long? RevisionOrder,
-    SiloCaptureSequence? Capture);
+    SiloCaptureSequence? Capture,
+    bool ReachedP4);
 
 /// <summary>Each base keeps three independent pointers (#1965 6.3); the default reopen target is the last live, else the first.</summary>
 internal sealed record SiloRevisionPointers(string GroupId, string? FirstRevisionId, string? LatestRevisionId, string? LastLiveRevisionId)
@@ -53,7 +54,8 @@ internal sealed record SiloLiveInterval(
     long? EndedOrder, DateTimeOffset? EndedUtc);
 
 internal sealed record SiloLocatorStatus(
-    SiloExactLocator Locator, string Source, bool Eligible, string? IneligibleReason, string CopyState, string? ProbeStatus, string? ProbeDetail);
+    SiloExactLocator Locator, string Source, bool Eligible, string? IneligibleReason, string CopyState, string? ProbeStatus,
+    string? ProbeDetail, string? Retrieval);
 
 internal sealed record SiloRoleStatus(
     SiloRoleKey Role, string Sha256, long Length, string Disposition, string? Journaled, SiloExactLocator? AvailableAt,
@@ -67,7 +69,7 @@ internal sealed partial class SiloCatalogIndex
 {
     private const string PublicationColumns = """
         group_kind, group_id, revision_id, previous_revision_id, generation, sequence, record_index, state, manifest_status, outcome,
-        outcome_detail, from_utc_ticks, to_utc_ticks, camera_id, stream_id, revision_order, agent_id, capture_sequence
+        outcome_detail, from_utc_ticks, to_utc_ticks, camera_id, stream_id, revision_order, agent_id, capture_sequence, requires_members
         """;
 
     private static SiloIndexedPublication ReadPublication(SqliteDataReader reader) => new(
@@ -76,7 +78,7 @@ internal sealed partial class SiloCatalogIndex
         NullableString(reader, 9), NullableString(reader, 10),
         NullableLong(reader, 11) is { } from ? FromTicks(from) : null, NullableLong(reader, 12) is { } to ? FromTicks(to) : null,
         NullableString(reader, 13), NullableString(reader, 14), NullableLong(reader, 15),
-        NullableString(reader, 16) is { } agent ? new SiloCaptureSequence(agent, reader.GetInt64(17)) : null);
+        NullableString(reader, 16) is { } agent ? new SiloCaptureSequence(agent, reader.GetInt64(17)) : null, !reader.GetBoolean(18));
 
     public async ValueTask<SiloAuthorityReport> ReadAuthorityAsync(CancellationToken cancellationToken)
     {
@@ -133,6 +135,32 @@ internal sealed partial class SiloCatalogIndex
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadPublication(reader) : null;
     }
 
+    internal async ValueTask<bool> HasVisibleViewManifestAsync(string groupId, string revisionId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await ScalarLongAsync(connection, null, """
+            SELECT EXISTS (
+                SELECT 1 FROM publications p JOIN roles r ON r.kind = 'manifest' AND r.id = p.group_id AND r.revision = p.revision_id
+                WHERE p.group_id = $group AND p.revision_id = $revision AND p.state = 'visible'
+                    AND COALESCE(r.journaled, '') <> 'policy-expired');
+            """, cancellationToken, ("$group", groupId), ("$revision", revisionId)).ConfigureAwait(false) != 0;
+    }
+
+    internal async ValueTask<IReadOnlySet<string>> ReadVisibleViewRevisionsAsync(string groupId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT p.revision_id FROM publications p
+            JOIN roles r ON r.kind = 'manifest' AND r.id = p.group_id AND r.revision = p.revision_id
+            WHERE p.group_id = $group AND p.state = 'visible' AND COALESCE(r.journaled, '') <> 'policy-expired';
+            """, ("$group", groupId));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var revisions = new HashSet<string>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            revisions.Add(reader.GetString(0));
+        return revisions;
+    }
+
     /// <summary>Every committed revision of a group in publish order, original revisions included.</summary>
     public async ValueTask<IReadOnlyList<SiloIndexedPublication>> ReadRevisionsAsync(string groupId, CancellationToken cancellationToken)
     {
@@ -186,8 +214,17 @@ internal sealed partial class SiloCatalogIndex
 
     public async ValueTask<SiloLiveInterval?> ReadCurrentLiveAsync(string cameraId, CancellationToken cancellationToken)
     {
-        var history = await ReadLiveHistoryAsync(cameraId, cancellationToken).ConfigureAwait(false);
-        return history.LastOrDefault(static interval => interval.EndedOrder is null);
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT camera_id, stream_id, group_id, revision_id, change_order, started_utc_ticks
+            FROM live_intervals WHERE camera_id = $camera AND ended_change_order IS NULL
+            ORDER BY generation DESC, sequence DESC, record_index DESC LIMIT 1;
+            """, ("$camera", cameraId));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt64(4),
+                FromTicks(reader.GetInt64(5)), null, null)
+            : null;
     }
 
     public async ValueTask<IReadOnlyList<SiloLiveInterval>> ReadLiveHistoryAsync(string cameraId, CancellationToken cancellationToken)
@@ -205,6 +242,57 @@ internal sealed partial class SiloCatalogIndex
                 FromTicks(reader.GetInt64(5)), NullableLong(reader, 6), NullableLong(reader, 7) is { } ended ? FromTicks(ended) : null));
         }
         return result;
+    }
+
+    internal async ValueTask<IReadOnlyList<SiloLiveInterval>> ReadVisibleLiveIntervalsAsync(string baseId, long afterOrder,
+        int limit, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT i.camera_id, i.stream_id, i.group_id, i.revision_id, i.change_order, i.started_utc_ticks,
+                   i.ended_change_order, i.ended_utc_ticks
+            FROM live_intervals i JOIN publications p ON p.group_id = i.group_id AND p.revision_id = i.revision_id
+            WHERE i.group_id = $base AND i.change_order > $after AND p.state = 'visible'
+            ORDER BY i.change_order LIMIT $limit;
+            """, ("$base", baseId), ("$after", afterOrder), ("$limit", limit));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var result = new List<SiloLiveInterval>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            result.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt64(4),
+                FromTicks(reader.GetInt64(5)), NullableLong(reader, 6), NullableLong(reader, 7) is { } ended ? FromTicks(ended) : null));
+        }
+        return result;
+    }
+
+    internal async ValueTask<bool> HasLiveIssueAsync(string groupId, long order, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT EXISTS (SELECT 1 FROM live_intervals WHERE group_id = $group AND change_order = $order);
+            """, ("$group", groupId), ("$order", order));
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
+    }
+
+    internal async ValueTask<bool> HasVisibleViewAsync(string groupId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT EXISTS (SELECT 1 FROM publications WHERE group_id = $group AND state = 'visible');
+            """, ("$group", groupId));
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
+    }
+
+    internal async ValueTask<string?> ReadLastVisibleLiveRevisionAsync(string groupId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await ScalarStringAsync(connection, null, """
+            SELECT i.revision_id FROM live_intervals i
+            JOIN publications p ON p.group_id = i.group_id AND p.revision_id = i.revision_id
+            JOIN roles r ON r.kind = 'manifest' AND r.id = p.group_id AND r.revision = p.revision_id
+            WHERE i.group_id = $group AND p.state = 'visible' AND COALESCE(r.journaled, '') <> 'policy-expired'
+            ORDER BY i.change_order DESC LIMIT 1;
+            """, cancellationToken, ("$group", groupId)).ConfigureAwait(false);
     }
 
     /// <summary>Layer bindings of a view revision, exactly as published, in every layer state.</summary>
@@ -227,14 +315,32 @@ internal sealed partial class SiloCatalogIndex
         return result;
     }
 
+    internal async ValueTask<byte[]?> ReadProjectedManifestAsync(SiloPublicationRef publication, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        var json = await ScalarStringAsync(connection, null, """
+            SELECT manifest_json FROM publications WHERE generation = $generation AND sequence = $sequence
+                AND record_index = $index AND group_id = $group AND revision_id = $revision;
+            """, cancellationToken, ("$generation", publication.Position.Generation), ("$sequence", publication.Position.Sequence),
+            ("$index", publication.Index), ("$group", publication.GroupId), ("$revision", publication.RevisionId)).ConfigureAwait(false);
+        return json is null ? null : System.Text.Encoding.UTF8.GetBytes(json);
+    }
+
     public async ValueTask<SiloRoleStatus?> ReadRoleAsync(SiloRoleKey role, CancellationToken cancellationToken)
     {
         using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginReadSnapshot(connection);
+        return await ReadRoleAsync(connection, transaction, role, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<SiloRoleStatus?> ReadRoleAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SiloRoleKey role, CancellationToken cancellationToken)
+    {
         string sha, disposition;
         string? journaled;
         long length;
         SiloExactLocator? available;
-        using (var command = CreateCommand(connection, null, """
+        using (var command = CreateCommand(connection, transaction, """
             SELECT sha256, length, disposition, journaled, available_store, available_bucket, available_key, available_version
             FROM roles WHERE kind = $kind AND id = $id AND revision = $revision;
             """, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)))
@@ -250,8 +356,8 @@ internal sealed partial class SiloCatalogIndex
                 : null;
         }
         var locators = new List<SiloLocatorStatus>();
-        using (var command = CreateCommand(connection, null, """
-            SELECT store_id, bucket, key, version_id, source, eligible, ineligible_reason, copy_state, probe_status, probe_detail
+        using (var command = CreateCommand(connection, transaction, """
+            SELECT store_id, bucket, key, version_id, source, eligible, ineligible_reason, copy_state, probe_status, probe_detail, retrieval
             FROM locators WHERE kind = $kind AND id = $id AND revision = $revision
             ORDER BY generation, sequence, record_index, store_id, key, version_id;
             """, ("$kind", KindName(role.Kind)), ("$id", role.Id), ("$revision", role.Revision)))
@@ -261,10 +367,121 @@ internal sealed partial class SiloCatalogIndex
             {
                 locators.Add(new(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)),
                     reader.GetString(4), reader.GetInt64(5) == 1, NullableString(reader, 6), reader.GetString(7),
-                    NullableString(reader, 8), NullableString(reader, 9)));
+                    NullableString(reader, 8), NullableString(reader, 9), NullableString(reader, 10)));
             }
         }
         return new(role, sha, length, disposition, journaled, available, locators);
+    }
+
+    internal async ValueTask<bool> IsArtifactRetainedAsync(string artifactId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            WITH payloads AS (
+                SELECT disposition FROM roles WHERE kind = 'member' AND id = $id AND revision NOT IN ($raw, $product)
+            )
+            SELECT NOT EXISTS (SELECT 1 FROM payloads)
+                OR EXISTS (SELECT 1 FROM payloads WHERE disposition <> 'policy-expired');
+            """, ("$id", artifactId), ("$raw", SiloArtifactStorage.RawEvidenceRevision),
+            ("$product", SiloArtifactStorage.ProductEvidenceRevision));
+        // No indexed role can mean the catalog has not caught up yet. Require explicit expiry to release a hold.
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
+    }
+
+    internal async ValueTask<SiloAvailabilityState?> ReadRetainedEvidenceFailureAsync(
+        string artifactIdsJson, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        var disposition = await ScalarLongAsync(connection, null, """
+            SELECT COALESCE(MAX(CASE
+                WHEN r.journaled = 'conflict' OR (
+                    EXISTS (SELECT 1 FROM locators l WHERE (l.kind, l.id, l.revision) = (r.kind, r.id, r.revision)
+                        AND l.eligible = 1 AND l.copy_state = 'quarantined') AND
+                    NOT EXISTS (SELECT 1 FROM locators l WHERE (l.kind, l.id, l.revision) = (r.kind, r.id, r.revision)
+                        AND l.eligible = 1 AND l.copy_state = 'active')) THEN 3
+                WHEN r.journaled = 'policy-expired' THEN 2
+                WHEN r.disposition = 'missing' THEN 1
+                ELSE 0 END), 0)
+            FROM roles r WHERE r.kind = 'member' AND r.id IN (SELECT value FROM json_each($artifacts));
+            """, cancellationToken, ("$artifacts", artifactIdsJson)).ConfigureAwait(false);
+        return disposition switch
+        {
+            3 => SiloAvailabilityState.Quarantined,
+            2 => SiloAvailabilityState.PolicyExpired,
+            1 => SiloAvailabilityState.Missing,
+            _ => null
+        };
+    }
+
+    internal async ValueTask<IReadOnlySet<Guid>> ReadPolicyExpiredArtifactsAsync(
+        IReadOnlyList<Guid> artifactIds, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT r.id FROM json_each($artifacts) a JOIN roles r ON r.kind = 'member' AND r.id = a.value
+            WHERE r.revision NOT IN ($raw, $product)
+            GROUP BY r.id HAVING MIN(COALESCE(r.journaled = 'policy-expired', 0)) = 1;
+            """, ("$artifacts", System.Text.Json.JsonSerializer.Serialize(artifactIds)),
+            ("$raw", SiloArtifactStorage.RawEvidenceRevision), ("$product", SiloArtifactStorage.ProductEvidenceRevision));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var expired = new HashSet<Guid>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            expired.Add(Guid.ParseExact(reader.GetString(0), "D"));
+        return expired;
+    }
+
+    internal async ValueTask<SiloJournalPosition?> ReadRoleExpiryAsync(SiloObjectIdentity identity, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT j.generation, j.sequence
+            FROM roles r JOIN journal_records j
+                ON (j.generation, j.sequence, j.record_index) > (r.generation, r.sequence, r.record_index)
+            WHERE r.kind = $kind AND r.id = $id AND r.revision = $revision AND r.sha256 = $sha AND r.length = $length
+                AND r.journaled = 'policy-expired' AND r.disposition = 'policy-expired'
+                AND j.record_type = 'availability' AND j.rejection IS NULL
+                AND json_extract(j.record_json, '$.scope') = 'role' AND json_extract(j.record_json, '$.state') = 'policy-expired'
+                AND json_extract(j.record_json, '$.identity.kind') = r.kind
+                AND json_extract(j.record_json, '$.identity.id') = r.id
+                AND json_extract(j.record_json, '$.identity.revision') = r.revision
+            ORDER BY j.generation DESC, j.sequence DESC, j.record_index DESC LIMIT 1;
+            """, ("$kind", KindName(identity.Kind)), ("$id", identity.Id), ("$revision", identity.Revision),
+            ("$sha", identity.Sha256), ("$length", identity.Length));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(reader.GetInt64(0), reader.GetInt64(1)) : null;
+    }
+
+    internal async ValueTask<bool> HasVisibleMemberAsync(string artifactId, string revision, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT EXISTS (
+                SELECT 1 FROM publication_members m JOIN publications p ON p.group_id = m.group_id AND p.revision_id = m.revision_id
+                JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
+                WHERE m.artifact_id = $artifact AND m.artifact_revision = $revision AND p.state = 'visible'
+                    AND COALESCE(r.journaled, '') <> 'policy-expired');
+            """, ("$artifact", artifactId), ("$revision", revision));
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
+    }
+
+    internal async ValueTask<bool> HasReadableLocalMembersAsync(string artifactId, string revision, string? evidenceRevision,
+        SiloExactLocator? fenced, CancellationToken cancellationToken)
+    {
+        var localFence = fenced?.StoreId == Binding.StoreId && fenced.Bucket == Binding.Bucket ? fenced : null;
+        using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return await ScalarLongAsync(connection, null, """
+            SELECT COUNT(DISTINCT m.artifact_revision) = CASE WHEN $evidence IS NULL THEN 1 ELSE 2 END
+            FROM publication_members m JOIN publications p ON p.group_id = m.group_id AND p.revision_id = m.revision_id
+            JOIN roles r ON r.kind = 'member' AND r.id = m.artifact_id AND r.revision = m.artifact_revision
+            JOIN locators l ON (l.kind, l.id, l.revision) = (r.kind, r.id, r.revision)
+            WHERE m.artifact_id = $artifact AND m.artifact_revision IN ($revision, $evidence) AND p.state = 'visible'
+                AND COALESCE(r.journaled, '') <> 'policy-expired'
+                AND l.store_id = $local AND l.bucket = $bucket AND l.eligible = 1 AND l.copy_state = 'active'
+                AND ($key IS NULL OR (l.key, l.version_id) <> ($key, $version));
+            """, cancellationToken, ("$artifact", artifactId), ("$revision", revision), ("$evidence", evidenceRevision),
+            ("$local", Binding.StoreId), ("$bucket", Binding.Bucket), ("$key", localFence?.Key), ("$version", localFence?.VersionId))
+            .ConfigureAwait(false) != 0;
     }
 
     /// <summary>Whether an artifact revision is already published with another length, digest or set of facts.</summary>

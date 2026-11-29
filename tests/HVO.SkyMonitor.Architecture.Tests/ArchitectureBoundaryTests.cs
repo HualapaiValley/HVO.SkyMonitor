@@ -18,7 +18,6 @@ public sealed partial class ArchitectureBoundaryTests
     private const string AgentCore = "HVO.SkyMonitor.AgentCore";
     private const string Astronomy = "HVO.SkyMonitor.Astronomy";
     private const string Imaging = "HVO.SkyMonitor.Imaging";
-    private const string FleetContracts = "HVO.SkyMonitor.Fleet.Contracts";
     private const string Processing = "HVO.SkyMonitor.Processing";
     private const string VideoFFmpeg = "HVO.SkyMonitor.Video.FFmpeg";
     private const string Catalog = "HVO.SkyMonitor.Catalog.Sqlite";
@@ -31,8 +30,6 @@ public sealed partial class ArchitectureBoundaryTests
     // hvo-sky (#1317), CameraAgent's runtime client: a separate executable that reaches CameraAgent only over its HTTP
     // operations API, so it references no host project; its terminal interface, 'hvo-sky ui', draws with TerminalUi.
     private const string CameraAgentCli = "HVO.SkyMonitor.CameraAgent.Cli";
-    private const string ProcessingRunnerContracts = "HVO.SkyMonitor.ProcessingRunner.Contracts";
-    private const string ProcessingRunner = "HVO.SkyMonitor.ProcessingRunner";
     private const string CameraAgent = "HVO.SkyMonitor.CameraAgent";
     private const string DeploymentContracts = "HVO.SkyMonitor.Deployment.Contracts";
     private const string DeploymentCli = "HVO.SkyMonitor.Deployment.Cli";
@@ -43,14 +40,15 @@ public sealed partial class ArchitectureBoundaryTests
 
     // Host-neutral filesystem primitives (#592): mechanisms only, references nothing, consumed
     // by CameraAgent.Common and Video.FFmpeg. Its
-    // dependency rule is asserted by StorageFileSystemBoundaryIsNarrowWhenPresent.
-    private const string StorageFileSystem = "HVO.SkyMonitor.Storage.FileSystem";
+    // dependency rule is asserted by LocalFilesBoundaryIsNarrowWhenPresent.
+    private const string LocalFiles = "HVO.SkyMonitor.LocalFiles";
     private const string TestSupport = "HVO.SkyMonitor.TestSupport";
-    private const string FixtureCatalogSha256 = "F80689217769A6B13C1B9BFB9711485D3CB1AD8DE009D3D6B0F0B0A4F1FA9840";
+    private const int FixtureCatalogLength = 20_480;
+    private const string FixtureCatalogSha256 = "7912C279A5C6FD3FC26FCEB35987B6CAA72425232E65DB991F28D657BA70B682";
 
     private static readonly string[] ProjectSearchDirectories = ["src", "tests", "scripts", "tools"];
 
-    private static readonly IReadOnlySet<string> HostProjects = Set(CameraAgent, CameraAgentReplayRunner, ProcessingRunner);
+    private static readonly IReadOnlySet<string> HostProjects = Set(CameraAgent, CameraAgentReplayRunner);
 
     private static readonly string[] SupportedConfigurations = ["Debug", "Release"];
 
@@ -72,19 +70,16 @@ public sealed partial class ArchitectureBoundaryTests
             [AgentCore] = Set(),
             [Astronomy] = Set(AgentCore),
             [Imaging] = Set(AgentCore, Astronomy),
-            [FleetContracts] = Set(),
             [Processing] = Set(AgentCore, Astronomy, Imaging),
-            [VideoFFmpeg] = Set(Processing, StorageFileSystem),
+            [VideoFFmpeg] = Set(Processing, LocalFiles),
             [Catalog] = Set(Astronomy),
             [Common] = Set(),
-            [StorageFileSystem] = Set(),
-            [CameraAgentCommon] = Set(DeploymentContracts, AgentCore, Astronomy, Imaging, Processing, VideoFFmpeg, FleetContracts, CameraAgentReplay, StorageFileSystem),
+            [LocalFiles] = Set(),
+            [CameraAgentCommon] = Set(DeploymentContracts, AgentCore, Astronomy, Imaging, Processing, VideoFFmpeg, CameraAgentReplay, LocalFiles),
             [CameraAgentZwo] = Set(AgentCore),
             [CameraAgentReplay] = Set(AgentCore, Processing),
             [CameraAgentReplayRunner] = Set(Processing, CameraAgentReplay),
             [CameraAgentCli] = Set(TerminalUi),
-            [ProcessingRunnerContracts] = Set(AgentCore, Processing),
-            [ProcessingRunner] = Set(AgentCore, Processing, ProcessingRunnerContracts),
             [CameraAgent] = Set(CameraAgentCommon, CameraAgentZwo, Catalog, Common),
             [DeploymentContracts] = Set(),
             [TerminalUi] = Set(),
@@ -102,11 +97,8 @@ public sealed partial class ArchitectureBoundaryTests
         "HVO.SkyMonitor.Common.Tests",
         "HVO.SkyMonitor.Deployment.Cli.Tests",
         "HVO.SkyMonitor.Deployment.Distribution.Tests",
-        "HVO.SkyMonitor.Fleet.Contracts.Tests",
         "HVO.SkyMonitor.Imaging.Tests",
         "HVO.SkyMonitor.Processing.Tests",
-        "HVO.SkyMonitor.ProcessingRunner.Tests",
-        "HVO.SkyMonitor.Storage.FileSystem.Tests",
         "HVO.SkyMonitor.TestSupport.Tests");
 
     private static readonly IReadOnlySet<string> CameraAgentTestProjects = Set(
@@ -382,24 +374,40 @@ public sealed partial class ArchitectureBoundaryTests
 
     [TestMethod]
     [TestCategory("Unit")]
-    public void StorageFileSystemBoundaryIsNarrowWhenPresent()
+    public void CameraAgentCannotReintroduceFilesystemCaptureStorage()
+    {
+        const string retiredProject = "HVO.SkyMonitor.Storage.FileSystem";
+        var graph = snapshot.Graph;
+        Assert.IsFalse(graph.Projects.Keys.Any(name => name == retiredProject || name == retiredProject + ".Tests"));
+        Assert.IsFalse(graph.Projects.Values.Any(project => project.References.Contains(retiredProject)));
+        var retiredTypes = new System.Text.RegularExpressions.Regex(
+            @"\b(class|interface)\s+(FileSystemFrameStorageService|IFrameStorageService|LocalArchiveReader|RetentionBackgroundService|ArtifactOutboxDrainService|DerivedProductReconciliationService)\b");
+        var retiredReads = new System.Text.RegularExpressions.Regex(@"\bStoredFrame\.(?:AbsolutePath|RelativePath)\b");
+        var violations = snapshot.CSharpFiles.Where(file => retiredTypes.IsMatch(file.Text) || retiredReads.IsMatch(file.Text))
+            .Select(file => file.RelativePath).ToArray();
+        Assert.IsEmpty(violations, string.Join(Environment.NewLine, violations));
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public void LocalFilesBoundaryIsNarrowWhenPresent()
     {
         // The filesystem primitives have no project dependencies. CameraAgent.Common and Video.FFmpeg
         // are the only production consumers.
         var repository = snapshot.Graph;
-        if (!repository.Projects.TryGetValue(StorageFileSystem, out var project))
+        if (!repository.Projects.TryGetValue(LocalFiles, out var project))
         {
-            Assert.IsFalse(AllowedProductionReferences.ContainsKey(StorageFileSystem),
-                $"{StorageFileSystem} is documented in the graph before it exists.");
+            Assert.IsFalse(AllowedProductionReferences.ContainsKey(LocalFiles),
+                $"{LocalFiles} is documented in the graph before it exists.");
             return;
         }
 
         Assert.AreEqual(ProjectKind.Production, project.Kind);
-        Assert.IsTrue(AllowedProductionReferences.TryGetValue(StorageFileSystem, out var allowed)
+        Assert.IsTrue(AllowedProductionReferences.TryGetValue(LocalFiles, out var allowed)
             && allowed.Count == 0,
-            $"{StorageFileSystem} must be documented with an empty reference set.");
+            $"{LocalFiles} must be documented with an empty reference set.");
         Assert.IsEmpty(project.References,
-            $"{StorageFileSystem} must reference no project: {string.Join(", ", project.References)}");
+            $"{LocalFiles} must reference no project: {string.Join(", ", project.References)}");
 
         var forbiddenPackages = project.PackageReferences
             .Where(package => package.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal)
@@ -411,16 +419,16 @@ public sealed partial class ArchitectureBoundaryTests
                 || package.StartsWith("SkiaSharp", StringComparison.Ordinal))
             .ToArray();
         Assert.IsEmpty(forbiddenPackages,
-            $"{StorageFileSystem} must not take host, persistence, or provider packages: {string.Join(", ", forbiddenPackages)}");
+            $"{LocalFiles} must not take host, persistence, or provider packages: {string.Join(", ", forbiddenPackages)}");
 
         var consumers = repository.Projects.Values
-            .Where(candidate => candidate.Kind == ProjectKind.Production && candidate.References.Contains(StorageFileSystem))
+            .Where(candidate => candidate.Kind == ProjectKind.Production && candidate.References.Contains(LocalFiles))
             .Select(candidate => candidate.Name)
             .Order(StringComparer.Ordinal)
             .ToArray();
         var permittedConsumers = new[] { CameraAgentCommon, VideoFFmpeg };
         Assert.IsEmpty(consumers.Except(permittedConsumers, StringComparer.Ordinal).ToArray(),
-            $"Only {string.Join(" and ", permittedConsumers)} may reference {StorageFileSystem}: {string.Join(", ", consumers)}");
+            $"Only {string.Join(" and ", permittedConsumers)} may reference {LocalFiles}: {string.Join(", ", consumers)}");
     }
 
     [TestMethod]
@@ -466,13 +474,13 @@ public sealed partial class ArchitectureBoundaryTests
         // RuntimeInformation.ProcessArchitecture, either through a per-architecture table it declares itself or by
         // delegating to LinuxOpenFlags, and no importer outside the three declared tables may spell the values on a
         // line that talks about open flags. The sweep covers src/; tests and tools do not import libc open.
-        // CameraAgent (#587) delegates to Storage.FileSystem; its public compatibility facade owns no table.
+        // CameraAgent (#587) delegates to LocalFiles; its public compatibility facade owns no table.
         var root = snapshot.Root;
         string[] tableFiles =
         [
             Path.Combine("src", "HVO.SkyMonitor.Deployment.Cli", "NativeLinux.cs"),
             Path.Combine("src", "HVO.SkyMonitor.Catalog.Sqlite", "CatalogSnapshotResolver.cs"),
-            Path.Combine("src", "HVO.SkyMonitor.Storage.FileSystem", "LinuxOpenFlags.cs"),
+            Path.Combine("src", "HVO.SkyMonitor.LocalFiles", "LinuxOpenFlags.cs"),
         ];
         var importPattern = new System.Text.RegularExpressions.Regex(
             """"libc"[^;]*(EntryPoint\s*=\s*"open(at)?"|\bopen(at)?\s*\()"""",
@@ -489,7 +497,7 @@ public sealed partial class ArchitectureBoundaryTests
         var callers = 0;
 
         var cameraAgentFacade = snapshot.Source(Path.Combine(root, "src", "HVO.SkyMonitor.CameraAgent.Common", "Storage", "LinuxOpenFlags.cs")).Text;
-        Assert.IsTrue(cameraAgentFacade.Contains("HVO.SkyMonitor.Storage.FileSystem.LinuxOpenFlags", StringComparison.Ordinal));
+        Assert.IsTrue(cameraAgentFacade.Contains("HVO.SkyMonitor.LocalFiles.LinuxOpenFlags", StringComparison.Ordinal));
         Assert.IsFalse(cameraAgentFacade.Contains("Architecture.Arm64", StringComparison.Ordinal),
             "CameraAgent's public compatibility facade must not regain a private ABI table.");
 
@@ -528,9 +536,9 @@ public sealed partial class ArchitectureBoundaryTests
             }
         }
 
-        // Seven importers: the GPS serial device, the authenticated CameraAgent callers, deployment CLI, SQLite catalog
-        // resolver, and Storage.FileSystem's DurableSync plus HardLinkPublisher.
-        Assert.AreEqual(7, callers, "the set of libc open importers changed; update this guard deliberately");
+        // The GPS serial device, authenticated CameraAgent callers, deployment CLI, SQLite catalog resolver,
+        // and the LocalFiles sync, hard-link, and confined directory mechanisms.
+        Assert.AreEqual(8, callers, "the set of libc open importers changed; update this guard deliberately");
         Assert.IsEmpty(violations, string.Join(Environment.NewLine, violations));
     }
 
@@ -1011,8 +1019,8 @@ public sealed partial class ArchitectureBoundaryTests
         var projects = new Dictionary<string, ProjectInfo>(StringComparer.Ordinal)
         {
             [CameraAgent] = Project(CameraAgent, ProjectKind.Production, CameraAgentCommon),
-            [CameraAgentCommon] = Project(CameraAgentCommon, ProjectKind.Production, ProcessingRunner),
-            [ProcessingRunner] = Project(ProcessingRunner, ProjectKind.Production, Common),
+            [CameraAgentCommon] = Project(CameraAgentCommon, ProjectKind.Production, AgentCore),
+            [AgentCore] = Project(AgentCore, ProjectKind.Production, Common),
             [Common] = Project(Common, ProjectKind.Production, TestSupport),
             [TestSupport] = Project(TestSupport, ProjectKind.Test)
         };
@@ -1021,9 +1029,9 @@ public sealed partial class ArchitectureBoundaryTests
         var violations = graph.ValidateTransitiveBoundaries(HostProjects);
 
         Assert.IsTrue(violations.Any(violation => violation.Contains(
-            $"{CameraAgent} -> {CameraAgentCommon} -> {ProcessingRunner}", StringComparison.Ordinal)));
+            $"{CameraAgent} -> {CameraAgentCommon} -> {AgentCore}", StringComparison.Ordinal)));
         Assert.IsTrue(violations.Any(violation => violation.Contains(
-            $"{ProcessingRunner} -> {Common} -> {TestSupport}", StringComparison.Ordinal)));
+            $"{AgentCore} -> {Common} -> {TestSupport}", StringComparison.Ordinal)));
     }
 
     [TestMethod]
@@ -1044,6 +1052,32 @@ public sealed partial class ArchitectureBoundaryTests
 
         Assert.IsEmpty(dependencies,
             $"ARCH-AGENTCORE: '{AgentCore}' must remain transport-neutral but references host infrastructure or imaging dependencies: {string.Join(", ", dependencies)}.");
+    }
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public void CameraAgentProviderSdkUsageIsConfinedToSiloInfrastructure()
+    {
+        var repository = snapshot.Graph;
+        var sourceRoot = Path.Combine(repository.Root, "src");
+        var siloAdapter = Path.Combine(sourceRoot, CameraAgentCommon, "Silo", "S3") + Path.DirectorySeparatorChar;
+        var violations = Directory.EnumerateDirectories(sourceRoot, "HVO.SkyMonitor.CameraAgent*")
+            .SelectMany(static project => Directory.EnumerateFiles(project, "*.cs", SearchOption.AllDirectories))
+            .Where(path => !path.StartsWith(siloAdapter, StringComparison.Ordinal))
+            .Where(static path =>
+            {
+                var source = File.ReadAllText(path);
+                return source.Contains("Amazon.S3", StringComparison.Ordinal) ||
+                    source.Contains("Amazon.Runtime", StringComparison.Ordinal) ||
+                    source.Contains("IAmazonS3", StringComparison.Ordinal) ||
+                    source.Contains("AmazonS3Client", StringComparison.Ordinal);
+            })
+            .Select(path => Path.GetRelativePath(repository.Root, path))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.IsEmpty(violations, $"CameraAgent's S3 SDK usage belongs in CameraAgent.Common/Silo/S3.{Environment.NewLine}" +
+            string.Join(Environment.NewLine, violations));
     }
 
     [TestMethod]
@@ -2283,7 +2317,6 @@ public sealed partial class ArchitectureBoundaryTests
                 : hostName switch
                 {
                     CameraAgent => Path.Combine(evidenceRoot, "cameraagent"),
-                    ProcessingRunner => Path.Combine(evidenceRoot, "processing-runner", "linux-x64"),
                     _ => Path.Combine(evidenceRoot, "replay-runner", "linux-x64")
                 };
             if (Directory.Exists(output))
@@ -2298,7 +2331,7 @@ public sealed partial class ArchitectureBoundaryTests
                     repository.Root,
                     repository.Projects[hostName].Path,
                     output,
-                    hostName is CameraAgentReplayRunner or ProcessingRunner ? "linux-x64" : null).ConfigureAwait(false);
+                    hostName is CameraAgentReplayRunner ? "linux-x64" : null).ConfigureAwait(false);
                 var forbiddenAssemblies = testAssemblies.ToHashSet(StringComparer.OrdinalIgnoreCase);
                 foreach (var forbiddenHost in HostProjects.Where(
                     candidate => candidate != hostName))
@@ -2342,7 +2375,7 @@ public sealed partial class ArchitectureBoundaryTests
             var testAssemblyName = testAssembly.GetName().Name!;
             File.Copy(testAssembly.Location, Path.Combine(output, "renamed-test.dll"));
             File.Copy(
-                Path.Combine(snapshot.Graph.Root, "tests", "fixtures", "catalog", "hyg-v42-bright-stars.sqlite"),
+                Path.Combine(snapshot.Graph.Root, "tests", "fixtures", "catalog", "hyg-v44-subset.sqlite"),
                 Path.Combine(output, "renamed-catalog.dat"));
             File.WriteAllText(Path.Combine(output, "catalog-package.json"),
                 """{"package":{"kind":"fixture"}}""");
@@ -2359,6 +2392,7 @@ public sealed partial class ArchitectureBoundaryTests
             var violations = FindForbiddenPublishArtifacts(output, Set(TestSupport, testAssemblyName));
 
             Assert.HasCount(6, violations);
+            CollectionAssert.Contains(violations, "File 'renamed-catalog.dat' contains the test catalog fixture.");
             Assert.IsTrue(violations.Any(violation => violation.Contains(testAssemblyName, StringComparison.Ordinal)));
             Assert.IsTrue(violations.Any(violation => violation.Contains("MSTest", StringComparison.Ordinal)));
         }
@@ -2467,7 +2501,7 @@ public sealed partial class ArchitectureBoundaryTests
                 }
             }
 
-            if (new FileInfo(file).Length == 16_384 &&
+            if (new FileInfo(file).Length == FixtureCatalogLength &&
                 string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))),
                     FixtureCatalogSha256, StringComparison.Ordinal))
             {

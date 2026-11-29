@@ -368,7 +368,6 @@ public sealed partial class TransientWorkerRuntimeTests
 
     [TestMethod]
     [DataRow(TransientOperatingMode.Edge, "finalized")]
-    [DataRow(TransientOperatingMode.Hybrid, "handoff_pending")]
     public async Task VirtualSkyEvent_ConvergesToModeSpecificDurableState(
         TransientOperatingMode mode,
         string expectedPhase)
@@ -382,13 +381,13 @@ public sealed partial class TransientWorkerRuntimeTests
                 ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
                 ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100",
                 ["CameraAgent:CaptureDistribution:UploadEnabled"] =
-                    (mode == TransientOperatingMode.Hybrid).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    (mode == TransientOperatingMode.Edge).ToString(System.Globalization.CultureInfo.InvariantCulture)
             };
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
             var services = new ServiceCollection();
             services.AddLogging();
             services.AddSingleton<ICelestialCatalog>(new InMemoryCelestialCatalog([]));
-            services.AddCameraAgentInfrastructure(configuration);
+            services.AddSiloTestInfrastructure(configuration);
             using var provider = services.BuildServiceProvider();
             var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
             var cameraConfiguration = CreateConfiguration(CreateOneFrameScenario(epoch));
@@ -465,7 +464,7 @@ public sealed partial class TransientWorkerRuntimeTests
             var services = new ServiceCollection();
             services.AddLogging();
             services.AddSingleton<ICelestialCatalog>(new InMemoryCelestialCatalog([]));
-            services.AddCameraAgentInfrastructure(configuration);
+            services.AddSiloTestInfrastructure(configuration);
             using var provider = services.BuildServiceProvider();
             var cameraConfiguration = CreateConfiguration();
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(cameraConfiguration);
@@ -580,9 +579,10 @@ public sealed partial class TransientWorkerRuntimeTests
                 pendingCaptures.Select(static capture => capture.CaptureSequence).ToArray());
             Assert.IsTrue(pendingCaptures.All(static capture =>
                 capture.AgentId == "transient-runtime-agent"));
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, CancellationToken.None).ConfigureAwait(false);
             var operations = await provider.GetRequiredService<CameraAgentOperationsSummaryProvider>()
                 .GetAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(2L, operations.RawIngress.Value.PendingCount);
+            Assert.AreEqual(0L, operations.RawIngress.Value.PendingCount);
             Assert.AreEqual(2L, operations.CaptureLanes.Value.PendingCount);
             CollectionAssert.AreEqual(
                 new long[] { 6, 7 },
@@ -622,7 +622,7 @@ public sealed partial class TransientWorkerRuntimeTests
         var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-operator", Guid.NewGuid().ToString("N"));
         try
         {
-            using var provider = CreateProvider(root, mode: TransientOperatingMode.Hybrid);
+            using var provider = CreateProvider(root, mode: TransientOperatingMode.Edge);
             var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
             var cameraConfiguration = CreateConfiguration();
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(cameraConfiguration);
@@ -734,7 +734,7 @@ public sealed partial class TransientWorkerRuntimeTests
                     target with { ExternalOwnershipEvidence = new("d331-0821084607", "not-a-sha", true) },
                     "malformed-ownership-key", "owner-id", "operator-approved-loss",
                     CancellationToken.None).AsTask()).ConfigureAwait(false);
-            await Assert.ThrowsExactlyAsync<OutboxOperationCollisionException>(() => runtime
+            await Assert.ThrowsExactlyAsync<QuarantineOperationCollisionException>(() => runtime
                 .AbandonQuarantinedCaptureAsync(
                     target with { CaptureSequence = 99 }, "mismatch-key", "owner-id",
                     "operator-approved-loss", CancellationToken.None).AsTask()).ConfigureAwait(false);
@@ -751,7 +751,7 @@ public sealed partial class TransientWorkerRuntimeTests
             Assert.AreEqual(receipts[0].CompletedUtc, receipts[1].CompletedUtc);
             Assert.AreEqual("d331-0821084607", receipts[0].DeploymentRunId);
             Assert.AreEqual(new string('D', 64), receipts[0].InventorySha256);
-            await Assert.ThrowsExactlyAsync<OutboxOperationCollisionException>(() => runtime
+            await Assert.ThrowsExactlyAsync<QuarantineOperationCollisionException>(() => runtime
                 .AbandonQuarantinedCaptureAsync(
                     target with
                     {
@@ -806,7 +806,7 @@ public sealed partial class TransientWorkerRuntimeTests
         var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-malformed-audit", Guid.NewGuid().ToString("N"));
         try
         {
-            using var provider = CreateProvider(root, mode: TransientOperatingMode.Hybrid);
+            using var provider = CreateProvider(root, mode: TransientOperatingMode.Edge);
             var cameraConfiguration = CreateConfiguration();
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(cameraConfiguration);
             await StageVirtualFramesAsync(
@@ -873,7 +873,7 @@ public sealed partial class TransientWorkerRuntimeTests
                     .ReadBacklogsAsync(CancellationToken.None).ConfigureAwait(false))
                     .Single(static lane => lane.Lane == "transient");
                 Assert.IsGreaterThanOrEqualTo(1L, backlog.QuarantineCount, mutation.Column);
-                await Assert.ThrowsExactlyAsync<OutboxOperationCollisionException>(() => runtime
+                await Assert.ThrowsExactlyAsync<QuarantineOperationCollisionException>(() => runtime
                     .AbandonQuarantinedCaptureAsync(
                         target, "malformed-audit-key", "owner-id", "operator-approved-loss",
                         CancellationToken.None).AsTask()).ConfigureAwait(false);
@@ -893,6 +893,62 @@ public sealed partial class TransientWorkerRuntimeTests
                     await restore.ExecuteNonQueryAsync().ConfigureAwait(false);
                 }
             }
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task RuntimeInitializationRequiresRawIngressAndCanRetryAfterBootstrap()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-bootstrap", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var provider = CreateProvider(root);
+            var runtime = provider.GetRequiredService<SqliteTransientRuntimeStore>();
+
+            var missingIngress = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+                runtime.InitializeAsync(CancellationToken.None).AsTask()).ConfigureAwait(false);
+            StringAssert.Contains(missingIngress.Message, "must initialize before transient runtime state", StringComparison.Ordinal);
+            Assert.IsFalse(File.Exists(Path.Combine(root, "journal", "raw-ingress.db")));
+
+            await provider.GetRequiredService<IRawCaptureIngress>()
+                .InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            var quarantine = await runtime.ReadQuarantinePageAsync(10, null, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsEmpty(quarantine.Items);
+            Assert.IsNull(quarantine.NextCursor);
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task RuntimeReadFrameDistinguishesExistingAndMissingRawCaptures()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-missing-frame", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var provider = CreateProvider(root);
+            var configuration = CreateConfiguration();
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            await StageVirtualFramesAsync(provider, configuration, epoch, frameCount: 1).ConfigureAwait(false);
+            var runtime = provider.GetRequiredService<SqliteTransientRuntimeStore>();
+            await runtime.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            using var connection = await OpenAsync(root).ConfigureAwait(false);
+            var rowId = await ScalarAsync(connection, "SELECT raw_capture_row_id FROM raw_captures;").ConfigureAwait(false);
+
+            var frame = await runtime.ReadFrameAsync(rowId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(rowId, frame.RawCaptureRowId);
+            Assert.AreEqual(configuration.AgentId, frame.AgentId);
+
+            var missingFrame = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                runtime.ReadFrameAsync(rowId + 1, CancellationToken.None).AsTask()).ConfigureAwait(false);
+            Assert.AreEqual("Transient runtime target no longer exists.", missingFrame.Message);
         }
         finally
         {
@@ -1604,17 +1660,13 @@ public sealed partial class TransientWorkerRuntimeTests
     [DataRow((int)TransientRuntimeFaultPoint.BeforeCausalExtractionCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterCausalExtractionCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterCandidateJournalCommit, TransientOperatingMode.Edge, "finalized")]
-    [DataRow((int)TransientRuntimeFaultPoint.AfterCandidateJournalCommit, TransientOperatingMode.Hybrid, "handoff_pending")]
     [DataRow((int)TransientRuntimeFaultPoint.BeforeObservationExtractionCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterObservationExtractionCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.BeforeAssessmentCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterAssessmentCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterFinalizationJournalCommit, TransientOperatingMode.Edge, "finalized")]
-    [DataRow((int)TransientRuntimeFaultPoint.AfterHandoffJournalCommit, TransientOperatingMode.Hybrid, "handoff_pending")]
     [DataRow((int)TransientRuntimeFaultPoint.BeforeRuntimeCompletionCommit, TransientOperatingMode.Edge, "finalized")]
-    [DataRow((int)TransientRuntimeFaultPoint.BeforeRuntimeCompletionCommit, TransientOperatingMode.Hybrid, "handoff_pending")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterRuntimeCompletionCommit, TransientOperatingMode.Edge, "finalized")]
-    [DataRow((int)TransientRuntimeFaultPoint.AfterRuntimeCompletionCommit, TransientOperatingMode.Hybrid, "handoff_pending")]
     [DataRow((int)TransientRuntimeFaultPoint.BeforeRetirementCommit, TransientOperatingMode.Edge, "finalized")]
     [DataRow((int)TransientRuntimeFaultPoint.AfterRetirementCommit, TransientOperatingMode.Edge, "finalized")]
     public async Task HostedWorker_DurableRuntimeFaultMatrix_RestartConvergesExactlyOnce(
@@ -1882,7 +1934,7 @@ public sealed partial class TransientWorkerRuntimeTests
             var services = new ServiceCollection();
             services.AddLogging();
             services.AddSingleton<ICelestialCatalog>(new InMemoryCelestialCatalog([]));
-            services.AddCameraAgentInfrastructure(configuration);
+            services.AddSiloTestInfrastructure(configuration);
             using var provider = services.BuildServiceProvider();
             var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
             var cameraConfiguration = CreateConfiguration(CreateAdjacentFrameScenario(epoch));
@@ -1932,54 +1984,6 @@ public sealed partial class TransientWorkerRuntimeTests
             Assert.IsNotNull(secondReceipt.Value);
             Assert.HasCount(2, secondReceipt.Value.Event.Observations);
             Assert.HasCount(2, secondReceipt.Value.Event.Assessments);
-        }
-        finally
-        {
-            SqliteConnection.ClearAllPools();
-            if (Directory.Exists(root))
-            {
-                Directory.Delete(root, recursive: true);
-            }
-        }
-    }
-
-    [TestMethod]
-    public async Task Hybrid_AdjacentEventFramesReserveDistinctSubmittedEventIdentities()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-hybrid-context", Guid.NewGuid().ToString("N"));
-        try
-        {
-            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["CameraAgent:RawIngressRoot"] = root,
-                ["CameraAgent:TransientDetection:Mode"] = "Hybrid",
-                ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100",
-                ["CameraAgent:CaptureDistribution:UploadEnabled"] = "true"
-            }).Build();
-            var services = new ServiceCollection();
-            services.AddLogging();
-            services.AddSingleton<ICelestialCatalog>(new InMemoryCelestialCatalog([]));
-            services.AddCameraAgentInfrastructure(configuration);
-            using var provider = services.BuildServiceProvider();
-            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
-            var cameraConfiguration = CreateConfiguration(CreateAdjacentFrameScenario(epoch));
-            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(cameraConfiguration);
-            await StageVirtualFramesAsync(provider, cameraConfiguration, epoch, 8).ConfigureAwait(false);
-            var worker = provider.GetRequiredService<TransientWorkerService>();
-            while (await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false))
-            {
-            }
-
-            using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")}");
-            await connection.OpenAsync().ConfigureAwait(false);
-            Assert.AreEqual(2L, await ScalarAsync(
-                connection, "SELECT COUNT(*) FROM transient_candidates WHERE phase = 'handoff_pending';").ConfigureAwait(false));
-            Assert.AreEqual(2L, await ScalarAsync(
-                connection, "SELECT COUNT(DISTINCT event_id) FROM transient_candidates;").ConfigureAwait(false));
-            Assert.AreEqual(2L, await ScalarAsync(
-                connection, "SELECT COUNT(DISTINCT submission_identity_sha256) FROM transient_candidates;").ConfigureAwait(false));
-            Assert.AreEqual(0L, await ScalarAsync(
-                connection, "SELECT COUNT(*) FROM transient_candidates WHERE quarantine_reason IS NOT NULL;").ConfigureAwait(false));
         }
         finally
         {
@@ -2382,7 +2386,7 @@ public sealed partial class TransientWorkerRuntimeTests
             ["CameraAgent:TransientDetection:ExposureIntegratedStarMask"] = exposureIntegratedStarMask.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100",
             ["CameraAgent:CaptureDistribution:UploadEnabled"] =
-                (mode == TransientOperatingMode.Hybrid).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                (mode == TransientOperatingMode.Edge).ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
         if (maximumAdjacentStartIntervalSeconds.HasValue)
         {
@@ -2396,7 +2400,7 @@ public sealed partial class TransientWorkerRuntimeTests
             services.AddSingleton(timeProvider);
         }
         services.AddSingleton<ICelestialCatalog>(new InMemoryCelestialCatalog([]));
-        services.AddCameraAgentInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
+        services.AddSiloTestInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
         if (faultInjector is not null)
         {
             services.AddSingleton(faultInjector);

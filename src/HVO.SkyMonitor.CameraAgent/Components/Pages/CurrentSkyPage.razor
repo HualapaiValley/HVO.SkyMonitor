@@ -1,5 +1,6 @@
 @inherits SiteTimeComponent
 @page "/"
+@using HVO.SkyMonitor.Astronomy
 @using HVO.SkyMonitor.CameraAgent.Authorization
 @using HVO.SkyMonitor.CameraAgent.Common.Gallery
 @using HVO.SkyMonitor.CameraAgent.Services
@@ -89,7 +90,6 @@ else
                     <div><dt>Image age</dt><dd>@(FactCapture is { } image ? FormatDuration(image.AgeSeconds) : "Unavailable")</dd></div>
                 }
             }
-            <div><dt>LogicHost</dt><dd><a href="/operations/delivery" title="@CentralStatusReason">@CentralStatusLabel</a></dd></div>
             <div><dt>Storage</dt><dd><a href="/operations/storage" title="@StorageStatusReason">@StorageStatusLabel</a></dd></div>
             <div><dt>Capture cadence</dt><dd>@CaptureCadenceLabel</dd></div>
         </dl>
@@ -434,6 +434,10 @@ else
                         </div>
                         <div class="overlay-group" role="group" aria-label="Diagnostics layers"><p><strong>Diagnostics</strong><span>Never a measured-visibility claim</span></p>
                             @{ var centeredDiagnostics = GetCenteredLayerRows("Diagnostics"); }
+                            @if (centeredDiagnostics.Any(row => IsSatelliteLayer(row.Layer.Key.Kind)))
+                            {
+                                @SatelliteSourceCredit
+                            }
                             @if (centeredDiagnostics.Count == 0)
                             {
                                 <p class="scene-unavailable">No diagnostic overlay slots recorded for this base.</p>
@@ -493,7 +497,7 @@ else
                         }
                         @if (!HasLayer("measured-deep-sky"))
                         {
-                            <label><input type="checkbox" disabled /><span class="layer-swatch deep-sky"></span><span><strong>Deep-sky associations</strong><small>measured product not produced</small></span></label>
+                            <label><input type="checkbox" disabled /><span class="layer-swatch deep-sky"></span><span><strong>Deep-sky associations</strong><small>measured product not produced (requires registered stack)</small></span></label>
                         }
                     </div>
                     <div class="overlay-group" role="group" aria-label="Sky context layers"><p><strong>Sky context</strong><span>Expected projected geometry</span></p>
@@ -512,7 +516,12 @@ else
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=cloud-layer#cloud-layer">Edit existing cloud layer</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=environment-layer#environment-layer">Edit existing environment layer</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=predicted-satellite-layer#predicted-satellite-layer">Edit predicted satellite layer</a>
-                        <label><input type="checkbox" disabled /><span class="layer-swatch expected"></span><span><strong>Expected, not detected</strong><small>diagnostic catalog positions / arrives with #526</small></span></label>
+                        <a class="text-button" href="/operations/pipeline/graphs/new?section=capture-satellite-tracks#capture-satellite-tracks">Edit satellite object labels</a>
+                        @SatelliteSourceCredit
+                        @if (!HasLayer(MeasuredAssociationPresentation.ExpectedNotDetectedLayerKind))
+                        {
+                            <label><input type="checkbox" disabled /><span class="layer-swatch expected"></span><span><strong>Expected, not detected</strong><small>diagnostic catalog positions / not retained for this capture</small></span></label>
+                        }
                         @if (!HasLayer(AstrometricDiagnosticPresentation.ResidualsLayer))
                         {
                             <label><input type="checkbox" disabled /><span class="layer-swatch residuals"></span><span><strong>Astrometric residuals</strong><small>@MeasuredDiagnosticsReason</small></span></label>
@@ -648,6 +657,10 @@ else
                     <p class="astrometry-reason">@AstrometryAbsence</p>
                 }
                 @{ var calculation = (_astrometryReadRevision, _selectedStage); }
+                @if (CanCalculate && _astrometry?.SourceDescriptor?.Layout.Readout is not null)
+                {
+                    <label>Pixel coordinates<select @bind="_pixelSpace" @bind:after="ChangePixelSpace"><option value="@AstrometricPixelSpace.Readout">Source readout</option><option value="@AstrometricPixelSpace.NativeSensor">Native sensor</option></select></label>
+                }
                 <form @key="(calculation, false)" class="pixel-sky-calculator" @onsubmit="() => CalculatePixelToSky(calculation)" @onsubmit:preventDefault>
                     <p><strong>Pixel to sky</strong><span>@CalculatorAvailability</span></p>
                     <div><label>X pixel<input type="number" step="any" min="0" disabled="@(!CanCalculate)" @bind="_pixelX" /></label><label>Y pixel<input type="number" step="any" min="0" disabled="@(!CanCalculate)" @bind="_pixelY" /></label><button class="button secondary small" type="submit" disabled="@(!CanCalculate)">Pixel to sky</button></div>
@@ -733,13 +746,17 @@ else
             <article><span class="metric-icon capture"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l2-2h6l2 2h3v11H4V7Z"></path><circle cx="12" cy="12.5" r="3.5"></circle></svg></span><div><small>Acquisition</small><strong>@(IsArchived ? ArchivedView!.Capture.RawState : SystemLabel)</strong><span>@(_presentation?.LatestCapture is { } acquired ? $"{(IsArchived ? "Selected" : "Latest")} capture #{acquired.CaptureSequence}" : "No durable capture yet")</span></div></article>
             <article><span class="metric-icon processing"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2 4 4 .5-3 3 .8 4.5-3.8-2-3.8 2 .8-4.5-3-3L10 7l2-4Z"></path></svg></span><div><small>Processing</small><strong>@ProcessingStripLabel</strong><span>@(_liveExecutionId is null ? "Run link unavailable" : $"Run for capture #{FactCapture?.CaptureSequence}")</span></div></article>
             <article><span class="metric-icon transient"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 19 5-6 3 2 6-10M6 6l1 2 2 1-2 1-1 2-1-2-2-1 2-1 1-2Z"></path></svg></span><div><small>Transient lane</small><strong>@TransientOutcomeLabel</strong><span>@TransientOutcomeReason</span></div></article>
-            <article><span class="metric-icon delivery"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h12m-5-5 5 5-5 5M5 5v14"></path></svg></span><div><small>Central delivery</small><strong>@CentralStatusLabel</strong><span>@CentralStatusReason</span></div></article>
         </section>
     };
 
     private RenderFragment LayerToggle(CameraAgentPresentationLayer layer) => __builder =>
     {
         <label><input type="checkbox" disabled="@(!ShowLayeredHero || !_layerInteractive || layer.Satellite is { Renderable: false })" checked="@_selectedLayers.Contains(layer.IdentitySha256)" @onchange="args => SelectLayer(layer.IdentitySha256, args.Value is true)" data-layer-target="@layer.DomGroupId" data-layer-identity="@layer.IdentitySha256" /><span class="layer-swatch @layer.Kind"></span><span><strong>@LayerLabel(layer.Kind)</strong><small>@LayerDescription(layer.Kind) @SatelliteDescription(layer.Satellite)</small></span></label>
+    };
+
+    private static RenderFragment SatelliteSourceCredit => __builder =>
+    {
+        <p class="satellite-source-credit">Orbital data credit: @HVO.SkyMonitor.CameraAgent.Common.Orbital.CelesTrakGpSource.UnderlyingLineage.</p>
     };
 
     private RenderFragment CenteredLayerToggle(CenteredLayerRow row) => __builder =>

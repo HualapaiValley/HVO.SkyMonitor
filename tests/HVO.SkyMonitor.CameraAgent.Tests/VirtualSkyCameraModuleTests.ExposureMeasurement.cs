@@ -13,7 +13,6 @@ using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
-using HVO.SkyMonitor.CameraAgent.Common.Upload;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using HVO.SkyMonitor.Imaging;
@@ -58,8 +57,6 @@ public sealed partial class VirtualSkyCameraModuleTests
     [DataRow(CameraPixelFormat.Mono16, "Omitted")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "blank")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "clipped")]
-    [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "star", true,
-        DisplayName = "ExposureMeasurement_OperationsReopensOriginalMeasurementAfterLinearRetentionDeletion")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "star", false, FrameStoredCodeTransform.LeftShiftedV1,
         DisplayName = "ExposureMeasurement_CenteredLeftShiftedKeepsQualifiedStoredLevels")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "star", false, FrameStoredCodeTransform.FullRangeScaledV1,
@@ -68,8 +65,6 @@ public sealed partial class VirtualSkyCameraModuleTests
         DisplayName = "ExposureMeasurement_PublicationIoRetriesOnceAndFencesThePreviousLease")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, true, false, "star", false, FrameStoredCodeTransform.RightAlignedV1, 2,
         DisplayName = "ExposureMeasurement_PublicationIoStopsAtTheExistingAttemptBound")]
-    [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "star", false, FrameStoredCodeTransform.RightAlignedV1,
-        0, "expired", DisplayName = "ExposureMeasurement_OperationsRecognizesDeletedMeasurementSlot")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, false, false, "star", false, FrameStoredCodeTransform.RightAlignedV1,
         0, "corrupt", DisplayName = "ExposureMeasurement_OperationsRecognizesCorruptCommittedJournal")]
     [DataRow(CameraPixelFormat.Mono16, "None", true, 1, true, false, "star", false, FrameStoredCodeTransform.RightAlignedV1,
@@ -117,10 +112,8 @@ public sealed partial class VirtualSkyCameraModuleTests
             {
                 new("ProjectedScene", "scene", DependsOn: ["$raw"], Required: false, Publication: durable),
                 new("Storage", "storage", DependsOn: ["$raw"], Options: JsonSerializer.SerializeToElement(
-                    new FileStorageCaptureProcessingStepOptions
-                    {
-                        StorageRoot = Path.Combine(root, "storage"), QueueForUpload = false, UpdateLatestFrame = false
-                    }))
+                    new SiloCaptureProcessingStepOptions
+                    { UpdateLatestFrame = false }))
             };
             if (calibration != "Omitted")
             {
@@ -489,7 +482,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                                     sample.DetectionIndex == detection.Index && sample.DiameterPixels > 0));
                             }
                             var linearId = Assert.ContainsSingle(execution.Nodes.Single(item => item.NodeId == "linear").Outputs).ArtifactId;
-                            var bytes = await ReadReferenceReplayPayloadAsync(provider, root, linearId).ConfigureAwait(false);
+                            var bytes = await ReadReferenceReplayPayloadAsync(provider, linearId).ConfigureAwait(false);
                             var replacement = references with { Seed = references.Seed + 1 };
                             referenceReplay = new(receipt.Manifest.Descriptor, replacement, execution, bytes);
                         }
@@ -555,7 +548,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                         {
                             var prediction = execution.Nodes.Single(item => item.NodeId == ExposureCatalogPredictionProducts.StepAlias);
                             Assert.Contains(Assert.ContainsSingle(prediction.Outputs).ArtifactId, associationOutput.SourceArtifactIds);
-                            await AssertAuthoritativeSceneUploadAsync(provider, lease.Context, execution).ConfigureAwait(false);
+                            await AssertAuthoritativeScenePublicationAsync(provider, lease.Context, execution).ConfigureAwait(false);
                         }
                         Assert.Contains(artifactId, associationOutput.SourceArtifactIds);
                         var fitting = execution.Nodes.Single(item => item.NodeId == "fit");
@@ -564,8 +557,8 @@ public sealed partial class VirtualSkyCameraModuleTests
                         var stored = await provider.GetRequiredService<SqliteCaptureProcessingStore>().ReadOutputByArtifactIdAsync(
                             solutionOutput.ArtifactId, CancellationToken.None).ConfigureAwait(false);
                         Assert.IsNotNull(stored);
-                        var solution = MeasuredAstrometryJson.Parse(await File.ReadAllBytesAsync(Path.Combine(root, stored.PayloadRelativePath))
-                            .ConfigureAwait(false));
+                        var solution = MeasuredAstrometryJson.Parse(await SiloInfrastructureFixture.ReadArtifactBytesAsync(
+                            provider, stored.ArtifactId, CancellationToken.None).ConfigureAwait(false));
                         Assert.AreEqual(AstrometricAssessmentStatus.Rejected, solution.Assessment.Status, solution.Assessment.Reason);
                         Assert.AreEqual(associationOutput.ArtifactId, solution.MeasuredArtifactId);
                         if (publicationFailures == 0)
@@ -575,26 +568,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                         }
                     }
 
-                    if (expireLinear)
-                        await ExpireQualifiedLinearAsync(provider, root, reader, exposure, slot, measurement).ConfigureAwait(false);
-                    if (archiveFault == "expired")
-                    {
-                        await ExpireOnlyProductAsync(provider, root, artifactId).ConfigureAwait(false);
-                        var expired = await reader.ReadProductAsync(exposure, slot, CancellationToken.None).ConfigureAwait(false);
-                        Assert.AreEqual(ExposureProductAvailability.Expired, expired?.Availability);
-                        Assert.AreEqual("retention-expired", expired?.Reason);
-                        Assert.AreEqual(published.Revision, expired?.Revision);
-                        Assert.AreEqual(published.Exposure, expired?.Exposure);
-
-                        var snapshotReader = provider.GetRequiredService<IExposureMeasurementRunReader>();
-                        var raced = await snapshotReader.ReadAsync(execution, CancellationToken.None).ConfigureAwait(false);
-                        Assert.AreEqual("retention-expired", raced?.UnavailableReason,
-                            "Retention completed after Operations took the available snapshot.");
-                        var otherRevision = execution with { Execution = execution.Execution with { GraphRevisionId = new string('F', 64) } };
-                        var unrelated = await snapshotReader.ReadAsync(otherRevision, CancellationToken.None).ConfigureAwait(false);
-                        Assert.AreEqual("measurement-unreadable", unrelated?.UnavailableReason);
-                    }
-                    else if (archiveFault == "corrupt")
+                    if (archiveFault == "corrupt")
                     {
                         // Mutate the journaled run snapshot, not the current configuration or the committed step-four payload.
                         await CorruptMeasurementRunSnapshotAsync(root, exposure).ConfigureAwait(false);
@@ -695,7 +669,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         }
     }
 
-    private async Task AssertAuthoritativeSceneUploadAsync(ServiceProvider provider, CaptureLaneHandlerContext context,
+    private static async Task AssertAuthoritativeScenePublicationAsync(ServiceProvider provider, CaptureLaneHandlerContext context,
         ProcessingGraphExecutionDetail execution)
     {
         var token = CancellationToken.None;
@@ -724,53 +698,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         CollectionAssert.AreEqual(new[] { raw.Descriptor.Artifact.ArtifactId }, canonical.SourceArtifactIds.ToArray());
         CollectionAssert.AreEqual(canonical.SourceArtifactIds.ToArray(), prediction.SourceArtifactIds.ToArray());
 
-        var upload = provider.GetRequiredService<UploadCaptureLaneHandler>();
-        var outbox = provider.GetRequiredService<IArtifactOutbox>();
-        var persistence = provider.GetRequiredService<CaptureProcessingPersistence>();
-        var root = persistence.StorageRoot;
-        var result = await upload.HandleAsync(context with { Lane = "upload" }, token).ConfigureAwait(false);
-        var queued = await outbox.GetRetentionHoldsAsync(root, token).ConfigureAwait(false);
-        TestContext.WriteLine(JsonSerializer.Serialize(new
-        {
-            raw.Descriptor.Capture.CaptureId,
-            Raw = raw.Descriptor.Artifact.ArtifactId,
-            Canonical = new
-            {
-                canonicalNode.NodeId,
-                canonical.ArtifactId,
-                canonical.Variant,
-                canonical.OutputIdentitySha256,
-                canonicalOutput.ProductSchemaVersion,
-                canonicalOutput.Artifact.Recipe.Name
-            },
-            Prediction = new
-            {
-                predictionNode.NodeId,
-                prediction.ArtifactId,
-                prediction.Variant,
-                prediction.OutputIdentitySha256,
-                predictionOutput.ProductSchemaVersion,
-                predictionOutput.Artifact.Recipe.Name
-            },
-            Outcome = result.Outcome.ToString(),
-            result.Reason,
-            EnqueuedCount = queued.Count,
-            Enqueued = queued.Select(hold => hold.ArtifactId)
-        }));
-        Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, result.Outcome, result.Reason);
-        CollectionAssert.AreEquivalent(new[] { raw.Descriptor.Artifact.ArtifactId, canonical.ArtifactId },
-            queued.Select(hold => hold.ArtifactId).ToArray());
-        var manifest = await persistence.FindCommittedSceneUploadAsync(raw.Descriptor, token).ConfigureAwait(false);
-        Assert.IsNotNull(manifest);
-        Assert.AreEqual(canonical.ArtifactId, manifest.Descriptor.Artifact.ArtifactId);
-        Assert.AreEqual(canonical.OutputIdentitySha256, manifest.Descriptor.OutputIdentitySha256);
-        Assert.AreEqual(canonicalNode.NodeId, manifest.ProducerStepId);
-        var enqueued = await outbox.ReadAsync(root, manifest.IdempotencyKey, token).ConfigureAwait(false);
-        Assert.IsNotNull(enqueued);
-        CollectionAssert.AreEqual(StructuredProcessingProductManifestJson.Serialize(manifest), enqueued.ManifestBytes.ToArray());
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
-            await persistence.CreateSceneUploadManifestAsync(raw.Descriptor, predictionOutput, token).ConfigureAwait(false))
-            .ConfigureAwait(false);
+
     }
 
     private static async Task AssertNamedPredictionDependenciesAsync(ServiceProvider provider, CameraModuleConfig active,
@@ -834,6 +762,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         ExposureMeasurementV1 originalMeasurement, bool fit)
     {
         var token = CancellationToken.None;
+        await SettleSiloRawAdmissionsAsync(provider, token).ConfigureAwait(false);
         var graphs = provider.GetRequiredService<IProcessingGraphOperations>();
         var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
         var persistence = provider.GetRequiredService<CaptureProcessingPersistence>();
@@ -946,67 +875,6 @@ public sealed partial class VirtualSkyCameraModuleTests
         }
     }
 
-    private static async Task ExpireQualifiedLinearAsync(ServiceProvider provider, string root, IExposureProductReader reader,
-        ExposureKey exposure, ExposureProductSlot measurementSlot, ExposureMeasurementV1 measurement)
-    {
-        var custody = provider.GetRequiredService<CenteredExposureInputCustody>();
-        var qualified = await reader.ReadLinearAsync(exposure, CancellationToken.None).ConfigureAwait(false);
-        Assert.IsNotNull(qualified?.Product);
-        Assert.IsNotNull(qualified.Provenance);
-        Assert.AreEqual(LinearExposureDisposition.QualifiedNormalizationOnly, qualified.Disposition);
-        Assert.AreEqual(measurementSlot.ExecutionId, qualified.Product.Slot.ExecutionId);
-        Assert.AreEqual(qualified.Product.ArtifactId, measurement.Input.Linear!.ArtifactId);
-        Assert.AreEqual(qualified.Revision, measurement.Input.Step3Revision);
-        var provenance = JsonSerializer.Serialize(qualified.Provenance);
-
-        var input = await custody.OpenLinearAsync(qualified.Product, TimeSpan.FromMinutes(1), CancellationToken.None)
-            .ConfigureAwait(false);
-        Assert.IsNotNull(input);
-        await using (input.ConfigureAwait(false))
-        {
-            Assert.AreEqual(qualified.Provenance.LinearPayloadSha256,
-                ProcessingIdentity.ComputePayloadSha256(input.Input.Linear.Payload));
-        }
-
-        await ExpireOnlyProductAsync(provider, root, qualified.Product.ArtifactId).ConfigureAwait(false);
-        var expired = await reader.ReadLinearAsync(exposure, CancellationToken.None).ConfigureAwait(false);
-        Assert.IsNotNull(expired);
-        Assert.AreEqual(LinearExposureDisposition.Expired, expired.Disposition);
-        Assert.AreEqual("retention-expired", expired.Reason);
-        Assert.AreEqual(qualified.Product, expired.Product);
-        Assert.AreEqual(qualified.Revision, expired.Revision);
-        Assert.AreEqual(provenance, JsonSerializer.Serialize(expired.Provenance));
-        var reopened = await custody.OpenLinearAsync(qualified.Product, TimeSpan.FromMinutes(1), CancellationToken.None).ConfigureAwait(false);
-        if (reopened is not null)
-            await reopened.DisposeAsync().ConfigureAwait(false);
-        Assert.IsNull(reopened, "An archived identity must not permit new pixel custody.");
-    }
-
-    private static async Task ExpireOnlyProductAsync(ServiceProvider provider, string root, Guid artifactId)
-    {
-        var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
-        var stored = await store.ReadOutputByArtifactIdAsync(artifactId, CancellationToken.None).ConfigureAwait(false);
-        Assert.IsNotNull(stored);
-        var payload = Path.Combine(root, stored.PayloadRelativePath);
-        var sidecar = Path.Combine(root, stored.SidecarRelativePath);
-        Assert.IsTrue(File.Exists(payload));
-        Assert.IsTrue(File.Exists(sidecar));
-
-        // Expire the named product while keeping the rest of the isolated test archive.
-        var cutoff = DateTimeOffset.UtcNow.AddMinutes(1);
-        var outputs = await store.ReadAvailableExpirationPageAsync(cutoff, null, null, 32, CancellationToken.None).ConfigureAwait(false);
-        Assert.IsNull(outputs.NextTimestamp);
-        var retainedPaths = outputs.Items.Where(item => item.ArtifactId != artifactId)
-            .SelectMany(item => new[] { Path.Combine(root, item.PayloadRelativePath), Path.Combine(root, item.SidecarRelativePath) })
-            .ToHashSet(StringComparer.Ordinal);
-        var deleted = await provider.GetRequiredService<CaptureProcessingPersistence>()
-            .ExpireOutputsAsync(root, cutoff, retainedPaths, CancellationToken.None).ConfigureAwait(false);
-        Assert.AreEqual(2, deleted);
-        Assert.IsFalse(File.Exists(payload));
-        Assert.IsFalse(File.Exists(sidecar));
-        Assert.IsNull(await store.ReadOutputByArtifactIdAsync(artifactId, CancellationToken.None).ConfigureAwait(false));
-    }
-
     private static ServiceProvider MeasurementProvider(string root, DeploymentLocationSnapshot location, ICelestialCatalog catalog,
         ICaptureProcessingFaultInjector? fault = null, TimeProvider? timeProvider = null,
         Action<IServiceCollection>? configureServices = null)
@@ -1047,6 +915,168 @@ public sealed partial class VirtualSkyCameraModuleTests
         }
     }
 
+    private sealed class HistoricalEligibleFirstV2MeasurementExecutor : IProcessingRecipeExecutor
+    {
+        private readonly ProcessingRecipeExecutor _executor = new();
+
+        public ValueTask<ProcessingOutcome> ExecuteAsync(ProcessingExecutionRequest request, CancellationToken cancellationToken = default)
+        {
+            if (request.RecipeName == BuiltInProcessingRecipes.ExposureMeasurement &&
+                request.Options.ValueKind == JsonValueKind.Object &&
+                request.Options.TryGetProperty("stellarMeasurement", out _))
+            {
+                var (input, _) = ExposureMeasurementProducts.ReadParameters(request.Options);
+                request = request with
+                {
+                    Options = ExposureMeasurementProducts.SerializeParameters(input, ExposureFocusSamplingPolicy.EligibleFirst)
+                };
+            }
+            return _executor.ExecuteAsync(request, cancellationToken);
+        }
+    }
+
+    [TestMethod]
+    public async Task ExposureMeasurement_ArchivedReplayOfLegacyV2EligibleFirstReproducesExactBytesInInsertOutputAsync()
+    {
+        // H1 end-to-end SQLite InsertOutputAsync replay test: commit a live centered Mono16 exposure containing a
+        // non-solid excluded source under the historical delta6 EligibleFirst (linear-stellar-local-v2) recipe, then
+        // reopen with the production executor (linear-stellar-local-v3) and replay through CompleteReplayAsync /
+        // InsertOutputAsync. The replay must select the legacy v2 identity and reproduce exact bytes/checksums without
+        // conflict, while a fresh live request for the same inputs emits linear-stellar-local-v3 with a distinct identity.
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-h1-v2-replay");
+        try
+        {
+            var now = new DateTimeOffset(2026, 11, 22, 5, 0, 0, TimeSpan.Zero);
+            var profile = StoragePolicyRawIngressIntegrationTests.Profile(root);
+            var durable = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal);
+            var camera = CreateConfig(CameraPixelFormat.Mono16, 224, 224);
+            var ra = AstronomyTime.LocalMeanSiderealDegrees(now, -113.878) / 15d;
+            var location = DeploymentLocationSnapshot.Create("h1-test", 1, "virtual", null,
+                DateTimeOffset.UnixEpoch, null, 35.347, -113.878, 0, "America/Phoenix");
+            var readout = new SensorReadoutProfile(new SensorCrop(0, 0, 224, 224), 1, 1, FrameBinningAlgorithm.IdentityV1,
+                CameraPixelFormat.Mono16, 12, 16, FrameSamplePacking.ByteAligned, FrameStoredCodeTransform.RightAlignedV1,
+                FrameLevelCodeSpace.NativeSample, 64, 4095);
+            // Two closely spaced bright stars so VirtualSky produces a non-solid blended/crowded exclusion in addition to clean detections.
+            var starA = new CelestialCatalogObject("h1-star-a", "H1 Star A", ra, 35.347, -1.5, 0.65);
+            var starB = new CelestialCatalogObject("h1-star-b", "H1 Star B", (ra + 0.012) % 24, 35.347 + 0.12, -1.2, 0.65);
+            var starC = new CelestialCatalogObject("h1-star-c", "H1 Star C", (ra + 0.5) % 24, 35.347 + 6.0, 1.0, 0.65);
+            var catalog = new InMemoryCelestialCatalog([starA, starB, starC]);
+            var file = camera with
+            {
+                AgentId = profile.AgentId,
+                Schedule = profile.Schedule,
+                Rig = camera.Rig with { ControlPolicy = profile.Rig.ControlPolicy, Readout = readout },
+                DeploymentLocation = location,
+                Module = new("VirtualSky", JsonSerializer.SerializeToElement(new
+                {
+                    seed = 52681,
+                    fixedSequenceStartUtc = now,
+                    illuminationMode = "ControlledNight",
+                    magnitudeZeroElectronsPerSecond = 8000
+                })),
+                CenteredExposure = new("fixture-camera", CenteredExposureProfile.CurrentExecutionVersion),
+                Pipeline = profile.Pipeline with
+                {
+                    Steps =
+                    [
+                        new("Calibration", "linear", DependsOn: ["$raw"],
+                            Publication: new(CaptureProcessingPersistenceMode.MemoryOnly),
+                            Options: JsonSerializer.SerializeToElement(new { strategy = "None", outputVariant = "qualified-linear" })),
+                        new("ProjectedScene", "scene", DependsOn: ["$raw"], Required: false, Publication: durable),
+                        new("Storage", "storage", DependsOn: ["$raw"], Options: JsonSerializer.SerializeToElement(
+                            new SiloCaptureProcessingStepOptions
+                            { UpdateLatestFrame = false }))
+                    ]
+                }
+            };
+
+            ProcessingGraphExecutionState originalExecution;
+            ExposureMeasurementV1 originalMeasurement;
+            string originalOutputIdentity;
+            byte[] originalPayloadBytes;
+            using (var provider = MeasurementProvider(root, location, new InMemoryCelestialCatalog([]),
+                configureServices: static services =>
+                    services.AddSingleton<IProcessingRecipeExecutor>(new HistoricalEligibleFirstV2MeasurementExecutor())))
+            {
+                var active = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(provider, file).ConfigureAwait(false);
+                var module = new VirtualSkyCameraModule(new ExposureTestTimeProvider(now, autoAdvance: true), catalog, new ProjectedSceneStore(),
+                    stagingStore: provider.GetRequiredService<IProjectedSceneStagingStore>());
+                await using var lifetime = module.ConfigureAwait(false);
+                await module.InitializeAsync(active, CancellationToken.None).ConfigureAwait(false);
+                var ingress = provider.GetRequiredService<RawCaptureIngress>();
+                var resources = provider.GetRequiredService<CaptureProjectedSceneStager>().FrozenResources;
+                var setpoint = new CaptureSetpoint(TimeSpan.FromSeconds(1), 1, null, null);
+                var reservation = await ingress.ReserveCenteredAsync(active, resources, null, CancellationToken.None).ConfigureAwait(false);
+                await ingress.DispatchCenteredAsync(reservation.Pending.Key, setpoint, null, "h1-fixture", CancellationToken.None).ConfigureAwait(false);
+                var request = new CaptureRequest(now, TimeSpan.FromSeconds(1), CaptureMode.Still, setpoint)
+                {
+                    BoundGraphRevisionId = reservation.Revision.State.RevisionId,
+                    BoundGraph = reservation.Revision.Pipeline
+                };
+                var capture = await module.CaptureBoundAsync(reservation.Pending.Key, request, CancellationToken.None).ConfigureAwait(false);
+                var receipt = await ingress.AcceptCenteredAsync(active, new(request, capture, now, request.TargetInterval,
+                    request.TargetInterval), reservation, CancellationToken.None).ConfigureAwait(false);
+                var laneStore = provider.GetRequiredService<ICaptureLaneStore>();
+                await laneStore.InitializeLanesAsync(CancellationToken.None).ConfigureAwait(false);
+                var lane = provider.GetRequiredService<CaptureLanePolicy>().Definitions.Single(item => item.Name == "standard");
+                var lease = await laneStore.ClaimAsync(lane, "h1-live", active, CancellationToken.None).ConfigureAwait(false);
+                Assert.IsNotNull(lease);
+                var outcome = await provider.GetRequiredService<StandardCaptureLaneHandler>().HandleAsync(lease.Context, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, outcome.Outcome, outcome.Reason);
+                await laneStore.CompleteAsync(lease, CancellationToken.None).ConfigureAwait(false);
+
+                var operations = provider.GetRequiredService<IProcessingGraphOperations>();
+                var detail = await operations.ReadExecutionDetailAsync(lease.Context.Execution!.ExecutionId, CancellationToken.None).ConfigureAwait(false);
+                Assert.IsNotNull(detail);
+                originalExecution = detail.Execution;
+                var measOutput = Assert.ContainsSingle(detail.Nodes.Single(n => n.NodeId == ExposureMeasurementProducts.StepAlias).Outputs);
+                originalOutputIdentity = measOutput.OutputIdentitySha256;
+                var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
+                var stored = await store.ReadOutputByArtifactIdAsync(measOutput.ArtifactId, CancellationToken.None).ConfigureAwait(false);
+                Assert.IsNotNull(stored);
+                Assert.IsTrue(stored.Algorithms.Contains(
+                    new ProcessingAlgorithmIdentity("stellar-source-measurer", StellarSourceMeasurer.V2AlgorithmVersion)));
+                var retained = Assert.ContainsSingle(await provider.GetRequiredService<CaptureProcessingPersistence>()
+                    .RestoreWindowInputsAsync([stored], CancellationToken.None).ConfigureAwait(false));
+                originalPayloadBytes = retained.Payload.ToArray();
+                var (input, policy) = ExposureMeasurementProducts.ReadParameters(retained.RecipeDescriptor!.Options.GetProperty("parameters"));
+                Assert.AreEqual(ExposureFocusSamplingPolicy.EligibleFirst, policy);
+                originalMeasurement = ExposureMeasurementProducts.Read(retained, input);
+                Assert.IsTrue(originalMeasurement.Sources.Exclusions.All(static e => e.Occupancy is null));
+                Assert.IsNotEmpty(originalMeasurement.Sources.Exclusions,
+                    "Fixture must produce at least one exclusion so v2 vs v3 divergence is exercised.");
+            }
+
+            // Reopen with the default production v3 executor and replay through CompleteReplayAsync / InsertOutputAsync!
+            using var reopened = MeasurementProvider(root, location, new InMemoryCelestialCatalog([]));
+            await reopened.GetRequiredService<RawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            await AssertMeasurementReplayAsync(reopened, originalExecution, originalMeasurement, fit: false).ConfigureAwait(false);
+
+            // Confirm stored bytes on disk are unchanged and a fresh v3 request for the exact same inputs gets a distinct output identity!
+            var reopenedStore = reopened.GetRequiredService<SqliteCaptureProcessingStore>();
+            var liveDetail = await reopened.GetRequiredService<IProcessingGraphOperations>()
+                .ReadExecutionDetailAsync(originalExecution.ExecutionId, CancellationToken.None).ConfigureAwait(false);
+            var measArtifactId = Assert.ContainsSingle(liveDetail!.Nodes.Single(n => n.NodeId == ExposureMeasurementProducts.StepAlias).Outputs).ArtifactId;
+            var storedAfter = await reopenedStore.ReadOutputByArtifactIdAsync(measArtifactId, CancellationToken.None).ConfigureAwait(false);
+            var restoredAfter = Assert.ContainsSingle(await reopened.GetRequiredService<CaptureProcessingPersistence>()
+                .RestoreWindowInputsAsync([storedAfter!], CancellationToken.None).ConfigureAwait(false));
+            CollectionAssert.AreEqual(originalPayloadBytes, restoredAfter.Payload.ToArray());
+            var freshV3Recipe = BuiltInProcessingRecipes.CreateExecutionIdentity(
+                BuiltInProcessingRecipes.ExposureMeasurement,
+                ExposureMeasurementProducts.SerializeParameters(originalMeasurement.Input, ExposureFocusSamplingPolicy.EligibleFirstWithOccupancy),
+                ProcessingInputSelector.Raw("source"));
+            var freshV3OutputIdentity = ProcessingIdentity.CreateOutputIdentity(
+                FrameArtifactRole.Metadata, ExposureMeasurementProducts.Variant,
+                freshV3Recipe.IdentitySha256, restoredAfter.SourceArtifactIds!);
+            Assert.AreNotEqual(originalOutputIdentity, freshV3OutputIdentity,
+                "New v3 runs must produce a distinct output identity from archived legacy v2 runs.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private sealed class MeasurementPublicationIo(int failures) : ICaptureProcessingFaultInjector
     {
         public int Attempts { get; private set; }
@@ -1084,6 +1114,9 @@ public sealed partial class VirtualSkyCameraModuleTests
     private sealed class MeasurementPredictionCatalog(CelestialCatalogObject star) : ICelestialCatalog, ICelestialCatalogMetadataSource
     {
         private readonly InMemoryCelestialCatalog _catalog = new([star]);
+
+        public string CatalogId => Metadata.Name;
+        public string CatalogPackageVersion => Metadata.Version;
 
         public CatalogMetadata Metadata { get; } = new("measurement-prediction", "fixture", new Uri("https://example.invalid/catalog"),
             new string('A', 64), "fixture", "2");

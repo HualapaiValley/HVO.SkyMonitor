@@ -41,7 +41,10 @@ internal sealed class SiloFreshEvidence
 }
 
 internal sealed record SiloReopenItem(
-    SiloRoleKey Role, string Sha256, bool Required, string Source, string Disposition, SiloExactLocator? ServedFrom, string? Detail);
+    SiloRoleKey Role, string Sha256, bool Required, string Source, string Disposition, SiloExactLocator? ServedFrom, string? Detail)
+{
+    internal bool Damaged { get; init; }
+}
 
 /// <summary>
 /// Whether a revision reopens exactly, which required role blocks it, and what else is reported (#1965 6.1). Every
@@ -214,7 +217,7 @@ internal sealed partial class SiloCatalogIndex
         }
         var recorded = await ReadRecordedMembersAsync(connection, groupId, revisionId, cancellationToken).ConfigureAwait(false);
         var manifestRole = new SiloRoleKey(SiloIdentityKind.Manifest, groupId, revisionId);
-        var (manifestDisposition, bytes, _) = await ProbeRoleAsync(connection, stores, manifestRole, manifestSha, manifestLength,
+        var (manifestDisposition, bytes, _, _) = await ProbeRoleAsync(connection, stores, manifestRole, manifestSha, manifestLength,
             captureBytes: true, fresh, cancellationToken).ConfigureAwait(false);
         if (bytes is null)
         {
@@ -256,7 +259,7 @@ internal sealed partial class SiloCatalogIndex
         foreach (var member in recorded.Where(static member => member.Required))
         {
             var role = new SiloRoleKey(SiloIdentityKind.Member, member.ArtifactId, member.ArtifactRevision);
-            var (current, _, _) = await ProbeRoleAsync(connection, stores, role, member.Sha256, member.Length, captureBytes: false,
+            var (current, _, _, _) = await ProbeRoleAsync(connection, stores, role, member.Sha256, member.Length, captureBytes: false,
                 fresh, cancellationToken).ConfigureAwait(false);
             if (current != SiloDisposition.Available)
             {
@@ -281,7 +284,7 @@ internal sealed partial class SiloCatalogIndex
                 outcomes.Add(SiloDisposition.Conflict);
                 continue;
             }
-            var (current, _, _) = await ProbeRoleAsync(connection, stores, role, dependency.Sha256, published.Length, captureBytes: false,
+            var (current, _, _, _) = await ProbeRoleAsync(connection, stores, role, dependency.Sha256, published.Length, captureBytes: false,
                 fresh, cancellationToken).ConfigureAwait(false);
             if (current != SiloDisposition.Available)
             {
@@ -449,9 +452,9 @@ internal sealed partial class SiloCatalogIndex
     /// independently computed length and SHA-256 match. Every probe outcome is kept as that copy's own finding, and a
     /// success is remembered only for the rest of this operation.
     /// </summary>
-    private async ValueTask<(string Disposition, byte[]? Bytes, SiloExactLocator? ServedFrom)> ProbeRoleAsync(
+    private async ValueTask<(string Disposition, byte[]? Bytes, SiloExactLocator? ServedFrom, bool Damaged)> ProbeRoleAsync(
         SqliteConnection connection, SiloStoreSet stores, SiloRoleKey role, string sha256, long length, bool captureBytes,
-        SiloFreshEvidence fresh, CancellationToken cancellationToken)
+        SiloFreshEvidence fresh, CancellationToken cancellationToken, bool reportConfiguredStoresOnly = false)
     {
         var locators = new List<SiloExactLocator>();
         using (var command = CreateCommand(connection, null, """
@@ -463,11 +466,14 @@ internal sealed partial class SiloCatalogIndex
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                locators.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3)));
+                var locator = new SiloExactLocator(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3));
+                if (stores.TryResolve(locator.StoreId, locator.Bucket, out _))
+                    locators.Add(locator);
             }
         }
         byte[]? bytes = null;
         SiloExactLocator? servedFrom = null;
+        var damaged = false;
         foreach (var locator in locators)
         {
             SiloProbe probe;
@@ -491,6 +497,7 @@ internal sealed partial class SiloCatalogIndex
                 ("$when", probe.ObservedUtc.ToUnixTimeMilliseconds()), ("$kind", KindName(role.Kind)), ("$id", role.Id),
                 ("$revision", role.Revision), ("$store", locator.StoreId), ("$bucket", locator.Bucket), ("$key", locator.Key),
                 ("$version", locator.VersionId)).ConfigureAwait(false);
+            damaged |= probe.Status == SiloProbeStatus.Damaged;
             if (probe.Status == SiloProbeStatus.Verified)
             {
                 bytes = probe.Bytes;
@@ -499,8 +506,9 @@ internal sealed partial class SiloCatalogIndex
             }
         }
         var unknown = await UnknownIntervalAsync(connection, null, cancellationToken).ConfigureAwait(false);
-        var disposition = await RecomputeRoleAsync(connection, null, role, unknown, cancellationToken).ConfigureAwait(false);
-        return (disposition, bytes, servedFrom);
+        var disposition = await RecomputeRoleAsync(connection, null, role, unknown, cancellationToken, stores, reportConfiguredStoresOnly)
+            .ConfigureAwait(false);
+        return (disposition, bytes, servedFrom, damaged && disposition == SiloDisposition.Missing);
     }
 
     private const string VerificationColumns = "kind, id, revision, sha256, length, generation, sequence, record_index";
@@ -581,6 +589,57 @@ internal sealed partial class SiloCatalogIndex
         return rows;
     }
 
+    internal async ValueTask<CameraAgentSiloVerificationResult> VerifyHistoryAsync(
+        SiloStoreSet stores, SiloJournalPosition cutoff, CancellationToken cancellationToken)
+    {
+        const int batchSize = 16;
+        VerificationRow? after = null;
+        long verified = 0, unavailable = 0, expired = 0, failed = 0, damaged = 0, missing = 0;
+        while (true)
+        {
+            await _writer.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+                var rows = await ReadVerificationRowsAsync(connection, $"""
+                    SELECT {VerificationColumns} FROM roles
+                    WHERE (generation, sequence) <= ($cutoff_generation, $cutoff_sequence)
+                      AND (generation, sequence, record_index, kind, id, revision) > ($g, $s, $i, $kind, $id, $revision)
+                    {VerificationOrder};
+                    """, batchSize, cancellationToken, ("$cutoff_generation", cutoff.Generation), ("$cutoff_sequence", cutoff.Sequence),
+                    ("$g", after?.Generation ?? 0), ("$s", after?.Sequence ?? 0), ("$i", after?.Index ?? 0),
+                    ("$kind", after is null ? string.Empty : KindName(after.Role.Kind)), ("$id", after?.Role.Id ?? string.Empty),
+                    ("$revision", after?.Role.Revision ?? string.Empty)).ConfigureAwait(false);
+                var fresh = new SiloFreshEvidence();
+                foreach (var row in rows)
+                {
+                    var result = await ProbeRoleAsync(connection, stores, row.Role, row.Sha256, row.Length, captureBytes: false,
+                        fresh, cancellationToken, reportConfiguredStoresOnly: true).ConfigureAwait(false);
+                    switch (result.Disposition)
+                    {
+                        case SiloDisposition.Available: verified++; break;
+                        case SiloDisposition.TemporarilyUnavailable: unavailable++; break;
+                        case SiloDisposition.PolicyExpired: expired++; break;
+                        case SiloDisposition.Missing:
+                            if (result.Damaged) damaged++; else missing++;
+                            failed++;
+                            break;
+                        case SiloDisposition.Conflict: damaged++; failed++; break;
+                        default: failed++; break;
+                    }
+                }
+                if (rows.Count < batchSize)
+                    return new(cutoff.Generation, cutoff.Sequence, verified, unavailable, expired, failed)
+                    { DamagedRoles = damaged, MissingRoles = missing };
+                after = rows[^1];
+            }
+            finally
+            {
+                _writer.Release();
+            }
+        }
+    }
+
     /// <summary>
     /// Exact reopen (#1965 6.1). A published ID alone proves nothing: the manifest, every required member and every
     /// required reopen dependency must each verify now, by exact read, through an eligible locator, falling back from the
@@ -602,27 +661,42 @@ internal sealed partial class SiloCatalogIndex
         try
         {
             using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            string state, manifestSha;
+            string state, manifestSha, groupKind;
+            bool requiresMembers;
             string? outcome, stream, reference, json;
+            var unknown = await UnknownIntervalAsync(connection, null, cancellationToken).ConfigureAwait(false);
             using (var command = CreateCommand(connection, null, """
-                SELECT state, outcome, manifest_sha256, stream_id, reference_capture_id, manifest_json FROM publications
+                SELECT state, outcome, manifest_sha256, stream_id, reference_capture_id, manifest_json, requires_members, group_kind FROM publications
                 WHERE group_id = $group AND revision_id = $revision;
                 """, ("$group", groupId), ("$revision", revisionId)))
             using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    return new(groupId, revisionId, false, false, null, [], null);
+                    return new(groupId, revisionId, false, false, unknown ? SiloDisposition.AuthorityUnproven : null, [], null);
                 }
                 (state, outcome, manifestSha, stream, reference, json) = (reader.GetString(0), NullableString(reader, 1), reader.GetString(2),
                     NullableString(reader, 3), NullableString(reader, 4), NullableString(reader, 5));
+                requiresMembers = reader.GetBoolean(6);
+                groupKind = reader.GetString(7);
             }
-            if (link is { } expected && (!string.Equals(expected.StreamId, stream, StringComparison.Ordinal) ||
-                !string.Equals(expected.ReferenceCaptureId, reference, StringComparison.Ordinal)))
+            if (link is not null && groupKind != "centered-view")
+                return new(groupId, revisionId, true, false, LinkMismatch, [], null);
+            if (link is not null && json is null &&
+                await ReadUnprojectedViewAsync(connection, stores, groupId, revisionId, manifestSha, cancellationToken)
+                    .ConfigureAwait(false) is { } unprojected)
+            {
+                (stream, reference) = (unprojected.StreamId, unprojected.ReferenceCaptureId);
+            }
+            // Projection may not yet have a verified view link. Only positive identity evidence proves a mismatch.
+            if (link is { } expected && (stream is not null && stream != expected.StreamId ||
+                reference is not null && reference != expected.ReferenceCaptureId ||
+                json is not null && stream is null))
             {
                 return new(groupId, revisionId, true, false, LinkMismatch, [], null);
             }
-            if (state != "visible")
+            if (state != "visible" && (json is null || outcome is not (SiloDisposition.Missing or SiloDisposition.Unverified) ||
+                requiresMembers && outcome == SiloDisposition.Missing))
             {
                 return new(groupId, revisionId, true, false, outcome ?? SiloDisposition.Pending, [], null);
             }
@@ -652,7 +726,8 @@ internal sealed partial class SiloCatalogIndex
                 var bound = await ReadRoleIdentityAsync(connection, null, role, cancellationToken).ConfigureAwait(false);
                 if (bound is null)
                 {
-                    items.Add(new(role, sha, required, source, SiloDisposition.Missing, null, "not published in the authenticated prefix"));
+                    items.Add(new(role, sha, required, source, unknown ? SiloDisposition.Unverified : SiloDisposition.Missing,
+                        null, "not published in the authenticated prefix"));
                     continue;
                 }
                 if (!string.Equals(bound.Value.Sha256, sha, StringComparison.Ordinal))
@@ -660,16 +735,40 @@ internal sealed partial class SiloCatalogIndex
                     items.Add(new(role, sha, required, source, SiloDisposition.Conflict, null, "published with another digest"));
                     continue;
                 }
-                var (disposition, _, servedFrom) = await ProbeRoleAsync(connection, stores, role, sha, bound.Value.Length, captureBytes: false,
+                var (disposition, _, servedFrom, damaged) = await ProbeRoleAsync(connection, stores, role, sha, bound.Value.Length, captureBytes: false,
                     fresh, cancellationToken).ConfigureAwait(false);
-                items.Add(new(role, sha, required, source, disposition, servedFrom, null));
+                items.Add(new SiloReopenItem(role, sha, required, source, disposition, servedFrom, null) { Damaged = damaged });
             }
-            var reopenable = items.All(static item => !item.Required || item.Disposition == SiloDisposition.Available);
-            return new(groupId, revisionId, true, reopenable, null, items, json);
+            var reopenable = state == "visible" && items.All(static item => !item.Required || item.Disposition == SiloDisposition.Available);
+            var blocking = items.Where(static item => item.Required && item.Disposition != SiloDisposition.Available)
+                .MaxBy(static item => Array.IndexOf(OutcomeSeverity, item.Disposition));
+            return new(groupId, revisionId, true, reopenable, reopenable ? null : blocking?.Disposition ?? outcome, items, json);
         }
         finally
         {
             _writer.Release();
+        }
+    }
+
+    private async ValueTask<SiloManifestView?> ReadUnprojectedViewAsync(SqliteConnection connection, SiloStoreSet stores,
+        string groupId, string revisionId, string sha, CancellationToken cancellationToken)
+    {
+        var role = new SiloRoleKey(SiloIdentityKind.Manifest, groupId, revisionId);
+        if (await ReadRoleIdentityAsync(connection, null, role, cancellationToken).ConfigureAwait(false) is not { } binding ||
+            binding.Sha256 != sha)
+            return null;
+        var (_, bytes, _, _) = await ProbeRoleAsync(connection, stores, role, sha, binding.Length, captureBytes: true,
+            new SiloFreshEvidence(), cancellationToken).ConfigureAwait(false);
+        if (bytes is null) return null;
+        try
+        {
+            var manifest = SiloJson.ReadManifest(bytes, $"manifest {groupId}/{revisionId}");
+            return manifest.GroupId == groupId && manifest.RevisionId == revisionId && manifest.StorageBindingId == Binding.BindingId
+                ? manifest.View : null;
+        }
+        catch (SiloInvalidObjectException)
+        {
+            return null;
         }
     }
 }
