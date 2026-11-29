@@ -723,7 +723,8 @@ public sealed class SiloArchiveWorkTests
     private static SiloInstalledStorage OpenLocal(SiloInstalledSettings settings, SiloTestStore store, string root, TimeProvider clock,
         SiloTestPayloads? payloads = null) =>
         new(settings, Options.Create(new CameraAgentHostOptions { RawIngressRoot = root }), clock, faults: null, decorateReadStore: null,
-            new SiloInstalledStore(settings, store, _ => ValueTask.FromResult(true)), payloads ?? new SiloTestPayloads());
+            new SiloInstalledStore(settings, store, _ => ValueTask.FromResult(true)), payloads ?? new SiloTestPayloads(),
+            capacity: SiloInfrastructureFixture.InMemoryCapacity);
 
     private static async Task<SiloPublishRecord> PublishInstalledAsync(SiloInstalledStorage source, SiloTestStore store,
         SiloArchiveFixture fixture, SiloGroupDraft draft, CancellationToken token, bool replicateMembers = true)
