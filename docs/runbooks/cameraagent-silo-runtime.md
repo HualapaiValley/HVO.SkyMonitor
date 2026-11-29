@@ -1396,3 +1396,152 @@ is removed only after a complete, empty final inventory.
 - **Trusted host.** All three hosts recorded `hostBridgeReachable`: processes on the host itself reach the instance's
   bridge address. See the topology caveat above.
 - **Power loss.** Physical testing of acknowledged versions on ext4 that honors flush is tracked in #2126.
+
+## Wave 4 CameraAgent campaign
+
+Run `scripts/qualify:cameraagent-silo` from the qualification checkout. Use a native
+Linux amd64 or ARM64 daemon and an owner-only ext4 parent. Give each invocation a
+fresh run root and a separate fresh evidence directory. The local Docker socket
+defaults to the system Unix socket. The qualifier uses a private Docker
+configuration, checks overlapping mounts and reserved names, and reads back
+ownership before removing its containers and networks. Stage the pinned native
+Silo image in Docker before a local build rehearsal.
+
+### Local build rehearsal
+
+```bash
+./scripts/test:cameraagent-silo-qualification
+./scripts/qualify:cameraagent-silo --local-build --smoke --scale 0.0002 \
+  --root "$QUAL_PARENT/smoke" --output "$QUAL_PARENT/smoke-evidence"
+```
+
+The rehearsal publishes the checkout's standalone binary, uses the checked-in
+catalog fixture, and starts stock Silo with `MINIO_FS_OSYNC=on` on a private
+Docker network. It checks the paused start, mono and Bayer publication, exact
+manifest and role reads, capture-ID restore, Silo process recovery, and stock
+compression. The short smoke fixture preserves the canonical UTC slot and
+scene seed for each generated row. Its observations are for the local build.
+
+### Exact release trials
+
+Stage the complete `v0.10.0-beta.1` release asset folder. The qualifier copies
+the assets into private scratch, verifies every entry in `SHA256SUMS`, and
+requires GitHub build provenance for the checksum list, each asset and the
+CameraAgent OCI index digest. The release workflow, source commit and tag
+must agree. The native installer uses the verified assets to provision Silo.
+Supply the accepted centered VirtualSky camera configuration with a continuous
+20-second capture schedule. The qualifier applies it to the paused disposable
+runtime through its KeyPerFile mount and records its SHA-256. Use two distinct
+configurations and fresh installations for mono and Bayer on each architecture.
+
+Run the same commands on both architectures, with fresh output names for each
+sensor and archive profile.
+
+```bash
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --camera-config "$CAMERA_FIXTURE" --replacement-restore \
+  --root "$QUAL_PARENT/local" --output "$EVIDENCE_PARENT/local"
+
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" --same-route-tcp \
+  --root "$QUAL_PARENT/archive" --output "$EVIDENCE_PARENT/archive"
+```
+
+An archive profile is an owner-only JSON file with `endpoint`, `bucket`,
+`storeId`, `caFile`, `credentialFile`, and `control`. Use a dedicated empty
+versioned archive bucket with a separate authority and reader. Follow
+[one-way replication](#provision-one-way-replication) when `source.json` appears
+in the fresh owner-only control directory. The installer provides the local
+source against which to configure the rule. Verify the configured replication
+rule, then create an owner-only `replication-ready` control file. The qualifier
+enables archive verification and resumes the installed runtime. When signaled
+by `disconnect-request` and `reconnect-request`, apply the fault or restore
+connectivity in the disposable archive environment, then create the owner-only
+`disconnected` and `reconnected` files. The qualifier checks live archive state,
+local admissions and exact restore. The optional TCP measurement uses
+`iperf3` in reverse mode against the archive's host during capture.
+
+Run each pressure trial with a dedicated mounted ext4 filesystem. The cap must
+have initial installer headroom and room for the test allocations. Supply the
+maximum permitted filler allocation in MiB. For archive-enabled trials supply
+a fresh archive profile each time. On the qualifier's request file, apply the
+archive-only disconnect or cap, then write the corresponding owner-only
+`disconnect-archive-observed` or `fill-archive-observed` control file.
+
+```bash
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --camera-config "$CAMERA_FIXTURE" --pressure disabled --max-fill-mib "$FILL_MIB" \
+  --root "$CAP_PARENT/disabled" --output "$EVIDENCE_PARENT/disabled"
+
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" \
+  --pressure unreachable --max-fill-mib "$FILL_MIB" \
+  --root "$CAP_PARENT/unreachable" --output "$EVIDENCE_PARENT/unreachable"
+
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --camera-config "$CAMERA_FIXTURE" --archive-profile "$ARCHIVE_PROFILE" \
+  --pressure full --max-fill-mib "$FILL_MIB" \
+  --root "$CAP_PARENT/full" --output "$EVIDENCE_PARENT/full"
+```
+
+The `--replacement-restore` drill uses the signed installer's seal, stage,
+retire, and activate operations on a second empty root on the same local
+daemon. Follow [the replacement-host procedure](#retire-the-writer-and-activate-the-replacement)
+for the independent-host measurement and the archive-enabled takeover
+procedure for an archive recovery. Include the source retirement and target
+generation evidence with the campaign.
+
+### Abrupt power-loss evidence
+
+Use an authorized disposable ext4 filesystem backed by NVMe. Use a witness
+file on independent durable storage. A file witness is created exclusively,
+and each row is flushed and fsynced. Alternatively, direct `--witness -` to
+an independent collector that acknowledges writes only after fsync on its
+own storage. Keep one fresh run and witness per fault window. Atlas records
+the actual cut time in UTC and controls the physical test equipment separately.
+
+```bash
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --camera-config "$CAMERA_FIXTURE" --phase arm --fault-window "$FAULT_WINDOW" \
+  --witness "$EXTERNAL_WITNESS" --root "$QUAL_PARENT/power-loss" \
+  --output "$EVIDENCE_PARENT/arm" --max-seconds 1800
+```
+
+Select `admission`, `staging`, `object-write`, or `group-commit`. Use the
+requested boundary in the witness's `boundaries` array and the timestamp of
+the sample to coordinate the cut. The boundary is an observed interval
+sample. Retain the independently recorded cut time and the equipment
+evidence for the exact injected boundary. A normal timeout, signal, or
+command failure cleans up the disposable run. An abrupt power interruption
+leaves the runtime and installer state on disk for verification.
+
+After power restoration and reboot, give the verifier the same run root
+and release, the retained witness, and the independently observed UTC cut
+time.
+
+```bash
+./scripts/qualify:cameraagent-silo --release-dir "$RELEASE" \
+  --phase verify --fault-utc "$CUT_UTC" \
+  --witness "$EXTERNAL_WITNESS" --root "$QUAL_PARENT/power-loss" \
+  --output "$EVIDENCE_PARENT/verify" --max-seconds 1800
+```
+
+Verification requires a changed boot ID and the original CameraAgent and
+Silo image identities. It reopens witnessed admissions, exact commit segments,
+manifests and required payload versions, then checks sampled interrupted
+groups for complete visibility or continued closure. The witness reports the
+admission and publication boundaries it observed. A capture which finishes
+between the last external witness write and the cut has no external
+acknowledgment. Verification failures retain the isolated runtime for
+investigation and retry. Successful verification cleans up the runtime.
+
+### Read the results
+
+Retain `events.jsonl`, `fixture.jsonl` when present, `report.json` and
+`report.md`. The reports record §10.3 limits, measured observations and the
+epic's comparison baseline. Missing observations stay open. Combine the
+exact-release reports for both architectures, the centered acceptance
+evidence, archive and pressure cases, independent replacement-host evidence
+and Atlas's fault records before making a site decision. Record open
+pipeline reconciliation cases. The product owner gives the explicit site
+go-ahead and operations executes production work.
