@@ -11,8 +11,8 @@
     <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />
     <ProjectReference Include="..\..\src\HVO.SkyMonitor.Deployment.Cli\HVO.SkyMonitor.Deployment.Cli.csproj" />
     <ProjectReference Include="..\..\src\HVO.SkyMonitor.Deployment.Contracts\HVO.SkyMonitor.Deployment.Contracts.csproj" />
-    <EmbeddedResource Include="FrozenRawIngressV14.sql" />
-    <EmbeddedResource Include="FrozenRawIngressV17Delta.sql" />
+    <EmbeddedResource Include="BaselineRawIngress.sql" />
+    <EmbeddedResource Include="BaselineAutomationCounters.sql" />
     <EmbeddedResource Include="ReleaseManifestSchema1.json" />
     <!-- What the release tool writes for its own test inputs (ReleaseAssetsToolTests), which the installer must read. -->
     <EmbeddedResource Include="..\HVO.SkyMonitor.Deployment.Distribution.Tests\Fixtures\ReleaseTool\release.json"
@@ -34,9 +34,6 @@
   <ItemGroup>
     <None Include="../fixtures/virtual-sky/installer-controlled-night.json" Link="Fixtures/installer-controlled-night.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\fixtures\installer-configuration-defaults\*.camera-module.json" Link="Fixtures\installer-configuration-defaults\%(Filename)%(Extension)">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Include="..\fixtures\state-compatibility\previous-release\*" Link="Fixtures\previous-release\%(Filename)%(Extension)">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

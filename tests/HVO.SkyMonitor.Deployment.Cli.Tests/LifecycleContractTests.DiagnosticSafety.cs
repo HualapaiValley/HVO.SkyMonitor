@@ -23,9 +23,9 @@ public sealed partial class LifecycleContractTests
     [DataRow(true, "\u001b[1m\u009b31m\t", "'")]
     public async Task Diagnostic1476_QuotedCredentialAcrossAnsiBoundaryIsRedacted(bool json, string decoration, string quote)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(target, "agent\u001b[31m\"\t\u0085", 1);
         var diagnostic = $"token={decoration}{quote}boundary-redaction-sentinel with spaces\t\u0085{quote}\u001b[0m";
         ExecuteSql(target, "UPDATE automation_definition_revisions SET definition_json='{}';" +

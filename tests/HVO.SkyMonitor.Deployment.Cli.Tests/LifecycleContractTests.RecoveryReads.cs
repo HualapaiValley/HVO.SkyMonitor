@@ -99,7 +99,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("text-key")]
     public async Task UpgradeAsync_FailedCandidateThatLeftACounterInAnotherShape_RecoversOntoItsSnapshot(string shape)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         fixture.Runner.OnComposeUp = image =>
@@ -137,15 +137,15 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_FailedCandidateWhoseLatestAutomationRevisionIsNotJson_NeverCarriesItIntoTheRestoredStore()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var automation = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(automation, FixtureDump(AutomationStore));
+        ExecuteSql(automation, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(automation, "kept", 1);
         fixture.Runner.OnComposeUp = image =>
         {
             if (image != CandidateImageId) return;
-            // The candidate creates a definition whose revision the previous release could not read back.
+            // The candidate creates a definition with an unreadable revision.
             SaveDefinition(automation, "created", 1);
             ExecuteSql(automation, "UPDATE automation_definition_revisions SET definition_json = 'not json' WHERE definition_id = 'created';");
         };
@@ -168,17 +168,14 @@ public sealed partial class LifecycleContractTests
     {
         var fixture = await LifecycleFixture.CreateAsync(
             InstanceLifecycleCondition.Installed, recoveryState: true,
-            installedImage: static image => CurrentStateContract(image) with { RawIngressSchema = "15" });
-        fixture.Runner.CandidateRawIngressSchema = "15";
+            installedImage: CurrentStateContract);
         fixture.Runner.CandidateLabels["io.hvo.skymonitor.minimum-compatible-revision"] = new string('6', 40);
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
-        WriteCanonicalV15RawIngressJournal(fixture.Paths);
         ExecuteSql(RawIngressPath(fixture.Paths),
-            "INSERT INTO capture_control_state(state_key, state, version, updated_unix_ms) VALUES(1, 'running', 3, 0);" +
+            "UPDATE capture_control_state SET version = 3 WHERE state_key = 1;" +
             "INSERT INTO capture_schedule_revisions(revision_id, revision_number, profile_json, profile_sha256, schedule_sha256, source, actor, reason, created_unix_ms) " +
             $"VALUES('r1', 1, CAST('{ProductsProfile}' AS BLOB), '{new string('a', 64)}', '{new string('b', 64)}', 'api', 'owner', NULL, 0);");
-        WriteIdentityLineage(fixture.Paths);
         ExecuteSql(CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, EnvironmentStore),
             EnvironmentalFixtureSchema + "INSERT INTO environmental_observation_journal VALUES(1);");
         // An installed instance's Compose files are owner-only, as the installer writes them; restore-only checks that.

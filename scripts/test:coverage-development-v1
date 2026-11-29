@@ -27,7 +27,8 @@ path = "HVO.SkyMonitor.Astronomy/CameraGeometry.cs"
 release = "tools/HVO.SkyMonitor.Deployment.ReleaseTool/Program.cs"
 retired = "HVO.SkyMonitor.AgentCore/ArtifactUploadManifest.cs"
 baseline = copy.deepcopy(canonical)
-baseline["files"] = {key: copy.deepcopy(canonical["files"][key]) for key in (path, release, retired)}
+baseline["files"] = {key: copy.deepcopy(canonical["files"][key]) for key in (path, release)}
+baseline["files"][retired] = {"line": 0.95, "branch": 0.90}
 baseline_file = scratch / "repo/scripts/coverage/baseline.json"
 baseline_file.parent.mkdir(parents=True)
 baseline_file.write_text(json.dumps(baseline))
@@ -981,13 +982,17 @@ assert result.returncode == 1 and "malformed" in result.stderr
 cases += 1
 print("PASS actual policy rejects an arbitrary new v1 exclusion")
 
-(policy_scripts / "coverage/baseline.json").write_text(json.dumps(canonical))
+prior = copy.deepcopy(canonical)
+prior["files"][retired] = baseline["files"][retired]
+policy_baseline = policy_scripts / "coverage/baseline.json"
+policy_baseline.write_text(json.dumps(prior))
 fixture = policy_scripts.parent
 subprocess.run(["git", "init", "-q", str(fixture)], check=True)
 subprocess.run(["git", "-C", str(fixture), "add", "."], check=True)
 subprocess.run(["git", "-C", str(fixture), "-c", "user.name=Coverage fixture", "-c", "user.email=coverage@example.invalid",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"], check=True)
 subprocess.run(["git", "-C", str(fixture), "update-ref", "refs/remotes/origin/development/v1", "HEAD"], check=True)
+policy_baseline.write_text(json.dumps(canonical))
 source = fixture / "src/HVO.SkyMonitor.Imaging/SceneRenderers.cs"
 for event, base_ref in (("push", ""), ("merge_group", ""), ("pull_request", "development/v1")):
     command = [str(policy_scripts / "coverage:policy"), event, base_ref]
@@ -1001,6 +1006,16 @@ for event, base_ref in (("push", ""), ("merge_group", ""), ("pull_request", "dev
         raise SystemExit(f"Policy accepted a renamed floor source ({event}): {result.stdout}{result.stderr}")
     cases += 1
     print(f"PASS moved SceneRenderers source fails actual policy on {event}")
+    moved = source.with_suffix(".moved.cs")
+    source.rename(moved)
+    source.symlink_to(moved.name)
+    result = subprocess.run(command, capture_output=True, text=True)
+    source.unlink()
+    moved.rename(source)
+    if result.returncode != 1 or "SceneRenderers.cs" not in result.stderr or "symbolic link" not in result.stderr:
+        raise SystemExit(f"Policy accepted a symlink at a floor source ({event}): {result.stdout}{result.stderr}")
+    cases += 1
+    print(f"PASS symbolic link at a floor source fails actual policy on {event}")
     changed_policy = copy.deepcopy(policy)
     changed_policy["retiredSourcePaths"].append("HVO.SkyMonitor.Imaging/SceneRenderers.cs")
     (policy_scripts / "coverage/policy.json").write_text(json.dumps(changed_policy))
@@ -1012,6 +1027,23 @@ for event, base_ref in (("push", ""), ("merge_group", ""), ("pull_request", "dev
         raise SystemExit(f"Policy accepted a new retirement through a JSON edit ({event}): {result.stdout}{result.stderr}")
     cases += 1
     print(f"PASS rename plus retirement JSON edit fails policy on {event}")
+    restored = fixture / "src" / retired
+    restored.touch()
+    result = subprocess.run(command, capture_output=True, text=True)
+    restored.unlink()
+    if result.returncode != 1 or "Reintroduced source" not in result.stderr or retired not in result.stderr:
+        raise SystemExit(f"Policy accepted a reintroduced source without its floor ({event}): {result.stdout}{result.stderr}")
+    cases += 1
+    print(f"PASS retired source needs a floor when reintroduced on {event}")
+    policy_baseline.write_text(json.dumps(prior))
+    restored.symlink_to(source)
+    result = subprocess.run(command, capture_output=True, text=True)
+    restored.unlink()
+    policy_baseline.write_text(json.dumps(canonical))
+    if result.returncode != 1 or retired not in result.stderr or "symbolic link" not in result.stderr:
+        raise SystemExit(f"Policy accepted a symlink at a retired floor source ({event}): {result.stdout}{result.stderr}")
+    cases += 1
+    print(f"PASS symbolic link at a retired floor source fails actual policy on {event}")
 
 # Issue #2071: --skip-deployment-cli path-filtering coverage contract.
 # Real repo: all 27 active floors stay instrumented and enforced with --skip-deployment-cli.

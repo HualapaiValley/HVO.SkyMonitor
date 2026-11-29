@@ -107,55 +107,6 @@ public sealed class EdgeUpgradeLaneTests
     }
 
     [TestMethod]
-    public async Task StartupAbandonsStandardWorkAnEarlierVersionQuarantinedForExpiry()
-    {
-        var root = CreateRoot("expired-conversion");
-        try
-        {
-            var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
-            Guid first;
-            Guid evidenceInvalid;
-            RawCaptureReceipt firstReceipt;
-            using (var provider = CreateProvider(root, clock, liveMaximumQueueAgeSeconds: 10))
-            {
-                var fixture = await StartAsync(provider, root).ConfigureAwait(false);
-                first = await fixture.AcceptAsync(0).ConfigureAwait(false);
-                evidenceInvalid = await fixture.AcceptAsync(1).ConfigureAwait(false);
-                firstReceipt = fixture.Receipts[first];
-                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, CancellationToken.None).ConfigureAwait(false);
-                clock.Now = clock.Now.AddSeconds(11);
-                Assert.IsNull(await fixture.Ingress.ClaimAsync(fixture.Standard, "expiry-test", fixture.Configuration,
-                    CancellationToken.None).ConfigureAwait(false));
-            }
-            // The state an earlier version left behind: expired work quarantined, holding the lane and the raw.
-            // A quarantine for genuinely invalid evidence must survive the conversion.
-            await ExecuteAsync(root, """
-                UPDATE capture_lane_work SET state = 'quarantined', failure_reason = 'processing-expired'
-                WHERE lane_name = 'standard' AND raw_capture_row_id = (SELECT raw_capture_row_id FROM raw_captures WHERE capture_id = $first);
-                UPDATE capture_lane_work SET state = 'quarantined', failure_reason = 'evidence-invalid'
-                WHERE lane_name = 'standard' AND raw_capture_row_id = (SELECT raw_capture_row_id FROM raw_captures WHERE capture_id = $other);
-                UPDATE raw_captures SET retention_hold = 1;
-                """, ("$first", first.ToString("N")), ("$other", evidenceInvalid.ToString("N"))).ConfigureAwait(false);
-            SqliteConnection.ClearAllPools();
-
-            using (var restarted = CreateProvider(root, clock, liveMaximumQueueAgeSeconds: 10))
-            {
-                var fixture = await StartAsync(restarted, root).ConfigureAwait(false);
-                fixture.Receipts[first] = firstReceipt;
-                Assert.AreEqual(("abandoned", "processing-expired"),
-                    await ReadLaneAsync(root, first, "standard").ConfigureAwait(false));
-                Assert.AreEqual(("quarantined", "evidence-invalid"),
-                    await ReadLaneAsync(root, evidenceInvalid, "standard").ConfigureAwait(false));
-                Assert.IsFalse(await fixture.IsHeldAsync(first).ConfigureAwait(false));
-            }
-        }
-        finally
-        {
-            Cleanup(root);
-        }
-    }
-
-    [TestMethod]
     public async Task CorruptRawEvidenceStillQuarantinesAndRefusesCaptures()
     {
         var root = CreateRoot("evidence-corrupt");

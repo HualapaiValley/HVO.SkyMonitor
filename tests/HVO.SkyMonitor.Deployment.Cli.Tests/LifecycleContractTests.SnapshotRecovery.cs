@@ -25,7 +25,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task PendingUpgradeRecovery_IdleCaptureWithNewObservations_KeepsTheJournalSequence()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         var lifecycle = new StoreBackedLifecycleClient(fixture.Paths);
@@ -39,7 +39,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task PendingUpgradeRecovery_CaptureSequencesReservedWithoutFiles_AreNeverHandedOutAgain()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 40, environmentRecordId: 1);
         var lifecycle = new StoreBackedLifecycleClient(fixture.Paths);
@@ -58,7 +58,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_FailedCandidateThatRecordedObservationsWhilePaused_KeepsTheirSequenceAfterTheRestore()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 12, environmentRecordId: 10);
         fixture.Runner.OnComposeUp = image =>
@@ -82,7 +82,7 @@ public sealed partial class LifecycleContractTests
     {
         // A power loss after the candidate started. --resume restores the snapshot and restarts the original, then
         // retries. Between the two, capture admission must stay paused, so no retention or cleanup can run.
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 3, environmentRecordId: 1);
         using var captured = new TemporaryDirectory();
@@ -120,7 +120,7 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_PublishesRecoveryRecordsAndTheSnapshotOnlyAfterEveryDirectoryToTheProductRootIsSynced()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var flushed = new List<string>();
         var atPrepared = new List<string>();
@@ -165,19 +165,16 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task InterruptedUpgradeWithAnUnreadableCandidateJournal_RecoversOntoItsSnapshot()
     {
-        // The installed image and the candidate both run canonical raw-ingress schema 15. The candidate leaves a
+        // Both images start from the same baseline. The candidate leaves a
         // journal the canonical-schema check rejects, and the installer loses power before its own recovery. Both
         // recovery commands must authenticate the recorded snapshot and recover onto it rather than refuse.
         using var fixture = await LifecycleFixture.CreateAsync(
             InstanceLifecycleCondition.Installed, recoveryState: true,
-            installedImage: static image => CurrentStateContract(image) with { RawIngressSchema = "15" });
-        fixture.Runner.CandidateRawIngressSchema = "15";
+            installedImage: CurrentStateContract);
         fixture.Runner.CandidateLabels["io.hvo.skymonitor.minimum-compatible-revision"] = new string('6', 40);
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
-        WriteCanonicalV15RawIngressJournal(fixture.Paths);
-        ExecuteSql(RawIngressPath(fixture.Paths), "INSERT INTO capture_control_state(state_key, state, version, updated_unix_ms) VALUES(1, 'running', 3, 0);");
-        WriteIdentityLineage(fixture.Paths);
+        ExecuteSql(RawIngressPath(fixture.Paths), "UPDATE capture_control_state SET version = 3 WHERE state_key = 1;");
         // An installed instance's Compose files are owner-only, as the installer writes them; restore-only checks that.
         foreach (var file in ComposeFileNames.Select(name => Path.Combine(fixture.Paths.ConfigRoot, "compose", name)))
             SafeFileSystem.WriteTextAtomic(file, await File.ReadAllTextAsync(file));
@@ -217,15 +214,14 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_CheckpointUsesTheFixedInventoryEvenWhenAProfileNamesARetiredStorageRoot()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         const string unrelatedStore = "archive/products/unmanaged.db";
         var unrelated = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, unrelatedStore);
         ExecuteSql(unrelated, "CREATE TABLE example(value TEXT NOT NULL); INSERT INTO example VALUES('preserved');");
-        ExecuteSql(RawIngressPath(fixture.Paths),
-            """
-            CREATE TABLE capture_schedule_revisions (revision_id TEXT PRIMARY KEY, profile_json BLOB NOT NULL);
-            INSERT INTO capture_schedule_revisions VALUES ('r1', CAST('{"storageRoot":"/app/data/archive/../raw"}' AS BLOB));
+        ExecuteSql(RawIngressPath(fixture.Paths), ScheduleRevision + """
+            UPDATE capture_schedule_revisions
+            SET profile_json = CAST('{"storageRoot":"/app/data/archive/../raw"}' AS BLOB);
             """);
 
         await CameraAgentLifecycleManager.ExecuteAsync(
@@ -252,13 +248,10 @@ public sealed partial class LifecycleContractTests
     /// <summary>The counters the real stores carry: per-agent capture sequences, the capture-control version, and environmental observations.</summary>
     private static void SeedCounters(InstallationPaths paths, long captureSequence, long environmentRecordId)
     {
-        ExecuteSql(RawIngressPath(paths),
-            "CREATE TABLE raw_capture_sequences(agent_id TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL CHECK (last_sequence >= 0)) STRICT;" +
-            $"INSERT INTO raw_capture_sequences VALUES('{AgentId}', {captureSequence});" +
-            "CREATE TABLE capture_control_state(state_key INTEGER PRIMARY KEY CHECK (state_key = 1)," +
-            " state TEXT NOT NULL CHECK (state IN ('running', 'pause_requested', 'paused')), version INTEGER NOT NULL CHECK (version >= 0)," +
-            " updated_unix_ms INTEGER NOT NULL) STRICT;" +
-            "INSERT INTO capture_control_state VALUES(1, 'running', 3, 0);");
+        ExecuteSql(RawIngressPath(paths), FormattableString.Invariant($"""
+            INSERT INTO raw_capture_sequences VALUES('{AgentId}', {captureSequence});
+            UPDATE capture_control_state SET version = 3 WHERE state_key = 1;
+            """));
         ExecuteSql(CameraAgentStateSnapshot.StorePath(paths.StateRoot, EnvironmentStore),
             EnvironmentalFixtureSchema +
             FormattableString.Invariant($"INSERT INTO environmental_observation_journal VALUES({environmentRecordId});"));
@@ -300,30 +293,6 @@ public sealed partial class LifecycleContractTests
         command.Parameters.AddWithValue("$table", table);
         command.Parameters.AddWithValue("$column", column);
         return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) == 1;
-    }
-
-    /// <summary>A canonical raw-ingress journal at schema 15: the frozen v14 definitions with the v15 reader version.</summary>
-    private static void WriteCanonicalV15RawIngressJournal(InstallationPaths paths)
-    {
-        var path = RawIngressPath(paths);
-        foreach (var file in CameraAgentStateLayout.SqliteSidecarSuffixes.Select(suffix => path + suffix).Prepend(path))
-        {
-            if (File.Exists(file)) File.Delete(file);
-        }
-        using var stream = typeof(LifecycleContractTests).Assembly.GetManifestResourceStream(
-            "HVO.SkyMonitor.Deployment.Cli.Tests.FrozenRawIngressV14.sql")!;
-        using var reader = new StreamReader(stream);
-        Execute(path, reader.ReadToEnd() + "PRAGMA user_version = 15;");
-        Assert.AreEqual(15L, CameraAgentStatePreflight.ReadRawIngressVersion(path));
-    }
-
-    private static void WriteIdentityLineage(InstallationPaths paths)
-    {
-        var path = CameraAgentStateLayout.IdentityDatabasePath(paths.StateRoot);
-        if (File.Exists(path)) File.Delete(path);
-        Execute(path,
-            "CREATE TABLE __EFMigrationsHistory(MigrationId TEXT PRIMARY KEY, ProductVersion TEXT NOT NULL);" +
-            "INSERT INTO __EFMigrationsHistory VALUES('20261128144428_InitialIdentity', '10.0.0');");
     }
 
     /// <summary>

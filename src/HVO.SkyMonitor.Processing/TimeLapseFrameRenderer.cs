@@ -32,13 +32,8 @@ public sealed record TimeLapseRenderedFrame(
 /// </summary>
 public static class TimeLapseFrameRenderer
 {
-    // Keep released implementations independent of the default selected for newly frozen jobs.
-    public const string LegacyVersion = "hvo-timelapse-stack-display-v2";
-    public const string OriginalColoursVersion = "hvo-timelapse-stack-display-v3-original-colours";
-    public const string Version = OriginalColoursVersion;
-    public const string OverlayVersion = OriginalColoursOverlayVersion;
-    private const string OriginalColoursOverlayVersion = "hvo-timelapse-proportional-overlays-v2-original-colours";
-    private const string LegacyOverlayVersion = "hvo-timelapse-proportional-overlays-v1";
+    public const string Version = "hvo-timelapse-stack-display-v3-original-colours";
+    public const string OverlayVersion = "hvo-timelapse-proportional-overlays-v2-original-colours";
     public const int MaximumColorSourcePixels = LinearBayerReconstruction.MaximumSupportedPixels;
 
     public static string RecipeIdentity(TimeLapseFrameOptions options, string rendererVersion = Version)
@@ -48,7 +43,7 @@ public static class TimeLapseFrameRenderer
         return CaptureContractJson.ComputeCanonicalJsonSha256(new
         {
             Version = rendererVersion,
-            OverlayVersion = rendererVersion == LegacyVersion ? LegacyOverlayVersion : OriginalColoursOverlayVersion,
+            OverlayVersion,
             options,
             mean = Linear16ArithmeticMean.AlgorithmVersion,
             stretch = Mono16DisplayStretch.AlgorithmVersion,
@@ -74,7 +69,7 @@ public static class TimeLapseFrameRenderer
         return CaptureContractJson.ComputeCanonicalJsonSha256(new
         {
             Version = rendererVersion,
-            OverlayVersion = rendererVersion == LegacyVersion ? LegacyOverlayVersion : OriginalColoursOverlayVersion,
+            OverlayVersion,
             options,
             mean = Linear16ArithmeticMean.AlgorithmVersion,
             stretch = Mono16DisplayStretch.AlgorithmVersion,
@@ -188,7 +183,7 @@ public static class TimeLapseFrameRenderer
             ["ROLLING STACK", FormattableString.Invariant($"{sources.Count} frames | {integration.TotalSeconds:0.###} s")],
             ["TIMELAPSE", FormattableString.Invariant($"Video {outputWidth} x {outputHeight}"),
                 FormattableString.Invariant($"Source {layout.Width} x {layout.Height}")]);
-        var layers = CreateLayers(RigProjectionContextFactory.Create(rig), facts, layout.Width, layout.Height, options, rendererVersion);
+        var layers = CreateLayers(RigProjectionContextFactory.Create(rig), facts, layout.Width, layout.Height, options);
         var selected = layers.Select(payload => new PresentationCompositorLayer(payload, true, PresentationRasterBlendMode.Normal, 1_000_000))
             .Concat(additionalLayers ?? []).ToArray();
         var composed = PresentationLayerCompositor.CompositeDisplay(imageLayout, pixels, selected, cancellationToken);
@@ -228,10 +223,8 @@ public static class TimeLapseFrameRenderer
     }
 
     internal static IReadOnlyList<PresentationLayerPayloadV1> CreateLayers(ProjectionContext projection,
-        PresentationMetadataFactsV1 facts, int width, int height, TimeLapseFrameOptions options, string rendererVersion = Version)
+        PresentationMetadataFactsV1 facts, int width, int height, TimeLapseFrameOptions options)
     {
-        ValidateVersion(rendererVersion);
-        var legacy = rendererVersion == LegacyVersion;
         var unit = Math.Min(width, height) / 630d;
         var result = new List<PresentationLayerPayloadV1>();
         if ((options.CardinalDirections || options.ImageCircle) && RigProjectionContextFactory.CreateAnnotationLandmarks(projection) is { } landmarks)
@@ -239,11 +232,11 @@ public static class TimeLapseFrameRenderer
             if (options.ImageCircle)
                 result.Add(PresentationLayerPayloadJson.Create(facts.SourceIdentitySha256, width, height,
                     ellipses: [new(landmarks.Center, landmarks.ImageCircleRadius, landmarks.ImageCircleRadius,
-                        legacy ? new(116, 209, 255) : new(96, 96, 96), new(0, 0, legacy ? 450_000 : 1_000_000),
-                        Math.Clamp((int)Math.Round((legacy ? 2000 : 1000) * unit), 1, 8000))]));
+                        new(96, 96, 96), new(0, 0, 1_000_000),
+                        Math.Clamp((int)Math.Round(1000 * unit), 1, 8000))]));
             if (options.CardinalDirections)
             {
-                var color = legacy ? new PresentationColor(195, 236, 255) : new PresentationColor(255, 255, 255);
+                var color = new PresentationColor(255, 255, 255);
                 var appearance = new PresentationTextAppearanceV3(new(PresentationFontFaceV3.MonoBold,
                     Math.Clamp((int)Math.Round(18000 * unit), 1000, 112000), Math.Clamp((int)Math.Round(720 * unit), 0, 8000),
                     color, new(3, 8, 14), 950000, Math.Clamp((int)Math.Round(4000 * unit), 0, 16000)));
@@ -274,9 +267,8 @@ public static class TimeLapseFrameRenderer
             throw new ArgumentException("Selected time-lapse geometry overlays are unavailable for this rig.", nameof(projection));
         if (options.CornerMetadata)
         {
-            // Pin both palettes explicitly: a shared producer default must not change a retained recipe's bytes.
-            var metadata = PresentationLayerProducers.FromMetadataFacts(facts, width, height,
-                legacy ? new PresentationColor(216, 229, 246) : new PresentationColor(255, 255, 255));
+            // Pin the palette so changes to shared defaults preserve this recipe's bytes.
+            var metadata = PresentationLayerProducers.FromMetadataFacts(facts, width, height, new PresentationColor(255, 255, 255));
             result.Add(PresentationLayerPayloadJson.Create(facts.SourceIdentitySha256, width, height,
                 textBlocks: metadata.TextBlocks.Select(block => block with { Inset = block.Backplate!.Padding + 1 }).ToArray()));
         }
@@ -285,7 +277,7 @@ public static class TimeLapseFrameRenderer
 
     private static void ValidateVersion(string rendererVersion)
     {
-        if (rendererVersion is not (LegacyVersion or OriginalColoursVersion))
+        if (rendererVersion != Version)
             throw new ArgumentOutOfRangeException(nameof(rendererVersion), "Unsupported time-lapse renderer version.");
     }
 

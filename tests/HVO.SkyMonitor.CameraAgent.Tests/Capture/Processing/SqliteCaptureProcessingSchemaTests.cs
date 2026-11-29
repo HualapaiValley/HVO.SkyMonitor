@@ -138,24 +138,6 @@ public sealed partial class SqliteCaptureProcessingSchemaTests
         }
     }
 
-    /// <summary>
-    /// Schema 7 already carries execution history, so the migration to the current schema has to preserve every recorded
-    /// attempt and give each one a route it never wrote. The route the historical row takes must be
-    /// <c>Unknown</c>: the attempt completed before the store recorded routes, so nothing observed whether it ran
-    /// in process or dispatched to the local replay runner, and claiming either would report a value the
-    /// instrument never measured.
-    /// </summary>
-    /// <summary>
-    /// A schema 6 database reaches the current schema in a single migration step, which also needs the attempt-table
-    /// rebuild schema 7 introduces in addition to its own graph delivery tables. Without it the version marker
-    /// advances while the execution route column stays absent, which the schema validation inside the same
-    /// transaction then rejects, so this asserts the column and the preserved row rather than only the marker.
-    /// </summary>
-    /// <summary>
-    /// Applies a legacy schema and seeds the graph revision, execution, execution node, and completed node attempt
-    /// the execution-route migration has to carry forward. Both legacy versions declare the attempt table without
-    /// the route column, so the same insert serves either one.
-    /// </summary>
     [TestMethod]
     public async Task MalformedCurrentSchemaIsRejectedWithoutMutation()
     {

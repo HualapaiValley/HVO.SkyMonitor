@@ -22,9 +22,8 @@ public sealed partial class LifecycleContractTests
     public async Task UpgradeAsync_FailedCandidateThatLeftACounterAtTheEdgeOfTheRange_RecoversAndCarriesOnlyWhatItCanVerify(
         string table, string column, string where, bool carried)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
-        SeedRawIngressImage(fixture.Paths);
         ExecuteSql(RawIngressPath(fixture.Paths), ScheduleRevision +
             "INSERT INTO capture_schedule_state(state_key, active_revision_id, version, updated_unix_ms) VALUES(1, 'profile-00000001-abcdefabcdef', 2, 0);" +
             "INSERT INTO raw_capture_sequences(agent_id, last_sequence) VALUES('agent-1', 5);");
@@ -68,16 +67,16 @@ public sealed partial class LifecycleContractTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task UpgradeAsync_FailedCandidateThatRecordedADefinitionWithANulId_RecoversAndCarriesTheOtherDefinitions()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var automation = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(automation, FixtureDump(AutomationStore));
+        ExecuteSql(automation, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(automation, "kept", 1);
         fixture.Runner.OnComposeUp = image =>
         {
             if (image != CandidateImageId) return;
             // The candidate's revision table no longer checks IDs, and it records a definition whose ID is a lone NUL,
-            // which the previous release's CHECK (length(definition_id) BETWEEN 1 AND 64) refuses.
+            // which the baseline CHECK (length(definition_id) BETWEEN 1 AND 64) refuses.
             ExecuteSql(automation, RelaxedRevisionsTable +
                 $"INSERT INTO automation_definition_revisions(definition_id, version, revision_sha256, definition_json, removed, recorded_unix_ms, actor) VALUES(char(0), 1, '{new string('c', 64)}', '{{}}', 1, 0, 'owner');");
             SaveDefinition(automation, "kept", 2);
@@ -105,7 +104,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("UTF-16be")]
     public async Task UpgradeAsync_FailedCandidateThatRewroteAStoreInUtf16_RecoversAndSaysWhatItCouldNotRead(string encoding)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         fixture.Runner.OnComposeUp = image =>
@@ -139,7 +138,7 @@ public sealed partial class LifecycleContractTests
     [DataRow("apply-verify:" + EnvironmentStore, false)]
     public async Task UpgradeAsync_AFaultAtAnyCarryStep_DegradesOnlyThatStoreAndCompletesTheRestore(string step, bool environmentCarried)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         fixture.Runner.OnComposeUp = image =>

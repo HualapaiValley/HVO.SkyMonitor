@@ -13,7 +13,7 @@ public sealed partial class LifecycleContractTests
         {
             StateContract = CameraAgentStateContract.Current,
             IdentityMigration = "20261128144428_InitialIdentity",
-            RawIngressSchema = "12",
+            RawIngressSchema = BaselineStateFixture.RawIngressVersion,
             CatalogManifestVersion = "2"
         };
 

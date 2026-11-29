@@ -18,7 +18,7 @@ public sealed partial class LifecycleContractTests
     [DataRow(true)]
     public async Task BaselineRollbackPreservesCommittedLedgerAuthority(bool plan)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var raw = Path.Combine(fixture.Paths.StateRoot, "raw");
         var keys = Path.Combine(raw, ".location", "keys");

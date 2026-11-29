@@ -386,28 +386,6 @@ public sealed record LifecycleContinuityBoundary(
     long ReplayPending = 0,
     long ReplayLeased = 0);
 
-public sealed record BackupFileIdentity(
-    string RelativePath,
-    long Length,
-    string Sha256);
-
-public sealed record InstanceBackupManifest(
-    int SchemaVersion,
-    Guid BackupId,
-    Guid InstanceId,
-    Guid OperationId,
-    DateTimeOffset CreatedUtc,
-    string InstanceManifestSha256,
-    string ApplicationIdentitySha256,
-    string ConfigurationSha256,
-    string ComposeModelSha256,
-    CatalogInstallationIdentity Catalog,
-    ImageInstallationIdentity Image,
-    IReadOnlyList<BackupFileIdentity> Files,
-    string ArchiveSha256,
-    long ArchiveLength,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CatalogInstallationIdentity? DeepSkyCatalog = null);
-
 public sealed record LifecycleResult(
     int SchemaVersion,
     LifecycleOperationKind? Operation,

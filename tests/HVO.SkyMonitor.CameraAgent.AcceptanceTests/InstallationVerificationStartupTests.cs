@@ -28,10 +28,10 @@ public sealed partial class InstallationVerificationStartupTests
         }, scratchRoot: Path.GetTempPath()).ConfigureAwait(false);
         using var client = new HttpClient { BaseAddress = host.BaseAddress };
         using var alive = await client.GetAsync(new Uri("/alive", UriKind.Relative)).ConfigureAwait(false);
-        using var health = await client.GetAsync(new Uri("/health", UriKind.Relative)).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.OK, alive.StatusCode);
-        Assert.AreEqual(HttpStatusCode.OK, health.StatusCode);
         Assert.IsTrue(host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStarted.IsCancellationRequested);
+        using var health = await CameraAgentKestrelFixture.WaitForHealthAsync(client).ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.OK, health.StatusCode);
 
         await host.RunWithHostStoppedAsync(root =>
         {

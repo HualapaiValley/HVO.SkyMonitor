@@ -69,14 +69,6 @@ public sealed record CalibrationActiveValidationSnapshot(
     string? BundleIdentitySha256,
     string ReasonCode);
 
-internal sealed record CalibrationReconciliationOperation(
-    string EvidenceKey,
-    string SourceRelativePath,
-    string? QuarantineRelativePath,
-    string Outcome,
-    string Reason,
-    string OperationState);
-
 public sealed class CalibrationLibraryStoreConflictException : InvalidOperationException
 {
     public CalibrationLibraryStoreConflictException()
@@ -615,117 +607,6 @@ public sealed partial class SqliteCalibrationLibraryStore(
         }
     }
 
-    internal async Task<IReadOnlyList<CalibrationReconciliationOperation>> ReadPlannedReconciliationsAsync(
-        CancellationToken cancellationToken)
-    {
-        _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT evidence_key, source_relative_path, quarantine_relative_path,
-                   outcome, reason, operation_state
-            FROM calibration_library_reconciliation
-            WHERE operation_state = 'planned' ORDER BY reconciliation_id;
-            """;
-        var operations = new List<CalibrationReconciliationOperation>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            operations.Add(new CalibrationReconciliationOperation(
-                reader.GetString(0),
-                reader.GetString(1),
-                await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(2),
-                reader.GetString(3),
-                reader.GetString(4),
-                reader.GetString(5)));
-        }
-        return operations;
-    }
-
-    internal async Task PlanReconciliationAsync(
-        CalibrationReconciliationOperation operation,
-        long observedBytes,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(operation);
-        if (operation.OperationState != "planned" || operation.Outcome is not ("adopted" or "failed" or "quarantined") ||
-            operation.EvidenceKey.Length != 64 || observedBytes < 0)
-        {
-            throw new ArgumentException("The calibration reconciliation operation is invalid.", nameof(operation));
-        }
-        _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            using var transaction = BeginImmediate(connection);
-            await ExecuteAsync(connection, transaction, """
-                INSERT INTO calibration_library_reconciliation(
-                    evidence_key, source_relative_path, quarantine_relative_path, outcome, reason,
-                    operation_state, observed_bytes, observed_unix_ms, completed_unix_ms)
-                VALUES ($key, $source, $quarantine, $outcome, $reason, 'planned', $bytes, $now, NULL)
-                ON CONFLICT(evidence_key) DO NOTHING;
-                """, cancellationToken,
-                ("$key", operation.EvidenceKey),
-                ("$source", operation.SourceRelativePath),
-                ("$quarantine", (object?)operation.QuarantineRelativePath ?? DBNull.Value),
-                ("$outcome", operation.Outcome),
-                ("$reason", operation.Reason),
-                ("$bytes", observedBytes),
-                ("$now", Now().ToUnixTimeMilliseconds())).ConfigureAwait(false);
-            var existing = await ReadReconciliationAsync(
-                connection, transaction, operation.EvidenceKey, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidDataException("The calibration reconciliation operation was not persisted.");
-            if (!ReconciliationFactsMatch(existing, operation))
-            {
-                throw new CalibrationLibraryStoreConflictException(
-                    "The calibration reconciliation identity has different durable facts.");
-            }
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    internal async Task CompleteReconciliationAsync(
-        string evidenceKey,
-        string reason,
-        CancellationToken cancellationToken)
-    {
-        _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var now = Now();
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            using var transaction = BeginImmediate(connection);
-            var changed = await ExecuteAsync(connection, transaction, """
-                UPDATE calibration_library_reconciliation
-                SET operation_state = 'completed', completed_unix_ms = COALESCE(completed_unix_ms, $now)
-                WHERE evidence_key = $key;
-                UPDATE calibration_library_state
-                SET last_reconciliation_reason = $reason,
-                    last_reconciliation_unix_ms = $now,
-                    updated_unix_ms = $now
-                WHERE state_key = 1;
-                """, cancellationToken,
-                ("$now", now.ToUnixTimeMilliseconds()),
-                ("$key", evidenceKey),
-                ("$reason", reason)).ConfigureAwait(false);
-            if (changed < 2)
-            {
-                throw new InvalidDataException("The calibration reconciliation operation is missing.");
-            }
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
     public async Task RecordReconciliationResultAsync(
         string reason,
         CancellationToken cancellationToken)
@@ -891,33 +772,6 @@ public sealed partial class SqliteCalibrationLibraryStore(
         var state = await ReadStateAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return state;
-    }
-
-    internal async Task<bool> ContainsPublishedProfileAsync(
-        string profileRelativePath,
-        CancellationToken cancellationToken)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(profileRelativePath);
-        _ = ResolveSafePath(profileRelativePath);
-        _ = await _rawCaptureIngress.InitializeForOperationsAsync(cancellationToken).ConfigureAwait(false);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            using var command = connection.CreateCommand();
-            command.CommandText = """
-                SELECT EXISTS(
-                    SELECT 1 FROM calibration_library_bundles
-                    WHERE profile_relative_path = $profile AND publication_state = 'published');
-                """;
-            command.Parameters.AddWithValue("$profile", profileRelativePath);
-            return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-                CultureInfo.InvariantCulture) == 1;
-        }
-        finally
-        {
-            _gate.Release();
-        }
     }
 
     public async Task<IReadOnlyList<CalibrationLibraryBundleSnapshot>> GetBundlesAsync(
@@ -3136,40 +2990,6 @@ public sealed partial class SqliteCalibrationLibraryStore(
         }
     }
 
-    private static async Task<CalibrationReconciliationOperation?> ReadReconciliationAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        string evidenceKey,
-        CancellationToken cancellationToken)
-    {
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            SELECT source_relative_path, quarantine_relative_path, outcome, reason, operation_state
-            FROM calibration_library_reconciliation WHERE evidence_key = $key;
-            """;
-        command.Parameters.AddWithValue("$key", evidenceKey);
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? new CalibrationReconciliationOperation(
-                evidenceKey,
-                reader.GetString(0),
-                await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(1),
-                reader.GetString(2),
-                reader.GetString(3),
-                reader.GetString(4))
-            : null;
-    }
-
-    private static bool ReconciliationFactsMatch(
-        CalibrationReconciliationOperation existing,
-        CalibrationReconciliationOperation requested)
-        => string.Equals(existing.EvidenceKey, requested.EvidenceKey, StringComparison.OrdinalIgnoreCase) &&
-           string.Equals(existing.SourceRelativePath, requested.SourceRelativePath, StringComparison.Ordinal) &&
-           string.Equals(existing.QuarantineRelativePath, requested.QuarantineRelativePath, StringComparison.Ordinal) &&
-           string.Equals(existing.Outcome, requested.Outcome, StringComparison.Ordinal) &&
-           string.Equals(existing.Reason, requested.Reason, StringComparison.Ordinal);
-
     private async Task<PersistedCommand?> ReadCommandOutsideTransactionAsync(
         string idempotencyKey,
         string expectedCommandKind,
@@ -3259,46 +3079,8 @@ public sealed partial class SqliteCalibrationLibraryStore(
             reason
         });
 
-    private string ResolveSafePath(string relativePath)
-    {
-        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
-        {
-            throw new InvalidDataException("Calibration evidence paths must be relative to CameraAgent storage.");
-        }
-        var path = Path.GetFullPath(Path.Combine(_storageRoot, relativePath));
-        var prefix = string.Concat(Path.TrimEndingDirectorySeparator(_storageRoot), Path.DirectorySeparatorChar);
-        if (!path.StartsWith(
-                prefix,
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-        {
-            throw new InvalidDataException("Calibration evidence path escapes CameraAgent storage.");
-        }
-        RawIngressFileStore.EnsureNoSymbolicLinks(_storageRoot, path);
-        return path;
-    }
-
     private DateTimeOffset Now()
         => DateTimeOffset.FromUnixTimeMilliseconds(_timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
-
-    /// <summary>
-    /// Whether the journal records a capture admission state other than running: a durable pause, or one being
-    /// acquired. Calibration reconciliation runs at host start, before any pause command can be acknowledged, so this
-    /// decides whether it may move evidence. A journal with no recorded state has never been paused.
-    /// </summary>
-    internal async Task<bool> HasDurablePauseAsync(CancellationToken cancellationToken)
-    {
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using (var exists = connection.CreateCommand())
-        {
-            exists.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'capture_control_state';";
-            if (Convert.ToInt64(await exists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 0)
-                return false;
-        }
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT state FROM capture_control_state WHERE state_key = 1;";
-        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is string state &&
-               !string.Equals(state, "running", StringComparison.Ordinal);
-    }
 
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
     {

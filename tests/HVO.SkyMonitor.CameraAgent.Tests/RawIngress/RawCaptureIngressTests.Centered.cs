@@ -7,7 +7,6 @@ using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
@@ -885,35 +884,6 @@ public sealed partial class RawCaptureIngressTests
         await File.WriteAllBytesAsync(sidecarPath, historical, cancellationToken).ConfigureAwait(false);
         return historical;
     }
-
-    private static string LegacyArchiveIdentity(JsonObject receipt)
-    {
-        var staged = receipt.DeepClone().AsObject();
-        staged["storageNode"] = string.Empty;
-        return CaptureContractJson.ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(staged));
-    }
-
-    private static async Task SetArchiveEvidenceAsync(SqliteConnection journal, string identity, CancellationToken token)
-    {
-        using var oldWriter = journal.CreateCommand();
-        oldWriter.CommandText = """
-            UPDATE processing_node_inputs SET identity_sha256 = $identity
-            WHERE node_id = 'ArchiveStorage' AND kind = 'CanonicalContext' AND name = 'centered-archive';
-            """;
-        oldWriter.Parameters.AddWithValue("$identity", identity);
-        Assert.AreEqual(1, await oldWriter.ExecuteNonQueryAsync(token).ConfigureAwait(false));
-    }
-
-    private static async Task<JsonObject> ReadLegacyArchiveReceiptAsync(
-        string receiptPath, string root, CancellationToken cancellationToken)
-    {
-        var receipt = JsonNode.Parse(await File.ReadAllBytesAsync(receiptPath, cancellationToken).ConfigureAwait(false))!.AsObject();
-        receipt.Remove("schemaVersion");
-        receipt["root"] = StorageRootIdentity.Key(root);
-        receipt["storageNode"] = "ArchiveStorage";
-        return receipt;
-    }
-
 
     [TestMethod]
     public async Task CenteredLinearProductPublishesBeforeLaneAckAndSurvivesHotEviction()

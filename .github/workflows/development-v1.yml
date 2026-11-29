@@ -454,18 +454,18 @@ jobs:
               if parsed is None:
                   sys.exit(2)
               component_files[component] = parsed
-          if not all(item in files for item in retired):
-              sys.exit(2)
           if not all(item in files for item in below_aggregate_escapes):
               sys.exit(2)
           all_source_paths = sorted({
               source_relpath(path)
               for mapping in (files, *component_files.values())
               for path in mapping
-          })
+          } | {source_relpath(path) for path in retired})
           try:
               source_entries = ls_tree_entries(all_source_paths)
           except Exception:
+              sys.exit(2)
+          if any(source_relpath(path) in source_entries and path not in files for path in retired):
               sys.exit(2)
           for mapping in (files, *component_files.values()):
               for path in mapping:

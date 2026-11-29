@@ -6,8 +6,7 @@ using Microsoft.Data.Sqlite;
 namespace HVO.SkyMonitor.Deployment;
 
 /// <summary>
-/// Every CameraAgent counter and version token a snapshot restore must never let be handed out again, because each
-/// leaves the instance or is sent back by a client.
+/// CameraAgent counters and version tokens that outlive a snapshot restore in a client or another durable store.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -18,7 +17,8 @@ namespace HVO.SkyMonitor.Deployment;
 /// the installer pauses capture before every snapshot and every restore, so the restored admission state and the live
 /// one are the same paused state, and the installer's own recovery resumes against that version.</item>
 /// <item><see cref="CounterKind.AutoIncrement"/>: the <c>sqlite_sequence</c> high-water of an AUTOINCREMENT table whose
-/// row IDs are put in client action or reference tokens, raised the same way so a rewound table never reissues one.</item>
+/// row IDs are used by clients or by durable state outside the checkpoint, raised the same way so a restored table
+/// never reissues one.</item>
 /// <item><see cref="CounterKind.StateToken"/>: an optimistic-concurrency version a client sends back and that is
 /// compared equal to the current state's. Raising it to the highest value reached would make a token issued for the
 /// lost state match the restored one, so a restored value below the highest value reached becomes one above it: every
@@ -26,8 +26,8 @@ namespace HVO.SkyMonitor.Deployment;
 /// </list>
 /// </para>
 /// <para>
-/// A state token whose singleton row a store creates lazily on first start may be missing from a snapshot. The previous
-/// release then creates it at version 1 from the same configuration, which is the state a token of 1 describes, so a
+/// A state token whose singleton row a store creates lazily on first start may be missing from a snapshot. The restored
+/// image creates it at version 1 from the same configuration, which is the state a token of 1 describes, so a
 /// floor of at most 1 needs no carrying. Automation definitions are versioned per definition: a definition the snapshot
 /// lacks is recorded in the restored store as removed at a version above its highest, so the store's own rule that a
 /// recreated definition continues its revision line keeps every version it handed out from being issued again.
@@ -79,7 +79,7 @@ internal static class CameraAgentStateCounters
 
     private const string RawIngress = "raw/journal/raw-ingress.db";
     private const string Environment = CameraAgentStateLayout.EnvironmentalObservationsStore;
-    private const string Automation = "raw/.automation/local-automations.db";
+    private const string Automation = CameraAgentStateLayout.AutomationStore;
     internal const string AutomationDefinitionVersion = "automation-definition-version";
     private const int MaximumCarryBytes = 4 * 1024 * 1024;
 
@@ -91,6 +91,8 @@ internal static class CameraAgentStateCounters
         new(RawIngress, "named-rig-selection-version", "named_rig_selection", "state_key", "version", CounterKind.StateToken, IntegerKey: true),
         new(RawIngress, "calibration-library-version", "calibration_library_state", "state_key", "version", CounterKind.StateToken, IntegerKey: true),
         new(RawIngress, "processing-graph-registry-version", "processing_graph_registry_state", "state_key", "state_version", CounterKind.StateToken, MissingRowAllowance: 1, IntegerKey: true),
+        new(RawIngress, "centered-view-change-order", "sqlite_sequence", "name", "seq", CounterKind.AutoIncrement,
+            FixedKey: "processing_centered_view_changes"),
         new(Automation, AutomationDefinitionVersion, "automation_definitions", "definition_id", "version", CounterKind.StateToken),
         new(Environment, "environmental-journal-record-id", "sqlite_sequence", "name", "seq", CounterKind.AutoIncrement, FixedKey: "environmental_observation_journal")
     ];
@@ -141,6 +143,16 @@ internal static class CameraAgentStateCounters
         ["processing_outputs.capture_sequence"] = "a copy of a capture sequence",
         ["processing_replay_work.work_id"] = "a local AUTOINCREMENT row ID; replay execution IDs are content- and request-derived",
         ["processing_output_diagnostics.diagnostic_id"] = "a local AUTOINCREMENT row ID, never in a response or token",
+        // Centered product and view state. Silo keeps its publication cursor across a rollback, so the
+        // change order it consumes is carried above. These work rows and their references restore together.
+        ["silo_raw_admissions.raw_capture_row_id"] = "the raw_captures row ID, referenced only within the journal",
+        ["centered_exposure_products.revision"] = "the local product publication worker's ordering key, restored with its cursor and retries",
+        ["processing_centered_product_clock.revision"] = "the local product revision whose settlement timestamp is tracked",
+        ["processing_centered_output_availability.change_id"] = "a local row-order key for selecting availability at a retained cutoff",
+        ["processing_centered_view_intervals.started_order"] = "a copy of the carried view change order, also used for read-only paging",
+        ["processing_centered_view_cursors.consumed_revision"] = "a copy of the local centered product revision",
+        ["processing_centered_view_retry.revision"] = "a copy of the local product revision queued for retry",
+        ["processing_centered_view_trail_work.revision"] = "a local ordering key for projecting trail changes; each projection binds the capture and candidate identities",
         // Environment.
         ["environmental_capture_regime_state.capture_sequence"] = "a copy of a capture sequence",
         ["environmental_acquisition_attempts.attempt_id"] = "a local AUTOINCREMENT row ID, never in a response or token",
@@ -157,6 +169,7 @@ internal static class CameraAgentStateCounters
         ["automation_runs.sequence"] = "a local AUTOINCREMENT row ID, used only as a UI element key",
         ["automation_runs.observed_capture_sequence"] = "a copy of a capture sequence",
         ["automation_progress.last_capture_sequence"] = "a copy of a capture sequence",
+        ["automation_script_stops.definition_version"] = "an attribution copy of the definition version bound to the stopped run",
         // Identity (EF Core).
         ["AspNetRoleClaims.Id"] = "a local AUTOINCREMENT row ID, never in a response or token",
         ["AspNetUserClaims.Id"] = "a local AUTOINCREMENT row ID, never in a response or token",

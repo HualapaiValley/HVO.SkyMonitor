@@ -533,73 +533,20 @@ public sealed class SqliteTimeLapseStoreTests
     }
 
     [TestMethod]
-    public async Task ZeroNineDatabaseRequiresAFreshInstallAndKeepsItsWorkingJob()
-    {
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-legacy");
-        try
-        {
-            await RestoreZeroNineAsync(root);
-            var path = Path.Combine(root, ".time-lapses", "time-lapses.db");
-            var before = await File.ReadAllBytesAsync(path);
-            using var store = new SqliteTimeLapseStore(Options(root), new NightlyClock(NightlyProductFixture.DayEndUtc.AddMinutes(10)));
-            var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
-                await store.GetDayAsync(NightlyProductFixture.ObservingDate, CancellationToken.None));
-            StringAssert.Contains(error.Message, "fresh install required", StringComparison.Ordinal);
-            CollectionAssert.AreEqual(before, await File.ReadAllBytesAsync(path));
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
-    [TestMethod]
-    public async Task NewPresetRecordsItsRendererAndCannotMasqueradeAsAReleasedOrUnknownRecipe()
+    public void NewPresetRecordsItsRendererAndRejectsUnknownOrMismatchedVersions()
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-renderer-preset");
         try
         {
-            await RestoreZeroNineAsync(root);
-            var database = Path.Combine(root, ".time-lapses", "time-lapses.db");
-            using var fixture = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = database,
-                Mode = SqliteOpenMode.ReadOnly,
-                Pooling = false
-            }.ToString());
-            await fixture.OpenAsync();
-            using var preset = fixture.CreateCommand();
-            preset.CommandText = "SELECT preset_json FROM jobs;";
-            var legacy = JsonSerializer.Deserialize<CameraAgentTimeLapsePreset>(
-                (string)(await preset.ExecuteScalarAsync())!, SerializerOptions)!;
-            var settings = new TimeLapseOptions
-            {
-                RigProfileSha256 = HVO.SkyMonitor.Astronomy.RigProjectionContextFactory.CreateProfileHashSha256(legacy.Rig),
-                Frames = legacy.Frames,
-                Timing = legacy.Timing,
-                MaximumDimension = legacy.MaximumDimension
-            };
-            var current = settings.Freeze(NightlyProductFixture.Configuration() with { Rig = legacy.Rig });
+            var current = Options(root).Value.TimeLapses.Freeze(NightlyProductFixture.Configuration());
+
             Assert.AreEqual(TimeLapseFrameRenderer.Version, current.RendererVersion);
             Assert.IsTrue(TimeLapseOptions.Matches(current));
-            Assert.IsTrue(TimeLapseOptions.Matches(legacy));
-            Assert.AreNotEqual(legacy.IdentitySha256, current.IdentitySha256);
-            Assert.AreNotEqual("time-lapse:" + legacy.IdentitySha256, settings.Target);
-            Assert.IsFalse(TimeLapseOptions.Matches(legacy with { RendererVersion = TimeLapseFrameRenderer.Version }));
+            Assert.IsFalse(TimeLapseOptions.Matches(current with { IdentitySha256 = new string('0', 64) }));
             Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = "unknown" }));
-            Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = null }));
+            Assert.IsFalse(TimeLapseOptions.Matches(current with { RendererVersion = string.Empty }));
         }
         finally { Directory.Delete(root, true); }
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only the checked-in 0.9.0 fixture is executed; no user input.")]
-    internal static async Task RestoreZeroNineAsync(string root)
-    {
-        var directory = Path.Combine(root, ".time-lapses");
-        Directory.CreateDirectory(directory);
-        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        { DataSource = Path.Combine(directory, "time-lapses.db"), Pooling = false }.ToString());
-        await connection.OpenAsync();
-        using var command = connection.CreateCommand();
-        command.CommandText = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "time-lapse-v090", "working-job.sql"));
-        await command.ExecuteNonQueryAsync();
     }
 
     [TestMethod]

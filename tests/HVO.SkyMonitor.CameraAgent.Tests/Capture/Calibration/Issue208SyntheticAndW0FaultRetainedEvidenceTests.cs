@@ -153,7 +153,6 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
                     ProductionPaths = new[]
                     {
                         typeof(SyntheticCalibrationReferenceStore).FullName,
-                        typeof(CalibrationLibraryReconciler).FullName,
                         typeof(CalibrationArtifactPublisher).FullName,
                         typeof(VirtualCalibrationAcquisitionCoordinator).FullName,
                         typeof(SqliteCalibrationLibraryStore).FullName,
@@ -174,8 +173,8 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
                         Name = "C208-synthetic",
                         ValidShippedFormat = ReferenceCalibrationProfileV1.CurrentSchemaVersion,
                         ValidBundleCount = 1,
-                        IncompleteCopyCount = 1,
-                        CorruptCopyCount = 1
+                        MissingMemberCount = 1,
+                        CorruptMemberCount = 1
                     },
                     W0Fault = new
                     {
@@ -242,154 +241,91 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
         var started = Stopwatch.GetTimestamp();
         var options = CreateOptions(root);
         var syntheticStore = new SyntheticCalibrationReferenceStore(CalibrationSiloFixture.Publisher(options));
-        var validModel = SyntheticModel(Seed);
+        var token = CancellationToken.None;
+        var model = SyntheticModel(Seed);
+        var light = SyntheticLight(model);
+        var valid = await syntheticStore.GetOrCreateAsync(light, model, token).ConfigureAwait(false);
         var incompleteModel = SyntheticModel(Seed + 1);
-        var corruptModel = SyntheticModel(Seed + 2);
-        var validLight = SyntheticLight(validModel);
-        var valid = await syntheticStore.GetOrCreateAsync(validLight, validModel, CancellationToken.None)
+        var incomplete = await syntheticStore.GetOrCreateAsync(SyntheticLight(incompleteModel), incompleteModel, token)
             .ConfigureAwait(false);
-        var incomplete = await syntheticStore.GetOrCreateAsync(
-            SyntheticLight(incompleteModel), incompleteModel, CancellationToken.None).ConfigureAwait(false);
-        var corrupt = await syntheticStore.GetOrCreateAsync(
-            SyntheticLight(corruptModel), corruptModel, CancellationToken.None).ConfigureAwait(false);
-        var validDirectory = RelativeDirectory(valid);
-        var incompleteDirectory = RelativeDirectory(incomplete);
-        var corruptDirectory = RelativeDirectory(corrupt);
-        var incompleteBundleId = $"synthetic-{Path.GetFileName(incompleteDirectory)[..32].ToUpperInvariant()}";
-        var corruptBundleId = $"synthetic-{Path.GetFileName(corruptDirectory)[..32].ToUpperInvariant()}";
-        var validBefore = HashDirectory(root, validDirectory);
-        Assert.AreEqual(ExpectedSyntheticProfileIdentitySha256, valid.ProfileIdentitySha256);
-        AssertHashesEqual(ExpectedSyntheticFiles, validBefore);
+        var corruptModel = SyntheticModel(Seed + 2);
+        var corrupt = await syntheticStore.GetOrCreateAsync(SyntheticLight(corruptModel), corruptModel, token)
+            .ConfigureAwait(false);
 
-        File.Delete(Resolve(root, $"{incompleteDirectory}/reference-calibration-profile.json"));
-        var incompleteBefore = HashDirectory(root, incompleteDirectory);
-        var corruptPayload = Resolve(root, $"{corruptDirectory}/{CalibrationReferenceKinds.Bias}.bin");
-        var corruptBytes = await File.ReadAllBytesAsync(corruptPayload).ConfigureAwait(false);
-        corruptBytes[0] ^= 0xFF;
-        await File.WriteAllBytesAsync(corruptPayload, corruptBytes).ConfigureAwait(false);
-        var corruptBefore = HashDirectory(root, corruptDirectory);
+        var missing = CalibrationSiloFixture.SyntheticMembers(incomplete)["bias.json"];
+        var locator = await CalibrationSiloFixture.FindMemberAsync(root, missing.ArtifactId, missing.Revision)
+            .ConfigureAwait(false);
+        CalibrationSiloFixture.Objects(root).Delete(locator);
+        var damaged = CalibrationSiloFixture.SyntheticMembers(corrupt)["bias.json"];
+        var damagedBytes = await CalibrationSiloFixture.ReadMemberAsync(root, damaged.ArtifactId, damaged.Revision)
+            .ConfigureAwait(false);
+        damagedBytes[0] ^= 0xFF;
+        await CalibrationSiloFixture.OverrideMemberAsync(root, damaged.ArtifactId, damaged.Revision, damagedBytes)
+            .ConfigureAwait(false);
 
+        var before = HashSiloObjects(root);
         var ingress = new InitializingIngress(root);
-        await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
-        CalibrationLibraryReconciliationSummary first;
-        string validBundleId;
-        using (var store = new SqliteCalibrationLibraryStore(ingress, options, new FixedTimeProvider(FixedUtcNow)) { Silo = CalibrationSiloFixture.Storage(options.Value.RawIngressRoot) })
+        await ingress.InitializeAsync(token).ConfigureAwait(false);
+        var validBundleId = valid.LibraryBundle.BundleId;
+        Assert.AreEqual(ExpectedSyntheticBundleId, validBundleId);
+        Assert.AreEqual(ExpectedSyntheticProfileIdentitySha256, valid.ProfileIdentitySha256);
+        foreach (var (name, member) in CalibrationSiloFixture.SyntheticMembers(valid))
         {
-            var reconciler = new CalibrationLibraryReconciler(store, options);
-            first = await reconciler.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(3, first.Inspected);
-            Assert.AreEqual(1, first.Adopted);
-            Assert.AreEqual(1, first.Quarantined);
-            Assert.AreEqual(1, first.Failed);
-            var bundles = await store.GetBundlesAsync(10, CancellationToken.None).ConfigureAwait(false);
-            Assert.HasCount(1, bundles);
-            validBundleId = bundles[0].Bundle.BundleId;
-            Assert.AreEqual(ExpectedSyntheticBundleId, validBundleId);
-            Assert.AreEqual(CalibrationLibraryBundleSources.SyntheticReferencesV1, bundles[0].Bundle.Source);
-            Assert.AreEqual(valid.ProfileIdentitySha256, bundles[0].Bundle.ProfileIdentitySha256);
-            Assert.AreEqual(valid.LibraryBundle.ProfileRelativePath,
-                bundles[0].Bundle.ProfileRelativePath);
-            var beforeActivation = await store.SelectAsync(validLight, CancellationToken.None).ConfigureAwait(false);
+            var bytes = await CalibrationSiloFixture.ReadMemberAsync(root, member.ArtifactId, member.Revision)
+                .ConfigureAwait(false);
+            Assert.AreEqual(ExpectedSyntheticFiles[name], new FileIdentity(bytes.LongLength, PayloadChecksum.ComputeSha256(bytes)), name);
+        }
+
+        using (var store = OpenLibrary())
+        {
+            var adopted = await store.AdoptPublishedBundleAsync(valid.LibraryBundle, token).ConfigureAwait(false);
+            Assert.AreEqual(validBundleId, adopted.Bundle.BundleId);
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => store.AdoptPublishedBundleAsync(incomplete.LibraryBundle, token))
+                .ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => store.AdoptPublishedBundleAsync(corrupt.LibraryBundle, token))
+                .ConfigureAwait(false);
+            var beforeActivation = await store.SelectAsync(light, token).ConfigureAwait(false);
             Assert.IsFalse(beforeActivation.IsSelected);
             Assert.AreEqual(CalibrationLibraryReasonCodes.Inactive, beforeActivation.ReasonCode);
-            await Assert.ThrowsExactlyAsync<KeyNotFoundException>(() => store.ActivateAsync(
-                incompleteBundleId, "c208-incomplete-must-not-activate", 0, "evidence-harness", null,
-                CancellationToken.None)).ConfigureAwait(false);
-            await Assert.ThrowsExactlyAsync<KeyNotFoundException>(() => store.ActivateAsync(
-                corruptBundleId, "c208-corrupt-must-not-activate", 0, "evidence-harness", null,
-                CancellationToken.None)).ConfigureAwait(false);
         }
 
-        CalibrationLibraryReconciliationSummary restart;
-        CalibrationLibrarySelectionResult selected;
-        using (var restarted = new SqliteCalibrationLibraryStore(ingress, options, new FixedTimeProvider(FixedUtcNow)) { Silo = CalibrationSiloFixture.Storage(options.Value.RawIngressRoot) })
+        using (var restarted = OpenLibrary())
         {
-            restart = await new CalibrationLibraryReconciler(restarted, options)
-                .ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(2, restart.Inspected);
-            Assert.AreEqual(1, restart.Adopted);
-            Assert.AreEqual(0, restart.Quarantined);
-            Assert.AreEqual(1, restart.Failed);
-            _ = await restarted.ActivateAsync(
-                validBundleId, "c208-synthetic-activate", 0, "evidence-harness", "valid v1 selection",
-                CancellationToken.None).ConfigureAwait(false);
-            selected = await restarted.SelectAsync(validLight, CancellationToken.None).ConfigureAwait(false);
+            await restarted.ActivateAsync(validBundleId, "c208-synthetic-activate", 0, "evidence-harness", null, token)
+                .ConfigureAwait(false);
+        }
+
+        using (var reopened = OpenLibrary())
+        {
+            var selected = await reopened.SelectAsync(light, token).ConfigureAwait(false);
             Assert.IsTrue(selected.IsSelected, selected.ReasonCode);
+            Assert.AreEqual(validBundleId, selected.Bundle?.Bundle.BundleId);
         }
 
-        using (var reopened = new SqliteCalibrationLibraryStore(ingress, options, new FixedTimeProvider(FixedUtcNow)) { Silo = CalibrationSiloFixture.Storage(options.Value.RawIngressRoot) })
-        {
-            var restartSelected = await reopened.SelectAsync(validLight, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(restartSelected.IsSelected, restartSelected.ReasonCode);
-            Assert.AreEqual(validBundleId, restartSelected.Bundle?.Bundle.BundleId);
-        }
-
-        var validAfter = HashDirectory(root, validDirectory);
-        AssertHashesEqual(validBefore, validAfter);
-        Assert.IsFalse(Directory.Exists(Resolve(root, incompleteDirectory)));
-        var quarantineDirectory = Directory.EnumerateDirectories(
-            Resolve(root, "quarantine/calibration"), "*", SearchOption.TopDirectoryOnly).Single();
-        var incompleteAfter = HashDirectoryAbsolute(quarantineDirectory);
-        AssertHashesByFileNameEqual(incompleteBefore, incompleteAfter);
-        var corruptAfter = HashDirectory(root, corruptDirectory);
-        AssertHashesEqual(corruptBefore, corruptAfter);
-
+        var after = HashSiloObjects(root);
+        AssertHashesEqual(before, after);
         using var connection = await OpenAsync(root).ConfigureAwait(false);
         var rows = await ReadSqliteSnapshotAsync(connection).ConfigureAwait(false);
-        var corruptReconciliation = await ReadReconciliationSnapshotAsync(connection, corruptDirectory)
-            .ConfigureAwait(false);
         Assert.AreEqual(1L, rows.BundleCount);
         Assert.AreEqual(4L, rows.ArtifactCount);
         Assert.AreEqual(1L, rows.ActivationCount);
         Assert.AreEqual(validBundleId, rows.ActiveBundleId);
-        Assert.AreEqual("failed", corruptReconciliation.Outcome);
-        Assert.AreEqual(CalibrationLibraryReasonCodes.Corrupt, corruptReconciliation.Reason);
-        Assert.AreEqual("completed", corruptReconciliation.OperationState);
-        Assert.IsNull(corruptReconciliation.QuarantineRelativePath);
-        Assert.AreEqual(corruptAfter.Values.Sum(static file => file.Length), corruptReconciliation.ObservedBytes);
-        Assert.IsNotNull(corruptReconciliation.CompletedUnixMs);
         return new SyntheticEvidence(
+            new { WallMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds, SQLite = rows },
             new
             {
-                WallMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-                ValidFiles = validAfter.Count,
-                ValidBytes = validAfter.Values.Sum(static file => file.Length),
-                IncompleteFilesPreserved = incompleteAfter.Count,
-                CorruptFilesPreserved = corruptAfter.Count,
-                SQLite = rows
-            },
-            new
-            {
-                FirstReconciliation = first,
-                RestartReconciliation = restart,
                 ValidBundleId = validBundleId,
                 ValidProfileIdentitySha256 = valid.ProfileIdentitySha256,
-                PinnedValidProfileIdentitySha256 = ExpectedSyntheticProfileIdentitySha256,
-                ValidFiles = validAfter,
                 PinnedValidFiles = ExpectedSyntheticFiles,
-                IncompleteOriginalRelativePath = incompleteDirectory,
-                IncompleteQuarantineRelativePath = Normalize(Path.GetRelativePath(root, quarantineDirectory)),
-                IncompleteFiles = incompleteAfter,
-                IncompleteRejectedBundleId = incompleteBundleId,
-                IncompleteActivationOutcome = nameof(KeyNotFoundException),
-                IncompleteSelectable = false,
-                CorruptRelativePath = corruptDirectory,
-                CorruptFiles = corruptAfter,
-                CorruptRejectedBundleId = corruptBundleId,
-                CorruptActivationOutcome = nameof(KeyNotFoundException),
-                CorruptReconciliation = corruptReconciliation,
+                IncompleteRejectedBundleId = incomplete.LibraryBundle.BundleId,
+                CorruptRejectedBundleId = corrupt.LibraryBundle.BundleId,
                 PublishedBundleCount = rows.BundleCount,
-                SelectedBundleId = selected.Bundle?.Bundle.BundleId,
-                // Both sides are keyed dictionaries; compare as sets, not in enumeration order,
-                // which for the expected initializer is declaration order and for the
-                // hashed directory is ordinal path order.
-                ValidBytesAndPathsPreserved = ExpectedSyntheticFiles.Count == validAfter.Count &&
-                    ExpectedSyntheticFiles.All(file => validAfter.TryGetValue(file.Key, out var after) && after == file.Value),
-                InvalidEvidencePreserved = corruptBefore.SequenceEqual(corruptAfter) &&
-                    incompleteBefore.Values.OrderBy(static file => file.Sha256)
-                        .SequenceEqual(incompleteAfter.Values.OrderBy(static file => file.Sha256)),
-                InvalidEvidenceExcludedFromSQLitePublication = rows.BundleCount == 1
+                SelectedBundleId = rows.ActiveBundleId,
+                SiloObjectVersionsPreserved = true
             });
+
+        SqliteCalibrationLibraryStore OpenLibrary() =>
+            new(ingress, options, new FixedTimeProvider(FixedUtcNow)) { Silo = CalibrationSiloFixture.Storage(root) };
     }
 
     private static async Task<W0FaultTrialEvidence> RunPublicationFaultTrialAsync(
@@ -431,7 +367,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             Assert.IsFalse(beforeRestartSelection.IsSelected);
             Assert.AreEqual(CalibrationLibraryReasonCodes.Missing, beforeRestartSelection.ReasonCode);
             Assert.IsEmpty(await interrupted.Store.GetBundlesAsync(10, CancellationToken.None).ConfigureAwait(false));
-            filesAtFault = HashCalibrationFiles(root);
+            filesAtFault = HashSiloObjects(root);
             using var connection = await OpenAsync(root).ConfigureAwait(false);
             atFault = await ReadSqliteSnapshotAsync(connection).ConfigureAwait(false);
             Assert.AreEqual(0L, atFault.BundleCount);
@@ -461,7 +397,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             afterRestart = await ReadSqliteSnapshotAsync(connection).ConfigureAwait(false);
         }
         var restartMilliseconds = Stopwatch.GetElapsedTime(restartStarted).TotalMilliseconds;
-        var filesAfterRestart = HashCalibrationFiles(root);
+        var filesAfterRestart = HashSiloObjects(root);
         foreach (var file in filesAtFault)
         {
             Assert.IsTrue(filesAfterRestart.TryGetValue(file.Key, out var after), file.Key);
@@ -477,7 +413,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             CalibrationPublicationFaultPoint.AfterPayloadPublished => "calibration-payload-publication",
             CalibrationPublicationFaultPoint.AfterManifestPublished => "calibration-manifest-publication",
             CalibrationPublicationFaultPoint.AfterProfilePublished => "calibration-profile-publication",
-            CalibrationPublicationFaultPoint.DirectorySynced => "calibration-directory-sync",
+            CalibrationPublicationFaultPoint.AfterBundlePublished => "calibration-bundle-publication",
             _ => throw new InvalidOperationException($"Unmapped calibration publication boundary {boundary.Point}.")
         };
         await Phase14ScenarioEvidence.RecordAsync(
@@ -555,7 +491,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
                 CreateCompatibleLight(sqlitePlan), CancellationToken.None).ConfigureAwait(false);
             Assert.IsFalse(inactive.IsSelected);
             Assert.AreEqual(CalibrationLibraryReasonCodes.Inactive, inactive.ReasonCode);
-            sqliteFilesAtFault = HashCalibrationFiles(sqliteRoot);
+            sqliteFilesAtFault = HashSiloObjects(sqliteRoot);
             using var connection = await OpenAsync(sqliteRoot).ConfigureAwait(false);
             sqliteAtFault = await ReadSqliteSnapshotAsync(connection).ConfigureAwait(false);
         }
@@ -584,7 +520,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             sqliteAfterRestart = await ReadSqliteSnapshotAsync(connection).ConfigureAwait(false);
         }
         var sqliteRestartMilliseconds = Stopwatch.GetElapsedTime(sqliteRestartStarted).TotalMilliseconds;
-        var sqliteFilesAfterRestart = HashCalibrationFiles(sqliteRoot);
+        var sqliteFilesAfterRestart = HashSiloObjects(sqliteRoot);
         AssertHashesEqual(sqliteFilesAtFault, sqliteFilesAfterRestart);
         Assert.AreEqual(1L, sqliteAfterRestart.BundleCount);
         Assert.AreEqual(16L, sqliteAfterRestart.ArtifactCount);
@@ -601,7 +537,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
                 Request("c208-w0-after-activation-setup"), CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(CalibrationAcquisitionStates.Published, activationAcquisition.State);
         }
-        var activationFilesBefore = HashCalibrationFiles(activationRoot);
+        var activationFilesBefore = HashSiloObjects(activationRoot);
         const string activationKey = "c208-w0-after-activation-commit";
         const string activationReason = "fault after committed activation";
         var activationInjector = new TargetedFaultInjector(
@@ -658,7 +594,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             activationAfterRestart = await ReadSqliteSnapshotAsync(connection).ConfigureAwait(false);
         }
         var activationRestartMilliseconds = Stopwatch.GetElapsedTime(activationRestartStarted).TotalMilliseconds;
-        AssertHashesEqual(activationFilesBefore, HashCalibrationFiles(activationRoot));
+        AssertHashesEqual(activationFilesBefore, HashSiloObjects(activationRoot));
         Assert.AreEqual(1L, activationAfterRestart.BundleCount);
         Assert.AreEqual(16L, activationAfterRestart.ArtifactCount);
         Assert.AreEqual(1L, activationAfterRestart.ActivationCount);
@@ -746,7 +682,7 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             ++ordinal, "profile-marker", CalibrationPublicationFaultPoint.AfterProfilePublished,
             "/reference-calibration-profile.json"));
         boundaries.Add(new PublicationBoundary(
-            ++ordinal, "profile-directory-sync", CalibrationPublicationFaultPoint.DirectorySynced,
+            ++ordinal, "bundle-envelope", CalibrationPublicationFaultPoint.AfterBundlePublished,
             "/reference-calibration-profile.json"));
         return boundaries;
     }
@@ -897,27 +833,20 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
         };
     }
 
-    private static string RelativeDirectory(SyntheticCalibrationBundle bundle)
-        => Normalize(Path.GetDirectoryName(bundle.LibraryBundle.ProfileRelativePath)!);
-
-    private static Dictionary<string, FileIdentity> HashCalibrationFiles(string root)
+    private static Dictionary<string, FileIdentity> HashSiloObjects(string root)
     {
-        var calibrationRoot = Path.Combine(root, "calibration", "virtual");
-        return Directory.Exists(calibrationRoot)
-            ? HashDirectoryAbsolute(calibrationRoot)
-            : new Dictionary<string, FileIdentity>(StringComparer.Ordinal);
+        var silo = CalibrationSiloFixture.Objects(root);
+        var hashes = new Dictionary<string, FileIdentity>(StringComparer.Ordinal);
+        foreach (var key in silo.Keys("p/"))
+        {
+            foreach (var version in silo.VersionsOf(key))
+            {
+                var bytes = silo.Read(key, version);
+                hashes.Add($"{key}@{version}", new FileIdentity(bytes.LongLength, PayloadChecksum.ComputeSha256(bytes)));
+            }
+        }
+        return hashes;
     }
-
-    private static Dictionary<string, FileIdentity> HashDirectory(string root, string relativeDirectory)
-        => HashDirectoryAbsolute(Resolve(root, relativeDirectory));
-
-    private static Dictionary<string, FileIdentity> HashDirectoryAbsolute(string directory)
-        => Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
-            .Order(StringComparer.Ordinal)
-            .ToDictionary(
-                path => Normalize(Path.GetRelativePath(directory, path)),
-                path => new FileIdentity(new FileInfo(path).Length, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))),
-                StringComparer.Ordinal);
 
     private static void AssertHashesEqual(
         IReadOnlyDictionary<string, FileIdentity> expected,
@@ -936,15 +865,6 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
         }
     }
 
-    private static void AssertHashesByFileNameEqual(
-        IReadOnlyDictionary<string, FileIdentity> expected,
-        IReadOnlyDictionary<string, FileIdentity> actual)
-    {
-        var expectedByName = expected.ToDictionary(static file => Path.GetFileName(file.Key), static file => file.Value);
-        var actualByName = actual.ToDictionary(static file => Path.GetFileName(file.Key), static file => file.Value);
-        AssertHashesEqual(expectedByName, actualByName);
-    }
-
     private static async Task<SqliteSnapshot> ReadSqliteSnapshotAsync(SqliteConnection connection)
         => new(
             await ScalarLongAsync(connection, "SELECT COUNT(*) FROM calibration_library_bundles;").ConfigureAwait(false),
@@ -954,36 +874,6 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             await ScalarLongAsync(connection, "SELECT version FROM calibration_library_state WHERE state_key = 1;").ConfigureAwait(false),
             await ScalarNullableStringAsync(connection, "SELECT active_bundle_id FROM calibration_library_state WHERE state_key = 1;").ConfigureAwait(false),
             await ScalarStringAsync(connection, "SELECT sqlite_version();").ConfigureAwait(false));
-
-    private static async Task<ReconciliationSnapshot> ReadReconciliationSnapshotAsync(
-        SqliteConnection connection,
-        string sourceRelativePath)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT evidence_key, source_relative_path, quarantine_relative_path, outcome, reason,
-                   operation_state, observed_bytes, observed_unix_ms, completed_unix_ms
-            FROM calibration_library_reconciliation
-            WHERE source_relative_path = $source;
-            """;
-        command.Parameters.AddWithValue("$source", sourceRelativePath);
-        using var reader = await command.ExecuteReaderAsync().ConfigureAwait(false);
-        Assert.IsTrue(await reader.ReadAsync().ConfigureAwait(false));
-        var quarantineIsNull = await reader.IsDBNullAsync(2).ConfigureAwait(false);
-        var completedIsNull = await reader.IsDBNullAsync(8).ConfigureAwait(false);
-        var result = new ReconciliationSnapshot(
-            reader.GetString(0),
-            reader.GetString(1),
-            quarantineIsNull ? null : reader.GetString(2),
-            reader.GetString(3),
-            reader.GetString(4),
-            reader.GetString(5),
-            reader.GetInt64(6),
-            reader.GetInt64(7),
-            completedIsNull ? null : reader.GetInt64(8));
-        Assert.IsFalse(await reader.ReadAsync().ConfigureAwait(false));
-        return result;
-    }
 
     private static async Task<long> ScalarLongAsync(SqliteConnection connection, string sql)
     {
@@ -1024,12 +914,6 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
             RawIngressRoot = root,
             RawIngressSqliteBusyTimeoutSeconds = 5
         });
-
-    private static string Resolve(string root, string relativePath)
-        => Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
-
-    private static string Normalize(string path)
-        => path.Replace(Path.DirectorySeparatorChar, '/');
 
     private static string CreateTemporaryRoot(string suffix)
     {
@@ -1297,17 +1181,6 @@ public sealed class Issue208SyntheticAndW0FaultRetainedEvidenceTests
         long StateVersion,
         string? ActiveBundleId,
         string SQLiteVersion);
-
-    private sealed record ReconciliationSnapshot(
-        string EvidenceKey,
-        string SourceRelativePath,
-        string? QuarantineRelativePath,
-        string Outcome,
-        string Reason,
-        string OperationState,
-        long ObservedBytes,
-        long ObservedUnixMs,
-        long? CompletedUnixMs);
 
     private sealed record W0FaultTrialEvidence(
         W0TrialMeasurements Measurements,

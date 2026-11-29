@@ -134,11 +134,11 @@ public sealed partial class LifecycleContractTests
 
     private static async Task<LifecycleFixture> NativeCarryFixtureAsync()
     {
-        var fixture = await MigratingFixtureAsync();
+        var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         SeedCounters(fixture.Paths, captureSequence: 5, environmentRecordId: 10);
         var automation = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(automation, FixtureDump(AutomationStore));
+        ExecuteSql(automation, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(automation, "native-fault", 1);
         // Exceed SQLite's default page cache so rollback must restore pages through native pwrite.
         ExecuteSql(CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore), """

@@ -14,7 +14,6 @@ public sealed partial class LifecycleContractTests
         await RecordInstalledReleaseAsync(fixture, "1.2.0");
         using var newer = CandidateRelease(fixture, out _, version: "1.3.0");
         using var accounts = new PathProgramAccountScope();
-        fixture.Runner.CandidateRawIngressSchema = "13";
         var previous = PathProgramsTrustTests.SetUmask(0x2);
         try
         {

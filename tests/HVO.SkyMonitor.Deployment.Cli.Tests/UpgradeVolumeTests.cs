@@ -57,8 +57,8 @@ public sealed class UpgradeVolumeTests
             installedImage: static image => image with
             {
                 StateContract = "cameraagent-silo-state-v1",
-                IdentityMigration = "20261128144428_InitialIdentity",
-                RawIngressSchema = "12",
+                IdentityMigration = BaselineStateFixture.IdentityMigration,
+                RawIngressSchema = BaselineStateFixture.RawIngressVersion,
                 CatalogManifestVersion = "2",
             });
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
@@ -182,15 +182,19 @@ public sealed class UpgradeVolumeTests
 
     private static void SeedStores(InstallationPaths paths)
     {
-        Execute(CameraAgentStateLayout.IdentityDatabasePath(paths.StateRoot),
-            "CREATE TABLE __EFMigrationsHistory(MigrationId TEXT PRIMARY KEY, ProductVersion TEXT NOT NULL);" +
-            "INSERT INTO __EFMigrationsHistory VALUES('20261128144428_InitialIdentity', '10.0.0');");
-        // A raw journal of a realistic size: two hundred thousand capture rows.
-        Execute(CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot),
-            "PRAGMA journal_mode=WAL; CREATE TABLE captures(id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);" +
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000) " +
-            "INSERT INTO captures(path, sha256) SELECT printf('frames/2026-10-01/%06d/00.bin', i), hex(randomblob(32)) FROM n;" +
-            "PRAGMA user_version=12;");
+        Execute(CameraAgentStateLayout.IdentityDatabasePath(paths.StateRoot), $"""
+            CREATE TABLE __EFMigrationsHistory(MigrationId TEXT PRIMARY KEY, ProductVersion TEXT NOT NULL);
+            INSERT INTO __EFMigrationsHistory VALUES('{BaselineStateFixture.IdentityMigration}', '10.0.0');
+            """);
+        var rawIngressPath = CameraAgentStateLayout.RawIngressDatabasePath(paths.StateRoot);
+        BaselineStateFixture.CreateRawIngress(rawIngressPath);
+        Execute(rawIngressPath, """
+            PRAGMA journal_mode=WAL;
+            INSERT INTO raw_capture_sequences(agent_id, last_sequence) VALUES('volume-fixture', 200000);
+            WITH RECURSIVE sequences(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM sequences WHERE n < 200000)
+            INSERT INTO raw_capture_assignments(capture_id, raw_artifact_id, agent_id, capture_sequence)
+            SELECT printf('%032x', n), printf('%032x', n + 200000), 'volume-fixture', n FROM sequences;
+            """);
     }
 
     private static void Execute(string database, string sql)

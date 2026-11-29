@@ -47,7 +47,7 @@ public sealed partial class ProcessingGraphOperationsTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public async Task LegacyRunManifestReadPreservesFrozenEvidenceAndDoesNotInventPrunedOutputHistory(bool pruned)
+    public async Task MissingManifestLedgerCountsPreserveFrozenEvidenceAndDoNotInventPrunedOutputHistory(bool pruned)
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-manifest-upgrade");
         try
@@ -89,12 +89,12 @@ public sealed partial class ProcessingGraphOperationsTests
                     activeSchema = reader.GetInt64(2);
                     Assert.AreEqual((long)SqliteCaptureProcessingStore.CurrentSchemaVersion, activeSchema);
                 }
-                using var legacy = connection.CreateCommand();
-                legacy.CommandText = "DELETE FROM processing_execution_manifest_counts WHERE ledger_kind='Outputs' AND node_id<>'';";
-                await legacy.ExecuteNonQueryAsync().ConfigureAwait(false);
-                using var legacyReader = await read.ExecuteReaderAsync().ConfigureAwait(false);
-                Assert.IsTrue(await legacyReader.ReadAsync().ConfigureAwait(false));
-                CollectionAssert.AreEqual(frozenPlan, (byte[])legacyReader[0]);
+                using var deleteCounts = connection.CreateCommand();
+                deleteCounts.CommandText = "DELETE FROM processing_execution_manifest_counts WHERE ledger_kind='Outputs' AND node_id<>'';";
+                await deleteCounts.ExecuteNonQueryAsync().ConfigureAwait(false);
+                using var afterDeletion = await read.ExecuteReaderAsync().ConfigureAwait(false);
+                Assert.IsTrue(await afterDeletion.ReadAsync().ConfigureAwait(false));
+                CollectionAssert.AreEqual(frozenPlan, (byte[])afterDeletion[0]);
             }
             using (var restarted = CreateProvider(root))
             {

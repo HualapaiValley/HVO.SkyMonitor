@@ -20,8 +20,7 @@ public enum CalibrationPublicationFaultPoint
     AfterBundlePublished,
     BeforeProfileWrite,
     AfterProfilePublished,
-    DirectorySynced,
-    AfterSqlitePublication,
+    AfterSqlitePublication = 9,
     AfterActivationCommitted
 }
 

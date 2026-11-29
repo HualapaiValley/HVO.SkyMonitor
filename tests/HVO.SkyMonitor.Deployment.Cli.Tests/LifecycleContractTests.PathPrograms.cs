@@ -18,7 +18,6 @@ public sealed partial class LifecycleContractTests
         await RecordInstalledReleaseAsync(fixture, "1.2.0");
         var targets = await SeedPathProgramsAsync(fixture);
         using var newer = CandidateRelease(fixture, out _, version: "1.3.0");
-        fixture.Runner.CandidateRawIngressSchema = "13";
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
         var upgrade = fixture.Request(LifecycleOperationKind.Upgrade) with
         { Release = newer.Folder, DryRun = plan };
@@ -73,7 +72,6 @@ public sealed partial class LifecycleContractTests
         await RecordInstalledReleaseAsync(fixture, "1.2.0");
         var targets = await SeedPathProgramsAsync(fixture);
         using var newer = CandidateRelease(fixture, out _, version: "1.3.0");
-        fixture.Runner.CandidateRawIngressSchema = "13";
         var owner = new FakeOwnerClient(fixture.ApplicationIdentity);
         var request = fixture.Request(LifecycleOperationKind.Upgrade) with
         { Release = newer.Folder };

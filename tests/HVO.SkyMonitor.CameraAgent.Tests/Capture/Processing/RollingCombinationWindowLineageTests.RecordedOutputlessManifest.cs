@@ -11,20 +11,18 @@ public sealed partial class RollingCombinationWindowLineageTests
 {
     [TestMethod]
     [TestCategory("Integration")]
-    [DataRow(4, false, false)]
-    [DataRow(2, false, false)]
-    [DataRow(0, false, false)]
-    [DataRow(4, true, false)]
-    [DataRow(4, false, true)]
-    public async Task LegacyOutputlessWindowRequiresProvableCompleteHistoryAcrossRestart(int history, bool recorded, bool retry)
+    [DataRow(4, false)]
+    [DataRow(2, false)]
+    [DataRow(0, false)]
+    [DataRow(4, true)]
+    public async Task OutputlessWindowRetainsRecordedHistoryAcrossRestartUntilInputsArePruned(int history, bool retry)
     {
         var root = CreateRoot();
         Guid id;
         Guid? sourceId;
-        var initialReason = recorded || (history == WindowSize - 1 && !retry) ? null : CameraAgentRunManifest.UnrecordedInputReason;
         var prunedReason = history > 0
             ? CameraAgentRunManifest.ArtifactEvidenceUnavailableReason
-            : CameraAgentRunManifest.UnrecordedInputReason;
+            : null;
         try
         {
             var configuration = CreateConfiguration(root, syntheticReferences: false);
@@ -59,13 +57,13 @@ public sealed partial class RollingCombinationWindowLineageTests
                     var handler = provider.GetServices<ICaptureLaneHandler>().Single(static candidate => candidate.Lane == "standard");
                     for (var attempt = 1; attempt <= 2; attempt++)
                     {
-                        var lease = (await lanes.ClaimAsync(standard, "legacy-window-retry", configuration, CancellationToken.None).ConfigureAwait(false))!;
+                        var lease = (await lanes.ClaimAsync(standard, "recorded-window-retry", configuration, CancellationToken.None).ConfigureAwait(false))!;
                         fault.Arm();
                         var result = await handler.HandleAsync(lease.Context, CancellationToken.None).ConfigureAwait(false);
                         Assert.AreEqual(CaptureLaneHandlerOutcome.RetryableFailure, result.Outcome);
                         if (attempt == 1) await lanes.ReleaseAsync(lease, CancellationToken.None).ConfigureAwait(false);
                         else Assert.AreEqual(CaptureLaneHandlerOutcome.TerminalFailure, await lanes.FailAsync(lease,
-                            CaptureLaneHandlerResult.Terminal("legacy-window-retry-ended"), CancellationToken.None).ConfigureAwait(false));
+                            CaptureLaneHandlerResult.Terminal("recorded-window-retry-ended"), CancellationToken.None).ConfigureAwait(false));
                     }
                 }
                 else
@@ -84,24 +82,13 @@ public sealed partial class RollingCombinationWindowLineageTests
                 CollectionAssert.AreEquivalent(Enumerable.Range(-history, history).ToArray(), rolling.Inputs.Select(static input => input.WindowPosition).ToArray());
                 sourceId = rolling.Inputs.Count == 0 ? null : rolling.Inputs[0].ArtifactId;
                 await RunManifestTestAssertions.ResponseAsync(operations, id).ConfigureAwait(false);
-                if (!recorded)
-                    await ProcessingGraphOperationsTests.ReplaceManifestCounterAsync(root, id, "frozenOutputInputCounts", null).ConfigureAwait(false);
-                await RunManifestTestAssertions.ResponseAsync(operations, id, initialReason).ConfigureAwait(false);
             }
             SqliteConnection.ClearAllPools();
             using (var reopened = CreateProvider(root))
             {
                 await reopened.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
                 var operations = reopened.GetRequiredService<ProcessingGraphOperationsCoordinator>();
-                await RunManifestTestAssertions.ResponseAsync(operations, id, initialReason).ConfigureAwait(false);
-                if (!recorded)
-                {
-                    // Restoring the actual cardinality proves that a short window was valid,
-                    // but removing it cannot prove whether an older short window lost pins.
-                    await ProcessingGraphOperationsTests.ReplaceManifestCounterAsync(root, id, "frozenOutputInputCounts", $"{{\"rolling\":{history}}}").ConfigureAwait(false);
-                    await RunManifestTestAssertions.ResponseAsync(operations, id).ConfigureAwait(false);
-                    await ProcessingGraphOperationsTests.ReplaceManifestCounterAsync(root, id, "frozenOutputInputCounts", null).ConfigureAwait(false);
-                }
+                await RunManifestTestAssertions.ResponseAsync(operations, id).ConfigureAwait(false);
                 if (sourceId is { } artifactId)
                 {
                     var store = reopened.GetRequiredService<SqliteCaptureProcessingStore>();

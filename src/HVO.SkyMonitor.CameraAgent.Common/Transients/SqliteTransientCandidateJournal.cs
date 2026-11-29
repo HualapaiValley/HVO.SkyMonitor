@@ -27,8 +27,6 @@ public enum TransientCandidateWorkflowPhase
     IdentityAllocated,
     CandidatePersisted,
     Finalized,
-    HandoffPending,
-    Acknowledged,
     Quarantined
 }
 
@@ -53,14 +51,10 @@ public sealed record TransientCandidateJournalEntry(
     string ReservationIdentitySha256,
     string? CandidatePayloadSha256,
     string? FinalizationReceiptIdentitySha256,
-    string? SubmissionIdentitySha256,
-    string? AcknowledgementPayloadSha256,
     bool SourceHoldReleased,
     string? QuarantineReason,
     TransientCandidateV1? Candidate,
-    TransientFinalizationReceiptV1? FinalizationReceipt,
-    TransientCandidateSubmissionEnvelopeV1? Submission,
-    TransientCandidateSubmissionAcknowledgementV1? Acknowledgement);
+    TransientFinalizationReceiptV1? FinalizationReceipt);
 
 public sealed record TransientCandidateReservationResult(
     TransientCandidateReservationDisposition Disposition,
@@ -81,8 +75,6 @@ public interface ITransientCandidateJournal
     ValueTask StageCaptureAsync(
         CaptureLaneHandlerContext context,
         CancellationToken cancellationToken);
-
-    ValueTask CompleteCaptureAsync(Guid artifactId, CancellationToken cancellationToken);
 
     ValueTask<TransientCandidateReservationResult> ReserveAsync(
         TransientCandidateReservation reservation,
@@ -222,58 +214,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             _faultInjector.Inject(TransientCandidateFaultPoint.BeforeStageCommit);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             _faultInjector.Inject(TransientCandidateFaultPoint.AfterStageCommit);
-        }
-        finally
-        {
-            lifecycleGate.Release();
-        }
-    }
-
-    public async ValueTask CompleteCaptureAsync(Guid artifactId, CancellationToken cancellationToken)
-    {
-        ArgumentOutOfRangeException.ThrowIfEqual(artifactId, Guid.Empty);
-        EnsureEdgeMode();
-        var lifecycleGate = RawIngressLifecycleLock.ForRoot(_root);
-        await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            using var transaction = BeginImmediate(connection);
-            long rawRowId;
-            string state;
-            using (var read = connection.CreateCommand())
-            {
-                read.Transaction = transaction;
-                read.CommandText = "SELECT raw_capture_row_id, state FROM transient_capture_work WHERE artifact_id = $artifact;";
-                read.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
-                using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    throw new InvalidOperationException("Transient capture work is not durably staged.");
-                }
-                rawRowId = reader.GetInt64(0);
-                state = reader.GetString(1);
-            }
-            if (state == "completed")
-            {
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                return;
-            }
-            if (state != "pending")
-            {
-                throw new InvalidOperationException("Transient capture work already has candidate or quarantine state.");
-            }
-            using (var update = connection.CreateCommand())
-            {
-                update.Transaction = transaction;
-                update.CommandText = "UPDATE transient_capture_work SET state = 'completed', updated_unix_ms = $now WHERE artifact_id = $artifact AND state = 'pending';";
-                update.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
-                update.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
-                await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-            await RecomputeRawHoldAsync(connection, transaction, rawRowId, cancellationToken).ConfigureAwait(false);
-            await UpdatePressureAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -506,7 +446,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             receipt.ReceiptIdentitySha256,
             TransientCandidateFaultPoint.BeforeFinalizationCommit,
             TransientCandidateFaultPoint.AfterFinalizationCommit,
-            releaseHold: _mode == TransientOperatingMode.Edge,
+            releaseHold: true,
             cancellationToken);
     }
 
@@ -558,7 +498,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         Guid candidateId,
         Guid eventId,
         string agentId,
-        IReadOnlyList<TransientSourceEvidenceReferenceV1>? sources,
+        IReadOnlyList<TransientSourceEvidenceReferenceV1> sources,
         TransientEventState state,
         TransientCandidateWorkflowPhase phase,
         TransientCandidateState? candidateState,
@@ -579,10 +519,9 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var transaction = BeginImmediate(connection);
             var current = await ReadRequiredAsync(connection, transaction, candidateId, eventId, cancellationToken).ConfigureAwait(false);
-            var sourcesMatch = sources is null ||
-                (phase == TransientCandidateWorkflowPhase.Finalized
-                    ? sources.All(current.Sources.Contains)
-                    : current.Sources.SequenceEqual(sources));
+            var sourcesMatch = phase == TransientCandidateWorkflowPhase.Finalized
+                ? sources.All(current.Sources.Contains)
+                : current.Sources.SequenceEqual(sources);
             if (!string.Equals(current.AgentId, agentId, StringComparison.Ordinal) || !sourcesMatch)
             {
                 await QuarantineConflictAsync(
@@ -593,28 +532,13 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             }
             if (phase != TransientCandidateWorkflowPhase.CandidatePersisted && current.CandidatePayloadSha256 is null)
             {
-                throw new InvalidOperationException("Canonical candidate evidence must be durable before finalization or handoff.");
-            }
-            if (phase == TransientCandidateWorkflowPhase.HandoffPending)
-            {
-                var submission = TransientCandidateDeliveryJson.ParseSubmission(payload).Value!;
-                var candidatePayload = TransientContractJson.Serialize(submission.Candidate);
-                var candidateSha = Convert.ToHexString(SHA256.HashData(candidatePayload));
-                if (!string.Equals(candidateSha, current.CandidatePayloadSha256, StringComparison.Ordinal))
-                {
-                    await QuarantineConflictAsync(
-                        connection, transaction, candidateId, eventId, "submission-candidate-conflict", cancellationToken).ConfigureAwait(false);
-                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                    throw new TransientCandidateIdentityConflictException(
-                        "Hybrid submission candidate differs from durable canonical candidate evidence.");
-                }
+                throw new InvalidOperationException("Canonical candidate evidence must be durable before finalization.");
             }
 
             var existingIdentity = identityColumn switch
             {
                 "candidate_payload_sha256" => current.CandidatePayloadSha256,
                 "finalization_receipt_identity_sha256" => current.FinalizationReceiptIdentitySha256,
-                "submission_identity_sha256" => current.SubmissionIdentitySha256,
                 _ => throw new InvalidOperationException("Unsupported transient payload identity column.")
             };
             if (existingIdentity is not null)
@@ -641,11 +565,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                             WHEN state IN ('validated', 'rejected', 'needs_review') THEN state
                             ELSE $state
                         END,
-                        phase = CASE
-                            WHEN phase = 'acknowledged' THEN phase
-                            WHEN phase = 'handoff_pending' AND $phase = 'finalized' THEN phase
-                            ELSE $phase
-                        END,
+                        phase = $phase,
                         candidate_state = COALESCE($candidate_state, candidate_state),
                         {payloadColumn} = $payload,
                         {identityColumn} = $identity,
@@ -700,7 +620,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                         {
                             TransientCandidateWorkflowPhase.CandidatePersisted => "candidate-persisted",
                             TransientCandidateWorkflowPhase.Finalized => "event-finalized",
-                            TransientCandidateWorkflowPhase.HandoffPending => "relay-pending",
                             _ => throw new InvalidOperationException("Unsupported transient stage event phase.")
                         };
                         await TransientStageEventWriter.RecordAsync(connection, transaction, rawCaptureRowId,
@@ -910,6 +829,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
     {
         var candidate = reservation.CandidateId.ToString("N");
         var eventId = reservation.EventId.ToString("N");
+        // Reservation retries compare every persisted column, including the unused baseline columns.
         var candidateFacts = await ReadDurableFactsAsync(
             connection,
             transaction,
@@ -1342,14 +1262,10 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             reservationIdentity,
             null,
             null,
-            null,
-            null,
             SourceHoldReleased: false,
             QuarantineReason: null,
             Candidate: null,
-            FinalizationReceipt: null,
-            Submission: null,
-            Acknowledgement: null);
+            FinalizationReceipt: null);
         return new ReservationAttempt(
             Retry: false,
             new TransientCandidateReservationResult(TransientCandidateReservationDisposition.Created, entry));
@@ -1900,9 +1816,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
     private static string? VerifyPersistedEntry(
         TransientCandidateJournalEntry entry,
         byte[]? candidatePayload,
-        byte[]? finalizationPayload,
-        byte[]? submissionPayload,
-        byte[]? acknowledgementPayload)
+        byte[]? finalizationPayload)
     {
         if (entry.Sources.Count == 0 ||
             entry.Sources.Any(source => !TransientContractJson.ValidateSourceEvidence(source).IsValid))
@@ -1968,62 +1882,9 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             }
         }
 
-        if ((submissionPayload is null) != (entry.SubmissionIdentitySha256 is null) ||
-            (submissionPayload is null) != (entry.Submission is null))
-        {
-            return "submission-presence-mismatch";
-        }
-        if (submissionPayload is not null)
-        {
-            if (entry.Submission is null || entry.Candidate is null ||
-                !submissionPayload.AsSpan().SequenceEqual(
-                    TransientCandidateDeliveryJson.Serialize(entry.Submission)) ||
-                !string.Equals(
-                    entry.Submission.SubmissionIdentitySha256,
-                    entry.SubmissionIdentitySha256,
-                    StringComparison.Ordinal) ||
-                entry.Submission.CandidateId != entry.CandidateId ||
-                entry.Submission.EventId != entry.EventId ||
-                !TransientContractJson.Serialize(entry.Submission.Candidate).AsSpan().SequenceEqual(
-                    TransientContractJson.Serialize(entry.Candidate)))
-            {
-                return "submission-content-mismatch";
-            }
-        }
-
-        if ((acknowledgementPayload is null) != (entry.AcknowledgementPayloadSha256 is null) ||
-            (acknowledgementPayload is null) != (entry.Acknowledgement is null))
-        {
-            return "acknowledgement-presence-mismatch";
-        }
-        if (acknowledgementPayload is not null)
-        {
-            if (entry.Acknowledgement is null || entry.Submission is null ||
-                !acknowledgementPayload.AsSpan().SequenceEqual(
-                    TransientCandidateDeliveryJson.Serialize(entry.Acknowledgement)) ||
-                !string.Equals(
-                    Convert.ToHexString(SHA256.HashData(acknowledgementPayload)),
-                    entry.AcknowledgementPayloadSha256,
-                    StringComparison.Ordinal) ||
-                !TransientCandidateDeliveryJson.Matches(entry.Acknowledgement, entry.Submission))
-            {
-                return "acknowledgement-content-mismatch";
-            }
-        }
-
         if (entry.SourceHoldReleased && entry.FinalizationReceipt is null)
         {
             return "hold-release-mismatch";
-        }
-        if (entry.Acknowledgement is not null &&
-            entry.Phase is not (TransientCandidateWorkflowPhase.Acknowledged or TransientCandidateWorkflowPhase.Quarantined))
-        {
-            return "acknowledgement-phase-mismatch";
-        }
-        if (entry.Submission is not null && entry.Acknowledgement is null &&
-            entry.Phase is not (TransientCandidateWorkflowPhase.HandoffPending or TransientCandidateWorkflowPhase.Quarantined))
-        {
-            return "submission-phase-mismatch";
         }
         return null;
     }
@@ -2113,8 +1974,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 SELECT event_id, agent_id, mode, required, state, phase,
                        reservation_identity_sha256, candidate_payload_sha256, candidate_payload,
                        finalization_receipt_identity_sha256, finalization_payload,
-                       submission_identity_sha256, submission_payload,
-                       acknowledgement_payload_sha256, acknowledgement_payload,
                        source_hold_released, quarantine_reason,
                        timeout_unix_ms, created_unix_ms, updated_unix_ms
                 FROM transient_candidates WHERE candidate_id = $candidate;
@@ -2146,25 +2005,11 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             var finalization = finalizationPayload is null
                 ? null
                 : TransientCandidateDeliveryJson.ParseFinalization(finalizationPayload).Value;
-            var submissionIdentity = await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11);
-            var submissionPayload = await reader.IsDBNullAsync(12, cancellationToken).ConfigureAwait(false)
-                ? null
-                : (byte[])reader[12];
-            var submission = submissionPayload is null
-                ? null
-                : TransientCandidateDeliveryJson.ParseSubmission(submissionPayload).Value;
-            var acknowledgementSha = await reader.IsDBNullAsync(13, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(13);
-            var acknowledgementPayload = await reader.IsDBNullAsync(14, cancellationToken).ConfigureAwait(false)
-                ? null
-                : (byte[])reader[14];
-            var acknowledgement = acknowledgementPayload is null
-                ? null
-                : TransientCandidateDeliveryJson.ParseAcknowledgement(acknowledgementPayload).Value;
-            var sourceHoldReleased = reader.GetBoolean(15);
-            var quarantineReason = await reader.IsDBNullAsync(16, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(16);
-            var timeout = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(17));
-            created = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(18));
-            updated = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(19));
+            var sourceHoldReleased = reader.GetBoolean(11);
+            var quarantineReason = await reader.IsDBNullAsync(12, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(12);
+            var timeout = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(13));
+            created = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(14));
+            updated = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(15));
             var sources = await ReadSourcesAfterReaderAsync(
                 reader, connection, transaction, candidateId, cancellationToken).ConfigureAwait(false);
             var entry = new TransientCandidateJournalEntry(
@@ -2182,20 +2027,14 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 reservationIdentity,
                 candidatePayloadSha,
                 finalizationIdentity,
-                submissionIdentity,
-                acknowledgementSha,
                 sourceHoldReleased,
                 quarantineReason,
                 candidate,
-                finalization,
-                submission,
-                acknowledgement);
+                finalization);
             var mismatch = VerifyPersistedEntry(
                 entry,
                 candidatePayload,
-                finalizationPayload,
-                submissionPayload,
-                acknowledgementPayload);
+                finalizationPayload);
             if (mismatch is not null)
             {
                 await QuarantinePersistedMismatchAsync(
@@ -2334,12 +2173,8 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
 
     private static string WritePhase(TransientCandidateWorkflowPhase phase) => phase switch
     {
-        TransientCandidateWorkflowPhase.IdentityAllocated => "reserved",
         TransientCandidateWorkflowPhase.CandidatePersisted => "candidate_persisted",
         TransientCandidateWorkflowPhase.Finalized => "finalized",
-        TransientCandidateWorkflowPhase.HandoffPending => "handoff_pending",
-        TransientCandidateWorkflowPhase.Acknowledged => "acknowledged",
-        TransientCandidateWorkflowPhase.Quarantined => "quarantined",
         _ => throw new ArgumentOutOfRangeException(nameof(phase))
     };
 
@@ -2348,8 +2183,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         "reserved" => TransientCandidateWorkflowPhase.IdentityAllocated,
         "candidate_persisted" => TransientCandidateWorkflowPhase.CandidatePersisted,
         "finalized" => TransientCandidateWorkflowPhase.Finalized,
-        "handoff_pending" => TransientCandidateWorkflowPhase.HandoffPending,
-        "acknowledged" => TransientCandidateWorkflowPhase.Acknowledged,
         "quarantined" => TransientCandidateWorkflowPhase.Quarantined,
         _ => throw new InvalidDataException("Transient candidate journal contains an unsupported workflow phase.")
     };

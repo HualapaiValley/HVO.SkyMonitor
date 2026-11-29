@@ -77,11 +77,15 @@ for baseline in "${baselines[@]}"; do
   }
 done
 
+# Historical retirements may lose their baseline entries only while the source
+# is absent. Restoring a retired source requires a reviewed canonical floor.
 for retired in "${retired_source_paths[@]}"; do
-  jq --exit-status --slurp --arg path "$retired" 'any(.[]; .files[$path] != null)' "${baselines[@]}" > /dev/null || {
-    printf 'Pinned retired source %s has no canonical coverage floor.\n' "$retired" >&2
-    exit 1
-  }
+  if [[ -e "src/$retired" || -L "src/$retired" ]]; then
+    jq --exit-status --arg path "$retired" '.files[$path] != null' scripts/coverage/baseline.json > /dev/null || {
+      printf 'Reintroduced source %s has no canonical coverage floor.\n' "$retired" >&2
+      exit 1
+    }
+  fi
 done
 
 # Source disappearance is not retirement. Check every baseline on every event,
@@ -90,8 +94,8 @@ for baseline in "${baselines[@]}"; do
   while IFS= read -r path; do
     source_path="$path"
     [[ "$path" == tools/* ]] || source_path="src/$path"
-    if [[ ! -f "$source_path" ]] && ! is_retired_source "$path"; then
-      printf 'Required source path %s in %s is missing and is not a pinned retired path; restore it or review its move and floor mapping.\n' \
+    if [[ -L "$source_path" ]] || { [[ ! -f "$source_path" ]] && ! is_retired_source "$path"; }; then
+      printf 'Required source path %s in %s is a symbolic link or is missing and is not a pinned retired path; restore it or review its move and floor mapping.\n' \
         "$path" "$baseline" >&2
       exit 1
     fi
@@ -185,13 +189,17 @@ removed_cameraagent_floors=(
   'HVO.SkyMonitor.CameraAgent.Common/Upload/ArtifactUploadClient.cs'
   'HVO.SkyMonitor.CameraAgent.Common/Upload/SqliteArtifactOutbox.cs'
 )
-removed_floors_json="$(
-  for path in "${removed_cameraagent_floors[@]}"; do
+absent_sources_json() {
+  local path
+  for path in "$@"; do
     if [[ ! -e "src/$path" && ! -L "src/$path" ]]; then
       printf '%s\n' "$path"
     fi
   done | jq -Rnc '[inputs]'
-)"
+}
+
+retired_floors_json="$(absent_sources_json "${retired_source_paths[@]}")"
+removed_floors_json="$(absent_sources_json "${retired_source_paths[@]}" "${removed_cameraagent_floors[@]}")"
 environmental_outbox='HVO.SkyMonitor.CameraAgent.Common/Environmental/SqliteEnvironmentalObservationOutbox.cs'
 environmental_store='HVO.SkyMonitor.CameraAgent.Common/Environmental/SqliteEnvironmentalObservationStore.cs'
 
@@ -202,7 +210,7 @@ for baseline in "${baselines[@]}"; do
   fi
 
   git show "origin/$base_ref:$baseline" > "$comparison_dir/base.json"
-  component_retirements='[]'
+  component_retirements="$retired_floors_json"
   renamed_environmental=''
   if [[ "$baseline" == scripts/coverage/baseline.cameraagent.json ]]; then
     component_retirements="$removed_floors_json"
@@ -227,9 +235,8 @@ for baseline in "${baselines[@]}"; do
          else
            $path
          end) as $candidatePath |
-        $candidate.files[$candidatePath] != null and
-        $candidate.files[$candidatePath].line >= .value.line and
-        $candidate.files[$candidatePath].branch >= .value.branch
+        $candidate.files[$candidatePath] as $floor |
+        $floor != null and $floor.line >= .value.line and $floor.branch >= .value.branch
       end)
   ' "$baseline" > /dev/null || {
     printf 'Coverage baseline %s is weaker than origin/%s.\n' "$baseline" "$base_ref" >&2
@@ -247,7 +254,7 @@ for baseline in "${baselines[@]}"; do
     printf 'Coverage baseline %s weakened the floor of a moved local file primitive.\n' "$baseline" >&2
     exit 1
   }
-  printf 'Coverage baseline %s is at or above origin/%s.\n' "$baseline" "$base_ref"
+  printf 'Coverage baseline %s satisfies policy against origin/%s.\n' "$baseline" "$base_ref"
 done
 
 printf 'Coverage policy accepted %s baselines.\n' "${#baselines[@]}"
