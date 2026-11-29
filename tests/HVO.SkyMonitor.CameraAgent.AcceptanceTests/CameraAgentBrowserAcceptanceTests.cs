@@ -2957,7 +2957,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         while (DateTimeOffset.UtcNow < deadline)
         {
             await page.GotoAsync("/gallery").ConfigureAwait(false);
-            await page.Locator(".gallery-state, .prototype-gallery-grid").First.WaitForAsync().ConfigureAwait(false);
+            await page.Locator(".gallery-state, #galleryEmpty, .prototype-gallery-grid").First.WaitForAsync().ConfigureAwait(false);
             if (await page.Locator(".capture-card").CountAsync().ConfigureAwait(false) >= minimumCards &&
                 await page.GetByRole(AriaRole.Button, new() { Name = "Older captures" }).CountAsync().ConfigureAwait(false) > 0)
             {

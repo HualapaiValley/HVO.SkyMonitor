@@ -22,9 +22,36 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 {
     private const int MaximumSweepsPerTick = 8;
 
+    private string _status = "awaiting-storage";
+
+    private CameraAgentSiloCapacity? _capacity;
+
+    internal CameraAgentSiloCapacity? Capacity => Volatile.Read(ref _capacity);
+
+    internal string Status => Volatile.Read(ref _status);
+
     public bool Ready => storage.BindingVerified && raw.SiloAdmissionsReady;
 
-    public ValueTask SetPolicyAsync(CameraAgentSiloRetentionPolicy policy, CancellationToken cancellationToken)
+    public async ValueTask<CameraAgentSiloRetentionSettings> ReadSettingsAsync(string? afterPin, CancellationToken cancellationToken)
+    {
+        const int pageSize = 50;
+        if (afterPin is not null) SiloText.RequireToken(afterPin, nameof(afterPin), 128);
+        var policy = await storage.Index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
+        var pins = await storage.Index.ReadActivePinsAsync(afterPin, pageSize + 1, cancellationToken).ConfigureAwait(false);
+        return new(ToPublicPolicy(policy), pins.Take(pageSize).ToArray(), pins.Count > pageSize ? pins[pageSize - 1].PinId : null);
+    }
+
+    private static CameraAgentSiloRetentionPolicy ToPublicPolicy(SiloRetentionPolicy policy) => new(policy.ExpiryHeld,
+        policy.Roles.Select(static role => new CameraAgentSiloRolePolicy(role.Role, role.MaximumAge, role.ExpireUnderPressure,
+            role.AllowLastCopyExpiry)).ToArray(),
+        policy.CaptureProfiles?.Select(static profile => new CameraAgentSiloCaptureRetentionProfile(profile.Name,
+            profile.Variants.Select(static variant => new CameraAgentSiloCaptureVariantRetention(variant.Role, variant.MaximumAge,
+                variant.MediaType, variant.Variant)).ToArray(), profile.WindowIds, profile.SkyConditions)).ToArray());
+
+    public ValueTask SetPolicyAsync(CameraAgentSiloRetentionPolicy policy, CancellationToken cancellationToken) =>
+        storage.Retention.SetPolicyAsync(ToInternalPolicy(policy), cancellationToken);
+
+    private static SiloRetentionPolicy ToInternalPolicy(CameraAgentSiloRetentionPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(policy.Roles);
@@ -40,10 +67,10 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
                 return new SiloCaptureVariantRetention(variant.Role, variant.MaximumAge, variant.MediaType, variant.Variant);
             }).ToArray(), profile.WindowIds, profile.SkyConditions);
         }).ToArray();
-        return storage.Retention.SetPolicyAsync(new(policy.ExpiryHeld, policy.Roles.Select(static role =>
-            new SiloRoleRetention(role.Role, role.MaximumAge, role.ExpireUnderPressure, role.AllowLastCopyExpiry)).ToArray(),
-            profiles),
-            cancellationToken);
+        var converted = new SiloRetentionPolicy(policy.ExpiryHeld, policy.Roles.Select(static role =>
+            new SiloRoleRetention(role.Role, role.MaximumAge, role.ExpireUnderPressure, role.AllowLastCopyExpiry)).ToArray(), profiles);
+        converted.Validate();
+        return converted;
     }
 
     public ValueTask SetPinAsync(CameraAgentSiloPin pin, CancellationToken cancellationToken)
@@ -62,8 +89,16 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         return storage.Retention.SetPinAsync(pin.PinId, new(kind, pin.ArtifactId, pin.Revision), pin.Active, pin.Reason, cancellationToken);
     }
 
-    public async ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> DryRunAsync(
-        DateTimeOffset asOfUtc, bool underPressure, CancellationToken cancellationToken)
+    public ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> DryRunAsync(
+        DateTimeOffset asOfUtc, bool underPressure, CancellationToken cancellationToken) =>
+        PreviewCoreAsync(asOfUtc, underPressure, cancellationToken);
+
+    public ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
+        CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken) =>
+        PreviewCoreAsync(request.AsOfUtc, request.UnderPressure, cancellationToken, ToInternalPolicy(request.Policy));
+
+    private async ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewCoreAsync(
+        DateTimeOffset asOfUtc, bool underPressure, CancellationToken cancellationToken, SiloRetentionPolicy? proposed = null)
     {
         IReadOnlyList<SiloRetentionHold> holds;
         var lifecycle = RawIngressLifecycleLock.ForRoot(options.Value.RawIngressRoot);
@@ -76,10 +111,13 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         {
             lifecycle.Release();
         }
-        var candidates = await storage.Retention.DryRunAsync(asOfUtc, underPressure, holds, cancellationToken).ConfigureAwait(false);
+        var candidates = await storage.Retention.DryRunAsync(asOfUtc, underPressure, holds, cancellationToken, proposed).ConfigureAwait(false);
         return candidates.Select(static item => new CameraAgentSiloRetentionCandidate(item.Locator.Key, item.Locator.VersionId,
             item.Decision, item.References.Select(static reference => reference.Role).OfType<string>().Distinct(StringComparer.Ordinal).ToArray(),
-            item.References.Count > 0 ? item.References[0].Identity.Length : 0)).ToArray();
+            item.References.Count > 0 ? item.References[0].Identity.Length : item.OrphanLength ?? 0)
+        {
+            CaptureProfiles = item.CaptureProfiles?.OfType<string>().Distinct(StringComparer.Ordinal).ToArray()
+        }).ToArray();
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
@@ -104,18 +142,23 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             {
                 return;
             }
-            catch (SiloCatalogDivergedException exception)
+            catch (SiloCatalogDivergedException)
             {
                 status = "catalog-diverged";
-                ReportCatalogDivergence(logger, exception);
+                ReportCatalogDivergence(logger);
             }
             catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException or
                 SiloConflictException or SiloDataException or Microsoft.Data.Sqlite.SqliteException)
             {
                 status = "reconciliation-blocked";
-                ReportFailure(logger, exception);
+                ReportFailure(logger);
             }
-            if (status != previous) ReportState(logger, status);
+            Volatile.Write(ref _status, status);
+            if (status != previous)
+            {
+                SiloOperationsTelemetry.RecordRetention(status);
+                ReportState(logger, status);
+            }
             previous = status;
         } while (await NextTickAsync(timer, stoppingToken).ConfigureAwait(false));
     }
@@ -134,14 +177,14 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             {
                 return;
             }
-            catch (SiloCatalogDivergedException exception)
+            catch (SiloCatalogDivergedException)
             {
-                ReportCatalogDivergence(logger, exception);
+                ReportCatalogDivergence(logger);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SiloConflictException or
                 SiloDataException or Microsoft.Data.Sqlite.SqliteException)
             {
-                ReportFailure(logger, exception);
+                ReportFailure(logger);
             }
         } while (await NextTickAsync(timer, stoppingToken).ConfigureAwait(false));
     }
@@ -160,7 +203,9 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
 
     internal ValueTask<string> RunAsync(CancellationToken cancellationToken)
     {
-        var headroom = storage.DiskBudget.Observe();
+        var headroom = storage.DiskBudget.ReadCapacity();
+        Volatile.Write(ref _capacity, headroom);
+        if (headroom is not null) SiloOperationsTelemetry.RecordHeadroom(headroom.AvailableBytes);
         var capacity = headroom is { } observed ? new StorageCapacity(observed.TotalBytes, observed.AvailableBytes) : default;
         var root = options.Value.RawIngressRoot;
         services.GetRequiredService<StoragePressureState>().Set(new(
@@ -269,8 +314,8 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
     private static partial void ReportState(ILogger logger, string state);
 
     [LoggerMessage(7399, LogLevel.Warning, "CameraAgent Silo retention reconciliation is blocked")]
-    private static partial void ReportFailure(ILogger logger, Exception exception);
+    private static partial void ReportFailure(ILogger logger);
 
     [LoggerMessage(7400, LogLevel.Warning, "CameraAgent Silo retention is blocked because the catalog diverged from the journal")]
-    private static partial void ReportCatalogDivergence(ILogger logger, Exception exception);
+    private static partial void ReportCatalogDivergence(ILogger logger);
 }

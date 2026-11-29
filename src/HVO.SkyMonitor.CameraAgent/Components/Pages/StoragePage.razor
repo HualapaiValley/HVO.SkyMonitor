@@ -51,6 +51,8 @@ else
         <div class="ops-note-banner storage-pressure" role="status"><span class="status-icon warning" aria-hidden="true"></span><span><strong>Pressure detected.</strong> Silo can expire eligible objects under its configured pressure policy. Held evidence stays pinned.</span></div>
     }
 
+    <SiloStorageStatus RefreshUtc="@summary.CapturedUtc" />
+
     <div class="ops-grid sidebar-right">
         <section class="ops-panel storage-capacity" aria-labelledby="storage-capacity-heading">
             <header class="ops-panel-heading">
@@ -203,9 +205,8 @@ else
         </div>
     </section>
 
-    @if (_dialogOpen && _system is not null)
+    @if (_dialogOpen)
     {
-        var retention = _system.Retention;
         <dialog class="action-dialog operations-dialog storage-dialog" aria-labelledby="storage-policy-dialog-heading" aria-describedby="storage-policy-dialog-description" @ref="_dialogElement" @oncancel="CloseDialog">
             <div class="dialog-header">
                 <div><p class="eyebrow">Retention policy</p><h2 id="storage-policy-dialog-heading">How this agent keeps local evidence</h2></div>
@@ -215,17 +216,21 @@ else
             </div>
             <p id="storage-policy-dialog-description" class="dialog-intro">Retention uses exact Silo versions. The installed Silo policy controls age limits, pressure expiry and protected inputs.</p>
             <div class="storage-dialog-body">
-                <h3>Sweeps and disk pressure</h3>
-                <dl class="ops-facts">
-                    <div><dt>Raw ingress reserve</dt><dd>@OperationsPage.FormatBytes(retention.RawIngressReserveBytes)</dd></div>
-                </dl>
-                <h3>Environment observations</h3>
-                <dl class="ops-facts">
-                    <div><dt>History</dt><dd>@(retention.EnvironmentalHistoryEnabled ? "Collected" : "Not collected")</dd></div>
-                    <div><dt>Kept for</dt><dd>@Days(retention.EnvironmentalRetentionDays)</dd></div>
-                    <div><dt>At most</dt><dd>@retention.EnvironmentalMaximumHistoryCount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) observations</dd></div>
-                    <div><dt>Size cap</dt><dd>@OperationsPage.FormatBytes(retention.EnvironmentalMaximumHistoryBytes)</dd></div>
-                </dl>
+                <SiloRetentionPanel />
+                @if (_system?.Retention is { } retention)
+                {
+                    <h3>Sweeps and disk pressure</h3>
+                    <dl class="ops-facts">
+                        <div><dt>Raw ingress reserve</dt><dd>@OperationsPage.FormatBytes(retention.RawIngressReserveBytes)</dd></div>
+                    </dl>
+                    <h3>Environment observations</h3>
+                    <dl class="ops-facts">
+                        <div><dt>History</dt><dd>@(retention.EnvironmentalHistoryEnabled ? "Collected" : "Not collected")</dd></div>
+                        <div><dt>Kept for</dt><dd>@Days(retention.EnvironmentalRetentionDays)</dd></div>
+                        <div><dt>At most</dt><dd>@retention.EnvironmentalMaximumHistoryCount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) observations</dd></div>
+                        <div><dt>Size cap</dt><dd>@OperationsPage.FormatBytes(retention.EnvironmentalMaximumHistoryBytes)</dd></div>
+                    </dl>
+                }
             </div>
             <footer>
                 <button type="button" id="storage-policy-close" class="button primary" @onclick="CloseDialog">Close</button>

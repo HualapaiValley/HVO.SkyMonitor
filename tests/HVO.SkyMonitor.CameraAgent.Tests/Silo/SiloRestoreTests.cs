@@ -179,7 +179,26 @@ public sealed class SiloRestoreTests
         var delayed = plan.Objects.Single(item => item.State == "retrieval-required");
         Assert.AreEqual(cold.VersionId, delayed.Version!.VersionId);
         Assert.AreEqual(member.Length, delayed.Bytes);
-        Assert.AreEqual("incomplete", (await restore.ExecuteAsync(Batch(request, plan), token).ConfigureAwait(false)).State);
+        Assert.IsGreaterThan(0L, plan.OnlineBytes);
+        var progress = new List<CameraAgentSiloRestoreProgress>();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var batch = Batch(request, plan);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => restore.ExecuteAsync(batch, async update =>
+        {
+            if (update.VerifiedBytes > 0) await cancellation.CancelAsync().ConfigureAwait(false);
+        }, cancellation.Token).AsTask()).ConfigureAwait(false);
+        var partial = await restore.ExecuteAsync(batch, update =>
+        {
+            progress.Add(update);
+            return ValueTask.CompletedTask;
+        }, token).ConfigureAwait(false);
+        Assert.AreEqual("incomplete", partial.State);
+        Assert.IsNull(partial.Next);
+        Assert.IsTrue(partial.Objects.Any(static item => item.Reused));
+        Assert.IsTrue(partial.Objects.Any(static item => item.State == "retrieval-required"));
+        CollectionAssert.AreEqual(Enumerable.Range(1, plan.Objects.Count).ToArray(),
+            progress.Select(static update => update.CompletedObjects).ToArray());
+        Assert.AreEqual(plan.OnlineBytes, progress[^1].VerifiedBytes);
     }
 
     [TestMethod]

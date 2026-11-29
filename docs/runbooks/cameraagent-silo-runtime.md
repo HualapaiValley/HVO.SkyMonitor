@@ -291,6 +291,93 @@ at any unsettled gap. A settled publication with an expiry shows `policy-expired
 receipt. Each receipt reports its verification time. Retain exact receipt identities and digests with
 recovery records for selected restores.
 
+### Local operator workflow
+
+Sign in as this CameraAgent's site owner. **Operations** shows local publication,
+display and storage admission separately from archive verification. Open
+**Storage & retention** to see the installed storage profile, physical headroom,
+reserves, raw and publication staging, restore-cache use, retention reason and
+alarms. The archive row shows whether replication is disabled, waiting on proof,
+reachable, or blocked, with the backlog and contiguous verification cutoff when
+available. Backlog bytes are logical estimates. A reachable archive and an
+empty backlog do not establish backup or recovery readiness.
+
+For a local-only installation, omit `CameraAgent:SiloArchive`. Confirm **Local-only
+Silo** and **Disabled** archive verification. Start with expiry held. The Archive
+gallery is empty until the first capture is published. In **Storage & retention
+→ Retention policy**, inspect the policy document and active exact-version pins.
+Paste a proposed policy, select **Simulate disk pressure** if needed, then run
+**Dry run**. Review the totals and exact version decisions before applying the
+previewed policy. Adding or releasing a pin invalidates the preview. Use the
+artifact ID and revision or the manifest group ID and revision from capture
+detail. Both identify roles owned by this instance.
+
+The same owner controls are available under `/api/v1/operations/silo`. Use a local
+owner API key with read access for inspection and read-write access for changes
+or downloading into the cache. Browser-session mutations require antiforgery
+validation. Keep keys out of URLs and logs.
+
+| Method and route | Result |
+| --- | --- |
+| `GET /status` | Local readiness, physical capacity and reserves, staging and cache use, archive verification, and bounded alarm codes |
+| `GET /retention?afterPin=<cursor>` | Current policy and one page of active exact-version pins |
+| `POST /retention/preview` | Evaluate the proposed `policy` with `asOfUtc` and `underPressure`, without installing it |
+| `GET /retention/dry-run` | Evaluate the installed policy at the requested time and pressure scenario |
+| `PUT /retention/policy`, `PUT /retention/pin` | Journal a policy or update an exact-version pin |
+| `POST /restore/plan`, `/restore/batch`, `/restore/file` | Plan, verify or read a bounded selection through the same restore contract below |
+
+Keep the dry-run timestamp fixed when comparing policies. `within-policy` means
+the version is not due. `held-reference` covers holds, shared retained references,
+leases, staging and unsettled authority. `verify-survivor` requires the worker to
+prove and protect an archive copy before local eviction.
+`last-copy-policy-or-survivor-required` needs explicit expiry authorization or a
+protected survivor. `expire-role` proposes permanent role expiry.
+`confirmed-abandoned` describes an unreferenced exact version. These forecasts
+do not authorize a deletion. The sweep rechecks holds, authority, protection and
+physical reclaim budget before acting. The dry run can show eligibility while
+the policy's expiry hold is on.
+
+For capacity triage, measure actual allocated growth over representative day,
+twilight and night windows. Divide free bytes above the installer, catalog,
+cleanup and in-flight reserves by measured net allocated bytes per hour.
+Account separately for the Silo and State filesystems when they differ. Size
+staging and restore-cache limits for the real cadence and expected outage or
+restore window. Use the smaller usable margin. Avoid treating logical expiry
+bytes as free space. If storage admission pauses, check the physical margin,
+staging fill and reclaim alarms before changing retention. If reclamation is
+waiting, check for actual free-space recovery or trash drain. Follow the Silo
+lifecycle procedure for any restart and leave manually managed bucket contents
+alone. During an archive outage, check target capacity, TLS, credentials and
+replication on the qualified pairing while local publication and display
+continue where their own requirements are met.
+
+In Archive, open a capture and select **Inspect capture revisions**. The existing
+preview and revision navigation is preserved. The Silo inspection lists exact
+published groups and revision identities and the available roles, including
+raw. A centered view can also be inspected by its selected base and revision.
+Local and archived describe a transfer source. Temporarily unavailable means
+the source could not be checked. Expired means a policy disposition exists,
+and missing means an expected version could not be found. An archived delayed
+copy can require retrieval before a transfer is possible.
+
+Review the estimated online bytes before selecting **Restore this page**.
+Progress counts checked objects and verified logical bytes. A partial result
+keeps the page available for retry and reports each unavailable input. Cancel
+to interrupt the current restore. Already verified cache entries can be reused
+when retrying the same selection. A completed batch can move to the next page
+using its cursor. A changed selection requires a fresh inspection.
+
+For incident recovery, leave capture paused or fenced while you check writer
+binding, exact local history and surviving backup evidence. Use `silo-verify`
+and the instance recovery procedure for the installed release. A selected
+restore populates a bounded cache for inspection and reuse. Instance recovery
+requires the verified backup, generation witnesses and recovery cutoffs
+described in the [cutover contract](../planning/cameraagent-silo-cutover.md#75-recovery).
+The archive cutoff here measures replication verification. Read admission,
+authority and complete-publication cutoffs from recovery evidence when available
+in the installed release (#1972). After recovery, verify local publication and
+display, physical reserves and any archive gap before resuming capture.
+
 ### Restore through the instance cache
 
 Use the instance lifecycle token in `X-HVO-Installation-Token` on these POST routes under
@@ -369,6 +456,8 @@ New installations start with expiry held. Use the authenticated lifecycle routes
 
 | Request | Parameters or body |
 | --- | --- |
+| `GET /` | Current policy and a page of active pins. Pass the returned `nextPin` as `afterPin` to continue. |
+| `POST /preview` | Supply `policy`, `asOfUtc` and `underPressure` to preview a proposed policy. |
 | `GET /dry-run` | Supply `asOfUtc` and `underPressure`. The response identifies physical versions, participating roles, and candidate decisions. |
 | `PUT /policy` | Supply `expiryHeld` and `roles`. Each role may specify `maximumAge` as a .NET duration, `expireUnderPressure`, and `allowLastCopyExpiry`. Use a role name for a specific rule or `full`, `display`, or `metadata` for a tier default. |
 | `PUT /pin` | Supply `pinId`, `kind` (`member` or `manifest`), `artifactId`, `revision`, `active`, and `reason`. Use the same pin ID with `active: false` to release it. |
@@ -706,7 +795,11 @@ Never disable the old key before step 6 shows the new key ready.
   `--json` also reports `headroom` (`availableBytes`, `totalBytes`, `requiredBytes`, `state`), `archive` (`state`,
   `reason`, `certificateMatchesInstall`), `writerAccessKeyId`, `writerRotated` (the fence has changed since install)
   and `fenceVersionId`.
-- **Health** uses Silo's `/minio/health/live` in Compose and the writer binding and journal-head probe in CameraAgent.
+- **Health** uses Silo's `/minio/health/live` in Compose. CameraAgent's `/alive`
+  reports process liveness. Its `/health` dependency checks report local Silo
+  publication readiness, disk pressure and capture admission. The optional
+  archive check can be degraded independently of local publication. A healthy
+  process does not imply that capture can continue under disk pressure.
 - **Capacity** uses the installer headroom reserve and the CameraAgent staging limits below. Silo purges
   `.minio.sys/tmp/.trash` on Silo restart (contract 7.4). Reclaim budgets and policy are tracked in #1970 and #1973.
 

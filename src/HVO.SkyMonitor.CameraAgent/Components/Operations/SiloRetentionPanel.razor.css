@@ -1,0 +1,15 @@
+textarea, code {
+    font-family: var(--bs-font-monospace);
+}
+
+.silo-actions, .silo-pin {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .75rem;
+    margin-block: .75rem;
+}
+
+.silo-versions {
+    overflow-wrap: anywhere;
+}

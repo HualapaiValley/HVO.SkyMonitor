@@ -32,8 +32,9 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     public SiloInstalledStorage(SiloInstalledSettings settings, IOptions<CameraAgentHostOptions> options, TimeProvider clock,
         ISiloFaults? faults = null, Func<ISiloObjectStore, ISiloObjectStore>? decorateReadStore = null,
-        IConfiguration? configuration = null)
-        : this(settings, options, clock, faults, decorateReadStore, installedStore: null, payloadSpool: null, configuration: configuration)
+        IConfiguration? configuration = null, IStorageCapacityProvider? capacity = null)
+        : this(settings, options, clock, faults, decorateReadStore, installedStore: null, payloadSpool: null,
+            configuration: configuration, capacity: capacity)
     {
     }
 
@@ -89,7 +90,7 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     internal SiloRetention Retention { get; }
 
-    internal ISiloDiskBudget DiskBudget { get; }
+    internal SiloDiskBudget DiskBudget { get; }
 
     internal SiloRestore Restore { get; }
 
@@ -97,6 +98,19 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
         new(Index, Catalog.Stores, RestoreCache, calendar, () => BindingVerified, Retention.ReadUnsettledTarget);
 
     private SiloRestoreCache RestoreCache { get; }
+
+    internal (long? TrashBytes, int Pending, long MeasuredBytes, bool DeleteUnsettled) ReadReclamation()
+    {
+        var state = SiloRetentionState.Read(PhysicalState);
+        var reclaim = state.ReclaimLedger;
+        return (reclaim?.Floor.TrashBytes, reclaim?.Entries.Count ?? 0,
+            reclaim?.Entries.Sum(static entry => entry.Allocation?.Bytes ?? 0) ?? 0,
+            state.Attempt is { DispositionCommitted: false });
+    }
+
+    internal long RestoreCacheBytes => RestoreCache.UsedBytes;
+
+    internal long? PublicationSpoolBytes => (Spool as SiloFilePayloadSpool)?.UsedBytes;
 
     internal SiloJournalWriter ArchiveJournal => _journal;
 

@@ -1,0 +1,12 @@
+.silo-status {
+    margin-block: 1rem;
+}
+
+.silo-capacity {
+    margin-top: 1rem;
+}
+
+.silo-alarms {
+    color: var(--bs-warning-text-emphasis);
+    margin-block: .75rem;
+}

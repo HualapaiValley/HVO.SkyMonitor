@@ -25,23 +25,30 @@ internal sealed class SiloRetention(
         WriteControlAsync(policy.ToRecord(), cancellationToken);
 
     internal ValueTask SetPinAsync(string pinId, SiloRoleKey role, bool active, string reason, CancellationToken cancellationToken) =>
-        WriteControlAsync(new SiloPinRecord(pinId, SiloJson.EnumName(role.Kind), role.Id, role.Revision, active, reason), cancellationToken);
+        WriteControlAsync(new SiloPinRecord(pinId, SiloJson.EnumName(role.Kind), role.Id, role.Revision, active, reason),
+            cancellationToken, role);
 
-    private async ValueTask WriteControlAsync(SiloJournalRecord record, CancellationToken cancellationToken) =>
+    private async ValueTask WriteControlAsync(SiloJournalRecord record, CancellationToken cancellationToken, SiloRoleKey? pinTarget = null) =>
         await publisher.WithPublicationLockAsync(async () =>
         {
             if (ReadUnsettledTarget() is not null)
                 throw new InvalidOperationException("Silo retention must settle an outstanding delete before changing its controls.");
+            if (pinTarget is { } role)
+            {
+                await CatchUpAsync(cancellationToken).ConfigureAwait(false);
+                if (await index.ReadRoleAsync(role, cancellationToken).ConfigureAwait(false) is null)
+                    throw new ArgumentException("A pin must name an exact role on this instance.");
+            }
             return await AppendAsync([record], "retention-control:" + Guid.NewGuid().ToString("N"), cancellationToken)
                 .ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
 
     internal ValueTask<IReadOnlyList<SiloRetentionCandidate>> DryRunAsync(DateTimeOffset now, bool underPressure,
-        IReadOnlyList<SiloRetentionHold> holds, CancellationToken cancellationToken) =>
+        IReadOnlyList<SiloRetentionHold> holds, CancellationToken cancellationToken, SiloRetentionPolicy? proposed = null) =>
         publisher.WithPublicationLockAsync(async () =>
         {
             await CatchUpAsync(cancellationToken).ConfigureAwait(false);
-            var policy = await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
+            var policy = proposed ?? await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
             return await PlanAsync(policy, SiloRetentionState.Read(root), now, underPressure, holds, cancellationToken)
                 .ConfigureAwait(false);
         }, cancellationToken);
@@ -76,11 +83,11 @@ internal sealed class SiloRetention(
         if (SiloRetentionState.Read(root).Attempt is { } outstanding)
             return await ReconcileAsync(outstanding, verifiedStoreExit, cancellationToken).ConfigureAwait(false);
 
-        if (!canStartDelete) return "held";
+        if (!canStartDelete) return "maintenance-held";
         if (reclaimAuxiliary is not null)
             await reclaimAuxiliary(cancellationToken).ConfigureAwait(false);
 
-        if (local is not ISiloVersionRemoval) return "held";
+        if (local is not ISiloVersionRemoval) return "deletion-unsupported";
         if (cleanExpiredCache is not null)
             await cleanExpiredCache(cancellationToken).ConfigureAwait(false);
         await publisher.CleanupRetentionSpoolAsync(enterMaintenance, cancellationToken).ConfigureAwait(false);
@@ -91,7 +98,7 @@ internal sealed class SiloRetention(
             return (await index.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false)).CompleteThroughPrefixEnd;
         }, cancellationToken).ConfigureAwait(false);
         if (!authorityReady) return "catalog-authority-incomplete";
-        if ((await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false)).ExpiryHeld) return "held";
+        if ((await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false)).ExpiryHeld) return "expiry-held";
 
         await ResolveOrphansAsync(cancellationToken).ConfigureAwait(false);
         IReadOnlyList<SiloRetentionHold> snapshot;
@@ -105,7 +112,7 @@ internal sealed class SiloRetention(
             lifecycle?.Release();
         }
 
-        if (budget.ObserveReclamation() is not { } physical) return "held";
+        if (budget.ObserveReclamation() is not { } physical) return "capacity-unavailable";
         var (status, candidates) = await publisher.WithPublicationLockAsync<(string, IReadOnlyList<SiloRetentionCandidate>)>(async () =>
         {
             var saved = SiloRetentionState.Read(root);
@@ -119,7 +126,7 @@ internal sealed class SiloRetention(
                 return ("awaiting-physical-reclamation", []);
 
             var policy = await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
-            if (policy.ExpiryHeld) return ("held", []);
+            if (policy.ExpiryHeld) return ("expiry-held", []);
             if (!(await index.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false)).CompleteThroughPrefixEnd)
                 return ("catalog-authority-incomplete", []);
             return ("no-eligible-versions", await PlanAsync(policy, saved, clock.GetUtcNow(),
@@ -131,7 +138,7 @@ internal sealed class SiloRetention(
             if (candidate.Decision is not (Expire or Evict or Abandoned) || select?.Invoke(candidate.Locator) == false)
                 continue;
             var before = budget.ObserveReclamation();
-            if (before is null) return "held";
+            if (before is null) return "capacity-unavailable";
             var allocation = budget.ReadExactAllocationBytes(candidate.Locator);
             var pending = SiloRetentionState.Read(root);
             if (!SiloReclaimLedger.CanDelete(pending.Reclaim, before.Value, budget.ReclaimCaptureHourBytes, allocation, clock.GetUtcNow()))

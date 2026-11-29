@@ -5,15 +5,17 @@ namespace HVO.SkyMonitor.CameraAgent.Endpoints;
 
 internal static class SiloRestoreEndpoints
 {
-    internal static void MapSiloRestoreEndpoints(this RouteGroupBuilder lifecycle, Func<HttpContext, IConfiguration, bool> authorize)
+    internal static void MapSiloRestoreEndpoints(this RouteGroupBuilder parent, Func<HttpContext, IConfiguration, bool>? authorize = null)
     {
-        var routes = lifecycle.MapGroup("/silo/restore");
+        var routes = parent.MapGroup("/silo/restore");
         routes.MapPost("/plan", (CameraAgentSiloRestoreRequest request, HttpContext context, IConfiguration configuration,
             CancellationToken cancellationToken) => ExecuteAsync(context, configuration, authorize,
-                async restore => Results.Ok(await restore.PlanAsync(request, cancellationToken).ConfigureAwait(false))));
+                async restore => Results.Ok(await restore.PlanAsync(request, cancellationToken).ConfigureAwait(false))))
+            .WithSiloAccess(authorize);
         routes.MapPost("/batch", (CameraAgentSiloRestoreBatch batch, HttpContext context, IConfiguration configuration,
             CancellationToken cancellationToken) => ExecuteAsync(context, configuration, authorize,
-                async restore => Results.Ok(await restore.ExecuteAsync(batch, cancellationToken).ConfigureAwait(false))));
+                async restore => Results.Ok(await restore.ExecuteAsync(batch, cancellationToken).ConfigureAwait(false)), mutation: true))
+            .WithSiloAccess(authorize, mutation: true);
         routes.MapPost("/file", (CameraAgentSiloRestoreFile file, HttpContext context, IConfiguration configuration,
             CancellationToken cancellationToken) => ExecuteAsync(context, configuration, authorize, async restore =>
             {
@@ -32,13 +34,14 @@ internal static class SiloRestoreEndpoints
                     _ => StatusCodes.Status503ServiceUnavailable
                 };
                 return Results.Json(new { restored.State }, statusCode: status);
-            }));
+            }, mutation: true)).WithSiloAccess(authorize, mutation: true);
     }
 
     private static async Task<IResult> ExecuteAsync(HttpContext context, IConfiguration configuration,
-        Func<HttpContext, IConfiguration, bool> authorize, Func<ICameraAgentSiloRestore, ValueTask<IResult>> action)
+        Func<HttpContext, IConfiguration, bool>? authorize, Func<ICameraAgentSiloRestore, ValueTask<IResult>> action,
+        bool mutation = false)
     {
-        if (!authorize(context, configuration)) return Results.Unauthorized();
+        if (SiloOperationsEndpoints.Refuse(context, configuration, authorize, mutation) is { } refused) return refused;
         context.Response.Headers.CacheControl = "no-store";
         var restore = context.RequestServices.GetService<ICameraAgentSiloRestore>();
         if (restore is null) return Results.NotFound();
@@ -46,9 +49,9 @@ internal static class SiloRestoreEndpoints
         {
             return await action(restore).ConfigureAwait(false);
         }
-        catch (ArgumentException exception)
+        catch (ArgumentException)
         {
-            return Results.BadRequest(new { exception.Message });
+            return Results.BadRequest();
         }
         catch (ReportingPeriodUnavailableException exception)
         {
@@ -58,7 +61,7 @@ internal static class SiloRestoreEndpoints
         {
             return Results.Conflict();
         }
-        catch (Exception exception) when (exception is IOException or System.Data.Common.DbException)
+        catch (Exception exception) when (exception is IOException or System.Data.Common.DbException or SiloDataException or UnauthorizedAccessException)
         {
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         }

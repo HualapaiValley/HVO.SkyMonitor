@@ -42,6 +42,7 @@ internal static class CameraAgentOperationsEndpoints
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
 
+        operations.MapSiloOperationsEndpoints();
         endpoints.MapCameraAgentRawEvidenceOperationsEndpoints();
         endpoints.MapCameraAgentProcessingLaneQuarantineEndpoints();
         return endpoints;

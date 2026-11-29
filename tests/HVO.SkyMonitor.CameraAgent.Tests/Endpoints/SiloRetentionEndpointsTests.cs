@@ -68,6 +68,13 @@ public sealed class SiloRetentionEndpointsTests
     {
         public bool Ready => true;
 
+        public ValueTask<CameraAgentSiloRetentionSettings> ReadSettingsAsync(string? afterPin, CancellationToken cancellationToken) =>
+            ValueTask.FromException<CameraAgentSiloRetentionSettings>(failure);
+
+        public ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
+            CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken) =>
+            ValueTask.FromException<IReadOnlyList<CameraAgentSiloRetentionCandidate>>(failure);
+
         public ValueTask SetPolicyAsync(CameraAgentSiloRetentionPolicy policy, CancellationToken cancellationToken) =>
             ValueTask.FromException(failure);
 

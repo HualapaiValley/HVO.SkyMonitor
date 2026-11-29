@@ -71,5 +71,8 @@ public sealed class SiloRestoreEndpointsTests
 
         public ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
+        public ValueTask<CameraAgentSiloRestoreResult> ExecuteAsync(CameraAgentSiloRestoreBatch batch,
+            Func<CameraAgentSiloRestoreProgress, ValueTask> reportProgress, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 }

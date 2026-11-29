@@ -163,7 +163,7 @@ internal sealed partial class RawCaptureIngress
             }
             catch (Exception exception) when (exception is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
             {
-                LogSiloAdmissionFailure(_logger, rowId, exception);
+                LogSiloAdmissionFailure(_logger, rowId);
                 status = exception is SiloStoreUnavailableException ? "silo-store-unavailable" : "silo-raw-admission-failed";
             }
             finally
@@ -309,7 +309,7 @@ internal sealed partial class RawCaptureIngress
     }
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Silo raw admission row {RowId} could not be published")]
-    private static partial void LogSiloAdmissionFailure(ILogger logger, long rowId, Exception exception);
+    private static partial void LogSiloAdmissionFailure(ILogger logger, long rowId);
 
     private Task MarkSiloEvidenceMissingAsync(RawIngressJournalEntry entry, CancellationToken cancellationToken) =>
         _journal.MarkEvidenceFailureAsync(entry.CaptureId, "missing_evidence", "silo-staged-evidence-missing", cancellationToken);
@@ -401,14 +401,14 @@ internal sealed partial class RawCaptureIngress
             catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or
                 KeyNotFoundException or NotSupportedException or ArgumentOutOfRangeException)
             {
-                LogSiloCaptureConditionUnavailable(_logger, descriptor.Capture.CaptureId, exception);
+                LogSiloCaptureConditionUnavailable(_logger, descriptor.Capture.CaptureId);
             }
         }
         return window is null && sky is null ? null : new(window, sky);
     }
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Capture {CaptureId} has no verified solar condition for Silo retention")]
-    private static partial void LogSiloCaptureConditionUnavailable(ILogger logger, Guid captureId, Exception exception);
+    private static partial void LogSiloCaptureConditionUnavailable(ILogger logger, Guid captureId);
 
     internal static SiloGroupDraft CreateSiloDraft(RawIngressJournalEntry entry, ArtifactManifestV2 manifest, string revision,
         SiloCaptureCondition? condition = null)
