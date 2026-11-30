@@ -10,8 +10,9 @@ cadence/accuracy gate; #530 owns measured satellite association.
 
 ## Opt-in graph
 
-Use the existing version 2 layered graph. Add this node, selecting the exact
-bounded population intended for this camera:
+Use the existing version 2 layered graph. It supports one
+`CaptureSatelliteTracks` producer. Set `catalogNumbers` to the exact bounded
+population intended for this camera.
 
 ```json
 {
@@ -76,8 +77,8 @@ reassessment is silently substituted.
 A capture whose automatic exposure and gain are not host-metered records no
 solar regime and no metering sample. Those omitted facts stay null. They are
 not treated as measured night, day, or a zero level, and they do not fail the
-prediction input. With no active orbital snapshot the node retains the
-unavailable status and empty geometry.
+prediction input. Without a pin, a missing active orbital snapshot produces
+an unavailable status and empty geometry.
 
 If a processing failure still quarantines the required standard lane, the raw
 capture stays committed and is absent from raw-evidence recovery. Acknowledge
@@ -219,7 +220,7 @@ This adds versioned immutable files and typed products under current roots and
 requires no SQLite schema conversion. The node follows the recovery approach
 recorded in [#1607](../validation/cameraagent-filesystem-decision-1607.md#decision)
 and [#1615](../validation/upgrade-recovery-cost-1615.md#recommendation-and-accepted-tradeoffs).
-#1607 kept the then-current filesystem layout and selected SQLite checkpoint
+#1607 kept the then-current filesystem layout and selected-SQLite checkpoint
 machinery. #1615 recommended simplifying recovery on those primitives.
 Supported inputs are current manifest v2
 capture evidence and the #1640 recipe contract. Unsupported
@@ -243,7 +244,7 @@ preserves canonical numerical output and marks presentation withheld.
 New work is admitted under the storage lifecycle barrier only while fewer than
 262,144 intent directories exist, including interrupted preparations. This is
 45.51 days at one capture every 15 seconds with one satellite node per capture.
-Multiple nodes, faster captures or longer retention consume the same capacity.
+Faster captures or longer retention leave fewer free slots.
 At capacity, the ordinary durable lane retries new work without creating another
 directory or acquiring a source reference. Existing intent/input retries still run.
 Retention reclaims slots; no operator journal deletion is needed.

@@ -8,7 +8,7 @@ and storage nodes now join the existing filter and overlay panels.
 | --- | --- | --- |
 | Measured stellar associations | Enabled, output variant | Variant: 1–128 characters; enabled dependents still require their producer |
 | Measured astrometry | Output variant, capture stride | Variant: 1–96 characters; stride: 60–1,000,000 captures |
-| Capture satellite predictions | Output variant, allow stale-element diagnostics | Variant: 1–96 characters; stale diagnostics retain their qualification |
+| Capture satellite predictions | Output variant, allow stale-element diagnostics, hide satellite object labels | Variant: 1–96 characters; stale diagnostics retain their qualification |
 | Predicted satellite layer | Input variant | 1–96 characters; must match the upstream prediction output variant |
 | Silo publication | Select latest-frame updates and archive publication for a Storage node | Enabled Storage nodes match the active capture profile |
 
@@ -19,8 +19,10 @@ change the layer's input route together with the prediction route.
 
 Preview the plan and save a new immutable revision. Validate the saved revision,
 then explicitly activate it. Saving stores the draft revision and its compiled
-plan in the graph registry. The prior revision remains available for explicit
-rollback. Reloading a saved draft restores its settings.
+plan in the graph registry without activating the revision, running a node,
+moving artifacts, changing retention, or enabling a provider. The prior
+revision remains available for explicit rollback. Reloading a saved draft
+restores its settings.
 
 Storage nodes use `updateLatestFrame` to select the current display and
 `publishArchive` to record a centered Silo archive group from selected durable
