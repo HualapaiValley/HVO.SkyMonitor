@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -983,9 +985,64 @@ public static class StellarSourceMeasurer
         }
 
         var identity = SettingsIdentity(options, algorithmVersion);
-        var saturated = Dilate(saturatedMask, width, height, options.SaturationDilationPixels, cancellationToken);
-        var mesh = BackgroundMesh.Create(pixels, validMask, saturated, width, height, options, cancellationToken);
-        var labels = new int[pixels.Length];
+        var tileSize = options.BackgroundTileSizePixels;
+        var tilesX = (width + tileSize - 1) / tileSize;
+        var tilesY = (height + tileSize - 1) / tileSize;
+        var tileCount = tilesX * tilesY;
+        bool[]? dilationBuffer = null;
+        double[]? tileBuffer = null;
+        AxisSample[]? axisBuffer = null;
+        int[]? labelBuffer = null;
+        try
+        {
+            var saturated = saturatedMask;
+            if (options.SaturationDilationPixels > 0 && !saturatedMask.IsEmpty)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (saturatedMask.IndexOfAnyExcept(false) < 0)
+                {
+                    saturated = [];
+                }
+                else
+                {
+                    dilationBuffer = ArrayPool<bool>.Shared.Rent(pixels.Length);
+                    var dilated = dilationBuffer.AsSpan(0, pixels.Length);
+                    Grow(saturatedMask, dilated, width, height, options.SaturationDilationPixels);
+                    saturated = dilated;
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            tileBuffer = ArrayPool<double>.Shared.Rent(2 * tileCount);
+            axisBuffer = ArrayPool<AxisSample>.Shared.Rent(width + height);
+            var mesh = BackgroundMesh.Create(pixels, validMask, saturated, width, height, options, tilesX, tilesY,
+                tileBuffer.AsSpan(0, tileCount), tileBuffer.AsSpan(tileCount, tileCount),
+                axisBuffer.AsSpan(0, width), axisBuffer.AsSpan(width, height), cancellationToken);
+            labelBuffer = ArrayPool<int>.Shared.Rent(pixels.Length);
+            var labels = labelBuffer.AsSpan(0, pixels.Length);
+            labels.Clear();
+            return MeasureFrame(pixels, validMask, saturated, width, height, options, mesh, labels,
+                includeExclusionOccupancy, identity, algorithmVersion, reservedEnvelopeBytes, cancellationToken);
+        }
+        finally
+        {
+            if (labelBuffer is not null)
+                ArrayPool<int>.Shared.Return(labelBuffer);
+            if (axisBuffer is not null)
+                ArrayPool<AxisSample>.Shared.Return(axisBuffer);
+            if (tileBuffer is not null)
+                ArrayPool<double>.Shared.Return(tileBuffer);
+            if (dilationBuffer is not null)
+                ArrayPool<bool>.Shared.Return(dilationBuffer);
+        }
+    }
+
+    private static StellarMeasurementResult MeasureFrame(
+        ReadOnlySpan<double> pixels, ReadOnlySpan<bool> validMask, ReadOnlySpan<bool> saturated,
+        int width, int height, StellarMeasurementOptions options, in BackgroundMesh mesh, Span<int> labels,
+        bool includeExclusionOccupancy, string identity, string algorithmVersion, int reservedEnvelopeBytes,
+        CancellationToken cancellationToken)
+    {
         var components = Segment(pixels, validMask, saturated, width, height, mesh, options, labels, cancellationToken);
         var candidates = components.Where(component => component.IsCandidate).ToList();
         if (candidates.Count > options.MaximumCandidateCount)
@@ -995,12 +1052,8 @@ public static class StellarSourceMeasurer
                 identity, algorithmVersion);
         }
 
-        var outcomes = new Dictionary<int, Outcome>(candidates.Count);
-        foreach (var component in candidates)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            outcomes[component.Label] = Evaluate(pixels, validMask, saturated, width, height, mesh, options, labels, components, component);
-        }
+        var outcomes = EvaluateCandidates(pixels, validMask, width, height, mesh, options, labels, components, candidates,
+            cancellationToken);
 
         // Crowding is resolved after every candidate is classified: a neighbor that is itself a noise artifact cannot
         // contaminate the window, because its samples are already withheld from the measurement.
@@ -1057,7 +1110,7 @@ public static class StellarSourceMeasurer
         List<(Component Component, string Reason)> excludedComponents,
         int detectionCount,
         int componentCount,
-        int[] labels,
+        ReadOnlySpan<int> labels,
         int width,
         int height,
         bool includeExclusionOccupancy,
@@ -1316,17 +1369,18 @@ public static class StellarSourceMeasurer
         public bool IsCandidate;
     }
 
-    private static List<Component> Segment(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, bool[] saturated,
-        int width, int height, BackgroundMesh mesh, StellarMeasurementOptions options, int[] labels,
+    private static List<Component> Segment(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, ReadOnlySpan<bool> saturated,
+        int width, int height, in BackgroundMesh mesh, StellarMeasurementOptions options, Span<int> labels,
         CancellationToken cancellationToken)
     {
         var components = new List<Component> { new() };
         var stack = new Stack<int>();
         var floor = options.MinimumPeakAboveBackground * options.SegmentationSigma / options.PeakSigma;
-        bool Member(ReadOnlySpan<double> samples, ReadOnlySpan<bool> mask, int index, out double excess)
+        bool Member(ReadOnlySpan<double> samples, ReadOnlySpan<bool> mask, int index, int x, int y,
+            in BackgroundMesh backgroundMesh, out double excess)
         {
             excess = 0;
-            if (!mask[index] || !mesh.TrySample(index % width, index / width, out var background, out var noise))
+            if (!mask[index] || !backgroundMesh.TrySample(x, y, out var background, out var noise))
             {
                 return false;
             }
@@ -1334,13 +1388,18 @@ public static class StellarSourceMeasurer
             return excess > Math.Max(options.SegmentationSigma * noise, floor);
         }
 
-        for (var start = 0; start < pixels.Length; start++)
+        for (int start = 0, startX = 0, startY = 0; start < pixels.Length; start++, startX++)
         {
+            if (startX == width)
+            {
+                startX = 0;
+                startY++;
+            }
             if ((start & 1023) == 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
             }
-            if (labels[start] != 0 || !Member(pixels, valid, start, out _))
+            if (labels[start] != 0 || !Member(pixels, valid, start, startX, startY, mesh, out _))
             {
                 continue;
             }
@@ -1353,7 +1412,7 @@ public static class StellarSourceMeasurer
                 var index = stack.Pop();
                 var x = index % width;
                 var y = index / width;
-                Member(pixels, valid, index, out var excess);
+                Member(pixels, valid, index, x, y, mesh, out var excess);
                 component.Count++;
                 if ((component.Count & 4095) == 0)
                 {
@@ -1388,7 +1447,7 @@ public static class StellarSourceMeasurer
                             continue;
                         }
                         var neighbor = ny * width + nx;
-                        if (labels[neighbor] == 0 && Member(pixels, valid, neighbor, out _))
+                        if (labels[neighbor] == 0 && Member(pixels, valid, neighbor, nx, ny, mesh, out _))
                         {
                             labels[neighbor] = component.Label;
                             stack.Push(neighbor);
@@ -1406,30 +1465,70 @@ public static class StellarSourceMeasurer
     /// whose classification decides whether the result is replaced by <see cref="StellarExclusionReasons.Crowded"/>.</summary>
     private readonly record struct Outcome(StellarDetection? Detection, string? Reason, IReadOnlyCollection<int>? CrowdingNeighbors = null);
 
-    private static Outcome Evaluate(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, bool[] saturated,
-        int width, int height, BackgroundMesh mesh, StellarMeasurementOptions options, int[] labels,
-        List<Component> components, Component component)
+    private static Dictionary<int, Outcome> EvaluateCandidates(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid,
+        int width, int height, in BackgroundMesh mesh, StellarMeasurementOptions options, ReadOnlySpan<int> labels,
+        List<Component> components, List<Component> candidates, CancellationToken cancellationToken)
     {
         var margin = Math.Max(3, (int)Math.Ceiling(4 * options.WindowSigmaPixels));
-        var x0 = component.MinX - margin;
-        var y0 = component.MinY - margin;
-        var x1 = component.MaxX + margin;
-        var y1 = component.MaxY + margin;
-        if (x0 < 0 || y0 < 0 || x1 >= width || y1 >= height)
+        var largestWindow = 0;
+        foreach (var component in candidates)
         {
-            return new(null, StellarExclusionReasons.ImageEdge);
+            if (CheckWindow(component, width, height, margin, options, out _, out var samples) is null)
+                largestWindow = Math.Max(largestWindow, samples);
         }
+
+        var outcomes = new Dictionary<int, Outcome>(candidates.Count);
+        var values = ArrayPool<double>.Shared.Rent(2 * largestWindow);
+        bool[]? masks = null;
+        try
+        {
+            masks = ArrayPool<bool>.Shared.Rent(3 * largestWindow);
+            foreach (var component in candidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var reason = CheckWindow(component, width, height, margin, options, out var window, out var samples);
+                outcomes[component.Label] = reason is null
+                    ? Evaluate(pixels, valid, width, mesh, options, labels, components, component, window,
+                        values.AsSpan(0, 2 * samples), masks.AsSpan(0, 3 * samples), samples)
+                    : new(null, reason);
+            }
+            return outcomes;
+        }
+        finally
+        {
+            if (masks is not null)
+                ArrayPool<bool>.Shared.Return(masks);
+            ArrayPool<double>.Shared.Return(values);
+        }
+    }
+
+    private static string? CheckWindow(Component component, int width, int height, int margin,
+        StellarMeasurementOptions options, out StellarFootprintBounds window, out int samples)
+    {
+        window = new(component.MinX - margin, component.MinY - margin, component.MaxX + margin, component.MaxY + margin);
+        samples = 0;
+        if (window.MinX < 0 || window.MinY < 0 || window.MaxX >= width || window.MaxY >= height)
+            return StellarExclusionReasons.ImageEdge;
+        var area = (long)(window.MaxX - window.MinX + 1) * (window.MaxY - window.MinY + 1);
+        if (component.Count > options.MaximumComponentSamples || area > options.MaximumWindowSamples)
+            return StellarExclusionReasons.ExtendedRegion;
+        samples = (int)area;
+        return null;
+    }
+
+    private static Outcome Evaluate(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, int width,
+        in BackgroundMesh mesh, StellarMeasurementOptions options, ReadOnlySpan<int> labels, List<Component> components,
+        Component component, StellarFootprintBounds window, Span<double> values, Span<bool> masks, int sampleCount)
+    {
+        var (x0, y0, x1, y1) = window;
         var windowWidth = x1 - x0 + 1;
         var windowHeight = y1 - y0 + 1;
-        if (component.Count > options.MaximumComponentSamples || (long)windowWidth * windowHeight > options.MaximumWindowSamples)
-        {
-            return new(null, StellarExclusionReasons.ExtendedRegion);
-        }
-        var excess = new double[windowWidth * windowHeight];
-        var variance = new double[excess.Length];
-        var usable = new bool[excess.Length];
-        var own = new bool[excess.Length];
-        var crowding = new HashSet<int>();
+        var excess = values[..sampleCount];
+        var variance = values[sampleCount..];
+        var usable = masks[..sampleCount];
+        var own = masks.Slice(sampleCount, sampleCount);
+        var aperture = masks[(2 * sampleCount)..];
+        HashSet<int>? crowding = null;
         var missingBackground = false;
         var masked = false;
         for (var wy = 0; wy < windowHeight; wy++)
@@ -1454,8 +1553,11 @@ public static class StellarSourceMeasurer
                 {
                     if (components[label].PeakExcess >= options.CrowdingPeakRatio * component.PeakExcess)
                     {
-                        crowding.Add(label);
+                        (crowding ??= []).Add(label);
                     }
+                    // Blend saddle sampling also reads pixels withheld from the centroid and aperture.
+                    excess[local] = 0;
+                    usable[local] = false;
                     continue;
                 }
                 excess[local] = pixels[index] - background;
@@ -1491,22 +1593,26 @@ public static class StellarSourceMeasurer
         var cx = sx / sum;
         var cy = sy / sum;
         var sigmaSquared = options.WindowSigmaPixels * options.WindowSigmaPixels;
+        var twiceSigmaSquared = 2 * sigmaSquared;
         var converged = false;
         for (var iteration = 0; iteration < MaximumCentroidIterations; iteration++)
         {
             double weighted = 0, mx = 0, my = 0;
-            for (var local = 0; local < excess.Length; local++)
+            var local = 0;
+            for (var wy = 0; wy < windowHeight; wy++)
             {
-                if (!usable[local])
+                var dy = wy + 0.5 - cy;
+                var dySquared = dy * dy;
+                for (var wx = 0; wx < windowWidth; wx++, local++)
                 {
-                    continue;
+                    if (!usable[local])
+                        continue;
+                    var dx = wx + 0.5 - cx;
+                    var weight = Math.Exp(-(dx * dx + dySquared) / twiceSigmaSquared) * excess[local];
+                    weighted += weight;
+                    mx += weight * dx;
+                    my += weight * dy;
                 }
-                var dx = local % windowWidth + 0.5 - cx;
-                var dy = local / windowWidth + 0.5 - cy;
-                var weight = Math.Exp(-(dx * dx + dy * dy) / (2 * sigmaSquared)) * excess[local];
-                weighted += weight;
-                mx += weight * dx;
-                my += weight * dy;
             }
             if (!(weighted > 0) || !double.IsFinite(weighted))
             {
@@ -1530,7 +1636,7 @@ public static class StellarSourceMeasurer
         // Flux and shape use the own footprint grown by the window radius, excluding other candidates' samples.
         // Shape moments are central about the aperture's own first moment, independent of the windowed centroid.
         var grow = Math.Max(2, (int)Math.Ceiling(2 * options.WindowSigmaPixels));
-        var aperture = Grow(own, windowWidth, windowHeight, grow);
+        Grow(own, aperture, windowWidth, windowHeight, grow);
         double flux = 0, fluxVariance = 0, fx = 0, fy = 0, positive = 0, px = 0, py = 0;
         for (var local = 0; local < excess.Length; local++)
         {
@@ -1606,11 +1712,10 @@ public static class StellarSourceMeasurer
         {
             return new(null, StellarExclusionReasons.Blended);
         }
-        IReadOnlyCollection<int>? neighbors = crowding.Count > 0 ? crowding : null;
         double? signalToNoise = fluxVariance > 0 ? flux / Math.Sqrt(fluxVariance) : null;
         if (signalToNoise < options.MinimumSignalToNoise)
         {
-            return new(null, StellarExclusionReasons.LowSignalToNoise, neighbors);
+            return new(null, StellarExclusionReasons.LowSignalToNoise, crowding);
         }
 
         var (covariance, covarianceStatus) = trailed
@@ -1645,11 +1750,12 @@ public static class StellarSourceMeasurer
             SaturatedSampleCount = component.SaturatedCount,
             TrailLengthPixels = trail,
             TrailAngleDegrees = trailed ? angle : null
-        }, null, neighbors);
+        }, null, crowding);
     }
 
-    private static (StellarCentroidCovariance? Covariance, string Status) Covariance(double[] excess, double[] variance,
-        bool[] usable, int windowWidth, double cx, double cy, double sigmaSquared, int saturatedCount)
+    private static (StellarCentroidCovariance? Covariance, string Status) Covariance(ReadOnlySpan<double> excess,
+        ReadOnlySpan<double> variance, ReadOnlySpan<bool> usable, int windowWidth, double cx, double cy,
+        double sigmaSquared, int saturatedCount)
     {
         // The windowed centroid solves F(c) = sum w(r) I r = 0. Linear propagation gives
         // Cov(c) = J^-1 S J^-T with J = dF/dc and S = sum w^2 r r^T var(I).
@@ -1695,8 +1801,9 @@ public static class StellarSourceMeasurer
             : "propagated-noise-unvalidated");
     }
 
-    private static (StellarCentroidCovariance? Covariance, string Status) ApertureCovariance(double[] excess,
-        double[] variance, bool[] usable, bool[] aperture, int windowWidth, double cx, double cy, double flux, int saturatedCount)
+    private static (StellarCentroidCovariance? Covariance, string Status) ApertureCovariance(ReadOnlySpan<double> excess,
+        ReadOnlySpan<double> variance, ReadOnlySpan<bool> usable, ReadOnlySpan<bool> aperture, int windowWidth,
+        double cx, double cy, double flux, int saturatedCount)
     {
         // The first moment c = sum I r / sum I has dc/dI_i = (r_i - c) / F, so Cov(c) = sum var_i (r_i - c)(r_i - c)^T / F^2.
         double sxx = 0, sxy = 0, syy = 0;
@@ -1724,7 +1831,7 @@ public static class StellarSourceMeasurer
             : "propagated-noise-trail-moment-unvalidated");
     }
 
-    private static bool IsBlended(double[] excess, bool[] own, int windowWidth, int windowHeight, Component component,
+    private static bool IsBlended(ReadOnlySpan<double> excess, ReadOnlySpan<bool> own, int windowWidth, int windowHeight, Component component,
         int x0, int y0, int width, StellarMeasurementOptions options, double peakNoise)
     {
         var primaryX = component.PeakIndex % width - x0;
@@ -1776,50 +1883,32 @@ public static class StellarSourceMeasurer
         return false;
     }
 
-    private static bool[] Grow(bool[] mask, int width, int height, int radius)
+    private static void Grow(ReadOnlySpan<bool> mask, Span<bool> grown, int width, int height, int radius)
     {
-        var horizontal = new bool[mask.Length];
+        grown.Clear();
         for (var y = 0; y < height; y++)
         {
-            for (var x = 0; x < width; x++)
+            var row = mask.Slice(y * width, width);
+            var top = Math.Max(0, y - radius);
+            var bottom = Math.Min(height - 1, y + radius);
+            var next = 0;
+            while (next < width)
             {
-                for (var dx = -radius; dx <= radius && !horizontal[y * width + x]; dx++)
+                var skip = row[next..].IndexOfAnyExcept(false);
+                if (skip < 0)
+                    break;
+                var start = next + skip;
+                var runLength = row[start..].IndexOf(false);
+                next = runLength < 0 ? width : start + runLength;
+                var left = Math.Max(0, start - radius);
+                var right = Math.Min(width, next + radius);
+                // The square dilation is the union of the expanded horizontal runs.
+                for (var destY = top; destY <= bottom; destY++)
                 {
-                    var nx = x + dx;
-                    horizontal[y * width + x] = nx >= 0 && nx < width && mask[y * width + nx];
+                    grown.Slice(destY * width + left, right - left).Fill(true);
                 }
             }
         }
-        var result = new bool[mask.Length];
-        for (var y = 0; y < height; y++)
-        {
-            for (var x = 0; x < width; x++)
-            {
-                for (var dy = -radius; dy <= radius && !result[y * width + x]; dy++)
-                {
-                    var ny = y + dy;
-                    result[y * width + x] = ny >= 0 && ny < height && horizontal[ny * width + x];
-                }
-            }
-        }
-        return result;
-    }
-
-    private static bool[] Dilate(ReadOnlySpan<bool> mask, int width, int height, int radius, CancellationToken cancellationToken)
-    {
-        if (mask.IsEmpty)
-        {
-            return [];
-        }
-        var source = mask.ToArray();
-        if (radius == 0)
-        {
-            return source;
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        var result = Grow(source, width, height, radius);
-        cancellationToken.ThrowIfCancellationRequested();
-        return result;
     }
 
     private static void ValidateOptions(StellarMeasurementOptions options)
@@ -1853,63 +1942,111 @@ public static class StellarSourceMeasurer
         }
     }
 
-    /// <summary>Sigma-clipped tile estimates, filled one tile from available neighbors, bilinear between centers.</summary>
-    private sealed class BackgroundMesh
-    {
-        private readonly int tileSize;
-        private readonly int tilesX;
-        private readonly int tilesY;
-        private readonly int width;
-        private readonly int height;
-        private readonly double[] background;
-        private readonly double[] noise;
+    private readonly record struct AxisSample(int Low, int High, double Fraction);
 
-        private BackgroundMesh(int tileSize, int tilesX, int tilesY, int width, int height, double[] background, double[] noise)
+    /// <summary>Sigma-clipped tile estimates, filled one tile from available neighbors, bilinear between centers.</summary>
+    private readonly ref struct BackgroundMesh
+    {
+        private readonly ReadOnlySpan<double> background;
+        private readonly ReadOnlySpan<double> noise;
+        private readonly ReadOnlySpan<AxisSample> columns;
+        private readonly ReadOnlySpan<AxisSample> rows;
+
+        private BackgroundMesh(ReadOnlySpan<double> background, ReadOnlySpan<double> noise,
+            ReadOnlySpan<AxisSample> columns, ReadOnlySpan<AxisSample> rows)
         {
-            this.tileSize = tileSize;
-            this.tilesX = tilesX;
-            this.tilesY = tilesY;
-            this.width = width;
-            this.height = height;
             this.background = background;
             this.noise = noise;
+            this.columns = columns;
+            this.rows = rows;
         }
 
-        public int TileCount => tilesX * tilesY;
+        public int TileCount => background.Length;
         public int AvailableCount { get; private init; }
         public int FilledCount { get; private init; }
         public double? MedianBackground { get; private init; }
         public double? MedianNoise { get; private init; }
 
-        public static BackgroundMesh Create(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, bool[] saturated,
-            int width, int height, StellarMeasurementOptions options, CancellationToken cancellationToken)
+        public static BackgroundMesh Create(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, ReadOnlySpan<bool> saturated,
+            int width, int height, StellarMeasurementOptions options, int tilesX, int tilesY,
+            Span<double> filledBackground, Span<double> filledNoise, Span<AxisSample> columns, Span<AxisSample> rows,
+            CancellationToken cancellationToken)
         {
             var size = options.BackgroundTileSizePixels;
-            var tilesX = (width + size - 1) / size;
-            var tilesY = (height + size - 1) / size;
-            var background = new double[tilesX * tilesY];
-            var noise = new double[background.Length];
-            var buffer = new double[size * size];
-            var differences = new double[size * size];
-            var deviations = new double[size * size];
+            var tileCount = tilesX * tilesY;
+            var tileCapacity = Math.Min(width, size) * Math.Min(height, size);
+            var sampleCapacity = Math.Max(tileCapacity, tileCount);
+            var tileEstimates = ArrayPool<double>.Shared.Rent(2 * tileCount);
+            double[]? tileSamples = null;
+            double[]? differenceBuffer = null;
+            try
+            {
+                tileSamples = ArrayPool<double>.Shared.Rent(sampleCapacity + tileCapacity);
+                var buffer = tileSamples.AsSpan(0, sampleCapacity);
+                var deviations = tileSamples.AsSpan(sampleCapacity, tileCapacity);
+                Span<double> differences = [];
+                if (options.NoiseEstimator == StellarNoiseEstimator.AdjacentDifferences)
+                {
+                    differenceBuffer = ArrayPool<double>.Shared.Rent(tileCapacity);
+                    differences = differenceBuffer.AsSpan(0, tileCapacity);
+                }
+                var background = tileEstimates.AsSpan(0, tileCount);
+                var noise = tileEstimates.AsSpan(tileCount, tileCount);
+                var available = EstimateTiles(pixels, valid, saturated, width, height, options, tilesX, tilesY,
+                    buffer, deviations, differences, background, noise, cancellationToken);
+                var medianBackground = Median(background, buffer);
+                var medianNoise = Median(noise, buffer);
+                var filled = FillNeighbors(background, noise, filledBackground, filledNoise, tilesX, tilesY);
+
+                FillAxis(columns, tilesX, size, stride: 1);
+                FillAxis(rows, tilesY, size, stride: tilesX);
+                return new(filledBackground, filledNoise, columns, rows)
+                {
+                    AvailableCount = available,
+                    FilledCount = filled,
+                    MedianBackground = medianBackground,
+                    MedianNoise = medianNoise
+                };
+            }
+            finally
+            {
+                if (differenceBuffer is not null)
+                    ArrayPool<double>.Shared.Return(differenceBuffer);
+                if (tileSamples is not null)
+                    ArrayPool<double>.Shared.Return(tileSamples);
+                ArrayPool<double>.Shared.Return(tileEstimates);
+            }
+        }
+
+        private static int EstimateTiles(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid,
+            ReadOnlySpan<bool> saturated, int width, int height, StellarMeasurementOptions options,
+            int tilesX, int tilesY, Span<double> buffer, Span<double> deviations, Span<double> differences,
+            Span<double> background, Span<double> noise, CancellationToken cancellationToken)
+        {
+            var size = options.BackgroundTileSizePixels;
+            var useDifferences = !differences.IsEmpty;
             var available = 0;
             for (var ty = 0; ty < tilesY; ty++)
             {
+                var bottom = Math.Min(height, (ty + 1) * size);
                 for (var tx = 0; tx < tilesX; tx++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var count = 0;
                     var differenceCount = 0;
+                    var left = tx * size;
                     var right = Math.Min(width, (tx + 1) * size);
-                    for (var y = ty * size; y < Math.Min(height, (ty + 1) * size); y++)
+                    for (var y = ty * size; y < bottom; y++)
                     {
-                        for (var x = tx * size; x < right; x++)
+                        var row = y * width;
+                        for (var x = left; x < right; x++)
                         {
-                            var index = y * width + x;
-                            if (valid[index] && (saturated.Length == 0 || !saturated[index]))
+                            var index = row + x;
+                            if (valid[index] && (saturated.IsEmpty || !saturated[index]))
                             {
                                 buffer[count++] = pixels[index];
-                                if (x + 1 < right && valid[index + 1] && (saturated.Length == 0 || !saturated[index + 1]))
+                                if (useDifferences && x + 1 < right && valid[index + 1] &&
+                                    (saturated.IsEmpty || !saturated[index + 1]))
                                 {
                                     differences[differenceCount++] = pixels[index + 1] - pixels[index];
                                 }
@@ -1922,21 +2059,24 @@ public static class StellarSourceMeasurer
                         background[tile] = noise[tile] = double.NaN;
                         continue;
                     }
-                    (background[tile], noise[tile]) = Clipped(buffer.AsSpan(0, count), deviations, options.BackgroundClipSigma);
+                    (background[tile], noise[tile]) = Clipped(buffer[..count], deviations, options.BackgroundClipSigma);
                     // Adjacent differences cancel smooth gradients and vignetting that would inflate a tile's spread.
-                    if (options.NoiseEstimator == StellarNoiseEstimator.AdjacentDifferences &&
-                        differenceCount >= options.MinimumBackgroundTileSamples / 2)
+                    if (differenceCount >= options.MinimumBackgroundTileSamples / 2)
                     {
-                        noise[tile] = Clipped(differences.AsSpan(0, differenceCount), deviations, options.BackgroundClipSigma).Noise /
+                        noise[tile] = Clipped(differences[..differenceCount], deviations, options.BackgroundClipSigma).Noise /
                             Math.Sqrt(2);
                     }
                     available++;
                 }
             }
-            var medianBackground = Median(background.Where(double.IsFinite).ToArray());
-            var medianNoise = Median(noise.Where(double.IsFinite).ToArray());
-            var filledBackground = (double[])background.Clone();
-            var filledNoise = (double[])noise.Clone();
+            return available;
+        }
+
+        private static int FillNeighbors(ReadOnlySpan<double> background, ReadOnlySpan<double> noise,
+            Span<double> filledBackground, Span<double> filledNoise, int tilesX, int tilesY)
+        {
+            background.CopyTo(filledBackground);
+            noise.CopyTo(filledNoise);
             var filled = 0;
             for (var ty = 0; ty < tilesY; ty++)
             {
@@ -1972,24 +2112,18 @@ public static class StellarSourceMeasurer
                     }
                 }
             }
-            return new(size, tilesX, tilesY, width, height, filledBackground, filledNoise)
-            {
-                AvailableCount = available,
-                FilledCount = filled,
-                MedianBackground = medianBackground,
-                MedianNoise = medianNoise
-            };
+            return filled;
         }
 
         public bool TrySample(int x, int y, out double backgroundValue, out double noiseValue)
         {
-            var (tx0, tx1, fx) = Axis(x + 0.5, tilesX, width);
-            var (ty0, ty1, fy) = Axis(y + 0.5, tilesY, height);
+            var (tx0, tx1, fx) = columns[x];
+            var (ty0, ty1, fy) = rows[y];
             double weightSum = 0, b = 0, n = 0;
-            Accumulate(tx0, ty0, (1 - fx) * (1 - fy));
-            Accumulate(tx1, ty0, fx * (1 - fy));
-            Accumulate(tx0, ty1, (1 - fx) * fy);
-            Accumulate(tx1, ty1, fx * fy);
+            Accumulate(ty0 + tx0, (1 - fx) * (1 - fy), ref weightSum, ref b, ref n);
+            Accumulate(ty0 + tx1, fx * (1 - fy), ref weightSum, ref b, ref n);
+            Accumulate(ty1 + tx0, (1 - fx) * fy, ref weightSum, ref b, ref n);
+            Accumulate(ty1 + tx1, fx * fy, ref weightSum, ref b, ref n);
             if (!(weightSum > 0))
             {
                 backgroundValue = noiseValue = double.NaN;
@@ -1998,29 +2132,38 @@ public static class StellarSourceMeasurer
             backgroundValue = b / weightSum;
             noiseValue = n / weightSum;
             return true;
+        }
 
-            void Accumulate(int tx, int ty, double weight)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void Accumulate(int tile, double weight, ref double weightSum, ref double b, ref double n)
+        {
+            if (weight > 0 && double.IsFinite(background[tile]))
             {
-                var tile = ty * tilesX + tx;
-                if (weight > 0 && double.IsFinite(background[tile]))
-                {
-                    weightSum += weight;
-                    b += weight * background[tile];
-                    n += weight * noise[tile];
-                }
+                weightSum += weight;
+                b += weight * background[tile];
+                n += weight * noise[tile];
             }
         }
 
-        private (int Low, int High, double Fraction) Axis(double position, int tiles, int extent)
+        private static void FillAxis(Span<AxisSample> axis, int tiles, int tileSize, int stride)
+        {
+            for (var i = 0; i < axis.Length; i++)
+            {
+                var (low, high, fraction) = Axis(i + 0.5, tiles, axis.Length, tileSize);
+                axis[i] = new(low * stride, high * stride, fraction);
+            }
+        }
+
+        private static AxisSample Axis(double position, int tiles, int extent, int tileSize)
         {
             double Center(int tile) => (tile * tileSize + Math.Min(extent, (tile + 1) * tileSize)) / 2.0;
             if (tiles == 1 || position <= Center(0))
             {
-                return (0, 0, 0);
+                return new(0, 0, 0);
             }
             if (position >= Center(tiles - 1))
             {
-                return (tiles - 1, tiles - 1, 0);
+                return new(tiles - 1, tiles - 1, 0);
             }
             var low = Math.Min(tiles - 2, (int)Math.Floor((position - tileSize / 2.0) / tileSize));
             while (low > 0 && position < Center(low))
@@ -2031,11 +2174,12 @@ public static class StellarSourceMeasurer
             {
                 low++;
             }
-            return (low, low + 1, (position - Center(low)) / (Center(low + 1) - Center(low)));
+            return new(low, low + 1, (position - Center(low)) / (Center(low + 1) - Center(low)));
         }
 
-        private static (double Background, double Noise) Clipped(Span<double> samples, double[] deviations, double clip)
+        private static (double Background, double Noise) Clipped(Span<double> samples, Span<double> deviations, double clip)
         {
+            // Keep the original sort and input order so ties, including the two signed zeros, select the same bits.
             samples.Sort();
             var low = 0;
             var high = samples.Length - 1;
@@ -2048,7 +2192,7 @@ public static class StellarSourceMeasurer
                 {
                     deviations[index] = Math.Abs(samples[low + index] - median);
                 }
-                var spread = deviations.AsSpan(0, count);
+                var spread = deviations[..count];
                 spread.Sort();
                 sigma = 1.4826 * (spread[(count - 1) / 2] + spread[count / 2]) / 2;
                 var newLow = low;
@@ -2071,14 +2215,17 @@ public static class StellarSourceMeasurer
             return (median, sigma);
         }
 
-        private static double? Median(double[] values)
+        private static double? Median(ReadOnlySpan<double> tiles, Span<double> buffer)
         {
-            if (values.Length == 0)
-            {
+            var count = 0;
+            foreach (var tile in tiles)
+                if (double.IsFinite(tile))
+                    buffer[count++] = tile;
+            if (count == 0)
                 return null;
-            }
-            Array.Sort(values);
-            return (values[(values.Length - 1) / 2] + values[values.Length / 2]) / 2;
+            var values = buffer[..count];
+            values.Sort();
+            return (values[(count - 1) / 2] + values[count / 2]) / 2;
         }
     }
 }
