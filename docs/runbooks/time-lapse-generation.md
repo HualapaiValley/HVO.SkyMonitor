@@ -2,8 +2,7 @@
 
 CameraAgent generates local H.264/MP4 viewing copies (#1130) and assembles each
 daily video from compatible hourly products without encoding them again.
-CameraAgent publishes MP4 payloads to its Silo store separately from raw capture
-ingress and the upload outbox.
+CameraAgent publishes the MP4 payloads as video objects in its Silo store.
 
 > Historical configuration, storage, and restart procedures for retired
 > LogicHost time-lapses are in the [pre-retirement runbook](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/66e6aa237b40c70342815af6e2511122daa56bb6/docs/runbooks/time-lapse-generation.md#logichost-configuration-and-storage).
@@ -88,14 +87,20 @@ cgroup. Its impact must be assessed with the concurrent-processing benchmark.
 
 The default per-encode limits are 15 minutes, 8 GiB scratch, 2 GiB output,
 8 GiB child address space, and 2 GiB child RSS. A whole job has a one-hour
-deadline, including daily assembly and preparation. Before allocating storage,
-CameraAgent checks that it can keep the larger of the configurable video reserve
-(2 GiB by default) and the acquisition disk-pressure reserve. The default
-publication quota is 32 GiB of video bytes recorded in
-the time-lapse catalog. Hitting the quota records a failure and leaves acquisition
-running. Silo retention can evict or expire video payloads under its role policy.
-The time-lapse catalog keeps the corresponding product metadata and records their
-published byte counts for the quota.
+deadline, including daily assembly and preparation. Before allocating the
+workspace, CameraAgent requires free space on the filesystem containing
+`CameraAgent:RawIngressRoot` for the scratch and output limits plus the larger
+of `CameraAgent:TimeLapses:MinimumFreeBytes` and `CameraAgent:RawIngressReserveBytes`.
+The default requirement is 12 GiB (8 GiB scratch, 2 GiB output and 2 GiB reserve).
+
+Before enabling sustained generation, size the publication quota for the
+expected workload and provision local workspace and Silo storage.
+`CameraAgent:TimeLapses:MaximumPublishedBytes` defaults to 32 GiB and can be set
+up to 1 TiB. The quota sums `payload_bytes` across SQLite `products` rows.
+Triggers abort updates and deletes of those rows, so evicting or expiring
+video payloads in Silo never frees quota. Workspace admission accounts for the
+configured output limit, and publication checks the actual payload size. A
+quota refusal fails generation while acquisition continues.
 
 ## CameraAgent configuration
 

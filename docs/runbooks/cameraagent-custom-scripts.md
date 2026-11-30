@@ -2,10 +2,9 @@
 
 The Linux x64 custom-script adapter adds owner-registered scripts to the predefined
 automation wizard (#1133) and the durable schedule contract (#1136). Operators can
-run a script definition on demand and stop a specific attempt. Remaining work for
-#1137, including installer/runtime provisioning and production qualification, is
-tracked in #1767. Review follow-ups are recorded in #1768. Local qualification uses
-virtual devices.
+run a script definition on demand and stop a specific attempt. Issue #1767 tracks
+the remaining #1137 work. Qualification in this runbook covers virtual devices
+in the test harness. Production and hardware qualification require separate evidence.
 
 ## Authorization and registration
 
@@ -58,9 +57,11 @@ covered field creates a new target. Old definitions/occurrences are unavailable
 until deliberately revised, rather than reinterpreted. Definition revision and
 occurrence/run hashes retain that identity through the existing journal. The
 hashing of existing task kinds is unchanged. The local automation store creates
-the script-stop audit table as part of schema 1. It checks the schema version and
-application ID on open and refuses older automation databases with a fresh-install
-diagnostic. [CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
+the script-stop audit table as part of schema 1. On open it checks the schema
+version and application ID. An empty database with both values zero is eligible
+for initialization. Any other mismatch, including an older or newer schema or
+a foreign application ID, produces a fresh-install refusal.
+[CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
 
 At most 16 registrations, 48-character identifiers, 64 KiB UTF-8 content and 16
 positional arguments of 256 characters are accepted. Argument kinds are `Text`,
@@ -295,8 +296,8 @@ remains Docker-free; unavailable hosts are qualified as unavailable in Unit test
 Non-Linux Integration execution explicitly reports Linux-only qualification.
 The development-v1 protected profile still runs only Preflight and Build and Unit;
 local Linux Integration evidence remains separately required for this adapter.
-The first protected execution of the full-CI `--provision` path is tracked in
-#1767.
+Issue #1767 tracks provisioning through the release installer and runtime,
+along with qualification under the production service manager.
 
 Native fixtures are freestanding, bounded C helpers compiled under the test's
 scratch root. They prove memfd rejection, namespace/mount refusal, socket refusal,

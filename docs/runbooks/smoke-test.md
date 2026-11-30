@@ -2,18 +2,40 @@
 
 ## Full-Resolution Standalone CameraAgent
 
-The opt-in full-resolution smoke from #171 starts a standalone CameraAgent in
-the test process. The fixture loads `cameraagent.standalone-production-smoke.json`,
-supplies temporary application state and an in-memory Silo binding, rejects
-outbound HTTP through the host's HTTP client factory, and requires an installed
-Production HYG 4.4 catalog.
+The opt-in #171 fixture is the supported automated full-resolution smoke path.
+It starts a standalone CameraAgent in the test process, loads
+`cameraagent.standalone-production-smoke.json`, and supplies temporary
+application state and an in-memory Silo binding. The fixture rejects outbound
+HTTP through the host's HTTP client factory and requires an installed Production
+HYG 4.4 catalog.
 
-For a direct launch, `DOTNET_ENVIRONMENT=StandaloneProductionSmoke` loads the
-checked-in `appsettings.StandaloneProductionSmoke.json`. Supply `CameraAgent:Silo`
-settings for a dedicated Silo binding reachable from the direct host. Set
-`CameraAgent__RawIngressRoot` to the writable application state directory and
-`Catalog__Root` to the installed catalog root. See the
-[Silo runtime runbook](cameraagent-silo-runtime.md).
+For a direct launch on Linux, `DOTNET_ENVIRONMENT=StandaloneProductionSmoke`
+loads the checked-in `appsettings.StandaloneProductionSmoke.json`. Startup
+validates the `CameraAgent:Silo` settings. For storage readiness, use a
+dedicated, initialized Silo binding with its bucket marker, writer fence, and
+scoped writer credential. A fresh application state directory needs a binding
+with no existing publication journal. Use an endpoint the host can reach.
+Installer-provisioned pairs use the `hvo-silo` alias on an
+internal Compose network and publish no Silo port. [Silo runtime topology](cameraagent-silo-runtime.md#supported-topology)
+
+Set `HVO_KEY_PER_FILE_DIRECTORY` to an existing absolute directory readable by
+CameraAgent and protected from other users. Use each key below as a filename
+and the corresponding value as its contents.
+
+| Filename | Value |
+| --- | --- |
+| `CameraAgent__Silo__StateContract` | `cameraagent-silo-state-v1` |
+| `CameraAgent__Silo__StoreId` | The provisioned `local-silo:` store ID with the instance's dashed UUID |
+| `CameraAgent__Silo__Bucket` | The provisioned `hvo-` bucket with the same UUID without dashes |
+| `CameraAgent__Silo__StorageBindingId` | The provisioned storage binding ID |
+| `CameraAgent__Silo__WriterGeneration` | The active writer generation (`1` for a fresh binding) |
+| `CameraAgent__Silo__Endpoint` | The host-reachable HTTP(S) service origin |
+| `CameraAgent__Silo__AccessKey` | The binding's writer access key |
+| `CameraAgent__Silo__SecretKey` | The binding's writer secret key |
+
+For a recovered binding with writer generation greater than `1`, also supply
+the matching `CameraAgent__Silo__WriterAuthoritySha256` file. For generation
+`1`, omit that file.
 
 Direct-host startup also requires an initial owner password and writable identity,
 provisioning, and Data Protection state. Supply the password through host
@@ -21,17 +43,22 @@ configuration or `LocalIdentity__AdminPasswordFile`. The file setting takes an
 absolute path to a UTF-8 secret file and trims trailing carriage returns and
 newlines. The example sets the identity and provisioning paths. CameraAgent
 writes Data Protection keys to `DataProtection-Keys` below its content root,
-which must be writable and persistent.
+which must be writable and persistent. Substitute your paths and run the
+following command from the repository root.
 
 ```bash
-state_root=/path/to/smoke-state
-DOTNET_ENVIRONMENT=StandaloneProductionSmoke \
-CameraAgent__RawIngressRoot="$state_root" \
-Catalog__Root=/var/lib/hvo-sky/catalogs/hyg-v44-production \
-LocalIdentity__AdminPasswordFile=/path/to/smoke-owner-password \
-LocalIdentity__DatabasePath="$state_root/identity/cameraagent_identity.db" \
-DeviceProvisioning__StateDirectory="$state_root/provisioning" \
-  dotnet run --no-launch-profile --project src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj
+(
+  cd src/HVO.SkyMonitor.CameraAgent || exit
+  state_root=/path/to/smoke-state
+  DOTNET_ENVIRONMENT=StandaloneProductionSmoke \
+  HVO_KEY_PER_FILE_DIRECTORY=/path/to/smoke-silo-settings \
+  CameraAgent__RawIngressRoot="$state_root" \
+  Catalog__Root=/var/lib/hvo-sky/catalogs/hyg-v44-production \
+  LocalIdentity__AdminPasswordFile=/path/to/smoke-owner-password \
+  LocalIdentity__DatabasePath="$state_root/identity/cameraagent_identity.db" \
+  DeviceProvisioning__StateDirectory="$state_root/provisioning" \
+    dotnet run --no-launch-profile --project HVO.SkyMonitor.CameraAgent.csproj
+)
 ```
 
 Build and install the pinned catalog using the
@@ -68,10 +95,12 @@ true monotonic elapsed upper bound. The initial immediate observation may admit;
 after any sleep, the load comparison and final monotonic observation must finish
 at or before the inclusive deadline or the runner refuses, even when that late
 observation is below the limit. The runner polls at most every ten seconds.
-`HVO_SMOKE_QUIESCENCE_CHECK_ONLY=1` validates the catalog root and required tools,
-then checks quiescence without building or starting a trial. The check requires
-`awk` and `sleep`. It fails closed on unreadable or non-numeric `/proc/loadavg`
-or `/proc/uptime` or an error in comparison or clock arithmetic. Evidence is
+`HVO_SMOKE_QUIESCENCE_CHECK_ONLY=1` still validates the catalog root, the atomic
+publication helper's presence and the full prerequisite tool list (`awk`,
+`date`, `dotnet`, `git`, `jq`, `nproc`, `python3`, `sha256sum`, `sleep`, and
+`stat`). It then checks quiescence without building or starting a trial. The
+check fails closed on unreadable or non-numeric `/proc/loadavg` or
+`/proc/uptime` or an error in comparison or clock arithmetic. Evidence is
 produced in a staging directory beside
 `TestResults/issue-171/production-smoke` (the build runs before the first
 quiescence check, so build load never counts against a trial) and is published
@@ -80,7 +109,7 @@ in place of the previous run only after every gate passes. On Linux, a probed
 exchanges a staged result with the prior directory. During replacement, the canonical
 path names the old or new complete tree if publication fails or the runner is
 interrupted. An exchanged old tree is cleaned up only after the new name is
-directory-synced. A refused or failed trial leaves its staged directory for
+directory-synced. A refused or failed run leaves its staged directory for
 inspection. Each trial's admission and monotonic elapsed time are recorded in
 `quiescence-log.tsv`.
 
@@ -145,8 +174,9 @@ below the primary checkout's ignored `data/agent/issue-197`, and defaults to
 publishing on the Docker bridge gateway used by the control container. The explicit
 `HVO_CAMERAAGENT_DUAL_STANDALONE_BIND_LOCAL_ROOT`
 and `HVO_CAMERAAGENT_DUAL_STANDALONE_BIND_HOST_ROOT` overrides must be set together.
-That branch reads `DOCKER_HOST_ADDRESS` from the caller. The automatic discovery
-branch accepts `HVO_CAMERAAGENT_DUAL_STANDALONE_DOCKER_HOST_ADDRESS` as an address
+That branch requires `DOCKER_HOST_ADDRESS` from the caller and provides no
+default. The automatic discovery branch accepts
+`HVO_CAMERAAGENT_DUAL_STANDALONE_DOCKER_HOST_ADDRESS` as an address
 override. Bind roots are constrained to the dedicated repository
 `data/agent/issue-197` subtree. The runner takes a nonblocking `flock` on the
 parent's `.issue-197.lock` file and checks the ownership marker before deleting
