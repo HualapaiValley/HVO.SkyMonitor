@@ -92,11 +92,13 @@ provider generation time from the HTTP Date header.
 The executable validated snapshot defensively copies bounded records and
 collections. It verifies hashes, counts, source bindings, duplicate record
 identity, schema and model/element ranges before becoming usable. Astronomy's
-`OrbitalContract` defines the ceilings that `OrbitalSnapshot.Create` and `Parse`
-enforce for one snapshot. The canonical normalized payload JSON can be up to
-128 MiB, and the canonical manifest JSON can be up to 1 MiB. A snapshot can
-contain up to 100,000 normalized records and 32 source descriptors. Each source
-descriptor can declare up to 32 MiB of raw response bytes.
+`OrbitalContract` defines the payload, manifest, record-count and source-count
+ceilings that `OrbitalSnapshot.Create` and `Parse` enforce. The canonical
+normalized payload JSON can be up to 128 MiB, and the canonical manifest JSON
+can be up to 1 MiB. A snapshot can contain up to 100,000 normalized records and
+32 source descriptors. [Snapshot validation](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalSnapshot.cs)
+requires `RawLengthBytes` to be positive and at most 32 MiB for each source
+descriptor.
 
 The [CelesTrak refresh policy](../runbooks/orbital-elements-refresh.md#provider-policy)
 describes the separate limits for wire and decoded provider responses.
@@ -312,7 +314,8 @@ Pass window-boundary labels must coincide with the search endpoint. Product
 fact validation is not numerical or physical qualification.
 
 The [`contract-v1` fixture README](../../tests/fixtures/orbital/contract-v1/README.md)
-lists the immutable examples and file hashes.
+describes the immutable examples. The [fixture manifest](../../tests/fixtures/orbital/contract-v1/fixture-manifest.json)
+records each fixture file's exact UTF-8 byte length and SHA-256 hash.
 They are synthetic schema examples, including illustrative pixels, not new
 satellite truth. #528 must add reader/provider adapter conformance and #529
 independent numerical/projection/sampling validation. Both lanes record the
