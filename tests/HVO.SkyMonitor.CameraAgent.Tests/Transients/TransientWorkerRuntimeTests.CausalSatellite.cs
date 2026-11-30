@@ -274,13 +274,13 @@ public sealed partial class TransientWorkerRuntimeTests
     }
 
     [TestMethod]
-    [DataRow(typeof(FileNotFoundException), null)]
-    [DataRow(typeof(DirectoryNotFoundException), null)]
-    [DataRow(typeof(EndOfStreamException), null)]
-    [DataRow(typeof(FileSystemFaultException), FileSystemFaultKind.NotFound)]
-    [DataRow(typeof(FileSystemFaultException), FileSystemFaultKind.Containment)]
-    [DataRow(typeof(FileSystemFaultException), FileSystemFaultKind.Io)]
-    public async Task CausalSatellite_InputIoRetriesOnlyTransientFailures(Type exceptionType, FileSystemFaultKind? faultKind)
+    [DataRow("file-not-found")]
+    [DataRow("directory-not-found")]
+    [DataRow("end-of-stream")]
+    [DataRow("fault-not-found")]
+    [DataRow("fault-containment")]
+    [DataRow("fault-io")]
+    public async Task CausalSatellite_InputIoRetriesOnlyTransientFailures(string caseKey)
     {
         var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
         var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
@@ -292,10 +292,17 @@ public sealed partial class TransientWorkerRuntimeTests
             var input = await AdmitCausalSatelliteTestInputAsync(journal, clock, token).ConfigureAwait(false);
             var capture = input.Capture.CaptureId;
             var extraction = input.Extraction.ExtractionIdentitySha256;
-            var failure = faultKind is { } kind
-                ? new FileSystemFaultException(kind, "read", "retained-input")
-                : (IOException)Activator.CreateInstance(exceptionType)!;
-            var retries = faultKind == FileSystemFaultKind.Io;
+            (IOException Failure, bool Retries) testCase = caseKey switch
+            {
+                "file-not-found" => (new FileNotFoundException(), false),
+                "directory-not-found" => (new DirectoryNotFoundException(), false),
+                "end-of-stream" => (new EndOfStreamException(), false),
+                "fault-not-found" => (new FileSystemFaultException(FileSystemFaultKind.NotFound, "read", "retained-input"), false),
+                "fault-containment" => (new FileSystemFaultException(FileSystemFaultKind.Containment, "read", "retained-input"), false),
+                "fault-io" => (new FileSystemFaultException(FileSystemFaultKind.Io, "read", "retained-input"), true),
+                _ => throw new ArgumentOutOfRangeException(nameof(caseKey), caseKey, "Unknown input I/O test case.")
+            };
+            var (failure, retries) = testCase;
             var reads = 0;
             var reader = new CallbackInputReader(() => ++reads == 1 ? throw failure : new(null, null, null));
             using var coordinator = new CausalSatelliteCoordinator(journal, reader, CausalSatelliteEdgeOptions(), clock,
