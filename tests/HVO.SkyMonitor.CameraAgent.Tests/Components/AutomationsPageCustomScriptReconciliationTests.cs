@@ -23,7 +23,8 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         var script = new CustomScriptTaskAdapter(Options.Create(new CustomScriptOptions()));
         using var registry = MixedRegistry(script);
         using var fixture = new AutomationWizardFixture(registry: registry.Registry);
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
 
         await OpenEditorAsync(page, "daily", "Daily image").ConfigureAwait(false);
@@ -36,7 +37,7 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         Assert.IsNotNull(page.Find("#automation-source-window"));
         await ClickAsync(page, "save").ConfigureAwait(false);
         Assert.Contains("Next run / earliest final", page.Find("#automation-window-preview").TextContent, StringComparison.Ordinal);
-        await ClickAsync(page, "confirm").ConfigureAwait(false);
+        await ConfirmAsync(page).ConfigureAwait(false);
 
         var rejected = await fixture.Service.SaveAsync(ScriptControlsFixture.Save(), CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(OperatorUiResultKind.Invalid, rejected.Kind);
@@ -52,7 +53,8 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         script.Epoch = now => now.AddSeconds(30);
         using var registry = MixedRegistry(script);
         using var fixture = new AutomationWizardFixture(registry: registry.Registry);
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
 
         await OpenEditorAsync(page, "script", "Operator check").ConfigureAwait(false);
@@ -92,7 +94,7 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         Assert.IsEmpty(page.FindAll("#automation-window-preview"));
         Assert.DoesNotContain("Source period", page.Find("dialog").TextContent, StringComparison.Ordinal);
         Assert.IsEmpty((await fixture.Store.GetStateAsync(CancellationToken.None).ConfigureAwait(false)).Definitions);
-        await ClickAsync(page, "confirm").ConfigureAwait(false);
+        await ConfirmAsync(page).ConfigureAwait(false);
 
         var saved = (await fixture.Store.GetStateAsync(CancellationToken.None).ConfigureAwait(false)).Definitions.Single();
         Assert.AreEqual(LocalAutomationTaskKind.CustomScript, saved.Definition.TaskKind);
@@ -137,9 +139,10 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         var request = ScriptControlsFixture.Save();
         Assert.IsTrue((await fixture.Service.SaveAsync(request, token).ConfigureAwait(false)).IsSuccess);
         fixture.Clock.Advance(TimeSpan.FromSeconds(40));
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
-        await page.WaitForElement("#automation-edit-script").ClickAsync(new()).ConfigureAwait(false);
+        await page.WaitForElement("#automation-edit-script:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
         await ChangeAsync(page, "name", "Operator revision").ConfigureAwait(false);
         await ClickAsync(page, "save").ConfigureAwait(false);
 
@@ -156,7 +159,7 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
 
         await ClickAsync(page, "save").ConfigureAwait(false);
         Assert.Contains("2026-10-12 10:01:00", page.Find("[aria-label='Next run preview']").TextContent, StringComparison.Ordinal);
-        await ClickAsync(page, "confirm").ConfigureAwait(false);
+        await ConfirmAsync(page).ConfigureAwait(false);
         var saved = (await fixture.Store.GetStateAsync(token).ConfigureAwait(false)).Definitions.Single();
         Assert.AreEqual(3L, saved.Version);
         Assert.AreEqual("Operator revision", saved.Definition.Name);
@@ -170,7 +173,8 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         script.Epoch = _ => throw new IOException($"{ProtectedPath} {SyntheticCredential}");
         using var registry = MixedRegistry(script);
         using var fixture = new AutomationWizardFixture(registry: registry.Registry);
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
 
         await OpenEditorAsync(page, "script", "Operator check").ConfigureAwait(false);
@@ -185,8 +189,40 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         script.Epoch = null;
         await ClickAsync(page, "save").ConfigureAwait(false);
         Assert.IsNotNull(page.Find("[aria-label='Next run preview']"));
-        await ClickAsync(page, "confirm").ConfigureAwait(false);
+        await ConfirmAsync(page).ConfigureAwait(false);
         Assert.HasCount(1, (await fixture.Store.GetStateAsync(CancellationToken.None).ConfigureAwait(false)).Definitions);
+    }
+
+    [TestMethod]
+    public async Task EditingWithAnAlreadyUnavailableAdapterShowsTheSandboxWarning()
+    {
+        var script = RegisteredScript();
+        using var registry = MixedRegistry(script);
+        using var fixture = new AutomationWizardFixture(registry: registry.Registry);
+        var token = CancellationToken.None;
+        var original = (await fixture.Service.SaveAsync(ScriptControlsFixture.Save(), token).ConfigureAwait(false)).Value!.State.Definitions.Single();
+        script.Descriptor = script.Descriptor with
+        {
+            Available = false,
+            Targets = [],
+            ScriptInvocations = [],
+            UnavailableReason = $"{ProtectedPath} {SyntheticCredential}"
+        };
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
+        var page = context.Render<AutomationsPage>();
+
+        await page.WaitForElement("#automation-edit-script:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
+        await ClickAsync(page, "save").ConfigureAwait(false);
+
+        Assert.Contains("custom script sandbox is unavailable", page.Find("dialog [role=alert]").TextContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("no longer registered", page.Find("dialog").TextContent, StringComparison.Ordinal);
+        Assert.DoesNotContain(ProtectedPath, page.Markup, StringComparison.Ordinal);
+        Assert.DoesNotContain(SyntheticCredential, page.Markup, StringComparison.Ordinal);
+        Assert.IsEmpty(page.FindAll("#automation-script-step, #automation-confirm"));
+        var current = (await fixture.Store.GetStateAsync(token).ConfigureAwait(false)).Definitions.Single();
+        Assert.AreEqual(original.Version, current.Version);
+        Assert.AreEqual(original.RevisionSha256, current.RevisionSha256);
     }
 
     [TestMethod]
@@ -197,10 +233,11 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         using var fixture = new AutomationWizardFixture(registry: registry.Registry);
         var token = CancellationToken.None;
         var original = (await fixture.Service.SaveAsync(ScriptControlsFixture.Save(), token).ConfigureAwait(false)).Value!.State.Definitions.Single();
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
 
-        await page.WaitForElement("#automation-edit-script").ClickAsync(new()).ConfigureAwait(false);
+        await page.WaitForElement("#automation-edit-script:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
         await ClickAsync(page, "save").ConfigureAwait(false);
         Assert.IsNotNull(page.Find("#automation-script-step"));
         script.Descriptor = script.Descriptor with
@@ -248,9 +285,11 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
             "script.timeout; exit=137; stdoutBytes=0; stderrBytes=0", token).ConfigureAwait(false);
         script.Descriptor = script.Descriptor with { Available = false, Targets = [], ScriptInvocations = [] };
 
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
-        await page.WaitForElements(".automation-tabs button")[2].ClickAsync(new()).ConfigureAwait(false);
+        page.WaitForElement("#automation-refresh:not([disabled])");
+        await page.FindAll(".automation-tabs button")[2].ClickAsync(new()).ConfigureAwait(false);
         var history = page.FindAll("#automation-runs tbody tr");
         var scriptRow = history.Single(row => row.QuerySelector("td:nth-child(2) strong")!.TextContent == "Replacement script");
         Assert.Contains(ScriptTarget, scriptRow.TextContent, StringComparison.Ordinal);
@@ -260,7 +299,9 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         Assert.AreEqual("Retry", page.Find(".automation-run-control summary").TextContent);
         Assert.AreEqual("Retry for " + retained.Definition.Name, page.Find(".automation-run-control legend").TextContent);
         await page.Find(".automation-run-control input[maxlength]").InputAsync(new() { Value = "Retry retained window" }).ConfigureAwait(false);
-        await page.Find(".automation-run-control button").ClickAsync(new()).ConfigureAwait(false);
+        await page.WaitForElement(".automation-run-control button:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
+        page.WaitForAssertion(() => Assert.IsEmpty(page.FindAll(".automation-run-control")));
+        page.WaitForElement("#automation-refresh:not([disabled])");
 
         var result = await fixture.Store.GetStateAsync(token).ConfigureAwait(false);
         var retry = result.ActiveRuns.Single();
@@ -306,12 +347,11 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         Assert.IsTrue(edited.IsSuccess, edited.Message);
         var nextScheduled = edited.Value!.State.Definitions.Single().NextRunUtc;
 
-        using var context = AutomationScriptControlsTests.Context(fixture.Service);
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
         var page = context.Render<AutomationsPage>();
-        var runNow = page.WaitForElement("[data-script-action=run-now]");
-        Assert.IsFalse(runNow.HasAttribute("disabled"), "Only an existing manual invocation blocks Run now.");
-        await runNow.ClickAsync(new()).ConfigureAwait(false);
-        await page.Find("[data-script-action=confirm]").ClickAsync(new()).ConfigureAwait(false);
+        await page.WaitForElement("[data-script-action=run-now]:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
+        await ConfirmAsync(page, "[data-script-action=confirm]").ConfigureAwait(false);
         Assert.IsTrue(page.Find("[data-script-action=run-now]").HasAttribute("disabled"));
         var afterQueue = await fixture.Store.GetStateAsync(token).ConfigureAwait(false);
         Assert.AreEqual(nextScheduled, afterQueue.Definitions.Single().NextRunUtc);
@@ -325,9 +365,12 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         Assert.Contains(running.RunKey, scheduledRow.TextContent, StringComparison.Ordinal);
         Assert.Contains(ScriptTarget, scheduledRow.TextContent, StringComparison.Ordinal);
         Assert.Contains(fixture.Stub.Target, manualRow.TextContent, StringComparison.Ordinal);
+        var revision = scheduledRow.QuerySelectorAll(".automation-run-provenance dt")
+            .Single(label => label.TextContent == "Definition revision");
+        Assert.AreEqual($"{running.Occurrence!.DefinitionVersion} / {running.RevisionSha256}", revision.NextElementSibling!.TextContent);
         await scheduledRow.QuerySelector("[data-script-action=stop]")!.ClickAsync(new()).ConfigureAwait(false);
         Assert.Contains("wait for its process tree", page.Find("[aria-label='Confirm script command']").TextContent, StringComparison.Ordinal);
-        await page.Find("[data-script-action=confirm]").ClickAsync(new()).ConfigureAwait(false);
+        await ConfirmAsync(page, "[data-script-action=confirm]").ConfigureAwait(false);
 
         var final = await fixture.Store.GetStateAsync(token).ConfigureAwait(false);
         var stopped = final.Runs.Single(run => run.RunKey == running.RunKey);
@@ -353,7 +396,7 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
 
     private static async Task OpenEditorAsync(IRenderedComponent<AutomationsPage> page, string id, string name)
     {
-        await page.WaitForElement("#automation-create").ClickAsync(new()).ConfigureAwait(false);
+        await page.WaitForElement("#automation-create:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
         await ChangeAsync(page, "id", id).ConfigureAwait(false);
         await ChangeAsync(page, "name", name).ConfigureAwait(false);
     }
@@ -369,4 +412,11 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
 
     private static Task ClickAsync(IRenderedComponent<AutomationsPage> page, string action)
         => page.Find($"#automation-{action}").ClickAsync(new());
+
+    private static async Task ConfirmAsync(IRenderedComponent<AutomationsPage> page, string selector = "#automation-confirm")
+    {
+        await page.WaitForElement($"{selector}:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
+        page.WaitForAssertion(() => Assert.IsEmpty(page.FindAll(selector)));
+        page.WaitForElement("#automation-refresh:not([disabled])");
+    }
 }
