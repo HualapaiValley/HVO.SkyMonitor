@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 
 namespace HVO.SkyMonitor.Deployment;
@@ -20,11 +21,19 @@ internal sealed record SiloMountLocation(string Device, string Path)
 /// </summary>
 internal sealed class SiloDataRootExclusivity
 {
+    private static readonly AsyncLocal<Func<string, string>?> MountTableOverride = new();
+    private static readonly Func<string, string> DefaultMountTableReader = static process => File.ReadAllText($"/proc/{process}/mountinfo");
+
     /// <summary>
     /// Reads the mount table <c>/proc/&lt;process&gt;/mountinfo</c> of <c>self</c> or of a process ID; throws when it cannot
-    /// be read. A seam for tests, which script the host's and each container process's table as they script Docker.
+    /// be read. Tests can override the reader for the current async flow. Assign <see langword="null"/> to restore it.
     /// </summary>
-    internal static Func<string, string> ReadMountTable { get; set; } = static process => File.ReadAllText($"/proc/{process}/mountinfo");
+    [AllowNull]
+    internal static Func<string, string> ReadMountTable
+    {
+        get => MountTableOverride.Value ?? DefaultMountTableReader;
+        set => MountTableOverride.Value = value;
+    }
 
     private readonly string dataRoot;
     private readonly string resolvedDataRoot;
