@@ -2,44 +2,48 @@
 
 Contract revision [#1606](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606),
 2026-10-23; source baseline `4df5193e5967a7b02d1a31c7faf1a782e050da5d`.
-The Nov 27 cutover decision establishes a fresh [CameraAgent state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
-The earlier #1606 and #1615 studies below document the design work leading to
-that decision. [#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972)
-owns complete backup and recovery of the new layout.
+The November 27 [Silo cutover decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
+established `0.10.0-beta.1` as the first release of the
+[CameraAgent Silo state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
+The installer runbook covers clean installation, same-contract upgrades and
+rollbacks, and reinstallation in [CameraAgent Lifecycle](../runbooks/deployment-installer.md#cameraagent-lifecycle).
+For recovery after loss, follow the [Silo sealed-backup procedure](../runbooks/cameraagent-silo-runtime.md#verify-and-stage-a-sealed-backup-after-loss).
+[#1972](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1972) owns
+backup and recovery of the Silo layout.
+
+This map records the earlier #1606 paired-checkpoint design and the #1607 and
+#1615 studies.
 
 > The retired LogicHost recovery inputs and #1608 study guidance remain in the
 > [pre-retirement implementation map](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/66e6aa237b40c70342815af6e2511122daa56bb6/docs/planning/skymonitor-upgrade-recovery.md).
 
-## Current cost decision and study history
+<a name="current-cost-decision-and-study-history"></a>
 
-**#1615 reassessment (2026-10-23): simplify the pending-upgrade protocol on
-current storage primitives first.** The
+## Historical cost decision and studies
+
+On 2026-10-23, #1615 recommended simplifying the pending-upgrade protocol on
+the storage primitives available at the time. The
 [runtime/recurring-cost comparison](../validation/upgrade-recovery-cost-1615.md)
-adds current-source lifecycle measurements, a disposable controlled Btrfs unit
-comparison and a named completed-PR/job/step/local-ledger sample. It charges the
-inventory/fence/reference/pairing gaps to every option, attributes old-reader
-and post-commit-toggle removal to policy, and keeps the snapshot alternative
-reversible on explicit complexity/pause evidence. This is the current
-implementation direction for CameraAgent. The #1607 study below retains its
-original evidence and limits. It authorizes no backend rollout or current gate
-reduction.
+added lifecycle measurements, a controlled Btrfs test, and a sample of PR,
+CI job, step and local-ledger costs. It compared coverage, fencing,
+references and checkpoint pairing across the alternatives. It attributed
+old-reader and post-commit-toggle removal to policy and kept snapshots as an
+option if evidence justified the complexity and pause costs. The #1607 study
+below retains its original evidence and limits.
 
-The smallest next CameraAgent slice seals the complete recovery inventory and
-predecessor identities so restore never rediscovers roots through candidate
-schema. The pending checkpoint/receipt, all-writer fence and durable
-protected/unprotected transaction still require acceptance.
+The proposed next CameraAgent slice would have sealed the recovery inventory
+and predecessor identities before restore. The study left the pending
+checkpoint and receipt, all-writer fence, and protected or unprotected
+transaction for later qualification.
 
 ### Baseline and earlier study recommendations
 
-Credit the delivered mechanism first. `CameraAgentStateSnapshot.cs` uses SQLite
-online backup, verifies self-contained copies with hashes, integrity/schema/row
-facts, and durably publishes a manifest outside the instance under product
-operations. It also stages and verifies restoration and removes live sidecars.
-This is selected DB copying, not a filesystem snapshot or a complete instance
-checkpoint. The [current lifecycle runbook](../runbooks/deployment-installer.md#cameraagent-lifecycle)
-documents its store exclusions, best-effort counter carry and retained rollback.
-The new target requires full mutable-state/reference coverage, verified external
-facts and an upgrade-only decision boundary instead.
+At the study baseline, `CameraAgentStateSnapshot.cs` used SQLite online backup
+for selected databases. It verified copy hashes, integrity, schema and row
+facts, published a manifest under product operations, staged and verified
+restoration, and removed live sidecars. The proposed target called for complete
+mutable-state and reference coverage, verified external facts, and an
+upgrade-only decision boundary.
 
 **Recommendation at this contract stage:** retain the existing backends/layout
 as the study baseline. There is no measured evidence here that changing them
@@ -53,56 +57,52 @@ versus one promising alternative remained for #1607 to assess.
 [keep the current filesystem/layout and selected-SQLite checkpoint baseline](../validation/cameraagent-filesystem-decision-1607.md).
 The bounded benefit screen credits #1340's bulk-copy removal and #1369's separate
 backup/restore; it found no demonstrated net advantage that justifies adopting
-a filesystem backend. This clears the CameraAgent study ordering gate, without
-claiming today's selected-store snapshot meets complete #1606 coverage/fencing.
-The gaps below and the affected stories' own acceptance remain in force.
+a filesystem backend. At that stage, the decision cleared the study ordering
+gate. The selected-store snapshot still needed the #1606 coverage and fencing
+evidence documented below.
 
 ## Requirement and Implementation Map
 
-Paths below are repository-relative and identify CameraAgent implementation
-seams. Coordinate host-policy changes with #1292.
+The table records the earlier #1606 requirements, repository-relative source
+paths, and qualification gaps at that stage.
 
-| Requirement | Delivered inputs / relevant paths | Remaining adoption and qualification |
+| Requirement | Implementation inputs at the study baseline | Proposed qualification at that stage |
 | --- | --- | --- |
-| `UPGRADE-RECOVERY-001`: pending-upgrade checkpoint/image pairing; no downgrade | `src/HVO.SkyMonitor.Deployment.Cli/CameraAgentStateSnapshot.cs`, `CameraAgentLifecycle*.cs`,; `docs/hvo-install-contract.md` section 6. #2176 enables same-contract image rollback with live state preserved. | Complete exact pending checkpoint/config/catalog/image pairing, qualify supported forward inputs, and qualify recovery against the new layout. |
+| `UPGRADE-RECOVERY-001`: pending-upgrade checkpoint/image pairing and downgrade refusal | `src/HVO.SkyMonitor.Deployment.Cli/CameraAgentStateSnapshot.cs` and `CameraAgentLifecycle*.cs` | Complete exact pending checkpoint/config/catalog/image pairing, qualify supported forward inputs, and qualify recovery against the new layout. |
 | `UPGRADE-RECOVERY-002`: complete logical point and non-rewindable facts | `src/HVO.SkyMonitor.Deployment.Cli/CameraAgentStateLayout.cs`, `CameraAgentStateCounters*.cs`; `docs/runbooks/product-instance-layout.md` | Inventory every DB, recovery file, mutable file/config/key and referenced payload, including external roots. Prove coherent DB/file generations and identity/catalog pairing. Replace broad store exclusions/best-effort carry with minimal verified exceptions or proof that the fence prevents new external facts. |
 | `UPGRADE-RECOVERY-003`: all-writer fence, candidate health and durable decision before admission | `src/HVO.SkyMonitor.Deployment.Cli/CameraAgentLifecycle*.cs`; current authenticated lifecycle/drain operations and host health endpoints. #1945 reports Docker `/alive` and application `/health` separately and tests a newly settled exposure after pending recovery. | Prove every writer and external acknowledgement is fenced. Qualify semantic health, dependency/auth/read checks and isolated persistence/retrieval probe under a timeout. Commit durably before resuming; interrupted decision never rewinds acknowledged work. |
 | `UPGRADE-RECOVERY-004`: durable CameraAgent protected/unprotected path and interruption-safe restore | Snapshot/journal/retention code in `src/HVO.SkyMonitor.Deployment.Cli/`; `tests/HVO.SkyMonitor.Deployment.Cli.Tests/CameraAgentStateSnapshotTests.cs`, `LifecycleContractTests.SnapshotRecovery.cs`, `LifecycleContractTests.RecoveryReads.cs` | Detect actual qualified capability; verify completion or warn and durably record unprotected without demanding backup proof. Missing/partial/damaged/space-exhausted checkpoints never claim protection. Journal/capsule/receipt survive outside reverted roots. Failed unprotected mutation cannot start an old binary. |
 | `UPGRADE-RECOVERY-005`: bounded studies and risk-based evidence | `docs/planning/performance-validation.md`; `scripts/ci:classify`; `docs/development-v1.md`; [#1615 cost comparison](../validation/upgrade-recovery-cost-1615.md) | #1607 evidence plus #1615's current-source and recurring-cost reassessment select simpler current primitives first, with a reversible controlled-snapshot alternative. Its exact proposed test replacements/reuse remain subject to subsequent reviewed adoption. |
 
-The baseline lifecycle tests cover the installed contract and a synthetic next build,
-including interrupted checkpoint recovery, reinstall and same-contract rollback.
+The earlier lifecycle tests covered the installed contract and a synthetic next
+build, including interrupted checkpoint recovery, reinstall and same-contract
+rollback.
 
 ## Ordering and Forward-Only Conversions
 
-The [owner clarification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606#issuecomment-6370275612)
-allows #1607 to be scheduled now or later and requires its recorded
-keep/change outcome before overlapping persistent-layout/recovery work
-or a substantial forward migration commits to a path. Each affected story cites
-its decision and supported forward source/target inputs. A bounded,
-evidence-backed keep-current decision satisfies this gate; no new filesystem,
-framework or implementation PR is necessary. This contract's baseline
-recommendation is not a substitute for those recorded study outcomes.
+For the earlier lifecycle, the [owner clarification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606#issuecomment-6370275612)
+allowed #1607 to be scheduled independently. Overlapping persistent-layout or
+recovery work and substantial forward migrations required a recorded keep/change
+decision before selecting a path. Each affected story was to cite that decision
+and its supported forward inputs. A bounded, evidence-backed decision to keep
+the existing mechanism satisfied the gate.
 
-Apply the gate to overlaps in CameraAgent #1059/#1060/#1300. Unrelated features,
-clean-install preparation, release verification and strict existing-behavior
-#893 CLI parity remain independent.
-The owner-requested #1615 follow-up is now recorded in the cost comparison above;
-overlapping stories cite its simplify-first disposition as well as #1606 and
-their applicable #1607 inputs. This clears reassessment ordering without
-closing any implementation acceptance or newly restricting supported installs.
-The [execution protocol](agent-execution.md#skymonitor-recovery-ordering-gate)
-requires checking this when selecting work; study timing does not create a
-blanket hold on unrelated stories.
+The gate covered overlaps in CameraAgent #1059, #1060 and #1300. Unrelated
+features, clean-install preparation, release verification and strict
+existing-behavior #893 CLI parity remained independent. The #1615 simplify-first
+decision cleared the reassessment gate. Overlapping stories were to cite it
+alongside #1606 and the applicable #1607 findings, while keeping their own
+implementation acceptance criteria. The
+[execution protocol](agent-execution.md#skymonitor-recovery-ordering-gate)
+records the ordering rule.
 
-Larger DB/file/schema conversions may explicitly be forward-only. Their stories
-and operator guidance declare supported inputs, preflight and output validation,
-interruption/resume, operator recovery and any data-loss expectations before
-mutation. Do not build reverse migrations, old-binary/new-schema compatibility
-or rollback solely because conversion size is substantial. Ordinary protected
-upgrades still restore their exact paired checkpoint on failure: forward-only
-migration does not remove that protection. No universal waiver or silent
-destructive conversion is authorized; existing required gates remain intact.
+The earlier #1606 design allowed forward-only DB, file and schema conversions
+with declared inputs, preflight and output validation, interruption and resume,
+operator recovery, and data-loss expectations before mutation.
+It retained paired-checkpoint restoration for failed protected upgrades within
+that lifecycle. The [current state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline)
+requires sites moving to `0.10.0-beta.1` from earlier releases to provision a
+fresh instance on empty storage.
 
 ## Qualification Study Questions
 
@@ -127,8 +127,9 @@ qualification, a release or permission to format a device.
 
 ## Proposed Regression Routing and Evidence Reuse
 
-This is a proposal for later reviewed adoption; all existing required gates,
-risk tiers and `development/v1` Preflight / Build and Unit checks remain intact.
+This proposal accompanied the earlier #1606 lifecycle and required separate
+review for adoption. The required risk tiers and `development/v1` Preflight
+and Build and Unit checks remain in force.
 The [#1615 test-policy delta](../validation/upgrade-recovery-cost-1615.md#proposed-test-policy-delta-with-replacement-proof)
 names exact retiring/replacement tests, separates process and backend savings,
 and records measured versus unknown recurring cost.
