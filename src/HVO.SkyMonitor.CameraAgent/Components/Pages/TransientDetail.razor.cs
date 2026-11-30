@@ -29,6 +29,19 @@ public sealed partial class TransientDetail : SiteTimeComponent, IAsyncDisposabl
         Justification = "The query value is validated as an application-local return URL before use.")]
     public string? ReturnUrl { get; set; }
 
+    private CausalSatellitePreview? CausalPreview
+    {
+        get
+        {
+            if (_evidence?.Reference is not { Source: { } source, Capture: { } capture, Image: { PreviewUrl: { } url } image } ||
+                source.EvidenceId != _detail?.CandidateEvidence.CenterEvidenceId || source.CaptureId != capture.Capture.CaptureId ||
+                image.ArtifactId != source.ArtifactId || image.DisplayBasis != CameraAgentPresentationDisplayBasis.OwnArtifact ||
+                image.DisplayArtifactId is { } display && display != source.ArtifactId) return null;
+            var artifact = capture.Capture.Artifacts.SingleOrDefault(a => a.ArtifactId == source.ArtifactId && a.Role == HVO.SkyMonitor.AgentCore.FrameArtifactRole.Raw);
+            return artifact is null ? null : new(source.CaptureId, artifact.ArtifactId, artifact.ChecksumSha256, url);
+        }
+    }
+
     private string BackUrl
     {
         get

@@ -1,0 +1,135 @@
+@using HVO.SkyMonitor.CameraAgent.Common.Transients
+@using HVO.SkyMonitor.Processing
+
+<section class="satellite-assessment archive-panel" aria-labelledby="orbital-heading">
+    <header><h2 id="orbital-heading">Orbital match evidence</h2>
+        <button type="button" disabled="@_busy" @onclick="() => ShowHistoryAsync(null)">Refresh history</button>
+    </header>
+    @if (_message is not null) { <p role="status">@_message</p> }
+    @if (_history is null && _busy) { <p role="status">Reading causal evidence…</p> }
+    @if (_history is { } history)
+    {
+        <p>Association work: <strong>@history.State</strong>. @history.Reason</p>
+        @if (!history.AssociationEnabled) { <p>New association work and decisions are disabled. Retained history is readable.</p> }
+        @if (history.Items.Count > 0)
+        {
+            <nav class="assessments" aria-label="Retained assessments">
+                @foreach (var row in history.Items)
+                {
+                    <button type="button" disabled="@_busy" aria-pressed="@(row.AssessmentSha256 == _detail?.Summary.AssessmentSha256 ? "true" : "false")"
+                        @onclick="() => OpenAsync(row.AssessmentSha256)">@Mode(row.Availability) · @Disposition(row.Disposition) · <code>@row.AssessmentSha256[..12]</code></button>
+                }
+            </nav>
+        }
+        else if (history.NextCursor is not null || _historyCursor is not null) { <p>No matching assessment on this page.</p> }
+        @if (history.NextCursor is not null) { <button type="button" disabled="@_busy" @onclick="() => ShowHistoryAsync(history.NextCursor)">Next assessment page</button> }
+        @if (_historyCursor is not null) { <button type="button" disabled="@_busy" @onclick="() => ShowHistoryAsync(null)">First assessment page</button> }
+    }
+    @if (_detail is { } detail)
+    {
+        var candidate = detail.Candidate;
+        <h3>@Disposition(candidate.Disposition)</h3>
+        <p>Geometric compatibility score. A compatible orbit cannot establish optical detection. Visibility and brightness are unknown. Direction and angular speed are unknown for this exposure.</p>
+        <dl>
+            <dt>Assessment</dt><dd><code>@detail.Summary.AssessmentSha256</code></dd>
+            <dt>Availability</dt><dd>@Mode(detail.Prediction.Availability)</dd>
+            <dt>Original cutoff</dt><dd>@Utc(detail.Prediction.Availability?.OriginalCutoffUtc)</dd>
+            <dt>Assessment cutoff</dt><dd>@Utc(detail.Prediction.Availability?.AssessmentCutoffUtc)</dd>
+            <dt>Time data available</dt><dd>@Utc(detail.Prediction.Availability?.TimeDataAvailableUtc)</dd>
+            <dt>Plausible tracks</dt><dd>@candidate.PlausibleTrackCount</dd>
+            <dt>Score separation (millionths)</dt><dd>@(candidate.ScoreSeparationMillionths?.ToString() ?? "Unknown")</dd>
+            <dt>Reasons</dt><dd>@candidate.Reason · @detail.AssessmentReason @string.Join(" · ", detail.TrackLimitations)</dd>
+        </dl>
+        @if (candidate.Alternatives.Count > 0)
+        {
+            <h4>Ranked hypotheses</h4>
+            <ol class="hypotheses">
+                @foreach (var alternative in candidate.Alternatives)
+                {
+                    var track = detail.Tracks.Single(t => t.TrackSha256 == alternative.TrackSha256);
+                    var residual = alternative.Residuals;
+                    <li><strong>@track.ObjectIdentity.Authority @track.ObjectIdentity.CatalogNumber</strong> · @alternative.ScoreMillionths / 1,000,000 · @(alternative.Plausible ? "Plausible" : "Outside compatibility limits")
+                        <dl>
+                            <dt>Path / endpoint residual</dt><dd>@Number(residual.MaximumPathPixels) / @Number(residual.MaximumEndpointPixels) px</dd>
+                            <dt>Relative length error</dt><dd>@Number(residual.RelativeLengthError)</dd>
+                            <dt>Uncertainty envelope</dt><dd>@Number(residual.EnvelopePixels) px. Detector @Number(residual.DetectorPixels), fit RMS @Number(residual.VerificationRmsPixels), pose @Number(residual.PosePixels), clock @Number(residual.ClockPixels), sampling @Number(residual.SamplingPixels), orbit @Number(residual.OrbitPixels) (px).</dd>
+                            <dt>Adverse evidence</dt><dd>@track.Reason · saturation @residual.Saturated · modeled illumination change @residual.IlluminationChanges</dd>
+                            <dt>Record epoch and freshness</dt><dd>@Utc(track.EpochUtc) · @track.Freshness · @track.SourceValidity · epoch age @Number(track.StartEpochAgeHours) to @Number(track.EndEpochAgeHours) h</dd>
+                            <dt>Dataset / record</dt><dd>@track.SourceDataset · <code>@track.RecordSha256</code></dd>
+                            <dt>Track / coverage</dt><dd><code>@track.TrackSha256</code> · @Utc(track.CoveredInterval.StartUtc) – @Utc(track.CoveredInterval.EndUtc)</dd>
+                        </dl>
+                    </li>
+                }
+            </ol>
+        }
+        <h4>Exact exposure</h4>
+        <p><a href="/gallery/@detail.Capture.CaptureId">Open capture</a> · shutter @Utc(detail.Capture.Exposure.StartUtc) – @Utc(detail.Capture.Exposure.EndUtc)</p>
+        <div class="layers">
+            <label><input type="checkbox" disabled="@(detail.Geometry.MeasuredUnavailable is not null)" @bind="_showMeasured" /> Measured streak</label>
+            <label><input type="checkbox" disabled="@(detail.Geometry.PredictedUnavailable is not null)" @bind="_showPredicted" /> Predicted geometry</label>
+        </div>
+        <p>@detail.PredictionCoordinateBasis.</p>
+        @if (detail.Geometry.MeasuredUnavailable is { } missingMeasured) { <p>Measured geometry unavailable. @missingMeasured</p> }
+        @if (detail.Geometry.PredictedUnavailable is { } missingPredicted) { <p>Predicted geometry unavailable. @missingPredicted</p> }
+        @if (!HasPreview) { <p>The raw preview is unavailable. Coordinates use the @detail.Capture.Width × @detail.Capture.Height exposure grid.</p> }
+        <svg class="exposure-grid" viewBox="@($"0 0 {detail.Capture.Width} {detail.Capture.Height}")" role="img" aria-label="Measured and predicted layers on the causal exposure">
+            @if (HasPreview) { <image href="@Preview!.Url.OriginalString" width="@detail.Capture.Width" height="@detail.Capture.Height" preserveAspectRatio="none" @onerror="() => _previewFailed = true"></image> }
+            @if (_showMeasured) { <polyline class="measured" points="@Points(detail.Geometry.Measured)"></polyline> }
+            @if (_showPredicted)
+            {
+                @foreach (var path in detail.Geometry.Predicted) { <polyline class="predicted" points="@Points(path.Points)"><title>@path.TrackSha256</title></polyline> }
+            }
+        </svg>
+        <details><summary>Capture and algorithm pins</summary><dl>
+            <dt>Capture / raw artifact</dt><dd>@detail.Capture.CaptureId / @detail.Capture.RawArtifactId</dd>
+            <dt>Event / observation</dt><dd>@candidate.EventId / @candidate.ObservationId</dd>
+            <dt>Raw checksum / descriptor</dt><dd>@detail.Capture.RawSha256 / @detail.Capture.DescriptorSha256</dd>
+            <dt>Readout / measured layout</dt><dd>@(detail.Capture.ReadoutSha256 ?? "Unknown") / @detail.Capture.MeasuredLayoutSha256</dd>
+            <dt>Extraction / detector input</dt><dd>@detail.ExtractionSha256 / @detail.DetectorInputSha256</dd>
+            <dt>Detector algorithms</dt><dd>@string.Join(", ", detail.DetectorAlgorithms.Select(a => $"{a.Name} {a.Version}"))</dd>
+            <dt>Snapshot / prediction packet</dt><dd>@(detail.Prediction.SnapshotId ?? "Unknown") / @(detail.Prediction.EvidenceSha256 ?? "Unknown")</dd>
+            <dt>Prediction result</dt><dd>@(detail.Prediction.PredictionSha256 ?? "Unknown")</dd>
+            <dt>Propagator</dt><dd>@(detail.Prediction.Model?.Propagator.Name ?? "Unknown") @detail.Prediction.Model?.Propagator.Version @detail.Prediction.Model?.Propagator.ImplementationSha256</dd>
+            <dt>Measured solution / assessment</dt><dd>@(detail.Astrometry?.SolutionSha256 ?? "Unknown") / @(detail.Astrometry?.AssessmentSha256 ?? "Unknown")</dd>
+            <dt>Calibration / uncertainty</dt><dd>@(detail.Astrometry?.CalibrationSha256 ?? "Unknown") / @(detail.Astrometry?.UncertaintySha256 ?? "Unknown")</dd>
+            <dt>Clock</dt><dd>@(detail.Astrometry?.Clock?.Synchronization.ToString() ?? "Unknown") · maximum error @Number(detail.Astrometry?.Clock?.MaximumErrorSeconds) s</dd>
+            <dt>Association / thresholds</dt><dd>@detail.AlgorithmVersion / @detail.ThresholdVersion</dd>
+        </dl></details>
+        <h3>Operator decisions</h3>
+        @if (_corrections is { } corrections)
+        {
+            @if (corrections.Items.Count == 0) { <p>No decisions on this page.</p> }
+            <ul class="decisions">
+                @foreach (var item in corrections.Items)
+                {
+                    <li><strong>@item.Kind</strong> · @item.OperatorId · @Utc(item.RecordedUtc)<p>@item.Reason</p>
+                        <code>@item.CorrectionId</code> · @(item.SupersedesCorrectionId is { } previous ? $"Supersedes {previous}" : "Independent decision")
+                        @if (item.TrackSha256 is { } selected) { <p>Track <code>@selected</code></p> }
+                    </li>
+                }
+            </ul>
+            @if (corrections.NextCursor is not null) { <button type="button" disabled="@_busy" @onclick="() => RunAsync((_, token) => LoadDecisionsAsync(corrections.NextCursor, token))">Next decision page</button> }
+            @if (_correctionCursor is not null) { <button type="button" disabled="@_busy" @onclick="() => RunAsync((_, token) => LoadDecisionsAsync(null, token))">First decision page</button> }
+        }
+        @if (!_authorizedWrite && _history?.AssociationEnabled == true) { <p>Your access permits reading retained decisions.</p> }
+        <fieldset disabled="@(!CanWrite)"><legend>Append a decision</legend>
+            <label>Decision <select @bind="_decision"><option value="needs-review">Needs review</option><option value="dispute">Dispute</option><option value="confirm" disabled="@(candidate.Alternatives.Count == 0)">Confirm</option></select></label>
+            <label>Retained alternative <select @bind="_track"><option value="">None selected</option>
+                @foreach (var item in candidate.Alternatives) { <option value="@item.TrackSha256">@detail.Tracks.Single(t => t.TrackSha256 == item.TrackSha256).ObjectIdentity.CatalogNumber · @item.TrackSha256</option> }
+            </select></label>
+            <label>Predecessor <select @bind="_predecessor"><option value="">Independent decision</option>
+                @foreach (var item in _corrections?.Items ?? []) { <option value="@item.CorrectionId">@item.Kind · @item.CorrectionId</option> }
+            </select></label>
+            <label>Reason <textarea maxlength="512" @bind="_reason" @bind:event="oninput"></textarea></label>
+            <button type="button" disabled="@(!CanSubmit)" @onclick="DecideAsync">Record decision</button>
+        </fieldset>
+        <details><summary>Reassess with a retained prediction</summary>
+            <fieldset disabled="@(!CanWrite)"><legend>Retrospective selection</legend>
+                <label>Prediction input SHA-256 <input maxlength="64" @bind="_inputs" @bind:event="oninput" /></label>
+                <label>Prediction result SHA-256 <input maxlength="64" @bind="_prediction" @bind:event="oninput" /></label>
+                <label>Accepted solution SHA-256 <input maxlength="64" @bind="_solution" @bind:event="oninput" /></label>
+                <button type="button" disabled="@(!CanReassess)" @onclick="ReassessAsync">Append reassessment</button>
+            </fieldset>
+        </details>
+    }
+</section>

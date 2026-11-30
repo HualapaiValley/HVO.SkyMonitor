@@ -175,7 +175,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton<SqliteTransientCandidateJournal>();
         services.AddSingleton<ITransientCandidateJournal>(provider =>
             provider.GetRequiredService<SqliteTransientCandidateJournal>());
-        services.AddSingleton<ICameraAgentTransientOperatorProjection, SqliteCameraAgentTransientOperatorProjection>();
+        services.AddSingleton<SqliteCameraAgentTransientOperatorProjection>();
+        services.AddSingleton<ICameraAgentTransientOperatorProjection>(provider => provider.GetRequiredService<SqliteCameraAgentTransientOperatorProjection>());
         services.AddSingleton<SqliteTransientRuntimeStore>();
         services.AddSingleton<ITransientRuntimeManagement, TransientRuntimeManagement>();
         services.AddSingleton(provider => new TransientDetectorRuntime(
@@ -567,6 +568,8 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.RawIngressRoot));
         services.AddSingleton<ICausalSatelliteAssessmentJournal>(provider => provider.GetRequiredService<CausalSatelliteJournal>());
         services.AddSingleton<ICausalSatelliteInputReader, RetainedCausalSatelliteInputReader>();
+        services.AddSingleton<ICausalReviewEvidence, CausalSatelliteReviewEvidence>();
+        services.AddSingleton<ICausalSatelliteReviewService, CausalSatelliteReviewService>();
         services.AddSingleton<CausalSatelliteCoordinator>();
         services.AddSingleton<ICausalSatelliteReassessment>(provider => provider.GetRequiredService<CausalSatelliteCoordinator>());
         services.AddHostedService(provider => provider.GetRequiredService<CausalSatelliteCoordinator>());
