@@ -6,22 +6,18 @@ HTTP, image-processing, camera-SDK, or host orchestration behavior.
 
 ## Supported Schema
 
-`ArtifactManifestV2` is the only capture upload and local frame-sidecar contract.
-It uses schema version `v2` and contains one `ReconstructionDescriptor`. Unknown
-schema versions, including retired v1 upload documents, and malformed v2
-documents return stable validation results and are rejected before persistence.
-Local frame storage reads and writes only versioned v2 sidecars. A malformed or
-unsupported sidecar is never reinterpreted as an unversioned document.
+CameraAgent uses `ArtifactManifestV2` for the raw-ingress staging sidecar and
+the retained raw-evidence member in Silo. Each manifest sets `schemaVersion` to
+`v2` and carries one `ReconstructionDescriptor` and a `relativeArtifactPath`.
+`CaptureContractJson.ParseManifest` rejects unknown versions and malformed
+documents with stable validation results.
 
-`captureGraphRevisionId` is an additive optional manifest field containing a
-64-character SHA-256 identity. CameraAgent uses it only to recover the immutable
-local graph selected before a new physical capture's optional scene query. It
-does not participate in `ReconstructionDescriptor`, descriptor hashing, capture
-or artifact identity, reconstruction, or central graph ownership. Null is omitted,
-preserving existing manifest bytes when absent; when present it participates in
-the manifest checksum. A local retry adopts the existing sidecar binding and
-does not restage its scene. Local recovery refuses missing or never validated
-referenced revisions rather than relabeling evidence with the current graph.
+`captureGraphRevisionId` is an optional 64-character SHA-256 identity for the
+immutable local graph bound to the capture. The binding is stored on the manifest
+outside `ReconstructionDescriptor` and participates in the manifest checksum when
+present. Serialization omits a null binding. A local retry reuses the existing
+sidecar binding and staged scene. Local recovery requires the referenced revision
+to be present and previously validated.
 Absent fields keep the existing unbound-capture recovery behavior. This metadata
 extension introduces no database schema, file layout or upgrade protocol.
 
