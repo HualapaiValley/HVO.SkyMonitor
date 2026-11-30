@@ -179,6 +179,123 @@ public sealed class BayerRggb16DemosaicerTests
             1, 1, new byte[2], cancellation.Token));
     }
 
+    [TestMethod]
+    [DataRow(BayerPattern.Rggb, "RGGB")]
+    [DataRow(BayerPattern.Bggr, "BGGR")]
+    [DataRow(BayerPattern.Grbg, "GRBG")]
+    [DataRow(BayerPattern.Gbrg, "GBRG")]
+    public void DemosaicToRgb24_MatchesScalarNeighborhoodForSmallFramesAndPaddedRows(BayerPattern pattern, string tile)
+    {
+        int[] paddings = [0, 1, 6];
+        for (var height = 1; height <= 7; height++)
+        {
+            for (var width = 1; width <= 8; width++)
+            {
+                var packedStride = width * 2;
+                var packed = new byte[height * packedStride];
+                for (var i = 0; i < width * height; i++)
+                {
+                    var sample = (ushort)((1170 + 7919 * i + 31 * i * i) & ushort.MaxValue);
+                    BinaryPrimitives.WriteUInt16LittleEndian(packed.AsSpan(i * 2), sample);
+                }
+                var mosaic = Mono16DisplayStretch.Apply(width, height, packed);
+                var expected = ScalarRgb24(mosaic, width, height, tile);
+                foreach (var padding in paddings)
+                {
+                    var stride = packedStride + padding;
+                    var raw = new byte[height * stride];
+                    Array.Fill(raw, byte.MaxValue);
+                    for (var y = 0; y < height; y++)
+                    {
+                        packed.AsSpan(y * packedStride, packedStride).CopyTo(raw.AsSpan(y * stride));
+                    }
+                    var original = raw.ToArray();
+
+                    var rgb = BayerRggb16Demosaicer.DemosaicToRgb24(width, height, raw, stride, pattern: pattern);
+
+                    var layout = $"{pattern}, {width}x{height}, stride {stride}";
+                    CollectionAssert.AreEqual(expected, rgb, layout);
+                    CollectionAssert.AreEqual(original, raw, layout);
+                }
+            }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(10, 10)]
+    [DataRow(11, 12)]
+    public void DemosaicToRgb24_RoundsHalfwayMeansToEvenAtEveryInteriorSite(int lower, int expected)
+    {
+        const int width = 5;
+        const int center = 2 * width + 2;
+        var mosaic = new byte[width * width];
+        Array.Fill(mosaic, (byte)lower);
+        mosaic[center] = 77;
+        mosaic[center + 1] = (byte)(lower + 1);
+        mosaic.AsSpan(center + width - 1, 3).Fill((byte)(lower + 1));
+        // Pin the stretch endpoints. Each horizontal, vertical, axial and diagonal mean at the center is lower + 0.5.
+        mosaic[0] = 0;
+        mosaic[^1] = 255;
+        var raw = new byte[mosaic.Length * 2];
+        for (var i = 0; i < mosaic.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(i * 2), (ushort)(1 + mosaic[i]));
+        }
+        var stretch = new Mono16DisplayStretchOptions(0, 1, 0.01);
+        CollectionAssert.AreEqual(mosaic, Mono16DisplayStretch.Apply(width, width, raw, options: stretch));
+
+        foreach (var pattern in Enum.GetValues<BayerPattern>())
+        {
+            var tile = pattern.ToString().ToUpperInvariant();
+            var rgb = BayerRggb16Demosaicer.DemosaicToRgb24(width, width, raw, stretchOptions: stretch, pattern: pattern);
+
+            CollectionAssert.AreEqual(ScalarRgb24(mosaic, width, width, tile), rgb);
+            for (var channel = 0; channel < 3; channel++)
+            {
+                var centerValue = tile[0] == "RGB"[channel] ? mosaic[center] : (byte)expected;
+                Assert.AreEqual(centerValue, rgb[center * 3 + channel], $"{pattern}, channel {channel}");
+            }
+        }
+    }
+
+    private static byte[] ScalarRgb24(byte[] mosaic, int width, int height, string tile)
+    {
+        char Color(int x, int y) => tile[(y % 2) * 2 + x % 2];
+
+        var rgb = new byte[mosaic.Length * 3];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var index = y * width + x;
+                for (var channel = 0; channel < 3; channel++)
+                {
+                    var target = "RGB"[channel];
+                    var total = 0;
+                    var count = 0;
+                    if (Color(x, y) != target)
+                    {
+                        for (var ny = Math.Max(0, y - 1); ny <= Math.Min(height - 1, y + 1); ny++)
+                        {
+                            for (var nx = Math.Max(0, x - 1); nx <= Math.Min(width - 1, x + 1); nx++)
+                            {
+                                if (Color(nx, ny) == target)
+                                {
+                                    total += mosaic[ny * width + nx];
+                                    count++;
+                                }
+                            }
+                        }
+                    }
+                    rgb[index * 3 + channel] = count == 0
+                        ? mosaic[index]
+                        : (byte)Math.Round((double)total / count, MidpointRounding.ToEven);
+                }
+            }
+        }
+        return rgb;
+    }
+
     private static (long Red, long Green, long Blue) SumPatch(byte[] rgb, int width, int centerX, int centerY, int radius)
     {
         long red = 0, green = 0, blue = 0;

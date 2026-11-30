@@ -68,19 +68,73 @@ public static class BayerRggb16Demosaicer
         for (var y = 0; y < height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            for (var x = 0; x < width; x++)
+            var rowStart = y * width;
+            var rgb = output.AsSpan(rowStart * 3, width * 3);
+            if (y == 0 || y == height - 1 || width < 3)
             {
-                var sourceChannel = ChannelAt(x, y, phaseX, phaseY);
-                var outputOffset = (y * width + x) * 3;
-                for (var channel = 0; channel < 3; channel++)
+                for (var x = 0; x < width; x++)
                 {
-                    output[outputOffset + channel] = channel == sourceChannel
-                        ? mosaic[y * width + x]
-                        : Interpolate(mosaic, width, height, x, y, channel, phaseX, phaseY);
+                    WriteBorderPixel(mosaic, rgb, width, height, x, y, phaseX, phaseY);
                 }
+                continue;
             }
+
+            WriteBorderPixel(mosaic, rgb, width, height, 0, y, phaseX, phaseY);
+            WriteInteriorRow(mosaic.AsSpan(rowStart - width, width), mosaic.AsSpan(rowStart, width),
+                mosaic.AsSpan(rowStart + width, width), rgb, (y + phaseY) & 1, phaseX);
+            WriteBorderPixel(mosaic, rgb, width, height, width - 1, y, phaseX, phaseY);
         }
         return output;
+    }
+
+    private static void WriteInteriorRow(
+        ReadOnlySpan<byte> above, ReadOnlySpan<byte> row, ReadOnlySpan<byte> below,
+        Span<byte> rgb, int rowParity, int phaseX)
+    {
+        // The row alternates green with either red (channel 0) or blue (channel 2).
+        var rowColor = rowParity * 2;
+        var otherColor = 2 - rowColor;
+        var firstColorX = rowParity == phaseX ? 2 : 1;
+        for (var x = firstColorX; x < row.Length - 1; x += 2)
+        {
+            var offset = x * 3;
+            rgb[offset + rowColor] = row[x];
+            rgb[offset + 1] = AverageFour(above[x], below[x], row[x - 1], row[x + 1]);
+            rgb[offset + otherColor] = AverageFour(above[x - 1], above[x + 1], below[x - 1], below[x + 1]);
+        }
+
+        for (var x = 3 - firstColorX; x < row.Length - 1; x += 2)
+        {
+            var offset = x * 3;
+            rgb[offset + rowColor] = AverageTwo(row[x - 1], row[x + 1]);
+            rgb[offset + 1] = row[x];
+            rgb[offset + otherColor] = AverageTwo(above[x], below[x]);
+        }
+    }
+
+    // Match Math.Round's ties-to-even rule. At an exact half, only an odd quotient rounds up.
+    private static byte AverageTwo(byte a, byte b)
+    {
+        var sum = a + b;
+        return (byte)((sum + ((sum >> 1) & 1)) >> 1);
+    }
+
+    private static byte AverageFour(byte a, byte b, byte c, byte d)
+    {
+        var sum = a + b + c + d;
+        return (byte)((sum + 1 + ((sum >> 2) & 1)) >> 2);
+    }
+
+    private static void WriteBorderPixel(
+        byte[] mosaic, Span<byte> rgb, int width, int height, int x, int y, int phaseX, int phaseY)
+    {
+        var sourceChannel = ChannelAt(x, y, phaseX, phaseY);
+        for (var channel = 0; channel < 3; channel++)
+        {
+            rgb[x * 3 + channel] = channel == sourceChannel
+                ? mosaic[y * width + x]
+                : Interpolate(mosaic, width, height, x, y, channel, phaseX, phaseY);
+        }
     }
 
     private static byte Interpolate(
