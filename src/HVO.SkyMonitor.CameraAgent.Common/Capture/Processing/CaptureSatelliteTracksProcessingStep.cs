@@ -20,6 +20,8 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
       ICaptureProcessingGraphStep, IMultiOutputCaptureProcessingGraphStep, IFrozenAuxiliaryInputCaptureProcessingStep
 {
     internal const string Alias = "CaptureSatelliteTracks";
+    internal Action<ProcessingExecutionRequest>? ExecutionRequestRecordedForTest { get; init; }
+
     public bool Enabled => true;
     public string RecipeName => CaptureOrbitalPredictionRecipe.Name;
     public FrameArtifactRole OutputRole => FrameArtifactRole.Metadata;
@@ -93,7 +95,11 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         context.RecordCanonicalInput("capture-satellite-input", CaptureSatelliteProducts.InputSchema,
             ProcessingIdentity.ComputePayloadSha256(CaptureSatelliteProducts.SerializeInput(input)));
         if (input.Plan is not null)
-            context.RecordExecutionRequest(CaptureSatelliteProducts.CreatePredictionRequest(source, OutputVariant));
+        {
+            var request = CaptureSatelliteProducts.CreatePredictionRequest(source, OutputVariant);
+            context.RecordExecutionRequest(request);
+            ExecutionRequestRecordedForTest?.Invoke(request);
+        }
         context.RecordExecutionRoute(ProcessingNodeExecutionRoute.InProcess);
         LayeredPresentationCaptureProcessing.Add(context, CaptureSatelliteProducts.Create(input, source, OutputVariant, result, exactSnapshot)
             .Where(static p => p.SchemaVersion is CaptureSatelliteProducts.InputSchema or CaptureSatelliteProducts.StatusSchema or
