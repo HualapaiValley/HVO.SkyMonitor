@@ -66,7 +66,9 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
     }
 
     [TestMethod]
-    public async Task ExecuteAsync_ResumesHeldReconciliationWithoutAdvancingTheClock()
+    [DataRow(false, DisplayName = "Resume wakes held reconciliation without advancing the clock")]
+    [DataRow(true, DisplayName = "A hold timeout leaves reconciliation running until resume")]
+    public async Task ExecuteAsync_ResumesHeldReconciliation(bool timeOut)
     {
         using var hold = new Capture.MaintenanceHoldRoot();
         using var admission = await hold.AdmissionAsync(paused: true).ConfigureAwait(false);
@@ -86,10 +88,15 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
             await clock.TimerCreated.Task.WaitAsync(timeout).ConfigureAwait(false);
             Assert.AreEqual(1, clock.ActiveTimers);
             Assert.IsFalse(reconciler.Entered.Task.IsCompleted);
+            if (timeOut)
+            {
+                clock.Advance(TimeSpan.FromMinutes(5));
+            }
 
             await admission.ResumeAsync("stage-worker-resume", null, "test", null, CancellationToken.None).ConfigureAwait(false);
 
-            await reconciler.Entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var completed = await Task.WhenAny(reconciler.Entered.Task, service.ExecuteTask!).WaitAsync(timeout).ConfigureAwait(false);
+            Assert.AreSame(reconciler.Entered.Task, completed);
             reconciler.Release.SetResult();
         }
         finally

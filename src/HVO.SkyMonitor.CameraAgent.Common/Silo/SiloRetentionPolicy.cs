@@ -43,8 +43,17 @@ internal sealed record SiloRetentionPolicy(bool ExpiryHeld, IReadOnlyList<SiloRo
     internal SiloPolicyRecord ToRecord()
     {
         Validate();
-        return new(PolicyId, JsonSerializer.SerializeToElement(this, SiloJson.Options));
+        return SerializeRecord();
     }
+
+    internal SiloPolicyRecord ToRecoveryHoldRecord()
+    {
+        // Recovery must retain the replayed policy, including any legacy manifest variants.
+        ValidateCommonRules();
+        return (this with { ExpiryHeld = true }).SerializeRecord();
+    }
+
+    private SiloPolicyRecord SerializeRecord() => new(PolicyId, JsonSerializer.SerializeToElement(this, SiloJson.Options));
 
     internal static SiloRetentionPolicy Read(string json)
     {
