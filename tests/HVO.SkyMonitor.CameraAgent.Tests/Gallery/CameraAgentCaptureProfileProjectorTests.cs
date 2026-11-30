@@ -37,6 +37,8 @@ public sealed class CameraAgentCaptureProfileProjectorTests
         Assert.AreEqual(2.8, facts.FocalLengthMillimeters);
         Assert.AreEqual(180, facts.FieldOfViewDegrees);
         Assert.AreEqual("Equidistant", facts.ProjectionModel);
+        Assert.AreEqual(descriptor.Profiles.Rig.Sha256, facts.RigProfileSha256);
+        Assert.AreEqual(configuration.Rig.Optics.CalibrationVersion, facts.OpticalCalibrationVersion);
         Assert.AreEqual(TimeSpan.FromSeconds(5), facts.EffectiveInterval);
         Assert.IsNull(facts.CadenceMode);
     }

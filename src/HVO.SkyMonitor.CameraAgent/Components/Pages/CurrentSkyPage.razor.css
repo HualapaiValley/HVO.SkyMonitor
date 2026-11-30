@@ -214,7 +214,11 @@
 .layer-swatch.expected-not-detected { border: 1px dashed var(--amber); background: transparent; }
 .layer-swatch.measured-stellar-associations { background: #78dbff; }
 .layer-swatch.residuals { background: #f1c96f; }
-.layer-swatch.satellites, .layer-swatch.PredictedSatelliteTracks { border: 1px dashed #ffa64d; background: transparent; }
+.layer-swatch.satellites, .layer-swatch.PredictedSatelliteTracks, .layer-swatch.predicted-satellites { border: 1px dashed #ffa64d; background: transparent; }
+.satellite-capture-facts { min-width: 0; margin: 0 .55rem .5rem; color: var(--muted); font-size: .65rem; }
+.satellite-capture-facts summary { cursor: pointer; }
+.satellite-capture-facts dl { margin: .4rem 0; }
+.satellite-capture-facts dd { margin: 0 0 .3rem; overflow-wrap: anywhere; color: var(--muted-strong); }
 .layer-swatch.meteor { border: 1px solid #ff9f43; background: transparent; }
 .overlay-actions { display: flex; flex-wrap: wrap; gap: 0 1.2rem; }
 .sky-layer-save { margin-left: auto; text-align: right; }
