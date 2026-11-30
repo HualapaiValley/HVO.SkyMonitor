@@ -468,14 +468,14 @@ public static class Mono16SceneRenderer
         int transientChannel = 1,
         double transientSkyScale = 1,
         Func<CelestialCatalogObject, double>? stellarScale = null,
+        double[]? rates = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         stellarCellVisits = 0;
         options.StellarExposure?.ValidateFor(scene, layout, options);
         options.DeepSkySources?.ValidateFor(scene, layout, options);
-        var length = checked(layout.Width * layout.Height);
-        var rates = new double[length];
+        rates ??= new double[checked(layout.Width * layout.Height)];
         var projection = scene.Request.Projection;
         var skyChannel = options is Mono16SceneRenderOptions ? -1 : transientChannel;
         for (var y = 0; y < layout.Height; y++)
@@ -483,11 +483,9 @@ public static class Mono16SceneRenderer
             cancellationToken.ThrowIfCancellationRequested();
             for (var x = 0; x < layout.Width; x++)
             {
-                if (InsideAperture(x, y, projection))
-                {
-                    rates[y * layout.Width + x] = options.BackgroundRate(x, y, skyChannel) +
-                        options.DiskRate(x, y, skyChannel);
-                }
+                rates[y * layout.Width + x] = InsideAperture(x, y, projection)
+                    ? options.BackgroundRate(x, y, skyChannel) + options.DiskRate(x, y, skyChannel)
+                    : 0;
             }
         }
         if (options.DeepSkySources is { } deepSkyPreCloud)
@@ -1069,17 +1067,23 @@ public static class BayerRggb16Renderer
         cancellationToken.ThrowIfCancellationRequested();
         Mono16SceneRenderer.Validate(scene, layout, CameraPixelFormat.BayerRggb16, options ??= new());
         var responses = new[] { options.ChannelResponse.Red, options.ChannelResponse.Green, options.ChannelResponse.Blue };
-        var channels = new double[3][];
         var cloudEffects = options.Cloud is null || !options.Cloud.RequiresEvaluation
             ? null
             : Mono16SceneRenderer.CreateCloudEffects(scene, layout, options.Cloud, cancellationToken);
         var transient = Mono16SceneRenderer.CreateTransientSignal(scene, layout, options, cancellationToken);
+        var pixels = new byte[layout.RequiredByteLength];
+        var statistics = new StatisticsAccumulator();
+        var maximum = checked((ushort)options.SensorResponse.MaximumAdu);
+        var codeMapper = new StoredCodeMapper(
+            options.StoredCodeTransform, options.SensorResponse.AdcBitDepth, options.ContainerDepthBits);
+        double[]? rates = null;
         IReadOnlyList<RenderedObjectGeometry>? geometry = null;
         var stellarVisits = 0L;
-        for (var channel = 0; channel < channels.Length; channel++)
+        for (var channel = 0; channel < responses.Length; channel++)
         {
             var selected = channel;
-            channels[channel] = Mono16SceneRenderer.RenderCore(
+            // Render the full channel in sensor order so every seeded noise draw is preserved.
+            rates = Mono16SceneRenderer.RenderCore(
                 scene,
                 layout,
                 options with { Seed = unchecked(options.Seed + channel * 104729) },
@@ -1093,40 +1097,12 @@ public static class BayerRggb16Renderer
                 responses[selected],
                 stellarScale: item => Rgb24CompatibilityRenderer.ColorFactors(item.ColorIndex ?? options.FallbackColorIndex)[selected] *
                     responses[selected],
+                rates: rates,
                 cancellationToken: cancellationToken);
             geometry ??= currentGeometry;
             stellarVisits += channelVisits;
-        }
-
-        var pixels = new byte[layout.RequiredByteLength];
-        var statistics = new StatisticsAccumulator();
-        var projection = scene.Request.Projection;
-        var maximum = checked((ushort)options.SensorResponse.MaximumAdu);
-        var codeMapper = new StoredCodeMapper(
-            options.StoredCodeTransform, options.SensorResponse.AdcBitDepth, options.ContainerDepthBits);
-        for (var y = 0; y < layout.Height; y++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            for (var x = 0; x < layout.Width; x++)
-            {
-                var index = y * layout.Width + x;
-                if (!Mono16SceneRenderer.InsideAperture(x, y, projection) &&
-                    (transient?.TryGet(index, out var signal) != true || signal.SensorElectrons <= 0))
-                {
-                    continue;
-                }
-
-                var channel = (y & 1, x & 1) switch
-                {
-                    (0, 0) => 0,
-                    (1, 1) => 2,
-                    _ => 1
-                };
-                var sample = statistics.AddAndQuantize(channels[channel][index], maximum, codeMapper);
-                var offset = y * layout.StrideBytes + x * 2;
-                pixels[offset] = (byte)sample;
-                pixels[offset + 1] = (byte)(sample >> 8);
-            }
+            PackChannel(channel, rates, pixels, layout, scene.Request.Projection, transient, statistics,
+                maximum, codeMapper, cancellationToken);
         }
 
         var algorithmVersion = Mono16SceneRenderer.AppendScenarioVersions(AlgorithmVersion, options);
@@ -1150,6 +1126,33 @@ public static class BayerRggb16Renderer
             DeepSkyStatistics = options.DeepSkySources?.Statistics,
             DeepSkyDiagnostics = options.DeepSkySources?.Diagnostics
         };
+    }
+
+    private static void PackChannel(int channel, double[] rates, byte[] pixels, ImageLayout layout,
+        ProjectionContext projection, VirtualTransientFrameSignal? transient, StatisticsAccumulator statistics,
+        ushort maximum, StoredCodeMapper codeMapper, CancellationToken cancellationToken)
+    {
+        for (var y = 0; y < layout.Height; y++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // In RGGB, channel = (x & 1) + (y & 1). Only green occurs on both row parities.
+            var firstX = channel - (y & 1);
+            if (firstX is < 0 or > 1) continue;
+            for (var x = firstX; x < layout.Width; x += 2)
+            {
+                var index = y * layout.Width + x;
+                if (!Mono16SceneRenderer.InsideAperture(x, y, projection) &&
+                    (transient?.TryGet(index, out var signal) != true || signal.SensorElectrons <= 0))
+                {
+                    continue;
+                }
+
+                var sample = statistics.AddAndQuantize(rates[index], maximum, codeMapper);
+                var offset = y * layout.StrideBytes + x * 2;
+                pixels[offset] = (byte)sample;
+                pixels[offset + 1] = (byte)(sample >> 8);
+            }
+        }
     }
 }
 

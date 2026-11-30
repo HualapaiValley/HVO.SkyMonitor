@@ -1,5 +1,7 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
+using System.Security.Cryptography;
 
 namespace HVO.SkyMonitor.Imaging.Tests;
 
@@ -84,5 +86,195 @@ public sealed class BayerRggb16RendererTests
             scene,
             new ImageLayout(9, 9, CameraPixelFormat.BayerRggb16, 18),
             cancellationToken: cancellation.Token));
+    }
+
+    // Whole-buffer SHA-256 and stored-code sums from the three-plane renderer at 8de38a6a.
+    [TestMethod]
+    [DataRow(FrameStoredCodeTransform.IdentityV1, false, false, "", 4095, 5513,
+        "D0EAC56F9A78CCD0B43138E63BFD6DAF4A93E2CB7D2103EA15E97269020D0A8E")]
+    [DataRow(FrameStoredCodeTransform.RightAlignedV1, true, false, "+right-aligned-v1", 4095, 5393,
+        "ED4D1103DFAA3ADA3D42E9F6F5820C4C5047DC8A830322E7C599D2BBDB67D30C")]
+    [DataRow(FrameStoredCodeTransform.LeftShiftedV1, false, true, "+left-shifted-v1", 65520, 106192,
+        "0C7B69AA22FB12D1FACE232C743772C63B6141032E661B7E5DA837E13D26811D")]
+    [DataRow(FrameStoredCodeTransform.FullRangeScaledV1, true, true, "+full-range-scaled-v1", 65535, 101190,
+        "5641A2F7C684C8B335638B65FF4261FEC16DFC6D94DC126A1F8EF7FA3B89DDE1")]
+    public async Task Render_MatchesThreePlaneSeededRaw16AndStatistics(FrameStoredCodeTransform transform,
+        bool withCloud, bool withTransient, string transformSuffix, int maximum, int sum, string sha256)
+    {
+        var scene = await SceneTestFactory.CreateCenteredAsync(7, 5, colorIndex: 0, radius: 2).ConfigureAwait(false);
+        var layout = new ImageLayout(7, 5, CameraPixelFormat.BayerRggb16, 17);
+        var utc = scene.Request.Utc;
+        var options = new BayerRggb16RenderOptions
+        {
+            MagnitudeZeroElectronsPerSecond = 2000,
+            BackgroundElectronsPerSecond = 12,
+            DarkCurrentElectronsPerSecond = 1.5,
+            DarkNoiseEnabled = true,
+            ShotNoiseEnabled = true,
+            Seed = int.MaxValue - 1,
+            ChannelResponse = new(1, .75, .4),
+            VignettingStrength = .35,
+            SensorResponse = Asi676SensorModel.Resolve(82),
+            StoredCodeTransform = transform,
+            ContainerDepthBits = transform == FrameStoredCodeTransform.IdentityV1 ? 12 : 16,
+            Defects = [new(2, 2, FixedValue: -.25), new(3, 3, FixedValue: 4095.25), new(4, 2, FixedValue: 12.5)],
+            Cloud = withCloud ? new VirtualCloudRenderContext(new VirtualCloudField(new VirtualCloudScenarioDefinition
+            {
+                ScenarioId = "bayer-cloud",
+                EpochUtc = utc,
+                Seed = 10,
+                TemporalSampleCount = 2,
+                Keyframes = [new() { Coverage = 1, MaximumOpacity = .65 }]
+            }), utc, TimeSpan.FromSeconds(1)) : null,
+            Transient = withTransient ? CreateTransient(utc) : null
+        };
+
+        var result = BayerRggb16Renderer.Render(scene, layout, options);
+
+        Assert.AreEqual(sha256, Convert.ToHexString(SHA256.HashData(result.Pixels.Span)));
+        // The sensor transient adds two sites outside the circular aperture, independently of sky transmission.
+        var active = withTransient ? 15 : 13;
+        Assert.AreEqual(new RenderStatistics(active, 0, maximum, (double)sum / active, 1, 1), result.Statistics);
+        Assert.AreEqual("electron-domain-rggb-visible-scene-v1" +
+            (withCloud ? "+virtual-cloud-value-field-v1" : "") +
+            (withTransient ? "+virtual-transient-raster-v1" : "") + transformSuffix, result.AlgorithmVersion);
+        Assert.AreEqual("Virtual RGGB RAW16 sensor (non-demosaiced)", result.CompatibilityLabel);
+
+        // Color index zero and unit red response give the red footprint exactly the monochrome flux.
+        var mono = Mono16SceneRenderer.Render(scene, layout with { PixelFormat = CameraPixelFormat.Mono16 },
+            new Mono16SceneRenderOptions { MagnitudeZeroElectronsPerSecond = options.MagnitudeZeroElectronsPerSecond });
+        CollectionAssert.AreEqual(mono.Objects.ToArray(), result.Objects.ToArray());
+    }
+
+    private static VirtualTransientRenderContext CreateTransient(DateTimeOffset utc)
+    {
+        var sky = new VirtualTransientSkyKeyframe { AltitudeDegrees = 60, Magnitude = 1, RedWeight = 2, BlueWeight = .4 };
+        var sensor = new VirtualTransientSensorKeyframe { PixelX = .5, PixelY = .5, ElectronsPerSecond = 700 };
+        return new VirtualTransientRenderContext(new VirtualTransientScenario(new VirtualTransientScenarioDefinition
+        {
+            ScenarioId = "bayer-transient",
+            EpochUtc = utc,
+            SkyTracks = [new() { Keyframes = [sky, sky with { AzimuthDegrees = 1, OffsetSeconds = 1 }] }],
+            SensorTracks = [new() { Keyframes = [sensor, sensor with { PixelX = 1.5, OffsetSeconds = 1 }] }]
+        }), utc, TimeSpan.FromSeconds(1));
+    }
+
+    [TestMethod]
+    [DataRow(1, 1)]
+    [DataRow(1, 5)]
+    [DataRow(5, 1)]
+    [DataRow(5, 4)]
+    [DataRow(4, 5)]
+    public async Task Render_PacksEverySiteThroughTheLastRowAndColumn(int width, int height)
+    {
+        var scene = await SceneTestFactory.CreateCenteredAsync(width, height, colorIndex: 0, radius: 10).ConfigureAwait(false);
+        var layout = new ImageLayout(width, height, CameraPixelFormat.BayerRggb16, width * 2 + 3);
+        var options = new BayerRggb16RenderOptions { Seed = 37, ShotNoiseEnabled = true, ChannelResponse = new(1, .5, .25) };
+        var responses = new[] { options.ChannelResponse.Red, options.ChannelResponse.Green, options.ChannelResponse.Blue };
+        var planes = responses.Select((response, channel) => Mono16SceneRenderer.Render(
+            scene, layout with { PixelFormat = CameraPixelFormat.Mono16 }, new Mono16SceneRenderOptions
+            {
+                MagnitudeZeroElectronsPerSecond = options.MagnitudeZeroElectronsPerSecond * response,
+                SensorResponse = options.SensorResponse,
+                Seed = options.Seed + channel * 104729,
+                ShotNoiseEnabled = true
+            }).Pixels).ToArray();
+        var expected = new byte[layout.RequiredByteLength];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var channel = y % 2 == 0 ? x % 2 : 1 + x % 2;
+                var offset = y * layout.StrideBytes + 2 * x;
+                planes[channel].Span.Slice(offset, 2).CopyTo(expected.AsSpan(offset));
+            }
+        }
+
+        CollectionAssert.AreEqual(expected, BayerRggb16Renderer.Render(scene, layout, options).Pixels.ToArray());
+    }
+
+    [TestMethod]
+    public async Task Render_PreservesSourceLineageAndCountsAllThreeStellarPasses()
+    {
+        var request = (await SceneTestFactory.CreateNarrowEmptyAsync(11, 9, 100).ConfigureAwait(false)).Request;
+        var zenith = CoordinateTransforms.HorizontalToEquatorial(new(90, 0), request.Utc, 0, 0);
+        var position = EquatorialPrecession.PrecessToJ2000(zenith, request.Utc);
+        var catalog = new InMemoryCelestialCatalog([new("star", "Star",
+            position.RightAscensionHours, position.DeclinationDegrees, 0, .65)]);
+        var scene = await new VisibleSceneBuilder(catalog).BuildAsync(request).ConfigureAwait(false);
+        var options = new BayerRggb16RenderOptions();
+        var geometry = await new StellarExposureGeometryBuilder(catalog).BuildAsync(scene.Request,
+            scene.Request.Utc.AddSeconds(-.5), TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        var stellar = StellarExposureRenderPlan.Prepare(geometry, options);
+        var nebula = new DeepSkyObject("PN-test", "PN-test", "Test nebula", "PN",
+            position.RightAscensionHours, position.DeclinationDegrees, "UMi", .02, .02, 0, 2, 2,
+            null, null, null, null, null, null);
+        var deepSky = DeepSkyRenderPlan.Prepare(scene.Request, null, [nebula], null, options);
+
+        var result = BayerRggb16Renderer.Render(scene, new(11, 9, CameraPixelFormat.BayerRggb16, 22),
+            options with { StellarExposure = stellar, DeepSkySources = deepSky });
+
+        Assert.HasCount(1, stellar.Sources);
+        Assert.AreEqual(stellar.Predictions.Single().Footprint, result.Objects.Single());
+        Assert.AreSame(stellar.Predictions, result.StellarPredictions);
+        Assert.IsNotNull(result.StellarStatistics);
+        Assert.AreEqual(3, result.StellarStatistics.RenderPlanes);
+        Assert.AreEqual(3 * stellar.PredictionKernelCellVisits, result.StellarStatistics.RenderKernelCellVisits);
+        Assert.HasCount(1, deepSky.Diagnostics);
+        Assert.AreSame(deepSky.Diagnostics, result.DeepSkyDiagnostics);
+        Assert.AreEqual(deepSky.Statistics, result.DeepSkyStatistics);
+    }
+
+    [TestMethod]
+    [DataRow(3096, 2080, 103_034_880L)]
+    [DataRow(3552, 3552, 201_867_264L)]
+    public async Task Render_EliminatesTwoFullRatePlanePayloads(int width, int height, long expectedSavings)
+    {
+        // A small aperture keeps this allocation check cheap at the actual W2/W6 buffer sizes.
+        var smallScene = await SceneTestFactory.CreateEmptyAsync(8, 8, 1).ConfigureAwait(false);
+        var scene = await SceneTestFactory.CreateEmptyAsync(width, height, 1).ConfigureAwait(false);
+        var smallLayout = new ImageLayout(8, 8, CameraPixelFormat.BayerRggb16, 16);
+        var layout = new ImageLayout(width, height, CameraPixelFormat.BayerRggb16, 2 * width);
+        var options = new BayerRggb16RenderOptions();
+
+        RenderAllocatedBytes(smallScene, smallLayout, options);
+        var fixedBytes = RenderAllocatedBytes(smallScene, smallLayout, options) -
+            smallLayout.RequiredByteLength - (long)smallLayout.Width * smallLayout.Height * sizeof(double);
+        var frameBytes = RenderAllocatedBytes(scene, layout, options) - fixedBytes;
+        var threePlanePayload = layout.RequiredByteLength + 3L * width * height * sizeof(double);
+        Assert.AreEqual(expectedSavings, threePlanePayload - frameBytes);
+    }
+
+    private static long RenderAllocatedBytes(VisibleScene scene, ImageLayout layout, BayerRggb16RenderOptions options)
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var result = BayerRggb16Renderer.Render(scene, layout, options);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        GC.KeepAlive(result);
+        return allocated;
+    }
+
+    [TestMethod]
+    public async Task Render_HonorsCancellationAfterTheLastSensorPassEvenOnASingleRow()
+    {
+        var scene = await SceneTestFactory.CreateEmptyAsync(3, 1, 2).ConfigureAwait(false);
+        using var cancellation = new CancellationTokenSource();
+        var options = new BayerRggb16RenderOptions { Defects = new CancelAfterBlueDefects(cancellation) };
+        var layout = new ImageLayout(3, 1, CameraPixelFormat.BayerRggb16, 7);
+        var error = Assert.ThrowsExactly<OperationCanceledException>(() =>
+            BayerRggb16Renderer.Render(scene, layout, options, cancellation.Token));
+        Assert.AreEqual(cancellation.Token, error.CancellationToken);
+    }
+
+    private sealed class CancelAfterBlueDefects(CancellationTokenSource cancellation) : List<SensorDefect>, IReadOnlyList<SensorDefect>
+    {
+        private int _enumerations;
+
+        IEnumerator<SensorDefect> IEnumerable<SensorDefect>.GetEnumerator()
+        {
+            // Validation enumerates once. Each sensor pass then applies defects before packing.
+            if (++_enumerations == 4) cancellation.Cancel();
+            return GetEnumerator();
+        }
     }
 }
