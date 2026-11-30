@@ -5,27 +5,37 @@
 This source, attribution and refresh policy applies to **standalone CameraAgent**.
 CameraAgent runs configured refresh locally and reads its own validated snapshots.
 
-The 2026-10-19 software checkpoint was accepted under the bounded roadmap
-activation in PR #1403. The [shared orbital contract](../contracts/orbital-elements-v1.md)
+Roy accepted the 2026-10-19 software checkpoint under the bounded roadmap
+activation in [PR #1403](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1403).
+
+The [shared orbital contract](../contracts/orbital-elements-v1.md)
 records the #1402 schema and selection rules, the [refresh runbook](../runbooks/orbital-elements-refresh.md)
 documents #528 operation, and the [prediction evidence](../validation/orbital-prediction-v1/README.md)
 and [association contract](../contracts/causal-satellite-association-v1.md)
-record the bounded #529 and #530 deliveries. [Archived checkpoint](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1403)
+record the bounded #529 and #530 deliveries.
 
 ## Decision ledger
 
-Roy / operator approved the entries marked **Approved** on **2026-11-26**.
-[Operator decision on #527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7185255149)
+The November approvals are recorded in the [2026-11-26 operator decision on #527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7185255149).
 
-| Decision | Disposition | Policy or evidence boundary |
-| --- | --- | --- |
-| Primary source and format | Approved | CelesTrak public GP in CSV with OMM field definitions. The shipped profile fetches `GROUP=active`. Previously retained GP JSON remains readable for exact replay. |
-| CelesTrak refresh | Approved | At most one fetch per two-hour update window. Stop and report non-200 responses. After an HTTP `5xx`, wait at least 15 minutes as well as observing the two-hour floor and operator resume. |
-| GP attribution and local use | Approved, bounded | Credit `US Space Force / Space-Track` and `CelesTrak` in-app and in any approved bundled CelesTrak GP snapshot. Use the local immutable store for calculation and replay. Whole-feed redistribution requires a separate decision. |
-| Space-Track supplement | Approved, optional | Only the site operator's own account, at most one poll per hour at a randomized minute. Shared HVO logins and redistribution of Space-Track outputs are prohibited. |
-| Additional population and acquisition evidence | Unresolved | Inactive payload, rocket body, debris and analyst coverage, terms and access, plus measured multi-update change and volume. |
-| Supplemental integration | Deferred | A Space-Track adapter, dataset selection and precedence remain deferred. SupGP and operator ephemerides require separate source, terms and validity decisions. |
-| Physical and integrated qualification | Unresolved | Element age and maneuvers, solar/shadow modelling, calibrated real images and declared target hardware, architecture and cadence. See [remaining research](#remaining-research-and-qualification). |
+| Decision | Disposition | Approver | Date | Policy or evidence boundary |
+| --- | --- | --- | --- | --- |
+| Primary source and format | Approved | Roy | 2026-11-26 | CelesTrak public GP in CSV with OMM field definitions. See [source and coverage evidence](#source-terms-and-coverage-evidence). |
+| Initial population | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | The shipped `GROUP=active` profile includes ISS and Starlink and provides partial coverage. See the [retained scale sample](#retained-scale-sample-one-acquisition-not-a-time-series). |
+| GP/OMM normalization | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Preserve source bytes, use canonical catalog identifiers and apply Earth/TEME/UTC/SGP4 defaults under the approved GP profile. Retained GP JSON remains readable for exact replay. See [source and normalization evidence](#source-terms-and-coverage-evidence). |
+| CelesTrak refresh | Approved | Roy | 2026-11-26 | At most one fetch per two-hour update window. Stop and report non-200 responses. After an HTTP `5xx`, wait at least 15 minutes as well as observing the two-hour floor and operator resume. See the [durable refresh policy](#durable-acquisition-state-and-retention). |
+| GP attribution | Approved | Roy | 2026-11-26 | Credit `US Space Force / Space-Track` and `CelesTrak` in-app and in any approved bundled CelesTrak GP snapshot. See [attribution and permitted use](#attribution-and-permitted-use). |
+| Local use and redistribution | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use immutable local snapshots for calculation and replay. CelesTrak release bundles require a [separate terms decision](#attribution-and-permitted-use). Keep direct Space-Track outputs at the account holder's site under the [User Agreement](https://www.space-track.org/documentation#/user_agree) and the [project's local-use policy](#optional-space-track). |
+| Space-Track supplement | Approved, optional | Roy | 2026-11-26 | Use only the site operator's own account and poll at most once per hour at a randomized minute. See [optional Space-Track](#optional-space-track). |
+| Production propagator and license | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Qualify the pinned two-file aholinch C# SGP4 core under the Unlicense, with HVO maintenance and #529 reference qualification. See [propagator and software notices](#propagator-and-exact-software-notices). |
+| Numerical model | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use WGS72 and AFSPC mode `a` for SGP4, with a WGS84 geodetic observer. See the [propagator model](#propagator-and-exact-software-notices) and [observer assumptions](#time-selection-and-uncertainty-policy). |
+| Time, EOP, and refraction | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use UTC epochs and UT1 for Earth rotation, bind EOP inputs, and limit declared approximations to diagnostics. The initial convention is unrefracted geometry. See the [time policy](#time-selection-and-uncertainty-policy). |
+| Validity window and error policy | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Apply signed epoch offsets of `-24/+168 h` at both requested endpoints and treat absolute offsets above `48 h` as stale. Physical orbital error remains unknown pending qualification. See the [selection and uncertainty policy](#time-selection-and-uncertainty-policy). |
+| Identity, replay, and retention | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Keep catalog-object, element-record, normalized-payload, acquisition-manifest and product identities distinct. Retain active and referenced snapshots and supporting inputs. Replay pins the original inputs, and retrospective reassessment appends new evidence. See [retention and replay](#durable-acquisition-state-and-retention). |
+| Topology | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | In the current [standalone CameraAgent scope](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527), each installation owns one [local refresh authority](#durable-acquisition-state-and-retention) and consumers read its immutable local snapshots. |
+| Additional population and acquisition evidence | Unresolved | — | — | Inactive payload, rocket body, debris and analyst coverage, terms and access, plus measured multi-update change and volume. |
+| Supplemental integration | Deferred | — | — | A Space-Track adapter, dataset selection and precedence remain deferred. SupGP and operator ephemerides require separate source, terms and validity decisions. |
+| Physical and integrated qualification | Unresolved | — | — | Element age and maneuvers, solar/shadow modelling, calibrated real images and declared target hardware, architecture and cadence. See [remaining research](#remaining-research-and-qualification). |
 
 ## Source, terms and coverage evidence
 
@@ -82,9 +92,10 @@ Use only the site operator's own Space-Track account and protect its credentials
 locally. Poll at most once per hour, choosing a randomized minute away from the
 top and bottom of the hour. The [Space-Track User Agreement](https://www.space-track.org/documentation#/user_agree)
 requires prior express approval for transfer. Its [Data Requests guidance](https://www.space-track.org/documentation#/odr)
-describes a conditional approval for cited basic SSA data. The CameraAgent
-decision keeps direct Space-Track outputs local, including normalized data,
-derived outputs and backups. Redistribution and a shared HVO login are prohibited.
+describes a conditional approval for cited basic SSA data. The project applies
+the local-use decision from the 2026-10-19 checkpoint (PR #1403) to direct
+Space-Track downloads, normalized data, derived outputs and backups. Keep these
+materials at the account holder's site. Redistribution is prohibited.
 
 Direct Space-Track GP shares upstream lineage with CelesTrak GP. Record
 `US Space Force / Space-Track` and the actual Space-Track dataset for direct data.
@@ -113,14 +124,14 @@ compression ratios and changed-record rates need measured multi-update evidence.
 | Candidate / exact pin | License / behavior | Decision |
 | --- | --- | --- |
 | [SGP.NET 1.6.0](https://www.nuget.org/packages/SGP.NET/1.6.0), tag `dd7e08f03f846b7a885a55fe01abba3fff046221` | [MIT](https://github.com/parzivail/SGP.NET/blob/dd7e08f03f846b7a885a55fe01abba3fff046221/LICENSE); supports net10.0 and OMM, but hardcoded WGS84 propagation without public gravity/mode controls | Not selected without a qualified source change; do not confuse WGS84 observer geometry with WGS72 propagation |
-| [aholinch/sgp4](https://github.com/aholinch/sgp4/tree/552cb1489a52c3023ae70cb6c7e239e84c5950fe), `552cb1489a52c3023ae70cb6c7e239e84c5950fe` | [Unlicense](https://github.com/aholinch/sgp4/blob/552cb1489a52c3023ae70cb6c7e239e84c5950fe/LICENSE); C# core has explicit WGS72 and mode; C# last changed in 2021 and maintainer declines contributions | Selected qualification direction, with HVO maintenance ownership and upgrade review |
+| [aholinch/sgp4](https://github.com/aholinch/sgp4/tree/552cb1489a52c3023ae70cb6c7e239e84c5950fe), `552cb1489a52c3023ae70cb6c7e239e84c5950fe` | [Unlicense](https://github.com/aholinch/sgp4/blob/552cb1489a52c3023ae70cb6c7e239e84c5950fe/LICENSE); C# core has explicit WGS72 and mode; C# last changed in 2021 and maintainer declines contributions | Approved by Roy on 2026-10-19 (PR #1403) as the qualification direction, with HVO maintenance ownership and upgrade review. |
 | [Vallado/CelesTrak](https://github.com/CelesTrak/fundamentals-of-astrodynamics/tree/49df0479c950917c0a2c5ac31f2db6477bba57f6), `49df0479c950917c0a2c5ac31f2db6477bba57f6` | [NOTICE](https://github.com/CelesTrak/fundamentals-of-astrodynamics/blob/49df0479c950917c0a2c5ac31f2db6477bba57f6/NOTICE) preserves unrestricted terms only for `software/cpp/SGP4/`; current C# and surrounding code are AGPL | Independent C++ oracle, using only the unrestricted directory and an HVO-written harness |
 
-#529 adopted `SGP4.cs` and `ElsetRec.cs` with their upstream license and
-documented adaptations. The source baseline is 2,251 lines and 74,661 bytes.
+#529 adopted `SGP4.cs` and `ElsetRec.cs` with the upstream license and adaptations
+documented in the [retained SGP4 source notice](../validation/orbital-prediction-v1/SGP4-SOURCE-NOTICE.md).
+The source baseline is 2,251 lines and 74,661 bytes.
 Each calculation uses its own mutable element record. Upgrades require
 license and algorithm diffs, reference vectors and measured regressions.
-[Retained SGP4 source notice](../validation/orbital-prediction-v1/SGP4-SOURCE-NOTICE.md)
 
 Content pins:
 
@@ -162,7 +173,7 @@ physical orbit accuracy.
 - Preserve the CelesTrak numeric `MEAN_MOTION_DOT` / `DDOT` values and their
   GP/TLE-field convention. The SGP4 adapter performs unit conversion only
   (rev/day to rad/min and the corresponding powers for these fields), matching
-  [python-sgp4's OMM initializer](https://github.com/brandon-rhodes/python-sgp4/blob/092d206d6e6556a3cbbbe86f6ba4293c1f4ec646/sgp4/omm.py).
+  [python-sgp4's OMM initializer](https://github.com/brandon-rhodes/python-sgp4/blob/6e7428df7acc48e8176828289a8c14486a114759/sgp4/omm.py).
   Do not apply an extra factor of two or six, relabel the stored coefficients
   as independently measured physical acceleration, or infer track motion from
   them. Motion comes from propagated states.
@@ -213,7 +224,7 @@ An unchanged download leaves element age intact. Stale records are withheld by
 default, with an explicit diagnostics-only opt-in within the allowed age window.
 Expired, stale or missing elements withhold an association assertion and retain
 the reason. A partial population limits any no-match result to that coverage.
-[Operational health and status](../runbooks/orbital-elements-refresh.md#health-and-metrics)
+See the runbook for [operational health and status](../runbooks/orbital-elements-refresh.md#health-and-metrics).
 
 Pin the exact materialized snapshot for each calculation. Protect active and
 referenced snapshots, including their original bytes, normalized payload,
@@ -229,7 +240,7 @@ The [reference fixture manifest](../validation/orbital-reference-v1/manifest.jso
 pins small source facts and numerical inputs. #1402 supplies schema and
 selection conformance fixtures. #529 supplies propagation, projection and pass
 evidence. The exploratory 640-square, 20-second virtual images support
-software correctness. [POC evidence record](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-6273613505)
+software correctness as documented in the [POC evidence record](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-6273613505).
 
 #529's numerical gate is maximum position-vector residual 1e-6 km and velocity
 residual 1e-8 km/s against the pinned AFSPC/WGS72 oracle. Test all published
@@ -268,6 +279,6 @@ and near-tangent search behavior need separate declared qualification.
   architecture, hardware and full configured resolution, including resource
   limits, AOT where applicable, actual arrivals and background refresh
   contention. Record deadline misses, tail latency and backlog. Centered
-  N+2 refinement has its own deadline. [#1395 acceptance criteria](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
+  N+2 refinement has its own deadline. See the [#1395 acceptance criteria](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395).
 
 #527 remains open for the retained research and its downstream evidence.

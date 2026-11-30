@@ -4,7 +4,7 @@ Standalone CameraAgent refresh (#528) makes one bounded CelesTrak GP CSV/OMM
 request for the `active` group. It validates and normalizes the input into the
 [orbital-elements-v1 contract](../contracts/orbital-elements-v1.md), publishes an
 immutable content-addressed snapshot and activates it atomically for the verified
-local reader. [#527 source, attribution and update policy](../planning/orbital-data-decision-527.md)
+local reader. See the [#527 source, attribution and update policy](../planning/orbital-data-decision-527.md).
 
 Refresh is disabled by default. Nothing on the frame path makes a network request:
 consumers read the last activated snapshot from local storage.
@@ -806,11 +806,11 @@ a request that the provider policy forbids.
 Use this to remove orbital data from a CameraAgent, for example when you retire
 acquisition or decommission the device. Everything #528 stores, provider bytes
 included, lives under the store root `<RawIngressRoot>/.orbital-elements/`.
-Every local `cameraagent backup` archive taken while the store existed contains
-the store, including `raw/` and `quarantine/`. If your purpose requires the orbital
-data to be gone, also delete those archives or move them to owner-controlled storage
-as in step 4, and record that in the deployment ledger.
-[Backup And Restore](#backup-and-restore)
+Every [local `cameraagent backup` archive](#backup-and-restore) taken while the
+store existed contains the store, including `raw/` and `quarantine/`. If your
+purpose requires the orbital data to be gone, also delete those archives or move
+them to owner-controlled storage as in step 4, and record that in the deployment
+ledger.
 
 1. While the CameraAgent is running, read `GET /api/v1/operations/orbital-elements/`
    and record these fields in the deployment ledger: `lastAttemptUtc`,
@@ -885,10 +885,10 @@ you restore an archive older than the latest halt or attempt:
    live instance before the restore does not survive it. A restore leaves the instance
    uninstalled, so set the value after the restore and before `cameraagent reinstall`
    starts it.
-3. Before re-enabling refresh, use the evidence from step 1 or the logs to confirm
-   the attempt floor and any `5xx` backoff have elapsed and any halt has been
-   resolved. Determine provider status without sending test requests.
-   [Integrity Failure And Store Replacement](#integrity-failure-and-store-replacement)
+3. Before re-enabling refresh, use the evidence from step 1 or the logs to follow
+   the [store replacement checks](#integrity-failure-and-store-replacement).
+   Confirm the attempt floor and any `5xx` backoff have elapsed and any halt has
+   been resolved. Determine provider status without sending test requests.
 
 ## Rollback
 
