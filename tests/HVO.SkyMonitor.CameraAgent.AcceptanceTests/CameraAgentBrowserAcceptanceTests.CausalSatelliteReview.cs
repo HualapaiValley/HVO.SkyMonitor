@@ -56,5 +56,6 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await panel.GetByText("Reopen after orbital coverage improves.", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         Assert.AreEqual(1, await panel.Locator(".decisions li").CountAsync().ConfigureAwait(false));
         Assert.IsFalse(await panel.GetByLabel("Measured streak").IsCheckedAsync().ConfigureAwait(false));
+        await diagnostics.CompleteAsync().ConfigureAwait(false);
     }
 }

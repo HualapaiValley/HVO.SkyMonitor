@@ -389,10 +389,7 @@ public sealed class TransientPageTests
     private static void Configure(BunitContext context, TestTransientUiService service, bool previewFailed = false)
     {
         RetainedPreviewImageTestSupport.Configure(context, previewFailed);
-        var review = new Mock<ICausalSatelliteReviewService>();
-        review.Setup(r => r.HistoryAsync(It.IsAny<Guid>(), null, null, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new CausalReviewPage<CausalReviewSummary>("Absent", null, [], null, false));
-        TransientSatelliteReviewTests.ConfigureReview(context, review.Object);
+        TransientSatelliteReviewTests.ConfigureAbsentReview(context);
         context.Services.AddSingleton<ICameraAgentTransientUiService>(service);
         context.Services.AddSingleton<IObservingDayCalendarProvider>(
             new FixedObservingDayCalendarProvider(ObservingDayCalendar.Create("America/Phoenix")));

@@ -1,4 +1,4 @@
-.satellite-assessment { min-width: 0; overflow-wrap: anywhere; }
+.satellite-assessment { min-width: 0; margin-top: .75rem; overflow-wrap: anywhere; }
 header, .assessments, .layers { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 header { justify-content: space-between; }
 h3, h4, details, fieldset { margin-top: 1.25rem; }

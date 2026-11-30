@@ -99,6 +99,7 @@ public sealed partial class TransientSatelliteReview : ComponentBase, IDisposabl
         token.ThrowIfCancellationRequested();
         _corrections = page;
         _correctionCursor = cursor;
+        _predecessor = "";
     }
 
     private Task DecideAsync() => !CanSubmit ? Task.CompletedTask : RunAsync(async (actor, token) =>

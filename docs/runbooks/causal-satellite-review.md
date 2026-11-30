@@ -16,7 +16,9 @@ Inspect the ranked catalog objects, plausible count, score separation, path and 
 
 Choose **Confirm** and a retained alternative, **Dispute**, or **Needs review**, then enter the reason. The server records the authenticated owner's identity and UTC. Choose a predecessor to supersede one specific decision. Independent decisions can coexist. Open an assessment again to see its decisions, including predecessors and track selections. Decisions append to history. The machine result, raw pixels, event classification and notification policy keep their original authority.
 
-For an explicit reassessment, supply the SHA-256 identities of the retained retrospective input packet, prediction result and accepted solution for that capture. The host verifies the raw source, causal extraction, all ordered observation IDs, packet, snapshot, shutter, readout and fit before submitting the batch. A successful result opens its immutable assessment. Missing inputs produce an unavailable result. Review performs local reads of selected products. Provider refresh and full-hardware qualification are separate operations.
+Production currently emits only `OriginalAvailability` prediction input packets. Production of retrospective reassessment packets is tracked in [#530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530).
+
+When a retrospective input packet is available, supply its SHA-256 identity along with those of the retained prediction result and accepted solution for that capture. The host verifies the raw source, causal extraction, all ordered observation IDs, packet, snapshot, shutter, readout and fit before submitting the batch. A successful result opens its immutable assessment. Missing inputs produce an unavailable result. Review performs local reads of selected products. Provider refresh and full-hardware qualification are separate operations.
 
 ## Operations API
 

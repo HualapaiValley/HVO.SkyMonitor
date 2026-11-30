@@ -38,7 +38,7 @@
             <dt>Time data available</dt><dd>@Utc(detail.Prediction.Availability?.TimeDataAvailableUtc)</dd>
             <dt>Plausible tracks</dt><dd>@candidate.PlausibleTrackCount</dd>
             <dt>Score separation (millionths)</dt><dd>@(candidate.ScoreSeparationMillionths?.ToString() ?? "Unknown")</dd>
-            <dt>Reasons</dt><dd>@candidate.Reason · @detail.AssessmentReason @string.Join(" · ", detail.TrackLimitations)</dd>
+            <dt>Reasons</dt><dd>@candidate.Reason · @string.Join(" · ", detail.TrackLimitations.Prepend(detail.AssessmentReason))</dd>
         </dl>
         @if (candidate.Alternatives.Count > 0)
         {

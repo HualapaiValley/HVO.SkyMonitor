@@ -21,6 +21,14 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 [TestProperty("Area", "Ui")]
 public sealed class TransientSatelliteReviewTests
 {
+    internal static void ConfigureAbsentReview(BunitContext context)
+    {
+        var review = new Mock<ICausalSatelliteReviewService>();
+        review.Setup(r => r.HistoryAsync(It.IsAny<Guid>(), null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CausalReviewPage<CausalReviewSummary>("Absent", null, [], null, false));
+        ConfigureReview(context, review.Object);
+    }
+
     internal static void ConfigureReview(BunitContext context, ICausalSatelliteReviewService review, bool canWrite = true)
     {
         var auth = context.AddAuthorization();
@@ -109,6 +117,32 @@ public sealed class TransientSatelliteReviewTests
         cut.WaitForAssertion(() => StringAssert.Contains(cut.Find(".decisions").TextContent, "Supersedes " + prior.CorrectionId, StringComparison.Ordinal));
         await cut.Find("header button").ClickAsync(new MouseEventArgs()).ConfigureAwait(false);
         cut.WaitForAssertion(() => Assert.HasCount(2, cut.FindAll(".decisions li")));
+    }
+
+    [TestMethod]
+    public async Task PagingDecisionsClearsThePredecessorAndKeepsTheDraftReason()
+    {
+        using var scenario = new CausalReviewScenario();
+        var id = scenario.Candidate.CandidateId;
+        var sha = await scenario.SaveAsync(scenario.Assessment).ConfigureAwait(false);
+        for (var i = 0; i < 11; i++)
+        {
+            await scenario.Service.DecideAsync(id, sha, new(Guid.NewGuid(), "needs-review", "Prior decision"), "owner", default).ConfigureAwait(false);
+        }
+
+        using var context = new BunitContext();
+        ConfigureReview(context, scenario.Service);
+        var cut = context.Render<TransientSatelliteReview>(p => p.Add(c => c.CandidateId, id));
+        var predecessor = cut.WaitForElement(".decisions li code").TextContent;
+        await cut.FindAll("fieldset select")[2].ChangeAsync(new ChangeEventArgs { Value = predecessor }).ConfigureAwait(false);
+        const string reason = "Independent review on the next page";
+        await cut.Find("textarea").InputAsync(new ChangeEventArgs { Value = reason }).ConfigureAwait(false);
+        await cut.FindAll("button").Single(button => button.TextContent == "Next decision page").ClickAsync(new MouseEventArgs()).ConfigureAwait(false);
+        Assert.DoesNotContain(predecessor, cut.Find(".decisions").TextContent);
+        await cut.Find("fieldset button").ClickAsync(new MouseEventArgs()).ConfigureAwait(false);
+
+        var history = await scenario.Service.CorrectionsAsync(id, sha, null, 25, default).ConfigureAwait(false);
+        Assert.IsNull(history.Items.Single(decision => decision.Reason == reason).SupersedesCorrectionId);
     }
 
     [TestMethod]
