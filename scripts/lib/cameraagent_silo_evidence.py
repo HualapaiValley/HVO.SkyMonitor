@@ -62,6 +62,7 @@ SCENARIOS = ("clean-local", "clean-archive", "degraded-cold-boot", "concurrent-r
              "compression-comparison", "same-route-tcp")
 POWER_LOSS_WINDOWS = ("admission", "staging", "object-write", "group-commit")
 RELEASE_IDENTITY_FIELDS = ("version", "commit", "imageIndexDigest", "checksumsSha256", "githubProvenance")
+CAMERA_PIXEL_FORMATS = ("Mono16", "BayerRggb16")
 SAFE_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 SAFE_KEY = re.compile(r"(?:p|m|j)/[A-Za-z0-9_./-]{1,400}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -295,10 +296,14 @@ def combined_status(states):
 def aggregate_reports(output, paths):
     """Combine exact-release reports, including supplemental measurements in the same format."""
     runs, fingerprints = [], []
+    seen = set()
     source = None
     architectures = ("amd64", "arm64")
     for path in paths:
         data = path.read_bytes()
+        sha256 = hashlib.sha256(data).hexdigest()
+        require(sha256 not in seen, "aggregate inputs contain a duplicate report")
+        seen.add(sha256)
         run = json.loads(data)
         require(isinstance(run, dict) and run.get("format") == FORMAT and run.get("mode") == "release" and
                 run.get("architecture") in architectures and isinstance(run.get("source"), dict) and
@@ -314,8 +319,17 @@ def aggregate_reports(output, paths):
         if source is None:
             source = identity
         require(source == identity, "aggregate reports identify different releases")
+
+        # Older pressure reports labeled their short capture warm-up as clean-local.
+        scenarios = run["scenarios"]
+        if scenarios.get("clean-local") == "pass" and any(
+                status != "missing" and (name.startswith("pressure-") or
+                                         name in ("clean-archive", "degraded-cold-boot", "same-route-tcp"))
+                for name, status in scenarios.items()):
+            scenarios.pop("clean-local")
         runs.append(run)
-        fingerprints.append({"architecture": run["architecture"], "sha256": hashlib.sha256(data).hexdigest()})
+        fingerprints.append({"architecture": run["architecture"], "sha256": sha256,
+                             "cameraPixelFormat": run["source"].get("cameraPixelFormat")})
     require(runs, "supply at least one native release report")
 
     # Keep the least favorable observation so a passing run cannot hide a measured budget failure.
@@ -328,11 +342,17 @@ def aggregate_reports(output, paths):
             metrics[name] = max(values) if direction == "max" else min(values)
 
     scenarios = {name: combined_status(run["scenarios"].get(name) for run in runs) for name in SCENARIOS}
-    coverage = {
-        arch: {name: combined_status(run["scenarios"].get(name) for run in runs if run["architecture"] == arch)
-               for name in ("clean-local", "clean-archive")}
-        for arch in architectures
-    }
+    clean_profiles = ("clean-local", "clean-archive")
+    coverage, pixel_coverage = {}, {}
+    for arch in architectures:
+        native_runs = [run for run in runs if run["architecture"] == arch]
+        coverage[arch] = {name: combined_status(run["scenarios"].get(name) for run in native_runs)
+                          for name in clean_profiles}
+        pixel_coverage[arch] = {}
+        for pixel in CAMERA_PIXEL_FORMATS:
+            camera_runs = [run for run in native_runs if run["source"].get("cameraPixelFormat") == pixel]
+            pixel_coverage[arch][pixel] = {name: combined_status(run["scenarios"].get(name) for run in camera_runs)
+                                          for name in clean_profiles}
     windows = {name: combined_status(run["scenarios"].get("power-loss") for run in runs
                                      if run["observations"].get("recordedFaultWindow") == name)
                for name in POWER_LOSS_WINDOWS}
@@ -341,11 +361,15 @@ def aggregate_reports(output, paths):
         scenarios["power-loss"] = "pass" if all(status == "pass" for status in windows.values()) else "missing"
 
     result = report_data("aggregate", None, source, metrics, scenarios)
-    result.update(coverage=coverage, reports=fingerprints)
+    result.update(coverage=coverage, cameraPixelFormatCoverage=pixel_coverage, reports=fingerprints)
+    pixel_statuses = (status for formats in pixel_coverage.values() for profiles in formats.values()
+                      for status in profiles.values())
     if (all(status == "pass" for status in scenarios.values()) and
             all(status == "pass" for cases in coverage.values() for status in cases.values()) and
+            all(status == "pass" for status in pixel_statuses) and
             all(item["status"] == "pass" for item in result["budgets"].values())):
         result["decision"] = "awaiting-product-owner-go-ahead"
+        result["siteChecklist"]["nativeAmd64AndArm64Reports"] = "paired native evidence complete"
     output.mkdir()
     write_report(output, result)
 
@@ -360,6 +384,7 @@ def write_report(output, result):
     if "coverage" in result:
         lines += ["", "## Architecture and fault coverage", "", "| Required evidence | Result |", "| --- | --- |"]
         lines.extend(observation_rows(result["coverage"]))
+        lines.extend(observation_rows(result.get("cameraPixelFormatCoverage", {})))
     lines += ["", "## Cutover budgets", "", "| Measurement | Observed | Target | Result |", "| --- | ---: | ---: | --- |"]
     lines.extend(f"| {name} | {item['value'] if item['value'] is not None else 'missing'} | "
                  f"{'≤' if item['direction'] == 'max' else '≥'} {item['limit']} | {item['status']} |"

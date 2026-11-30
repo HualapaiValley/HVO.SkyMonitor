@@ -132,6 +132,7 @@ class EvidenceTests(unittest.TestCase):
 class AggregateEvidenceTests(unittest.TestCase):
     source = {"version": qualification.VERSION, "commit": "a" * 40, "imageIndexDigest": "sha256:" + "b" * 64,
               "checksumsSha256": "c" * 64, "githubProvenance": "verified"}
+    passing_budgets = {name: limit for name, (_, limit) in BUDGETS.items()}
 
     def setUp(self):
         parent = tempfile.TemporaryDirectory()
@@ -146,25 +147,35 @@ class AggregateEvidenceTests(unittest.TestCase):
         return output / "report.json"
 
     def complete_reports(self):
-        budgets = {name: limit for name, (_, limit) in BUDGETS.items()}
+        budgets = self.passing_budgets.copy()
         supplemental = {name: budgets.pop(name) for name in (
             "catalogRtoSeconds", "primaryLocalRtoSeconds", "primaryArchiveRtoSeconds", "sealedBackupIntervalSeconds",
             "spoolBoundSeconds", "spoolDrainBudgetFraction", "reclaimPendingBudgetFraction", "headroomReserveBytes")}
-        common = {name: "pass" for name in SCENARIOS
-                  if name not in ("clean-local", "clean-archive", "power-loss", "replacement-restore", "pressure-full")}
+        mono = {"cameraPixelFormat": "Mono16", "cameraFixtureSha256": "d" * 64}
+        bayer = {"cameraPixelFormat": "BayerRggb16", "cameraFixtureSha256": "e" * 64}
+        local = {name: "pass" for name in ("clean-local", "concurrent-restores", "switchover", "silo-failure",
+                                          "semantic-readiness", "compression-comparison")}
+        archive = {"clean-archive": "pass", "degraded-cold-boot": "pass", "same-route-tcp": "pass"}
         reports = {
             "amd64-local": self.release_report("amd64-local", "amd64", budgets,
-                                               {**common, "clean-local": "pass", "replacement-restore": "same-daemon-pass"},
-                                               cameraFixtureSha256="d" * 64),
+                                               {**local, "replacement-restore": "same-daemon-pass"}, **mono),
             "arm64-local": self.release_report("arm64-local", "arm64", {"replacementSeconds": 8},
-                                               {"clean-local": "pass"}, cameraFixtureSha256="e" * 64),
-            "amd64-archive": self.release_report("amd64-archive", "amd64", {}, {"clean-archive": "pass"}),
-            "arm64-archive": self.release_report("arm64-archive", "arm64", {}, {"clean-archive": "pass"}),
+                                               local, **mono),
+            "pressure-disabled": self.release_report("pressure-disabled", "amd64", {},
+                                                     {"pressure-disabled": "pass"}, **mono),
+            "pressure-unreachable": self.release_report("pressure-unreachable", "amd64", {},
+                                                         {"pressure-unreachable": "pass"}, **mono),
             "pressure-full": self.release_report("pressure-full", "arm64", {},
-                                                 {"pressure-full": "pass", "concurrent-restores": "insufficient-overlap"}),
+                                                 {"pressure-full": "pass", "concurrent-restores": "insufficient-overlap"},
+                                                 **mono),
             "independent-recovery": self.release_report("independent-recovery", "arm64", supplemental,
                                                         {"replacement-restore": "pass"}),
         }
+        for arch in ("amd64", "arm64"):
+            for profile, scenarios, pixel_source in (("archive", archive, mono), ("local-bayer", local, bayer),
+                                                      ("archive-bayer", archive, bayer)):
+                name = f"{arch}-{profile}"
+                reports[name] = self.release_report(name, arch, {}, scenarios, **pixel_source)
         for window in POWER_LOSS_WINDOWS:
             reports[window] = self.release_report(window, "arm64", {"recordedFaultWindow": window}, {"power-loss": "pass"})
         return reports
@@ -181,20 +192,92 @@ class AggregateEvidenceTests(unittest.TestCase):
         check_root.assert_not_called()
         self.assertEqual("awaiting-product-owner-go-ahead", result["decision"])
         self.assertEqual(self.source, result["source"])
-        self.assertEqual({digest(path) for path in reports.values()}, {item["sha256"] for item in result["reports"]})
+        self.assertEqual(
+            {digest(path): json.loads(path.read_text())["source"].get("cameraPixelFormat") for path in reports.values()},
+            {item["sha256"]: item["cameraPixelFormat"] for item in result["reports"]})
+        self.assertEqual("paired native evidence complete", result["siteChecklist"]["nativeAmd64AndArm64Reports"])
+        self.assertEqual("product owner", result["siteChecklist"]["explicitSiteGoAhead"])
         self.assertEqual({window: "pass" for window in POWER_LOSS_WINDOWS}, result["coverage"]["power-loss"])
         self.assertEqual(10, result["budgets"]["replacementSeconds"]["value"])
-        self.assertIn("| arm64 clean-archive | pass |", (self.root / "combined/report.md").read_text())
+        markdown = (self.root / "combined/report.md").read_text()
+        self.assertIn("| arm64 clean-archive | pass |", markdown)
+        self.assertIn("| arm64 BayerRggb16 clean-archive | pass |", markdown)
+
+    def test_pressure_or_archive_reports_cannot_supply_clean_local_coverage(self):
+        reports = self.complete_reports()
+        for scenario in ("pressure-unreachable", "pressure-full", "pressure-disabled", "clean-archive"):
+            with self.subTest(scenario=scenario):
+                paths = []
+                for name, path in reports.items():
+                    if "-local" not in name:
+                        paths.append(path)
+                        continue
+                    run = json.loads(path.read_text())
+                    paths.append(self.release_report(f"{name}-{scenario}", run["architecture"], run["observations"],
+                                                     {**run["scenarios"], scenario: "pass"}, **run["source"]))
+                result = self.aggregate(f"only-{scenario}", paths)
+                self.assertEqual("qualification-incomplete", result["decision"])
+                self.assertEqual("pass", result["scenarios"][scenario])
+                self.assertEqual("missing", result["scenarios"]["clean-local"])
+                for arch in ("amd64", "arm64"):
+                    self.assertEqual("missing", result["coverage"][arch]["clean-local"])
+                    self.assertEqual("pass", result["coverage"][arch]["clean-archive"])
+                self.assertTrue(all(budget["status"] == "pass" for budget in result["budgets"].values()))
+
+    def test_aggregate_requires_mono_and_bayer_on_each_architecture(self):
+        reports = self.complete_reports()
+        for bayer_arches in ((), ("amd64",), ("arm64",)):
+            with self.subTest(bayer_arches=bayer_arches):
+                paths = [path for name, path in reports.items()
+                         if not name.endswith("-bayer") or name.split("-")[0] in bayer_arches]
+                result = self.aggregate("bayer-on-" + "-".join(bayer_arches or ("neither",)), paths)
+                self.assertEqual("qualification-incomplete", result["decision"])
+                self.assertTrue(all(status == "pass" for status in result["scenarios"].values()))
+                self.assertTrue(all(budget["status"] == "pass" for budget in result["budgets"].values()))
+                for arch in ("amd64", "arm64"):
+                    coverage = result["cameraPixelFormatCoverage"][arch]
+                    self.assertEqual({"clean-local": "pass", "clean-archive": "pass"}, coverage["Mono16"])
+                    status = "pass" if arch in bayer_arches else "missing"
+                    self.assertEqual({"clean-local": status, "clean-archive": status}, coverage["BayerRggb16"])
+
+    def test_passing_bayer_pressure_report_cannot_supply_missing_bayer_clean_profile(self):
+        reports = self.complete_reports()
+        reports.pop("arm64-local-bayer")
+        reports["bayer-pressure"] = self.release_report("bayer-pressure", "arm64", {}, {"pressure-full": "pass"},
+                                                        cameraPixelFormat="BayerRggb16")
+        result = self.aggregate("combined", reports.values())
+        self.assertEqual("qualification-incomplete", result["decision"])
+        self.assertEqual("pass", result["coverage"]["arm64"]["clean-local"])
+        self.assertEqual({"clean-local": "missing", "clean-archive": "pass"},
+                         result["cameraPixelFormatCoverage"]["arm64"]["BayerRggb16"])
+
+    def test_single_release_report_with_all_passing_checks_stays_incomplete(self):
+        path = self.release_report("one", "amd64", {**self.passing_budgets, "recordedFaultWindow": "admission"},
+                                   dict.fromkeys(SCENARIOS, "pass"), cameraPixelFormat="Mono16")
+        result = self.aggregate("combined", [path])
+        self.assertEqual("qualification-incomplete", result["decision"])
+        self.assertEqual("requires paired evidence", result["siteChecklist"]["nativeAmd64AndArm64Reports"])
+        self.assertTrue(all(budget["status"] == "pass" for budget in result["budgets"].values()))
+
+    def test_aggregate_rejects_the_same_file_and_byte_identical_copies(self):
+        native = self.release_report("native", "amd64", {}, {}, cameraPixelFormat="Mono16")
+        copied = self.root / "copy.json"
+        copied.write_bytes(native.read_bytes())
+        for name, duplicate in (("same-file", native), ("same-bytes", copied)):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(QualificationError, "duplicate report"):
+                    self.aggregate(name, [native, duplicate])
+                self.assertFalse((self.root / name).exists())
 
     def test_missing_native_profile_fault_window_or_independent_recovery_stays_incomplete(self):
         reports = self.complete_reports()
         reports["without-window"] = self.release_report("without-window", "arm64", {}, {"power-loss": "pass"})
         for omitted, coverage, scenario in (
-                ("arm64-archive", ("arm64", "clean-archive"), None),
-                ("group-commit", ("power-loss", "group-commit"), ("power-loss", "missing")),
-                ("independent-recovery", None, ("replacement-restore", "same-daemon-pass"))):
+                (("arm64-archive", "arm64-archive-bayer"), ("arm64", "clean-archive"), None),
+                (("group-commit",), ("power-loss", "group-commit"), ("power-loss", "missing")),
+                (("independent-recovery",), None, ("replacement-restore", "same-daemon-pass"))):
             with self.subTest(omitted=omitted):
-                result = self.aggregate(f"without-{omitted}", [path for name, path in reports.items() if name != omitted])
+                result = self.aggregate("without-" + omitted[0], [path for name, path in reports.items() if name not in omitted])
                 self.assertEqual("qualification-incomplete", result["decision"])
                 if coverage:
                     group, name = coverage
@@ -895,6 +978,36 @@ class CaptureContinuityTests(unittest.TestCase):
 
 
 class PressureTests(unittest.TestCase):
+    def test_pressure_campaign_does_not_report_clean_local(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        for mode in ("disabled", "unreachable", "full"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as parent:
+                root = Path(parent) / "run"
+                output = Path(parent) / "evidence"
+                docker_socket = Path(parent) / "docker.sock"
+                docker_socket.touch()
+                docker = Mock()
+                docker.native_arch.return_value = "arm64"
+                archive = Mock() if mode != "disabled" else None
+                measure = Mock(return_value=({}, {"clean-local": "pass"}, {}))
+                args = ["--root", str(root), "--output", str(output), "--docker-socket", str(docker_socket),
+                        "--release-dir", "release", "--camera-config", "fixture", "--pressure", mode,
+                        "--max-fill-mib", "1"]
+                if archive:
+                    args += ["--archive-profile", "archive"]
+                with patch.multiple(qualification, check_root=Mock(return_value=root), Docker=Mock(return_value=docker),
+                                    pressure_mount=Mock(), full_fixture=Mock(return_value={}), measure_trial=measure,
+                                    install_release=Mock(return_value=(None, "silo", 0, {}, {}, {"source": {}}, "app", archive)),
+                                    pressure_trial=Mock(return_value=("pass", {})), compare_compression=Mock(),
+                                    ResourceSamples=Mock(return_value=Mock(metrics=Mock(return_value={}))),
+                                    switchover=Mock(return_value={}), semantic_readiness=Mock(),
+                                    replace_silo=Mock(return_value=(None, "replacement", {})), cleanup_run=Mock()):
+                    self.assertEqual(0, qualification.main(args))
+                self.assertEqual(8, measure.call_args.args[5])
+                scenarios = json.loads((output / "report.json").read_text())["scenarios"]
+                self.assertEqual("pass", scenarios[f"pressure-{mode}"])
+                self.assertEqual("missing", scenarios["clean-local"])
+
     def test_unreachable_pressure_requires_fresh_last_copy_but_counts_replicated_allocations(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent)

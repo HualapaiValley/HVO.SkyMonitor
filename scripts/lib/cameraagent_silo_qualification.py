@@ -23,9 +23,9 @@ import time
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-from cameraagent_silo_evidence import (BUDGETS, FORMAT, HASH, POWER_LOSS_WINDOWS, Ledger, Witness, admissions,
-                                      aggregate_reports, fixture, in_flight, percentile, publications, read_sql,
-                                      report, verify_publication)
+from cameraagent_silo_evidence import (BUDGETS, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, Ledger, Witness,
+                                      admissions, aggregate_reports, fixture, in_flight, percentile, publications,
+                                      read_sql, report, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
@@ -806,7 +806,7 @@ def installed_camera_fixture(config_path, instance_root, docker, app):
     require(profiles and all(profile["captureInterval"] == "00:00:20" for profile in profiles),
             "release campaign requires a 20-second cadence for every scheduled profile")
     pixel = config["rig"]["sensor"]["pixelFormat"]
-    require(pixel in ("Mono16", "BayerRggb16"), "release fixture must use mono or Bayer input")
+    require(pixel in CAMERA_PIXEL_FORMATS, "release fixture must use mono or Bayer input")
     private(canonical(instance_root / "config/camera-module.json"), directory=False)
     setting = installed_camera_setting(instance_root, INSTALLER_CAMERA_PATH)
     require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before configure")
@@ -1808,6 +1808,7 @@ def main(argv):
                     after_history=(lambda group: archive.cold_boot(agent, docker, application, evidence, group, resources, 20))
                     if archive and not args.pressure else None)
                 if args.pressure:
+                    scenarios.pop("clean-local", None)
                     pressure_result, pressure_metrics = pressure_trial(
                         agent, docker, application, container, root, state, archive, args, evidence, first)
                     scenarios["pressure-" + args.pressure] = pressure_result
