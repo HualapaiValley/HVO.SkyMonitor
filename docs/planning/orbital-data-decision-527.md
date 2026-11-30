@@ -25,8 +25,8 @@ The November approvals are recorded in the [2026-11-26 operator decision on #527
 | GP/OMM normalization | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Preserve source bytes, use canonical catalog identifiers and apply Earth/TEME/UTC/SGP4 defaults under the approved GP profile. Retained GP JSON remains readable for exact replay. See [source and normalization evidence](#source-terms-and-coverage-evidence). |
 | CelesTrak refresh | Approved | Roy | 2026-11-26 | At most one fetch per two-hour update window. Stop and report non-200 responses. After an HTTP `5xx`, wait at least 15 minutes as well as observing the two-hour floor and operator resume. See the [durable refresh policy](#durable-acquisition-state-and-retention). |
 | GP attribution | Approved | Roy | 2026-11-26 | Credit `US Space Force / Space-Track` and `CelesTrak` in-app and in any approved bundled CelesTrak GP snapshot. See [attribution and permitted use](#attribution-and-permitted-use). |
-| Local use and redistribution | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use immutable local snapshots for calculation and replay. CelesTrak release bundles require a [separate terms decision](#attribution-and-permitted-use). Keep direct Space-Track outputs at the account holder's site under the [User Agreement](https://www.space-track.org/documentation#/user_agree) and the [project's local-use policy](#optional-space-track). |
-| Space-Track supplement | Approved, optional | Roy | 2026-11-26 | Use only the site operator's own account and poll at most once per hour at a randomized minute. See [optional Space-Track](#optional-space-track). |
+| CelesTrak GP local use and redistribution | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use immutable local snapshots for calculation and replay. CelesTrak GP release bundles require a [separate terms decision](#attribution-and-permitted-use). |
+| Space-Track supplement | Approved, optional | Roy | 2026-11-26 | Use only the site operator's own account and poll at most once per hour at a randomized minute. Shared HVO logins are prohibited. See [optional Space-Track](#optional-space-track). |
 | Production propagator and license | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Qualify the pinned two-file aholinch C# SGP4 core under the Unlicense, with HVO maintenance and #529 reference qualification. See [propagator and software notices](#propagator-and-exact-software-notices). |
 | Numerical model | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use WGS72 and AFSPC mode `a` for SGP4, with a WGS84 geodetic observer. See the [propagator model](#propagator-and-exact-software-notices) and [observer assumptions](#time-selection-and-uncertainty-policy). |
 | Time, EOP, and refraction | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Use UTC epochs and UT1 for Earth rotation, bind EOP inputs, and limit declared approximations to diagnostics. The initial convention is unrefracted geometry. See the [time policy](#time-selection-and-uncertainty-policy). |
@@ -34,7 +34,7 @@ The November approvals are recorded in the [2026-11-26 operator decision on #527
 | Identity, replay, and retention | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | Keep catalog-object, element-record, normalized-payload, acquisition-manifest and product identities distinct. Retain active and referenced snapshots and supporting inputs. Replay pins the original inputs, and retrospective reassessment appends new evidence. See [retention and replay](#durable-acquisition-state-and-retention). |
 | Topology | Approved (2026-10-19 checkpoint, PR #1403) | Roy | 2026-10-19 | In the current [standalone CameraAgent scope](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527), each installation owns one [local refresh authority](#durable-acquisition-state-and-retention) and consumers read its immutable local snapshots. |
 | Additional population and acquisition evidence | Unresolved | — | — | Inactive payload, rocket body, debris and analyst coverage, terms and access, plus measured multi-update change and volume. |
-| Supplemental integration | Deferred | — | — | A Space-Track adapter, dataset selection and precedence remain deferred. SupGP and operator ephemerides require separate source, terms and validity decisions. |
+| Supplemental integration | Deferred | — | — | A Space-Track client requires qualified dataset selection and explicit approval of terms, precedence and redistribution before enablement. As a conservative application of the [Space-Track User Agreement](https://www.space-track.org/documentation#/user_agree), keep direct downloads, normalized data, derived outputs and backups at the account holder's site and prohibit redistribution. SupGP and operator ephemerides require separate source, terms and validity decisions. |
 | Physical and integrated qualification | Unresolved | — | — | Element age and maneuvers, solar/shadow modelling, calibrated real images and declared target hardware, architecture and cadence. See [remaining research](#remaining-research-and-qualification). |
 
 ## Source, terms and coverage evidence
@@ -89,13 +89,15 @@ data. Attribution applies to any such authorized bundle.
 ### Optional Space-Track
 
 Use only the site operator's own Space-Track account and protect its credentials
-locally. Poll at most once per hour, choosing a randomized minute away from the
-top and bottom of the hour. The [Space-Track User Agreement](https://www.space-track.org/documentation#/user_agree)
+locally. Shared HVO logins are prohibited. Poll at most once per hour, choosing a
+randomized minute away from the top and bottom of the hour. The
+[Space-Track User Agreement](https://www.space-track.org/documentation#/user_agree)
 requires prior express approval for transfer. Its [Data Requests guidance](https://www.space-track.org/documentation#/odr)
-describes a conditional approval for cited basic SSA data. The project applies
-the local-use decision from the 2026-10-19 checkpoint (PR #1403) to direct
-Space-Track downloads, normalized data, derived outputs and backups. Keep these
-materials at the account holder's site. Redistribution is prohibited.
+describes a conditional approval for cited basic SSA data. As a conservative
+application of the User Agreement, keep direct Space-Track downloads,
+normalized data, derived outputs and backups at the account holder's site.
+Redistribution is prohibited. Space-Track terms, precedence and redistribution
+require explicit approval before client enablement.
 
 Direct Space-Track GP shares upstream lineage with CelesTrak GP. Record
 `US Space Force / Space-Track` and the actual Space-Track dataset for direct data.
