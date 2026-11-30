@@ -63,7 +63,8 @@ public sealed class SatelliteCadenceContentionPerformanceTests
             var contended = arm == "w1-contention";
             using var transport = new HeldTransport(HttpStatusCode.TooManyRequests);
             var host = Open(root.FullName, clock, input, contended ? transport : null, enableCausal: satellites,
-                optionalLaneLimit: overload ? OptionalLaneLimit : 128, supplyMeasuredPose: satellites && !overload);
+                optionalLaneLimit: overload ? OptionalLaneLimit : 128, supplyMeasuredPose: satellites && !overload,
+                exerciseRetention: true);
             await using var hostDisposal = host.ConfigureAwait(false);
             var scenario = await CreateSceneAsync(input, token).ConfigureAwait(false);
             var profile = Profile(input, fullFrame: !overload, satellites, scenario);

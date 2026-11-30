@@ -4,7 +4,6 @@ using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
-using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -40,7 +39,7 @@ public sealed class SatelliteCadenceContentionTests
             using var transport = new HeldTransport(HttpStatusCode.OK, csv);
             var host = Open(root.FullName, clock, input, transport);
             await using var hostDisposal = host.ConfigureAwait(false);
-            await host.InitializeAsync(Profile(input, fullFrame: false), token).ConfigureAwait(false);
+            await host.InitializeAsync(Profile(input, fullFrame: false, presentation: false), token).ConfigureAwait(false);
             var camera = await host.OpenCameraAsync(cameraClock, token).ConfigureAwait(false);
             await using var cameraDisposal = camera.ConfigureAwait(false);
             Assert.IsNull((await host.ReadNoticeAsync(token).ConfigureAwait(false)).Manifest);
@@ -83,7 +82,7 @@ public sealed class SatelliteCadenceContentionTests
                 var frozen = CaptureSatelliteProducts.ParseInput(bytes);
                 Assert.AreEqual(installed.Manifest.ManifestSha256, CaptureSatelliteProducts.ReadSnapshotManifest(frozen)?.ManifestSha256);
                 Assert.AreEqual(warm.RawId, frozen.Descriptor.Artifact.ArtifactId);
-                AssertSameStatus(coldStatus, await host.ReadViewAsync(cold, token).ConfigureAwait(false));
+                AssertSameStatus(coldStatus, await ReadStatusAsync(host, cold, token).ConfigureAwait(false));
                 await host.AssertExactRawAsync(cold, token).ConfigureAwait(false);
                 await host.AssertExactRawAsync(warm, token).ConfigureAwait(false);
                 TestContext.WriteLine($"Cold={coldStatus.Status}/{coldStatus.Reason}; warm={warmStatus.Status}/{warmStatus.Reason}; tracks={warmStatus.TrackCount}.");
@@ -108,7 +107,7 @@ public sealed class SatelliteCadenceContentionTests
         {
             var input = new CaptureSatelliteFixture();
             var clock = new CadenceClock(Epoch);
-            var profile = Profile(input, fullFrame: false);
+            var profile = Profile(input, fullFrame: false, presentation: false);
             var firstBucket = new SiloInfrastructureFixture.Bucket();
             var planGate = new Gate();
             var fitGate = new Gate();
@@ -178,8 +177,10 @@ public sealed class SatelliteCadenceContentionTests
                     var store = first.Get<SqliteCaptureProcessingStore>();
                     var canceledNode = await store.ReadExecutionNodeAsync(executionId, interrupted.CaptureId, TracksNode, token).ConfigureAwait(false);
                     Assert.IsFalse(canceledNode?.Outputs.Count > 0, "Cancellation must leave no complete prediction.");
-                    var state = await first.Get<ICameraAgentLayeredPresentationService>().GetAsync(interrupted.CaptureId, token).ConfigureAwait(false);
-                    Assert.AreEqual(CameraAgentLayeredPresentationStatus.NotRetained, state.Status);
+                    Assert.IsNull(await ReadStatusAsync(first, interrupted, token).ConfigureAwait(false));
+                    var canceledLayer = await store.ReadExecutionNodeAsync(executionId, interrupted.CaptureId, LayerNode, token)
+                        .ConfigureAwait(false);
+                    Assert.IsFalse(canceledLayer?.Outputs.Count > 0, "Cancellation must not publish a satellite layer.");
                     Assert.IsTrue(File.Exists(interrupted.Receipt.StoredFrame.AbsolutePath), "Unpublished raw staging must survive cancellation.");
                     await File.WriteAllBytesAsync(versionSnapshot, first.Objects.ExportVersions(), token).ConfigureAwait(false);
                 }
@@ -209,7 +210,7 @@ public sealed class SatelliteCadenceContentionTests
             await SiloInfrastructureFixture.SettleRawAdmissionsAsync(restarted.Services, token).ConfigureAwait(false);
             await restarted.AssertExactRawAsync(interrupted, token).ConfigureAwait(false);
             await restarted.AssertExactRawAsync(published, token).ConfigureAwait(false);
-            AssertSameStatus(original, await restarted.ReadViewAsync(published, token).ConfigureAwait(false));
+            AssertSameStatus(original, await ReadStatusAsync(restarted, published, token).ConfigureAwait(false));
 
             var reclaimed = await restarted.ClaimAsync("standard", token).ConfigureAwait(false);
             Assert.IsNotNull(reclaimed);
@@ -217,7 +218,7 @@ public sealed class SatelliteCadenceContentionTests
             Assert.AreEqual(interrupted.RawId, reclaimed.Context.RawCapture.Manifest.Descriptor.Artifact.ArtifactId);
             Assert.AreEqual(2, reclaimed.Attempt);
             await restarted.ProcessAsync(reclaimed, token).ConfigureAwait(false);
-            AssertCompactPrediction((await restarted.ReadViewAsync(interrupted, token).ConfigureAwait(false))!);
+            AssertCompactPrediction((await ReadStatusAsync(restarted, interrupted, token).ConfigureAwait(false))!);
 
             var newCameraClock = new ExposureTestTimeProvider(clock.GetUtcNow(), autoAdvance: true);
             var resumedCamera = await restarted.OpenCameraAsync(newCameraClock, token).ConfigureAwait(false);
@@ -250,7 +251,7 @@ public sealed class SatelliteCadenceContentionTests
             var cameraClock = new ExposureTestTimeProvider(Epoch, autoAdvance: true);
             var host = Open(root.FullName, clock, input);
             await using var hostDisposal = host.ConfigureAwait(false);
-            await host.InitializeAsync(Profile(input, fullFrame: false), token).ConfigureAwait(false);
+            await host.InitializeAsync(Profile(input, fullFrame: false, presentation: false), token).ConfigureAwait(false);
             await host.SeedSnapshotAsync(input, token).ConfigureAwait(false);
             var camera = await host.OpenCameraAsync(cameraClock, token).ConfigureAwait(false);
             await using var cameraDisposal = camera.ConfigureAwait(false);
@@ -322,9 +323,19 @@ public sealed class SatelliteCadenceContentionTests
         Assert.IsNotNull(lease);
         Assert.AreEqual(frame.CaptureId, lease.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
         await host.ProcessAsync(lease, token).ConfigureAwait(false);
-        var result = await host.ReadViewAsync(frame, token).ConfigureAwait(false);
+        var result = await ReadStatusAsync(host, frame, token).ConfigureAwait(false);
         Assert.IsNotNull(result);
         return result;
+    }
+
+    private static async Task<CaptureSatelliteStatusV1?> ReadStatusAsync(SatelliteCadenceContentionFixture host,
+        Captured frame, CancellationToken token)
+    {
+        var node = await host.Get<SqliteCaptureProcessingStore>().ReadNodeAsync(frame.CaptureId, TracksNode, token).ConfigureAwait(false);
+        var product = node?.Outputs.SingleOrDefault(output => output.ProductSchemaVersion == CaptureSatelliteProducts.StatusSchema);
+        if (product is null) return null;
+        var bytes = await SiloInfrastructureFixture.ReadArtifactBytesAsync(host.Services, product.ArtifactId, token).ConfigureAwait(false);
+        return CaptureSatelliteProducts.ParseStatus(bytes);
     }
 
     private static async Task<PresentationLayerPayloadV1> ReadLayerAsync(SatelliteCadenceContentionFixture host,

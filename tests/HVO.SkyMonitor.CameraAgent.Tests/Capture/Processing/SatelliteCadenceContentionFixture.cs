@@ -62,7 +62,8 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
     internal static SatelliteCadenceContentionFixture Open(string root, TimeProvider clock, CaptureSatelliteFixture input,
         HttpMessageHandler? transport = null, Func<OrbitalSnapshotReader, IOrbitalSnapshotReader>? readSnapshot = null,
         SiloInfrastructureFixture.Bucket? bucket = null, ICameraAgentOrbitalPlanningEngineFactory? planning = null,
-        bool enableCausal = true, int optionalLaneLimit = OptionalLaneLimit, bool supplyMeasuredPose = false)
+        bool enableCausal = true, int optionalLaneLimit = OptionalLaneLimit, bool supplyMeasuredPose = false,
+        bool exerciseRetention = false)
     {
         bucket ??= new();
         var settings = new Dictionary<string, string?>
@@ -92,15 +93,22 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
         services.AddCameraAgentInfrastructure(configuration);
         services.AddCameraModule<VirtualSkyCameraModule>("VirtualSky");
         services.AddCameraAgentSatellitePlanning(configuration);
-        services.AddSingleton(provider =>
+        if (exerciseRetention)
         {
-            var settings = provider.GetRequiredService<SiloInstalledSettings>();
-            var versionedStore = new SiloRetentionTests.TestRemoval(bucket.Store);
-            return new SiloInstalledStorage(settings, provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(),
-                clock, faults: null, decorateReadStore: null,
-                new SiloInstalledStore(settings, versionedStore, _ => ValueTask.FromResult(true)), payloadSpool: null,
-                capacity: SiloInfrastructureFixture.InMemoryCapacity);
-        });
+            services.AddSingleton(provider =>
+            {
+                var settings = provider.GetRequiredService<SiloInstalledSettings>();
+                var versionedStore = new SiloRetentionTests.TestRemoval(bucket.Store);
+                return new SiloInstalledStorage(settings, provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(),
+                    clock, faults: null, decorateReadStore: null,
+                    new SiloInstalledStore(settings, versionedStore, _ => ValueTask.FromResult(true)), payloadSpool: null,
+                    capacity: SiloInfrastructureFixture.InMemoryCapacity);
+            });
+        }
+        else
+        {
+            bucket.RegisterInstalledStorage(services);
+        }
         services.AddSingleton<IStorageCapacityProvider>(SiloInfrastructureFixture.InMemoryCapacity);
         services.AddSingleton<ICameraAgentOrbitalTimeSource>(new PinnedTime(input.Time));
         services.AddSingleton<IDeploymentLocationProtector>(new OrbitalPassThroughLocationProtector());
@@ -123,7 +131,7 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
     }
 
     internal static CameraModuleConfig Profile(CaptureSatelliteFixture input, bool fullFrame, bool satellites = true,
-        VirtualTransientScenarioDefinition? transient = null)
+        VirtualTransientScenarioDefinition? transient = null, bool presentation = true)
     {
         using var profile = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "virtual-asi174.full.json")));
         var rig = profile.RootElement.GetProperty("rig").Deserialize<CameraRigConfig>(SiloJson.Options)!;
@@ -153,24 +161,31 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
             camera["transientScenario"] = JsonSerializer.SerializeToNode(transient, SiloJson.Options);
         }
         var durable = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal);
-        var steps = new List<CaptureProcessingStepConfig>
+        var steps = new List<CaptureProcessingStepConfig>();
+        if (presentation)
         {
-            new("Calibration", "linear", DependsOn: ["$raw"], Publication: durable,
-                Options: JsonSerializer.SerializeToElement(new { strategy = "None" })),
-            new("ProjectedScene", "scene", DependsOn: ["$raw"], Publication: durable),
-            new("RollingCombination", "frame-mean", DependsOn: ["$raw"], Publication: durable,
-                Options: JsonSerializer.SerializeToElement(new { windowSize = 1 })),
-            new("Preview", "preview", DependsOn: ["frame-mean"], Publication: durable),
-            new("ScenePresentationLayer", "scene-layers", DependsOn: ["scene"], Publication: durable),
-            new("EnvironmentPresentationLayer", "environment-layer", DependsOn: ["scene", "preview"], Publication: durable,
-                Options: JsonSerializer.SerializeToElement(new EnvironmentPresentationLayerProcessingStepOptions
-                {
-                    WidthPixels = rig.Sensor.WidthPixels,
-                    HeightPixels = rig.Sensor.HeightPixels,
-                    StackPreviewVariant = "default"
-                }))
-        };
-        var dependencies = new List<string> { "preview", "scene-layers", "environment-layer" };
+            steps.AddRange([
+                new("Calibration", "linear", DependsOn: ["$raw"], Publication: durable,
+                    Options: JsonSerializer.SerializeToElement(new { strategy = "None" })),
+                new("ProjectedScene", "scene", DependsOn: ["$raw"], Publication: durable),
+                new("RollingCombination", "frame-mean", DependsOn: ["$raw"], Publication: durable,
+                    Options: JsonSerializer.SerializeToElement(new { windowSize = 1 })),
+                new("Preview", "preview", DependsOn: ["frame-mean"], Publication: durable),
+                new("ScenePresentationLayer", "scene-layers", DependsOn: ["scene"], Publication: durable),
+                new("EnvironmentPresentationLayer", "environment-layer", DependsOn: ["scene", "preview"], Publication: durable,
+                    Options: JsonSerializer.SerializeToElement(new EnvironmentPresentationLayerProcessingStepOptions
+                    {
+                        WidthPixels = rig.Sensor.WidthPixels,
+                        HeightPixels = rig.Sensor.HeightPixels,
+                        StackPreviewVariant = "default"
+                    }))
+            ]);
+        }
+        else
+        {
+            steps.Add(new("ProjectedScene", "scene", DependsOn: ["$raw"], Publication: durable));
+        }
+        var dependencies = presentation ? new List<string> { "preview", "scene-layers", "environment-layer" } : [];
         if (satellites)
         {
             steps.Add(new(CaptureSatelliteTracksProcessingStep.Alias, TracksNode, -1100, DependsOn: ["$raw"], Publication: durable,
@@ -184,14 +199,18 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
             dependencies.Add(TracksNode);
             dependencies.Add(LayerNode);
         }
-        steps.Add(new("OverlayManifest", "manifest", DependsOn: dependencies, Publication: durable,
-            Options: JsonSerializer.SerializeToElement(new OverlayManifestProcessingStepOptions
-            {
-                BasePreviewVariant = "default",
-                SatelliteVariant = satellites ? "capture-satellites-v1-layer" : null,
-                SatelliteStatusVariant = satellites ? "capture-satellites-v1-status" : null
-            })));
-        steps.Add(new("Storage", "storage", DependsOn: ["$raw", "linear", "manifest"],
+        if (presentation)
+        {
+            steps.Add(new("OverlayManifest", "manifest", DependsOn: dependencies, Publication: durable,
+                Options: JsonSerializer.SerializeToElement(new OverlayManifestProcessingStepOptions
+                {
+                    BasePreviewVariant = "default",
+                    SatelliteVariant = satellites ? "capture-satellites-v1-layer" : null,
+                    SatelliteStatusVariant = satellites ? "capture-satellites-v1-status" : null
+                })));
+        }
+        var storageInputs = presentation ? new[] { "$raw", "linear", "manifest" } : ["$raw", "scene", .. dependencies];
+        steps.Add(new("Storage", "storage", DependsOn: storageInputs,
             Options: JsonSerializer.SerializeToElement(new SiloCaptureProcessingStepOptions { UpdateLatestFrame = false })));
         var schedule = profile.RootElement.GetProperty("schedule").Deserialize<CaptureScheduleDefinition>(SiloJson.Options)!;
         return input.Configuration with
