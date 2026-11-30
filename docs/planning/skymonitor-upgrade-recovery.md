@@ -17,7 +17,7 @@ This map records the earlier #1606 paired-checkpoint design and the #1607 and
 > The retired LogicHost recovery inputs and #1608 study guidance remain in the
 > [pre-retirement implementation map](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/66e6aa237b40c70342815af6e2511122daa56bb6/docs/planning/skymonitor-upgrade-recovery.md).
 
-<a name="current-cost-decision-and-study-history"></a>
+<a id="current-cost-decision-and-study-history"></a>
 
 ## Historical cost decision and studies
 
@@ -25,11 +25,14 @@ On 2026-10-23, #1615 recommended simplifying the pending-upgrade protocol on
 the storage primitives available at the time. The
 [runtime/recurring-cost comparison](../validation/upgrade-recovery-cost-1615.md)
 added lifecycle measurements, a controlled Btrfs test, and a sample of PR,
-CI job, step and local-ledger costs. It compared coverage, fencing,
-references and checkpoint pairing across the alternatives. It attributed
-old-reader and post-commit-toggle removal to policy and kept snapshots as an
-option if evidence justified the complexity and pause costs. The #1607 study
-below retains its original evidence and limits.
+CI job, step and local-ledger costs. It charged every option for closing gaps in
+coverage, fencing, references and checkpoint pairing. It attributed old-reader
+and post-commit-toggle removal to policy. The study would reverse the backend
+recommendation if a bounded snapshot implementation on one controlled Linux
+instance demonstrated fewer recovery-specific paths and tests after including
+provisioning and fallback, or if representative database and mutable-file
+copying dominated a stated pause budget. The #1607 study below retains its
+original evidence and limits.
 
 The proposed next CameraAgent slice would have sealed the recovery inventory
 and predecessor identities before restore. The study left the pending
@@ -66,7 +69,7 @@ evidence documented below.
 The table records the earlier #1606 requirements, repository-relative source
 paths, and qualification gaps at that stage.
 
-| Requirement | Implementation inputs at the study baseline | Proposed qualification at that stage |
+| Requirement | Referenced implementation and study inputs | Proposed qualification at that stage |
 | --- | --- | --- |
 | `UPGRADE-RECOVERY-001`: pending-upgrade checkpoint/image pairing and downgrade refusal | `src/HVO.SkyMonitor.Deployment.Cli/CameraAgentStateSnapshot.cs` and `CameraAgentLifecycle*.cs` | Complete exact pending checkpoint/config/catalog/image pairing, qualify supported forward inputs, and qualify recovery against the new layout. |
 | `UPGRADE-RECOVERY-002`: complete logical point and non-rewindable facts | `src/HVO.SkyMonitor.Deployment.Cli/CameraAgentStateLayout.cs`, `CameraAgentStateCounters*.cs`; `docs/runbooks/product-instance-layout.md` | Inventory every DB, recovery file, mutable file/config/key and referenced payload, including external roots. Prove coherent DB/file generations and identity/catalog pairing. Replace broad store exclusions/best-effort carry with minimal verified exceptions or proof that the fence prevents new external facts. |
@@ -74,9 +77,9 @@ paths, and qualification gaps at that stage.
 | `UPGRADE-RECOVERY-004`: durable CameraAgent protected/unprotected path and interruption-safe restore | Snapshot/journal/retention code in `src/HVO.SkyMonitor.Deployment.Cli/`; `tests/HVO.SkyMonitor.Deployment.Cli.Tests/CameraAgentStateSnapshotTests.cs`, `LifecycleContractTests.SnapshotRecovery.cs`, `LifecycleContractTests.RecoveryReads.cs` | Detect actual qualified capability; verify completion or warn and durably record unprotected without demanding backup proof. Missing/partial/damaged/space-exhausted checkpoints never claim protection. Journal/capsule/receipt survive outside reverted roots. Failed unprotected mutation cannot start an old binary. |
 | `UPGRADE-RECOVERY-005`: bounded studies and risk-based evidence | `docs/planning/performance-validation.md`; `scripts/ci:classify`; `docs/development-v1.md`; [#1615 cost comparison](../validation/upgrade-recovery-cost-1615.md) | #1607 evidence plus #1615's current-source and recurring-cost reassessment select simpler current primitives first, with a reversible controlled-snapshot alternative. Its exact proposed test replacements/reuse remain subject to subsequent reviewed adoption. |
 
-The earlier lifecycle tests covered the installed contract and a synthetic next
-build, including interrupted checkpoint recovery, reinstall and same-contract
-rollback.
+The current `0.10.0-beta.1` baseline lifecycle tests (#2176) cover the installed
+contract and a synthetic next build, including interrupted checkpoint recovery,
+reinstall and same-contract rollback.
 
 ## Ordering and Forward-Only Conversions
 
