@@ -6,9 +6,12 @@ HTTP, image-processing, camera-SDK, or host orchestration behavior.
 
 ## Supported Schema
 
-CameraAgent uses `ArtifactManifestV2` for the raw-ingress staging sidecar and
-the retained raw-evidence member in Silo. Each manifest sets `schemaVersion` to
-`v2` and carries one `ReconstructionDescriptor` and a `relativeArtifactPath`.
+CameraAgent uses `ArtifactManifestV2` for the raw-ingress staging sidecar. In
+Silo, the v2 manifest is stored as `raw-evidence-1` for raw captures,
+`product-evidence-1` for derived image products with a frame layout, and
+`calibration-evidence-1` for calibration-library artifacts. Each v2 manifest sets
+`schemaVersion` to `v2` and carries one `ReconstructionDescriptor` and a
+`relativeArtifactPath`.
 `CaptureContractJson.ParseManifest` rejects unknown versions and malformed
 documents with stable validation results.
 
