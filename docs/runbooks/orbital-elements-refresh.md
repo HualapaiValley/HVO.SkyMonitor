@@ -1,11 +1,10 @@
 # CameraAgent Orbital-Elements Refresh
 
-Issue #528 adds CameraAgent-local acquisition of orbital elements: one bounded
-CelesTrak GP request for the `active` group, strict parsing and normalization into the
-`orbital-elements-v1` contract (`docs/contracts/orbital-elements-v1.md`), immutable
-content-addressed publication, atomic activation, and a verified local reader.
-The provider decision and its terms are recorded in
-`docs/planning/orbital-data-decision-527.md`.
+Standalone CameraAgent refresh (#528) makes one bounded CelesTrak GP CSV/OMM
+request for the `active` group. It validates and normalizes the input into the
+[orbital-elements-v1 contract](../contracts/orbital-elements-v1.md), publishes an
+immutable content-addressed snapshot and activates it atomically for the verified
+local reader. See the [#527 source, attribution and update policy](../planning/orbital-data-decision-527.md).
 
 Refresh is disabled by default. Nothing on the frame path makes a network request:
 consumers read the last activated snapshot from local storage.
@@ -29,8 +28,9 @@ None are needed, and none are accepted. CelesTrak GP is a public HTTPS source.
 - Outbound proxy selection follows the host's standard proxy environment. The orbital
   configuration has no proxy or credential setting of its own.
 
-Authenticated providers (Space-Track, SupGP) are deferred by the #527 decision. They
-need their own terms and credential handling before they can be enabled.
+The installed refresh supports public CelesTrak GP only. The
+[#527 optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)
+sets the conditions for a future per-site supplement.
 
 ## Provider Policy
 
@@ -61,17 +61,11 @@ an operator command can bypass it.
   after the floor.
 - **No conditional requests.** Each request is a full fetch. The client sends no
   `If-None-Match` or `If-Modified-Since`, so a 304 is an ordinary non-200 halt.
-- **One egress address, one budget.** CelesTrak sees one client per egress address.
-  Every CameraAgent behind the same NAT gateway, proxy or shared public IP looks like
-  the same client and counts against the same allowance. Each CameraAgent's floor and
-  phase offset protect only its own requests. For a shared-egress site:
-  - enable refresh on as few CameraAgents as the deployment needs;
-  - keep the interval well above the two-hour floor;
-  - if a 403 or 429 halts one CameraAgent, treat the shared address as refused and
-    check the others before resuming any of them.
-
-  #527 requires coordinating shared NAT and cache deployments. A single approved
-  cache or distributor is future topology; #528 provides none.
+- **One egress address, one budget.** Each CameraAgent enforces its own floor and
+  phase offset. If installations share a NAT gateway or outbound proxy, coordinate
+  enabled schedules so the combined requests respect the two-hour update window.
+  Treat a 403 or 429 as a refusal of the shared address. Coordinate the stop and
+  `5xx` backoff rules across installations sharing that egress before resuming.
 - **No redistribution.** Raw and quarantined provider bytes stay on this CameraAgent's
   host, under the store root. #528 never sends the feed or its quarantine evidence to
   any other service. Local `cameraagent backup` archives do contain them,
@@ -678,7 +672,7 @@ at most 32 MiB each.
    response bytes. Legacy `quarantine/<rawSha256>.json` files from earlier releases
    are migrated to `.raw` automatically on startup through the ledger-aware move.
 3. Inspect a copy. Do not edit, rename or delete files in the store.
-4. Keep the copy local, because the provider terms forbid redistribution.
+4. Keep the copy local under the [#527 data use policy](../planning/orbital-data-decision-527.md#attribution-and-permitted-use).
 
 **Legacy malformed JSON quarantine upgrade note (`v0.9.1-rc.2`).** An earlier release
 that quarantined a malformed `orbital.json-syntax` body wrote it to
@@ -798,10 +792,11 @@ To replace the store:
 3. Start the CameraAgent.
 
 A replacement store starts with no floor and no halt. Before enabling refresh on it,
-confirm two things from the archived ledger or the logs:
+confirm the following from the archived ledger or the logs.
 
-- at least two hours have passed since the last provider request;
-- the condition behind any recorded halt is resolved.
+- At least two hours have passed since the last provider request.
+- Any recorded `5xx` response is at least 15 minutes old.
+- The condition behind any recorded halt is resolved.
 
 Never delete or replace the store to clear a halt or the floor. Doing so would permit
 a request that the provider policy forbids.
@@ -810,13 +805,12 @@ a request that the provider policy forbids.
 
 Use this to remove orbital data from a CameraAgent, for example when you retire
 acquisition or decommission the device. Everything #528 stores, provider bytes
-included, lives under the store root `<RawIngressRoot>/.orbital-elements/`. Raw and
-quarantined provider bytes are never sent to any other service, so there
-is no central copy to remove. Local `cameraagent backup` archives are the exception:
-every archive taken while the store existed contains it, `raw/` and `quarantine/`
-included (see [Backup And Restore](#backup-and-restore)). If your purpose requires the
-orbital data to be gone, also delete those archives, or move them to owner-controlled
-storage as in step 4, and record that in the deployment ledger.
+included, lives under the store root `<RawIngressRoot>/.orbital-elements/`.
+Every [local `cameraagent backup` archive](#backup-and-restore) taken while the
+store existed contains the store, including `raw/` and `quarantine/`. If your
+purpose requires the orbital data to be gone, also delete those archives or move
+them to owner-controlled storage as in step 4, and record that in the deployment
+ledger.
 
 1. While the CameraAgent is running, read `GET /api/v1/operations/orbital-elements/`
    and record these fields in the deployment ledger: `lastAttemptUtc`,
@@ -851,10 +845,9 @@ licence for the feed:
   another site, or include it in a release or installer.
 - Share checksums, manifest identities and counts instead of bytes.
 
-To restart acquisition later on a new store, follow the checks in
-[Integrity Failure And Store Replacement](#integrity-failure-and-store-replacement):
-at least two hours since the recorded `lastAttemptUtc`, and the cause of any recorded
-halt resolved, before setting `Enabled` to `true`.
+Before setting `Enabled` to `true` on a new store, use the recorded timing and halt
+evidence to follow the checks in
+[Integrity Failure And Store Replacement](#integrity-failure-and-store-replacement).
 
 ## Backup And Restore
 
@@ -892,10 +885,10 @@ you restore an archive older than the latest halt or attempt:
    live instance before the restore does not survive it. A restore leaves the instance
    uninstalled, so set the value after the restore and before `cameraagent reinstall`
    starts it.
-3. Re-enable refresh only after you confirm that the provider is not refusing this
-   site, without sending test requests to find out, and that at least the two-hour
-   floor has elapsed since the last request actually made, from step 1 or the logs.
-   Any halt the restore dropped must be resolved first.
+3. Before re-enabling refresh, use the evidence from step 1 or the logs to follow
+   the [store replacement checks](#integrity-failure-and-store-replacement).
+   Confirm the attempt floor and any `5xx` backoff have elapsed and any halt has
+   been resolved. Determine provider status without sending test requests.
 
 ## Rollback
 
