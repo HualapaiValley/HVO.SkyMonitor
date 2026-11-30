@@ -115,16 +115,46 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
     [ClassCleanup]
     public static async Task CleanupAsync()
     {
-        if (host is not null) await host.DisposeAsync();
-        if (browser is not null) await browser.DisposeAsync();
-        playwright?.Dispose();
-        host = null;
-        browser = null;
-        playwright = null;
+        var (ownedHost, ownedBrowser, ownedPlaywright) = (host, browser, playwright);
+        (host, browser, playwright) = (null, null, null);
+        try
+        {
+            if (ownedHost is not null) await ownedHost.DisposeAsync();
+        }
+        finally
+        {
+            try
+            {
+                if (ownedBrowser is not null) await ownedBrowser.DisposeAsync();
+            }
+            finally
+            {
+                ownedPlaywright?.Dispose();
+            }
+        }
     }
 
     [TestCleanup]
     public void ClearNightlyFault() => NightlyDay.Clear();
+
+    [TestMethod]
+    public async Task PartialRunStartupClosesItsContextAndPreservesTheStartupFailure()
+    {
+        var contextsBefore = browser!.Contexts.ToArray();
+        var startupFailure = new InvalidOperationException("induced Calendar setup failure");
+        IBrowserContext? opened = null;
+        var observedFailure = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            InducedRun.StartAsync(TestContext, beforeOpenCalendar: page =>
+            {
+                opened = page.Context;
+                throw startupFailure;
+            }));
+
+        Assert.AreSame(startupFailure, observedFailure);
+        Assert.IsNotNull(opened, "The fault must occur after the context opens.");
+        CollectionAssert.AreEqual(contextsBefore, browser.Contexts.ToArray());
+        Assert.DoesNotContain(opened, browser.Contexts);
+    }
 
     [TestMethod]
     public async Task DayLinkWaitsForTheInteractiveCalendar()
@@ -239,6 +269,24 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
     }
 
     [TestMethod]
+    public async Task AbortedPreviewRequestIsRetainedAndRemovedFromPendingRoutes()
+    {
+        await using var run = await InducedRun.StartAsync(TestContext);
+        await run.Page.RouteAsync(url => new Uri(url).AbsolutePath == run.PreviewPath, static route => route.AbortAsync("failed"));
+
+        var report = await run.FailAsync(TimeSpan.FromSeconds(2), run.WaitForPreviewFailureAsync);
+
+        CollectionAssert.AreEqual(new[] { Category.UnavailableProductImage }, report.Categories.ToArray());
+        var requests = report.Observation.PreviewRequests;
+        Assert.IsTrue(requests.Any(request => request is { Outcome: "requested" } && request.Route == report.PreviewRoute));
+        Assert.IsTrue(requests.Any(request => request is { Outcome: "failed", Failure: "net::ERR_FAILED" } && request.Route == report.PreviewRoute));
+        Assert.IsFalse(requests.Any(static request => request.Outcome == "response"));
+        Assert.IsEmpty(report.PendingPreviewRoutesAtFailure);
+        Assert.IsTrue(report.Observation.Probe!.Available, "The authenticated re-read still reaches the real image endpoint.");
+        await run.AssertRetainedEvidenceAsync(report);
+    }
+
+    [TestMethod]
     public async Task PendingPreviewIsRetainedWithoutClaimingTheServerReturnedAnError()
     {
         await using var run = await InducedRun.StartAsync(TestContext);
@@ -250,6 +298,7 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         Assert.AreEqual(DailySummaryCalendarScenario.PreviewLoadStep, report.FailedStep);
         Assert.IsTrue(report.AtFailure.Image.Visible);
         Assert.AreEqual(0, report.AtFailure.Image.NaturalWidth);
+        StringAssert.Contains(report.Summary("file.json"), "image@settle=not loaded within 300 ms", StringComparison.Ordinal);
         Assert.IsNotEmpty(report.Observation.PreviewRequests);
         Assert.IsTrue(report.Observation.PreviewRequests.All(static request => request.Outcome == "requested"));
         CollectionAssert.AreEqual(new[] { report.PreviewRoute }, report.PendingPreviewRoutesAtFailure.ToArray());
@@ -368,7 +417,7 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         var report = await run.FailAsync(TimeSpan.FromSeconds(20), afterClick, timeout: 1_000);
 
         CollectionAssert.AreEqual(new[] { Category.TestSynchronization }, report.Categories.ToArray());
-        Assert.IsNotNull(report.Observation.ImageVisibleAfterSettleMilliseconds, "the preview appeared after the wait gave up");
+        Assert.IsNotNull(report.Observation.ImageReadyAfterSettleMilliseconds, "the preview appeared after the wait gave up");
         Assert.AreEqual(run.DayPath, report.UrlAfterSettle.Split('?')[0]);
         Assert.IsEmpty(report.Observation.PageErrorSignals);
         if (unrelatedHostSignals)
@@ -609,16 +658,15 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
     private sealed class InducedRun : IAsyncDisposable
     {
         private readonly ConcurrentBag<string> circuitTokens = [];
-        private readonly List<IAsyncDisposable> owned = [];
+        private IBrowserContext? context;
         private IWebSocketRoute? circuitSocket;
         private volatile bool circuitDropped;
 
-        private InducedRun(TestContext testContext) => TestContext = testContext;
+        private InducedRun(string previewPath) => PreviewPath = previewPath;
 
-        internal TestContext TestContext { get; }
         internal IPage Page { get; private set; } = null!;
         internal ILocator Cell { get; private set; } = null!;
-        internal string PreviewPath { get; private set; } = null!;
+        internal string PreviewPath { get; }
         internal string DayPath { get; } = "/archive/day/2026-10-01";
         internal CalendarDayPreviewEvidence Evidence { get; private set; } = null!;
         private string? Antiforgery { get; set; }
@@ -631,7 +679,8 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         {
             Assert.IsNotNull(browser, "the class host and browser were initialized");
             Assert.IsNotNull(host);
-            var run = new InducedRun(testContext) { PreviewPath = previewPath };
+            var run = new InducedRun(previewPath);
+            var started = false;
             try
             {
                 var context = await browser.NewContextAsync(new()
@@ -639,9 +688,9 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
                     BaseURL = host.BaseAddress.ToString(),
                     ViewportSize = new() { Width = 1440, Height = 900 }
                 });
-                run.owned.Add(context);
+                run.context = context;
                 run.Page = await context.NewPageAsync();
-                run.Page.WebSocket += (_, socket) => run.RememberCircuitToken(socket.Url);
+                run.Page.WebSocket += run.OnWebSocket;
                 if (dropCircuit)
                 {
                     await run.RouteCircuitAsync();
@@ -657,12 +706,12 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
                 run.Evidence = CalendarDayPreviewEvidence.Observe(
                     run.Page, testContext, host.BaseAddress, DailySummaryCalendarScenario.SelectedDay, run.PreviewPath,
                     DailySummaryCalendarScenario.RowLabel(1440, 900, complete: false), serverLog, store, budget);
+                started = true;
                 return run;
             }
-            catch
+            finally
             {
-                await run.DisposeAsync();
-                throw;
+                if (!started) await run.DisposeAsync();
             }
         }
 
@@ -707,7 +756,10 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
                     report.Categories.Select(static category => category.ToString()).ToArray(),
                     root.GetProperty("categories").EnumerateArray().Select(static value => value.GetString()).ToArray());
                 Assert.IsTrue(root.GetProperty("navigation").TryGetProperty("routeAtFailure", out _));
-                Assert.IsTrue(root.GetProperty("preview").TryGetProperty("authenticatedReRead", out _));
+                var preview = root.GetProperty("preview");
+                Assert.IsTrue(preview.TryGetProperty("authenticatedReRead", out _));
+                CollectionAssert.AreEqual(report.PendingPreviewRoutesAtFailure.ToArray(),
+                    preview.GetProperty("pendingRoutesAtFailure").EnumerateArray().Select(static value => value.GetString()).ToArray());
                 Assert.IsTrue(root.GetProperty("atFailure").TryGetProperty("markup", out _));
             }
             Assert.AreEqual(CalendarDayPreviewEvidence.EvidenceDirectoryName, Path.GetFileName(Path.GetDirectoryName(report.EvidencePath)));
@@ -753,6 +805,8 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
                 route => circuitDropped ? route.AbortAsync("connectionrefused") : route.ContinueAsync());
         }
 
+        private void OnWebSocket(object? sender, IWebSocket socket) => RememberCircuitToken(socket.Url);
+
         private void RememberCircuitToken(string url)
         {
             if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
@@ -770,10 +824,22 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
 
         public async ValueTask DisposeAsync()
         {
-            Evidence?.Dispose();
-            for (var index = owned.Count - 1; index >= 0; index--)
+            var ownedContext = Interlocked.Exchange(ref context, null);
+            if (ownedContext is null) return;
+            try
             {
-                await owned[index].DisposeAsync();
+                Evidence?.Dispose();
+            }
+            finally
+            {
+                try
+                {
+                    if (Page is not null) Page.WebSocket -= OnWebSocket;
+                }
+                finally
+                {
+                    await ownedContext.DisposeAsync();
+                }
             }
         }
     }
