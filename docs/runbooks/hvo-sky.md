@@ -23,8 +23,10 @@ Upgrade replaces a stale copy and keeps it as `hvo-sky.previous`. Uninstall remo
 installed instance uses that path. Purge also removes the installer's last-owner copies. A file changed outside the
 installer is preserved and reported rather than deleted. The same applies before replacing either the current file
 or `.previous`; an unowned recovery copy is never silently overwritten. Destination folders and ancestors must be
-owned by the runtime user or root and must not be group/world writable. Missing commands are repaired by re-running
-the matching release install, even when the instance is already completed. Program summaries live in the separate
+owned by the runtime user or root and must not be group/world writable. For a completed Silo install, a matching
+install rerun performs read-only verification of the recorded runtime. If `hvo-sky` is missing, use the download and
+verification steps below with the asset for the client machine's architecture from the instance's release.
+Program summaries live in the separate
 `install-programs.json` sidecar beside `install.json`, keeping older strict install-record readers compatible. Older
 installers do not manage those command files or that sidecar.
 
