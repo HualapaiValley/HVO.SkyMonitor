@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Numerics;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Imaging;
 
@@ -7,6 +6,7 @@ namespace HVO.SkyMonitor.Imaging.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Linear16GainNormalizedMean")]
 public sealed class Linear16GainNormalizedMeanTests
 {
     private const long OneElectron = ElectronsPerAduFixedPoint.Scale;
@@ -264,12 +264,137 @@ public sealed class Linear16GainNormalizedMeanTests
             Assert.AreEqual(baseline.NoCoverageCount, repeated.NoCoverageCount);
         }
 
-        var (codes, counts) = ExactOracle(inputs, width * height, reference);
-        CollectionAssert.AreEqual(codes, Codes(baseline));
-        CollectionAssert.AreEqual(counts, baseline.ValidCounts.ToArray());
-        CollectionAssert.AreEqual(counts.Select(count => (byte)(count == 0 ? 1 : 0)).ToArray(), baseline.NoCoverageMask.ToArray());
+        AssertEquivalent(ExactOracle(width, height, CameraPixelFormat.Mono16, inputs, reference, 1), baseline);
         Assert.IsGreaterThanOrEqualTo(1, baseline.NoCoverageCount);
         Assert.IsGreaterThanOrEqualTo(1, baseline.ClippedLowCount);
+    }
+
+    [TestMethod]
+    [DataRow(371_299L, 1, 16)]
+    [DataRow(371_299L, 5, 1)]
+    [DataRow(371_299L, 5, 256)]
+    [DataRow(87_432_294_501L, 1, 1)]
+    [DataRow(87_432_294_501L, 5, 16)]
+    [DataRow(MaximumCoefficient / 8, 5, 256)]
+    public void Compute_MatchesOracleAcrossInputCountsScalesAndWorkingSizes(long gainUnit, int inputCount, int outputScale)
+    {
+        const int width = 18;
+        const int height = 7;
+        const CameraPixelFormat format = CameraPixelFormat.BayerRggb16;
+        var inputs = RandomFixture(width * height).Take(inputCount)
+            .Select((input, index) => input with { ElectronsPerAduScaled = gainUnit * (index + 1) + index })
+            .ToArray();
+        var reference = 3 * gainUnit;
+        var expected = ExactOracle(width, height, format, inputs, reference, outputScale);
+
+        foreach (var block in new[] { 1, width - 1, width, width + 1, 53, width * height })
+        {
+            var actual = Linear16GainNormalizedMean.Compute(width, height, format, inputs, reference, outputScale, block);
+            AssertEquivalent(expected, actual);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(70_369_817L)]
+    [DataRow(70_369_818L)]
+    [DataRow(70_369_817_935_872L)]
+    [DataRow(70_369_817_935_873L)]
+    public void Compute_MatchesOracleAtBothPerInputProductBoundaries(long coefficient)
+    {
+        // The negative extreme has magnitude 131070. With flat 1 it exposes a relaxed scaled-product or
+        // unscaled-product guard, which would wrap the product to positive before rounding.
+        var input = Input(
+            coefficient,
+            [0, 65534, 123, 124, 125],
+            [65535, 0, 64, 64, 64],
+            dark: [65535, -65535, 0, 0, 0],
+            flat: [1, Unity - 1, Unity, Unity, MaximumFlat]);
+        GainNormalizedMeanInput[] inputs = [input];
+        var expected = ExactOracle(5, 1, CameraPixelFormat.Mono16, inputs, coefficient, 1);
+
+        AssertEquivalent(expected, Mono(coefficient, input));
+        AssertEquivalent(expected, Mono(coefficient, input with { DefectMask = new byte[5] }));
+    }
+
+    [TestMethod]
+    [DataRow(1, 70_369_817L)]
+    [DataRow(1, 70_369_818L)]
+    [DataRow(16, 4_398_113L)]
+    [DataRow(16, 4_398_114L)]
+    public void Compute_MatchesOracleAtSumAndScaledSumBoundaries(int outputScale, long totalCoefficient)
+    {
+        // Each input's product fits long. The sum of their negative extremes at flat 1 crosses the
+        // long bound by itself at scale 1, or only after scaling at scale 16.
+        var first = Input(totalCoefficient - 1, [0, 100], [65535, 64], dark: [65535, 0], flat: [1, Unity]);
+        GainNormalizedMeanInput[] inputs = [first, first with { ElectronsPerAduScaled = 1 }];
+        var expected = ExactOracle(2, 1, CameraPixelFormat.Mono16, inputs, totalCoefficient, outputScale);
+
+        AssertEquivalent(expected, Scaled(totalCoefficient, outputScale, inputs));
+    }
+
+    [TestMethod]
+    [DataRow(576_460_752_303_423_487L, 8)]
+    [DataRow(576_460_752_303_423_488L, 8)]
+    [DataRow(576_460_752_303_423_489L, 8)]
+    [DataRow(MaximumCoefficient, 10)]
+    public void Compute_MatchesOracleAtFinalDenominatorAndRemainderBounds(long reference, int inputCount)
+    {
+        // These contributions sum to ±2^62 and ±(2^62 - 1). Just beyond a denominator of 2^62,
+        // doubling a remainder of magnitude 2^62 would overflow long, even though the products fit.
+        var inputs = new List<GainNormalizedMeanInput>
+        {
+            Input(46_116_860, [0, 50000, 0, 50000], [50000, 0, 50000, 0],
+                dark: [50000, -50000, 50000, -50000], flat: [1, 1, 1, 1]),
+            Input(184, [0, 100, 0, 100], [100, 0, 100, 0], flat: [1, 1, 1, 1]),
+            Input(2738, [0, 10000, 0, 10000], [10000, 0, 10000, 0]),
+            Input(7904, [0, 1, 0, 1], [1, 0, 1, 0]),
+            Input(1, [0, 0, 1, 0], [0, 0, 0, 1]),
+        };
+        inputs.AddRange(Enumerable.Repeat(Input(1, [0, 0, 0, 0], [0, 0, 0, 0]), inputCount - inputs.Count));
+        var expected = ExactOracle(4, 1, CameraPixelFormat.Mono16, inputs, reference, 1);
+
+        AssertEquivalent(expected, Linear16GainNormalizedMean.Compute(4, 1, CameraPixelFormat.Mono16, inputs, reference, 1));
+    }
+
+    [TestMethod]
+    [DataRow(80_000_001L, 1)]
+    [DataRow(80_000_003L, 1)]
+    [DataRow(80_000_001L, -1)]
+    [DataRow(80_000_003L, -1)]
+    [DataRow(80_000_000_000_001L, 1)]
+    [DataRow(80_000_000_000_003L, 1)]
+    [DataRow(80_000_000_000_001L, -1)]
+    [DataRow(80_000_000_000_003L, -1)]
+    public void Compute_RoundsSplitAndWideSampleTiesForBothSignsAndQuotientParities(long coefficient, int signal)
+    {
+        // A half-integer electron sample is translated into a representable odd output code. A one-unit
+        // rounding error in either direction then makes the final mean round to an adjacent even code.
+        var even = ((coefficient + 1) / 4) * 2 * signal;
+        var offset = 2002 - even;
+        var first = Input(coefficient, [(ushort)(100 + signal)], [100], flat: [2 * Unity]);
+        var second = Input(Math.Abs(offset), [(ushort)(100 + Math.Sign(offset))], [100]);
+
+        var result = Mono(1, first, second);
+
+        CollectionAssert.AreEqual(new ushort[] { 1001 }, Codes(result));
+    }
+
+    [TestMethod]
+    public void Compute_RoundsNarrowMeansAtBothSignsAndClippingEndpoints()
+    {
+        var first = Input(
+            1, [0, 1, 2, 3, 0, 0, 0, 0, 65534, 65534], [0, 0, 0, 0, 0, 1, 2, 3, 0, 0],
+            dark: [0, 0, 0, 0, 0, 0, 0, 0, 0, -1]);
+        var second = Input(
+            1, [1, 2, 3, 4, 0, 0, 0, 0, 65534, 65534], [0, 0, 0, 0, 1, 2, 3, 4, 0, 0],
+            dark: [0, 0, 0, 0, 0, 0, 0, 0, -1, -2]);
+
+        var result = Mono(1, first, second);
+
+        CollectionAssert.AreEqual(new ushort[] { 0, 2, 2, 4, 0, 0, 0, 0, 65534, 65535 }, Codes(result));
+        Assert.AreEqual(3, result.ClippedLowCount);
+        Assert.AreEqual(1, result.ClippedHighCount);
+        Assert.AreEqual(0, result.NoCoverageCount);
     }
 
     [TestMethod]
@@ -391,7 +516,10 @@ public sealed class Linear16GainNormalizedMeanTests
     }
 
     [TestMethod]
-    public void Compute_ObservesCancellationBetweenTheInputsOfOneBlock()
+    [DataRow(1L)]
+    [DataRow(OneElectron)]
+    [DataRow(MaximumCoefficient)]
+    public void Compute_ObservesCancellationBetweenTheInputsOfOneBlock(long coefficient)
     {
         // One block covers the whole frame, so only a check between inputs can stop before the second input.
         using var cancellation = new CancellationTokenSource();
@@ -402,8 +530,8 @@ public sealed class Linear16GainNormalizedMeanTests
             cancellation.Cancel();
         });
         using var secondLight = new ObservedMemory([100, 100], () => touched.Add(1));
-        var first = Input(OneElectron, [100, 100], [0, 0]) with { Light = firstLight.AsMemory() };
-        var second = Input(OneElectron, [100, 100], [0, 0]) with { Light = secondLight.AsMemory() };
+        var first = Input(coefficient, [100, 100], [0, 0]) with { Light = firstLight.AsMemory() };
+        var second = Input(coefficient, [100, 100], [0, 0]) with { Light = secondLight.AsMemory() };
 
         Assert.ThrowsExactly<OperationCanceledException>(() => Linear16GainNormalizedMean.Compute(
             2,
@@ -414,6 +542,43 @@ public sealed class Linear16GainNormalizedMeanTests
             1,
             cancellationToken: cancellation.Token));
         Assert.AreEqual("0", string.Join(",", touched));
+    }
+
+    [TestMethod]
+    [DataRow(1L)]
+    [DataRow(OneElectron)]
+    [DataRow(MaximumCoefficient)]
+    public void Compute_ObservesCancellationBeforeTheNextBlock(long coefficient)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var spanAccesses = 0;
+        using var light = new ObservedMemory([100, 101, 102, 103], () =>
+        {
+            spanAccesses++;
+            cancellation.Cancel();
+        });
+        var input = Input(coefficient, [100, 101, 102, 103], [0, 0, 0, 0]) with { Light = light.AsMemory() };
+
+        var error = Assert.ThrowsExactly<OperationCanceledException>(() => Linear16GainNormalizedMean.Compute(
+            2, 2, CameraPixelFormat.Mono16, [input], coefficient, 1, workingPhotosites: 2, cancellationToken: cancellation.Token));
+
+        Assert.AreEqual(cancellation.Token, error.CancellationToken);
+        Assert.AreEqual(1, spanAccesses);
+    }
+
+    [TestMethod]
+    [DataRow(1L, 65536)]
+    [DataRow(1L, -65536)]
+    [DataRow(OneElectron, 65536)]
+    [DataRow(OneElectron, -65536)]
+    [DataRow(MaximumCoefficient, 65536)]
+    [DataRow(MaximumCoefficient, -65536)]
+    public void Compute_RejectsInvalidDarkBeforeCheckingExclusions(long coefficient, int invalidDark)
+    {
+        var input = Input(coefficient, [ushort.MaxValue], [0], dark: [invalidDark], flat: [0]);
+
+        Assert.ThrowsExactly<InvalidDataException>(() => Mono(coefficient, input));
+        Assert.ThrowsExactly<InvalidDataException>(() => Mono(coefficient, input with { DefectMask = new byte[] { 1 } }));
     }
 
     [TestMethod]
@@ -545,6 +710,7 @@ public sealed class Linear16GainNormalizedMeanTests
                     0 => 0,
                     1 => -Unity,
                     2 => MaximumFlat + 1,
+                    3 => Unity,
                     _ => random.Next(Unity / 2, Unity * 3 / 2),
                 };
                 if (defects is not null && random.Next(0, 30) == 0)
@@ -562,16 +728,24 @@ public sealed class Linear16GainNormalizedMeanTests
         return inputs;
     }
 
-    private static (ushort[] Codes, ushort[] Counts) ExactOracle(
+    private static GainNormalizedMeanResult ExactOracle(
+        int width,
+        int height,
+        CameraPixelFormat pixelFormat,
         IReadOnlyList<GainNormalizedMeanInput> inputs,
-        int photosites,
-        long reference)
+        long reference,
+        int outputScale)
     {
-        var codes = new ushort[photosites];
+        var photosites = width * height;
+        var pixels = new byte[photosites * 2];
         var counts = new ushort[photosites];
+        var noCoverage = new byte[photosites];
+        var noCoverageCount = 0;
+        var clippedLowCount = 0;
+        var clippedHighCount = 0;
         for (var photosite = 0; photosite < photosites; photosite++)
         {
-            var sum = BigInteger.Zero;
+            var sum = Int128.Zero;
             var count = 0;
             foreach (var input in inputs)
             {
@@ -583,30 +757,51 @@ public sealed class Linear16GainNormalizedMeanTests
                     continue;
                 }
                 var signal = light - input.Bias.Span[photosite] - input.Dark.Span[photosite];
-                sum += RoundHalfToEven(new BigInteger(input.ElectronsPerAduScaled) * signal * Unity, flat);
+                sum += RoundHalfToEven((Int128)input.ElectronsPerAduScaled * signal * Unity, flat);
                 count++;
             }
             counts[photosite] = (ushort)count;
-            if (count > 0)
+            if (count == 0)
             {
-                codes[photosite] = (ushort)BigInteger.Clamp(
-                    RoundHalfToEven(sum, new BigInteger(reference) * count),
-                    0,
-                    ushort.MaxValue);
+                noCoverage[photosite] = 1;
+                noCoverageCount++;
+                continue;
             }
+
+            var code = RoundHalfToEven(sum * outputScale, (Int128)reference * count);
+            if (code < 0) clippedLowCount++;
+            if (code > ushort.MaxValue) clippedHighCount++;
+            BinaryPrimitives.WriteUInt16LittleEndian(pixels.AsSpan(photosite * 2), (ushort)Int128.Clamp(code, 0, ushort.MaxValue));
         }
-        return (codes, counts);
+        return new(
+            width, height, width * 2, pixelFormat, pixels, counts, noCoverage, inputs.Count,
+            noCoverageCount, clippedLowCount, clippedHighCount, outputScale, "linear16-gain-normalized-mean-v2");
     }
 
-    private static BigInteger RoundHalfToEven(BigInteger numerator, BigInteger denominator)
+    private static Int128 RoundHalfToEven(Int128 numerator, Int128 denominator)
     {
-        var quotient = BigInteger.DivRem(numerator, denominator, out var remainder);
-        var twiceRemainder = BigInteger.Abs(remainder) * 2;
-        if (twiceRemainder > denominator || twiceRemainder == denominator && !quotient.IsEven)
+        var quotient = numerator / denominator;
+        var remainderMagnitude = Int128.Abs(numerator % denominator);
+        var distanceToNext = denominator - remainderMagnitude;
+        if (remainderMagnitude > distanceToNext ||
+            remainderMagnitude == distanceToNext && !Int128.IsEvenInteger(quotient))
         {
-            quotient += remainder.Sign;
+            quotient += Int128.Sign(numerator);
         }
         return quotient;
+    }
+
+    private static void AssertEquivalent(GainNormalizedMeanResult expected, GainNormalizedMeanResult actual)
+    {
+        CollectionAssert.AreEqual(expected.PixelData.ToArray(), actual.PixelData.ToArray());
+        CollectionAssert.AreEqual(expected.ValidCounts.ToArray(), actual.ValidCounts.ToArray());
+        CollectionAssert.AreEqual(expected.NoCoverageMask.ToArray(), actual.NoCoverageMask.ToArray());
+        Assert.AreEqual(expected with
+        {
+            PixelData = actual.PixelData,
+            ValidCounts = actual.ValidCounts,
+            NoCoverageMask = actual.NoCoverageMask,
+        }, actual);
     }
 
     /// <summary>Memory whose span access runs a callback, so a test can act between two inputs of one block.</summary>
