@@ -28,6 +28,14 @@ or later and .NET SDK 10.0.402. Put `dotnet` on `PATH` or set
 `DOTNET_INSTALL_DIR` to its installation directory. The expanded SDK directory
 must match the reviewed digest.
 
+For eligible documentation changes against a base with a restore certificate,
+the regular classifier reports `docs_fast_path=false` with reason
+`reviewed restore import proof required`. Build and Unit invokes the trusted
+classifier in `docs-fast-only` mode. When both endpoints return
+`docs_fast_path=verify-restore`, Build and Unit runs the proof. It sets
+`runFull=false` on this path when replay exits 0 and emits exactly
+`restore_imports_verified=true`.
+
 The proof runs one replay on a private snapshot of the committed base using
 the pinned SDK and the runner's normal NuGet sources and package cache. It
 compares the generated files, package sources and content with the reviewed
@@ -66,12 +74,12 @@ SHA that already passed the Development v1 merge-group workflow (Refs #2066).
 
 ## Refresh and review
 
-The certificate becomes trusted only after HIGH-tier review and merge into
-`development/v1`. A certificate updated in a PR cannot approve that same PR's
-workload exemption. Any PR that changes the pinned SDK, restored project set,
-audited build inputs, NuGet packages, or generated imports must refresh
-`scripts/ci:docs-inventory` and `scripts/ci:restore-import-certificate.json`
-together before merge.
+Eligible docs-only edits reuse the reviewed base inventory and certificate.
+When the pinned SDK, restored project set, audited build inputs, resolved NuGet
+packages, or generated imports change, regenerate `scripts/ci:docs-inventory`
+and `scripts/ci:restore-import-certificate.json` together and commit the
+resulting changes. The refreshed certificate becomes trusted after HIGH-tier
+review and merge into `development/v1`.
 
 Any change to an audited build input, `global.json` SDK pin, or restored project
 set makes the certificate stale (project files, props and targets, package pins,
@@ -128,8 +136,7 @@ Run `./scripts/ci:classify --check-docs-inventory HEAD`,
 `scripts/test:ci-docs-restore-import` under the SDK and lock above for the
 offline positive and negative proof. If a committed certificate cannot be
 reproduced against the pinned SDK and NuGet sources, full-mode `CI / Quality`
-fails `--verify-docs-restore HEAD` on the checked-out commit (a PR carrying a
-refreshed certificate passes `CI / Quality` before merge), while
+fails `--verify-docs-restore HEAD` on the checked-out commit, while
 `Development v1 / Build and Unit` checks `--verify-docs-restore "$base"` on the
 trusted base branch—failing closed to full validation and recording the reason
 in its classification artifact until the refreshed certificate is reviewed and
