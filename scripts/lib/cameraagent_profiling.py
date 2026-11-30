@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import math
@@ -218,8 +219,9 @@ def read_limited(path, limit=MAX_KERNEL_FILE, optional=False):
     try:
         with path.open("rb") as source:
             data = source.read(limit + 1)
-    except (FileNotFoundError, PermissionError):
-        if optional:
+    except OSError as error:
+        if optional and (isinstance(error, (FileNotFoundError, PermissionError)) or
+                         error.errno in (errno.EOPNOTSUPP, errno.ENODATA, errno.ENOSYS)):
             return b""
         raise
     if len(data) > limit:
@@ -384,6 +386,7 @@ def runtime_samples(raw):
     if not isinstance(events, list):
         raise ProfileError("unexpected counter export format")
     samples = []
+    value_limit = 2**64
     for event in events:
         if not isinstance(event, dict) or event.get("provider") != "System.Runtime":
             continue
@@ -397,7 +400,8 @@ def runtime_samples(raw):
         expected_suffix = f"({unit} / {COUNTER_INTERVAL} sec)" if kind == "Rate" else f"({unit})"
         if display != name and suffix != expected_suffix:
             continue
-        if type(value) not in (int, float) or not 0 <= value <= 2**64 or not math.isfinite(value):
+        minimum = -value_limit if kind == "Rate" else 0
+        if type(value) not in (int, float) or not minimum <= value <= value_limit or not math.isfinite(value):
             continue
         utc = runtime_time(event.get("timestamp"))
         tags = event.get("tags", "")
@@ -443,7 +447,7 @@ def collect_runtime(target, args, staging):
         )
         verify_target(target)
         check_export(raw, limit)
-        return {"samples": runtime_samples(read_limited(raw, limit))}
+        return {"refresh_interval_seconds": COUNTER_INTERVAL, "samples": runtime_samples(read_limited(raw, limit))}
 
 
 def private_parent(path):

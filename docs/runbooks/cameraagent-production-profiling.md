@@ -101,7 +101,7 @@ profiler sessions out of the application deployment.
 | SQLite locks or WAL pressure | Compare `sqlite_write` and `sqlite_checkpoint` latency, busy/locked outcomes, incomplete checkpoints, ingress age and selected lock waits. | Use `linux` for I/O pressure to distinguish slow storage from contention. If storage is quiet and waits recur, use a short threading/contention trace. Diagnose with timings and outcomes, with SQL text, parameters and database files excluded. |
 | Silo fsync or filesystem latency | Compare publication/readiness latency with ingress atomic writes, write throughput, oldest pending age and I/O PSI. | Use `linux` for PID I/O and cgroup stall deltas, then correlate with device latency from `iostat`. For syscall attribution use the separately approved Tier 4 summary. |
 | Sustained working set or cgroup memory growth | Compare RSS, cgroup usage/OOM events, allocation rate, GC pause and post-collection heap/LOH/POH. | Pair two `linux` snapshots with a separate `counters` window. If managed allocation spikes, use a short GC trace. If the post-collection managed heap keeps growing, evaluate an isolated GC dump. |
-| ThreadPool starvation or lock pressure | Compare pool queue/workers, monitor contention, selected application waits, CPU saturation and cgroup throttling. | Use `counters` for queue and contention rates and `linux` for CPU pressure in separate windows. Confirm repeated wait stacks with the Tier 3 procedure if the cause remains unclear. |
+| ThreadPool starvation or lock pressure | Compare queue depth and worker count from the protected scrape with monitor contention, selected application waits, CPU saturation and cgroup throttling. | Use `counters` to spot queue growth or drain bursts and monitor contention. Use `linux` for CPU pressure in a separate window. Confirm repeated wait stacks with the Tier 3 procedure if the cause remains unclear. |
 
 ### Tier 2. Bounded helper
 
@@ -142,10 +142,15 @@ PID, contacting Docker, attaching a tool or writing a bundle.
   namespaces as the process, with the same diagnostic socket directory
   (`TMPDIR` if configured). In Docker, plan that access separately and
   use `--pid` from the approved diagnostic context. The tool polls a fixed
-  `System.Runtime` instrument list every two seconds. Compare CPU time,
-  working set, total allocation, collections, last-collection heap by
-  generation, GC pauses, ThreadPool size/queue and monitor contention with
-  the workload. Use the protected scrape for exception rates.
+  `System.Runtime` instrument list every two seconds and records that window
+  as `refresh_interval_seconds` in `runtime.json`. Compare CPU time, working
+  set, allocation, GC collections and pauses, last-collection heap by
+  generation, and monitor contention with the workload.
+  `dotnet.thread_pool.thread.count` and `dotnet.thread_pool.queue.length`
+  are signed `Rate` deltas per two-second interval. Positive values show
+  growth. Negative values show a shrinking pool or a draining queue. Use
+  the protected `/metrics` scrape for instantaneous ThreadPool worker count
+  and queue depth, and for exception rates.
 - Set `--duration` to 5–60 seconds (default 30) and `--max-bytes` to
   16,384–1,048,576 bytes including the manifest (default 1 MiB). The helper
   allows up to ten extra seconds for target checks, collector setup and
@@ -175,15 +180,16 @@ PID, contacting Docker, attaching a tool or writing a bundle.
 
 ### Tier 2. Additional Linux triage
 
-Run up to 60 seconds in the private diagnostic shell. Compare the target's
-CPU and context switches with device and network activity. Keep raw terminal
-output out of the helper bundle.
+Sample for up to 60 seconds in the private diagnostic shell. The 65-second
+timeouts give `pidstat` and `sar` time to print their final samples and
+`Average:` lines. Compare the target's CPU and context switches with device
+and network activity. Keep raw terminal output out of the helper bundle.
 
 ```bash
-timeout --kill-after=2s 60s pidstat -u -r -d -w -t -p "$pid" 2 30
+timeout --kill-after=2s 65s pidstat -u -r -d -w -t -p "$pid" 2 30
 timeout --kill-after=2s 60s iostat -xz 2 30
 timeout --kill-after=2s 60s vmstat 2 30
-timeout --kill-after=2s 60s sar -n DEV,TCP,ETCP 2 30
+timeout --kill-after=2s 65s sar -n DEV,TCP,ETCP 2 30
 ```
 
 Check `/proc/$pid/io` before and after the interval. On cgroup v2, inspect

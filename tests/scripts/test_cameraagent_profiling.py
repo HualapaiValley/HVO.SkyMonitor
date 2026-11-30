@@ -1,6 +1,7 @@
 """Exercise the profiling contract with fixtures and no live CameraAgent."""
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -26,9 +27,9 @@ def event(**overrides):
     return {
         "timestamp": "2026-07-31T12:05:01.1234567+02:00",
         "provider": "System.Runtime",
-        "name": "dotnet.thread_pool.queue.length",
-        "counterType": "Metric",
-        "value": 17,
+        "name": "dotnet.thread_pool.queue.length ({work_item} / 2 sec)",
+        "counterType": "Rate",
+        "value": -192,
         "tags": "",
         "meterTags": "",
         "instrumentTags": "",
@@ -94,33 +95,42 @@ class ArgumentTests(unittest.TestCase):
 
 class SanitizationTests(unittest.TestCase):
     def test_runtime_keeps_only_allowlisted_numeric_events_and_fixed_dimensions(self):
-        sample = event()
-        cpu_sample = event(name="dotnet.process.cpu.time (s / 2 sec)", counterType="Rate", tags="cpu.mode=user")
-        tagged_heap = event(name="dotnet.gc.last_collection.heap.size (By)", tags="gc.heap.generation=loh")
+        worker_delta = event(name="dotnet.thread_pool.thread.count ({thread} / 2 sec)", value=-8)
+        cpu_sample = event(name="dotnet.process.cpu.time (s / 2 sec)", value=0.029164, tags="cpu.mode=user")
+        tagged_heap = event(name="dotnet.gc.last_collection.heap.size (By)", counterType="Metric",
+                            value=100024, tags="gc.heap.generation=loh")
         raw = json.dumps({
             "TargetProcess": "Authorization: Bearer synthetic-token",
             "StartTime": "Cookie: synthetic-session",
             "Events": [
-                sample, cpu_sample, tagged_heap,
+                event(value=192), event(), worker_delta, cpu_sample, tagged_heap,
                 event(name="dotnet.exceptions", tags="error.type=some-private-type"),
                 event(tags="Cookie=synthetic-session"),
                 event(instrumentTags="api-key=synthetic-token"),
                 event(meterTags="private-path=fixture/secret"),
                 event(provider="Application.With.Private.Labels"),
                 event(name="dotnet.process.cpu.time", tags="cpu.mode=user,token=synthetic-token"),
-                event(name="dotnet.gc.last_collection.heap.size", tags="gc.heap.generation=private"),
+                {**tagged_heap, "tags": "gc.heap.generation=private"},
                 event(name="dotnet.thread_pool.queue.length (cookie=synthetic-session)"),
+                event(name="dotnet.thread_pool.queue.length ({work_item} / 1 sec)"),
                 event(value="9000"), event(value=True), event(value=float("inf")),
+                event(value=-float("inf")), event(value=float("nan")),
+                event(name="dotnet.process.memory.working_set (By)", counterType="Metric", value=-1),
                 event(timestamp="synthetic-private-timestamp"), event(counterType="private"),
-                event(value=10**100),
+                event(value=10**400), event(value=-(10**400)),
             ],
         }).encode()
         self.assertEqual([
-            {"utc": "2026-07-31T10:05:01.123456Z", "name": sample["name"], "type": "Metric", "value": 17},
+            {"utc": "2026-07-31T10:05:01.123456Z", "name": "dotnet.thread_pool.queue.length",
+             "type": "Rate", "value": 192},
+            {"utc": "2026-07-31T10:05:01.123456Z", "name": "dotnet.thread_pool.queue.length",
+             "type": "Rate", "value": -192},
+            {"utc": "2026-07-31T10:05:01.123456Z", "name": "dotnet.thread_pool.thread.count",
+             "type": "Rate", "value": -8},
             {"utc": "2026-07-31T10:05:01.123456Z", "name": "dotnet.process.cpu.time", "type": "Rate",
-             "value": 17, "series": "user"},
+             "value": 0.029164, "series": "user"},
             {"utc": "2026-07-31T10:05:01.123456Z", "name": "dotnet.gc.last_collection.heap.size", "type": "Metric",
-             "value": 17, "series": "loh"},
+             "value": 100024, "series": "loh"},
         ], profiling.runtime_samples(raw))
 
     def test_invalid_counter_export_cannot_make_a_successful_bundle(self):
@@ -205,6 +215,19 @@ class TargetAndBundleTests(unittest.TestCase):
         self.assertEqual({"some": 85}, snapshot["cgroup_v2"]["io.pressure"])
         for secret in (b"credential", b"fixture.service", b"Secret", b"private", b"cookie"):
             self.assertNotIn(secret, manifest_bytes + artifact)
+
+    def test_optional_kernel_reads_omit_unavailable_data(self):
+        path = self.cgroup / "io.pressure"
+        for code in (errno.ENOENT, errno.EACCES, errno.EOPNOTSUPP, errno.ENODATA, errno.ENOSYS):
+            with self.subTest(code=code), patch.object(Path, "open", side_effect=OSError(code, "unavailable")):
+                self.assertEqual(b"", profiling.read_limited(path, optional=True))
+                with self.assertRaises(OSError) as raised:
+                    profiling.read_limited(path)
+                self.assertEqual(code, raised.exception.errno)
+        with patch.object(Path, "open", side_effect=OSError(errno.EIO, "read failed")):
+            with self.assertRaises(OSError) as raised:
+                profiling.read_limited(path, optional=True)
+        self.assertEqual(errno.EIO, raised.exception.errno)
 
     def test_wrong_or_reused_pid_leaves_no_bundle(self):
         self.write_stat()
@@ -296,7 +319,8 @@ class TargetAndBundleTests(unittest.TestCase):
     def test_counters_publish_allowlisted_data_and_discard_private_export(self):
         args = self.collection_args("--mode", "counters")
 
-        def collect(*_args, watch_file):
+        def collect(command, *_args, watch_file):
+            self.assertEqual("2", command[command.index("--refresh-interval") + 1])
             watch_file.write_text(json.dumps({
                 "TargetProcess": "private-process-value",
                 "Events": [event(), event(tags="Cookie=private-session")],
@@ -309,7 +333,10 @@ class TargetAndBundleTests(unittest.TestCase):
         self.assertEqual([bundle], list(self.output.iterdir()))
         self.assertEqual({"runtime.json", "profile-manifest.json"}, {path.name for path in bundle.iterdir()})
         payload = (bundle / "runtime.json").read_bytes()
-        self.assertEqual(1, len(json.loads(payload)["samples"]))
+        data = json.loads(payload)
+        self.assertEqual(2, data["refresh_interval_seconds"])
+        self.assertEqual(1, len(data["samples"]))
+        self.assertEqual(-192, data["samples"][0]["value"])
         self.assertEqual(hashlib.sha256(payload).hexdigest(), manifest["artifact"]["sha256"])
         self.assertNotIn(b"private", payload)
 
