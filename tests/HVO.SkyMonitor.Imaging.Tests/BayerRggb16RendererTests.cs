@@ -1,6 +1,8 @@
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace HVO.SkyMonitor.Imaging.Tests;
@@ -226,32 +228,81 @@ public sealed class BayerRggb16RendererTests
     }
 
     [TestMethod]
-    [DataRow(3096, 2080, 103_034_880L)]
-    [DataRow(3552, 3552, 201_867_264L)]
-    public async Task Render_EliminatesTwoFullRatePlanePayloads(int width, int height, long expectedSavings)
+    public async Task RenderCore_OverwritesAndReturnsTheSameRatePlaneForEachChannel()
     {
-        // A small aperture keeps this allocation check cheap at the actual W2/W6 buffer sizes.
-        var smallScene = await SceneTestFactory.CreateEmptyAsync(8, 8, 1).ConfigureAwait(false);
-        var scene = await SceneTestFactory.CreateEmptyAsync(width, height, 1).ConfigureAwait(false);
-        var smallLayout = new ImageLayout(8, 8, CameraPixelFormat.BayerRggb16, 16);
-        var layout = new ImageLayout(width, height, CameraPixelFormat.BayerRggb16, 2 * width);
-        var options = new BayerRggb16RenderOptions();
+        var scene = await SceneTestFactory.CreateCenteredAsync(7, 5, radius: 2).ConfigureAwait(false);
+        var layout = new ImageLayout(7, 5, CameraPixelFormat.BayerRggb16, 17);
+        var options = new BayerRggb16RenderOptions { Seed = 37, ShotNoiseEnabled = true };
+        var scratch = new double[layout.Width * layout.Height];
+        Array.Fill(scratch, double.NaN);
 
-        RenderAllocatedBytes(smallScene, smallLayout, options);
-        var fixedBytes = RenderAllocatedBytes(smallScene, smallLayout, options) -
-            smallLayout.RequiredByteLength - (long)smallLayout.Width * smallLayout.Height * sizeof(double);
-        var frameBytes = RenderAllocatedBytes(scene, layout, options) - fixedBytes;
-        var threePlanePayload = layout.RequiredByteLength + 3L * width * height * sizeof(double);
-        Assert.AreEqual(expectedSavings, threePlanePayload - frameBytes);
+        for (var channel = 0; channel < 3; channel++)
+        {
+            var channelOptions = options with { Seed = options.Seed + channel };
+            var clean = RenderRates(scene, layout, channelOptions, channel);
+            var reused = RenderRates(scene, layout, channelOptions, channel, scratch);
+
+            Assert.AreSame(scratch, reused, $"Channel {channel} replaced the scratch rate plane.");
+            Assert.IsTrue(MemoryMarshal.AsBytes(clean.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(reused.AsSpan())),
+                $"Channel {channel} produced different bytes in the reused rate plane.");
+        }
     }
 
-    private static long RenderAllocatedBytes(VisibleScene scene, ImageLayout layout, BayerRggb16RenderOptions options)
+    [TestMethod]
+    public async Task RenderCore_RejectsShortRatePlaneWithoutWritingToIt()
     {
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var result = BayerRggb16Renderer.Render(scene, layout, options);
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        GC.KeepAlive(result);
-        return allocated;
+        var scene = await SceneTestFactory.CreateEmptyAsync(3, 1, 2).ConfigureAwait(false);
+        var layout = new ImageLayout(3, 1, CameraPixelFormat.BayerRggb16, 7);
+        var options = new BayerRggb16RenderOptions();
+        double[] rates = [17, 23];
+
+        var error = Assert.ThrowsExactly<ArgumentException>(() => RenderRates(scene, layout, options, 0, rates));
+
+        Assert.AreEqual(nameof(rates), error.ParamName);
+        CollectionAssert.AreEqual(new double[] { 17, 23 }, rates);
+    }
+
+    [TestMethod]
+    [DataRow(true, "Stellar admission")]
+    [DataRow(false, "Deep-sky render plan")]
+    public async Task Render_RejectsMismatchedPlanBeforeOutputAllocation(bool stellar, string errorMessage)
+    {
+        var scene = await SceneTestFactory.CreateNarrowEmptyAsync(3, 1, 100).ConfigureAwait(false);
+        var layout = new ImageLayout(3, 1, CameraPixelFormat.BayerRggb16, 7);
+        var options = new BayerRggb16RenderOptions { BackgroundElectronsPerSecond = 12, Seed = 37 };
+        if (stellar)
+        {
+            var geometry = await new StellarExposureGeometryBuilder(new InMemoryCelestialCatalog([])).BuildAsync(
+                scene.Request, scene.Request.Utc.AddSeconds(-.5), TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            options = options with { StellarExposure = StellarExposureRenderPlan.Prepare(geometry, options) };
+        }
+        else
+        {
+            options = options with { DeepSkySources = DeepSkyRenderPlan.Prepare(scene.Request, null, [], null, options) };
+        }
+
+        var expected = BayerRggb16Renderer.Render(scene, layout, options);
+        // This stride is valid for a one-row layout, but the runtime cannot allocate an array of this length.
+        var oversizedLayout = layout with { StrideBytes = Array.MaxLength + 1 };
+        var error = Assert.ThrowsExactly<ArgumentException>(() =>
+            BayerRggb16Renderer.Render(scene, oversizedLayout, options with { ExposureSeconds = 2 }));
+
+        Assert.AreEqual(nameof(options), error.ParamName);
+        StringAssert.Contains(error.Message, errorMessage, StringComparison.Ordinal);
+        var repeated = BayerRggb16Renderer.Render(scene, layout, options);
+        CollectionAssert.AreEqual(expected.Pixels.ToArray(), repeated.Pixels.ToArray());
+        Assert.AreEqual(expected.Statistics, repeated.Statistics);
+    }
+
+    private static double[] RenderRates(VisibleScene scene, ImageLayout layout, BayerRggb16RenderOptions options,
+        int channel, double[]? scratch = null)
+    {
+        var renderCore = typeof(Mono16SceneRenderer).GetMethod("RenderCore", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.IsNotNull(renderCore);
+        Func<ProjectedCelestialObject, double> objectScale = static _ => 1d;
+        return (double[])renderCore.Invoke(null, BindingFlags.DoNotWrapExceptions, binder: null,
+            [scene, layout, options, objectScale, null, 0L, null, null, channel, 1d, null, scratch, CancellationToken.None],
+            culture: null)!;
     }
 
     [TestMethod]
@@ -276,5 +327,49 @@ public sealed class BayerRggb16RendererTests
             if (++_enumerations == 4) cancellation.Cancel();
             return GetEnumerator();
         }
+    }
+}
+
+[TestClass]
+[TestCategory("Performance")]
+[TestProperty("Area", "Rendering")]
+[DoNotParallelize]
+public sealed class BayerRggb16RendererPerformanceTests
+{
+    public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    [DataRow(3096, 2080, 103_034_880L)]
+    [DataRow(3552, 3552, 201_867_264L)]
+    public async Task Render_EliminatesTwoFullRatePlanePayloads(int width, int height, long expectedSavings)
+    {
+        // A small aperture keeps this allocation check cheap at the actual W2/W6 buffer sizes.
+        var smallScene = await SceneTestFactory.CreateEmptyAsync(8, 8, 1).ConfigureAwait(false);
+        var scene = await SceneTestFactory.CreateEmptyAsync(width, height, 1).ConfigureAwait(false);
+        var smallLayout = new ImageLayout(8, 8, CameraPixelFormat.BayerRggb16, 16);
+        var layout = new ImageLayout(width, height, CameraPixelFormat.BayerRggb16, 2 * width);
+        var options = new BayerRggb16RenderOptions();
+
+        _ = RenderAllocatedBytes(smallScene, smallLayout, options);
+        var fixedBytes = RenderAllocatedBytes(smallScene, smallLayout, options) -
+            smallLayout.RequiredByteLength - (long)smallLayout.Width * smallLayout.Height * sizeof(double);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+        var allocated = RenderAllocatedBytes(scene, layout, options);
+        var threePlanePayload = layout.RequiredByteLength + 3L * width * height * sizeof(double);
+        var savings = threePlanePayload - (allocated - fixedBytes);
+
+        TestContext.WriteLine($"{width}x{height} allocated {allocated} bytes and saved {savings} bytes against three rate planes.");
+        const long allocationTolerance = 256 * 1024;
+        Assert.IsLessThanOrEqualTo(allocationTolerance, Math.Abs(expectedSavings - savings),
+            $"Expected about {expectedSavings} bytes of savings but measured {savings}.");
+    }
+
+    private static long RenderAllocatedBytes(VisibleScene scene, ImageLayout layout, BayerRggb16RenderOptions options)
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var result = BayerRggb16Renderer.Render(scene, layout, options);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        GC.KeepAlive(result);
+        return allocated;
     }
 }

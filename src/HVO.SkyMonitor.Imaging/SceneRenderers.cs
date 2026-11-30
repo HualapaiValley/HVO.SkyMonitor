@@ -475,7 +475,16 @@ public static class Mono16SceneRenderer
         stellarCellVisits = 0;
         options.StellarExposure?.ValidateFor(scene, layout, options);
         options.DeepSkySources?.ValidateFor(scene, layout, options);
-        rates ??= new double[checked(layout.Width * layout.Height)];
+        var rateCount = checked(layout.Width * layout.Height);
+        if (rates is null)
+        {
+            rates = new double[rateCount];
+        }
+        else if (rates.Length < rateCount)
+        {
+            throw new ArgumentException("The rate plane must have at least one element per pixel.", nameof(rates));
+        }
+
         var projection = scene.Request.Projection;
         var skyChannel = options is Mono16SceneRenderOptions ? -1 : transientChannel;
         for (var y = 0; y < layout.Height; y++)
@@ -1071,7 +1080,7 @@ public static class BayerRggb16Renderer
             ? null
             : Mono16SceneRenderer.CreateCloudEffects(scene, layout, options.Cloud, cancellationToken);
         var transient = Mono16SceneRenderer.CreateTransientSignal(scene, layout, options, cancellationToken);
-        var pixels = new byte[layout.RequiredByteLength];
+        byte[]? pixels = null;
         var statistics = new StatisticsAccumulator();
         var maximum = checked((ushort)options.SensorResponse.MaximumAdu);
         var codeMapper = new StoredCodeMapper(
@@ -1101,6 +1110,8 @@ public static class BayerRggb16Renderer
                 cancellationToken: cancellationToken);
             geometry ??= currentGeometry;
             stellarVisits += channelVisits;
+            // RenderCore validates the plans before the first packed output buffer is allocated.
+            pixels ??= new byte[layout.RequiredByteLength];
             PackChannel(channel, rates, pixels, layout, scene.Request.Projection, transient, statistics,
                 maximum, codeMapper, cancellationToken);
         }
@@ -1119,7 +1130,7 @@ public static class BayerRggb16Renderer
         {
             algorithmVersion += "+right-aligned-v1";
         }
-        return new SceneRenderResult(pixels, algorithmVersion, CompatibilityLabel, statistics.Create(), geometry!)
+        return new SceneRenderResult(pixels!, algorithmVersion, CompatibilityLabel, statistics.Create(), geometry!)
         {
             StellarStatistics = options.StellarExposure?.Statistics(3, stellarVisits),
             StellarPredictions = options.StellarExposure?.Predictions,
