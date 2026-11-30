@@ -7,6 +7,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.Processing;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1430,12 +1431,22 @@ internal sealed partial class SqliteRawCaptureJournal(
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = string.Equals(lane, "transient", StringComparison.Ordinal)
-            ? """
+        var isTransient = string.Equals(lane, "transient", StringComparison.Ordinal);
+        var recentHistory = "SELECT 0 WHERE 0";
+        if (isTransient)
+        {
+            // The transient worker initializes its own schema after raw ingress can accept captures.
+            command.CommandText = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transient_worker_frames';";
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+                recentHistory = SqliteTransientRuntimeStore.RecentCausalHistorySql;
+        }
+        command.CommandText = isTransient
+            ? $"""
               SELECT
                   (SELECT COUNT(*) FROM capture_lane_work
                    WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')) +
-                       (SELECT COUNT(*) FROM transient_capture_work WHERE state IN ('pending', 'quarantined')) +
+                       (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined' OR
+                           (state = 'pending' AND raw_capture_row_id NOT IN ({recentHistory}))) +
                       (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0),
                   (SELECT COALESCE(SUM(payload_length), 0) FROM raw_captures WHERE raw_capture_row_id IN (
                       SELECT raw_capture_row_id FROM capture_lane_work
@@ -1450,7 +1461,8 @@ internal sealed partial class SqliteRawCaptureJournal(
                       SELECT created_unix_ms FROM capture_lane_work
                       WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
                       UNION ALL
-                       SELECT created_unix_ms FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
+                       SELECT created_unix_ms FROM transient_capture_work WHERE state = 'quarantined' OR
+                           (state = 'pending' AND raw_capture_row_id NOT IN ({recentHistory}))
                       UNION ALL
                       SELECT created_unix_ms FROM transient_candidates WHERE source_hold_released = 0)),
                   (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined') +
