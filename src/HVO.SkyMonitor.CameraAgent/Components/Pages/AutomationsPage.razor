@@ -202,10 +202,11 @@ else
                                 <tbody>
                                     @foreach (var run in runs)
                                     {
+                                        var script = run.Occurrence is { Definition.TaskKind: LocalAutomationTaskKind.CustomScript } invocation ? invocation : null;
                                         <tr @key="run.Sequence">
                                             <td>@DayClock(run.StartedAtUtc)</td>
                                             <td><strong>@(run.Occurrence?.Definition.Name ?? DefinitionName(run.DefinitionId))</strong><small>@run.DefinitionId</small></td>
-                                            <td>@Split(run.TriggerKind.ToString())</td>
+                                            <td>@(script is not null && LocalAutomationRunKeys.IsRunNow(script.RunKey) ? "Run now" : Split(run.TriggerKind.ToString()))</td>
                                             <td>
                                                 @DayClock(run.ScheduledForUtc)
                                                 @if (run.ObservedCaptureSequence is { } sequence)
@@ -244,9 +245,20 @@ else
                                                         <PredefinedAutomationRunControls @key="live.Version" Definition="live" Run="run" Changed="LoadAsync" />
                                                     }
                                                 }
-                                                @if (run.Outcome is LocalAutomationRunOutcome.Queued or LocalAutomationRunOutcome.Running && run.Occurrence?.Definition.TaskKind == LocalAutomationTaskKind.CustomScript)
+                                                @if (script is not null)
                                                 {
-                                                    <AutomationScriptRunControls Run="run" Changed="LoadAsync" />
+                                                    <details class="automation-run-provenance">
+                                                        <summary>Script invocation and provenance</summary>
+                                                        <dl class="ops-facts">
+                                                            <div class="full"><dt>Registered invocation</dt><dd>@script.Definition.TaskTarget</dd></div>
+                                                            <div class="full"><dt>Definition revision</dt><dd>@script.DefinitionVersion / @run.RevisionSha256</dd></div>
+                                                            <div class="full"><dt>Run key and attempt</dt><dd>@run.RunKey / @run.Attempt</dd></div>
+                                                        </dl>
+                                                    </details>
+                                                    @if (run.Outcome is LocalAutomationRunOutcome.Queued or LocalAutomationRunOutcome.Running)
+                                                    {
+                                                        <AutomationScriptRunControls Run="run" Changed="LoadAsync" />
+                                                    }
                                                 }
                                             </td>
                                         </tr>
@@ -363,7 +375,7 @@ else
                             @if (item.TaskKind == LocalAutomationTaskKind.CustomScript)
                             {
                                 <AutomationScriptRunControls Definition="definition" Run="@(DisplayRuns.FirstOrDefault(run => run.DefinitionId == item.DefinitionId && run.Outcome is LocalAutomationRunOutcome.Queued or LocalAutomationRunOutcome.Running && run.Occurrence?.Definition.TaskKind == LocalAutomationTaskKind.CustomScript))"
-                                    Available="@(!unavailable)" Pending="@(DisplayRuns.Any(run => run.DefinitionId == item.DefinitionId && run.Outcome is LocalAutomationRunOutcome.Queued or LocalAutomationRunOutcome.Running))" Changed="LoadAsync" />
+                                    Available="@definition.SupportsRunNow" Pending="@(automation.ActiveRuns.Any(run => run.DefinitionId == item.DefinitionId && run.Occurrence is { } occurrence && LocalAutomationRunKeys.IsRunNow(occurrence.RunKey)))" Changed="LoadAsync" />
                             }
                             else if (IsDefinitionRunnable(definition))
                             {
@@ -427,7 +439,7 @@ else
             @if (_dialog == DialogMode.Editor)
             {
                 <p id="automation-dialog-description" class="dialog-intro">Choose a registered task, its target and a trigger. Nothing is recorded until you review and confirm; arbitrary commands are never accepted.</p>
-                @if (WindowTask)
+                @if (WindowTask || (ScriptTask && !_scriptStep))
                 {
                     <p class="automation-field-hint" role="status">@(_windowStep ? "Step 2 of 3: Source window and schedule" : "Step 1 of 3: Task and parameters")</p>
                 }
@@ -450,6 +462,10 @@ else
                                         <option value="@descriptor.TaskKind" disabled="@(!descriptor.Available)">@Split(descriptor.TaskKind.ToString())</option>
                                     }
                                 </select>
+                                @if ((ScriptTask || ScriptDescriptor is not null) && ScriptInvocations.Count == 0)
+                                {
+                                    <small class="automation-field-hint">@ScriptUnavailableReason</small>
+                                }
                             </label>
                             @if (!ScriptTask)
                             {
@@ -483,7 +499,7 @@ else
                                     }
                                 </select>
                             </label>
-                            @if (!WindowTask)
+                            @if (!WindowTask && !ScriptTask)
                             {
                                 <label class="ops-field">@(_triggerKindInput == LocalAutomationTriggerKind.Periodic ? "Interval (seconds)" : "Interval (captures)")
                                     <input id="automation-interval" inputmode="numeric" autocomplete="off" aria-describedby="automation-interval-help" @bind="_intervalInput" @bind:after="FormChanged" />
@@ -503,7 +519,7 @@ else
                                 <label class="ops-field">Registered invocation
                                     <select id="automation-script-target" @bind="_targetInput" @bind:after="FormChanged">
                                         <option value="">Select a registered invocation</option>
-                                        @foreach (var script in Descriptor(LocalAutomationTaskKind.CustomScript)?.ScriptInvocations ?? [])
+                                        @foreach (var script in ScriptInvocations)
                                         {
                                             <option value="@script.Target">@script.RegistrationId</option>
                                         }
@@ -521,8 +537,10 @@ else
                                 }
                                 <p>No capture hardware, host files, secrets or network access is granted. Files are not published. Cancellation cannot undo earlier side effects.</p>
                                 <label class="ops-field">Interval (seconds)
-                                    <input id="automation-script-interval" inputmode="numeric" @bind="_intervalInput" @bind:after="FormChanged" />
+                                    <input id="automation-script-interval" inputmode="numeric" autocomplete="off" aria-describedby="automation-script-interval-help" @bind="_intervalInput" @bind:after="FormChanged" />
+                                    <small id="automation-script-interval-help" class="automation-field-hint">@IntervalHint()</small>
                                 </label>
+                                <p>The runner considers the latest due occurrence and records earlier elapsed occurrences as missed. After a failure or interruption, the schedule continues with the next occurrence. Run now queues a separate invocation and may repeat side effects.</p>
                             </section>
                         }
                         else
@@ -592,6 +610,10 @@ else
                     @if (_schedulePreview is { } schedule)
                     {
                         <section aria-label="Next run preview" aria-live="polite">
+                            @if (ScriptTask)
+                            {
+                                <h3>Step 3 of 3: Review script and next run</h3>
+                            }
                             <p>Next run if enabled at the time of this preview (@DayClock(schedule.ReadAtUtc))</p>
                             @if (schedule.DueUtc is { } due)
                             {
