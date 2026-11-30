@@ -1,89 +1,95 @@
-# Orbital data and prediction decision checkpoint (#527)
-
-Date: 2026-10-19. Decision owner: Batch A,
-`codex:codex:hvo-dev-03:1d916c0f`. Execution: primary/account1 Codex,
-`gpt-6.1-sol`, Extra High (`xhigh`).
+# Satellite orbital-element source and update policy (#527)
 
 ## Status and authority
 
-The operator issued [Prompt A](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391#issuecomment-6274638327)
-and authorized the bounded [roadmap activation](../roadmap.md#bounded-satellite-and-sky-context-activation--2026-10-19).
-The choices marked **selected** below are proposed during this PR's review;
-merging its independently reviewed commit accepts this software checkpoint
-under that delegated assignment. A selected design is not a claim that its
-implementation or physical qualification has passed. Issue/PR ledgers record
-the actual reviewer, immutable range, acceptance and merge SHA.
+This source, attribution and refresh policy applies to **standalone CameraAgent**.
+CameraAgent runs configured refresh locally and reads its own validated snapshots.
 
-#527 remains research-only and open while the explicitly retained investigations
-below remain. #1402 implements the [shared contract](../contracts/orbital-elements-v1.md).
-After its reviewed delivery, Batch B can implement #528 while Batch A implements
-#529 against frozen fixtures. #528 remains a live-integration requirement.
-Neither optional fleet enrollment nor completion of all stream-native #143 is
-a prerequisite for this bounded slice. #530 still needs its actual measured
-geometry and transient products; #1395 supplies integrated cadence evidence.
+The 2026-10-19 software checkpoint was accepted under the bounded roadmap
+activation in PR #1403. The [shared orbital contract](../contracts/orbital-elements-v1.md)
+records the #1402 schema and selection rules, the [refresh runbook](../runbooks/orbital-elements-refresh.md)
+documents #528 operation, and the [prediction evidence](../validation/orbital-prediction-v1/README.md)
+and [association contract](../contracts/causal-satellite-association-v1.md)
+record the bounded #529 and #530 deliveries. [Archived checkpoint](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1403)
 
 ## Decision ledger
 
-| Decision | Checkpoint disposition | Qualification / remaining boundary |
+Roy / operator approved the entries marked **Approved** on **2026-11-26**.
+[Operator decision on #527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-7185255149)
+
+| Decision | Disposition | Policy or evidence boundary |
 | --- | --- | --- |
-| Initial source | Selected: CelesTrak public GP JSON, OMM field definitions, explicitly configured `GROUP=active` | Partial population; not a complete streak-screening catalog |
-| Supplemental/authenticated providers | Deferred: SupGP, authenticated Space-Track, operator ephemerides | Separate terms, credentials, validity and precedence decision before enablement |
-| Source topology | Selected: one CameraAgent-local acquisition authority per deployment; other local consumers read its immutable cache | Central distribution/installation-wide proxy is optional future topology, not a second concurrent poller |
-| Format | Selected: HVO normalized Earth/TEME/UTC/SGP4 records with modern IDs, original bytes retained | No five-digit TLE round-trip; other formats require explicit provider profiles |
-| Source data use | Selected: local calculation/cache, retained assessment evidence and attributed small research facts | Whole-feed release redistribution and supplemental products are not selected |
-| Propagator direction | Selected: qualify the two-file aholinch C# core, pinned below, maintained by HVO | #529 must pass the independent full reference suite before supported propagation |
-| Numerical model | Selected: WGS72, AFSPC `a`, geometric/unrefracted output; WGS84 observer | Existing POC uses `i`; retain that identity rather than silently relabel it |
-| Time / EOP | Selected: explicit UTC/UT1, EOP and elevation facts; opt-in declared approximations only | Missing EOP cannot silently become precise measured association; leap-crossing intervals initially unsupported |
-| Freshness | Selected: signed age at requested interval endpoints; 48-hour warning and 168-hour rejection envelope, at most 24 hours before epoch | Operational bounds, not measured angular-error/confidence guarantees |
-| Scientific uncertainty | Selected: unknown physical orbital error unless separately supported | Empirical age/population/maneuver calibration remains #527 research and later adoption evidence |
-| Refresh | Selected: disabled until configured; provider-specific two-hour minimum, persisted halt/recovery and last-known-good | Conditional/304, automatic redirects and generic HTTP retries are not enabled for CelesTrak |
-| Identity / history | Selected: separate object, record, normalized payload, acquisition manifest and product hashes | Original-availability replay and retrospective reassessment are distinct append-only operations |
-| Sampling / performance | Selected: explicit query bounds and numerical acceptance below | #529 and #1395 measure component and full-cadence behavior; no performance pass is inferred here |
+| Primary source and format | Approved | CelesTrak public GP in CSV with OMM field definitions. The shipped profile fetches `GROUP=active`. Previously retained GP JSON remains readable for exact replay. |
+| CelesTrak refresh | Approved | At most one fetch per two-hour update window. Stop and report non-200 responses. After an HTTP `5xx`, wait at least 15 minutes as well as observing the two-hour floor and operator resume. |
+| GP attribution and local use | Approved, bounded | Credit `US Space Force / Space-Track` and `CelesTrak` in-app and in any approved bundled CelesTrak GP snapshot. Use the local immutable store for calculation and replay. Whole-feed redistribution requires a separate decision. |
+| Space-Track supplement | Approved, optional | Only the site operator's own account, at most one poll per hour at a randomized minute. Shared HVO logins and redistribution of Space-Track outputs are prohibited. |
+| Additional population and acquisition evidence | Unresolved | Inactive payload, rocket body, debris and analyst coverage, terms and access, plus measured multi-update change and volume. |
+| Supplemental integration | Deferred | A Space-Track adapter, dataset selection and precedence remain deferred. SupGP and operator ephemerides require separate source, terms and validity decisions. |
+| Physical and integrated qualification | Unresolved | Element age and maneuvers, solar/shadow modelling, calibrated real images and declared target hardware, architecture and cadence. See [remaining research](#remaining-research-and-qualification). |
 
 ## Source, terms and coverage evidence
 
 | Candidate | Access / model | Terms and operational evidence | Initial use |
 | --- | --- | --- | --- |
-| [CelesTrak GP](https://celestrak.org/NORAD/documentation/gp-data-formats.php) | Public HTTPS, JSON/CSV using OMM field definitions; underlying USSF/Space-Track GP | [Usage policy](https://celestrak.org/usage-policy.php), source attribution retained; no feed-redistribution license is inferred from accessibility | Selected local GP input |
-| [CelesTrak SupGP](https://celestrak.org/NORAD/documentation/sup-gp-queries.php) | Supplemental operator/mission ephemerides fitted into mean elements; several records per object and forward intervals possible | Source-specific terms, intervals and selection differ from ordinary GP | Deferred until separately qualified |
-| [Space-Track](https://www.space-track.org/documentation) | Authenticated current/historical GP and catalog metadata | Account/API/redistribution rules apply; protect credentials; ordinary CelesTrak GP and Space-Track are not independent observational fallbacks | Optional historical/comprehensive coverage route |
-| [NASA ISS trajectory](https://spotthestation.nasa.gov/trajectory_data.cfm) | Mission-specific trajectory/ephemeris products | Different schema, validity and source terms; not a general satellite population | Comparison/research candidate |
+| [CelesTrak GP](https://celestrak.org/NORAD/documentation/gp-data-formats.php) | Public HTTPS and CSV/OMM derived from US Space Force / Space-Track GP | [Usage policy](https://celestrak.org/usage-policy.php) governs requests. Local use and credited research facts are approved. | Primary local GP input |
+| [CelesTrak SupGP](https://celestrak.org/NORAD/documentation/sup-gp-queries.php) | Supplemental operator or mission ephemerides fitted into mean elements, potentially with multiple records and forward intervals | Source-specific terms, validity and precedence need separate review. | Deferred |
+| [Space-Track](https://www.space-track.org/documentation#/api) | Authenticated current and historical GP and catalog metadata | The [User Agreement](https://www.space-track.org/documentation#/user_agree) governs account use and transfer. Direct downloads and their outputs stay local to the account holder's site. | Optional supplement subject to the conditions below |
+| [NASA ISS trajectory](https://www.nasa.gov/spot-the-station/#TRAJECTORY) | Public Orbit Ephemeris Message for the ISS | Separate schema and validity. NASA provides the trajectory for public use. | Research comparison |
 
-CelesTrak's documented GP query supports one-to-nine-digit catalog identifiers.
-The original #528 client used JSON. #2138 switched live refresh to CSV with the
-same OMM field definitions and retained legacy JSON snapshot replay. Both GP formats
-may omit EARTH, TEME, UTC and SGP4 constants. Supply those only under the documented
-source profile and reject conflicting metadata. Preserve source numerics,
-units and the normalizer identity. `CLASSIFICATION_TYPE=U` is a security
-classification, not object kind or operational status. Names and international
-designators are aliases, not primary identity. Analyst-number reuse needs
-additional source/disambiguation facts before historical analyst support.
+CelesTrak GP supports one-to-nine-digit catalog identifiers. #2138 switched the
+#528 live wire format from JSON to CSV using the same OMM field definitions and
+preserved exact legacy JSON replay. The [shared contract](../contracts/orbital-elements-v1.md#identity-units-and-source-normalization)
+governs profile-specific Earth/TEME/UTC/SGP4 defaults, object versus record
+identity and normalization. Keep the original format and provenance with each
+snapshot. `CLASSIFICATION_TYPE=U` describes the security classification.
 
-The initial active **provider group** is not an authoritative payload-only
-taxonomy: the measured sample includes objects whose names contain attached
-rocket bodies. Do not infer physical type from names. Inactive payloads,
-unattached rocket bodies, debris, unpublicized objects and missing/analyst
-records are coverage gaps until appropriately sourced. A no-match means
-unidentified within this coverage, never proof of a meteor.
+The `active` provider group includes ISS and Starlink and supplies partial streak
+coverage. It can include objects named for attached rocket bodies. Use provider
+coverage and asserted object facts for review. Inactive payloads, unattached
+rocket bodies, debris, unpublicized objects and missing or analyst records remain
+coverage gaps. The GP format documentation identifies a separate analyst group.
+Historical analyst support also needs a way to disambiguate reused catalog
+numbers. A no-match result means unidentified within the retained coverage.
 
-The provider's [usage policy](https://celestrak.org/usage-policy.php) requires
-GP/SupGP clients to respect two-hour updates and stop/report non-200 responses.
-The selected implementation uses canonical HTTPS only, no automatic redirects,
-no conditional requests and no automatic HTTP retry. A 301, 304, 403, 404, 429
-or 5xx response halts that provider's acquisition until recorded operator
-investigation/resume. Manual refresh shares the same task and cannot bypass
-the minimum interval or clear the halt. Resume remains subject to the next
-permitted attempt, including at least 15 minutes after a 5xx response. EOP is a
-separate daily source.
+### Attribution and permitted use
 
-Only explicitly configured acquisition runs. Schedule with stable per-deployment
-jitter, but enforce at least two hours since the last outbound attempt even
-after restart or manual requests. Persist UTC scheduling facts and reason codes;
-use monotonic durations for work timing. A transport timeout without an HTTP
-response retains last-known-good and waits for the next permitted scheduled
-attempt, with no immediate retry. A provider-wide halt applies to its configured
-GP queries, so changing the group cannot evade it. Coordinate shared NAT/cache
-deployments; do not let every frame or consumer poll independently.
+Use the credit **US Space Force / Space-Track public GP data via CelesTrak**
+for CelesTrak GP. Show it with in-app source provenance and carry it in the
+manifest and accompanying notice for any separately approved bundled GP snapshot.
+The shipped [capture and planning surfaces](../runbooks/capture-satellites.md#opt-in-graph)
+show the credit in Software & Catalog, Observatory & location and Current Sky
+diagnostics. Retain the original bytes and manifest identities of older snapshots
+when expanding their displayed credit.
+
+Bind the sanitized source URL, provider, dataset and coverage, source format,
+retrieval UTC, provider generation and HTTP validators when supplied, raw and
+normalized hashes, parser and normalizer versions, attribution and terms
+references. Retain record epochs and source validity with the selected record.
+Keep any credentials, authentication headers, cookies and secret-bearing query
+values out of manifests, logs, hashes and capture artifacts. See the
+[snapshot contract](../contracts/orbital-elements-v1.md#snapshot-and-validated-reader).
+
+Approved CelesTrak use covers local calculation, caching, retained evidence and
+the attributed small research facts in the [reference pack](../validation/orbital-reference-v1/README.md#inputs-and-attribution).
+Keep feed payloads, derived snapshots, quarantine and store backups in
+owner-controlled local storage.
+A release bundle requires a separate, documented terms decision for the exact
+data. Attribution applies to any such authorized bundle.
+
+### Optional Space-Track
+
+Use only the site operator's own Space-Track account and protect its credentials
+locally. Poll at most once per hour, choosing a randomized minute away from the
+top and bottom of the hour. The [Space-Track User Agreement](https://www.space-track.org/documentation#/user_agree)
+requires prior express approval for transfer. Its [Data Requests guidance](https://www.space-track.org/documentation#/odr)
+describes a conditional approval for cited basic SSA data. The CameraAgent
+decision keeps direct Space-Track outputs local, including normalized data,
+derived outputs and backups. Redistribution and a shared HVO login are prohibited.
+
+Direct Space-Track GP shares upstream lineage with CelesTrak GP. Record
+`US Space Force / Space-Track` and the actual Space-Track dataset for direct data.
+Dataset scope, selection and precedence require qualification before integration.
+The installed refresh reads CelesTrak GP only.
 
 ### Retained scale sample (one acquisition, not a time series)
 
@@ -97,12 +103,10 @@ must preserve those facts rather than resetting age on retrieval.
 
 Local deterministic gzip of those bytes is 1,015,570 bytes. At twelve full
 acquisitions/day that is 84,686,868 raw bytes or a **local compression estimate**
-of 12,186,840 bytes/day, excluding HTTP overhead. It does not prove the server
-offers that encoding. Ten direct instances multiply raw traffic to 846,868,680
-bytes/day; a single approved cache/distributor can avoid that duplication.
-Multi-update changed-record ratios, transport compression, comprehensive-feed
-volume and long-term bandwidth remain unmeasured. No redundant GP fetch was
-performed for this checkpoint.
+of 12,186,840 bytes/day, excluding HTTP overhead. Ten independently eligible
+installations would multiply the raw estimate to 846,868,680 bytes/day. These
+are historical JSON estimates from one sample. Current CSV wire volumes,
+compression ratios and changed-record rates need measured multi-update evidence.
 
 ## Propagator and exact software notices
 
@@ -112,13 +116,11 @@ performed for this checkpoint.
 | [aholinch/sgp4](https://github.com/aholinch/sgp4/tree/552cb1489a52c3023ae70cb6c7e239e84c5950fe), `552cb1489a52c3023ae70cb6c7e239e84c5950fe` | [Unlicense](https://github.com/aholinch/sgp4/blob/552cb1489a52c3023ae70cb6c7e239e84c5950fe/LICENSE); C# core has explicit WGS72 and mode; C# last changed in 2021 and maintainer declines contributions | Selected qualification direction, with HVO maintenance ownership and upgrade review |
 | [Vallado/CelesTrak](https://github.com/CelesTrak/fundamentals-of-astrodynamics/tree/49df0479c950917c0a2c5ac31f2db6477bba57f6), `49df0479c950917c0a2c5ac31f2db6477bba57f6` | [NOTICE](https://github.com/CelesTrak/fundamentals-of-astrodynamics/blob/49df0479c950917c0a2c5ac31f2db6477bba57f6/NOTICE) preserves unrestricted terms only for `software/cpp/SGP4/`; current C# and surrounding code are AGPL | Independent C++ oracle, using only the unrestricted directory and an HVO-written harness |
 
-#529 may vendor only `SGP4.cs` and `ElsetRec.cs` with their upstream bytes,
-license, SHA and a documented minimal namespace/nullability adaptation. Do not
-import the old executable, fixed-width TLE wrapper, or unqualified helpers.
-Mutable element records are private per calculation; verify concurrent and
-out-of-order calls. The baseline is 2,251 lines / 74,661 bytes. Upgrades require
-license/algorithm diffs, all reference vectors and measured regression evidence.
-No production source or package is imported in #527 or #1402.
+#529 adopted `SGP4.cs` and `ElsetRec.cs` with their upstream license and
+documented adaptations. The source baseline is 2,251 lines and 74,661 bytes.
+Each calculation uses its own mutable element record. Upgrades require
+license and algorithm diffs, reference vectors and measured regressions.
+[Retained SGP4 source notice](../validation/orbital-prediction-v1/SGP4-SOURCE-NOTICE.md)
 
 Content pins:
 
@@ -185,49 +187,49 @@ physical orbit accuracy.
 
 ## Durable acquisition state and retention
 
-```text
-disabled -> configured/due -> acquiring -> validating -> publishing -> active
-                            |            |              |
-                            + non-200 -> halted          + crash -> reconcile
-                            + transport -> next permitted scheduled attempt
-                                         + invalid -> quarantine
-```
+Standalone CameraAgent uses one durable, single-flight local refresh task for
+scheduled and manual requests. Captures, planning and replay read pinned local
+snapshots. The local schedule uses a stable per-installation offset.
+Coordinate multiple installations behind a shared egress so their combined
+requests respect CelesTrak's update windows and stop rules. EOP follows its own
+[time-data policy](../astronomy/bundled-time-data-v1.md#managed-refresh).
 
-The active pointer changes only after validated immutable bytes and metadata
-are durable. Crash/restart reconciles staged candidates without editing
-accepted bytes. Readers materialize a validated immutable snapshot once and
-pin it for a calculation; activation and retention cannot mix/delete its
-inputs. Keep retrieval success, successful activation and per-record age
-distinct. Acquisition halt can coexist with a usable last-known-good snapshot.
+| State or observation | Refresh and offline policy |
+| --- | --- |
+| Disabled or waiting | Refresh defaults to disabled. Enable it explicitly. Allow at most one fetch per two-hour provider update window. Persist the attempt and a floor of two hours from its start before dispatch. Failed attempts count. Manual requests and restarts honor the same floor. |
+| HTTP 200 | Validate and normalize within the [request bounds](../runbooks/orbital-elements-refresh.md#provider-policy). Only a fully validated, durable candidate can atomically become active. |
+| Non-200, invalid HTTP status or unknown dispatched outcome | Stop and report the provider-wide halt. Investigate and record an operator resume first. For any HTTP `5xx`, the earliest next request is the later of the two-hour attempt floor and **15 minutes after the recorded response**. Manual refresh and restart honor the same halt and floor. Use full requests to the canonical HTTPS endpoint with redirects, conditional requests and automatic HTTP retries disabled. |
+| Recorded transport failure or timeout without an HTTP response | Stop the attempt, preserve last-known-good and wait for the next permitted scheduled occurrence. |
+| Invalid candidate or publication failure | Keep last-known-good active. Record the quarantine or storage fault and preserve the attempt floor. Reconcile interrupted staging on restart. |
+| Offline, halted or refresh disabled | Read the last-known-good snapshot locally if it still verifies. Report unavailable if it is missing or unreadable. Keep coverage, freshness and acquisition state visible. |
 
-Manual and scheduled refresh share one bounded durable task and run history.
-Extend the existing task registry for the periodic task as needed; it currently
-accepts source-window adapters and is not an unchanged plug-in seam. This
-focused extension does not activate the held #1133 wizard or a new scheduler.
-Keep separate source-specific payload, decompression, object and work limits;
-the current projected-scene 4 MiB/10,000-object limits cannot hold this sample.
-Initial ceiling: 32 MiB wire, 128 MiB expanded, 100,000 records, 32 sources,
-30-second request timeout and single-flight execution. Exceeding any bound
-rejects/quarantines the candidate, retains last-known-good and reports why.
+Track last successful retrieval, local activation and the record epoch as
+separate facts. The default refresh-overdue threshold is 12 hours since the
+last valid retrieval. The snapshot is stale in health status when its newest
+element epoch is absent or more than 48 hours old. For a prediction, evaluate
+signed epoch offsets at both requested endpoints under the
+[selection policy](#time-selection-and-uncertainty-policy).
+An unchanged download leaves element age intact. Stale records are withheld by
+default, with an explicit diagnostics-only opt-in within the allowed age window.
+Expired, stale or missing elements withhold an association assertion and retain
+the reason. A partial population limits any no-match result to that coverage.
+[Operational health and status](../runbooks/orbital-elements-refresh.md#health-and-metrics)
 
-Retain original bytes, normalized bytes/manifest, selected record, parser/model
-and supporting inputs for every referenced assessment/product. Garbage
-collection needs complete reference and active-reader checks; ambiguous
-references prevent deletion. Original-availability replay uses retained local
-activation history. Later historical data or improved astrometry creates a new
-assessment with its processing time and provenance; a current snapshot cannot
-substitute for unavailable historical GP. No secret-bearing URI, credential or
-authorization header enters hashes, artifacts, logs or handoff files.
+Pin the exact materialized snapshot for each calculation. Protect active and
+referenced snapshots, including their original bytes, normalized payload,
+manifest, selected record and supporting model inputs. Retention checks active
+readers and durable references before deletion. Original-availability replay
+uses the exact retained inputs available at the original cutoff and reports
+missing evidence explicitly. Retrospective use of later historical data or
+improved astrometry appends a new assessment with its time and provenance.
 
 ## Acceptance, portable evidence and retained research
 
 The [reference fixture manifest](../validation/orbital-reference-v1/manifest.json)
-pins small source facts and numerical inputs. #1402 adds strict schema and
-selection conformance fixtures; #529 adds propagation/projector/pass evidence.
-The old POC commit `d97607b09f5433e3f0f1b8b5582286a37ea5ae43` remains local until
-explicitly transferred. Its external 640-square/20-second images are research
-evidence, not five-second or physical qualification. Do not tell Batch B that
-a local artifact path is a remotely usable dependency.
+pins small source facts and numerical inputs. #1402 supplies schema and
+selection conformance fixtures. #529 supplies propagation, projection and pass
+evidence. The exploratory 640-square, 20-second virtual images support
+software correctness. [POC evidence record](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527#issuecomment-6273613505)
 
 #529's numerical gate is maximum position-vector residual 1e-6 km and velocity
 residual 1e-8 km/s against the pinned AFSPC/WGS72 oracle. Test all published
@@ -240,22 +242,32 @@ hard query/cancellation bounds; inability to meet them produces partial/budget
 evidence, never a silently complete coarse track. Future-pass event accuracy
 and near-tangent search behavior need separate declared qualification.
 
-Full live acceptance in #1395 includes queue/admission/preparation/detection,
-prediction/association/render/local publication before the next completed image
-at the configured five-second arrival cadence. Measure actual exposure/readout
-and arrivals separately, with next capture and background refresh running.
-Use declared hardware/full configured resolution and separate held-out tuning
-and evaluation sets. Report worst/tail latency, misses, CPU, allocations,
-working set, I/O and durable backlog. Centered N+2 refinement is later evidence,
-not a causal deadline pass. Retain raw evidence and explicit incomplete status
-under overload.
+### Remaining research and qualification
 
-Remaining #527 research (not a prerequisite invented for the bounded contract
-delivery): multi-update change rates/volume, complete inactive/debris/analyst
-coverage and terms, supplemental precedence/redistribution, physically measured
-age/maneuver error and match thresholds, validated solar/shadow assumptions,
-target architecture/AOT/resource qualification and calibrated real-image cases.
-The selected engineering direction enables software preparation; these
-limitations remain visible on the owning issue and gate only claims that need
-their evidence. No flight tracking, individual-meteor prediction, hard event
-rejection, physical certification or deployment is added here.
+- **Source scale and coverage.** Measure changed-record rates and CSV wire
+  volumes across updates and use them to model traffic across installations.
+  Wider inactive payload, rocket body, debris and analyst coverage still needs
+  evidence of availability, completeness, access and terms. Supplement selection
+  and precedence require their own qualification.
+- **Physical prediction.** Measure angular and timing error versus element age,
+  population and maneuvers. The operational age envelope sets selection
+  limits. Physical uncertainty stays unknown pending evidence. Pin and
+  qualify solar ephemerides and Earth-shadow assumptions for illumination.
+  Geometric tracks and element data alone leave optical brightness and
+  visibility unknown. See the [#529 validation record](../validation/orbital-prediction-v1/README.md).
+- **Measured association and real images.** PR #2218 delivered the bounded
+  causal association slice with frozen software controls. Calibrated on-sky
+  images with accepted geometry and shutter/clock evidence, held-out coverage
+  and confuser cases, and physical match and miss rates remain open. Keep the
+  original transient evidence and append reviewable assessments. See the
+  [#530 association contract](../contracts/causal-satellite-association-v1.md).
+- **Integrated cadence and target resources.** #1395 owns qualification from
+  frame availability through queueing, preparation, detection, prediction,
+  association, rendering and local publication before the next completed image
+  at five-second arrivals. Measure the declared workload on the target
+  architecture, hardware and full configured resolution, including resource
+  limits, AOT where applicable, actual arrivals and background refresh
+  contention. Record deadline misses, tail latency and backlog. Centered
+  N+2 refinement has its own deadline. [#1395 acceptance criteria](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
+
+#527 remains open for the retained research and its downstream evidence.

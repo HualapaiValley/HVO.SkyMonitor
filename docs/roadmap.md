@@ -141,10 +141,9 @@ the scheduling-only requirement to finish all #143 research, promote all
 RM-008, or obtain optional fleet candidate-ready enrollment for this slice.
 It does not resolve the technical decisions by itself.
 
-- #527 remains research-only. Its reviewed source/model/policy/contract
-  checkpoint, with explicit accepted and unresolved decisions, precedes
-  #1402's minimal executable contracts and portable conformance fixtures.
-  Remaining #527 research is retained rather than closed by an early handoff.
+- #527's reviewed source, model and policy checkpoint preceded #1402's
+  executable contracts and portable conformance fixtures. #527 remains open
+  for broader coverage and qualification research.
 - After that approved checkpoint and #1402 delivery (or an explicitly
   coordinated stack), #528 acquisition and #529 propagation against frozen
   fixtures may proceed in parallel. #528 remains a live-integration dependency
@@ -164,8 +163,9 @@ It does not resolve the technical decisions by itself.
   Broader V2, other environmental adapters, main promotion, external messaging,
   automatic camera actions and live deployment are outside this activation.
 
-The [orbital decision checkpoint](planning/orbital-data-decision-527.md)
-records policies, contracts, reference inputs and remaining research. Cross-host
+Roy approved the [#527 source and update policy](planning/orbital-data-decision-527.md#decision-ledger)
+for standalone CameraAgent on 2026-11-26. The ledger records attribution,
+optional per-site Space-Track use and remaining research. Cross-host
 handoffs use remotely accessible immutable commits/artifacts and hashes, never
 an assumption that a local POC directory exists on the other host.
 
@@ -182,11 +182,12 @@ activate this exact bounded software/virtual sequence on `development/v1`:
 
 This supersedes the historical scheduling-only manual reservations on #523,
 #529 and #1393 for these five issues. Existing claims and each issue's technical
-acceptance still govern ownership and execution. The approved #527 checkpoint,
-#1402 contracts and #528 acquisition are delivered prerequisites; the wider
-#527 source/coverage/physical research remains research, and wider #526/#527/#530
-work is not blanket-activated. Configured-rig predictions do not establish
-accepted measured calibration, detection, physical visibility or sensitivity.
+acceptance still govern ownership and execution. The #527 software checkpoint,
+#1402 contracts and #528 acquisition are delivered prerequisites. The
+[#527 coverage and physical qualification work](planning/orbital-data-decision-527.md#remaining-research-and-qualification)
+and wider #526/#530 acceptance retain their own gates. Configured-rig prediction
+and accepted measured calibration, detection, visibility and sensitivity each
+require their own evidence.
 Deferred performance, native ARM, hardware/resolution qualification, broader V2,
 main/release promotion, automatic calibration write-back, automatic camera
 actions and external messaging retain their separate gates. This priority does

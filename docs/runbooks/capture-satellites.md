@@ -52,13 +52,10 @@ predictions. The capture input retains its own manifest independently of the
 currently installed source.
 The refresh client requests `FORMAT=CSV` and publishes `celestrak-gp-csv-v1`
 snapshots. Previously retained `celestrak-gp-json-v1` snapshots remain available
-for byte-identical replay. [Orbital refresh](orbital-elements-refresh.md#provider-policy)
-allows at most one attempt per two hours, halts on non-200 HTTP responses until
-an operator resumes, and waits at least 15 minutes after a 5xx response before
-another attempt. Prediction makes no provider requests. A supplemental
-Space-Track acquisition would require the site operator's own account and
-at most one poll per hour at a randomized minute. CameraAgent has no
-Space-Track client or shared HVO account.
+for byte-identical replay. Prediction uses local snapshots. See the
+[#527 source and update policy](../planning/orbital-data-decision-527.md#decision-ledger)
+for terms, attribution and the optional per-site Space-Track decision, and the
+[refresh runbook](orbital-elements-refresh.md#provider-policy) for CelesTrak operation.
 
 The source/time loader's ordinary startup/refresh warmup remains authoritative.
 This node performs any remaining local work after raw admission, on the existing
