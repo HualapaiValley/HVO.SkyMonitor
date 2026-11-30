@@ -14,6 +14,7 @@ using Microsoft.Extensions.Options;
 namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 
 [TestClass]
+[TestProperty("Area", "Transients")]
 public sealed class CausalSatelliteHeldOutQualificationTests
 {
     private const int Size = 512;
@@ -49,6 +50,9 @@ public sealed class CausalSatelliteHeldOutQualificationTests
     [
         new(Scene.Crossing, CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared, 1),
         new(Scene.BrightFade, CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared, 1),
+        new(Scene.FaintBoundaryMatch, CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared, 1),
+        new(Scene.SpatialNearMiss, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0),
+        new(Scene.ShortCollinearMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true),
         new(Scene.CrossingMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true),
         new(Scene.WrongShutterMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true),
         new(Scene.AircraftLike, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0),
@@ -83,7 +87,14 @@ public sealed class CausalSatelliteHeldOutQualificationTests
                 [0] = target
             };
             var sources = await CreateSourcesAsync(frames, token).ConfigureAwait(false);
-            var input = Extract(scenario.Scene, target, sources, CausalBackground(sources, token), token);
+            var background = CausalBackground(sources, token);
+            var input = Extract(scenario.Scene, target, sources, background, token);
+            if (scenario.Scene is Scene.FaintBoundaryMatch or Scene.SpatialNearMiss)
+            {
+                var noiseRms = BackgroundResidualRms(sources[0].Input.Pixels.Span, background.Product!.Pixels.Span);
+                TestContext.WriteLine(FormattableString.Invariant($"{scenario.Scene}: off-streak residual RMS={noiseRms:R} ADU"));
+                Assert.IsTrue(noiseRms is > 10 and < 20, scenario.Scene.ToString());
+            }
             var repeatedSources = await CreateSourcesAsync(frames, token).ConfigureAwait(false);
             var repeated = Extract(scenario.Scene, target, repeatedSources, CausalBackground(repeatedSources, token), token);
             var prediction = CreatePrediction(target.Descriptor, scenario.Scene, time);
@@ -103,7 +114,9 @@ public sealed class CausalSatelliteHeldOutQualificationTests
                 TransientCandidateExtractionJson.Serialize(repeated.Extraction), scenario.Scene.ToString());
             CollectionAssert.AreEqual(CausalSatelliteAssociationJson.Serialize(assessment),
                 CausalSatelliteAssociationJson.Serialize(repeatedAssessment), scenario.Scene.ToString());
-            results.Add(new(scenario, input, prediction, solution, assessment));
+            var result = new Evaluation(scenario, input, prediction, solution, assessment);
+            WriteResiduals(result);
+            results.Add(result);
         }
 
         var optical = results.Where(static result => result.Case.Disposition is not null).ToArray();
@@ -125,11 +138,18 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             $"unknown={withheld}/{adverse.Length}");
         TestContext.WriteLine(FormattableString.Invariant($"Repeated association calls: {associationTime.TotalMilliseconds:F1} ms"));
 
-        Assert.AreEqual((12, 11, 2, 4, 2, 5), (results.Count, optical.Length, matched.Length, confusers.Length, meteors.Length, adverse.Length));
-        Assert.AreEqual((0, 2, 0, 0, 5), (missed, correctTracks, falseMatches, meteorFalseMatches, withheld));
+        Assert.AreEqual((15, 14, 3, 6, 3, 5), (results.Count, optical.Length, matched.Length, confusers.Length, meteors.Length, adverse.Length));
+        Assert.AreEqual((0, 3, 0, 0, 5), (missed, correctTracks, falseMatches, meteorFalseMatches, withheld));
         Assert.IsLessThan(TimeSpan.FromSeconds(2), associationTime);
         foreach (var result in results)
             AssertCase(result);
+
+        var boundaryMatch = results.Single(static result => result.Case.Scene == Scene.FaintBoundaryMatch);
+        var nearMiss = results.Single(static result => result.Case.Scene == Scene.SpatialNearMiss);
+        CollectionAssert.AreEqual(
+            boundaryMatch.Input.Extraction.OrderedSources.Select(static source => source.Source.Locator.Artifact.ChecksumSha256).ToArray(),
+            nearMiss.Input.Extraction.OrderedSources.Select(static source => source.Source.Locator.Artifact.ChecksumSha256).ToArray(),
+            "The two boundary cases must use the same raw pixels at every temporal position.");
     }
 
     [TestMethod]
@@ -218,6 +238,39 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         candidate.PlausibleTrackCount > 0 || candidate.Disposition == CausalSatelliteDisposition.LikelySatellite ||
         candidate.Alternatives.Any(static alternative => alternative.Plausible));
 
+    private void WriteResiduals(Evaluation result)
+    {
+        foreach (var alternative in result.Assessment.Candidates.SelectMany(static candidate => candidate.Alternatives))
+        {
+            var track = result.Assessment.Tracks.Single(track => track.TrackSha256 == alternative.TrackSha256);
+            var residuals = alternative.Residuals;
+            var pathRatio = residuals.MaximumPathPixels / residuals.EnvelopePixels;
+            var endpointRatio = residuals.MaximumEndpointPixels / (2 * residuals.EnvelopePixels);
+            var lengthRatio = residuals.RelativeLengthError / .25;
+            var margin = 1 - Math.Max(pathRatio, Math.Max(endpointRatio, lengthRatio));
+            TestContext.WriteLine(FormattableString.Invariant(
+                $"{result.Case.Scene}/{track.ObjectIdentity.CatalogNumber}: plausible={alternative.Plausible}, score={alternative.ScoreMillionths}, path={residuals.MaximumPathPixels:R}, endpoint={residuals.MaximumEndpointPixels:R}, relative length={residuals.RelativeLengthError:R}, envelope={residuals.EnvelopePixels:R}, pose={residuals.PosePixels:R}, path margin={residuals.EnvelopePixels - residuals.MaximumPathPixels:R}, decision margin={margin:R}"));
+        }
+    }
+
+    private static double BackgroundResidualRms(ReadOnlySpan<byte> target, ReadOnlySpan<byte> background)
+    {
+        // This 32x32 patch is inside the aperture and away from the injected streak.
+        const int side = 32;
+        var sumSquares = 0d;
+        for (var y = 216; y < 216 + side; y++)
+        {
+            for (var x = 304; x < 304 + side; x++)
+            {
+                var index = (y * Size + x) * sizeof(ushort);
+                var residual = BinaryPrimitives.ReadUInt16LittleEndian(target[index..]) -
+                    BinaryPrimitives.ReadUInt16LittleEndian(background[index..]);
+                sumSquares += (double)residual * residual;
+            }
+        }
+        return Math.Sqrt(sumSquares / (side * side));
+    }
+
     private static void AssertCase(Evaluation result)
     {
         var (scenario, input, prediction, solution, assessment) = result;
@@ -261,6 +314,13 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         {
             Assert.AreEqual(scenario.Reason, assessment.Reason, label);
             Assert.IsEmpty(assessed.Alternatives, label);
+            if (scenario.Scene == Scene.PoorClock)
+            {
+                var track = Assert.ContainsSingle(prediction.Tracks, label);
+                Assert.AreEqual(.2, assessment.Astrometry?.Clock?.MaximumErrorSeconds, label);
+                Assert.AreEqual(assessment.Astrometry?.Clock, track.Timing.Clock, label);
+                Assert.AreEqual(.2, Assert.ContainsSingle(assessment.Tracks, label).Uncertainty.Clock.Value, label);
+            }
             return;
         }
 
@@ -282,6 +342,36 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             Assert.IsTrue(assessed.Alternatives.All(static alternative => alternative.Plausible), label);
             CollectionAssert.AreEquivalent(new[] { Primary, Neighbor },
                 assessment.Tracks.Select(static track => track.ObjectIdentity).ToArray(), label);
+            Assert.HasCount(2, assessment.Tracks.Select(static track => track.RecordSha256).Distinct(StringComparer.Ordinal), label);
+        }
+        if (scenario.Scene == Scene.Crossing)
+        {
+            var ranked = assessed.Alternatives.Select(alternative =>
+                (assessment.Tracks.Single(track => track.TrackSha256 == alternative.TrackSha256).ObjectIdentity, alternative.Plausible));
+            CollectionAssert.AreEqual(new[] { (Primary, true), (Neighbor, false) }, ranked.ToArray(), label);
+        }
+        if (scenario.Scene is Scene.FaintBoundaryMatch or Scene.SpatialNearMiss or Scene.ShortCollinearMeteor)
+        {
+            var residuals = Assert.ContainsSingle(assessed.Alternatives, label).Residuals;
+            Assert.IsGreaterThan(1, residuals.EnvelopePixels, label);
+            Assert.IsLessThan(2 * residuals.EnvelopePixels, residuals.MaximumEndpointPixels, label);
+            var pathRatio = residuals.MaximumPathPixels / residuals.EnvelopePixels;
+            switch (scenario.Scene)
+            {
+                case Scene.FaintBoundaryMatch:
+                    Assert.IsTrue(pathRatio is > .8 and < 1, label);
+                    Assert.IsLessThan(.25, residuals.RelativeLengthError, label);
+                    Assert.IsGreaterThan(Math.Max(1, residuals.EnvelopePixels - residuals.PosePixels!.Value), residuals.MaximumPathPixels, label);
+                    break;
+                case Scene.SpatialNearMiss:
+                    Assert.IsTrue(pathRatio is > 1 and < 1.2, label);
+                    Assert.IsLessThan(.25, residuals.RelativeLengthError, label);
+                    break;
+                case Scene.ShortCollinearMeteor:
+                    Assert.IsLessThan(1, pathRatio, label);
+                    Assert.IsGreaterThan(.25, residuals.RelativeLengthError, label);
+                    break;
+            }
         }
     }
 
@@ -309,6 +399,13 @@ public sealed class CausalSatelliteHeldOutQualificationTests
     private static RawFrame RenderFrame(StarField field, Scene scene, int offset)
     {
         var pixels = field.Baseline.ToArray();
+        if (scene is Scene.FaintBoundaryMatch or Scene.SpatialNearMiss)
+        {
+            var noise = new double[Size * Size];
+            MeasuredStellarAssociationFixtures.AddNoise(noise, 53013 + offset, 12);
+            for (var i = 0; i < noise.Length; i++)
+                Add(i % Size, i / Size, (int)Math.Round(noise[i]));
+        }
         if (scene == Scene.HotPixel)
         {
             Add(252, 236, 25_000);
@@ -320,6 +417,15 @@ public sealed class CausalSatelliteHeldOutQualificationTests
                 case Scene.BrightFade:
                     for (var x = 238; x <= 274; x++)
                         Add(x, 274, x is >= 249 and <= 251 ? ushort.MaxValue : 2_200 - 35 * (x - 238));
+                    break;
+                case Scene.FaintBoundaryMatch:
+                case Scene.SpatialNearMiss:
+                    for (var x = 234; x <= 272; x++)
+                        Add(x, 220, 150);
+                    break;
+                case Scene.ShortCollinearMeteor:
+                    for (var x = 244; x <= 258; x++)
+                        Add(x, 220, 1_100);
                     break;
                 case Scene.CrossingMeteor:
                     for (var y = 220; y <= 260; y++)
@@ -369,7 +475,7 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         {
             var pixel = pixels.AsSpan(2 * (y * Size + x), 2);
             var value = BinaryPrimitives.ReadUInt16LittleEndian(pixel);
-            BinaryPrimitives.WriteUInt16LittleEndian(pixel, (ushort)Math.Min(ushort.MaxValue, value + signal));
+            BinaryPrimitives.WriteUInt16LittleEndian(pixel, (ushort)Math.Clamp(value + signal, 0, ushort.MaxValue));
         }
     }
 
@@ -437,15 +543,20 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         };
         var associations = MeasuredStellarAssociationJson.Parse(measured.Payload).Associations;
         Assert.IsNotNull(associations);
-        var clock = scene == Scene.PoorClock ? GoodClock with { MaximumErrorSeconds = .2 } : GoodClock;
         var context = new MeasuredAstrometryContextV1(MeasuredAstrometryContextV1.CurrentSchemaVersion,
             new(capture.CaptureId, capture.RawArtifactId, capture.DescriptorSha256, capture.RawSha256,
                 MeasuredAstrometryFixture.Hash("synthetic-observer"), Observer, capture.Exposure.StartUtc, capture.Exposure.EndUtc,
                 associations.Measurement.AlgorithmVersion, associations.Measurement.SettingsIdentitySha256),
             Projection, Rig.Optics.CalibrationVersion, capture.MeasuredLayoutSha256, field.Metadata, field.Stars, true, 7,
             AstrometricConventions.CoordinateModel, new(field.Metadata.Name, field.Metadata.Version, "fixture", "unspecified"),
-            measured.ArtifactId, associations.AssociationIdentitySha256, measured.RecipeIdentitySha256, clock, null);
-        var uncertainty = new AstrometricUncertaintyOptions(SystematicPixelSigma: .08);
+            measured.ArtifactId, associations.AssociationIdentitySha256, measured.RecipeIdentitySha256, ClockForScene(scene), null);
+        var systematicPixelSigma = scene switch
+        {
+            Scene.FaintBoundaryMatch or Scene.SpatialNearMiss => .75,
+            Scene.ShortCollinearMeteor => 2.75,
+            _ => .08
+        };
+        var uncertainty = new AstrometricUncertaintyOptions(SystematicPixelSigma: systematicPixelSigma);
         var options = MeasuredAstrometryFixture.Options with
         {
             Uncertainty = scene == Scene.WeakGeometry ? uncertainty with { MinimumFittingStars = 200 } : uncertainty
@@ -474,6 +585,9 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             File.ReadAllBytes(Path.Combine(root, "leap-seconds.list")));
     }
 
+    private static AstrometricClockFacts ClockForScene(Scene scene) =>
+        scene == Scene.PoorClock ? GoodClock with { MaximumErrorSeconds = .2 } : GoodClock;
+
     private static Prediction CreatePrediction(ReconstructionDescriptor capture, Scene scene, OrbitalTimeData time)
     {
         if (scene == Scene.Missing)
@@ -487,7 +601,7 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         var snapshot = CreateSnapshot(scene);
         var exposure = new OrbitalUtcInterval(capture.Timing.ExposureStartedUtc, capture.Timing.ExposureEndedUtc);
         var timing = new OrbitalTimingFacts(exposure, OrbitalTimingBasis.Reported, capture.Timing.ReadoutCompletedUtc,
-            OrbitalTimingBasis.Reported, "synthetic-shutter", GoodClock);
+            OrbitalTimingBasis.Reported, "synthetic-shutter", ClockForScene(scene));
         var availability = new CaptureOrbitalAvailabilityV1(CaptureOrbitalAssessmentMode.OriginalAvailability,
             capture.Timing.DurableIngressUtc, capture.Timing.DurableIngressUtc, Start.AddDays(-1));
         var geometry = new OrbitalGeometryFacts(OrbitalGeometryBasis.ConfiguredRig, RigHash,
@@ -521,7 +635,7 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         var model = new OrbitalElementModel("EARTH", "TEME", "UTC", "SGP4", OrbitalContract.GpDerivativeConvention,
             OrbitalContract.CelesTrakGpProfile, software, software);
         var epoch = Start.AddHours(scene == Scene.Stale ? -72 : -3);
-        OrbitalObjectIdentity[] objects = scene == Scene.NearParallel ? [Primary, Neighbor] : [Primary];
+        OrbitalObjectIdentity[] objects = scene is Scene.Crossing or Scene.NearParallel ? [Primary, Neighbor] : [Primary];
         var records = objects.Select((identity, index) => OrbitalContract.CreateRecord(new(string.Empty, identity, Dataset,
             null, null, null, null, null, epoch, null, null, model,
             new(15, .001, 50, 10, 20, 30 + index, 0, 0, 0, 0, "U", null, null)))).ToArray();
@@ -543,7 +657,11 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             facts.StartEpochAgeHours, facts.EndEpochAgeHours, facts.Freshness, facts.SourceValidity, plan.PopulationCoverage);
         var (start, end) = scene switch
         {
+            Scene.Crossing when record.ObjectIdentity == Neighbor => (new PixelPoint(233.5, 224), new PixelPoint(271.5, 233.5)),
             Scene.BrightFade => (new PixelPoint(274.5, 274.5), new PixelPoint(238.5, 274.5)),
+            Scene.FaintBoundaryMatch => (new PixelPoint(234.5, 222.15), new PixelPoint(272.5, 222.15)),
+            Scene.SpatialNearMiss => (new PixelPoint(234.5, 222.55), new PixelPoint(272.5, 222.55)),
+            Scene.ShortCollinearMeteor => (new PixelPoint(240.5, 220.5), new PixelPoint(262.5, 220.5)),
             Scene.WrongShutterMeteor => (new PixelPoint(251.5, 207.5), new PixelPoint(286.5, 207.5)),
             Scene.AircraftLike => (new PixelPoint(271.5, 278.5), new PixelPoint(307.5, 278.5)),
             Scene.NearParallel when record.ObjectIdentity == Neighbor => (new PixelPoint(216.5, 258.7), new PixelPoint(254.5, 258.7)),
@@ -560,7 +678,7 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         return OrbitalPredictionJson.CreateTrack(new(OrbitalPredictionJson.TrackSchemaVersion, string.Empty, lineage,
             window, window, plan.Observer, plan.Geometry, plan.Timing, plan.Model, samples,
             [new(0, clipped ? 2 : 3, OrbitalClipReason.WindowBoundary, clipped ? OrbitalClipReason.Aperture : OrbitalClipReason.WindowBoundary)],
-            new(new(null, "degrees", "physical orbit error unknown"), new(GoodClock.MaximumErrorSeconds, "seconds", "reported bound"),
+            new(new(null, "degrees", "physical orbit error unknown"), new(plan.Timing.Clock.MaximumErrorSeconds, "seconds", "reported bound"),
                 new(null, "pixels", "configured rig"), new(.05, "pixels", "synthetic sampling bound")),
             new(.5, .1, .5, .05), OrbitalExecutionStatus.Complete, OrbitalPredictionReason.None));
     }
@@ -568,7 +686,11 @@ public sealed class CausalSatelliteHeldOutQualificationTests
     private static Guid Id(Scene scene, int sequence, int slot) =>
         new((int)scene, (short)sequence, (short)slot, 0x53, 0, 0, 0, 0, 0, 0, 3);
 
-    private enum Scene { Crossing, BrightFade, CrossingMeteor, WrongShutterMeteor, AircraftLike, HotPixel, NearParallel, Stale, Missing, WeakGeometry, PoorClock, Clipped }
+    private enum Scene
+    {
+        Crossing, BrightFade, CrossingMeteor, WrongShutterMeteor, AircraftLike, HotPixel, NearParallel, Stale, Missing, WeakGeometry,
+        PoorClock, Clipped, FaintBoundaryMatch, SpatialNearMiss, ShortCollinearMeteor
+    }
     private sealed record SceneCase(Scene Scene, CausalSatelliteDisposition? Disposition, CausalSatelliteReason Reason, int PlausibleTracks, bool Meteor = false);
     private sealed record RawFrame(ReconstructionDescriptor Descriptor, CausalSatelliteCaptureV1 Capture, ProcessingArtifact Artifact);
     private sealed record StarField(CelestialCatalogObject[] Stars, CatalogMetadata Metadata, VisibleScene Visible, ReadOnlyMemory<byte> Baseline);
