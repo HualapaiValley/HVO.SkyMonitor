@@ -1,10 +1,17 @@
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Orbital;
+using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.Processing.Tests;
 using HVO.SkyMonitor.TestSupport;
+using Microsoft.Extensions.Options;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 
@@ -120,6 +127,97 @@ public sealed class CaptureSatelliteBindingTests
     }
 
     [TestMethod]
+    public async Task ShippedStepRecordsExactCaptureBindingAndPredictsAtExposureMidpoint()
+    {
+        const string nodeId = "satellite";
+        var fixture = new CaptureSatelliteFixture(rawVariant: "retained-camera-raw");
+        var descriptor = fixture.Descriptor;
+        var exposure = new OrbitalUtcInterval(descriptor.Timing.ExposureStartedUtc, descriptor.Timing.ExposureEndedUtc);
+        var duration = exposure.EndUtc - exposure.StartUtc;
+        var midpoint = exposure.StartUtc.AddTicks(duration.Ticks / 2);
+        var raw = AsFrameArtifact(descriptor, fixture.Raw.Payload, descriptor.Artifact.CreatedUtc);
+        Assert.IsTrue(raw.Frame.TimestampUtc > exposure.EndUtc, "The frame timestamp must differ from both shutter bounds.");
+        Assert.AreNotEqual(duration, raw.Frame.Metadata.Exposure, "The observed interval must differ from the nominal integration.");
+
+        var submission = CaptureSatelliteIntegrationTests.Submission(fixture);
+        var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, descriptor, "raw.bin");
+        var receipt = new RawCaptureReceipt(RawIngressOutcome.Committed, manifest, CaptureContractJson.ComputeManifestSha256(manifest));
+        var context = new CaptureProcessingContext(fixture.Configuration, submission with
+        {
+            Result = submission.Result with { Frame = raw.Frame, Artifacts = new FrameArtifactSet(raw), AcquisitionTiming = null }
+        }, receipt);
+        context.BeginNode(nodeId, [], ["$raw"]);
+
+        var token = TestContext.CancellationToken;
+        var snapshot = OrbitalSnapshotReadResult.Available(fixture.Snapshot);
+        var manifestSha = fixture.Snapshot.Manifest.ManifestSha256;
+        var snapshots = new Mock<IOrbitalSnapshotReader>(MockBehavior.Strict);
+        snapshots.Setup(reader => reader.ReadCurrentAsync(token)).ReturnsAsync(snapshot);
+        snapshots.Setup(reader => reader.ReadExactAsync(manifestSha, token)).ReturnsAsync(snapshot);
+        var orbital = new Mock<IOrbitalElementsStore>(MockBehavior.Strict);
+        orbital.Setup(store => store.AddReferenceAsync(manifestSha, It.IsAny<string>(), token)).ReturnsAsync(true);
+        var time = new Mock<ICameraAgentOrbitalTimeSource>(MockBehavior.Strict);
+        time.Setup(source => source.ResolveAsync(It.IsAny<OrbitalUtcInterval>(), token))
+            .Returns((OrbitalUtcInterval window, CancellationToken _) =>
+            {
+                Assert.AreEqual(exposure, window, "Time data must resolve over the descriptor's exact exposure interval.");
+                return ValueTask.FromResult(new CameraAgentOrbitalTimeResolution(CameraAgentOrbitalTimeDataSource.Override,
+                    CameraAgentOrbitalTimeDataProblem.None, fixture.Time));
+            });
+
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-satellite-binding");
+        try
+        {
+            var hostOptions = Options.Create(new CameraAgentHostOptions { RawIngressRoot = root });
+            var clock = new CaptureSatelliteIntegrationTests.Clock(descriptor.Timing.DurableIngressUtc);
+            using var processing = new SqliteCaptureProcessingStore(hostOptions, clock);
+            var work = new CaptureSatelliteWorkStore(hostOptions, processing, orbital.Object, clock);
+            var recorded = new List<ProcessingExecutionRequest>();
+            var step = new CaptureSatelliteTracksProcessingStep(new(nodeId, CaptureSatelliteTracksProcessingStep.Alias, 0), new()
+            {
+                CatalogNumbers = ["25544"],
+                // Half-second steps put a sample boundary at the midpoint of this five-second exposure.
+                Bounds = fixture.Input.Plan.Bounds with { MaximumSampleStepSeconds = .5 },
+                OverrideTimeDataAvailableUtc = fixture.Input.Plan.Availability.TimeDataAvailableUtc
+            }, work, snapshots.Object, time.Object)
+            {
+                ExecutionRequestRecordedForTest = recorded.Add
+            };
+
+            await step.ProcessAsync(context, token).ConfigureAwait(false);
+
+            var request = Assert.ContainsSingle(recorded);
+            var input = Assert.ContainsSingle(request.Inputs);
+            Assert.AreEqual(descriptor.Artifact.ArtifactId, request.InputArtifactId, "The recorded request must select the exact raw artifact.");
+            Assert.AreEqual(ProcessingInputSelector.Raw(descriptor.Artifact.Variant), request.Input);
+            Assert.AreEqual(descriptor.Artifact.ArtifactId, input.ArtifactId);
+            Assert.AreEqual(descriptor.Capture.CaptureId, input.CaptureId, "The recorded input must carry the exact capture ID.");
+            Assert.AreEqual(descriptor.Capture.CaptureSequence, input.CaptureSequence);
+            Assert.AreEqual(CaptureContractJson.ComputeDescriptorSha256(descriptor), input.DescriptorIdentitySha256,
+                "The recorded input must retain the exact descriptor identity.");
+            Assert.AreEqual(descriptor.Artifact.CreatedUtc, input.CreatedUtc);
+            Assert.AreEqual(exposure.StartUtc, input.ObservationStartedUtc, "The recorded input must carry the exact exposure start.");
+            Assert.AreEqual(exposure.EndUtc, input.ObservationEndedUtc, "The recorded input must carry the exact exposure end.");
+            var selected = Assert.ContainsSingle(context.GetCurrentInputEvidence().Where(entry => entry.Selected));
+            Assert.AreEqual(request.InputArtifactId, selected.ArtifactId);
+
+            var evidence = Assert.ContainsSingle(context.ProcessingProducts.Where(product => product.SchemaVersion == CaptureSatelliteProducts.InputSchema));
+            var output = Assert.ContainsSingle(context.ProcessingProducts.Where(product => product.SchemaVersion == CaptureOrbitalPredictionJson.SchemaVersion));
+            var plan = CaptureSatelliteProducts.Restore(CaptureSatelliteProducts.ParseInput(evidence.Payload.Span), snapshot);
+            var prediction = CaptureOrbitalPredictionJson.Parse(output.Payload.Span, plan);
+            var track = Assert.ContainsSingle(prediction.Tracks);
+            Assert.AreEqual(exposure, prediction.Input.Timing.Exposure);
+            Assert.AreEqual(exposure, track.RequestedInterval);
+            Assert.AreEqual(exposure, track.CoveredInterval);
+            Assert.IsTrue(track.Samples.Any(sample => sample.Utc == midpoint), "The track must sample the exact exposure midpoint.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task GenericRawSourceCannotSubstituteForDescriptorExactSource()
     {
         var fixture = new CaptureOrbitalPredictionFixture();
@@ -137,10 +235,11 @@ public sealed class CaptureSatelliteBindingTests
         Assert.IsEmpty(outcome.Products);
     }
 
-    private static FrameArtifact AsFrameArtifact(ReconstructionDescriptor descriptor, ReadOnlyMemory<byte> payload)
+    private static FrameArtifact AsFrameArtifact(ReconstructionDescriptor descriptor, ReadOnlyMemory<byte> payload,
+        DateTimeOffset? frameTimestampUtc = null)
     {
         var layout = descriptor.Layout;
-        var frame = new CameraFrame(descriptor.Timing.ExposureStartedUtc, layout.Width, layout.Height,
+        var frame = new CameraFrame(frameTimestampUtc ?? descriptor.Timing.ExposureStartedUtc, layout.Width, layout.Height,
             layout.PixelFormat, payload,
             new(descriptor.Controls.EffectiveExposure, descriptor.Controls.EffectiveGain, 0), layout.StrideBytes)
         { Layout = layout };
