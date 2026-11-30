@@ -12,15 +12,21 @@ HYG 4.4 catalog.
 For a direct launch on Linux, `DOTNET_ENVIRONMENT=StandaloneProductionSmoke`
 loads the checked-in `appsettings.StandaloneProductionSmoke.json`. Startup
 validates the `CameraAgent:Silo` settings. For storage readiness, use a
-dedicated, initialized Silo binding with its bucket marker, writer fence, and
-scoped writer credential. A fresh application state directory needs a binding
+dedicated, initialized Silo binding with a versioned bucket, bucket marker,
+writer fence, and scoped writer credential. See the
+[Silo qualification bootstrap](../../scripts/lib/cameraagent_silo_qualification.py)
+for a provisioning example. A fresh application state directory needs a binding
 with no existing publication journal. Use an endpoint the host can reach.
 Installer-provisioned pairs use the `hvo-silo` alias on an
 internal Compose network and publish no Silo port. [Silo runtime topology](cameraagent-silo-runtime.md#supported-topology)
 
 Set `HVO_KEY_PER_FILE_DIRECTORY` to an existing absolute directory readable by
-CameraAgent and protected from other users. Use each key below as a filename
-and the corresponding value as its contents.
+CameraAgent and protected from other users. Set `HVO_SETTINGS_FILE` alongside it
+to an absolute file path in an existing directory. The file itself is optional.
+The explicit path avoids startup failure when `<contentRoot>/App_Data/` is
+missing on a clean checkout and prevents a stray `appsettings.local.json` there
+from overriding settings. Use each key below as a filename in the key-per-file
+directory and the corresponding value as its contents.
 
 | Filename | Value |
 | --- | --- |
@@ -52,6 +58,7 @@ following command from the repository root.
   state_root=/path/to/smoke-state
   DOTNET_ENVIRONMENT=StandaloneProductionSmoke \
   HVO_KEY_PER_FILE_DIRECTORY=/path/to/smoke-silo-settings \
+  HVO_SETTINGS_FILE=/abs/existing-dir/appsettings.local.json \
   CameraAgent__RawIngressRoot="$state_root" \
   Catalog__Root=/var/lib/hvo-sky/catalogs/hyg-v44-production \
   LocalIdentity__AdminPasswordFile=/path/to/smoke-owner-password \
