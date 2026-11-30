@@ -259,13 +259,12 @@ public sealed partial class InstallerFlowTests
     }
 
     [TestMethod]
-    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow("low-headroom", "must keep")]
     [DataRow("non-ext4", "must be on a local ext4 filesystem")]
     public async Task SiloInstall_RefusesLowHeadroomOrNonExt4DataRootBeforeMutation(string condition, string expectedRefusal)
     {
-        var bundle = RequireCatalogBundle();
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
+        var bundle = Path.Combine(root, "unused-catalog-bundle");
         var instanceId = Guid.NewGuid();
         using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId);
         if (condition == "low-headroom")
@@ -376,7 +375,7 @@ public sealed partial class InstallerFlowTests
             if (firstBootContract is not null) labels[SiloInstallation.FirstBootContractLabel] = firstBootContract;
             inner = new InstallerProcessRunner(imageId, root, instanceId) { Labels = labels };
             silo = new SiloHarness(Paths, instanceId, seed: false).Defaults();
-            silo.SiloImage = SiloImagePin.ForArchitecture("amd64")!.ConfigDigest;
+            silo.SiloImage = silo.Platform.ConfigDigest;
             silo.SiloManifest = null;
             silo.CameraAgentExists = false;
             silo.NetworkMembers.Remove(silo.CameraAgentId);
