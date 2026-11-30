@@ -38,7 +38,7 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
 {
     private const string MetricName = "hvo_cameraagent_metrics_auth_probe";
 
-    private static readonly Meter ProbeMeter = new("HVO.SkyMonitor.CameraAgent.Tests.MetricsAuthorization");
+    private static readonly Meter ProbeMeter = new(Common.Capture.Distribution.CaptureLaneTelemetry.MeterName);
     private static readonly Counter<long> Probe = ProbeMeter.CreateCounter<long>(MetricName);
 
     [TestMethod]
@@ -143,7 +143,7 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
         CameraAgentWorkloadTelemetry.RecordMaterializationPending(-1);
         for (var index = 0; index < 100; index++)
         {
-            Probe.Add(1, new KeyValuePair<string, object?>("sample", index));
+            Probe.Add(1, new KeyValuePair<string, object?>("lane", $"configured-{index}"));
         }
 
         using var response = await client.GetAsync(new Uri("/metrics", UriKind.Relative)).ConfigureAwait(false);
@@ -172,7 +172,7 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
         Assert.IsTrue(samples.Any(line => line.StartsWith("dotnet_gc_last_collection_heap_size_bytes{", StringComparison.Ordinal) &&
             HasSampleLabel(line, "gc_heap_generation")));
         var probeSamples = samples.Where(line => line.StartsWith(MetricName, StringComparison.Ordinal)).ToArray();
-        Assert.AreEqual(64, probeSamples.Count(line => line.Contains("sample=", StringComparison.Ordinal)),
+        Assert.AreEqual(64, probeSamples.Count(line => HasSampleLabel(line, "lane")),
             string.Join('\n', probeSamples));
         Assert.IsTrue(probeSamples.Any(line => line.Contains("otel_metric_overflow", StringComparison.Ordinal)));
         AssertDashboardMatchesProfilingScrape(samples);

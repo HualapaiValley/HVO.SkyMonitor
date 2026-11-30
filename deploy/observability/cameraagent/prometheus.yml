@@ -14,7 +14,7 @@ scrape_configs:
     authorization:
       type: Bearer
       credentials_file: /run/secrets/cameraagent-metrics-token
-    sample_limit: 10000
+    sample_limit: 4000
     body_size_limit: 4MB
     static_configs:
       - targets: ['cameraagent.example.invalid:443']
