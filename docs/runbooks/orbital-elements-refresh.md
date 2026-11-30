@@ -4,7 +4,8 @@ Standalone CameraAgent refresh (#528) makes one bounded CelesTrak GP CSV/OMM
 request for the `active` group. It validates and normalizes the input into the
 [orbital-elements-v1 contract](../contracts/orbital-elements-v1.md), publishes an
 immutable content-addressed snapshot and activates it atomically for the verified
-local reader. See the [#527 source, attribution and update policy](../planning/orbital-data-decision-527.md).
+local reader. The [#527 source, attribution and update policy](../planning/orbital-data-decision-527.md)
+governs the acquisition and use of those snapshots.
 
 Refresh is disabled by default. Nothing on the frame path makes a network request:
 consumers read the last activated snapshot from local storage.
@@ -51,8 +52,8 @@ an operator command can bypass it.
   halt, with no valid HTTP status recorded:
   - a status line outside 100–599 (`orbital.invalid-http-status`);
   - an attempt that may have reached the provider but whose outcome was never durably
-    recorded (`orbital.provider-outcome-unknown`). See
-    [Crash Recovery](#crash-recovery).
+    recorded (`orbital.provider-outcome-unknown`). The
+    [crash recovery](#crash-recovery) procedure describes how interrupted attempts settle.
 
   The halt's HTTP status is then absent. It is never shown as 0, 200, 403 or 429. The
   same resume rules apply.
@@ -67,15 +68,13 @@ an operator command can bypass it.
   Treat a 403 or 429 as a refusal of the shared address. Coordinate the stop and
   `5xx` backoff rules across installations sharing that egress before resuming.
 - **No redistribution.** Raw and quarantined provider bytes stay on this CameraAgent's
-  host, under the store root. #528 never sends the feed or its quarantine evidence to
-  any other service. Local `cameraagent backup` archives do contain them,
-  because the store, `raw/` and `quarantine/` included, lies inside the instance a
-  backup copies. Keep those archives owner-only, and do not redistribute them or share
-  them with third parties. See [Backup And Restore](#backup-and-restore).
+  host, under the store root. The [backup and restore](#backup-and-restore) procedure
+  covers the local copies of `raw/` and `quarantine/` in `cameraagent backup`
+  archives. Keep those archives owner-only and out of third-party custody.
 
 Request facts:
 
-- URI: `https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=CSV`.
+- The URI `https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=CSV` is fixed.
 - Dataset key: `celestrak:gp:active`.
 - Profile: `celestrak-gp-csv-v1`. The client accepts `text/csv` and `text/plain`
   with no charset or with UTF-8. A validated CSV header identifies the OMM columns.
@@ -181,12 +180,11 @@ history.
 
 ### Satellite Planning Time Data
 
-Satellite planning also needs Earth-orientation and leap-second data. Orbital
-refresh does not supply it. Each CameraAgent release bundles one verified pair at
-`/app/time-data/` in the image, so turning **Satellite planning** on needs no
-hand-placed files. The setup panel and `hvo-sky time-data` show the active source,
-the planning coverage end, the final and predicted Earth-orientation coverage and
-the leap-second expiry.
+Satellite planning also needs Earth-orientation and leap-second data. Each CameraAgent
+release bundles a verified pair in its `time-data/` directory, so turning
+**Satellite planning** on needs no hand-placed files. The setup panel and
+`hvo-sky time-data` show the active source, the planning coverage end, the final
+and predicted Earth-orientation coverage and the leap-second expiry.
 
 - **Overrides.** Setting any of `CameraAgent:SatellitePlanning:EarthOrientationPath`,
   `EarthOrientationSha256`, `LeapSecondsPath` or `LeapSecondsSha256` selects an
@@ -230,8 +228,9 @@ the leap-second expiry.
   `.time-data/` itself is ignored by older releases and needs no snapshot.
 - **Release step.** Before a release tag, run `scripts/time-data:update` on a Linux
   host and commit the refreshed snapshot. It restores the previous snapshot if it is
-  interrupted or the parse fails. See
-  [Bundled and refreshed time data](../astronomy/bundled-time-data-v1.md).
+  interrupted or the parse fails. The
+  [bundled and refreshed time data](../astronomy/bundled-time-data-v1.md) guide
+  describes the update and its validation.
 
 ## Status, Refresh And Resume
 
@@ -672,7 +671,8 @@ at most 32 MiB each.
    response bytes. Legacy `quarantine/<rawSha256>.json` files from earlier releases
    are migrated to `.raw` automatically on startup through the ledger-aware move.
 3. Inspect a copy. Do not edit, rename or delete files in the store.
-4. Keep the copy local under the [#527 data use policy](../planning/orbital-data-decision-527.md#attribution-and-permitted-use).
+4. The [#527 data use policy](../planning/orbital-data-decision-527.md#attribution-and-permitted-use)
+   requires the copy to stay local.
 
 **Legacy malformed JSON quarantine upgrade note (`v0.9.1-rc.2`).** An earlier release
 that quarantined a malformed `orbital.json-syntax` body wrote it to
@@ -846,57 +846,46 @@ licence for the feed:
 - Share checksums, manifest identities and counts instead of bytes.
 
 Before setting `Enabled` to `true` on a new store, use the recorded timing and halt
-evidence to follow the checks in
-[Integrity Failure And Store Replacement](#integrity-failure-and-store-replacement).
+evidence to complete the [store replacement](#integrity-failure-and-store-replacement) checks.
 
 ## Backup And Restore
 
-`cameraagent backup` copies every folder and regular file of the instance root, and
-the store lies inside it: `<RawIngressRoot>` is the container's `/app/data/raw`, bound
-from the instance's `state/raw`. The store is not one of the SQLite stores a backup
-snapshots, so it is copied as files while the instance is stopped (a backup stops a
-running instance first): the database with any `-wal` and `-shm` sidecars, `raw/`,
-`quarantine/`, `payloads/` and `manifests/`.
+On a Silo installation, `cameraagent backup` drains and stops CameraAgent before
+taking a verified SQLite snapshot of `orbital-elements.db`. It also copies the
+store's `raw/`, `quarantine/`, `payloads/` and `manifests/` content from the instance's
+`state/raw`, which backs `CameraAgent:RawIngressRoot`.
 
 - Backup archives are the service account's alone on the host
   (`<product-root>/backups`, mode 0700, files 0600). Copy one only to owner-controlled
   storage.
-- Do not redistribute an archive or share it with a third party. It holds CelesTrak's
-  response bytes, as described in [Removing Orbital Data](#removing-orbital-data).
+- Keep archives for local use. The [orbital data removal](#removing-orbital-data)
+  procedure explains the restrictions on backup copies of CelesTrak response bytes.
 
 `cameraagent reset-state` deletes the whole raw tree, the store included. The checks
 in [Integrity Failure And Store Replacement](#integrity-failure-and-store-replacement)
 then apply before refresh is enabled again.
 
-**Restoring an older archive rewinds the provider state.** `cameraagent restore` puts
-the instance root back exactly as it was archived, so the orbital store comes back as
-of the backup, with its floor, halt and attempt history. A halt, floor or attempt
-recorded after the backup is lost, and nothing carries it forward. An archive taken
-before the store existed restores no store at all, so the instance starts with an
-empty one, with no floor and no halt. Upgrade checkpoints and pending-upgrade
-recovery leave `.orbital-elements/` in place (see [Rollback](#rollback)). Before
-you restore an archive older than the latest halt or attempt:
+**Orbital provider state during Silo recovery.** Follow the
+[sealed backup recovery](cameraagent-silo-runtime.md#verify-and-stage-a-sealed-backup-after-loss)
+procedure to stage the backup at its recorded cutoff and activate a replacement.
+With authenticated retirement evidence, activation carries forward the surviving
+orbital provider ledger and content. After total primary loss, the orbital ledger
+starts from the sealed backup. A new recovery generation preserves an existing
+provider halt or records `orbital.recovery-provider-authority-unknown`.
 
-1. While the instance still runs, record the status fields listed in step 1 of
-   [Removing Orbital Data](#removing-orbital-data).
-2. Make sure refresh is disabled (`CameraAgent:OrbitalElements:Enabled=false`) in the
-   restored instance before it runs. A restore also brings back the archive's
-   configuration, including the operator settings file, so a setting changed on the
-   live instance before the restore does not survive it. A restore leaves the instance
-   uninstalled, so set the value after the restore and before `cameraagent reinstall`
-   starts it.
-3. Before re-enabling refresh, use the evidence from step 1 or the logs to follow
-   the [store replacement checks](#integrity-failure-and-store-replacement).
-   Confirm the attempt floor and any `5xx` backoff have elapsed and any halt has
-   been resolved. Determine provider status without sending test requests.
+If the source is still available, record the status fields in step 1 of the
+[orbital data removal](#removing-orbital-data) procedure before retiring it. Before
+resuming provider requests, use that evidence or the logs to complete the
+[store replacement](#integrity-failure-and-store-replacement) checks. Confirm
+the latest attempt floor and any `5xx` backoff have elapsed and resolve the halt.
+Determine provider status without sending test requests.
 
 ## Rollback
 
-**Installer snapshots never touch the orbital store.** A migrating upgrade's database
-snapshot covers the installer's snapshot set. The image declares `orbitalElements`
+**Upgrade checkpoints preserve the orbital store.** The migrating upgrade's
+database checkpoint omits the orbital store. The image declares `orbitalElements`
 with writes 1 and reads 1 to 1. Pending-upgrade recovery preserves the orbital
-store's floor, halt and request history. For an explicit restore, follow the
-provider-state steps under [Backup And Restore](#backup-and-restore).
+store's floor, halt and request history.
 
 `OrbitalElementsRefresh` is a value appended to the closed `LocalAutomationTaskKind`
 enumeration. It is stored by name in `<RawIngressRoot>/.automation/local-automations.db`.
@@ -911,8 +900,10 @@ A CameraAgent build from before #528 cannot parse that name, and it fails closed
 - Retained revisions and runs still embed the task kind after definition removal.
 
 After upgrade commit, preserve the automation journal and orbital store. Use a
-forward repair that reads the existing state or follow the explicit backup and
-restore procedure. [CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
+forward repair that reads the existing state or follow the
+[backup and restore](#backup-and-restore) procedure for explicit recovery.
+The [CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle) runbook
+describes the supported upgrade and recovery operations.
 
 Never delete history, edit rows or lower counters in either store. The triggers
 refuse most of these changes, and working around them would break the idempotency,
@@ -956,11 +947,9 @@ in `docs/hvo-install-contract.md`.
     `currentPayloadSha256`.
   - Raw provider response: `Manifest.Sources[].RawSha256`.
   - Each record also carries its own `RecordSha256`.
-- **Time inputs.** #528 does not supply Earth-orientation parameters or leap-second
-  inputs. The host resolves approved local EOP and leap-second inputs separately: the
-  release-bundled pair or an explicit override (#1474, see
-  [Satellite Planning Time Data](#satellite-planning-time-data)).
-  #528 adds no implicit zero-EOP or default-clock behaviour.
+- **Time inputs.** The [satellite planning time data](#satellite-planning-time-data)
+  section describes how the host resolves local Earth-orientation and leap-second
+  inputs. #528 adds no implicit zero-EOP or default-clock behaviour.
 - **Scope.** #528 registers no prediction engine or consumer.
 
 ### Warm preparation and bounded execution (Refs #1425)

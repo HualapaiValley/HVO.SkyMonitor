@@ -10,9 +10,25 @@ records publication and expiry against exact object versions.
 Use the [Silo retention runbook](cameraagent-silo-runtime.md#local-tier-retention)
 to inspect and set age and pressure policy, review a dry run, and manage pins.
 Silo honours required processing, calibration, restore, replay and other
-durable holds before removing an eligible version. An archive copy must be
-verified and protected through local eviction unless the policy authorizes
-last-copy expiry.
+durable holds when deciding whether an exact version is eligible for removal.
+
+Silo evaluates each reference to a local object version. A matching
+capture-profile rule replaces the role rule for that reference and becomes due
+at the reference's publication time plus the configured maximum age. For an
+unheld version with all references due, the planner selects `Expire`
+(`expire-role`) if a capture-profile rule matches and all applicable rules
+allow last-copy expiry, even when an archive copy exists. Otherwise, it selects
+`Evict` (`verify-survivor`) when each reference has another cataloged copy.
+Eviction requires a verified, protected archive survivor shared by the
+references. If no survivor can be protected, the attempt can proceed as role
+expiry when all rules authorize it.
+
+For new removal attempts, the sweep visits confirmed abandoned versions first,
+then `Evict` candidates, then `Expire` candidates. The same order applies under
+pressure. Within each decision it considers full payloads first, then display
+payloads, then the remaining keys. Within each class it sorts by the latest
+publication time of each version's references, oldest first, then by key and
+version ID in ordinal order.
 
 Admission pauses when Silo cannot make progress within its physical space
 budget. Retention can resume pressure-paused admission after it observes
