@@ -331,9 +331,9 @@ gh attestation verify "oci://ghcr.io/hualapaivalley/skymonitor-cameraagent:$vers
 `install.sh` checks the installer and `SHA256SUMS` against their attestations the same way when `gh` is signed in, and
 the installer checks every file it uses against `SHA256SUMS` and `release.json`
 ([Release Install](deployment-installer.md#release-install)). An upgrade refuses a release older than the installed
-one; only `rollback` goes back. Install and upgrade a host from a release as
-[prereleases.md](prereleases.md#installing-a-pre-release-on-skymonitor01) shows for a pre-release, with this
-workflow's identity in the attestation check.
+one. Use `cameraagent rollback` to run the retained previous image on the same state contract.
+Follow [Installing a pre-release](prereleases.md#installing-a-pre-release) for the host installation and upgrade
+steps, using the release workflow's identity shown above in the attestation check.
 
 ## Building a release locally
 

@@ -129,9 +129,12 @@ These settings are the owner's; the workflow cannot change them:
 - **The `skymonitor-cameraagent` package's visibility.** A new GHCR package is private, so a host must sign in to
   `ghcr.io` before it can pull by digest. The offline archives need no sign-in.
 
-## Installing a pre-release on skymonitor01
+<!-- Preserve the fragment used by older installer runbook links. -->
+<a name="installing-a-pre-release-on-skymonitor&#48;&#49;"></a>
 
-These steps install or upgrade the Raspberry Pi `skymonitor01` (linux-arm64) from a published pre-release. Follow the
+## Installing a pre-release
+
+These steps install or upgrade CameraAgent on a Linux ARM64 host from a published pre-release. Follow the
 operations manual's change-management rules for a live host. An upgrade pauses capture while the image changes.
 
 1. Download the arm64 files and the catalog into an owner-only folder:
@@ -211,9 +214,8 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    | bash -s -- cameraagent install ...` downloads the release's small files itself and pulls the image by digest, which
    needs a `ghcr.io` sign-in while the package is private and `docker buildx` 0.8 or later.
 
-   To pull the image by digest instead of loading the offline archive, add `--image-source registry`. The host then
-   needs `docker buildx` 0.8 or later (`skymonitor01` has 0.38.0), which the installer uses to read the image from the
-   registry before it pulls anything, and must be signed in to `ghcr.io` while the package is private.
+   To pull the image by digest, add `--image-source registry`. The installer uses `docker buildx` 0.8 or later
+   to inspect the registry image before pulling it. Sign in to `ghcr.io` while the package is private.
 
 5. Check the running image and application readiness.
 
