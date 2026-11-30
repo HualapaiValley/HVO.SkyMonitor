@@ -26,13 +26,16 @@ using static HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing.SatelliteCadenc
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 
 [TestClass]
-[TestCategory("Performance")]
 [TestCategory("Manual")]
 [TestProperty("Area", "Capture.Processing")]
 [DoNotParallelize]
 public sealed class SatelliteCadencePerformanceTests
 {
     private const string BaseCommit = "3585a8d9f0ff94469d7cabe08c1e1a6ab9f3bfa1";
+    private const double CaptureGain = 1;
+    private const int TrialObjectLimit = 1;
+    private const int TrialTrackLimit = 1;
+    private const int TrialSampleLimit = 256;
     private static readonly TimeSpan Cadence = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan Exposure = TimeSpan.FromMilliseconds(750);
     private static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(20);
@@ -117,11 +120,12 @@ public sealed class SatelliteCadencePerformanceTests
         var fit = association ? await LoadFitAsync(token).ConfigureAwait(false) : null;
         var pressure = contention ? await LoadContentionAsync(nominal, store, token).ConfigureAwait(false) : null;
 
+        var baseline = Environment.GetEnvironmentVariable("HVO_1395_BASELINE");
         var manifest = new
         {
             schema = "satellite-cadence-1395-v1",
             runId,
-            baseCommit = BaseCommit,
+            baseCommit = string.IsNullOrWhiteSpace(baseline) ? BaseCommit : baseline,
             candidate,
             variant.Name,
             variantSha256 = PayloadChecksum.ComputeSha256(Encoding.UTF8.GetBytes(variant.Definition)),
@@ -143,6 +147,9 @@ public sealed class SatelliteCadencePerformanceTests
             configurationOverlays = "ordinary causal detector, candidate-only ISS assessment and grouped measured/predicted SVG",
             candidateLimit = CausalSatelliteAssociation.MaximumCandidates,
             trackLimit = CausalSatelliteAssociation.MaximumTracks,
+            trialObjectLimit = TrialObjectLimit,
+            trialTrackLimit = TrialTrackLimit,
+            trialSampleLimit = TrialSampleLimit,
             smoke,
             warmup,
             measured,
@@ -273,7 +280,7 @@ public sealed class SatelliteCadencePerformanceTests
                     var wait = scheduled - Stopwatch.GetElapsedTime(wallStart);
                     if (wait > TimeSpan.Zero)
                         await Task.Delay(wait, pipeline.Token).ConfigureAwait(false);
-                    var request = new CaptureRequest(SceneEpoch + scheduled, Cadence, CaptureMode.Still, new(Exposure, 1, null, null));
+                    var request = new CaptureRequest(SceneEpoch + scheduled, Cadence, CaptureMode.Still, new(Exposure, CaptureGain, null, null));
                     var captured = await module.CaptureAsync(request, pipeline.Token).ConfigureAwait(false);
                     var arrived = h.Now();
                     var frame = captured.Frame ?? throw new InvalidDataException("VirtualSky returned no completed image.");
@@ -381,7 +388,7 @@ public sealed class SatelliteCadencePerformanceTests
         var plan = new CaptureOrbitalPredictionInput(descriptor, observer, geometry,
             new(capture.Exposure, OrbitalTimingBasis.Reported, descriptor.Timing.ReadoutCompletedUtc, OrbitalTimingBasis.Reported,
                 "virtual-camera-reported", clock), nominal.Track.Model,
-            nominal.Bounds with { MaximumObjects = 1, MaximumTracks = 1, MaximumSamples = 256 },
+            nominal.Bounds with { MaximumObjects = TrialObjectLimit, MaximumTracks = TrialTrackLimit, MaximumSamples = TrialSampleLimit },
             new(CaptureOrbitalAssessmentMode.OriginalAvailability, admission, admission, SceneEpoch.AddDays(-1)),
             OrbitalSnapshotReadResult.Available(nominal.Snapshot), nominal.Policy, [nominal.Track.Lineage.ObjectIdentity]);
         var request = new CaptureOrbitalPredictionRecipe(plan, nominal.Time);
@@ -535,8 +542,6 @@ public sealed class SatelliteCadencePerformanceTests
         options["fixedSequenceStartUtc"] = JsonValue.Create(SceneEpoch);
         options["illuminationMode"] = "ControlledNight";
         options["maximumResults"] = 1;
-        options["shotNoiseEnabled"] = false;
-        options["readNoiseStandardDeviation"] = 0;
         options["transientScenario"] = JsonSerializer.SerializeToNode(new VirtualTransientScenarioDefinition
         {
             ScenarioId = "cadence-1395-optical-control",
@@ -565,7 +570,14 @@ public sealed class SatelliteCadencePerformanceTests
             Module = new("VirtualSky", JsonSerializer.SerializeToElement(options)),
             Rig = source.Rig with
             {
-                Pipeline = source.Rig.Pipeline with { CaptureInterval = Cadence, DayExposure = Exposure, NightExposure = Exposure }
+                Pipeline = source.Rig.Pipeline with
+                {
+                    CaptureInterval = Cadence,
+                    DayExposure = Exposure,
+                    NightExposure = Exposure,
+                    DayGain = CaptureGain,
+                    NightGain = CaptureGain
+                }
             },
             Schedule = null,
             Pipeline = new([new("Calibration", "normalize", DependsOn: ["$raw"],
@@ -616,8 +628,8 @@ public sealed class SatelliteCadencePerformanceTests
     private static async Task RunContentionAsync(Contention load, ConcurrentQueue<ContentionSample> samples, SatelliteCadenceHarness h,
         CancellationToken token)
     {
-        using var timer = new PeriodicTimer(Cadence);
         await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+        using var timer = new PeriodicTimer(Cadence);
         do
         {
             await Task.WhenAll(load.Jobs.Select(job => Task.Run(async () =>
@@ -664,6 +676,6 @@ public sealed class SatelliteCadencePerformanceTests
     {
         internal int Bytes => checked(Width * Height * 2);
         internal string Definition => string.Create(CultureInfo.InvariantCulture,
-            $"{Name}|{Profile}|{Width}x{Height}|{Format}|5000ms|750ms|gain1|2025|cadence-1395-optical-control-v1|5+30+1");
+            $"{Name}|{Profile}|{Width}x{Height}|{Format}|5000ms|750ms|gain{CaptureGain}|2025|cadence-1395-optical-control-v1|5+30+1");
     }
 }

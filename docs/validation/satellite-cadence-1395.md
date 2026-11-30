@@ -48,9 +48,17 @@ fixture's instrumented I/O.
 
 ## Deterministic faults
 
-Run the Unit cases on Linux or macOS with the pinned .NET SDK. They use the
-production SQLite centered closure and view index, causal association journal
-and coordinator, the ordinary detector recipe, and test raw/preview storage.
+Run the Unit cases with the pinned .NET SDK. Linux is the default host because
+`Directory.Build.props` defaults `RuntimeIdentifier` to `linux-<arch>`. On
+macOS, pass the matching RID (for example, `-r osx-arm64`) when building and
+testing, or set `DYLD_FALLBACK_LIBRARY_PATH` to both native asset directories
+in the NuGet cache. On Apple silicon, use `runtimes/osx-arm64/native` in
+`sqlitepclraw.lib.e_sqlite3` and `runtimes/osx/native` in
+`skiasharp.nativeassets.macos`. The opt-in cases below use the same native assets.
+
+The Unit cases use the production SQLite centered closure and view index,
+causal association journal and coordinator, the ordinary detector recipe,
+and test raw/preview storage.
 The registerable inputs and stack registration receipts in the centered
 timeline are scripted fixtures. The publication evidence comes from reopening
 the committed index and the checksum-verified payloads. The fixtures exercise
@@ -97,8 +105,8 @@ The camera UTC is mapped to the historical fixture epoch
 monotonic time. Readout is full frame, unbinned, little-endian, with W1
 right-aligned 12-in-16 counts and W2's canonical RGGB readout and level
 conventions. The manifest retains the input profile and each outcome carries
-the module's resolved layout and readout. Native
-sensor simulation uses seed 2025, controlled night and an empty stellar catalog.
+the module's resolved layout and readout. Both sensor models simulate shot
+and read noise with seed 2025, controlled night and an empty stellar catalog.
 The test-only scene adds eleven charge trails on every third frame starting
 at index 2. The detector consumes reopened raw bytes and the rig, with no
 injection truth in its inputs. Both arms run the normalization-only recipe,
@@ -111,9 +119,9 @@ comes from the existing synthetic reference fixture and is bound to the
 virtual projection and current capture's raw identity and shutter. It is
 supplied to the benchmark to exercise the consumer. No capture-side plate
 solve or full orbital population is part of the comparison. An association
-requires at most 32 candidates from the production consumer, with one
-requested object and at most 256 prediction samples for this trial. The
-measured and predicted layers use the production grouped SVG renderer.
+requires at most 32 candidates from the production consumer, with one requested
+object, one track and at most 256 prediction samples for this trial. The measured
+and predicted layers use the production grouped SVG renderer.
 
 Each format runs four fresh roots, crossing association off/on with isolated
 and contended execution. The contended arm starts one job of each kind per
@@ -135,12 +143,13 @@ workload injects no outages. The Unit cases own the deterministic outage and
 restart evidence.
 
 From the built candidate, run the comparison in Release with a dedicated
-evidence directory. Set `HVO_1395_SMOKE=1` for an execution check with two
-warm-up and three measured captures per row. The manifest labels that shorter
-sample. Keep the `manifest.json` and `results.json` pair for each row. The
-result includes the manifest checksum. Compare off/on within the same format,
-contention arm and machine. Report every observed cadence miss and the phase
-boundaries and backlog when it occurred.
+evidence directory. Set `HVO_1395_BASELINE` to the baseline commit SHA when it
+differs from the pinned default `3585a8d9`. Set `HVO_1395_SMOKE=1` for an
+execution check with two warm-up and three measured captures per row. The
+manifest labels that shorter sample. Keep the `manifest.json` and `results.json`
+pair for each row. The result includes the manifest checksum. Compare off/on
+within the same format, contention arm and machine. Report every observed cadence
+miss and the phase boundaries and backlog when it occurred.
 
 ```bash
 export HVO_1395_EVIDENCE_ROOT="$PWD/TestResults/1395-cadence"
@@ -148,7 +157,7 @@ export HVO_1395_CANDIDATE="$(git rev-parse HEAD)"
 DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
   dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj \
     -c Release --no-build \
-    --filter 'FullyQualifiedName~SatelliteCadencePerformanceTests&TestCategory=Performance&TestCategory=Manual'
+    --filter 'FullyQualifiedName~SatelliteCadencePerformanceTests&TestCategory=Manual'
 ```
 
 ## Qualification boundary
