@@ -24,6 +24,8 @@ public sealed record Mono16DisplayStretchOptions(
 /// <summary>Creates an 8-bit display derivative without modifying linear Mono16 source data.</summary>
 public static class Mono16DisplayStretch
 {
+    private const int SampleValueCount = ushort.MaxValue + 1;
+
     public const string AlgorithmVersion = "mono16-display-stretch-v1";
 
     /// <summary>Applies percentile black/white points and an asinh transfer function.</summary>
@@ -53,11 +55,11 @@ public static class Mono16DisplayStretch
             throw new ArgumentException("Pixel buffer does not contain the requested Mono16 layout.", nameof(pixelData));
         }
 
-        var histogram = ArrayPool<int>.Shared.Rent(ushort.MaxValue + 1);
+        var histogram = ArrayPool<int>.Shared.Rent(SampleValueCount);
         byte[]? transfer = null;
         try
         {
-            Array.Clear(histogram, 0, ushort.MaxValue + 1);
+            Array.Clear(histogram, 0, SampleValueCount);
             var pixels = pixelData.Span;
             for (var y = 0; y < height; y++)
             {
@@ -65,10 +67,7 @@ public static class Mono16DisplayStretch
                 var row = pixels.Slice(y * stride, packedStride);
                 if (BitConverter.IsLittleEndian)
                 {
-                    foreach (var sample in MemoryMarshal.Cast<byte, ushort>(row))
-                    {
-                        histogram[sample]++;
-                    }
+                    AccumulateHistogram(MemoryMarshal.Cast<byte, ushort>(row), histogram);
                 }
                 else
                 {
@@ -80,7 +79,7 @@ public static class Mono16DisplayStretch
             }
 
             var output = new byte[checked(width * height)];
-            var activeCount = checked(width * height) - histogram[0];
+            var activeCount = output.Length - histogram[0];
             if (activeCount == 0)
             {
                 return output;
@@ -94,19 +93,18 @@ public static class Mono16DisplayStretch
                 black = 0;
             }
 
-            // Every sample above white clamps to the same value as white, so the transfer has white - black + 1
-            // distinct inputs. When that is no larger than the frame, each is evaluated once with the same
-            // expression as the direct path and looked up; otherwise the direct path is cheaper. Both are exact.
+            // Evaluate the transfer once per distinct input when that costs no more than the direct path.
             var denominator = Math.Asinh(options.AsinhStrength);
             var range = white - black;
-            if (range < width * height)
+            if (range < output.Length)
             {
-                transfer = ArrayPool<byte>.Shared.Rent(range + 1);
-                transfer[0] = 0;
-                for (var offset = 1; offset <= range; offset++)
+                transfer = ArrayPool<byte>.Shared.Rent(SampleValueCount);
+                transfer.AsSpan(0, black + 1).Clear();
+                for (var sample = black + 1; sample <= white; sample++)
                 {
-                    transfer[offset] = Transfer(black + offset, black, white, options.AsinhStrength, denominator);
+                    transfer[sample] = Transfer(sample, black, white, options.AsinhStrength, denominator);
                 }
+                transfer.AsSpan(white + 1, ushort.MaxValue - white).Fill(transfer[white]);
             }
 
             for (var y = 0; y < height; y++)
@@ -114,17 +112,19 @@ public static class Mono16DisplayStretch
                 cancellationToken.ThrowIfCancellationRequested();
                 var row = pixels.Slice(y * stride, packedStride);
                 var destination = output.AsSpan(y * width, width);
+                if (transfer is not null)
+                {
+                    MapLookupRow(row, destination, transfer);
+                    continue;
+                }
+
                 for (var x = 0; x < width; x++)
                 {
                     var sample = row[x * 2] | row[x * 2 + 1] << 8;
-                    if (sample <= black)
+                    if (sample > black)
                     {
-                        continue;
+                        destination[x] = Transfer(sample, black, white, options.AsinhStrength, denominator);
                     }
-
-                    destination[x] = transfer is null
-                        ? Transfer(sample, black, white, options.AsinhStrength, denominator)
-                        : transfer[Math.Min(sample, white) - black];
                 }
             }
             return output;
@@ -135,6 +135,53 @@ public static class Mono16DisplayStretch
             if (transfer is not null)
             {
                 ArrayPool<byte>.Shared.Return(transfer);
+            }
+        }
+    }
+
+    private static void AccumulateHistogram(ReadOnlySpan<ushort> samples, int[] histogram)
+    {
+        var counts = histogram.AsSpan(0, SampleValueCount);
+        var x = 0;
+        for (; x <= samples.Length - 4; x += 4)
+        {
+            counts[samples[x]]++;
+            counts[samples[x + 1]]++;
+            counts[samples[x + 2]]++;
+            counts[samples[x + 3]]++;
+        }
+        for (; x < samples.Length; x++)
+        {
+            counts[samples[x]]++;
+        }
+    }
+
+    private static void MapLookupRow(ReadOnlySpan<byte> row, Span<byte> destination, byte[] transfer)
+    {
+        var lookup = transfer.AsSpan(0, SampleValueCount);
+        if (BitConverter.IsLittleEndian)
+        {
+            var samples = MemoryMarshal.Cast<byte, ushort>(row);
+            // Use the same length for both spans so the JIT can elide their inner-loop bounds checks.
+            destination = destination[..samples.Length];
+            var x = 0;
+            for (; x <= samples.Length - 4; x += 4)
+            {
+                destination[x] = lookup[samples[x]];
+                destination[x + 1] = lookup[samples[x + 1]];
+                destination[x + 2] = lookup[samples[x + 2]];
+                destination[x + 3] = lookup[samples[x + 3]];
+            }
+            for (; x < samples.Length; x++)
+            {
+                destination[x] = lookup[samples[x]];
+            }
+        }
+        else
+        {
+            for (var x = 0; x < destination.Length; x++)
+            {
+                destination[x] = lookup[row[x * 2] | row[x * 2 + 1] << 8];
             }
         }
     }
