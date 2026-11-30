@@ -127,6 +127,53 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
     public void ClearNightlyFault() => NightlyDay.Clear();
 
     [TestMethod]
+    public async Task DayLinkWaitsForTheInteractiveCalendar()
+    {
+        var negotiationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNegotiation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var run = await InducedRun.StartAsync(TestContext, beforeOpenCalendar: page =>
+            page.RouteAsync(url => new Uri(url).AbsolutePath == "/_blazor/negotiate", async route =>
+            {
+                if (route.Request.Headers.TryGetValue("referer", out var referer) &&
+                    new Uri(referer).AbsolutePath == "/archive/calendar")
+                {
+                    negotiationStarted.TrySetResult();
+                    await releaseNegotiation.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                }
+                await route.ContinueAsync();
+            }));
+        try
+        {
+            await negotiationStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await run.Page.EvaluateAsync("""
+                () => document.addEventListener('pointerdown', event => {
+                    if (event.target instanceof Element && event.target.closest('.calendar-day__link')) {
+                        window.calendarInteractivityAtPress = document.querySelector('.app-frame')?.dataset.interactive;
+                    }
+                }, true)
+                """);
+
+            var report = await run.FailAsync(TimeSpan.FromMilliseconds(300), timeout: 1_000);
+
+            Assert.AreEqual("calendar interactivity", report.FailedStep);
+            Assert.AreEqual("/archive/calendar?month=2026-10", report.UrlAtFailure);
+            Assert.AreEqual("false", report.AtFailure.Interactive);
+            Assert.IsNotNull(report.AtFailure.Markup["calendarCell"]);
+            Assert.IsNull(await run.Page.EvaluateAsync<string?>("window.calendarInteractivityAtPress"));
+
+            releaseNegotiation.TrySetResult();
+            await DailySummaryCalendarScenario.OpenDailySummaryFromCalendarAsync(run.Page, run.Cell, run.Evidence, "partial", run.PreviewPath);
+
+            Assert.AreEqual("true", await run.Page.EvaluateAsync<string>("window.calendarInteractivityAtPress"));
+            await run.AssertRetainedEvidenceAsync(report);
+        }
+        finally
+        {
+            releaseNegotiation.TrySetResult();
+        }
+    }
+
+    [TestMethod]
     public async Task SwallowedDayLinkClickIsRetainedAsLostNavigation()
     {
         await using var run = await InducedRun.StartAsync(TestContext);
@@ -143,7 +190,7 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         var report = await run.FailAsync(TimeSpan.FromSeconds(2));
 
         CollectionAssert.AreEqual(new[] { Category.LostNavigation }, report.Categories.ToArray());
-        Assert.AreEqual("preview image", report.FailedStep);
+        Assert.AreEqual("day navigation", report.FailedStep);
         Assert.AreEqual("/archive/calendar", report.UrlAtFailure.Split('?')[0]);
         Assert.AreEqual("/archive/calendar", report.UrlAfterSettle.Split('?')[0]);
         Assert.IsNotNull(report.AtFailure.Markup["calendarCell"], "the selected Calendar cell is retained");
@@ -167,10 +214,7 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
             url => new Uri(url).AbsolutePath == run.PreviewPath,
             route => route.FulfillAsync(new() { Status = 503, ContentType = "text/plain", Body = previewBody }));
 
-        // The image element is visible in its sized frame until its error replaces it, so the unchanged wait could
-        // observe it first; waiting for the tile's own failure marker makes the induced outcome deterministic.
-        var report = await run.FailAsync(TimeSpan.FromSeconds(2), () =>
-            run.Page.Locator("[data-product-kind='daily summary'] .product-slot__failed").WaitForAsync(new() { Timeout = 20_000 }));
+        var report = await run.FailAsync(TimeSpan.FromSeconds(2), run.WaitForPreviewFailureAsync);
 
         CollectionAssert.AreEqual(new[] { Category.UnavailableProductImage }, report.Categories.ToArray());
         Assert.AreEqual(run.DayPath, report.UrlAtFailure.Split('?')[0]);
@@ -183,7 +227,8 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         Assert.DoesNotContain("aria-label=", calendarCell, StringComparison.Ordinal, "The pre-click snapshot must omit the link's accessible label.");
         Assert.DoesNotContain("title=", calendarCell, StringComparison.Ordinal, "The pre-click snapshot must omit the badge tooltip.");
         Assert.IsTrue(report.Observation.PreviewRequests.Any(static request =>
-            request is { Outcome: "response", Status: 503, ContentType: "text/plain" }));
+            request is { Outcome: "response", Route: "/api/v1/operations/still-products/{expected-product}/preview", Status: 503, ContentType: "text/plain" }));
+        Assert.IsEmpty(report.PendingPreviewRoutesAtFailure);
         var probe = report.Observation.Probe;
         Assert.IsNotNull(probe, "the failure report retains the authenticated re-read");
         Assert.IsTrue(probe.Available, "the server still serves the image, so the failure was the browser's response");
@@ -197,26 +242,19 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
     public async Task PendingPreviewIsRetainedWithoutClaimingTheServerReturnedAnError()
     {
         await using var run = await InducedRun.StartAsync(TestContext);
-        await run.Page.Locator(".app-frame[data-interactive='true']").WaitForAsync();
-        var requested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await run.Page.RouteAsync(url => new Uri(url).AbsolutePath == run.PreviewPath, _ =>
-        {
-            // Keep the request paused until the browser context closes.
-            requested.TrySetResult();
-            return Task.CompletedTask;
-        });
+        // Keep the request paused until the browser context closes.
+        await run.Page.RouteAsync(url => new Uri(url).AbsolutePath == run.PreviewPath, static _ => Task.CompletedTask);
 
-        var report = await run.FailAsync(TimeSpan.FromMilliseconds(300), async () =>
-        {
-            await requested.Task.WaitAsync(TimeSpan.FromSeconds(20));
-            await run.Page.AddStyleTagAsync(new() { Content = "[data-product-kind='daily summary'] img { visibility: hidden !important; }" });
-        });
+        var report = await run.FailAsync(TimeSpan.FromMilliseconds(300));
 
-        Assert.AreEqual("preview image", report.FailedStep);
+        Assert.AreEqual(DailySummaryCalendarScenario.PreviewLoadStep, report.FailedStep);
+        Assert.IsTrue(report.AtFailure.Image.Visible);
+        Assert.AreEqual(0, report.AtFailure.Image.NaturalWidth);
         Assert.IsNotEmpty(report.Observation.PreviewRequests);
         Assert.IsTrue(report.Observation.PreviewRequests.All(static request => request.Outcome == "requested"));
+        CollectionAssert.AreEqual(new[] { report.PreviewRoute }, report.PendingPreviewRoutesAtFailure.ToArray());
         Assert.IsTrue(report.Observation.Probe!.Available);
-        CollectionAssert.DoesNotContain(report.Categories.ToArray(), Category.UnavailableProductImage);
+        CollectionAssert.AreEqual(new[] { Category.Unclassified }, report.Categories.ToArray());
         await run.AssertRetainedEvidenceAsync(report);
     }
 
@@ -251,8 +289,7 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
             });
         });
 
-        var report = await run.FailAsync(TimeSpan.FromSeconds(2), () =>
-            run.Page.Locator("[data-product-kind='daily summary'] .product-slot__failed").WaitForAsync(new() { Timeout = 20_000 }));
+        var report = await run.FailAsync(TimeSpan.FromSeconds(2), run.WaitForPreviewFailureAsync);
 
         var sent = await requestSecrets.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsTrue(sent.Authorization, "the intercepted preview sent the synthetic Authorization header");
@@ -262,7 +299,9 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         CollectionAssert.AreEqual(new[] { Category.UnavailableProductImage }, report.Categories.ToArray());
         var requests = report.Observation.PreviewRequests;
         Assert.IsTrue(requests.Any(static request => request is { Outcome: "redirected", Status: 302, ContentType: "text/plain" }));
-        Assert.IsTrue(requests.Any(static request => request is { Outcome: "response", Status: 200, ContentType: "text/html" }));
+        Assert.IsTrue(requests.Any(static request =>
+            request is { Outcome: "response", Route: "/Account/Login?[other-query]", Status: 200, ContentType: "text/html" }));
+        Assert.IsEmpty(report.PendingPreviewRoutesAtFailure);
         Assert.IsTrue(report.Observation.Probe!.Available, "the direct re-read still reaches the real image endpoint");
         await run.AssertRetainedEvidenceAsync(report, "PREVIEW_AUTH_SENTINEL_1916", requestCookie, responseCookie, redirectToken, typeParameter);
     }
@@ -587,7 +626,8 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
         [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope",
             Justification = "The browser context is transferred to the run, which disposes it.")]
         internal static async Task<InducedRun> StartAsync(
-            TestContext testContext, bool dropCircuit = false, CalendarEvidenceStore? store = null, TimeSpan? budget = null)
+            TestContext testContext, bool dropCircuit = false, CalendarEvidenceStore? store = null, TimeSpan? budget = null,
+            Func<IPage, Task>? beforeOpenCalendar = null)
         {
             Assert.IsNotNull(browser, "the class host and browser were initialized");
             Assert.IsNotNull(host);
@@ -607,6 +647,10 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
                     await run.RouteCircuitAsync();
                 }
                 run.Antiforgery = await DailySummaryCalendarScenario.SignInAsync(run.Page);
+                if (beforeOpenCalendar is not null)
+                {
+                    await beforeOpenCalendar(run.Page);
+                }
                 await run.Page.GotoAsync("/archive/calendar?month=2026-10");
                 run.Cell = run.Page.Locator(".calendar-day").Filter(new() { Has = run.Page.Locator("time[datetime='2026-10-01']") });
                 await run.Cell.Locator(".calendar-products i[data-nightly-state='Partial']").Filter(new() { HasText = "D" }).WaitForAsync();
@@ -640,6 +684,13 @@ public sealed class DailySummaryCalendarPreviewEvidenceTests
             circuitDropped = true;
             await circuitSocket!.CloseAsync(new() { Code = 4000, Reason = "induced-drop" });
             await Page.Locator("#components-reconnect-modal[open]").WaitForAsync(new() { Timeout = 20_000 });
+        }
+
+        internal async Task WaitForPreviewFailureAsync()
+        {
+            var media = Page.Locator("[data-product-kind='daily summary'] .product-slot__media");
+            await media.ScrollIntoViewIfNeededAsync(new() { Timeout = 20_000 });
+            await media.Locator(".product-slot__failed").WaitForAsync(new() { Timeout = 20_000 });
         }
 
         /// <summary>Checks the retained file against the report and for every credential and session value the run used.</summary>
