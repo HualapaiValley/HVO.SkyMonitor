@@ -1,17 +1,11 @@
 # CameraAgent custom-script adapter (#1137)
 
-Owner-registered scripts integrate with the predefined automation wizard from
-#1133 and the durable schedule contract from #1136. The merged predefined-wizard
-slice is available; #1133 itself remains open with blocked follow-up work, so this
-is not a claim that the whole prerequisite issue is closed. The custom step, explicit
-run-now and per-attempt script stop controls are implemented here. #1137 remains
-open. Roy approved this Linux x64 adapter slice on November 10, 2026; remaining
-installer/runtime provisioning, production qualification, first full-CI prerequisite
-execution, non-x64 support, #1133 follow-ups and parent closure gates are tracked
-in #1767. Review Lows are tracked in #1768. Those issues are outside this slice.
-Independent review convergence and selected protected CI/finalization still gate
-this PR. Local qualification uses virtual devices and makes no hardware or
-production qualification claim.
+The Linux x64 custom-script adapter adds owner-registered scripts to the predefined
+automation wizard (#1133) and the durable schedule contract (#1136). Operators can
+run a script definition on demand and stop a specific attempt. Remaining work for
+#1137, including installer/runtime provisioning and production qualification, is
+tracked in #1767. Review follow-ups are recorded in #1768. Local qualification uses
+virtual devices.
 
 ## Authorization and registration
 
@@ -22,10 +16,10 @@ mutation policies and antiforgery checks remain in force for definitions.
 The same authenticated owner policy protects script run-now and stop mutations.
 All six automation mutation endpoints reject session requests unless the real
 antiforgery middleware reports successful validation, before invoking a durable
-command or cancelling a worker. Missing and invalid session tokens return a
-content-free HTTP 400. As with other operations mutations, an authenticated
-owner ReadWrite API key is accepted without a session antiforgery token;
-read-only keys and non-owner credentials cannot mutate. Keys are accepted only
+command or cancelling a worker. Missing and invalid session tokens return HTTP
+400 with the fixed reason code `automation.antiforgery-invalid`. An authenticated
+owner ReadWrite API key is accepted without a session antiforgery token.
+Read-only keys and non-owner credentials cannot mutate. Keys are accepted only
 through the existing Authorization header policy, never through operator JSON.
 These endpoints grant permission to select an existing registration; they do not
 grant permission to upload content, choose an executable, bind a directory,
@@ -63,12 +57,10 @@ text or a host path. Registrations are snapshotted at startup; changing any
 covered field creates a new target. Old definitions/occurrences are unavailable
 until deliberately revised, rather than reinterpreted. Definition revision and
 occurrence/run hashes retain that identity through the existing journal. The
-hashing of existing task kinds is unchanged. The local automation store migrates
-schema 3 to 4 for script-stop attribution. Pending-upgrade recovery restores the
-checkpoint paired with the previous reader. Older binaries cannot read the
-appended enum value in retained revisions, even after removal of the current
-definition. After commit, use a supported forward repair or the explicit backup
-and restore procedure. [CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
+hashing of existing task kinds is unchanged. The local automation store creates
+the script-stop audit table as part of schema 1. It checks the schema version and
+application ID on open and refuses older automation databases with a fresh-install
+diagnostic. [CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
 
 At most 16 registrations, 48-character identifiers, 64 KiB UTF-8 content and 16
 positional arguments of 256 characters are accepted. Argument kinds are `Text`,
@@ -102,9 +94,8 @@ request time and fixed cause `operator-stop-requested` in the retained SQLite
 `automation_script_stops` audit. Concurrent requests and retries preserve that first
 record, including after reopening. This is request attribution, not a claim that
 cancellation beat natural completion; terminal process evidence remains independent.
-Audit rows expire with their retained runs. Schema 3 upgrades atomically to schema 4
-by adding this audit; earlier binaries cannot read schema 4.
-It does not disable the schedule, affect built-in tasks, or undo prior effects.
+Audit rows expire with their retained runs. Stopping a run leaves its schedule
+and built-in tasks active. Any prior effects persist.
 Disabling or editing a definition withdraws all its queued attempts as `Skipped` in
 the same durable transition. Re-enabling never revives them. Removal retains the
 same queued-withdrawal policy. Stop racing a claim waits through worker registration
@@ -127,9 +118,9 @@ CPU and process controllers. The cgroup2 mount must have `nsdelegate`; availabil
 and every execution fail closed without it. The interpreter ELF is checked for
 absence of a dynamic interpreter. The complete launch is probed before targets
 are published. No weaker fallback exists. Stock runtime images without these
-prerequisites remain unavailable; installer/runtime deployment provisioning is
-not delivered by this PR. Every non-x64 architecture, including ARM64,
-returns `script.sandbox-architecture-unqualified` before probing or launching;
+prerequisites remain unavailable. Installer/runtime provisioning is tracked in
+#1767. Every non-x64 architecture, including ARM64, returns
+`script.sandbox-architecture-unqualified` before probing or launching;
 there is no arm64 syscall table or support claim. ARM64 requires a separately
 qualified architecture policy and real subprocess evidence before enablement.
 
@@ -304,8 +295,8 @@ remains Docker-free; unavailable hosts are qualified as unavailable in Unit test
 Non-Linux Integration execution explicitly reports Linux-only qualification.
 The development-v1 protected profile still runs only Preflight and Build and Unit;
 local Linux Integration evidence remains separately required for this adapter.
-The full-CI `--provision` path still needs its first real disposable-runner
-execution; a local verify-only pass does not establish that workflow result.
+The first protected execution of the full-CI `--provision` path is tracked in
+#1767.
 
 Native fixtures are freestanding, bounded C helpers compiled under the test's
 scratch root. They prove memfd rejection, namespace/mount refusal, socket refusal,
@@ -334,6 +325,5 @@ sleep processes and other owners' script scopes cannot affect the assertions.
   retained active visibility and fixed meaningful errors. Local behavioral proof
   is recorded at the candidate SHA in the PR requirement/evidence map.
 - Unit/Integration, independent deep review and selected CI: record actual
-  results in the issue/PR ledger. Protected development-v1 Preflight + Build and
-  Unit require the finalization reservation and a converged, synchronized head.
-  Local passes alone do not complete this acceptance item.
+  results in the issue/PR ledger. Development v1 runs Preflight on draft PRs
+  and starts Build and Unit when a PR is marked ready.

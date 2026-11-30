@@ -2,8 +2,8 @@
 
 CameraAgent generates local H.264/MP4 viewing copies (#1130) and assembles each
 daily video from compatible hourly products without encoding them again.
-Videos stay in the local time-lapse store, outside durable ingress and the
-upload outbox.
+CameraAgent publishes MP4 payloads to its Silo store separately from raw capture
+ingress and the upload outbox.
 
 > Historical configuration, storage, and restart procedures for retired
 > LogicHost time-lapses are in the [pre-retirement runbook](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/66e6aa237b40c70342815af6e2511122daa56bb6/docs/runbooks/time-lapse-generation.md#logichost-configuration-and-storage).
@@ -27,19 +27,20 @@ per output second are selected by deterministic time bins; every candidate and
 sampled-out ordinal remains in provenance. At the chosen daytime cadence of
 five seconds, 180× uses 36 images per output second and 300× uses 60.
 
-A hold ends at the next capture, capped at 60 seconds by default. The final image
-uses the median of the last 31 cadence intervals, or five seconds when there is
-no cadence history. Leading, internal and trailing gaps are visible NO IMAGE
-slates. Rejected saturated captures have their own gap intervals. Empty hours
-are NoSources; they acquire internal gap segments only when assembling a daily
-video containing other usable hours. An entirely empty daily period stays
-NoSources. Failed hours block daily assembly rather than masquerading as missing
-sky observations.
+A hold ends at the next selected capture, capped at 60 seconds by default. The
+final image uses the median of up to 31 recent positive intervals between selected
+captures within the hold limit, or five seconds by default when none qualify.
+Leading, internal and trailing gaps are visible NO IMAGE slates. A selected
+capture rejected for saturation leaves a gap that can merge with an adjacent gap.
+Empty hours are `NoSources` and acquire internal gap segments only when assembling
+a daily video containing other usable hours. An entirely empty daily period stays
+`NoSources`. Failed hours block daily assembly.
 
 The default night display uses a rolling unaligned three-frame arithmetic mean
-and the existing linear stretch/demosaic algorithms. The first two images record
-one- and two-frame warmup. Changes to layout, exposure/gain compatibility,
-location, day/night regime or a cadence gap over one minute reset the stack.
+and the existing linear stretch/demosaic algorithms. It uses up to two admitted
+captures from the minute before an hour to warm the initial stack. Changes to
+layout, exposure/gain compatibility, location, day/night regime or a cadence gap
+over one minute reset the stack.
 StackCount=1 disables stacking. Daytime always uses one source frame and the fixed
 display transfer, selected
 at solar altitude at least −6 degrees. Exposure normalization/deflicker and
@@ -87,13 +88,14 @@ cgroup. Its impact must be assessed with the concurrent-processing benchmark.
 
 The default per-encode limits are 15 minutes, 8 GiB scratch, 2 GiB output,
 8 GiB child address space, and 2 GiB child RSS. A whole job has a one-hour
-deadline, including daily assembly and preparation. CameraAgent checks free
-storage before allocating:
-keep at least 2 GiB or the existing acquisition disk-pressure reserve, whichever
-is larger. Its total publication quota is 32 GiB. Hitting the quota records a
-failure and leaves acquisition running. This release does not automatically
-expire videos or their immutable metadata; provision an appropriate quota and
-storage before enabling sustained generation.
+deadline, including daily assembly and preparation. Before allocating storage,
+CameraAgent checks that it can keep the larger of the configurable video reserve
+(2 GiB by default) and the acquisition disk-pressure reserve. The default
+publication quota is 32 GiB of video bytes recorded in
+the time-lapse catalog. Hitting the quota records a failure and leaves acquisition
+running. Silo retention can evict or expire video payloads under its role policy.
+The time-lapse catalog keeps the corresponding product metadata and records their
+published byte counts for the quota.
 
 ## CameraAgent configuration
 
@@ -119,18 +121,20 @@ Use the existing local automation registry's `TimeLapseGeneration` descriptor
 and its advertised `time-lapse:<preset SHA-256>` target. Register SourceWindowClosed
 occurrences for CompletedCivilHour and SunriseDay, with actual-source selection
 and the chosen processing allowance, using the [automation workflow](cameraagent-local-automation.md).
-Do not calculate or hard-code a different target after changing the preset. A
-changed preset advertises a new target, while retained jobs keep their original
-settings and sources. A daily occurrence creates its exact clipped hourly
-partition and reuses already published matching hours where available.
+Use the advertised target after changing a preset. A change to the rig,
+output dimensions, timing or frame options changes the target. Retained jobs keep
+their frozen preset and source plan. A daily occurrence creates its exact clipped
+hourly partition and reuses already published matching hours where available.
 
-Storage is `<RawIngressRoot>/.time-lapses`: FULL/WAL SQLite authority, immutable
-MP4/JSON products, and a confined encoder scratch directory. Pending source plans
-hold raw inputs against retention. Interrupted file publications have durable
-intents; recovery removes only their recorded unpublished files. Retry from the
-observing-day card requires the canonical local owner and operations-mutate
-permission, is revision-bound and audited, and retains the original inputs.
-There are at most 64 pending requests, 8192 candidates per hourly window, 50
+`<RawIngressRoot>/.time-lapses` holds the FULL/WAL SQLite catalog, including JSON
+provenance, and the confined encoder scratch directory. Silo holds the immutable
+MP4 payloads as `video` objects in the display retention class. Queued and working
+jobs hold their frozen raw inputs, and pending daily jobs also hold their hourly
+products. Local recovery clears interrupted publication intents. Silo handles
+recovery of the exact video versions. Retry from the observing-day card requires
+the canonical local owner and operations-mutate permission, is revision-bound
+and audited, and retains the original inputs.
+There are at most 64 pending jobs, 8192 candidates per hourly source query, 50
 hourly children per daily request and ten explicit retries per job.
 
 The real observing-day/calendar and product library show queued, working,

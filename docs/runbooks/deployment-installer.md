@@ -227,7 +227,7 @@ Every command ends with one of these codes:
 
 | Code | Meaning | Examples |
 | --- | --- | --- |
-| `0` | Done. With `--plan`, the plan can be carried out | An install, a re-run with nothing to change, `status`, `--help` |
+| `0` | Done. With `--plan`, planning succeeded | An install, a re-run with nothing to change, `status`, `--help` |
 | `1` | A step failed. Re-running the same command continues, with `--resume` where the message says so | Docker or CameraAgent did not respond, a verification failed, an install record that could not be written |
 | `2` | The command line or the answers file is invalid, or a question had no one to answer it | An unknown option, an answers file with an unknown member, a missing `--friendly-name` without a terminal |
 | `3` | Refused, and nothing was changed | Unmet [host prerequisites](#host-prerequisites), including an upgrade on a host that cannot enforce the container limits, a host policy that cannot be trusted, running as root, a re-run that describes a different instance, an incompatible preflight, a [release](#release-install) the installer will not use or whose image is not the release's, an upgrade to the image already active or to an older release, a rollback with no retained previous image |
@@ -280,16 +280,20 @@ same. Install, its re-run, `cameraagent upgrade`, `reinstall`, `uninstall`
 and `purge` report a plan; `reset-state` and the catalog commands report their
 existing dry-run output.
 
-A plan makes the same checks the command makes before it changes anything: host
-prerequisites, the host policy, the release, the answers against the installed
-instance, an unfinished lifecycle operation that demands `--resume`, and whether the
-instance's persisted state suits its image. A plan that would be refused is not
-printed: the refusal is reported and the command exits `3`, so a printed plan can be
-carried out. A fresh install's plan reports `composeModelSha256` as empty, because
-Docker renders a Compose model only from files. A release image Docker does not hold
+A plan checks applicable prerequisites such as the host policy, the release, the
+answers against the installed instance, an unfinished lifecycle operation that
+demands `--resume`, and whether the instance's persisted state suits its image.
+If a check refuses the command, it exits `3` without printing a plan. A fresh
+install's plan reports `composeModelSha256` as empty because Docker renders a
+Compose model only from files. A release image Docker does not hold
 yet, such as the registry image `install.sh` hands an install or an upgrade, is
 planned from the image read and checked from the release's archive or registry,
 since a plan imports nothing.
+
+A completed Silo re-run plan still checks Docker's host capabilities. After
+preflight, it checks the inputs against the retained installation state without
+querying Docker for the instance's runtime state. The actual re-run verifies that
+state and can still refuse with exit `3`, for example if CameraAgent is stopped.
 
 Use the original answers for a completed Silo installation from a local image.
 This example uses the default product root and an archive store. Run
@@ -297,6 +301,7 @@ This example uses the default product root and an archive store. Run
 plan.
 
 ```console
+...
 Plan:
   unchanged  cameraagent  hvo-skymonitor-8f6a1d0e6c1b4e579a3e2d4b5c6e7f80 (the run verifies it is running, healthy and on the recorded image)
   unchanged  container  hvo-skymonitor-8f6a1d0e6c1b4e579a3e2d4b5c6e7f80-silo (the run verifies the pinned Silo RELEASE.2026-11-12T00-00-00Z image and its runtime shape)
@@ -345,6 +350,8 @@ schema version. The members are those `--config` reads, under the same names:
   `Registry`, as `--release` and `--image-source`; see [Release Install](#release-install)),
   `imageArchive`, `imageArchiveSha256`, `passwordFile`, `acknowledgePlaintextHttp`,
   `generatePassword`, `noDownload` and `replayProfile` (`InProcess` or `LocalRunner`).
+  The Silo members are `storageLayout`, `siloImageArchive`, `siloArchiveEndpoint`,
+  `siloArchiveBucket`, `siloArchiveCaFile` and `siloArchiveCredentialFile`.
   A release install names `release` and leaves out `imageReference`. The run flags
   `dryRun`, `resume` and `json` are not answers: give `--plan`, `--resume` and
   `--json` on the command line.
@@ -358,8 +365,8 @@ schema version. The members are those `--config` reads, under the same names:
   `--no-download` may accompany `--answers`. Each overrides the corresponding
   member. For a fresh installation, `--cpus` and `--memory` are optional. The
   release and catalog overrides let [`install.sh`](#installsh) supply its verified
-  assets alongside an answers file. Leave `imageReference` and `imageArchive` out
-  of an answers file used with `--release`.
+  assets alongside an answers file. Leave `imageReference`, `imageArchive` and
+  `imageArchiveSha256` out of an answers file used with `--release`.
 
 `--config FILE` is deprecated. It installs exactly as before and warns: on standard
 error, or with `--json` as an `option-deprecated` entry in the result's `warnings`.
@@ -458,12 +465,14 @@ Use the active-rig setting to change lighting on an existing installation.
 
 ### Re-running an install
 
-For a completed Silo installation, supply its recorded `--instance-id` and the
-original install inputs. The re-run verifies the running CameraAgent and its Silo
-binding read-only. It checks the recorded image, the pinned Silo runtime, data-root
-headroom and the optional archive store. `--plan` lists the verification items as
-unchanged. Different install inputs cause a refusal with exit `3`. To inspect the
-installed instance, run `hvo-sky-install cameraagent silo-verify --instance-id UUID`.
+For a completed Silo installation, supply its recorded instance ID (`--instance-id`,
+or `instanceId` in the answers file) and the original install inputs. Combining
+`--instance-id` with `--answers` exits `2`. The re-run verifies the running
+CameraAgent and its Silo binding read-only. It checks the recorded image, the
+pinned Silo runtime, data-root headroom and the optional archive store. `--plan`
+lists the verification items as unchanged. Different install inputs cause a
+refusal with exit `3`. To inspect the installed instance, run
+`hvo-sky-install cameraagent silo-verify --instance-id UUID`.
 
 For an unfinished install, use `--resume` with the original inputs.
 
@@ -1555,10 +1564,10 @@ qualification profiles use that to retain full catalog depth.
   settings unset until it is corrected, and the page reports the file as unreadable and refuses to save over it.
 
 Earlier installers also wrote the camera name to `config/secrets/CameraAgent__DisplayName`, a read-only setting
-outside the operator's control. The installer now deletes it. An instance upgraded without an install rerun
-still has it: its name is copied into the settings file the first time CameraAgent reads the site profile, after
-which the file's name is shown and the secret is unused. Delete
-`config/secrets/CameraAgent__DisplayName` by hand so that no read-only copy of the name remains.
+outside the operator's control. The installer deletes it when it rewrites the instance's configuration. A
+completed Silo re-run is read-only, so any existing copy remains. The first time CameraAgent reads the site
+profile, it can copy the legacy name into the settings file. Once the file has a site profile, its camera name
+takes precedence. Delete `config/secrets/CameraAgent__DisplayName` by hand to remove the read-only copy.
 
 ## Bootstrap And Recovery
 
