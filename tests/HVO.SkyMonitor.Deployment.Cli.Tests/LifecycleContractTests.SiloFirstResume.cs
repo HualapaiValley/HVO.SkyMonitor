@@ -335,6 +335,20 @@ public sealed partial class LifecycleContractTests
         }
     }
 
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloManifest_RejectsAPlatformDigestForADifferentArchitecture()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed, daemonArchitecture: "arm64");
+        // Keep the valid image ID and change only the platform digest that the manifest records for this daemon.
+        await WriteSiloManifestAsync(fixture, fixture.Manifest.Silo! with { ImagePlatformDigest = SiloHarness.Amd64.ManifestDigest });
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() =>
+            CameraAgentLifecycleManager.ReadManifestAsync(fixture.Paths.ManifestPath, CancellationToken.None, allowSiloLayout: true));
+
+        StringAssert.Contains(failure.Message, "The retained instance manifest is invalid or unsupported.", StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Whether another process can take the lock at <paramref name="path"/> now (the region the installer locks): exit 0
     /// when it can, 3 when the lock is held, and anything else (a missing file, say) fails the test rather than reading as

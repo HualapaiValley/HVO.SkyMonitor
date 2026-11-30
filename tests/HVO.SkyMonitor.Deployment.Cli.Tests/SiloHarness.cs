@@ -18,7 +18,7 @@ internal sealed class SiloHarness : IDisposable
     public const string CameraAgentImage = "sha256:8861c41531d0b696086688ca1fa11c1bd5acb05f54965b6bf436391a6760cb77";
     public const long DefaultTotalBytes = 100L * 1024 * 1024 * 1024;
     public const long DefaultAvailableBytes = 80L * 1024 * 1024 * 1024;
-    public const string SyntheticExt4MountInfo = "31 1 8:1 / / rw,relatime shared:1 - ext4 /dev/hvo-test rw\n";
+    public const string SyntheticExt4MountInfo = "31 1 259:99 / / rw,relatime shared:1 - ext4 /dev/hvo-test rw\n";
     public static readonly SiloImagePin.PlatformImage Amd64 = SiloImagePin.ForArchitecture("amd64")!;
     public static readonly SiloImagePin.PlatformImage Arm64 = SiloImagePin.ForArchitecture("arm64")!;
     public static SiloHeadroom DefaultHeadroom =>
@@ -116,7 +116,7 @@ internal sealed class SiloHarness : IDisposable
     public Func<string, SiloHeadroom> HeadroomProvider { get; set; } = static _ => DefaultHeadroom;
     public string DataRootMountInfo { get; set; } = SyntheticExt4MountInfo;
     public string SiloImage { get; set; } = SiloImagePin.IndexDigest;
-    public (string Digest, string Architecture)? SiloManifest { get; set; } = (Amd64.ManifestDigest, "amd64");
+    public (string Digest, string Architecture)? SiloManifest { get; set; }
     public Dictionary<string, string[]> SiloNetworks { get; } = [];
     public bool CameraAgentExists { get; set; } = true;
     public bool CameraAgentRunning { get; set; } = true;
