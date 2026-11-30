@@ -129,9 +129,12 @@ compilation alone is not this preflight: its runtime normalization may accept
 these source spellings.
 
 These scalar panels preserve association/label-policy settings, astrometry
-catalog/clock/prior/solver inputs, satellite catalog/work-bound/time settings and
-artifact-specific storage policies. Their richer editors and the remaining
-per-overlay styling remain outside this partial delivery. Refs #1386.
+catalog/clock/prior/solver inputs and satellite catalog/work-bound/time settings.
+Richer analysis and satellite editors and the remaining per-overlay styling stay
+outside this partial delivery. Refs #1386.
+
+Follow the [CameraAgent retention runbook](cameraagent-retention.md#capture-and-product-retention)
+to set the instance's Silo retention policy.
 
 ## Inspect a centered pipeline
 

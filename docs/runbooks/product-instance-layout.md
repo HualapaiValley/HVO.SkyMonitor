@@ -10,7 +10,7 @@ instances and catalogs are separate identity domains beneath that root:
 <product-root>/                       # /var/lib/hvo-sky unless the host policy names another
 |-- operations/                       # product-wide runtime operation lock
 |-- catalogs/<catalog-id>/{current,previous,versions/}
-`-- cameraagents/<instance-uuid>/{config,state}   # config/compose holds the instance's Compose files
+`-- cameraagents/<instance-uuid>/{config,state,silo}   # config/compose holds the instance's Compose files
 ```
 
 Persistent deployment rejects any product root other than the production one.
@@ -66,14 +66,16 @@ frames ([HYG 4.4 catalog snapshot](../catalog/hyg-v44.md)).
 
 ## Backup Unit
 
-Back up an instance's `instance-manifest.json`, `config/`, and `state/` together.
-For CameraAgent this includes Identity, the operator settings file
+Back up an instance's `instance-manifest.json`, `config/`, `state/`, and `silo/`
+together. The instance files include Identity, the operator settings file
 (`state/identity/appsettings.local.json`), Data Protection keys, provisioning
-secrets, protected deployment-location history, schedule/profile revisions, raw
-ingress and capture sequence, frames, processing/outbox state, calibration, and
-local secrets. Restoring only part of that set can invalidate protected data,
-rebind an owner account, or regress durable sequence state. The installed
-lifecycle defines which layouts support backup or restore. [Installer backup and restore](deployment-installer.md#backup-and-restore).
+secrets, protected deployment-location history, schedule and profile revisions,
+the raw-ingress journal with capture sequence and processing state, calibration
+state, and local secrets. The local object store in `silo/` holds capture and
+product payloads. Restoring only part of the instance can invalidate protected
+data, rebind an owner account, or regress durable sequence state. Follow the
+[Silo backup and recovery procedure](cameraagent-silo-runtime.md#seal-a-backup-and-retain-its-receipt)
+to seal the backup and retain its receipt for recovery.
 
 Catalogs are immutable deployment artifacts, not part of an instance backup.
 Record the selected catalog ID, exact package version and database SHA-256, then

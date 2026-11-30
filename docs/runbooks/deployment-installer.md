@@ -75,8 +75,8 @@ files whose contents no longer match the recorded checksum are preserved with an
 Admitted test roots map every program destination below `<product-root>/programs/` and never publish to the host's
 real PATH folders. Their admitted product root is the virtual filesystem root for destination trust checks; production
 checks continue through `/`. Each newly created program directory gets an explicit safe mode, independent of umask.
-A completed legacy install re-run publishes missing release programs before settling its records, without restarting
-an otherwise unchanged container.
+For a completed Silo installation, re-run `cameraagent install` with its recorded `--instance-id`
+and the original inputs. The installer verifies the running CameraAgent and its Silo store read-only.
 
 `hvo-sky-install --version` prints the installer's version and the commit it was built from, as
 `<version>+<40-character commit>`, and exits 0. Like `--help`, it needs no Docker and does not read the
@@ -101,7 +101,7 @@ runbook describes the installer as it behaves today.
 | `install.sh` entry point with `--check`, `--from DIR`, and `--install-docker` and the like | [`install.sh`](#installsh) checks the host, then verifies the release's installer and small files and starts it, online or with `--from DIR`; it gives `cameraagent install` and `upgrade` the release and the catalog. With no arguments it runs `cameraagent install`. It installs no Docker and changes no boot setting; it names the remedy. The installer itself still needs a command | [#1311](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1311) |
 | Command words `install`, `upgrade`, `rollback`, `uninstall`, `status` | Instance commands are grouped under `cameraagent` (`cameraagent install`, `cameraagent upgrade`, ...), because one host holds several instances and the catalogs beside them; `status` is top level | Recorded for contract draft 4 |
 | Settings catalogue served by the API | CameraAgent serves the [operator settings catalogue and group writes](../contracts/cameraagent-operator-settings-v1.md) through its operations API; the owner creates API keys for non-browser clients | [#1316](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1316) |
-| Baseline image rollback on live state, checkpoint recovery, and durable CameraAgent protected/unprotected disposition (contract section 6) | The installer checkpoints selected SQLite stores at declared boundaries. Manual rollback starts the retained compatible image on the live state. Full instance protection and writer fencing remain separate qualification work. [CameraAgent Lifecycle](#cameraagent-lifecycle) | [#1606](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606) contract; [#1607](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1607) CameraAgent qualification; #1318 is prior delivery history |
+| Baseline image rollback on live state, checkpoint recovery, and durable CameraAgent protected/unprotected disposition (contract section 6) | The installer checkpoints selected SQLite stores at declared boundaries. Manual rollback starts the retained compatible image on the live state. Full instance protection and writer fencing remain separate qualification work. See [CameraAgent lifecycle](#cameraagent-lifecycle) for the commands. | [#1606](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606) contract; [#1607](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1607) CameraAgent qualification; #1318 is prior delivery history |
 
 ## install.sh
 
@@ -324,7 +324,7 @@ schema version. The members are those `--config` reads, under the same names:
   "ownerEmail": "owner@example.org",
   "bindAddress": "127.0.0.1",
   "port": 5130,
-  "catalogBundle": "/srv/hvo/hyg-v4.4-p4-s3-r1.bundle",
+  "catalogBundle": "/path/to/hyg-v4.4-p4-s3-r1.bundle",
   "imageReference": "sha256:<loaded-image-id>",
   "latitudeDegrees": 35.2,
   "longitudeDegrees": -114.1,
@@ -648,7 +648,7 @@ hvo-sky-install cameraagent install \
   --friendly-name "North All-Sky Camera" \
   --bind-address 127.0.0.1 \
   --port 5130 \
-  --catalog-bundle /srv/hvo/hyg-v4.4-p4-s3-r1.bundle \
+  --catalog-bundle /path/to/hyg-v4.4-p4-s3-r1.bundle \
   --image-ref sha256:<loaded-image-id> \
   --latitude 35.2 \
   --longitude -114.1 \
@@ -666,7 +666,7 @@ offline archive or already be on the host. With `--release --image-source
 registry` that means the host already holds the release's image by its digest;
 otherwise the install fails naming that digest reference.
 
-Use `--image-archive /srv/hvo/cameraagent.tar` together with
+Use `--image-archive /path/to/cameraagent.tar` together with
 `--image-archive-sha256 <sha256>` for an offline image load.
 
 A new CameraAgent's first sign-in is the documented default, user name `admin`
@@ -838,7 +838,7 @@ installer default:
   the upgrading installer's default.
 - **Pending upgrade recovery** uses the predecessor's recorded Compose model and
   keeps its container limits. The recovery start applies the limits Docker can enforce.
-  [Upgrade, rollback and the host's limits](#upgrade-rollback-and-the-hosts-limits)
+  See [Upgrade, rollback and the host's limits](#upgrade-rollback-and-the-hosts-limits) for enforcement details.
 - **Reinstall** keeps the recorded limits.
 - **A re-run** of a completed install changes them (contract section 7). A limit
   given on the re-run replaces the recorded one and counts as set by the operator; a
@@ -924,10 +924,10 @@ operator-supplied image.
 
 ```bash
 hvo-sky-install cameraagent install \
-  --release /srv/hvo/releases/1.2.0-dev.3 \
-  --catalog-bundle /srv/hvo/releases/1.2.0-dev.3/catalog/hyg-v4.4-p4-s3-r1.bundle \
+  --release /path/to/releases/1.2.0-dev.3 \
+  --catalog-bundle /path/to/releases/1.2.0-dev.3/catalog/hyg-v4.4-p4-s3-r1.bundle \
   --friendly-name "North All-Sky Camera" \
-  --owner-email admin@home.lan \
+  --owner-email admin@example.com \
   --latitude 35.2 --longitude -114.1 --elevation 800 --time-zone America/Phoenix
 ```
 
@@ -1021,7 +1021,7 @@ operation is cancelled while it runs.
 
 The installer checks that a release's files agree with each other; it does not check who built them. Verify that with
 `sha256sum --check SHA256SUMS` and `gh attestation verify` before installing, as
-[prereleases.md](prereleases.md#installing-a-pre-release-on-skymonitor01) shows.
+the [pre-release runbook](prereleases.md) shows.
 
 An archive install retains the verified archive under
 `<instance-root>/state/deployment/image-archive.tar`, so a resumed or repeated
@@ -1054,7 +1054,7 @@ image it can run:
 ```bash
 hvo-sky-install cameraagent upgrade \
   --instance-id <uuid> \
-  --release /srv/hvo/releases/1.2.0-dev.4 \
+  --release /path/to/releases/1.2.0-dev.4 \
   --image-source registry
 ```
 
@@ -2578,7 +2578,7 @@ the instance's installed star lineage. `catalog rollback` restores the previous
 revision of that lineage and refuses if none exists. Both transitions refuse
 while capture-processing work is pending or awaiting retry. This is the
 catalog rollback baseline for later releases. The previous revision stays
-pinned for retained captures. [HYG 4.4 catalog snapshot](../catalog/hyg-v44.md)
+pinned for retained captures. See the [HYG 4.4 catalog snapshot](../catalog/hyg-v44.md) for package details.
 
 Standalone OpenNGC has an independent selection, previous selection and
 read-only mount. Install its bundle with `catalog install`, select a version
@@ -2638,10 +2638,10 @@ native qualification evidence.
 
 Every integration pre-release runs the published-release path on native ARM64
 before it is published: the workflow's arm64 job installs a throwaway instance
-from the draft's arm64 offline archive on `github-runner-pi-01` and upgrades it
+from the draft's arm64 offline archive on a native ARM64 runner and upgrades it
 by digest from GHCR ([prereleases.md](prereleases.md#what-the-workflow-does)).
 To repeat it by hand on a qualified ARM64 host, download a pre-release's files
-as [prereleases.md](prereleases.md#installing-a-pre-release-on-skymonitor01)
+as the [pre-release runbook](prereleases.md)
 shows and run `scripts/test:release-install --release <folder>`. Never use a
 production CameraAgent host for it. A final release or release candidate runs the same test from its draft on both
 linux-x64 (a GitHub-hosted runner) and linux-arm64 before the owner can approve publishing it
