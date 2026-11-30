@@ -1,4 +1,6 @@
+using System.Collections.ObjectModel;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace HVO.SkyMonitor.Astronomy;
 
@@ -125,6 +127,9 @@ public sealed record OrbitalPassSummaryV1(string SchemaVersion, string ProductSh
     OrbitalPassBoundary EndBoundary, ObserverLocation Observer, OrbitalPredictionModelFacts Model,
     OrbitalExecutionStatus Status, OrbitalPredictionReason Reason);
 
+/// <summary>Geometric directions at the exact pass anchor times. An unevaluated anchor has no direction.</summary>
+public sealed record OrbitalPassAnchorDirections(AltAzPoint? Start, AltAzPoint? Peak, AltAzPoint? End);
+
 public sealed record OrbitalObjectFailure(OrbitalObjectIdentity ObjectIdentity, OrbitalPredictionReason Reason, string Detail);
 
 /// <summary>Computational completion is independent of population completeness. Counts cover this query only.</summary>
@@ -147,6 +152,11 @@ public sealed partial class OrbitalPredictionResult<T>
     public IReadOnlyList<OrbitalObjectFailure> Failures { get; }
     public OrbitalPopulationCoverage PopulationCoverage { get; }
 
+    /// <summary>Already-evaluated pass anchor directions keyed by canonical pass SHA256.</summary>
+    [JsonIgnore]
+    public IReadOnlyDictionary<string, OrbitalPassAnchorDirections> PassAnchorDirections { get; } =
+        ReadOnlyDictionary<string, OrbitalPassAnchorDirections>.Empty;
+
     public OrbitalPredictionResult(OrbitalExposureQuery query, OrbitalExecutionStatus status, OrbitalPredictionReason reason,
         int evaluatedObjects, int propagationEvaluations, double elapsedMilliseconds, IEnumerable<T> products,
         IEnumerable<OrbitalObjectFailure> failures)
@@ -160,6 +170,13 @@ public sealed partial class OrbitalPredictionResult<T>
         : this(query?.Request ?? throw new ArgumentNullException(nameof(query)), null, query, status, reason,
             evaluatedObjects, propagationEvaluations, elapsedMilliseconds, products, failures)
     { }
+
+    internal OrbitalPredictionResult(OrbitalPassQuery query, OrbitalExecutionStatus status, OrbitalPredictionReason reason,
+        int evaluatedObjects, int propagationEvaluations, double elapsedMilliseconds, IEnumerable<T> products,
+        IEnumerable<OrbitalObjectFailure> failures, OrbitalWorkDiagnostics diagnostics,
+        Dictionary<string, OrbitalPassAnchorDirections> passAnchorDirections)
+        : this(query, status, reason, evaluatedObjects, propagationEvaluations, elapsedMilliseconds, products, failures, diagnostics)
+        => PassAnchorDirections = passAnchorDirections.AsReadOnly();
 
     private OrbitalPredictionResult(OrbitalPredictionRequest request, OrbitalExposureQuery? exposureQuery, OrbitalPassQuery? passQuery,
         OrbitalExecutionStatus status, OrbitalPredictionReason reason, int evaluatedObjects, int propagationEvaluations,
