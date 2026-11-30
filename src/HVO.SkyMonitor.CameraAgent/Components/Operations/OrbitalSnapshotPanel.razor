@@ -133,7 +133,16 @@
                 <span>Refresh is on. <a href="/operations/automations?setup=orbital">Create the refresh automation</a> with a six-hour default (21,600 seconds; minimum 7,200). After saving, optionally return here for the first Refresh now.</span>
             </div>
         }
-        <p class="orbital-policy">Provider policy: one attempt per two hours, single flight, no retries; every non-200 response halts refresh until an operator resumes. Resuming never moves the floor. CameraAgents behind shared NAT or a proxy share one egress budget: enable as few as needed, keep intervals well above two hours, and check all of them before resuming after a 403 or 429. Provider bytes and backups must not be redistributed. <a href="https://github.com/HualapaiValley/HVO.SkyMonitor/blob/development/v1/docs/runbooks/orbital-elements-refresh.md#provider-policy">Provider-policy and shared-egress runbook</a></p>
+        <p class="orbital-policy">
+            CelesTrak GP refresh allows at most one attempt every two hours. Requests run one at a time without automatic retries.
+            Every non-200 response halts refresh until an operator resumes. The two-hour minimum still applies after resuming.
+            CameraAgents behind shared NAT or a proxy share one egress budget.
+            Enable as few as needed, keep intervals well above two hours, and check them all before resuming after a 403 or 429.
+            Keep CelesTrak GP feed data, derived snapshots, quarantined responses, and backups in owner-controlled local storage.
+            Release bundles require separate, documented approval for the exact data.
+            The bundle manifest and accompanying notice must credit @(CelesTrakGpSource.UnderlyingLineage).
+            <a href="https://github.com/HualapaiValley/HVO.SkyMonitor/blob/development/v1/docs/runbooks/orbital-elements-refresh.md#provider-policy">Provider policy and shared-egress runbook</a>
+        </p>
 
         <div class="ops-action-list orbital-actions">
             <article class="ops-action-row">
