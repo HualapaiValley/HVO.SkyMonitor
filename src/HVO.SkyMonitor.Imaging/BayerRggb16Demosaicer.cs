@@ -1,4 +1,7 @@
+using System.Runtime.CompilerServices;
 using HVO.SkyMonitor.AgentCore;
+
+[assembly: InternalsVisibleTo("HVO.SkyMonitor.Imaging.Tests")]
 
 namespace HVO.SkyMonitor.Imaging;
 
@@ -54,6 +57,18 @@ public static class BayerRggb16Demosaicer
         int? strideBytes = null,
         Mono16DisplayStretchOptions? stretchOptions = null,
         BayerPattern pattern = BayerPattern.Rggb)
+        => DemosaicToRgb24(
+            width, height, pixelData, strideBytes, stretchOptions, pattern, onRowStarting: null, cancellationToken);
+
+    internal static byte[] DemosaicToRgb24(
+        int width,
+        int height,
+        ReadOnlyMemory<byte> pixelData,
+        int? strideBytes,
+        Mono16DisplayStretchOptions? stretchOptions,
+        BayerPattern pattern,
+        Action<int>? onRowStarting,
+        CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(pattern))
         {
@@ -68,6 +83,7 @@ public static class BayerRggb16Demosaicer
         for (var y = 0; y < height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            onRowStarting?.Invoke(y);
             var rowStart = y * width;
             var rgb = output.AsSpan(rowStart * 3, width * 3);
             if (y == 0 || y == height - 1 || width < 3)

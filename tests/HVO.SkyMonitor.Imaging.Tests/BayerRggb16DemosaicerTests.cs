@@ -180,6 +180,31 @@ public sealed class BayerRggb16DemosaicerTests
     }
 
     [TestMethod]
+    public void DemosaicToRgb24_CancelsAtTheNextRowAfterDemosaicStarts()
+    {
+        const int size = 5;
+        var raw = new byte[size * size * sizeof(ushort)];
+        using var cancellation = new CancellationTokenSource();
+        var startedRows = new List<int>();
+
+        var exception = Assert.ThrowsExactly<OperationCanceledException>(() =>
+            BayerRggb16Demosaicer.DemosaicToRgb24(
+                size, size, raw, strideBytes: null, stretchOptions: null,
+                pattern: BayerPattern.Rggb, onRowStarting: row =>
+                {
+                    startedRows.Add(row);
+                    if (row == 1)
+                    {
+                        cancellation.Cancel();
+                    }
+                }, cancellation.Token));
+
+        int[] expectedRows = [0, 1];
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        CollectionAssert.AreEqual(expectedRows, startedRows);
+    }
+
+    [TestMethod]
     [DataRow(BayerPattern.Rggb, "RGGB")]
     [DataRow(BayerPattern.Bggr, "BGGR")]
     [DataRow(BayerPattern.Grbg, "GRBG")]
@@ -222,8 +247,10 @@ public sealed class BayerRggb16DemosaicerTests
     }
 
     [TestMethod]
+    [DataRow(0, 0)]
     [DataRow(10, 10)]
     [DataRow(11, 12)]
+    [DataRow(254, 254)]
     public void DemosaicToRgb24_RoundsHalfwayMeansToEvenAtEveryInteriorSite(int lower, int expected)
     {
         const int width = 5;
@@ -255,6 +282,28 @@ public sealed class BayerRggb16DemosaicerTests
                 var centerValue = tile[0] == "RGB"[channel] ? mosaic[center] : (byte)expected;
                 Assert.AreEqual(centerValue, rgb[center * 3 + channel], $"{pattern}, channel {channel}");
             }
+        }
+    }
+
+    [TestMethod]
+    [DataRow((ushort)0, (byte)0)]
+    [DataRow(ushort.MaxValue, byte.MaxValue)]
+    public void DemosaicToRgb24_PreservesUniformFramesAtSaturationEndpoints(ushort sample, byte expected)
+    {
+        const int size = 5;
+        var raw = new byte[size * size * sizeof(ushort)];
+        for (var offset = 0; offset < raw.Length; offset += sizeof(ushort))
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(offset), sample);
+        }
+        var expectedRgb = new byte[size * size * 3];
+        Array.Fill(expectedRgb, expected);
+
+        foreach (var pattern in Enum.GetValues<BayerPattern>())
+        {
+            var rgb = BayerRggb16Demosaicer.DemosaicToRgb24(size, size, raw, pattern: pattern);
+
+            CollectionAssert.AreEqual(expectedRgb, rgb, $"{pattern}");
         }
     }
 
