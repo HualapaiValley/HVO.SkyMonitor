@@ -1,0 +1,1 @@
+- Graph editors show the producer version recorded in each saved revision and require an explicit upgrade when a retained node would switch producers. (#1386)

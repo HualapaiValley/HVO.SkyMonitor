@@ -35,6 +35,75 @@ public sealed class ProcessingGraphEditorPageTests
     private static readonly string[] ReorderedIds = ["telemetry", "preview"];
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task StoredScenePinSelectsTheSameDescriptorInDetailAndBothEditors(bool knownVersion)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-stored-scene-pages");
+        try
+        {
+            var historical = ProcessingNodeOptionsDescriptors.ScenePresentationLayerV13;
+            var version = knownVersion ? historical.StepVersion : "unrecognized-scene-version";
+            var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
+            {
+                Pipeline = new([
+                    new("ProjectedScene", "scene", DependsOn: ["$raw"]),
+                    new("ScenePresentationLayer", "layer", Options: JsonSerializer.Deserialize<JsonElement>("""{"future":[1e+02]}"""), DependsOn: ["scene"])
+                ])
+            };
+            var stored = await ProcessingGraphOperationsTests.SeedSceneVersionAsync(root, config, version).ConfigureAwait(false);
+
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(config);
+            var service = Services.CameraAgentProcessingGraphUiServiceTests.CreateService(
+                provider.GetRequiredService<IProcessingGraphOperations>(), true, provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), configuration: config);
+            using var context = new BunitContext();
+            context.JSInterop.Mode = JSRuntimeMode.Loose;
+            context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(service);
+            var revisionId = stored.State.RevisionId;
+            var detail = context.Render<ProcessingGraphDetailPage>(parameters => parameters.Add(page => page.RevisionId, revisionId));
+            var summary = detail.WaitForElement(".definition-list li:last-child");
+            Assert.AreEqual($"Pinned version {version}", summary.QuerySelector("small:last-child")?.TextContent);
+            Assert.AreEqual(knownVersion ? "Configure" : "Inspect", summary.QuerySelector("a")!.TextContent);
+            var descriptorLabel = summary.QuerySelector("small span")!;
+            Assert.AreEqual(knownVersion ? historical.DescriptorId : null, descriptorLabel.GetAttribute("title"));
+            Assert.AreEqual(knownVersion ? historical.Title : "preserved opaque options", descriptorLabel.TextContent);
+
+            context.Services.GetRequiredService<NavigationManager>().NavigateTo($"/operations/pipeline/graphs/new?from={revisionId}");
+            var editor = context.Render<ProcessingGraphEditorPage>();
+            var row = editor.WaitForElement("[data-node-alias='ScenePresentationLayer']");
+            Assert.AreEqual(version, row.QuerySelector(".editor-note code")!.TextContent);
+            var node = context.Render<ProcessingNodeConfigPage>(parameters => parameters
+                .Add(page => page.RevisionId, revisionId).Add(page => page.NodeId, "layer"));
+            var pin = node.WaitForElement(".fact-grid").QuerySelectorAll("div").Single(item => item.QuerySelector("dt")?.TextContent == "Pinned version");
+            Assert.AreEqual(version, pin.QuerySelector("code")!.TextContent);
+            if (knownVersion)
+            {
+                // The v13 and v15 descriptors share a title and ID, but document different label behavior.
+                var oldHelp = historical.Find("expectedPositionDiagnostics")!.Help;
+                StringAssert.Contains(row.QuerySelector("[id$='-expectedPositionDiagnostics-help']")!.TextContent, oldHelp, StringComparison.Ordinal);
+                StringAssert.Contains(node.Find("[id$='-expectedPositionDiagnostics-help']").TextContent, oldHelp, StringComparison.Ordinal);
+                StringAssert.Contains(node.Markup, historical.DescriptorId, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.IsNull(row.QuerySelector(".node-options"));
+                Assert.IsEmpty(editor.FindAll("[aria-label='Scene style upgrade']"));
+                Assert.IsNotNull(node.Find("#opaque-stage-heading"));
+                Assert.IsEmpty(node.FindAll("form"));
+                var preview = await service.PreviewAsync(stored.Pipeline, revisionId, CancellationToken.None).ConfigureAwait(false);
+                var save = await service.CreateRevisionAsync("opaque", "1", stored.Pipeline, "opaque", null, revisionId, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(OperatorUiResultKind.Invalid, preview.Kind);
+                Assert.AreEqual(OperatorUiResultKind.Invalid, save.Kind);
+                StringAssert.Contains(preview.Message!, version, StringComparison.Ordinal);
+                Assert.AreEqual(preview.Message, save.Message);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
     public void EmptyDraft_AddsNodesPreviewsAndSavesWithARetainedKey()
     {
         using var context = new BunitContext();
@@ -480,6 +549,19 @@ public sealed class ProcessingGraphEditorPageTests
             Assert.IsTrue(savedRegional.DependsOn!.Contains(ExposureMeasurementProducts.StepAlias, StringComparer.OrdinalIgnoreCase));
             Assert.IsTrue(savedRegional.DependsOn!.Contains(ExposureCatalogPredictionProducts.StepAlias, StringComparer.OrdinalIgnoreCase));
             Assert.AreEqual(6, savedRegional.Options!.Value.GetProperty("gridColumns").GetInt32());
+            foreach (var generated in new[] { ExposureMeasurementProducts.StepAlias, ExposureCatalogPredictionProducts.StepAlias })
+            {
+                var tampered = savedPipeline with
+                {
+                    Steps = savedPipeline.Steps.Select(step =>
+                    step.Type == generated ? step with { DependsOn = ["linear"] } : step).ToArray()
+                };
+                var preview = await uiService.PreviewAsync(tampered, savedRevisionId, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(OperatorUiResultKind.Invalid, preview.Kind, generated);
+                var rejected = await uiService.CreateRevisionAsync("rewired", generated, tampered, $"rewire-{generated}", null,
+                    savedRevisionId, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(OperatorUiResultKind.Conflict, rejected.Kind, generated);
+            }
             Assert.AreEqual(
                 JsonSerializer.Serialize(initialPipeline.Steps.Single(static step => step.Id == "storage")),
                 JsonSerializer.Serialize(savedPipeline.Steps.Single(static step => step.Id == "storage")));

@@ -91,6 +91,10 @@
                 <dl class="fact-grid">
                     <div><dt>Node identifier</dt><dd><code>@_node.Id</code></dd></div>
                     <div><dt>Step alias</dt><dd><code>@stage.StepAlias</code></dd></div>
+                    @if (_node.StoredStepVersion is { } version)
+                    {
+                        <div><dt>Pinned version</dt><dd><code>@version</code></dd></div>
+                    }
                     <div><dt>Enable control</dt><dd>Built-in mandatory stage (always runs; no enable switch)</dd></div>
                     <div><dt>Declared inputs</dt><dd>@string.Join(", ", _node.DependsOn.Select(static input => input == ProcessingGraphDraftModel.RawInput ? "raw capture" : input))</dd></div>
                     <div><dt>Fixed settings</dt><dd>@stage.FixedSettingsSummary</dd></div>
@@ -118,7 +122,7 @@
                     <div><dt>Node identifier</dt><dd><code>@_node.Id</code></dd></div>
                     <div><dt>Step alias</dt><dd><code>@optionsForm.Descriptor.StepAlias</code></dd></div>
                     <div><dt>Descriptor</dt><dd><code>@optionsForm.Descriptor.DescriptorId</code></dd></div>
-                    <div><dt>Pinned version</dt><dd><code>@optionsForm.Descriptor.StepVersion</code></dd></div>
+                    <div><dt>Pinned version</dt><dd><code>@(_node.StoredStepVersion ?? optionsForm.Descriptor.StepVersion)</code></dd></div>
                     <div><dt>Inputs</dt><dd>@string.Join(", ", _node.DependsOn.Select(static input => input == ProcessingGraphDraftModel.RawInput ? "raw capture" : input))</dd></div>
                 </dl>
             </section>
@@ -150,7 +154,8 @@
                     }
                 </fieldset>
 
-                @if (FrameFactsDraftConversion.IsLegacy(_node.Type) || SceneStyleDraftUpgrade.IsLegacy(_node.Type))
+                @if ((FrameFactsDraftConversion.IsLegacy(_node.Type) && _model.CanConvertAll(FrameFactsDraftConversion.IsLegacy)) ||
+                     (SceneStyleDraftUpgrade.IsLegacy(_node.Type) && _model.CanConvertAll(SceneStyleDraftUpgrade.IsLegacy)))
                 {
                     <section class="config-card" aria-label="Explicit whole-draft upgrades">
                         <h2>Versioned upgrades</h2>
@@ -186,6 +191,10 @@
                 <dl class="fact-grid">
                     <div><dt>Node identifier</dt><dd><code>@_node.Id</code></dd></div>
                     <div><dt>Step alias</dt><dd><code>@_node.Type</code></dd></div>
+                    @if (_node.StoredStepVersion is { } version)
+                    {
+                        <div><dt>Pinned version</dt><dd><code>@version</code></dd></div>
+                    }
                     <div><dt>Inputs</dt><dd>@string.Join(", ", _node.DependsOn.Select(static input => input == ProcessingGraphDraftModel.RawInput ? "raw capture" : input))</dd></div>
                 </dl>
             </section>

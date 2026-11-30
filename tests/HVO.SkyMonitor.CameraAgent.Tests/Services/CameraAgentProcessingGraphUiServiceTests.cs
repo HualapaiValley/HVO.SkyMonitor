@@ -59,6 +59,23 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     private static readonly DateTimeOffset Now = ProcessingExecutionPagesTests.Now;
 
     [TestMethod]
+    public async Task MissingSourceCannotBePreviewedOrSavedAsANewGraph()
+    {
+        var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
+        operations.Setup(value => value.ReadRevisionSourceAsync("missing", It.IsAny<CancellationToken>())).ReturnsAsync((ProcessingGraphRevisionSource?)null);
+        var factory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
+        var service = CreateService(operations.Object, true, factory.Object);
+        var pipeline = new CapturePipelineConfig([new("Preview", DependsOn: ["$raw"])]);
+        var preview = await service.PreviewAsync(pipeline, "missing", CancellationToken.None).ConfigureAwait(false);
+        var save = await service.CreateRevisionAsync("copy", "1", pipeline, "save", null, "missing", CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(OperatorUiResultKind.Invalid, preview.Kind);
+        Assert.AreEqual(OperatorUiResultKind.NotFound, save.Kind);
+        operations.Verify(value => value.ReadRevisionSourceAsync("missing", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        operations.VerifyNoOtherCalls();
+        factory.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
     [DataRow("retained")]
     [DataRow("expired")]
     [DataRow("missing")]
@@ -406,8 +423,9 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
         var registry = ProcessingGraphPagesTests.Registry();
         var pipeline = new CapturePipelineConfig([new CaptureProcessingStepConfig("Preview", "preview", 10, null, ["$raw"], Enabled: true)]);
         var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
-        operations.Setup(value => value.GetRegistryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(registry);
-        operations.Setup(value => value.ReadRevisionPipelineAsync("rev-validated", It.IsAny<CancellationToken>())).ReturnsAsync(pipeline);
+        var source = OptionSource(pipeline, registry.Revisions.Single(row => row.RevisionId == "rev-validated"));
+        operations.Setup(value => value.ReadRevisionSourceAsync("rev-validated", It.IsAny<CancellationToken>())).ReturnsAsync(source);
+        operations.Setup(value => value.ReadRevisionSourceAsync("rev-missing", It.IsAny<CancellationToken>())).ReturnsAsync((ProcessingGraphRevisionSource?)null);
         var factory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
         CameraModuleConfig? compiled = null;
         factory.Setup(value => value.PreviewRetainedPlan(It.IsAny<CameraModuleConfig>()))
@@ -430,6 +448,8 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
 
         Assert.IsTrue(detail.IsSuccess, detail.Message);
         Assert.AreSame(pipeline, detail.Value!.Pipeline);
+        Assert.AreSame(source.NodeVersions, detail.Value.NodeVersions);
+        operations.Verify(value => value.ReadRevisionSourceAsync("rev-validated", It.IsAny<CancellationToken>()), Times.Once);
         Assert.IsNotNull(detail.Value.Plan);
         Assert.AreSame(pipeline, compiled!.Pipeline);
         Assert.AreEqual("test-agent", compiled.AgentId);
@@ -539,14 +559,15 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
             new("OverlayManifest", "manifest", 20, manifestQuoted12, ["jpeg"], Enabled: true)
         ]);
         var positiveOps = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
-        positiveOps.Setup(value => value.ReadRevisionPipelineAsync("rev-source", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(sourcePipeline);
-        positiveOps.Setup(value => value.CreateRevisionAsync("draft", "2", untouchedCandidate, "create-ok", "owner-id", null, It.IsAny<CancellationToken>()))
+        var source = OptionSource(sourcePipeline);
+        positiveOps.Setup(value => value.ReadRevisionSourceAsync("rev-source", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(source);
+        positiveOps.Setup(value => value.CreateRevisionFromSourceAsync("draft", "2", untouchedCandidate, source.NodeVersions, "create-ok", "owner-id", null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ProcessingGraphRevisionState("rev-new", "draft", "2", ProcessingGraphRevisionLifecycle.Draft,
                 new string('A', 64), new string('B', 64), new string('C', 64), Now, null, null, null));
         var positiveFactory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
         positiveFactory.Setup(value => value.PreviewPlan(It.Is<CameraModuleConfig>(cfg => cfg.Pipeline == untouchedCandidate)))
-            .Returns(new CaptureProcessingPlanPreview(untouchedCandidate.SchemaVersion, untouchedCandidate.DependencyPolicy, new string('D', 64), new string('E', 64), [], []));
+            .Returns(new CaptureProcessingPlanPreview(untouchedCandidate.SchemaVersion, untouchedCandidate.DependencyPolicy, new string('D', 64), new string('E', 64), [], []) { NodeVersions = source.NodeVersions });
         var positiveService = CreateService(positiveOps.Object, authorized: true, positiveFactory.Object);
         Assert.IsTrue((await positiveService.PreviewAsync(untouchedCandidate, "rev-source", CancellationToken.None).ConfigureAwait(false)).IsSuccess);
         Assert.IsTrue((await positiveService.CreateRevisionAsync("draft", "2", untouchedCandidate, "create-ok", null, "rev-source", CancellationToken.None).ConfigureAwait(false)).IsSuccess);
@@ -575,8 +596,8 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
         foreach (var (label, candidate) in negativeCases)
         {
             var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
-            operations.Setup(value => value.ReadRevisionPipelineAsync("rev-source", It.IsAny<CancellationToken>()))
-                .ReturnsAsync(sourcePipeline);
+            operations.Setup(value => value.ReadRevisionSourceAsync("rev-source", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(OptionSource(sourcePipeline));
             var factory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
             var service = CreateService(operations.Object, authorized: true, factory.Object);
 
@@ -607,8 +628,8 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
         ]);
 
         var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
-        operations.Setup(value => value.ReadRevisionPipelineAsync("rev-source", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(sourcePipeline);
+        operations.Setup(value => value.ReadRevisionSourceAsync("rev-source", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(OptionSource(sourcePipeline));
         var factory = new Mock<ICaptureProcessingPipelineFactory>(MockBehavior.Strict);
         var service = CreateService(operations.Object, authorized: true, factory.Object);
 
@@ -887,8 +908,20 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
         factory.VerifyNoOtherCalls();
     }
 
-    private static CameraAgentProcessingGraphUiService CreateService(IProcessingGraphOperations operations, bool authorized,
-        ICaptureProcessingPipelineFactory? factory = null, bool centered = false, IRegionalStellarVisibilityRunReader? regionalReader = null)
+    private static ProcessingGraphRevisionSource OptionSource(CapturePipelineConfig pipeline, ProcessingGraphRevisionState? state = null)
+        => new(state ?? ProcessingGraphPagesTests.Registry().Revisions[0], pipeline, new(JsonSerializer.SerializeToElement(new
+        {
+            nodes = pipeline.Steps.Select(step => new
+            {
+                id = step.Id,
+                stepAlias = step.Type,
+                stepVersion = ProcessingNodeOptionsForm.DescriptorFor(step.Type, step.Options)!.StepVersion
+            })
+        })));
+
+    internal static CameraAgentProcessingGraphUiService CreateService(IProcessingGraphOperations operations, bool authorized,
+        ICaptureProcessingPipelineFactory? factory = null, bool centered = false, IRegionalStellarVisibilityRunReader? regionalReader = null,
+        CameraModuleConfig? configuration = null)
     {
         var user = new ClaimsPrincipal(new ClaimsIdentity(
         [
@@ -900,7 +933,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
             .ReturnsAsync(authorized ? AuthorizationResult.Success() : AuthorizationResult.Failed());
         var profile = SchedulePageTests.Profile();
         var accessor = new HVO.SkyMonitor.CameraAgent.Common.Configuration.CameraAgentConfigurationAccessor();
-        accessor.SetConfiguration(new CameraModuleConfig(
+        accessor.SetConfiguration(configuration ?? new CameraModuleConfig(
             new ObservatoryLocation(0, 0, 0, "UTC"), profile.Module, profile.Rig, CapturePipelineConfig.Empty, AgentId: "test-agent")
         {
             Schedule = profile.Schedule,

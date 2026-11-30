@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Processing;
@@ -54,6 +55,62 @@ public sealed record ProcessingGraphRegistryState(
     string ConfiguredBasicRevisionId,
     long StateVersion,
     IReadOnlyList<ProcessingGraphRevisionState> Revisions);
+
+/// <summary>The editable pipeline and its producer pins from the same immutable revision.</summary>
+public sealed record ProcessingGraphRevisionSource(
+    ProcessingGraphRevisionState State,
+    CapturePipelineConfig Pipeline,
+    ProcessingGraphNodeVersions NodeVersions);
+
+public sealed class ProcessingGraphNodeVersions
+{
+    public const string Disabled = "cameraagent-v2-disabled";
+    private readonly Dictionary<string, (string Alias, string Version)> _nodes;
+
+    internal ProcessingGraphNodeVersions(JsonElement canonicalDefinition)
+    {
+        _nodes = canonicalDefinition.GetProperty("nodes").EnumerateArray().ToDictionary(
+            static node => node.GetProperty("id").GetString()!,
+            static node => (node.GetProperty("stepAlias").GetString()!, node.GetProperty("stepVersion").GetString()!),
+            StringComparer.OrdinalIgnoreCase);
+    }
+
+    public string? Find(string nodeId, string alias)
+    {
+        ArgumentNullException.ThrowIfNull(nodeId);
+        ArgumentNullException.ThrowIfNull(alias);
+        return _nodes.TryGetValue(nodeId.Trim(), out var node) && string.Equals(node.Alias, alias.Trim(), StringComparison.OrdinalIgnoreCase)
+            ? node.Version : null;
+    }
+
+    public string? Find(CaptureProcessingStepConfig step)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        return Find(string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id, step.Type);
+    }
+
+    public void EnsureRetainedProducers(ProcessingGraphNodeVersions candidate)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        foreach (var (id, node) in candidate._nodes)
+        {
+            // A new id or alias is a replacement. A disabled node has no executable producer.
+            if (node.Version != Disabled && Find(id, node.Alias) is { } stored && stored != Disabled && stored != node.Version)
+                throw new ProcessingGraphProducerChangeException(id, stored, node.Version);
+        }
+    }
+}
+
+/// <summary>An editor candidate changed the producer of an enabled node retained under the same ID and alias.</summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1032:Implement standard exception constructors",
+    Justification = "The operator-facing message must come from the two producer pins checked by the compiler guard.")]
+public sealed class ProcessingGraphProducerChangeException : ValidationException
+{
+    internal ProcessingGraphProducerChangeException(string id, string stored, string compiled)
+        : base($"Node '{id}' is pinned to producer '{stored}' and the draft compiles to '{compiled}'. Apply an explicit upgrade or conversion.")
+    {
+    }
+}
 
 public sealed record ProcessingGraphExecutionState(
     Guid ExecutionId,
@@ -250,6 +307,12 @@ internal sealed record ProcessingGraphRevisionSnapshot(
     byte[] FrozenPlanJson,
     ImmutableArray<ProcessingExecutionNodeSeed> Nodes)
 {
+    internal ProcessingGraphNodeVersions ReadNodeVersions()
+    {
+        using var definition = JsonDocument.Parse(DefinitionJson);
+        return new(definition.RootElement);
+    }
+
     internal bool HasHistoricalAstrometryConsumerEdge()
     {
         var solver = Pipeline.Steps.FirstOrDefault(static step => step.Enabled != false && !step.Required &&
@@ -409,6 +472,12 @@ public interface IProcessingGraphOperations
         string? reason,
         CancellationToken cancellationToken);
 
+    /// <summary>Checks retained producers against the exact compilation being saved.</summary>
+    ValueTask<ProcessingGraphRevisionState> CreateRevisionFromSourceAsync(
+        string name, string revision, CapturePipelineConfig pipeline, ProcessingGraphNodeVersions sourceVersions,
+        string idempotencyKey, string actor, string? reason, CancellationToken cancellationToken)
+        => throw new NotSupportedException();
+
     ValueTask<(ProcessingGraphRevisionState Revision, MeasuredAstrometryCatalogSelection Selection)>
         CreateReferenceAstrometryRevisionAsync(
             string basisRevisionId, string revision, double? referenceMagnitude,
@@ -491,6 +560,10 @@ public interface IProcessingGraphOperations
     ValueTask<CapturePipelineConfig?> ReadRevisionPipelineAsync(
         string revisionId,
         CancellationToken cancellationToken);
+
+    /// <summary>Projects the source pipeline and canonical producer versions in one revision read.</summary>
+    ValueTask<ProcessingGraphRevisionSource?> ReadRevisionSourceAsync(string revisionId, CancellationToken cancellationToken)
+        => throw new NotSupportedException();
 
     ValueTask<ProcessingGraphExecutionState> CancelReplayAsync(
         Guid executionId,
