@@ -56,6 +56,11 @@ internal sealed class SiloOperatorUiService(AuthenticationStateProvider authenti
         {
             return OperatorUiResult<T>.Success(await run().ConfigureAwait(false));
         }
+        catch (ArgumentException exception) when (requiresRetention &&
+            exception.ParamName == nameof(CameraAgentSiloRetentionPolicy.CaptureProfiles))
+        {
+            return OperatorUiResult<T>.Failure(OperatorUiResultKind.Invalid, exception.Message);
+        }
         catch (ArgumentException)
         {
             return OperatorUiResult<T>.Failure(OperatorUiResultKind.Invalid, "Check the policy rules or exact Silo identifiers.");

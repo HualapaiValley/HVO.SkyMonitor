@@ -66,6 +66,40 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
     }
 
     [TestMethod]
+    public async Task ExecuteAsync_ResumesHeldReconciliationWithoutAdvancingTheClock()
+    {
+        using var hold = new Capture.MaintenanceHoldRoot();
+        using var admission = await hold.AdmissionAsync(paused: true).ConfigureAwait(false);
+        var clock = new ExposureTestTimeProvider(DateTimeOffset.UnixEpoch);
+        var state = new RawIngressState(clock);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var lifecycle = new ProjectedSceneStageLifecycleCoordinator();
+        var reconciler = new BarrierReconciler();
+        using var service = new ProjectedSceneStageReconciliationService(
+            new StubIngress(), new RecordingOwnerProvider(), reconciler, state, telemetry, clock, lifecycle,
+            NullLogger<ProjectedSceneStageReconciliationService>.Instance, admission);
+        var timeout = TimeSpan.FromSeconds(10);
+
+        await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await clock.TimerCreated.Task.WaitAsync(timeout).ConfigureAwait(false);
+            Assert.AreEqual(1, clock.ActiveTimers);
+            Assert.IsFalse(reconciler.Entered.Task.IsCompleted);
+
+            await admission.ResumeAsync("stage-worker-resume", null, "test", null, CancellationToken.None).ConfigureAwait(false);
+
+            await reconciler.Entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+            reconciler.Release.SetResult();
+        }
+        finally
+        {
+            using var stopTimeout = new CancellationTokenSource(timeout);
+            await service.StopAsync(stopTimeout.Token).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
     public async Task ReconcileOnceAsync_PauseIsNotAcknowledgedUntilAnAdmittedPassFinishesDeleting()
     {
         // A pass that entered while capture was running is inside its deletions when the installer pauses. The pause
