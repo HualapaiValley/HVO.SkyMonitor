@@ -51,7 +51,9 @@ this runtime for qualification and disposable installs until then.
   replacement verifies. A foreign child does not.
 - **Distribution.** The HVO release carries the image metadata. Docker Hub supplies the unmodified upstream Silo
   image by digest. The image carries AGPL-3.0-or-later Silo and Red Hat UBI content with its licence, notice and
-  credits. CameraAgent talks to Silo over S3.
+  credits. Attaching the image to a release would make HVO a distributor of that object code and require it to offer
+  the corresponding source and pass on the UBI terms, obligations HVO avoids by having Docker Hub supply the image.
+  The CameraAgent service communicates with Silo over S3, so CameraAgent remains a separate work for licensing purposes.
 
 ### Who provisions and verifies the image
 
@@ -60,7 +62,7 @@ this runtime for qualification and disposable installs until then.
 | Clean install, online | The installer reuses a matching local image or pulls the pinned index digest for the daemon's platform. | The installer checks the image ID, OS, architecture and labels before naming it in configuration. |
 | Clean install, offline | The operator makes the pinned image available on the daemon or stages a `docker save` archive. | The installer verifies any staged archive before loading it and checks the resolved local image. |
 | Resume of an interrupted install | The installer reuses the pinned image if present. It can resolve the image again with the original install inputs. | The installer repeats the image and container shape checks before bootstrap. |
-| Re-run of a completed install | Uses the running Silo image. | The installer checks the image, network, store, binding, headroom and configured archive. |
+| Re-run of a completed install | Uses the running Silo image. | The installer checks the image, network, store, binding, listeners, headroom and configured archive. |
 | `silo-verify` | Uses the running Silo image. | The installer verifies the running platform child against the pin. |
 | Stock image replacement | The operator, from the same pin. | The operator's replacement check (below) and `silo-verify`. |
 | Uninstall and purge | The image stays in Docker. | Nothing to verify. Remove it with `docker image rm` when no instance uses it. |
@@ -77,7 +79,7 @@ or use `--storage-layout silo` on the command line and `Silo` for `storageLayout
 refuses the retired `filesystem` layout. The wizard keeps `--silo-image-archive` and the optional archive settings
 in the answers it checks and saves. Supply these options when starting the wizard.
 
-The installer refuses the following during preflight.
+Before anything is created, the installer refuses an install in any of the following cases.
 
 - The selected instance already has a retained filesystem-layout installation. Use a fresh instance for Silo.
 - A completed Silo installation is given changed installation inputs. A re-run with matching inputs verifies the
@@ -145,7 +147,7 @@ Before CameraAgent first starts, the installer does the following, in order:
    capture journal, whose schema transaction writes the installer's first-boot pause. The installer then reads the
    database itself and proves the pause is durable.
 
-The installer then starts CameraAgent and completes owner bootstrap. It verifies the store, binding, network,
+The installer then starts CameraAgent and completes owner bootstrap. It verifies the store, binding, listeners, network,
 headroom and optional archive again, and confirms that CameraAgent reports the first-boot pause still in force.
 
 ### Resume and re-run
@@ -172,7 +174,7 @@ headroom and optional archive again, and confirms that CameraAgent reports the f
   - An intent for another instance or data root, a setting file without a record or differing from it, or a store
     holding anything else is refused before the store is touched.
 - **Re-run of a completed install.** Matching installation inputs cause a read-only check of the containers, store,
-  binding, network, headroom and configured archive. The installer reports unchanged plan items after verification.
+  binding, listeners, network, headroom and configured archive. The installer reports unchanged plan items after verification.
   A request with changed installation inputs is refused. The [verification command](#verify-readiness-health-and-capacity)
   also reports first-boot pause status. Use `cameraagent upgrade` for compatible CameraAgent image changes.
 
@@ -744,18 +746,18 @@ Never disable the old key before step 6 shows the new key ready.
 - `first-resume` requires a completed journal for the installation named by the instance's manifest and result.
   It holds the installer locks through verification and the resume to prevent a concurrent install of the instance.
   An interrupted install is finished by running the same install again.
-- `first-resume` verifies the store, binding, network and data root. It lifts the first-boot pause only while that pause
-  is still in force and reports the resulting capture state and version. A previously accepted first resume reports
-  `already-resumed` after verification.
+- `first-resume` verifies the store, binding, listeners, network and data root. It lifts the first-boot pause only while
+  that pause is still in force and reports the resulting capture state and version. A previously accepted first resume
+  reports `already-resumed` after verification.
 
 ## Verify, readiness, health and capacity
 
 - `hvo-sky-install cameraagent silo-verify --instance-id <id> [--json]` changes nothing except a throwaway probe
   container (below). It first correlates the instance's manifest and result. A result of another instance or another
   endpoint is refused before the lifecycle token is read or anything is called. It then checks:
-  - the container shape, and that the data root is this Silo's alone: every mount of every other container, running
-    or not, must be proved apart from it, by the rules the stock-image replacement below states. Every listed
-    container must be inspected, and only Docker's own answer that one is gone counts as its absence;
+  - the container shape and listeners, and that the data root is this Silo's alone: every mount of every other
+    container, running or not, must be proved apart from it, by the rules the stock-image replacement below states.
+    Every listed container must be inspected, and only Docker's own answer that one is gone counts as its absence;
   - that the container runs this daemon's own platform child of the pin;
   - that the private network is the instance's, internal, labelled, and holds only this Silo, under its alias
     `hvo-silo`, and this instance's running CameraAgent;

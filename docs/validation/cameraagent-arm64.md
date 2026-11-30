@@ -286,8 +286,9 @@ clean throughout the measured window.
 ## 2026-11 ARM64 Advisory Campaign Status
 
 [Issue #381](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/381) remains
-open as of 2026-11-29. These scheduled `CameraAgent ARM64 Advisory` runs used
-`development/v1`. Dates are UTC.
+open as of 2026-11-29. The table covers the latest scheduled
+`CameraAgent ARM64 Advisory` runs on `development/v1` from November 22 through 29
+(UTC).
 
 | Date | Run | Result |
 | --- | --- | --- |
@@ -301,11 +302,13 @@ open as of 2026-11-29. These scheduled `CameraAgent ARM64 Advisory` runs used
 | 2026-11-29 | [46280237420](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/46280237420) | Failed |
 
 The November 24–27 runs hit Deployment CLI Silo fixture failures, including
-retained-manifest validation in first-resume tests. The November 28–29 runs
-included `SiloRawEvidenceRecoveryTests` failures when the host-disk headroom
-check refused capture admission. On November 29, [PR #2216](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2216)
-merged as `af91f571`, giving the affected in-memory Silo unit-test fixtures a
-fixed capacity by default. [PR #2217](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2217)
+retained-manifest validation in first-resume tests. The November 28 run recorded
+644 host-disk headroom-related failures across 13 test classes, including 12 in
+`SiloRawEvidenceRecoveryTests`. On November 29, the failures narrowed to the 12
+`SiloRawEvidenceRecoveryTests` cases that hit the capture-admission headroom check.
+[PR #2216](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2216) merged as
+`af91f571` on November 29, giving the affected in-memory Silo unit-test fixtures
+a fixed capacity by default. [PR #2217](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2217)
 corrected the deployment fixtures' architecture and temporary-filesystem
 assumptions the same day. The next scheduled run containing both merges will
 test those changes on native Linux ARM64.
@@ -316,7 +319,7 @@ with retained native build, test, publish, container, catalog, and VirtualSky
 smoke evidence tied to each run and commit. The
 [ARM64 CI promotion criteria](../runbooks/cameraagent-arm64-ci.md#promotion-decision)
 also require stable queue and execution times, documented memory, storage and
-thermal headroom, clean teardown, and demonstrated update and reboot recovery.
+thermal headroom, and demonstrated update and reboot recovery.
 The cohort must be free of test or smoke flakes, throttle or power flags,
 SQLite integrity failures, leaked resources, runner disconnects, and
 unexplained reboots. The owner then records an explicit decision to keep the
