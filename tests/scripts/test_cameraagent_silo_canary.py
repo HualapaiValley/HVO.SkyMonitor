@@ -95,6 +95,7 @@ class CanaryTests(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name).resolve()
+        self.root.chmod(0o700)
         self.sheet = make_sheet(self.root)
         self.output = self.root / "evidence"
 
@@ -139,13 +140,34 @@ class CanaryTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(canary.QualificationError):
                 canary.validate_sheet({**self.sheet, key: value})
 
+    def test_refuses_reused_instance_ids_even_with_disjoint_resources(self):
+        sheet = copy.deepcopy(self.sheet)
+        sheet["obsolete"]["instanceId"] = sheet["active"]["instanceId"]
+        sheet["cutoverAuthorization"]["oldInstance"] = sheet["obsolete"]["instanceId"]
+        with self.assertRaisesRegex(canary.QualificationError, "obsolete and active instance IDs coincide"):
+            canary.validate_sheet(sheet)
+
+        sibling = inventory(self.root, "another-sibling")
+        self.sheet["siblings"].append(sibling)
+        for other in (self.sheet["obsolete"], self.sheet["active"], self.sheet["siblings"][0]):
+            sibling["instanceId"] = other["instanceId"]
+            with self.subTest(owner=other["instanceId"]), self.assertRaisesRegex(
+                    canary.QualificationError, "duplicate sibling instance ID"):
+                canary.validate_sheet(self.sheet)
+
     def test_refuses_ancestor_descendant_exact_and_backing_alias_for_every_protected_root(self):
         protected = [*self.sheet["placement"].values(), self.sheet["active"]["roots"][0],
                      self.sheet["recoveryUnit"]["roots"][0], self.sheet["references"]["roots"][0],
                      self.sheet["siblings"][0]["roots"][0]]
+        # Give each protected location its own host parent for the cross-filesystem cases.
         for loc in protected:
+            loc["path"] = str(self.root / "mounts" / Path(loc["path"]).name / "volume")
+        for loc in protected:
+            parent = str(Path(loc["path"]).parent)
             for bad in (loc, {**loc, "path": loc["path"] + "/child"},
-                        {**loc, "path": str(self.root), "fsPath": "/"},
+                        {**loc, "path": parent, "fsPath": "/"},
+                        {"path": parent, "filesystem": "other-disk", "fsPath": "/elsewhere"},
+                        {"path": loc["path"] + "/nested-disk", "filesystem": "other-disk", "fsPath": "/"},
                         {**loc, "path": str(self.root / "unrelated-alias"), "fsPath": loc["fsPath"] + "/child"}):
                 for key in ("roots", "mounts"):
                     sheet = copy.deepcopy(self.sheet)
@@ -205,6 +227,17 @@ class CanaryTests(unittest.TestCase):
             self.assertNotEqual(retry.returncode, 0)
             self.assertEqual(summary, json.loads((output / canary.SUMMARY).read_text()))
 
+    def test_rehearsal_refuses_a_shared_output_parent_before_creating_evidence(self):
+        parent = self.root / "shared"
+        parent.mkdir()
+        parent.chmod(0o755)
+        output = parent / "evidence"
+        runner = Mock()
+        with self.assertRaisesRegex(canary.QualificationError, "owner-only"):
+            canary.rehearse(self.sheet, output, "disposable-driver", runner)
+        self.assertFalse(output.exists())
+        runner.assert_not_called()
+
     def test_site_or_mismatched_cutover_authorization_invokes_no_driver(self):
         for key, value in (("scope", "site"), ("record", ""), ("hostId", "another-host"), ("newInstance", "unknown")):
             sheet = copy.deepcopy(self.sheet)
@@ -230,6 +263,7 @@ class CanaryTests(unittest.TestCase):
             ("recover-new-layout", "route", "discard"), ("resume-and-verify", "expiryHeld", False),
             ("resume-and-verify", "centralRequests", 1), ("resume-and-verify", "archiveState", "pending"),
             ("resume-and-verify", "interruptionSeconds", 91), ("resume-and-verify", "currentSkyCaptureId", "old"),
+            ("resume-and-verify", "backupRecoveryDaemonId", self.sheet["daemonId"]),
         )
         for target, key, value in cases:
             def change(step, row, fixture):
@@ -267,6 +301,17 @@ class CanaryTests(unittest.TestCase):
         with self.assertRaisesRegex(canary.QualificationError, "sha256"):
             canary.rehearse(self.sheet, path, "simulation", runner)
         self.assertEqual(calls[-1], "recover-new-layout")
+
+    def test_retained_exposure_cannot_double_as_the_new_settlement(self):
+        def change(step, row, fixture):
+            if step == "resume-and-verify":
+                row["settled"] = row["retained"]
+                row["currentSkyCaptureId"] = row["retained"]["captureId"]
+                row["recentRead"] = row["restoredRead"]
+
+        path, runner, _ = self.run_fixture(change)
+        with self.assertRaisesRegex(canary.QualificationError, "a newly settled exposure is required"):
+            canary.rehearse(self.sheet, path, "simulation", runner)
 
     def test_backup_must_read_the_retained_exact_version(self):
         def change(step, row, fixture):
@@ -330,7 +375,8 @@ print(json.dumps(row))
                                   ("authorization", "sheetSha256", sha("another census")),
                                   ("authorization", "instanceId", self.sheet["active"]["instanceId"]),
                                   ("authorization", "action", "rehearse"), ("authorization", "daemonId", "other"),
-                                  ("recheck", "obsoleteDisabled", False), ("recheck", "writers", []),
+                                  ("recheck", "obsoleteDisabled", False), ("recheck", "obsoleteRunning", True),
+                                  ("recheck", "writers", []), ("recheck", "ownedAllocatedBytes", {"fixture-disk": 0}),
                                   ("recheck", "sheetSha256", sha("stale")), ("recheck", "atUtc", "invalid")):
             evidence = closeout(self.sheet)
             (evidence if group is None else evidence[group])[key] = value
@@ -343,6 +389,11 @@ print(json.dumps(row))
 
     def test_replayed_removal_checks_and_stale_pre_purge_evidence_fail(self):
         evidence = closeout(self.sheet)
+        evidence["authorization"]["atUtc"] = evidence["purge"]["startedUtc"]
+        with self.assertRaisesRegex(canary.QualificationError, "recheck predates site authorization"):
+            canary.verify_decommission(self.sheet, "pre-purge", self.sheet, evidence)
+
+        evidence = closeout(self.sheet)
         evidence["authorization"]["recheckValidSeconds"] = 1
         for phase in ("pre-purge", "post-purge"):
             with self.subTest(phase=phase), self.assertRaisesRegex(canary.QualificationError, "stale"):
@@ -351,6 +402,16 @@ print(json.dumps(row))
         evidence["after"]["settledUtc"] = evidence["recheck"]["atUtc"]
         with self.assertRaisesRegex(canary.QualificationError, "new settlement"):
             canary.verify_decommission(self.sheet, "post-purge", self.sheet, evidence)
+
+    def test_post_purge_requires_the_approved_removal_receipt_and_active_instance(self):
+        for group, key, value in (("purge", "instanceId", self.sheet["active"]["instanceId"]),
+                                  ("purge", "sheetSha256", sha("other sheet")), ("purge", "inventoryRemoved", False),
+                                  ("after", "instanceId", self.sheet["obsolete"]["instanceId"])):
+            evidence = closeout(self.sheet)
+            evidence[group][key] = value
+            with self.subTest(group=group, key=key), self.assertRaisesRegex(
+                    canary.QualificationError, f"unexpected {key}"):
+                canary.verify_decommission(self.sheet, "post-purge", self.sheet, evidence)
 
     def test_post_purge_requires_reclaimed_space_and_both_new_layout_reads(self):
         for key, value in (("freeBytes", {"other-disk": 8192}), ("freeBytes", {"fixture-disk": 4096}),

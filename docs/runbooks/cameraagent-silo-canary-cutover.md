@@ -91,7 +91,7 @@ Perform these steps first on the disposable fixture, then in the approved site w
    ```bash
    "$INSTALLER" cameraagent install --answers "$ANSWERS" --release "$RELEASE_DIR" --catalog-bundle "$CATALOG" --plan
    "$INSTALLER" cameraagent install --answers "$ANSWERS" --release "$RELEASE_DIR" --catalog-bundle "$CATALOG"
-   "$INSTALLER" status --instance-id "$NEW_ID" --json
+   "$INSTALLER" status --instance-id "$NEW_ID" --product-root "$PRODUCT" --json
    "$INSTALLER" cameraagent silo-verify --instance-id "$NEW_ID" --product-root "$PRODUCT" --json
    ```
 

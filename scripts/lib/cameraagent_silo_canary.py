@@ -12,7 +12,7 @@ import sys
 import tempfile
 import uuid
 
-from cameraagent_silo_runtime import Commands, QualificationError, create_file, encode, require, sync_directory
+from cameraagent_silo_runtime import Commands, QualificationError, create_file, encode, private, require, sync_directory
 
 
 RELEASE = "0.10.0-beta.1"
@@ -304,6 +304,7 @@ def save_summary(directory, summary):
 def rehearse(sheet, output, mode, run=None):
     # Claim a new evidence directory before the first action. A killed driver
     # leaves an incomplete record identifying the last attempted command.
+    private(output.parent)
     output.mkdir(mode=0o700)
     summary = {"format": 1, "mode": mode, "status": "incomplete", "steps": [], "observations": {}}
     try:
