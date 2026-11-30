@@ -3,14 +3,13 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 /// <summary>Checks input completeness against build metadata rather than other coverage inputs.</summary>
 internal static class UnitCoverageInputs
 {
     private const string CameraAgent = "HVO.SkyMonitor.CameraAgent.Tests";
-    private const string FirstShard = "cameraagent-shard-1";
-    private const string SecondShard = "cameraagent-shard-2";
 
     internal static void Validate(string repositoryRoot, string resultsDirectory, string[] reports, IEnumerable<string> floorPaths, bool sharded, bool skipDeploymentCli)
     {
@@ -26,6 +25,7 @@ internal static class UnitCoverageInputs
         var reportsByHash = reports.GroupBy(Hash).ToDictionary(static group => group.Key, static group => new Queue<string>(group));
         var inventories = new Dictionary<string, Dictionary<string, SourceInventory>>(StringComparer.Ordinal);
         var seenProjects = new HashSet<string>(StringComparer.Ordinal);
+        var cameraAgentShards = sharded ? ReadCameraAgentShards(repositoryRoot) : [];
         XNamespace trxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
         foreach (var trx in Directory.GetFiles(resultsDirectory, "*.trx"))
         {
@@ -49,7 +49,7 @@ internal static class UnitCoverageInputs
                 identity = Path.GetFileNameWithoutExtension(trx);
                 var shardDirectory = Path.GetDirectoryName(testAssembly)!;
                 var isolatedDirectory = Path.GetDirectoryName(shardDirectory)!;
-                expectedAssembly = identity is FirstShard or SecondShard &&
+                expectedAssembly = cameraAgentShards.Contains(identity) &&
                     Path.GetFileName(shardDirectory).Equals(identity, StringComparison.Ordinal) &&
                     Path.GetFileName(isolatedDirectory).StartsWith("dev-v1-shards.", StringComparison.Ordinal) &&
                     Path.GetDirectoryName(isolatedDirectory) == releaseDirectory &&
@@ -135,7 +135,7 @@ internal static class UnitCoverageInputs
                 throw new InvalidDataException("CameraAgent.Tests is missing from the Unit project inventory.");
             }
 
-            expectedProjects.UnionWith([FirstShard, SecondShard]);
+            expectedProjects.UnionWith(cameraAgentShards);
         }
 
         if (!seenProjects.SetEquals(expectedProjects) || reportsByHash.Values.Any(static queue => queue.Count > 0))
@@ -152,6 +152,32 @@ internal static class UnitCoverageInputs
         }
 
         Console.WriteLine($"Verified {seenProjects.Count} Unit report identities and complete assembly/source/class inventories and statement lines (ordinary and state-machine methods) of floored files against Release portable PDBs.");
+    }
+
+    private static HashSet<string> ReadCameraAgentShards(string repositoryRoot)
+    {
+        var path = Path.Combine(repositoryRoot, "scripts", "ci", "cameraagent-unit-shards.json");
+        using var manifest = JsonDocument.Parse(File.ReadAllText(path));
+        if (manifest.RootElement.ValueKind != JsonValueKind.Object ||
+            !manifest.RootElement.TryGetProperty("areaGroups", out var groups) ||
+            groups.Deserialize<string[][]>() is not { Length: >= 2 } areaGroups)
+        {
+            throw new InvalidDataException("The CameraAgent shard map requires at least two Area groups.");
+        }
+
+        var seenAreas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var areas in areaGroups)
+        {
+            if (areas is not { Length: > 0 } || areas.Any(area => area is null ||
+                !Regex.IsMatch(area, @"\A[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\z", RegexOptions.CultureInvariant) ||
+                !seenAreas.Add(area)))
+            {
+                throw new InvalidDataException("The CameraAgent shard map requires nonempty groups of valid, unique Areas.");
+            }
+        }
+
+        return Enumerable.Range(1, areaGroups.Length)
+            .Select(static index => $"cameraagent-shard-{index}").ToHashSet(StringComparer.Ordinal);
     }
 
     private static Dictionary<string, SourceInventory> ReadExecutableSources(string pdb, string repositoryRoot)

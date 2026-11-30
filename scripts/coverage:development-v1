@@ -126,7 +126,8 @@ if [[ "$validation_mode" == --sharded-unit-results ]]; then
     exit 1
   fi
   "$repo_root/scripts/ci:development-v1-unit" --verify "$(dirname "$results_dir")"
-  expected_reports="$((expected_reports + 1))"
+  shard_count="$(jq -e '.areaGroups | length' "$repo_root/scripts/ci/cameraagent-unit-shards.json")"
+  expected_reports="$((expected_reports + shard_count - 1))"
 fi
 if (( expected_reports == 0 || ${#reports[@]} != expected_reports )); then
   printf 'Missing or extra Unit coverage data: expected %s reports for the selected Unit inputs, found %s in %s. Rerun the Development v1 Unit selection with the generated settings and XPlat collection in a fresh directory.\n' \
