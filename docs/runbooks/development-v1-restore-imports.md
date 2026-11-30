@@ -78,8 +78,9 @@ Eligible docs-only edits reuse the reviewed base inventory and certificate.
 When the pinned SDK, restored project set, audited build inputs, resolved NuGet
 packages, or generated imports change, regenerate `scripts/ci:docs-inventory`
 and `scripts/ci:restore-import-certificate.json` together and commit the
-resulting changes. The refreshed certificate becomes trusted after HIGH-tier
+resulting changes. The refreshed certificate becomes trusted only after HIGH-tier
 review and merge into `development/v1`.
+A certificate updated in a PR cannot approve that same PR's workload exemption.
 
 Any change to an audited build input, `global.json` SDK pin, or restored project
 set makes the certificate stale (project files, props and targets, package pins,
