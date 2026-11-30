@@ -8,8 +8,9 @@ bounded refresh.
 ## Decision
 
 CameraAgent ships one IERS/USNO finals2000A Earth-orientation file and one IERS
-`leap-seconds.list` with every release. Satellite planning uses that pair unless
-an operator configures an override.
+`leap-seconds.list` with every release for offline bootstrap. When no override
+is configured, satellite planning selects among the bundled and retained
+managed pairs using the [source precedence rules](#source-precedence).
 
 - **Vendored snapshot.** The files live in the repository under
   `src/HVO.SkyMonitor.CameraAgent.Common/OrbitalPlanning/TimeData/`, byte for byte
@@ -253,10 +254,10 @@ releases. It is off by default.
   automation exists, the last attempt with its outcome (`never`, `in-progress`,
   `interrupted`, `adopted`, `unchanged`, `not-newer` or `failed`), reason and next
   permitted attempt, and the last adoption.
-- **State contract.** `.time-data/` holds plain files, not a schema-versioned
-  database, so it is not in the image's state-contract label or the installer's
-  snapshot set. A release that does not know it ignores it, and a damaged or
-  unknown pointer is reported as an invalid managed pair while the bundled pair is
-  used. Like the other appended automation task kinds, a created
-  `time-data-refresh` definition names `TimeDataRefresh`, which a release from
-  before this slice cannot read: upgrade forward.
+- **State contract.** `.time-data/` holds plain files outside the image's
+  state-contract label and the installer's upgrade checkpoint. The
+  [sealed instance backup](../runbooks/product-instance-layout.md#backup-unit)
+  includes these files with the rest of `state/`. With no override, a damaged
+  or unknown pointer is reported as invalid managed data and leaves the
+  verified bundled pair eligible. The `time-data-refresh` definition requires
+  a release that supports the `TimeDataRefresh` automation task.
