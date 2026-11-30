@@ -1,5 +1,6 @@
 namespace HVO.SkyMonitor.Processing.Tests;
 
+[TestProperty("Area", "ProcessingNodeOptions")]
 public sealed partial class ProcessingNodeOptionsTests
 {
     [TestMethod]
@@ -14,7 +15,10 @@ public sealed partial class ProcessingNodeOptionsTests
         Assert.IsTrue(defaults.Get("enabled").Value.AsToggle());
         Assert.AreEqual("None", defaults.Get("strategy").Value.AsText());
         Assert.AreEqual("none", defaults.Get("outputVariant").Value.AsText());
-        CollectionAssert.AreEqual(new[] { "None", "SyntheticReferences", "CalibrationLibrary" }, descriptor.Find("strategy")!.AllowedValues.ToArray());
+        var strategy = descriptor.Find("strategy")!;
+        CollectionAssert.AreEqual(new[] { "None", "SyntheticReferences", "CalibrationLibrary" }, strategy.AllowedValues.ToArray());
+        StringAssert.Contains(strategy.Help, "Calibration is skipped when the library selection is missing or inactive.",
+            StringComparison.Ordinal);
         foreach (var opaque in new[] { "syntheticCalibration", "calibrationPasses", "maxCalibrationSeconds", "masterIdentity" })
             Assert.IsNull(descriptor.Find(opaque));
         Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.UnsupportedVersion,

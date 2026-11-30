@@ -8,7 +8,7 @@ internal sealed record SiloCachedObject(string State, Stream? Content = null, bo
 
 /// <summary>Scratch belongs to the locked instance State root. Transfers and cleanup share a gate, separate from publication.</summary>
 internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, TimeSpan maximumAge, ISiloDiskBudget budget,
-    ISiloObjectLeases leases, TimeProvider clock) : IDisposable
+    ISiloObjectLeases leases, TimeProvider clock, TimeProvider? transferClock = null) : IDisposable
 {
     private const string DirectoryName = "restore-cache";
     private const int MaximumEntries = 4096;
@@ -37,8 +37,8 @@ internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, Tim
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(TransferTimeout);
+            using var timeout = new CancellationTokenSource(TransferTimeout, transferClock ?? TimeProvider.System);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
             try
             {
                 return await FetchLockedAsync(store, locator, length, sha, remainsEligible, deadline.Token).ConfigureAwait(false);
