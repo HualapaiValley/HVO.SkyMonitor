@@ -24,6 +24,7 @@ using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
+using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Fetch;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -63,7 +64,7 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
         HttpMessageHandler? transport = null, Func<OrbitalSnapshotReader, IOrbitalSnapshotReader>? readSnapshot = null,
         SiloInfrastructureFixture.Bucket? bucket = null, ICameraAgentOrbitalPlanningEngineFactory? planning = null,
         bool enableCausal = true, int optionalLaneLimit = OptionalLaneLimit, bool supplyMeasuredPose = false,
-        bool exerciseRetention = false)
+        bool exerciseRetention = false, HttpMessageHandler? spaceWeather = null)
     {
         bucket ??= new();
         var settings = new Dictionary<string, string?>
@@ -71,6 +72,7 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
             ["CameraAgent:RawIngressRoot"] = root,
             ["CameraAgent:RawIngressReserveBytes"] = "0",
             ["CameraAgent:OrbitalElements:Enabled"] = "true",
+            ["CameraAgent:SpaceWeather:Enabled"] = spaceWeather is null ? "false" : "true",
             ["CameraAgent:OrbitalElements:RequestTimeoutSeconds"] = "30",
             ["CameraAgent:CaptureDistribution:OptionalMaximumPendingCount"] = optionalLaneLimit.ToString(CultureInfo.InvariantCulture),
             [CameraAgentSatellitePlanningOptions.SectionName + ":Enabled"] = "true",
@@ -91,6 +93,8 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
         services.AddLogging(logging => logging.AddSimpleConsole().SetMinimumLevel(LogLevel.Warning));
         services.AddSingleton(clock);
         services.AddCameraAgentInfrastructure(configuration);
+        if (spaceWeather is not null)
+            services.AddHttpClient(SwpcSource.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => spaceWeather);
         services.AddCameraModule<VirtualSkyCameraModule>("VirtualSky");
         services.AddCameraAgentSatellitePlanning(configuration);
         if (exerciseRetention)
@@ -142,6 +146,8 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
             {
                 Sensor = new("cadence-mono-64", 64, 48, 5.86, SensorColorMode.Mono, CameraPixelFormat.Mono16,
                     SensorResponseMode.Monochrome, SensorRecipeVersion: "cadence-mono-v1"),
+                Readout = new(new(0, 0, 64, 48), 1, 1, FrameBinningAlgorithm.IdentityV1, CameraPixelFormat.Mono16,
+                    16, 16, FrameSamplePacking.ByteAligned, FrameStoredCodeTransform.IdentityV1, FrameLevelCodeSpace.StoredContainer, 0, ushort.MaxValue),
                 Optics = rig.Optics with { PrincipalPointX = 32, PrincipalPointY = 24, ImageCircleRadiusPixels = 23 },
             };
         }
@@ -329,7 +335,7 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
         return snapshot.Manifest.ManifestSha256;
     }
 
-    internal async Task<OrbitalDataStatusView> ReadNoticeAsync(CancellationToken token)
+    internal async Task<OrbitalDataStatusView> ReadOrbitalStatusAsync(CancellationToken token)
     {
         var result = await Get<ICameraAgentOrbitalUiService>().GetAsync(token).ConfigureAwait(false);
         Assert.AreEqual(OperatorUiResultKind.Success, result.Kind, result.Message);
@@ -437,11 +443,12 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
     internal sealed class HeldTransport(HttpStatusCode status, byte[]? csv = null) : HttpMessageHandler
     {
         internal Gate Gate { get; } = new();
-        internal int Calls { get; private set; }
+        private int _calls;
+        internal int Calls => Volatile.Read(ref _calls);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Calls++;
+            Interlocked.Increment(ref _calls);
             Assert.AreEqual(HttpMethod.Get, request.Method);
             await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var response = new HttpResponseMessage(status);
@@ -458,9 +465,18 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
     {
         private readonly long _created = Stopwatch.GetTimestamp();
         private long _offsetTicks;
-        public override DateTimeOffset GetUtcNow() => utc.AddTicks(Interlocked.Read(ref _offsetTicks)) +
+        private readonly AsyncLocal<TimeSpan> _replayOffset = new();
+        public override DateTimeOffset GetUtcNow() => utc.AddTicks(Interlocked.Read(ref _offsetTicks)) + _replayOffset.Value +
             (wallTime ? Stopwatch.GetElapsedTime(_created) : TimeSpan.Zero);
         internal void Advance(TimeSpan duration) => Interlocked.Add(ref _offsetTicks, duration.Ticks);
+
+        internal async Task<string> AtFixtureTimeAsync(DateTimeOffset instant, Func<Task<string>> action)
+        {
+            var prior = _replayOffset.Value;
+            _replayOffset.Value += instant - GetUtcNow();
+            try { return await action().ConfigureAwait(false); }
+            finally { _replayOffset.Value = prior; }
+        }
     }
 
     private sealed class FixtureCatalog : ICelestialCatalog, ICelestialCatalogMetadataSource

@@ -1483,28 +1483,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     {
         using var totals = connection.CreateCommand();
         totals.Transaction = transaction;
-        totals.CommandText = $"""
-            SELECT
-                (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined' OR
-                    (state = 'pending' AND ($required OR raw_capture_row_id NOT IN ({RecentCausalHistorySql})))) +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0),
-                (SELECT COALESCE(SUM(payload_length), 0) FROM raw_captures WHERE raw_capture_row_id IN (
-                    SELECT raw_capture_row_id FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                    UNION
-                    SELECT s.raw_capture_row_id FROM transient_candidate_sources s
-                    JOIN transient_candidates c ON c.candidate_id = s.candidate_id
-                    WHERE c.source_hold_released = 0)),
-                (SELECT MIN(created_unix_ms) FROM (
-                    SELECT created_unix_ms FROM transient_capture_work WHERE state = 'quarantined' OR
-                    (state = 'pending' AND ($required OR raw_capture_row_id NOT IN ({RecentCausalHistorySql})))
-                    UNION ALL
-                    SELECT created_unix_ms FROM transient_candidates WHERE source_hold_released = 0)),
-                (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined') +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE phase = 'quarantined') +
-                    (SELECT COUNT(*) FROM transient_candidate_conflicts),
-                (SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient');
-            """;
-        totals.Parameters.AddWithValue("$required", _required);
+        TransientLanePressure.WithHistory.Configure(totals, _required);
         using var reader = await totals.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {

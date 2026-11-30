@@ -1432,50 +1432,21 @@ internal sealed partial class SqliteRawCaptureJournal(
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         var isTransient = string.Equals(lane, "transient", StringComparison.Ordinal);
-        var recentHistory = "SELECT 0 WHERE 0";
         if (isTransient)
         {
-            // The transient worker initializes its own schema after raw ingress can accept captures.
-            command.CommandText = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transient_worker_frames';";
-            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
-                recentHistory = SqliteTransientRuntimeStore.RecentCausalHistorySql;
+            var projection = await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false);
+            projection.Configure(command, required: false);
         }
-        command.CommandText = isTransient
-            ? $"""
-              SELECT
-                  (SELECT COUNT(*) FROM capture_lane_work
-                   WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')) +
-                       (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined' OR
-                           (state = 'pending' AND raw_capture_row_id NOT IN ({recentHistory}))) +
-                      (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0),
-                  (SELECT COALESCE(SUM(payload_length), 0) FROM raw_captures WHERE raw_capture_row_id IN (
-                      SELECT raw_capture_row_id FROM capture_lane_work
-                      WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
-                      UNION
-                       SELECT raw_capture_row_id FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                      UNION
-                      SELECT s.raw_capture_row_id FROM transient_candidate_sources s
-                      JOIN transient_candidates c ON c.candidate_id = s.candidate_id
-                      WHERE c.source_hold_released = 0)),
-                  (SELECT MIN(created_unix_ms) FROM (
-                      SELECT created_unix_ms FROM capture_lane_work
-                      WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
-                      UNION ALL
-                       SELECT created_unix_ms FROM transient_capture_work WHERE state = 'quarantined' OR
-                           (state = 'pending' AND raw_capture_row_id NOT IN ({recentHistory}))
-                      UNION ALL
-                      SELECT created_unix_ms FROM transient_candidates WHERE source_hold_released = 0)),
-                  (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined') +
-                      (SELECT COUNT(*) FROM transient_candidates WHERE phase = 'quarantined') +
-                      (SELECT COUNT(*) FROM transient_candidate_conflicts);
-              """
-            : """
-              SELECT COUNT(*), COALESCE(SUM(r.payload_length), 0), MIN(r.durable_ingress_unix_ms), 0
-              FROM capture_lane_work w
-              JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
-              WHERE w.lane_name = $lane AND w.state IN ('pending', 'leased', 'retry_wait', 'quarantined');
-              """;
-        command.Parameters.AddWithValue("$lane", lane);
+        else
+        {
+            command.CommandText = """
+                SELECT COUNT(*), COALESCE(SUM(r.payload_length), 0), MIN(r.durable_ingress_unix_ms), 0
+                FROM capture_lane_work w
+                JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
+                WHERE w.lane_name = $lane AND w.state IN ('pending', 'leased', 'retry_wait', 'quarantined');
+                """;
+            command.Parameters.AddWithValue("$lane", lane);
+        }
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
         var count = reader.GetInt64(0);

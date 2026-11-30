@@ -29,7 +29,7 @@ public sealed class SatelliteCadenceContentionPerformanceTests
 {
     private const int FrameCount = 10;
     private const int WarmUpCount = 2;
-    private const int ResumeTransientAtIndex = 8;
+    private const int ResumeTransientAtIndex = 6;
     private const long WorkingSetLimit = 2_684_354_560;
     private static readonly TimeSpan DrainLimit = TimeSpan.FromSeconds(30);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
@@ -62,9 +62,10 @@ public sealed class SatelliteCadenceContentionPerformanceTests
             var satellites = arm != "w1-baseline";
             var contended = arm == "w1-contention";
             using var transport = new HeldTransport(HttpStatusCode.TooManyRequests);
+            using var weather = contended ? new SatelliteCadenceSpaceWeather() : null;
             var host = Open(root.FullName, clock, input, contended ? transport : null, enableCausal: satellites,
                 optionalLaneLimit: overload ? OptionalLaneLimit : 128, supplyMeasuredPose: satellites && !overload,
-                exerciseRetention: true);
+                exerciseRetention: true, spaceWeather: weather);
             await using var hostDisposal = host.ConfigureAwait(false);
             var scenario = await CreateSceneAsync(input, token).ConfigureAwait(false);
             var profile = Profile(input, fullFrame: !overload, satellites, scenario);
@@ -253,18 +254,22 @@ public sealed class SatelliteCadenceContentionPerformanceTests
                 }
                 if (overload)
                 {
-                    var abandoned = rows.Where(row => row.TransientLaneReason == "optional-pressure").ToArray();
-                    Assert.HasCount(ResumeTransientAtIndex - OptionalLaneLimit, abandoned);
-                    Assert.IsTrue(abandoned.All(row => row.DetectorMilliseconds is null && row.Result == "optional-pressure"));
+                    var abandoned = rows[OptionalLaneLimit..ResumeTransientAtIndex];
+                    Assert.IsTrue(abandoned.All(row => row.TransientLaneState == "abandoned" && row.TransientLaneReason == "optional-pressure" &&
+                        row.DetectorMilliseconds is null && row.Result == "optional-pressure" && row.Missed == true));
                     Assert.AreEqual((long)OptionalLaneLimit, depths.SelectMany(sample => sample.Lanes).Where(lane => lane.Name == "transient-dispatch")
                         .Max(lane => lane.Count));
-                    Assert.AreEqual("pending", rows[ResumeTransientAtIndex].TransientLaneState);
+                    Assert.IsTrue(rows[ResumeTransientAtIndex..].All(row => row.TransientLaneState == "pending" && row.DetectorMilliseconds is not null));
+                    var recovered = rows[ResumeTransientAtIndex + 2];
+                    Assert.AreEqual(true, recovered.DetectorSucceeded);
+                    Assert.IsTrue(recovered.DetectorMilliseconds < Math.Min(Cadence.TotalMilliseconds, recovered.NextArrivalMilliseconds!.Value));
                 }
                 if (contended)
                 {
                     Assert.AreEqual(1, transport.Calls);
                     Assert.IsFalse(Directory.Exists(expiredIntent), "A retention sweep must reclaim expired incomplete work.");
-                    foreach (var kind in new[] { "refresh", "planning", "notice", "retention", "full-fit" })
+                    foreach (var kind in new[] { "orbital-refresh", "planning", "orbital-status", "retention", "full-fit",
+                        "space-weather-refresh", "space-weather-notice-update", "space-weather-notice-ack", "space-weather-notice-expiry" })
                         Assert.IsTrue(jobs.Any(job => job.Kind == kind && rows.Any(row => row.ArrivalMilliseconds < job.End &&
                             row.ArrivalMilliseconds + row.OverlayMilliseconds > job.Start)), $"No observed live result overlap for {kind}.");
                 }
@@ -310,7 +315,7 @@ public sealed class SatelliteCadenceContentionPerformanceTests
                     Lanes = depths.SelectMany(sample => sample.Lanes).GroupBy(lane => lane.Name)
                         .Select(lane => new LaneSample(lane.Key, lane.Max(sample => sample.Count), lane.Max(sample => sample.Bytes), lane.Max(sample => sample.OldestMilliseconds))),
                     QueueSamples = depths.Count,
-                    TransientRetainedAtDrain = drained.Single(lane => lane.Lane == "transient").PendingCount,
+                    TransientRetainedAtDrain = (await host.Get<ITransientCandidateJournal>().ReadBacklogAsync(token).ConfigureAwait(false)).ActiveCount,
                     Jobs = jobs.OrderBy(job => job.Start).ToArray(),
                     Rows = rows
                 };
@@ -336,7 +341,7 @@ public sealed class SatelliteCadenceContentionPerformanceTests
 
             async Task RunContendersAsync(SatelliteCadenceFit calibration, string installed, CancellationToken ct)
             {
-                var refresh = RunJobAsync("refresh", async () =>
+                var refresh = RunJobAsync("orbital-refresh", async () =>
                 {
                     var result = await host.Get<OrbitalElementsRefreshJob>()
                         .ExecuteAsync("cadence-http-429", OrbitalAttemptTrigger.Scheduled, clock.GetUtcNow(), ct).ConfigureAwait(false);
@@ -361,9 +366,9 @@ public sealed class SatelliteCadenceContentionPerformanceTests
                             Assert.IsTrue(prediction.PropagationEvaluations > 0);
                             return FormattableString.Invariant($"{prediction.Status}/{prediction.Reason}, {prediction.EvaluatedObjects} objects, {prediction.PropagationEvaluations} evaluations, {prediction.ReturnedProducts} passes");
                         });
-                        var notice = RunJobAsync("notice", async () =>
+                        var orbitalStatus = RunJobAsync("orbital-status", async () =>
                         {
-                            var view = await host.ReadNoticeAsync(ct).ConfigureAwait(false);
+                            var view = await host.ReadOrbitalStatusAsync(ct).ConfigureAwait(false);
                             Assert.AreEqual(installed, view.Manifest?.ManifestSha256);
                             return view.Status.ProviderHalt is { } halt ? $"{view.Status.Reason}/{halt.HttpStatusCode}" : view.Status.Reason;
                         });
@@ -380,17 +385,19 @@ public sealed class SatelliteCadenceContentionPerformanceTests
                             Assert.HasCount(1, proposal.Result.Validations);
                             return $"{proposal.Result.Status}/{proposal.Result.IdentitySha256}";
                         }) : Task.CompletedTask;
-                        await Task.WhenAll(search, notice, retention, alignment).ConfigureAwait(false);
+                        var notices = weather!.RunAsync(index, host, clock, RunJobAsync, ct);
+                        await Task.WhenAll(search, orbitalStatus, notices, retention, alignment).ConfigureAwait(false);
                     }
                     await refresh.ConfigureAwait(false);
-                    var halted = await host.ReadNoticeAsync(ct).ConfigureAwait(false);
+                    var halted = await host.ReadOrbitalStatusAsync(ct).ConfigureAwait(false);
                     Assert.AreEqual(429, halted.Status.ProviderHalt?.HttpStatusCode);
                     Assert.AreEqual(installed, halted.Status.CurrentManifestSha256);
                 }
                 finally
                 {
                     transport.Gate.Release();
-                    await refresh.ConfigureAwait(false);
+                    try { await refresh.ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 }
             }
 
@@ -423,7 +430,7 @@ public sealed class SatelliteCadenceContentionPerformanceTests
                     nextGap, Elapsed(capture.Admitted), Elapsed(rawRead),
                     Stopwatch.GetElapsedTime(capture.Admitted, frame.Leased).TotalMilliseconds,
                     Stopwatch.GetElapsedTime(frame.Leased, frame.Processed).TotalMilliseconds, Elapsed(frame.ViewRead),
-                    frame.DetectorRead is { } detectorAt ? Elapsed(detectorAt) : null, detection?.CandidateCount ?? 0,
+                    frame.DetectorRead is { } detectorAt ? Elapsed(detectorAt) : null, detection?.CausalSucceeded, detection?.CandidateCount ?? 0,
                     frame.DetectorLane.State, frame.DetectorLane.Reason, frame.Satellite?.Status, frame.Satellite?.Reason,
                     frame.Satellite?.Renderable, frame.Satellite?.TrackCount, explicitReason,
                     frame.AssessmentRead is { } causalAt ? Elapsed(causalAt) : null, complete, complete ? latency : null, missed);
@@ -496,7 +503,7 @@ public sealed class SatelliteCadenceContentionPerformanceTests
     private sealed record Row(int Ordinal, Guid CaptureId, Guid RawArtifactId, string RawSha256, DateTimeOffset ShutterUtc,
         double StartSlipMilliseconds, double ShutterMilliseconds, double ReadoutMilliseconds, double ArrivalMilliseconds,
         double? NextArrivalMilliseconds, double AdmissionMilliseconds, double ExactRawMilliseconds, double QueueWaitMilliseconds,
-        double StandardMilliseconds, double OverlayMilliseconds, double? DetectorMilliseconds, int Candidates,
+        double StandardMilliseconds, double OverlayMilliseconds, double? DetectorMilliseconds, bool? DetectorSucceeded, int Candidates,
         string TransientLaneState, string? TransientLaneReason, string? SatelliteStatus, string? SatelliteReason, bool? Renderable,
         int? Tracks, string Result, double? AssessmentMilliseconds, bool Complete, double? RequiredMilliseconds, bool? Missed);
 
