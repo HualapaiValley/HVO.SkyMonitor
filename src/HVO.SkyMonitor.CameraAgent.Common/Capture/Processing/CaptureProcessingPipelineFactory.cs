@@ -132,7 +132,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 projectedDesired,
                 projectedEffective)
             {
-                NodeVersions = graph.SharedPlan is { } plan ? new(plan.CanonicalDefinition) : null
+                NodeVersions = graph.SharedPlan is { } plan ? new(plan.CanonicalDefinition, pipeline) : null
             };
         }
         finally

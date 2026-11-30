@@ -1,1 +1,1 @@
-- Graph editors show the producer version recorded in each saved revision and require an explicit upgrade when a retained node would switch producers. (#1386)
+- Graph editors show each saved producer version and reject implicit producer changes. You can switch between supported calibration strategies in a new draft. (#1386)

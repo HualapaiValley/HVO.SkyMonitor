@@ -66,13 +66,20 @@ public sealed class ProcessingGraphNodeVersions
 {
     public const string Disabled = "cameraagent-v2-disabled";
     private readonly Dictionary<string, (string Alias, string Version)> _nodes;
+    private readonly Dictionary<string, string?>? _calibrationStrategyProducers;
 
-    internal ProcessingGraphNodeVersions(JsonElement canonicalDefinition)
+    internal ProcessingGraphNodeVersions(JsonElement canonicalDefinition, CapturePipelineConfig? authoredPipeline = null)
     {
         _nodes = canonicalDefinition.GetProperty("nodes").EnumerateArray().ToDictionary(
             static node => node.GetProperty("id").GetString()!,
             static node => (node.GetProperty("stepAlias").GetString()!, node.GetProperty("stepVersion").GetString()!),
             StringComparer.OrdinalIgnoreCase);
+        _calibrationStrategyProducers = authoredPipeline?.Steps
+            .Where(static step => string.Equals(step.Type, CalibrationOptionDescriptors.Normalization.StepAlias, StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(
+                static step => string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim(),
+                static step => ReadCalibrationStrategyProducer(step.Options),
+                StringComparer.OrdinalIgnoreCase);
     }
 
     public string? Find(string nodeId, string alias)
@@ -95,9 +102,48 @@ public sealed class ProcessingGraphNodeVersions
         foreach (var (id, node) in candidate._nodes)
         {
             // A new id or alias is a replacement. A disabled node has no executable producer.
-            if (node.Version != Disabled && Find(id, node.Alias) is { } stored && stored != Disabled && stored != node.Version)
-                throw new ProcessingGraphProducerChangeException(id, stored, node.Version);
+            if (node.Version == Disabled || Find(id, node.Alias) is not { } stored ||
+                stored == Disabled || stored == node.Version)
+                continue;
+
+            // Compare the authored strategies. The compiler can fill in an omitted default.
+            if (string.Equals(node.Alias, CalibrationOptionDescriptors.Normalization.StepAlias, StringComparison.OrdinalIgnoreCase) &&
+                _calibrationStrategyProducers?.GetValueOrDefault(id) == stored &&
+                candidate._calibrationStrategyProducers?.GetValueOrDefault(id) is { } selected && selected == node.Version)
+                continue;
+
+            throw new ProcessingGraphProducerChangeException(id, stored, node.Version);
         }
+    }
+
+    private static string? ReadCalibrationStrategyProducer(JsonElement? options)
+    {
+        if (options is null or { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined })
+            return CalibrationOptionDescriptors.Normalization.StepVersion;
+        if (options is not { ValueKind: JsonValueKind.Object } configured)
+            return null;
+
+        JsonElement strategy = default;
+        foreach (var member in configured.EnumerateObject())
+        {
+            if (!member.Name.Equals("strategy", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (strategy.ValueKind != JsonValueKind.Undefined)
+                return null;
+            strategy = member.Value;
+        }
+        var value = strategy.ValueKind switch
+        {
+            JsonValueKind.Undefined => "None",
+            JsonValueKind.String => strategy.GetString(),
+            _ => null
+        };
+        return value switch
+        {
+            "None" => CalibrationOptionDescriptors.Normalization.StepVersion,
+            "CalibrationLibrary" or "SyntheticReferences" => CalibrationOptionDescriptors.References.StepVersion,
+            _ => null
+        };
     }
 }
 
@@ -107,7 +153,8 @@ public sealed class ProcessingGraphNodeVersions
 public sealed class ProcessingGraphProducerChangeException : ValidationException
 {
     internal ProcessingGraphProducerChangeException(string id, string stored, string compiled)
-        : base($"Node '{id}' is pinned to producer '{stored}' and the draft compiles to '{compiled}'. Apply an explicit upgrade or conversion.")
+        : base($"Node '{id}' is pinned to producer '{stored}' and the draft compiles to '{compiled}'. " +
+            "Apply an explicit upgrade or conversion if supported, replace or disable the node, or start from configured-basic.")
     {
     }
 }
@@ -310,7 +357,7 @@ internal sealed record ProcessingGraphRevisionSnapshot(
     internal ProcessingGraphNodeVersions ReadNodeVersions()
     {
         using var definition = JsonDocument.Parse(DefinitionJson);
-        return new(definition.RootElement);
+        return new(definition.RootElement, Pipeline);
     }
 
     internal bool HasHistoricalAstrometryConsumerEdge()

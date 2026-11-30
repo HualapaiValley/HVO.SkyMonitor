@@ -646,6 +646,90 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     }
 
     [TestMethod]
+    [DataRow("None", "CalibrationLibrary", false, "reference-calibration-linear16-v2")]
+    [DataRow("CalibrationLibrary", "None", false, "linear-normalization-none-v1")]
+    [DataRow("CalibrationLibrary", "None", true, "linear-normalization-none-v1")]
+    public async Task RetainedCalibrationStrategyEditOrResetPreviewsAndSaves(
+        string storedStrategy, string selectedStrategy, bool reset, string selectedProducer)
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-calibration-strategy-ui");
+        try
+        {
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            var config = ProcessingGraphOperationsTests.CreateCalibrationStrategyConfiguration(storedStrategy);
+            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var service = CreateService(operations, true, provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), configuration: config);
+            var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
+            var snapshot = await operations.ReadRevisionSnapshotAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
+            var source = (await operations.ReadRevisionSourceAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false))!;
+
+            var draft = ProcessingGraphDraftModel.FromPipeline(source.Pipeline, source.State.RevisionId, "calibration", "2", source.NodeVersions);
+            var form = draft.Nodes.Single(static node => node.Id == "calibration").OptionsForm!;
+            Assert.AreEqual(storedStrategy, form.Get("strategy"));
+            if (reset)
+                form.ResetAllToDefaults();
+            else
+                form.Set("strategy", selectedStrategy);
+            Assert.IsTrue(draft.TryBuild(out var candidate, out var errors), string.Join(' ', errors));
+
+            var preview = await service.PreviewAsync(candidate, source.State.RevisionId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(preview.IsSuccess, preview.Message);
+            Assert.AreEqual(selectedProducer, preview.Value!.NodeVersions!.Find(candidate.Steps[0]));
+            Assert.AreEqual(source.NodeVersions.Find(candidate.Steps[1]), preview.Value.NodeVersions.Find(candidate.Steps[1]));
+            var saved = await service.CreateRevisionAsync(draft.Name, draft.Revision, candidate, "strategy-edit", null,
+                source.State.RevisionId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(saved.IsSuccess, saved.Message);
+            var result = (await operations.ReadRevisionSourceAsync(saved.Value!.RevisionId, CancellationToken.None).ConfigureAwait(false))!;
+            Assert.AreEqual(selectedProducer, result.NodeVersions.Find(candidate.Steps[0]));
+            Assert.AreEqual(source.NodeVersions.Find(candidate.Steps[1]), result.NodeVersions.Find(candidate.Steps[1]));
+            Assert.AreEqual(selectedStrategy, result.Pipeline.Steps[0].Options!.Value.GetProperty("Strategy").GetString());
+            Assert.AreEqual(17, result.Pipeline.Steps[0].Options!.Value.GetProperty("future").GetProperty("keep").GetInt32());
+            var retained = await operations.ReadRevisionSnapshotAsync(source.State.RevisionId, CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEqual(snapshot.PipelineJson, retained.PipelineJson);
+            CollectionAssert.AreEqual(snapshot.DefinitionJson, retained.DefinitionJson);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
+    public async Task UnrecognizedRetainedCalibrationIsReadOnlyAndRejectsStrategyChangeOnPreviewAndSave()
+    {
+        const string unrecognized = "legacy-calibration-v0";
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-calibration-drift-ui");
+        try
+        {
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            var config = ProcessingGraphOperationsTests.CreateCalibrationStrategyConfiguration("None");
+            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var service = CreateService(operations, true, provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), configuration: config);
+            var initial = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
+            var snapshot = await operations.ReadRevisionSnapshotAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
+            await ProcessingGraphOperationsTests.ReplaceStoredCalibrationPinAsync(root, snapshot, unrecognized).ConfigureAwait(false);
+
+            var detail = await service.GetRevisionDetailAsync(initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(detail.IsSuccess, detail.Message);
+            var draft = ProcessingGraphDraftModel.FromPipeline(detail.Value!.Pipeline, initial.ActiveRevisionId, "calibration", "2", detail.Value.NodeVersions);
+            var calibration = draft.Nodes.Single(static node => node.Id == "calibration");
+            Assert.AreEqual(unrecognized, calibration.StoredStepVersion);
+            Assert.IsNull(calibration.OptionsForm);
+
+            var candidate = ProcessingGraphOperationsTests.CreateCalibrationStrategyConfiguration("CalibrationLibrary").Pipeline;
+            var preview = await service.PreviewAsync(candidate, initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
+            var rejected = await service.CreateRevisionAsync(draft.Name, draft.Revision, candidate, "reject-drift", null,
+                initial.ActiveRevisionId, CancellationToken.None).ConfigureAwait(false);
+            Assert.AreEqual(OperatorUiResultKind.Invalid, preview.Kind);
+            Assert.AreEqual(OperatorUiResultKind.Invalid, rejected.Kind);
+            Assert.AreEqual(preview.Message, rejected.Message);
+            StringAssert.Contains(preview.Message!, unrecognized, StringComparison.Ordinal);
+            StringAssert.Contains(preview.Message!, CalibrationOptionDescriptors.References.StepVersion, StringComparison.Ordinal);
+            Assert.HasCount(initial.Revisions.Count, (await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false)).Revisions);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [TestMethod]
     [DataRow("+6")]
     [DataRow("+2.5")]
     public async Task RevisionDetailAndRetainedDraftCompileAndPreserveLeadingPlusQuotedDecimalOptions(string quotedMagnitude)
