@@ -41,18 +41,16 @@ while the transport responds. Idle heartbeats do not write durable state or eval
 2. The installer takes the existing deployment lock. Upgrade, backup and other
    installer mutations cannot overlap the runtime lifecycle. It durably journals
    **Draining** before pausing acquisition with the expected version. The current
-   exposure must finish through durable ingress. The drain uses a two-minute
-   monotonic elapsed-time budget. Fresh numerical observations remain
+   exposure must finish through durable ingress. Both Drain and Scheduled
+   Restart require current observations showing zero pending and zero leased
+   work in raw ingress, capture lanes and capture processing within the
+   two-minute monotonic drain budget. Fresh numerical observations remain
    usable when a historical raw reconciliation warning marks health Degraded;
    unavailable, initializing, unhealthy or stale observations never prove drain.
    The command does not purge, acknowledge or bypass accepted evidence. Explicit archived
    replay retains the existing installer checkpoint semantics: pinned queued
    replay is preserved and interrupted claims recover, rather than blocking drain.
-3. A standalone **Drain** finishes accepted work. After its pause, raw ingress,
-   capture lanes, and capture processing must each report zero pending and zero
-   leased work from current observations within the bound in step 2. A standalone
-   Drain never resumes capture and never purges accepted work. It ends with one
-   of these terminal codes.
+3. A standalone **Drain** ends with one of these terminal codes.
 
    Once its pause has been issued, capture stays paused until an explicit,
    authorized resume:
@@ -122,9 +120,8 @@ while the transport responds. Idle heartbeats do not write durable state or eval
    writable, instead of having its receipt refused.
    A cancellation recorded after the post-drain boundary is too late to change
    the outcome: the receipt stays `lifecycle.drained-paused`, and Recent control
-   receipts shows the late cancellation beside it. Pause itself remains the
-   existing admission-only operation: it does not wait for every accepted
-   processing/delivery queue to empty.
+   receipts shows the late cancellation beside it. Ordinary Pause closes
+   capture admission while accepted lane and processing work can continue.
 4. The registered **Scheduled CameraAgent Restart** task delegates the same
    sequence to the installer. Its reserved definition is `cameraagent-restart`,
    its target is `installed-cameraagent`, and its periodic interval is 3,600 to

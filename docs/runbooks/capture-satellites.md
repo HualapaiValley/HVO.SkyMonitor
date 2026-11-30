@@ -216,9 +216,12 @@ All deletion runs through the existing maintenance/lifecycle barriers; a pause
 keeps reconstruction inputs. Do not manually remove the intent or its reference.
 
 This adds versioned immutable files and typed products under current roots and
-requires no SQLite schema conversion. The [#1607 decision](../validation/cameraagent-filesystem-decision-1607.md)
-keeps the publication primitives, and the [#1615 validation record](../validation/upgrade-recovery-cost-1615.md)
-documents the recovery cost decision. Supported inputs are current manifest v2
+requires no SQLite schema conversion. The node follows the recovery approach
+recorded in [#1607](../validation/cameraagent-filesystem-decision-1607.md#decision)
+and [#1615](../validation/upgrade-recovery-cost-1615.md#recommendation-and-accepted-tradeoffs).
+#1607 kept the then-current filesystem layout and selected SQLite checkpoint
+machinery. #1615 recommended simplifying recovery on those primitives.
+Supported inputs are current manifest v2
 capture evidence and the #1640 recipe contract. Unsupported
 or corrupt evidence is refused; prior binaries are not promised to understand
 this explicitly selected new graph node.

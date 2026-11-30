@@ -18,9 +18,9 @@ Satellite output routes also name the retained `-inputs` and `-status` products;
 change the layer's input route together with the prediction route.
 
 Preview the plan and save a new immutable revision. Validate the saved revision,
-then explicitly activate it. Saving does not run a node, move artifacts, change
-retention, enable a provider or start upload. The prior revision remains available
-for explicit rollback. Reloading a saved draft restores its settings.
+then explicitly activate it. Saving stores the draft revision and its compiled
+plan in the graph registry. The prior revision remains available for explicit
+rollback. Reloading a saved draft restores its settings.
 
 Storage nodes use `updateLatestFrame` to select the current display and
 `publishArchive` to record a centered Silo archive group from selected durable
@@ -83,9 +83,11 @@ scene from a transient stage or current settings. From that capture's archive pa
 the reconciled validated/active revision, review the frozen inputs and confirm.
 Replay uses the committed capture-time scene product, including after restart;
 it does not recreate a scene from current settings or rewrite the original raw
-manifest, graph binding or expired execution. Replay results do not publish or
-upload automatically. Recovery requires the raw and scene products still to be
-retained; normal retention and live retry/deadline limits continue to apply.
+manifest, graph binding or expired execution. CameraAgent stores replay products
+with their replay execution. Automatic latest-frame updates and centered Silo
+archive publication belong to live processing. Recovery requires the raw and
+scene products still to be retained; normal retention and live retry/deadline
+limits continue to apply.
 
 Retries of an acknowledged create with the same request/key return the recorded
 revision even after a profile change or restart. Reusing that key for a different
