@@ -1,10 +1,13 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using System.Threading.Channels;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 using HVO.SkyMonitor.Processing;
+using HVO.SkyMonitor.Processing.Tests;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -94,21 +97,9 @@ public sealed partial class TransientWorkerRuntimeTests
 
             var newPrediction = new CausalSatellitePredictionEvidence(
                 new(new string('E', 64), null, new string('F', 64), null, null), null, CausalSatelliteReason.PredictionUnavailable);
-            long revisions = 0;
-            using var meter = new MeterListener
-            {
-                InstrumentPublished = (instrument, listener) =>
-                {
-                    if (instrument.Meter.Name == "HVO.CameraAgent.CausalSatellite" && instrument.Name == "causal_satellite.revisions")
-                        listener.EnableMeasurementEvents(instrument);
-                }
-            };
-            meter.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref revisions, value));
-            meter.Start();
             var reassessment = await coordinator.AppendAsync(job.Input, newPrediction, null, null, token).ConfigureAwait(false);
             Assert.AreNotEqual(id, reassessment);
             Assert.AreEqual(reassessment, await coordinator.AppendAsync(job.Input, newPrediction, null, null, token).ConfigureAwait(false));
-            Assert.AreEqual(1L, Interlocked.Read(ref revisions));
             Assert.HasCount(2, await journal.ReadAssessmentIdsAsync(capture, null, token).ConfigureAwait(false));
             CollectionAssert.AreEqual(before, CausalSatelliteAssociationJson.Serialize(
                 (await journal.ReadAssessmentAsync(id, token).ConfigureAwait(false))!));
@@ -124,6 +115,235 @@ public sealed partial class TransientWorkerRuntimeTests
                 await journal.ReadCorrectionAsync(correction.CorrectionId, token).ConfigureAwait(false)).ConfigureAwait(false);
             await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
                 await journal.ReadAssessmentAsync(id, token).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        finally { Cleanup(root); }
+    }
+
+    [TestMethod]
+    public async Task CausalSatellite_ReassessmentEmitsOneRevisionOnTheCameraAgentMeter()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
+        var token = CancellationToken.None;
+        try
+        {
+            using var journal = new CausalSatelliteJournal(root);
+            using var coordinator = new CausalSatelliteCoordinator(journal, new PresetInputReader(null), CausalSatelliteEdgeOptions(),
+                TimeProvider.System, NullLogger<CausalSatelliteCoordinator>.Instance);
+            var input = CreateCausalSatelliteTestInput();
+            long revisions = 0;
+            using var meter = new MeterListener
+            {
+                InstrumentPublished = (instrument, listener) =>
+                {
+                    if (instrument.Meter.Name == "HVO.SkyMonitor.CameraAgent.CausalSatellite" && instrument.Name == "causal_satellite.revisions")
+                        listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            meter.SetMeasurementEventCallback<long>((_, value, _, _) => Interlocked.Add(ref revisions, value));
+            meter.Start();
+
+            var id = await coordinator.AppendAsync(input, null, null, null, token).ConfigureAwait(false);
+            Assert.AreEqual(id, await coordinator.AppendAsync(input, null, null, null, token).ConfigureAwait(false));
+            Assert.AreEqual(1L, Interlocked.Read(ref revisions));
+        }
+        finally { Cleanup(root); }
+    }
+
+    [TestMethod]
+    public async Task CausalSatellite_JournalBaselineRefusalBacksOffEscalatesAndResetsAfterRecovery()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
+        var clock = new CausalSatellitePollClock(new(2025, 1, 15, 8, 0, 0, TimeSpan.Zero));
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = guard.Token;
+        try
+        {
+            var path = Path.Combine(root, "journal", "causal-satellite-v1.db");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (var database = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+            {
+                await database.OpenAsync(token).ConfigureAwait(false);
+                using var version = database.CreateCommand();
+                version.CommandText = "PRAGMA user_version = 99;";
+                await version.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            }
+
+            var degraded = -1;
+            long failedPolls = 0;
+            using var meter = new MeterListener
+            {
+                InstrumentPublished = (instrument, listener) =>
+                {
+                    if (instrument.Meter.Name == "HVO.SkyMonitor.CameraAgent.CausalSatellite" &&
+                        instrument.Name is "causal_satellite.journal.degraded" or "causal_satellite.work")
+                        listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            meter.SetMeasurementEventCallback<int>((_, value, _, _) => degraded = value);
+            meter.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+            {
+                foreach (var tag in tags)
+                    if (tag is { Key: "outcome", Value: "journal-failed" }) Interlocked.Add(ref failedPolls, value);
+            });
+            meter.Start();
+
+            using var journal = new CausalSatelliteJournal(root);
+            var logger = new CausalSatelliteWarningRecorder();
+            using var coordinator = new CausalSatelliteCoordinator(journal, new PresetInputReader(null),
+                CausalSatelliteEdgeOptions(), clock, logger);
+            await coordinator.StartAsync(token).ConfigureAwait(false);
+
+            int[] delays = [500, 1000, 2000, 4000, 4000];
+            for (var attempt = 0; attempt < delays.Length; attempt++)
+            {
+                var delay = await clock.Delays.ReadAsync(token).ConfigureAwait(false);
+                Assert.AreEqual(TimeSpan.FromMilliseconds(delays[attempt]), delay);
+                Assert.AreEqual(attempt + 1L, Interlocked.Read(ref failedPolls));
+                meter.RecordObservableInstruments();
+                Assert.AreEqual(attempt >= 2 ? 1 : 0, degraded);
+                if (attempt == delays.Length - 1)
+                {
+                    CollectionAssert.AreEqual(new[] { (LogLevel.Warning, 5751), (LogLevel.Error, 5754) }, logger.JournalEvents.ToArray());
+                    File.Move(path, path + ".refused");
+                }
+                clock.Advance(delay);
+            }
+            Assert.AreEqual(TimeSpan.FromMilliseconds(250), await clock.Delays.ReadAsync(token).ConfigureAwait(false));
+            meter.RecordObservableInstruments();
+            Assert.AreEqual(0, degraded);
+
+            Directory.Move(Path.GetDirectoryName(path)!, Path.Combine(root, "journal-offline"));
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            Assert.AreEqual(TimeSpan.FromMilliseconds(500), await clock.Delays.ReadAsync(token).ConfigureAwait(false));
+            await coordinator.StopAsync(token).ConfigureAwait(false);
+            await coordinator.ExecuteTask!.WaitAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(0, clock.ActiveTimers);
+            Assert.AreEqual(6L, Interlocked.Read(ref failedPolls));
+            CollectionAssert.AreEqual(new[]
+            {
+                (LogLevel.Warning, 5751), (LogLevel.Error, 5754), (LogLevel.Information, 5755), (LogLevel.Warning, 5751)
+            }, logger.JournalEvents.ToArray());
+        }
+        finally { Cleanup(root); }
+    }
+
+    [TestMethod]
+    public async Task CausalSatellite_IdleJournalReadDoesNotConsumeReassessmentCapacity()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
+        var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+        var clock = new MutableTimeProvider(epoch.AddMinutes(10));
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = guard.Token;
+        try
+        {
+            using var journal = new CausalSatelliteJournal(root);
+            var input = await AdmitCausalSatelliteTestInputAsync(journal, clock, token).ConfigureAwait(false);
+            using (var database = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(root, "journal", "causal-satellite-v1.db"), Pooling = false }.ToString()))
+            {
+                await database.OpenAsync(token).ConfigureAwait(false);
+                using var poison = database.CreateCommand();
+                poison.CommandText = "UPDATE work SET payload = X'7B';";
+                Assert.AreEqual(1, await poison.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            }
+
+            var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var logger = new CausalSatelliteWarningRecorder
+            {
+                HoldQuarantined = () => releaseRead.Task.WaitAsync(token).GetAwaiter().GetResult()
+            };
+            using var coordinator = new CausalSatelliteCoordinator(journal, new CallbackInputReader(
+                () => throw new AssertFailedException("An idle poll must not execute an input read.")), CausalSatelliteEdgeOptions(), clock, logger);
+            var idlePoll = Task.Run(async () => await coordinator.ProcessNextAsync(token).ConfigureAwait(false), token);
+            try
+            {
+                await logger.Quarantined.Task.WaitAsync(token).ConfigureAwait(false);
+                Assert.IsFalse(await coordinator.ProcessNextAsync(token).ConfigureAwait(false));
+                var id = await coordinator.AppendAsync(input, null, null, null, token).ConfigureAwait(false);
+                Assert.IsNotNull(await journal.ReadAssessmentAsync(id, token).ConfigureAwait(false));
+            }
+            finally
+            {
+                releaseRead.TrySetResult();
+                Assert.IsFalse(await idlePoll.WaitAsync(token).ConfigureAwait(false));
+            }
+        }
+        finally { Cleanup(root); }
+    }
+
+    [TestMethod]
+    [DataRow(typeof(FileNotFoundException))]
+    [DataRow(typeof(DirectoryNotFoundException))]
+    [DataRow(typeof(EndOfStreamException))]
+    public async Task CausalSatellite_PermanentInputIoCompletesWithoutRetry(Type exceptionType)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
+        var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+        var clock = new MutableTimeProvider(epoch.AddMinutes(10));
+        var token = CancellationToken.None;
+        try
+        {
+            using var journal = new CausalSatelliteJournal(root);
+            var input = await AdmitCausalSatelliteTestInputAsync(journal, clock, token).ConfigureAwait(false);
+            var reads = 0;
+            var reader = new CallbackInputReader(() =>
+            {
+                reads++;
+                throw (IOException)Activator.CreateInstance(exceptionType)!;
+            });
+            using var coordinator = new CausalSatelliteCoordinator(journal, reader, CausalSatelliteEdgeOptions(), clock,
+                NullLogger<CausalSatelliteCoordinator>.Instance);
+            Assert.IsTrue(await coordinator.ProcessNextAsync(token).ConfigureAwait(false));
+            Assert.AreEqual(CausalSatelliteWorkState.Completed,
+                await journal.ReadWorkStateAsync(input.Capture.CaptureId, input.Extraction.ExtractionIdentitySha256, token).ConfigureAwait(false));
+            var id = Assert.ContainsSingle(await journal.ReadAssessmentIdsAsync(input.Capture.CaptureId, null, token).ConfigureAwait(false));
+            var assessment = await journal.ReadAssessmentAsync(id, token).ConfigureAwait(false);
+            Assert.AreEqual(CausalSatelliteReason.PredictionUnavailable, assessment?.Reason);
+            clock.Advance(CausalSatelliteCoordinator.WorkLifetime);
+            Assert.IsFalse(await coordinator.ProcessNextAsync(token).ConfigureAwait(false));
+            Assert.AreEqual(1, reads);
+        }
+        finally { Cleanup(root); }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CausalSatellite_ForeignCancellationPropagatesWithoutDeferring(bool expireAttemptDuringRead)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
+        var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+        var clock = new ExposureTestTimeProvider(epoch.AddMinutes(10));
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = guard.Token;
+        using var foreign = new CancellationTokenSource();
+        await foreign.CancelAsync().ConfigureAwait(false);
+        var cancellation = new OperationCanceledException(foreign.Token);
+        try
+        {
+            using var journal = new CausalSatelliteJournal(root);
+            var input = await AdmitCausalSatelliteTestInputAsync(journal, clock, token).ConfigureAwait(false);
+            var reader = new CallbackInputReader(() =>
+            {
+                if (expireAttemptDuringRead) clock.Advance(CausalSatelliteCoordinator.ExecutionLimit);
+                throw cancellation;
+            });
+            using var coordinator = new CausalSatelliteCoordinator(journal, reader, CausalSatelliteEdgeOptions(), clock,
+                NullLogger<CausalSatelliteCoordinator>.Instance);
+            var observed = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                () => coordinator.ProcessNextAsync(token).AsTask()).ConfigureAwait(false);
+            Assert.AreSame(cancellation, observed);
+
+            await coordinator.StartAsync(token).ConfigureAwait(false);
+            observed = await Assert.ThrowsAsync<OperationCanceledException>(
+                () => coordinator.ExecuteTask!.WaitAsync(token)).ConfigureAwait(false);
+            Assert.AreEqual(foreign.Token, observed.CancellationToken);
+            var unchanged = await journal.ReadNextAsync(clock.GetUtcNow(), token).ConfigureAwait(false);
+            Assert.IsNotNull(unchanged);
+            Assert.IsNull(unchanged.Waiting);
+            Assert.IsNull(unchanged.WaitingPin);
+            Assert.IsEmpty(await journal.ReadAssessmentIdsAsync(input.Capture.CaptureId, null, token).ConfigureAwait(false));
         }
         finally { Cleanup(root); }
     }
@@ -481,41 +701,88 @@ public sealed partial class TransientWorkerRuntimeTests
         builder.Logging.ClearProviders();
         builder.Services.AddSingleton(journal);
         builder.Services.AddSingleton(clock);
-        builder.Services.AddSingleton(Options.Create(new CameraAgentHostOptions
-        {
-            TransientDetection = new() { CausalSatelliteAssociationEnabled = true, Mode = TransientOperatingMode.Edge }
-        }));
+        builder.Services.AddSingleton(CausalSatelliteEdgeOptions());
         builder.Services.AddSingleton(reader);
         builder.Services.AddHostedService<CausalSatelliteCoordinator>();
         return builder;
+    }
+
+    private static IOptions<CameraAgentHostOptions> CausalSatelliteEdgeOptions() => Options.Create(new CameraAgentHostOptions
+    {
+        TransientDetection = new() { CausalSatelliteAssociationEnabled = true, Mode = TransientOperatingMode.Edge }
+    });
+
+    private static CausalSatelliteExtractionV1 CreateCausalSatelliteTestInput()
+    {
+        var fixture = new CaptureSatelliteFixture();
+        var (raw, clean) = CaptureSatelliteIntegrationTests.CreateCausalSatelliteTrail(fixture);
+        var descriptor = fixture.Descriptor with
+        {
+            Artifact = fixture.Descriptor.Artifact with { ChecksumSha256 = ProcessingIdentity.ComputePayloadSha256(raw) }
+        };
+        return CaptureSatelliteIntegrationTests.ExtractTrail(descriptor, fixture.Raw, raw, clean);
+    }
+
+    private static async Task<CausalSatelliteExtractionV1> AdmitCausalSatelliteTestInputAsync(
+        CausalSatelliteJournal journal, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        var input = CreateCausalSatelliteTestInput();
+        var now = clock.GetUtcNow();
+        Assert.AreEqual((CausalSatelliteWorkState.Pending, true),
+            await journal.AdmitAsync(input, now, now + CausalSatelliteCoordinator.WorkLifetime, cancellationToken).ConfigureAwait(false));
+        return input;
+    }
+
+    private sealed class CausalSatellitePollClock(DateTimeOffset utc) : TimeProvider
+    {
+        private readonly ExposureTestTimeProvider clock = new(utc);
+        private readonly Channel<TimeSpan> delays = Channel.CreateUnbounded<TimeSpan>();
+
+        public override DateTimeOffset GetUtcNow() => clock.GetUtcNow();
+        internal ChannelReader<TimeSpan> Delays => delays.Reader;
+        internal int ActiveTimers => clock.ActiveTimers;
+        internal void Advance(TimeSpan elapsed) => clock.Advance(elapsed);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = clock.CreateTimer(callback, state, dueTime, period);
+            delays.Writer.TryWrite(dueTime);
+            return timer;
+        }
     }
 
     private sealed class CausalSatelliteWarningRecorder : ILogger<CausalSatelliteCoordinator>
     {
         internal TaskCompletionSource SqliteFailure { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Quarantined { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ConcurrentQueue<(LogLevel Level, int Id)> JournalEvents { get; } = new();
+        internal Action? HoldQuarantined { get; init; }
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Warning;
+        public bool IsEnabled(LogLevel logLevel) => logLevel is >= LogLevel.Information and <= LogLevel.Error;
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (logLevel != LogLevel.Warning) return;
+            if (eventId.Id is 5751 or 5754 or 5755) JournalEvents.Enqueue((logLevel, eventId.Id));
             if (eventId.Id == 5751 && exception is SqliteException) SqliteFailure.TrySetResult();
-            if (eventId.Id == 5753) Quarantined.TrySetResult();
+            if (eventId.Id == 5753)
+            {
+                Quarantined.TrySetResult();
+                HoldQuarantined?.Invoke();
+            }
         }
     }
 
     private sealed class CallbackInputReader(Func<CausalSatelliteInputs> read) : ICausalSatelliteInputReader
     {
         public ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null) => ValueTask.FromResult(read());
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null) => ValueTask.FromResult(read());
     }
 
     private sealed class FaultingInputReader(Guid invalidObject, Guid conflict, Guid fallback, Guid outage, Action onOutage) : ICausalSatelliteInputReader
     {
         public ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
         {
             if (capture.CaptureId == outage)
             {
@@ -534,7 +801,7 @@ public sealed partial class TransientWorkerRuntimeTests
     private sealed class PresetInputReader(CausalSatelliteInputs? result) : ICausalSatelliteInputReader
     {
         public ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
             => result is null ? throw new InvalidDataException("Injected invalid retained prediction.") : ValueTask.FromResult(result);
     }
 
@@ -544,7 +811,7 @@ public sealed partial class TransientWorkerRuntimeTests
         internal TaskCompletionSource EnteredAgain { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
         {
             if (!Entered.TrySetResult()) EnteredAgain.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);

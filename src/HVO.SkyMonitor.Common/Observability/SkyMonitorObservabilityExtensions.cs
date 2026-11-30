@@ -144,6 +144,7 @@ public static class SkyMonitorObservabilityExtensions
             options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.ProcessingGraph");
             options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.ReplayRunner");
             options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.Transients");
+            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.CausalSatellite");
             options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.Calibration");
             options.AdditionalActivitySources.Add("HVO.SkyMonitor.CameraAgent.RawIngress");
             options.AdditionalActivitySources.Add("HVO.SkyMonitor.CameraAgent.CaptureControl");
@@ -169,7 +170,7 @@ public static class SkyMonitorObservabilityExtensions
                     .AddMeter("HVO.SkyMonitor.CameraAgent.ProcessingGraph")
                     .AddMeter("HVO.SkyMonitor.CameraAgent.ReplayRunner")
                     .AddMeter("HVO.SkyMonitor.CameraAgent.Transients")
-                    .AddMeter("HVO.CameraAgent.CausalSatellite")
+                    .AddMeter("HVO.SkyMonitor.CameraAgent.CausalSatellite")
                     .AddMeter("HVO.SkyMonitor.CameraAgent.Calibration")
                     .AddOtlpExporter());
         }

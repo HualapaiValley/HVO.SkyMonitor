@@ -208,12 +208,11 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
     private static OrbitalSnapshotUnavailableReason? MapFault(Exception exception, CancellationToken cancellationToken)
         => exception switch
         {
-            OperationCanceledException when cancellationToken.IsCancellationRequested => null,
             FileSystemFaultException { Kind: FileSystemFaultKind.Cancelled } when cancellationToken.IsCancellationRequested => null,
-            FileSystemFaultException { Kind: FileSystemFaultKind.Containment } => OrbitalSnapshotUnavailableReason.IntegrityFailure,
-            FileNotFoundException or DirectoryNotFoundException => OrbitalSnapshotUnavailableReason.IntegrityFailure,
+            FileSystemFaultException { Kind: FileSystemFaultKind.Containment or FileSystemFaultKind.NotFound }
+                or FileNotFoundException or DirectoryNotFoundException or EndOfStreamException => OrbitalSnapshotUnavailableReason.IntegrityFailure,
             IOException or UnauthorizedAccessException or SqliteException or InvalidDataException or InvalidOperationException
-                or OperationCanceledException => OrbitalSnapshotUnavailableReason.StorageUnavailable,
+                => OrbitalSnapshotUnavailableReason.StorageUnavailable,
             _ => null
         };
 
