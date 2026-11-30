@@ -7,6 +7,77 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.DeploymentLocation;
 public sealed partial class ProtectedDeploymentLocationStoreTests
 {
     [TestMethod]
+    public async Task DisposeCancelsAndDrainsScrubHoldingLedgerBarrierBeforeReopeningRoot()
+    {
+        var seed = CreateSeed(35, -113, 0, "America/Phoenix");
+        using var store = CreateStore();
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(10);
+        var scrub = Task.Run(async () => await store.FullScrubCurrentAsync(seed, () =>
+        {
+            // Finish holds the ledger barrier until the caller publishes or unwinds.
+            entered.SetResult();
+            return release.Wait(timeout);
+        }, CancellationToken.None).ConfigureAwait(false));
+        await entered.Task.WaitAsync(timeout).ConfigureAwait(false);
+        var queued = store.FullVerifyAsync(seed, CancellationToken.None).AsTask();
+        var shutdown = Task.Run(store.Dispose);
+        try
+        {
+            await Assert.ThrowsAsync<OperationCanceledException>(() => queued.WaitAsync(timeout)).ConfigureAwait(false);
+            Assert.IsFalse(shutdown.IsCompleted, "The active scrub still owns the root.");
+        }
+        finally { release.Set(); }
+        await Assert.ThrowsAsync<OperationCanceledException>(() => scrub.WaitAsync(timeout)).ConfigureAwait(false);
+        await shutdown.WaitAsync(timeout).ConfigureAwait(false);
+        store.Dispose();
+        using var restarted = CreateStore();
+        Assert.AreEqual(active, await restarted.FullVerifyAsync(seed, CancellationToken.None).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task DisposeDrainsRegisteredWriterBeforeClosingLedgerAndPublishingCleanCheckpoint()
+    {
+        var seed = CreateSeed(35, -113, 0, "America/Phoenix");
+        using var store = CreateStore();
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        var (path, bytes) = await WriteSummaryCaptureAsync(active).ConfigureAwait(false);
+        byte[] updated = [.. bytes, (byte)' '];
+        var timeout = TimeSpan.FromSeconds(10);
+        var startShutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Start in a separate flow before the writer acquires its ambient registration lease.
+        var shutdown = Task.Run(async () =>
+        {
+            await startShutdown.Task.ConfigureAwait(false);
+            store.Dispose();
+        });
+        RetainedIntegrityLedger.RegistrationBlockedForTest = () => blocked.TrySetResult();
+        try
+        {
+            using var writer = RetainedIntegrityLedger.BeginWrite(path, updated);
+            startShutdown.SetResult();
+            await blocked.Task.WaitAsync(timeout).ConfigureAwait(false);
+            Assert.IsFalse(shutdown.IsCompleted);
+            await File.WriteAllBytesAsync(path, updated).ConfigureAwait(false);
+        }
+        finally
+        {
+            RetainedIntegrityLedger.RegistrationBlockedForTest = null;
+            startShutdown.TrySetResult();
+            await shutdown.WaitAsync(timeout).ConfigureAwait(false);
+        }
+        var checkpoint = Path.Combine(_options.Value.RawIngressRoot,
+            RetainedIntegrityLedger.LocationDirectoryName, RetainedIntegrityLedger.CheckpointName);
+        using var document = System.Text.Json.JsonDocument.Parse(_protector.Unprotect(await File.ReadAllBytesAsync(checkpoint).ConfigureAwait(false)));
+        Assert.IsTrue(document.RootElement.GetProperty("CleanShutdown").GetBoolean());
+        using var restarted = CreateStore();
+        Assert.AreEqual(active, await restarted.FullVerifyAsync(seed, CancellationToken.None).ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task NestedManagedDeleteCompletesWhileAnotherFlowStartsAWrite()
     {
         var seed = CreateSeed(35, -113, 0, "America/Phoenix");

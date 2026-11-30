@@ -31,6 +31,17 @@ public sealed class SkyMonitorObservabilityExtensionsTests
 
     [TestMethod]
     [TestCategory("Unit")]
+    public void ExplicitTimeBucketsApplyOnlyToTimeHistograms()
+    {
+        using var meter = new Meter("view-contract");
+        var views = new SkyMonitorMetricViews();
+        Assert.IsInstanceOfType<ExplicitBucketHistogramConfiguration>(views.SelectView(meter.CreateHistogram<double>("duration", "s")));
+        Assert.IsNotInstanceOfType<ExplicitBucketHistogramConfiguration>(views.SelectView(meter.CreateObservableGauge("age", () => 1.0, "s")));
+        Assert.IsNotInstanceOfType<ExplicitBucketHistogramConfiguration>(views.SelectView(meter.CreateHistogram<long>("size", "By")));
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
     public void ApplyCategoryLogLevel_NoneExcludesCategoryIncludingFatalEvents()
     {
         var sink = new CollectingSink();

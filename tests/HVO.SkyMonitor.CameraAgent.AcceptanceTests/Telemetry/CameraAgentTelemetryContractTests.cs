@@ -12,7 +12,6 @@ using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
-using HVO.SkyMonitor.CameraAgent.Configuration;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -66,6 +65,10 @@ public sealed class CameraAgentTelemetryContractTests
 
         // Exercise the actual instrument objects including dormant/replay-only producers. Future
         // synchronous instrument kinds require a producer here instead of silently escaping the test.
+        using var source = new ActivitySource("HVO.SkyMonitor.CameraAgent.RawIngress");
+        var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        using var sampled = source.StartActivity("record-measurements", ActivityKind.Internal, parent);
+        Assert.IsTrue(sampled?.Recorded);
         var expected = new List<Instrument>();
         foreach (var instrument in instruments.Keys)
         {
@@ -95,6 +98,7 @@ public sealed class CameraAgentTelemetryContractTests
         var lanes = host.Services.GetRequiredService<CaptureLaneTelemetry>();
         for (var i = 0; i < 160; i++) lanes.RecordWakeup($"configured-{i}", true, true);
         Assert.IsTrue(reader.Collect(3000));
+        Assert.AreEqual(0, exporter.ExemplarsWithTraceId, "Sampled measurements must not export exemplars with trace IDs.");
         foreach (var instrument in expected)
         {
             Assert.IsTrue(exporter.Points.TryGetValue(instrument.Name, out var points), instrument.Name);
@@ -167,9 +171,12 @@ public sealed class CameraAgentTelemetryContractTests
     {
         internal Dictionary<string, List<Point>> Points { get; } = new(StringComparer.Ordinal);
 
+        internal int ExemplarsWithTraceId { get; private set; }
+
         public override ExportResult Export(in Batch<Metric> batch)
         {
             Points.Clear();
+            ExemplarsWithTraceId = 0;
             foreach (var metric in batch)
             {
                 var result = new List<Point>();
@@ -177,6 +184,9 @@ public sealed class CameraAgentTelemetryContractTests
                 {
                     var tags = new Dictionary<string, object?>(StringComparer.Ordinal);
                     foreach (var tag in point.Tags) tags.Add(tag.Key, tag.Value);
+                    if (point.TryGetExemplars(out var exemplars))
+                        foreach (var exemplar in exemplars)
+                            if (exemplar.TraceId != default) ExemplarsWithTraceId++;
                     var bounds = new List<double>();
                     if (metric.MetricType == MetricType.Histogram)
                         foreach (var bucket in point.GetHistogramBuckets()) bounds.Add(bucket.ExplicitBound);
@@ -189,11 +199,16 @@ public sealed class CameraAgentTelemetryContractTests
     }
 
     [TestMethod]
-    public async Task ShippedReadersAndSamplerHonorTheirOperationalLimits()
+    [DataRow("Baseline")]
+    [DataRow("Enabled")]
+    public async Task ShippedReadersAndSamplerHonorTheirOperationalLimits(string mode)
     {
         var host = new TelemetryWorkload();
         await using var lifetime = host.ConfigureAwait(false);
-        await host.InitializeAsync("small", "Enabled", "").ConfigureAwait(false);
+        Sampler? sampler = null;
+        await host.InitializeAsync("small", mode, "", services => services.AddOpenTelemetry()
+            .WithTracing(tracing => tracing.ConfigureSampler((_, configured) => sampler = configured))).ConfigureAwait(false);
+        Assert.IsNotNull(sampler);
         using var source = new ActivitySource("HVO.SkyMonitor.CameraAgent.RawIngress");
         foreach (var remote in new[] { false, true })
             foreach (var recorded in new[] { false, true })
@@ -203,14 +218,16 @@ public sealed class CameraAgentTelemetryContractTests
                 using var span = source.StartActivity("sample", ActivityKind.Internal, parent);
                 Assert.AreEqual(recorded && !remote, span?.Recorded ?? false);
             }
-        var sampler = ProductionProfiling.CreateSampler();
+        var rootPolicy = new TraceIdRatioBasedSampler(0.01);
         var sampled = 0;
         for (var i = 0; i < 2048; i++)
         {
             var bytes = SHA256.HashData(BitConverter.GetBytes(i));
             var id = ActivityTraceId.CreateFromBytes(bytes.AsSpan(0, 16));
             var input = new SamplingParameters(default, id, "root", ActivityKind.Internal, null, null);
-            if (sampler.ShouldSample(input).Decision == SamplingDecision.RecordAndSample) sampled++;
+            var decision = sampler.ShouldSample(input).Decision;
+            Assert.AreEqual(rootPolicy.ShouldSample(input).Decision, decision, $"Root trace {id}");
+            if (decision == SamplingDecision.RecordAndSample) sampled++;
         }
         Assert.IsTrue(sampled is >= 10 and <= 35, $"Sampled {sampled}/2048 deterministic root trace IDs.");
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -220,7 +237,7 @@ public sealed class CameraAgentTelemetryContractTests
         var active = config.Split('\n').Select(line => line.Trim()).Where(line => !line.StartsWith('#')).ToArray();
         CollectionAssert.Contains(active, "scrape_interval: 30s");
         CollectionAssert.Contains(active, "scrape_timeout: 5s");
-        CollectionAssert.Contains(active, "sample_limit: 4000");
+        CollectionAssert.Contains(active, "sample_limit: 16000");
         CollectionAssert.Contains(active, "body_size_limit: 4MB");
         using var client = await host.CreateClientAsync().ConfigureAwait(false);
         client.DefaultRequestHeaders.Add("X-Correlation-ID", "caller-supplied-private-244");
@@ -287,7 +304,8 @@ public sealed class CameraAgentTelemetryContractTests
             var frame = await host.CaptureAndPublishAsync(1, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
             await host.VerifyPublishedPreviewAsync(frame.Sequence, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
             Assert.IsFalse(export.IsCompleted, "Local work must finish before the collector releases the metrics request.");
-            Assert.IsFalse(traceExport.IsCompleted);
+            // The batch trace processor can finish ForceFlush as soon as it dequeues the spans.
+            Assert.IsGreaterThan(0, receiver.PendingTraces, "The collector must still be holding the trace HTTP request.");
             Assert.AreEqual(priorAcknowledged, receiver.Acknowledged);
         }
         finally
@@ -296,13 +314,11 @@ public sealed class CameraAgentTelemetryContractTests
             await Task.WhenAll(export, traceExport).ConfigureAwait(false);
         }
         // The pull-only Prometheus reader does not implement push flush. Check the OTLP peer.
-        Assert.IsGreaterThanOrEqualTo(2, receiver.Unavailable);
-        var priorTraces = receiver.AcknowledgedTraces;
         using (var recovered = source.StartActivity("recovered", ActivityKind.Internal, parent))
             Assert.IsTrue(recovered?.Recorded);
         provider.ForceFlush(5_000);
         tracer.ForceFlush(5_000);
-        Assert.IsTrue(receiver.Acknowledged > priorAcknowledged, "The same reader must recover.");
-        Assert.IsTrue(receiver.AcknowledgedTraces > priorTraces, "The same trace exporter must recover.");
+        await receiver.WaitForRecoveredExportsAsync().ConfigureAwait(false);
+        Assert.IsGreaterThanOrEqualTo(2, receiver.Unavailable);
     }
 }

@@ -15,7 +15,7 @@ internal sealed class SkyMonitorMetricViews
         .SetExemplarFilter(ExemplarFilterType.AlwaysOff)
         .AddView(SelectView);
 
-    private MetricStreamConfiguration SelectView(Instrument instrument)
+    internal MetricStreamConfiguration SelectView(Instrument instrument)
     {
         var meter = instrument.Meter.Name;
         var name = instrument.Name;

@@ -1029,27 +1029,30 @@ internal sealed partial class RetainedIntegrityLedger : IDisposable
 
     public void Dispose()
     {
+        // The store has drained its scrubs. Exclude registered writers from root lookup
+        // through removal, using the same registration-before-barrier order as a mutation.
+        using var registration = RegistrationLease.Enter();
         if (_disposed) return;
         _disposed = true;
-        if (_barrier.Wait(0))
+        _barrier.Wait();
+        try
         {
-            try
+            if (_qualified && _pending.Count == 0 && _scrubbing is null)
             {
-                if (_qualified && _pending.Count == 0 && _scrubbing is null)
-                {
-                    ValidateLiveMetadata();
-                    ValidatePathMetadata();
-                    WriteCheckpoint(cleanShutdown: true);
-                }
+                ValidateLiveMetadata();
+                ValidatePathMetadata();
+                WriteCheckpoint(cleanShutdown: true);
             }
-            catch (Exception exception) when (OptionalIo(exception)) { Invalidate(); }
-            finally { _barrier.Release(); }
         }
-        Roots.TryRemove(new KeyValuePair<string, RetainedIntegrityLedger>(_root, this));
-        _qualified = false;
-        _database.Dispose();
-        _ownership.Dispose();
-        _barrier.Dispose();
+        catch (Exception exception) when (OptionalIo(exception)) { Invalidate(); }
+        finally
+        {
+            Roots.TryRemove(new KeyValuePair<string, RetainedIntegrityLedger>(_root, this));
+            _qualified = false;
+            _database.Dispose();
+            _ownership.Dispose();
+            _barrier.Dispose();
+        }
     }
 
     // Before an integrity owner exists, even an in-flight managed write must

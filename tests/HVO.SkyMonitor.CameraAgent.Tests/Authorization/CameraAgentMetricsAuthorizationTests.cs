@@ -8,6 +8,7 @@ using HVO.Enterprise.Telemetry.OpenTelemetry;
 using HVO.SkyMonitor.CameraAgent.Authentication;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Configuration;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Data;
@@ -136,6 +137,7 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
         Assert.AreEqual(HttpStatusCode.OK, parameterized.StatusCode);
         Assert.AreEqual(HttpStatusCode.NotFound, missing.StatusCode);
 
+        using var processing = new CaptureProcessingTelemetry();
         CameraAgentWorkloadTelemetry.Record(CameraAgentWorkloadTelemetry.Start(),
             CameraAgentWorkloadTelemetry.Operation.SqliteCheckpoint, CameraAgentWorkloadTelemetry.Outcome.Incomplete);
         CameraAgentWorkloadTelemetry.RecordSceneBytes(12345);
@@ -195,11 +197,14 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
         using var dashboard = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "dashboard.json")));
         var rules = File.ReadAllText(Path.Combine(directory, "cameraagent.rules.yml"));
 
+        const string replayAge = "camera_agent_processing_replay_oldest_age_seconds{job=\"cameraagent\"}";
+        var foundReplayAge = false;
         foreach (var panel in dashboard.RootElement.GetProperty("panels").EnumerateArray())
         {
             foreach (var target in panel.GetProperty("targets").EnumerateArray())
             {
                 var expression = target.GetProperty("expr").GetString()!;
+                foundReplayAge |= expression == replayAge;
                 // Resolve the workload recording rule to the histogram that Prometheus scrapes.
                 if (expression.StartsWith("cameraagent:workload_", StringComparison.Ordinal))
                 {
@@ -229,13 +234,14 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
                 }
             }
         }
+        Assert.IsTrue(foundReplayAge, $"Missing dashboard selector {replayAge}.");
     }
 
     private static bool HasSampleLabel(string sample, string label)
         => sample.Contains("{" + label + "=", StringComparison.Ordinal) ||
            sample.Contains("," + label + "=", StringComparison.Ordinal);
 
-    [GeneratedRegex(@"\b((?:dotnet_|camera_agent_workload_|http_server_)[a-z0-9_]+)\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\b((?:dotnet_|camera_agent_workload_|camera_agent_processing_replay_|http_server_)[a-z0-9_]+)\b", RegexOptions.CultureInvariant)]
     private static partial Regex ProfilingMetricSelector();
 
     [GeneratedRegex(@"\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}", RegexOptions.CultureInvariant)]
@@ -358,7 +364,7 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
                 {
                     ProductionProfiling.ConfigureMetrics(metrics);
                     metrics.AddRuntimeInstrumentation();
-                    metrics.AddMeter(RawIngressTelemetry.MeterName);
+                    metrics.AddMeter(RawIngressTelemetry.MeterName, CaptureProcessingTelemetry.MeterName);
                 }
             });
             builder.Services.AddSingleton(new RawIngressState(TimeProvider.System));
