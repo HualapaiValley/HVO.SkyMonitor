@@ -191,7 +191,11 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
                     }
                     if (processed) continue;
                 }
-                catch (Exception error) when (error is not OperationCanceledException && !stoppingToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                    // Retry at the normal poll interval.
+                }
+                catch (Exception error) when (!stoppingToken.IsCancellationRequested)
                 {
                     var failures = Math.Min(consecutiveFailures + 1, MaximumJournalBackoffExponent);
                     Volatile.Write(ref consecutiveFailures, failures);
@@ -253,8 +257,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
                     budget.Token.ThrowIfCancellationRequested();
                 }
             }
-            catch (OperationCanceledException error) when (error.CancellationToken == budget.Token &&
-                timer.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (timer.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 var prediction = resolved?.Prediction ?? UnavailablePrediction(job.WaitingPin, CausalSatelliteReason.Deadline);
                 result = CausalSatelliteAssociation.Assess(job.Input, prediction, resolved?.Solution, resolved?.Mapping,

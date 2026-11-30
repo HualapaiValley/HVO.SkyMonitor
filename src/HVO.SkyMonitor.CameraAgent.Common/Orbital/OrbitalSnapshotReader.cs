@@ -203,7 +203,8 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
 
     /// <summary>
     /// Missing or contained-violating bytes for a known manifest are integrity failures; database, I/O, disposal and
-    /// fail-closed schema errors are storage unavailability. Cancellation of the caller's token propagates.
+    /// fail-closed schema errors are storage unavailability. <see cref="OperationCanceledException"/> propagates,
+    /// as do filesystem cancellation faults when the caller's token is canceled.
     /// </summary>
     private static OrbitalSnapshotUnavailableReason? MapFault(Exception exception, CancellationToken cancellationToken)
         => exception switch

@@ -216,6 +216,7 @@ public sealed class CausalSatelliteAssociationTests
 
         var assessed = Run(output);
         Assert.AreEqual(CausalSatelliteReason.Compared, assessed.Reason);
+        Assert.AreEqual("causal-satellite-compatibility-v2", assessed.ThresholdVersion);
         var match = assessed.Candidates.Single();
         Assert.AreEqual(CausalSatelliteDisposition.LikelySatellite, match.Disposition);
         Assert.IsNull(solution.Uncertainty.Total.Covariance);
