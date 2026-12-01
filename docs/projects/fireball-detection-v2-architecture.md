@@ -51,7 +51,7 @@ V2 builds strictly on the delivered standalone CameraAgent architecture on
     `SiloFilePayloadSpool.cs`), documented in
     [`cameraagent-silo-cutover.md`](../planning/cameraagent-silo-cutover.md)
     and [`cameraagent-silo-runtime.md`](../runbooks/cameraagent-silo-runtime.md).
-- **Video Subprocess & Scientific Exports ([#1158](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1158), [#2129](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2129)):**
+- **Video Subprocess & Scientific Exports ([PR #1158](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1158), [#2129](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2129)):**
   - Hardened FFmpeg process boundary in `src/HVO.SkyMonitor.Video.FFmpeg/`
     (`FFmpegOptions.cs`, `FFmpegTimeLapseEncoder.cs`).
   - Authenticated scientific still exports (`fits`, `fits.fz`, `xisf`) in
@@ -425,16 +425,32 @@ both producer records carry `(SchemaVersion, Kind, Name, Version)` and **omit**
     (`transient-provider.*`); never throws unmapped provider exceptions across
     the host boundary.
 
-### 4.6 V1 Migration and Backward-Compatibility Analysis
+### 4.6 V1 Contract Reuse on the Fresh Silo Baseline
 
-| Existing V1 Artifact / Component | V2 Impact | Compatibility Proof |
+The November 27, 2026 release decision supersedes acceptance for upgrading,
+reinstalling, migrating or rolling back current CameraAgent and LogicHost
+installations. The next release starts on a fresh Silo installation with a new
+state contract and empty retention history. Use generated fixtures and data
+admitted on the supported Silo layout to verify V1 contract reuse. Backup and
+recovery qualification covers the new layout.
+[#1964 release decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964#release-scope-decisions-nov-27-2026) ·
+[Silo clean-start contract](../planning/cameraagent-silo-cutover.md#2-clean-start-and-release-boundary)
+
+V2 retains caller-assigned event identities and append-only observation,
+assessment and review provenance (§4.1). CameraAgent owns live capture and
+triggering. Under `REPLAY-LOCAL-001`, runner use is limited to explicitly
+requested archived replay. V2 replay opens exact verified evidence only after
+the final event group reaches Silo P4.
+[Archived replay](../runbooks/deployment-installer.md#archived-replay)
+
+| V1 contract or component | Reuse boundary | Regression coverage |
 | --- | --- | --- |
-| `TransientEventV1` (`transient-event-v1`), `TransientCandidateV1` (`transient-candidate-v1`), `TransientFeaturesV1`, `TransientDetectorInputDescriptorV1` (`transient-detector-input-v1`) | **Unchanged** | V1 schemas, linear-ADU `TransientFeaturesV1` semantics, V1 `TransientDetectorInputFactory` (`TransientDetectorInputs.cs:168`, 16-bit only), canonical JSON hashes, and golden fixtures under `tests/fixtures/processing/` remain frozen. V2 events use `transient-event-v2` (with `transient-features-v2` separating `LinearAdu` from `EncodedLuma8`) and `transient-detector-input-v2` for raw 8-bit admission, while V1 parsers continue rejecting unknown schemas cleanly via `TransientContractReasonCodes.UnsupportedSchema`, `UnsupportedLocator`, and `UnsupportedProducer`. |
-| `TransientWholeArtifactLocatorV1` (`transient-source-locator-v1`), `TransientExtractionProducerV1` (`transient-extraction-producer-v1`), & `TransientAssessmentProducerV1` (`transient-assessment-producer-v1`) | **Preserved verbatim** | Every V1 locator and V1 deterministic extraction/assessment producer up-projects in memory to V2 readers without rewriting stored V1 JSON bytes; because V1 producer records omit `optionsSha256` (`TransientEventContracts.cs:202-228`), up-projection sets `optionsSha256 = null` (unknown) while preserving enclosing `RecipeIdentitySha256`. |
-| `Linear16TransientExtraction` & `TransientTemporalBackgroundFactory` | **Preserved verbatim** | Still-frame `N-2..N+2` causal/centered processing remains the V1 mode; V2 stream mode lives behind an explicit opt-in configuration profile (`TransientDetectionOptions` / stream profile) and does not alter V1 default behavior. |
-| `SqliteTransientCandidateJournal` & `SqliteTransientRuntimeStore` | **Additive schema version only** | Existing V1 rows require zero backfill or rewriting. V2 stream session, promotion, and segment-publication tables are additive and remain empty when stream mode is `Off`. |
-| `cameraagent-capture-trails-v1` & `OverlayManifestV1` | **Unchanged for V1 captures** | Existing still-capture measured trail projections continue binding exclusively to V1 raw capture manifests; V2 event clip overlays use additive V2 composition profiles. |
-| Silo layout (`cameraagent-silo-cutover.md`, `SiloGroupManifest` in `SiloRecords.cs`) | **Additive `groupKind` only** | Uses existing `p/full/`, `p/display/`, `p/meta/`, `m/`, and `j/` prefixes and unmodified `SiloGroupManifest` (`hvo.cameraagent.silo.group-manifest/1`) with additive `groupKind: "transient-event-segment-v1"` and `groupKind: "transient-event-v2"`. All V2 event-assembly fields (`segments[]`, `completeness`, `missingSegmentRange`) serialize inside a required `p/meta/` JSON payload member (`transient-event-promotion-v1`), while `SiloGroupManifest.Dependencies` pins exact segment member artifact revisions (`SiloManifestDependency`), preserving P4 visibility and full cold catalog rebuild solely from Silo. |
+| `TransientEventV1` (`transient-event-v1`), `TransientCandidateV1` (`transient-candidate-v1`), `TransientFeaturesV1`, `TransientDetectorInputDescriptorV1` (`transient-detector-input-v1`) | Keep V1 schemas, canonical JSON hashes, linear-ADU semantics and the 16-bit `TransientDetectorInputFactory` path. V2 uses `transient-event-v2`, separates `LinearAdu` from `EncodedLuma8` in `transient-features-v2`, and admits raw 8-bit samples via `transient-detector-input-v2`. | Check the golden fixtures in `tests/fixtures/processing/` byte for byte. Check V1 rejection of unknown schemas, locators and producers through `TransientContractReasonCodes.UnsupportedSchema`, `UnsupportedLocator` and `UnsupportedProducer`. |
+| `TransientWholeArtifactLocatorV1` (`transient-source-locator-v1`), `TransientExtractionProducerV1` (`transient-extraction-producer-v1`), `TransientAssessmentProducerV1` (`transient-assessment-producer-v1`) | V2 readers can up-project V1-format evidence in memory. V1 producer records omit `optionsSha256`, so projection sets it to `null` and retains the enclosing `RecipeIdentitySha256`. | Verify exact locator and recipe identity and compare the stored V1 JSON bytes before and after a read. |
+| `Linear16TransientExtraction` and `TransientTemporalBackgroundFactory` | Keep the V1 causal and centered `N-2..N+2` still-frame paths. Stream mode is opt-in. | Exercise the default still-frame path with stream mode `Off` on clean Silo. |
+| `SqliteTransientCandidateJournal` and `SqliteTransientRuntimeStore` | Add stream session, promotion and segment-publication state alongside still-frame state on the supported schema baseline. | Verify that a fresh installation can admit and reopen still-frame evidence and that the new stream tables stay empty with stream mode `Off`. |
+| `cameraagent-capture-trails-v1` and `OverlayManifestV1` | Keep measured trail projections bound to V1 raw capture manifests. Use additive composition profiles for V2 clip overlays. | Reopen the original V1 view with its exact evidence dependencies. Verify that V2 overlays resolve their own versioned composition identity. |
+| `SiloGroupManifest` (`hvo.cameraagent.silo.group-manifest/1`) | Keep the existing Silo prefixes and envelope, adding only the `transient-event-segment-v1` and `transient-event-v2` group kinds. Store V2 event assembly in the required `transient-event-promotion-v1` JSON member. Pin exact segment member revisions through `SiloManifestDependency` entries. | Prove final P4 visibility, exact dependency reopening and cold catalog rebuild from verified new-layout Silo records. |
 
 ---
 
@@ -832,7 +848,8 @@ security).
   |
   +-> [V2-1] AgentCore & Processing V2 Contracts (stream-session-v1,
   |          transient-source-locator-v2, transient-assessment-producer-v2,
-  |          transient-event-promotion-v1, golden fixtures & V1 compat tests)
+  |          transient-event-promotion-v1, golden fixtures & V1 contract
+  |          regression tests on a fresh Silo install)
   |
   +-> [V2-2] VirtualSky Stream Fixture Generator & Harness (W7–W11 synthetic
   |          raw + loopback RTSP streams with injected gaps & hidden oracles)
