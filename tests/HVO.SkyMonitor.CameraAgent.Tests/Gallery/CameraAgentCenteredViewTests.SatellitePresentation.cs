@@ -24,6 +24,9 @@ public sealed partial class CameraAgentArtifactServiceTests
     [DataRow("foreign-run", "centered.satellite-camera-run-mismatch")]
     [DataRow("unreadable-shutter", "centered.satellite-named-shutter-unavailable")]
     [DataRow("legacy-replay", "centered.satellite-exposure-mismatch")]
+    [DataRow("quarantine-replay", "centered.satellite-camera-run-mismatch")]
+    [DataRow("restore-replay", "centered.satellite-raw-manifest-unavailable")]
+    [DataRow("ready-quarantine-replay", null)]
     public async Task SatellitePresentationPublishesOnlyExactUtcShuttersAndRetainsRejectionReasonsAsync(
         string evidenceCase, string? expectedReason)
     {
@@ -58,7 +61,7 @@ public sealed partial class CameraAgentArtifactServiceTests
         var end = descriptor.Timing.ExposureEndedUtc;
         var interval = evidenceCase switch
         {
-            "shifted-end" => new OrbitalUtcInterval(start, end.AddTicks(1)),
+            "shifted-end" or "restore-replay" => new OrbitalUtcInterval(start, end.AddTicks(1)),
             "non-utc-start" => new OrbitalUtcInterval(start.ToOffset(offset), end),
             "non-utc-end" or "legacy-replay" => new OrbitalUtcInterval(start, end.ToOffset(offset)),
             _ => new OrbitalUtcInterval(start, end)
@@ -86,10 +89,16 @@ public sealed partial class CameraAgentArtifactServiceTests
         var reference = new ExposureProductRef(input.Key, slot, ProcessingIdentity.CreateArtifactId(product.OutputIdentitySha256),
             product.OutputIdentitySha256, product.ChecksumSha256, payload.ContentIdentitySha256);
 
-        if (evidenceCase == "uncommitted")
+        var manifestCase = evidenceCase switch
+        {
+            "quarantine-replay" => "foreign-camera",
+            "restore-replay" => "uncommitted",
+            _ => evidenceCase
+        };
+        if (manifestCase == "uncommitted")
             await fixture.ExecuteAsync("UPDATE raw_captures SET state = 'quarantined';").ConfigureAwait(false);
-        else if (evidenceCase is "foreign-descriptor" or "foreign-camera" or "foreign-run" or "unreadable-shutter")
-            await ReplaceSatelliteRawManifestAsync(fixture, raw.Manifest, stream, evidenceCase, token).ConfigureAwait(false);
+        else if (manifestCase is "foreign-descriptor" or "foreign-camera" or "foreign-run" or "unreadable-shutter")
+            await ReplaceSatelliteRawManifestAsync(fixture, raw.Manifest, stream, manifestCase, token).ConfigureAwait(false);
 
         CenteredView? legacy = null;
         if (evidenceCase == "legacy-replay")
@@ -101,9 +110,11 @@ public sealed partial class CameraAgentArtifactServiceTests
             Assert.IsNotNull(legacy);
         }
 
-        var published = await layerProducer.PublishAsync(single.Base.BaseId, CenteredViewLayerScope.Contributor,
+        ValueTask<CenteredView?> PublishAsync() => layerProducer.PublishAsync(single.Base.BaseId, CenteredViewLayerScope.Contributor,
             new(input.Key, slot, ExposureProductAvailability.Available, 1, reference, null),
-            new(OrbitalTrackPresentation.CenteredLayerKind, 400, false), end, cancellationToken: token).ConfigureAwait(false);
+            new(OrbitalTrackPresentation.CenteredLayerKind, 400, false), end, cancellationToken: token);
+
+        var published = await PublishAsync().ConfigureAwait(false);
         Assert.IsNotNull(published);
         if (legacy is not null)
             Assert.AreEqual(legacy.Revision.RevisionId, published.Revision.RevisionId);
@@ -124,6 +135,24 @@ public sealed partial class CameraAgentArtifactServiceTests
             Assert.IsNull(layer.Satellite);
             Assert.AreEqual(expectedReason, layer.Reason);
         }
+
+        if (evidenceCase is not ("quarantine-replay" or "restore-replay" or "ready-quarantine-replay"))
+            return;
+
+        await fixture.ExecuteAsync(evidenceCase == "restore-replay"
+            ? "UPDATE raw_captures SET state = 'committed';"
+            : "UPDATE raw_captures SET state = 'quarantined';").ConfigureAwait(false);
+        if (evidenceCase == "ready-quarantine-replay")
+        {
+            var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => PublishAsync().AsTask()).ConfigureAwait(false);
+            Assert.AreEqual("The evidence order was already committed with different content.", error.Message);
+            return;
+        }
+
+        var replay = await PublishAsync().ConfigureAwait(false);
+        Assert.IsNotNull(replay);
+        Assert.AreEqual(published.Revision.RevisionId, replay.Revision.RevisionId);
+        Assert.AreEqual(expectedReason, Assert.ContainsSingle(replay.Revision.Layers).Reason);
     }
 
     private static async Task ReplaceSatelliteRawManifestAsync(ArtifactFixture fixture, ArtifactManifestV2 manifest,

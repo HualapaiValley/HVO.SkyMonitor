@@ -85,10 +85,9 @@ internal sealed partial class SqliteCenteredViews
             if (existing is
                 {
                     Key.Kind: OrbitalTrackPresentation.CenteredLayerKind,
-                    Readiness: CenteredViewReadiness.Incompatible,
-                    Reason: CenteredViewLayerProducer.SatelliteExposureMismatchReason
+                    Readiness: CenteredViewReadiness.Incompatible
                 } &&
-                CenteredViewLayerProducer.IsSpecificSatelliteShutterRejection(layer.Reason) &&
+                IsSatelliteShutterRejection(existing.Reason) && IsSatelliteShutterRejection(layer.Reason) &&
                 Serialize(existing) == Serialize(layer with { Reason = existing.Reason }))
                 return previous;
             // The feed can observe expired or missing bytes at the original product order.
@@ -138,6 +137,10 @@ internal sealed partial class SqliteCenteredViews
         return PublishLayerCoreAsync(baseId, new(key, source.Revision!.Value, pin, observedUtc,
             CenteredViewReadiness.Incompatible, reason[..Math.Min(reason.Length, 1024)], null), token, availabilityObservation: true);
     }
+
+    private static bool IsSatelliteShutterRejection(string? reason) =>
+        reason == CenteredViewLayerProducer.SatelliteExposureMismatchReason ||
+        CenteredViewLayerProducer.IsSpecificSatelliteShutterRejection(reason);
 
     private static bool IsUnavailableProductInventory(CenteredViewLayer layer) =>
         layer.Readiness == CenteredViewReadiness.Incompatible && layer.Drawable is null &&
