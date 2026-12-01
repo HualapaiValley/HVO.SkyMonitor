@@ -1,13 +1,13 @@
 # CameraAgent custom-script service qualification on Linux ARM64 and x64
 
-This protocol covers fresh-install provisioning, native service-manager acceptance, and
+This protocol covers fresh-install provisioning, sandbox service-manager acceptance, and
 installed wizard verification for #1767 and its parent #1137. Run it once per proposed
-hardware, OS, kernel, and service profile on **physical Linux ARM64 and x64**. Use the
-installed CameraAgent systemd service and its real non-root service account. An ARM64
-profile could use a Raspberry Pi 5 with 64-bit Debian Bookworm or later, subject to the
-same prerequisite checks as x64. Use a dedicated qualification instance with empty
-state, one capture owner, and an approved maintenance window for the fault and restart
-cases. Record one evidence manifest per host profile and exact release.
+hardware, OS, kernel, and deployment profile on **physical Linux ARM64 and x64**. Use
+the approved release topology and CameraAgent's real non-root execution identity. An
+ARM64 profile could use a Raspberry Pi 5 with 64-bit Debian Bookworm or later, subject
+to the same prerequisite checks as x64. Use a dedicated qualification instance with
+empty state, one capture owner, and an approved maintenance window for the fault and
+restart cases. Record one evidence manifest per host profile and exact release.
 [Remaining scope #1767](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1767) ·
 [Parent acceptance #1137](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1137)
 
@@ -46,11 +46,26 @@ and verified release actually installed.
 | Production lifecycle, isolation and resource budgets (AC2–4, AC6) | Phases B–D show launch, isolation, bounded resource faults, exact-run stop, restart and crash recovery, missed-run handling, and capacity alongside active capture. |
 | Post-#1133 compatibility and closure (AC5–6) | Phase E shows installed wizard and authorization behavior, followed by independent review and the merge-queue closure gate. |
 
-The installer contract currently describes a Compose/image lifecycle. Use the
-approved new-release provisioning deliverable for the native systemd profile and
-record its exact install and verification commands. An unavailable profile leaves
-Phase A blocked. CI's `scripts/ci:script-sandbox --provision` is for disposable CI
-runners. [Install contract](../hvo-install-contract.md#cameraagent-state-contract-baseline) ·
+Production deployment topology is an open owner prerequisite. #1137 requires the
+sandbox execution boundary to be designed before any process or container topology
+is selected. Phase A stays blocked until Roy approves the production topology and
+its delegated sandbox execution boundary under #1137 and #1767. The current Silo
+cutover contract specifies one CameraAgent container and one stock Silo container
+on the same Linux host and Docker daemon. The installer contract uses retained
+Compose and image identities for upgrade and rollback.
+[Parent scope #1137](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1137) ·
+[Silo cutover topology](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/docs/planning/cameraagent-silo-cutover.md#L61-L67) ·
+[Install lifecycle contract](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/docs/hvo-install-contract.md#L345-L347)
+
+Use `targetHost.deploymentProfile` to record `native-systemd` when the approved
+release uses a CameraAgent system unit, or `approved-container-topology` when it
+uses the cutover-contract containers with the approved delegated sandbox boundary.
+Record Roy's approval as `targetHost.topologyApprovalRef` using an owner decision,
+issue comment, or PR reference that identifies the approved topology and boundary.
+Record the exact new-release installation and verification commands. A hardware
+pass requires `targetHost.adHocDevContainerOnly: false`. Ad hoc development and
+CI-only Docker runs leave both issues open. CI's `scripts/ci:script-sandbox --provision`
+provisions disposable CI runners.
 [Clean-install epic #1964](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964) ·
 [Lifecycle reset #2176](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2176)
 
@@ -65,33 +80,46 @@ lines. [Adapter runbook](../runbooks/cameraagent-custom-scripts.md#execution-bou
 
 ## Pre-flight and evidence capture
 
-Use `QUAL_UNIT` for the installed system service name, `QUAL_SCOPE` for the exact
-transient script scope being observed, `QUAL_URL` for the instance's authenticated
-operator origin, and `QUAL_FROM_UTC` / `QUAL_TO_UTC` for capture boundaries. Record
-command, execution identity, UTC time, output, and exit status. Save raw logs in a
-restricted evidence directory and prepare the redacted copies described below.
+Use `QUAL_UNIT` for the installed CameraAgent systemd unit when the profile has one,
+`QUAL_SCOPE` for the exact transient script scope, `QUAL_URL` for the instance's
+authenticated operator origin, and `QUAL_FROM_UTC` / `QUAL_TO_UTC` for capture
+boundaries. Set `QUAL_RESULTS` to the absolute test results directory outside the
+installed durable state. Record command, execution identity, UTC time, output,
+and exit status. Save raw logs in a restricted evidence directory and prepare the
+redacted copies described below.
 
 1. Record the physical hardware model, architecture, OS release, kernel, page size,
    systemd version, release asset SHA-256, signature/checksum verification, and fresh
    state-contract verification. Require `uname -s` = `Linux`, an architecture from
-   the table below, a matching native CameraAgent build, and physical host
-   provenance. On bare metal, `systemd-detect-virt` reports `none` with a nonzero
-   status. Capture `stat -fc %T /sys/fs/cgroup` (`cgroup2fs`), the cgroup2 mount's
-   `nsdelegate` option, and availability and delegation of `cpu`, `memory` and
-   `pids` on the scope's real ancestry. Verify `nsdelegate` in the service process's
-   mount view as well.
-2. Inspect the installed unit and its approved drop-ins privately with
-   `systemctl cat "$QUAL_UNIT"`. Record the effective settings and verified file
-   ownership/modes. Require an explicit non-root service user, matching nonzero real
-   and effective UIDs in `/proc/<MainPID>/status`, and `Delegate=yes` for the intended
-   service profile. The service user must lack write access to the effective unit,
-   drop-ins, and their enclosing directories. Capture the service and service user's
-   manager `ControlGroup` paths. From the service user's context, verify a working
-   user bus with `XDG_RUNTIME_DIR=/run/user/<UID>` and
-   `systemctl --user show-environment >/dev/null`. The adapter uses
-   `systemd-run --user --scope`. That scope can live under `user@<UID>.service` apart
-   from the CameraAgent service's cgroup. Verify delegation and actual scope
-   membership there. Record the effective shutdown/kill settings on both units.
+   the table below, a matching native CameraAgent build, a 4,096, 16,384 or
+   65,536-byte page size, and physical host provenance. Run `systemd-detect-virt` on
+   the Linux host running CameraAgent or its Docker daemon and save the output in
+   `targetHost.virtualization`. Bare metal reports `none` with a nonzero exit
+   status. Capture `stat -fc %T /sys/fs/cgroup` (`cgroup2fs`) and the cgroup2 mount's
+   `nsdelegate` option. Verify `nsdelegate` in the actual launcher's mount view.
+2. For `native-systemd`, record `targetHost.systemdUnit` and inspect the unit and
+   approved drop-ins privately with `systemctl cat "$QUAL_UNIT"`. For
+   `approved-container-topology`, record the Compose project and service, image
+   identities, and effective launcher configuration from the approved deployment.
+   When no CameraAgent systemd unit exists, omit `systemdUnit` or set it to `null`.
+   In both profiles, capture effective settings, shutdown and restart behavior,
+   and verified file ownership/modes. Require an explicit non-root service user
+   with matching nonzero real and effective UIDs in `/proc/<MainPID>/status`.
+   Verify that the service user cannot modify effective deployment files or their
+   enclosing directories.
+
+   From the service user's actual execution context, verify a working user bus
+   with `XDG_RUNTIME_DIR=/run/user/<UID>` and
+   `systemctl --user show-environment >/dev/null`. The adapter's
+   `systemd-run --user --scope` creates the transient scope under the service
+   account's `user@<UID>.service`. Record the CameraAgent and user-manager cgroup
+   paths and the user manager's effective delegation and shutdown settings.
+   Verify scope membership and delegation of `cpu`, `memory` and `pids` along the
+   scope's actual ancestry. Use this evidence for `targetHost.userManagerDelegated`
+   and `targetHost.delegatedCgroupPath`. `CheckPrerequisites` checks the mount in
+   the running process, and `HasVerifiedBudget` checks the scope's actual
+   membership and kernel budgets.
+   [Launcher and budget verification](../../src/HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/LinuxCustomScriptSandbox.cs)
 3. Capture versions, trusted package or signed-release provenance, ownership and
    SHA-256 for the four fixed executable paths in the command block. Verify
    `bwrap --help` lists `--disable-userns` and `--assert-userns-disabled`. Require
@@ -103,7 +131,8 @@ restricted evidence directory and prepare the redacted copies described below.
    specimens. The Integration fixtures need `/usr/bin/gcc`, which the preflight
    helper also checks on PATH. The adapter's runtime executable prerequisites are
    the four paths below.
-4. Collect `/health` for CameraAgent readiness. For **sandbox** readiness also use
+4. Collect CameraAgent readiness from the operator origin using
+   `curl -fsS "${QUAL_URL%/}/health"`. For **sandbox** readiness also use
    the authenticated `GET /api/v1/operations/automations`. Inspect
    `registry` for the `CustomScript` descriptor, `available=true`, and a matching
    `scriptInvocations` target. Alternatively, select the registration on
@@ -116,6 +145,8 @@ restricted evidence directory and prepare the redacted copies described below.
    [Probe and launch](../../src/HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/LinuxCustomScriptSandbox.cs) ·
    [Adapter](../../src/HVO.SkyMonitor.CameraAgent.Common/Automation/Scripts/CustomScriptTaskAdapter.cs)
 
+Run the host inventory on the physical Linux host.
+
 ```bash
 uname -srm
 cat /etc/os-release
@@ -125,16 +156,36 @@ systemd-detect-virt
 stat -fc %T /sys/fs/cgroup
 findmnt -n -t cgroup2 -o TARGET,FS-OPTIONS --target /sys/fs/cgroup
 cat /sys/fs/cgroup/cgroup.controllers
-systemctl show "$QUAL_UNIT" -p User -p MainPID -p ControlGroup -p Delegate \
+```
+
+For `native-systemd`, capture the CameraAgent unit and obtain its main PID.
+Use the approved lifecycle to identify the CameraAgent main PID for
+`approved-container-topology`.
+
+```bash
+systemctl show "$QUAL_UNIT" -p User -p MainPID -p ControlGroup \
   -p KillMode -p KillSignal -p Restart -p TimeoutStopUSec -p NRestarts \
   -p ActiveState -p SubState -p FragmentPath -p DropInPaths
 qual_pid=$(systemctl show "$QUAL_UNIT" -p MainPID --value)
+```
+
+Inspect that process from the corresponding PID namespace. Capture the
+`user@<UID>.service` properties on the systemd manager that owns it.
+
+```bash
 awk '/^Uid:/' "/proc/$qual_pid/status"
 awk '$5 == "/sys/fs/cgroup"' "/proc/$qual_pid/mountinfo"
 cat "/proc/$qual_pid/cgroup"
+qual_uid=$(awk '/^Uid:/ { print $2 }' "/proc/$qual_pid/status")
+systemctl show "user@$qual_uid.service" -p ControlGroup -p Delegate \
+  -p KillMode -p KillSignal -p TimeoutStopUSec
+```
+
+Run the executable checks in the launcher's execution environment.
+
+```bash
 sha256sum /usr/bin/bwrap /usr/bin/busybox /usr/bin/prlimit /usr/bin/systemd-run
 readelf -h -lW /usr/bin/busybox
-curl -fsS "${QUAL_URL%/}/health"
 ```
 
 Use the qualifying release's protected startup configuration for the positive
@@ -182,7 +233,7 @@ dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Te
 
 ## Qualification matrix
 
-Start with the normal release unit and release binaries. Run the marked fault
+Start with the approved deployment and release binaries. Run the marked fault
 variants on the dedicated instance with reversible, approved fixtures. Restore
 and reverify the clean release settings before the next phase. Use registered
 content with inert markers, typed arguments and explicit time/byte limits. The
@@ -200,7 +251,7 @@ observations.
 
 | Manifest case | Procedure and required result |
 | --- | --- |
-| `freshInstall` | Run the approved installer from verified new-release assets onto empty state. Retain the installer verification output, state contract, package/binary identities, protected unit/drop-in permissions and non-root delegated-context snapshots. Record the sandbox scope's user manager as well as the system service. |
+| `freshInstall` | Run the approved installer from verified new-release assets onto empty state. Retain the installer verification output, state contract, package/binary identities, protected deployment-file permissions and non-root delegated-context snapshots. Record the approved service identity and the sandbox scope's user manager. |
 | `missingPrerequisite` | Start an otherwise equivalent controlled install with `/usr/bin/bwrap` absent. Use an isolated fixture variant so the signed normal installation remains intact. Require `script.sandbox-tools-required`, no selectable invocation, and no payload launch or unbudgeted fallback. Saving a periodic script definition must return `automation.unregisteredCombination` while the descriptor is unavailable. Verify normal availability after restoring the valid variant. |
 | `foreignElfRefusal` | In a separate fault variant at the BusyBox path use a known static ELF specimen of the other machine. Capture its header and digest. Require `script.sandbox-static-shell-required` before launch, with no selectable script or scope. |
 | `dynamicElfRefusal` | Repeat with a known same-architecture dynamic executable. Record its `INTERP` or `DYNAMIC` segment. Require the same fixed refusal before launch. |
@@ -224,7 +275,7 @@ prerequisite set with a failed end-to-end probe produces `script.sandbox-probe-f
 | --- | --- |
 | `privateNamespaces` | Run a time-bounded script with a child waiting in its exact scope. Compare `readlink /proc/<pid>/ns/<kind>` for the host service and sandbox shell. Require distinct user, mount, PID, IPC, network, UTS and cgroup namespace IDs. Verify the namespace has no host interfaces or sockets available to the script. Retain selected namespace observations and the service run identity. |
 | `clearedEnvironment` | Supply a nonsecret environment marker to the test service and verify its presence there. Within the script require its absence and the absence of `XDG_RUNTIME_DIR`. Verify the launcher-provided values `PATH=/bin`, `HOME=/work`, `TMPDIR=/work` and `LC_ALL=C`, and stdin at `/dev/null`. The shell can create its own variables. |
-| `closedDescriptors` | Use a qualification-only startup wrapper for the same service executable and UID to open harmless file and directory descriptors above 64 before `exec` (for example Bash redirections `80<"$QUAL_SENTINEL_FILE"` and `81<"$QUAL_SENTINEL_DIR"`). First prove both descriptors are present and non-CLOEXEC in the service's `fd` / `fdinfo`. Use the descriptor regression's assertions in a registered script to verify both are closed and unusable. Verify fixture file hashes and the parent's descriptors stay intact. Restore the normal unit afterwards. |
+| `closedDescriptors` | Use a qualification-only startup wrapper for the same service executable and UID to open harmless file and directory descriptors above 64 before `exec` (for example Bash redirections `80<"$QUAL_SENTINEL_FILE"` and `81<"$QUAL_SENTINEL_DIR"`). First prove both descriptors are present and non-CLOEXEC in the service's `fd` / `fdinfo`. Use the descriptor regression's assertions in a registered script to verify both are closed and unusable. Verify fixture file hashes and the parent's descriptors stay intact. Restore the normal service configuration afterwards. |
 | `readOnlyFilesystem` | Inspect the shell's mount view. Require read-only root, private read-only proc, read-only BusyBox binds at `/bin/sh` and `/bin/sleep`, and writable `/work` with `/tmp` pointing to it. Make an inert test write in `/work` and check that an attempted new file on the root is refused. The registered script body is a literal shell argument. Verify host state, device/SDK and secret paths are absent. |
 | `nativeSeccomp` | In a registered invocation use the bounded native denial fixture from `NativePayloadCannotBypassResourceOrNamespacePolicies` on the shipped policy. Require `EPERM` for the tested native denials and a successful control marker. Verify `Seccomp: 2` while the shell is active. The filter returns `ENOSYS` for `clone3` to allow fallback to filtered `clone`. |
 | `foreignAbiSigsys` | On the same physical host and service UID, retain the deliberately wrong-filter control from `ForeignRegistrationAndSyscallAbiCannotRunTheSameScript`. This separate fixture feeds the other architecture's filter to Bubblewrap with a valid native shell. Require exit `159` (128 + SIGSYS 31) and zero stdout before any shell marker. Normal CameraAgent launches use the native audit-architecture filter. |
@@ -304,13 +355,16 @@ times, outcome, and available exit/output counts before and after restart.
 For orderly cancellation, require the drained result on writable storage. The
 five-second cancellation-independent result save is a fixed cooperative grace
 period after drain. It is distinct from the wall timeout and SQLite busy timeout.
+For `approved-container-topology`, use the approved lifecycle operations for
+orderly restart, abrupt termination of the exact CameraAgent main process, and
+stop/start. Capture the effective operation and observations in each case.
 
 | Manifest case | Procedure and required result |
 | --- | --- |
 | `durableRunNow` | Use an enabled periodic script. Confirm Run now in the wizard, or send the authenticated `script-run-now` command with `expectedVersion` and a fresh `Idempotency-Key`. Replay the same request with the same key and verify one attempt/receipt, one execution and an unchanged periodic schedule. While that run-now is pending, a fresh key must be refused with `automation.run-now-pending`. |
 | `exactRunStop` | Start a separate long-lived run and observe its child and durable Running row. Use **Stop this run**, or post `runKey` and `expectedDefinitionVersion` to its `script-stop` command. Require the matching attempt to settle as `Interrupted` / `script.cancelled` once drained, with actual exit and counts. Repeating the old stop must leave a different attempt and the schedule intact. Retain the request audit and test a stale revision, which must leave the live attempt untouched. |
-| `orderlyRestart` | During a confirmed active script with a child, run `systemctl restart "$QUAL_UNIT"` with the existing operator authority for this qualification instance. Record old and new main PIDs, elapsed time until readiness, and exact script tree drain. On writable storage the original run retains its drained `Interrupted` entry and actual exit/count/completion evidence. Recheck after the next poll for duplicate attempts or orphaned descendants. |
-| `crashRecovery` | Start a new active run, capture its scope, then simulate abrupt main-process death on the same dedicated instance using `systemctl kill --signal=SIGKILL --kill-who=main "$QUAL_UNIT"` (`--kill-whom=main` on systems using that spelling). Let the approved restart policy recover it, or start the same unit in the maintenance window if the policy requires operator start. Require zero surviving script descendants, a single reconciled `Interrupted` result for the claimed run, and no automatic replay. Record the reconciliation timestamp/detail and any unavailable exit metadata. |
+| `orderlyRestart` | During a confirmed active script with a child, use the approved restart operation with the existing operator authority for this qualification instance. For `native-systemd`, run `systemctl restart "$QUAL_UNIT"`. Record old and new main PIDs, elapsed time until readiness, and exact script tree drain. On writable storage the original run retains its drained `Interrupted` entry and actual exit/count/completion evidence. Recheck after the next poll for duplicate attempts or orphaned descendants. |
+| `crashRecovery` | Start a new active run, capture its scope, then simulate abrupt main-process death on the same dedicated instance. For `native-systemd`, use `systemctl kill --signal=SIGKILL --kill-who=main "$QUAL_UNIT"` (`--kill-whom=main` on systems using that spelling). Let the approved restart policy recover it, or start the same service in the maintenance window if the policy requires operator start. Require zero surviving script descendants, a single reconciled `Interrupted` result for the claimed run, and no automatic replay. Record the reconciliation timestamp/detail and any unavailable exit metadata. |
 | `missedRuns` | Stop this qualification service over five due boundaries of a 60 s periodic test definition and resume before the next boundary, allowing for the actual poll interval. Record the schedule cursor and clock observations. Require one newest due execution and one `Missed` row accounting for the four earlier occurrences, with zero catch-up executions after another restart. Use only scheduled triggers in this case. |
 | `captureSoak` | Measure a baseline and then repeated script admissions/timeouts under the same active capture profile. Make at least two script definitions due together with an eligible reserved refresh. Require peak concurrent script executions of one, queued work waiting without an extra claim, and refresh and capture progress with no unbounded backlog or health regression. Record baseline and soak duration, camera workload, captures completed, missed/dropped frames, capture latency, queue depth, refresh completions, CPU and working set. Set duration, sampling and acceptable capture/queue envelopes before running, using the site workload and existing capture objectives. |
 
@@ -372,10 +426,10 @@ authority or evidence, record `blocked` or `not-run` at the case level. Record
 
 | Artifact role | Required content for a hardware pass |
 | --- | --- |
-| `install-verification` | Approved installer invocation/result, signed release provenance, asset SHA-256, fresh state and state contract. |
+| `install-verification` | Topology approval reference, approved installer invocation/result, signed release provenance, asset SHA-256, fresh state and state contract. |
 | `host-preflight` | Hardware and OS inventory, architecture, kernel/cgroup and static ELF checks, executable versions/digests, sandbox readiness and native/foreign targets. |
-| `systemd-snapshot` | Effective service and drop-in settings, ownership/modes, service and user-manager identities, exact active scope properties and before/after service states. |
-| `journal-excerpt` | UTC slices for the exact service and script scopes around launch, refusal, resource faults, stop and restart. Collect with `journalctl --utc --no-pager --since "$QUAL_FROM_UTC" --until "$QUAL_TO_UTC" -u "$QUAL_UNIT"` and `journalctl --user --user-unit "$QUAL_SCOPE" --utc --no-pager --since "$QUAL_FROM_UTC" --until "$QUAL_TO_UTC"` in the service user's context. |
+| `systemd-snapshot` | Effective deployment settings and ownership/modes, service identity, the user manager's cgroup and delegation, exact active scope properties and before/after service states. |
+| `journal-excerpt` | UTC slices for the exact service and script scopes around launch, refusal, resource faults, stop and restart. Use the approved deployment's service log source. For `native-systemd`, use `journalctl --utc --no-pager --since "$QUAL_FROM_UTC" --until "$QUAL_TO_UTC" -u "$QUAL_UNIT"`. Collect scope evidence with `journalctl --user --user-unit "$QUAL_SCOPE" --utc --no-pager --since "$QUAL_FROM_UTC" --until "$QUAL_TO_UTC"` in the service user's context. |
 | `integration-trx`, `integration-log` | Focused native test inventory/identity, exit status, results by case and service-UID prerequisite log. |
 | `kernel-observation` | Namespace and descriptor observations, scope membership/limits, resource event deltas and process-tree drain with timestamps. |
 | `durable-run-history` | Sanitized definition, occurrence, run and stop evidence, including duplicate, restart and missed-run outcomes. |
@@ -394,9 +448,10 @@ manifest and artifacts and verify it with `sha256sum -c SHA256SUMS` from the
 bundle root. Keep raw evidence access-restricted.
 
 Set `QUAL_SCHEMA` and `QUAL_MANIFEST` to the schema and manifest file paths. Run
-the following with Python 3 and `jsonschema`. It validates the manifest, UTC
-timestamps, artifact references and retained bytes. The synthetic example
-includes an illustrative artifact path and exercises schema validation only.
+the following with Python 3.9 or later and `jsonschema`. It validates the schema,
+UTC timestamps, passed-phase targets and budgets, and artifact references.
+File and digest checks apply to target-hardware evidence. The synthetic example
+uses an illustrative artifact path.
 [Draft 2020-12 schema](arm64-custom-script-service-qualification-evidence.schema.json) ·
 [Synthetic example](examples/arm64-custom-script-service-qualification-evidence.example.json)
 
@@ -410,22 +465,62 @@ import sys
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-schema_path, manifest_path = map(Path, sys.argv[1:])
-schema = json.loads(schema_path.read_text(encoding="utf-8"))
-manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-formats = FormatChecker()
+def reject_constant(value):
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+def read_json(path):
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=reject_constant,
+        object_pairs_hook=unique_object,
+    )
 
 def utc(value):
-    return datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
+    seconds, _, fraction = value.removesuffix("Z").partition(".")
+    # Parse whole seconds for Python 3.9 and keep all nine digits for ordering.
+    return datetime.fromisoformat(seconds + "+00:00"), int(fraction.ljust(9, "0"))
+
+schema_path, manifest_path = map(Path, sys.argv[1:])
+schema = read_json(schema_path)
+manifest = read_json(manifest_path)
+formats = FormatChecker()
 
 @formats.checks("date-time", raises=ValueError)
 def valid_utc(value):
-    return isinstance(value, str) and value.endswith("Z") and utc(value) is not None
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return False
+    utc(value)
+    return True
 
 Draft202012Validator.check_schema(schema)
 Draft202012Validator(schema, format_checker=formats).validate(manifest)
 if utc(manifest["completedAtUtc"]) < utc(manifest["startedAtUtc"]):
     sys.exit("Completion precedes start.")
+
+phase_c = manifest["phases"]["phaseC"]
+if phase_c["status"] == "passed":
+    limits = phase_c["measurements"]
+    if 2 * limits["cpuQuotaMicros"] > limits["cpuPeriodMicros"]:
+        sys.exit("CPU quota exceeds half the period.")
+    if limits["runtimeMaxSeconds"] != limits["timeoutSeconds"] + 10:
+        sys.exit("Scope runtime ceiling must equal the script timeout plus 10 seconds.")
+    page_size = manifest["targetHost"]["pageSizeBytes"]
+    configured_scratch = limits["scratchConfiguredBytes"]
+    if limits["scratchEffectiveBytes"] != configured_scratch - configured_scratch % page_size:
+        sys.exit("Effective scratch must equal the configured bytes rounded down to a host page.")
+    threshold = limits["outputThresholdBytes"]
+    stdout_bytes = limits["stdoutBytes"]
+    stderr_bytes = limits["stderrBytes"]
+    if max(stdout_bytes, stderr_bytes) >= threshold or stdout_bytes + stderr_bytes <= threshold:
+        sys.exit("Combined output must exceed the threshold with each stream below it.")
 
 listed_paths = set()
 bundle = manifest_path.parent.resolve()
@@ -452,20 +547,20 @@ print("Evidence manifest validation passed.")
 PY
 ```
 
-Compare service identity and release provenance to the original install record.
-Check both target hashes against the architecture table and the arithmetic
-against the captures. Require `quota <= period / 2`,
-`RuntimeMaxSec = TimeoutSeconds + 10`, page-rounded scratch bytes, and combined
-stdout/stderr exceeding the registered threshold with zero bytes retained.
+Verify that `topologyApprovalRef` identifies Roy's approval for the recorded
+topology and execution boundary. Compare service identity and release provenance
+to the original install record. Verify the readiness targets and resource
+measurements against the captured artifacts.
 
-Use `verdict: "pass"` for one target-hardware profile after every Phase A–D case
-passes with complete evidence and Phase E is recorded as `passed` or
-`pending-1133`. The latter status applies when the installed candidate awaits
-the completed wizard changes. Phase E `passed` records installed AC5 evidence.
+Use `verdict: "pass"` for one approved target-hardware profile with
+`virtualization: "none"` after every Phase A–D case passes with complete evidence
+and Phase E is recorded as `passed` or `pending-1133`. The latter status applies
+when the installed candidate awaits the completed wizard changes. Phase E
+`passed` records installed AC5 evidence.
 Closure requires both physical architectures, approved provisioning on the
 new-release lifecycle, Phase E passed on each qualifying release profile, and
 the protected x64 Integration receipt plus any selected candidate qualification.
-Missing evidence, a Docker-only result, a skipped required test, or
+Missing evidence, an ad hoc or CI-only Docker result, a skipped required test, or
 `pending-1133` leaves #1767 and #1137 **OPEN**.
 
 For eventual closure, give Kepler the mapping from every #1137 acceptance

@@ -54,13 +54,20 @@
           "executionMode": { "const": "target-hardware" },
           "releaseAssetSha256": { "$ref": "#/$defs/sha256" },
           "targetHost": {
+            "required": ["deploymentProfile", "topologyApprovalRef"],
             "properties": {
-              "containerized": { "const": false },
+              "virtualization": { "const": "none" },
+              "adHocDevContainerOnly": { "const": false },
               "serviceUser": { "not": { "const": "root" } },
               "serviceUid": { "minimum": 1 },
-              "delegateEnabled": { "const": true },
+              "userManagerDelegated": { "const": true },
               "nsdelegate": { "const": true },
               "delegatedCgroupPath": { "type": "string" }
+            },
+            "if": { "properties": { "deploymentProfile": { "const": "native-systemd" } } },
+            "then": {
+              "required": ["systemdUnit"],
+              "properties": { "systemdUnit": { "type": "string" } }
             }
           },
           "prerequisites": {
@@ -114,6 +121,44 @@
     {
       "if": {
         "properties": {
+          "phases": { "properties": { "phaseA": { "properties": { "status": { "const": "passed" } } } } }
+        }
+      },
+      "then": {
+        "if": { "properties": { "targetHost": { "properties": { "architecture": { "const": "arm64" } } } } },
+        "then": {
+          "properties": {
+            "phases": {
+              "properties": {
+                "phaseA": {
+                  "properties": {
+                    "nativeTarget": { "const": "qual-readiness.EE9DAB526FECB68C51B895F31786135D4CA69E37E1F1ABC3A20B3B3C69E6FB8D" },
+                    "foreignTarget": { "const": "qual-readiness.2354104F5E1BB3407A9A4B8F56E5FC94539388DE1057AC3960EE4FC7C5290A0D" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "phases": {
+              "properties": {
+                "phaseA": {
+                  "properties": {
+                    "nativeTarget": { "const": "qual-readiness.2354104F5E1BB3407A9A4B8F56E5FC94539388DE1057AC3960EE4FC7C5290A0D" },
+                    "foreignTarget": { "const": "qual-readiness.EE9DAB526FECB68C51B895F31786135D4CA69E37E1F1ABC3A20B3B3C69E6FB8D" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
           "phases": { "properties": { "phaseE": { "properties": { "status": { "const": "passed" } } } } }
         }
       },
@@ -134,7 +179,6 @@
     },
     "count": { "type": "integer", "minimum": 0 },
     "nullableCount": { "type": ["integer", "null"], "minimum": 0 },
-    "positiveInteger": { "type": "integer", "minimum": 1 },
     "artifactPath": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*(?![\\s\\S])"
@@ -144,8 +188,8 @@
       "additionalProperties": false,
       "required": [
         "architecture", "policyId", "hardwareModel", "kernelVersion", "osRelease", "systemdVersion",
-        "pageSizeBytes", "cgroupVersion", "containerized", "serviceUser", "serviceUid",
-        "systemdUnit", "delegateEnabled", "nsdelegate", "delegatedCgroupPath"
+        "pageSizeBytes", "cgroupVersion", "virtualization", "adHocDevContainerOnly", "serviceUser",
+        "serviceUid", "userManagerDelegated", "nsdelegate", "delegatedCgroupPath"
       ],
       "properties": {
         "architecture": { "enum": ["arm64", "x64"] },
@@ -154,13 +198,28 @@
         "kernelVersion": { "$ref": "#/$defs/nonemptyText" },
         "osRelease": { "$ref": "#/$defs/nonemptyText" },
         "systemdVersion": { "$ref": "#/$defs/nonemptyText" },
-        "pageSizeBytes": { "$ref": "#/$defs/positiveInteger" },
+        "pageSizeBytes": { "enum": [4096, 16384, 65536] },
         "cgroupVersion": { "const": 2 },
-        "containerized": { "type": "boolean" },
+        "virtualization": {
+          "description": "Output of systemd-detect-virt on the target host.",
+          "$ref": "#/$defs/nonemptyText"
+        },
+        "deploymentProfile": { "enum": ["native-systemd", "approved-container-topology"] },
+        "topologyApprovalRef": {
+          "description": "Reference to the owner's recorded approval of the topology and sandbox execution boundary under #1137 and #1767.",
+          "$ref": "#/$defs/nonemptyText"
+        },
+        "adHocDevContainerOnly": {
+          "description": "Whether execution evidence comes solely from an ad hoc development or CI container.",
+          "type": "boolean"
+        },
         "serviceUser": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*(?![\\s\\S])" },
         "serviceUid": { "$ref": "#/$defs/count" },
-        "systemdUnit": { "type": "string", "pattern": "^[A-Za-z0-9_.@-]+\\.service(?![\\s\\S])" },
-        "delegateEnabled": { "type": "boolean" },
+        "systemdUnit": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_.@-]+\\.service(?![\\s\\S])" },
+        "userManagerDelegated": {
+          "description": "Whether the service account's systemd user manager has the cpu, memory and pids controllers delegated for the transient scope.",
+          "type": "boolean"
+        },
         "nsdelegate": { "type": "boolean" },
         "delegatedCgroupPath": {
           "description": "Observed cgroup path for the service account's delegated user manager.",
