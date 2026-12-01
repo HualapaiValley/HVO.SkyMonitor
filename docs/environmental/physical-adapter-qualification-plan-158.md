@@ -168,9 +168,9 @@ Use `OnlineWeather` (`OnlineWeatherSource`, `WeatherProviderClient`) only with
 live station. Confirm station/source, terms, attribution, schema, sample
 cadence and update age before enabling. `Nws` uses the pinned latest-station
 observation resource and descriptive User-Agent. `Hvo` requires the operator's
-anonymous HTTPS station confirmation (`HvoStationConfirmed`). The current
-source validates minimum period, stale and validity windows in seconds as
-`300/5400/7200` for `Nws` and `60/300/900` for `Hvo`. These are adapter bounds.
+anonymous HTTPS station confirmation (`HvoStationConfirmed`).
+`OnlineWeatherSource` validates a minimum period and exact stale and validity
+windows in seconds, with `300/5400/7200` for `Nws` and `60/300/900` for `Hvo`.
 Use provider terms and documented limits for the live exercise. NWS does not
 specify a fixed public rate limit. Retain the evidence for the request budget
 that applies to the run.
@@ -421,35 +421,82 @@ uncertainty and boundary checks), and retry spacing. Record cache checks for
 names in `acquisitionModesTested` and report disabled behavior in Phase B.
 Populate a SHA-256 of each exact redacted artifact in the common `artifacts`
 list or its profile or phase `artifact`. Hash the bytes after sanitizing.
-From the bundle root, use a Draft 2020-12 validator with format checking and
-recompute file digests. The command below uses Python 3.11+ and `jsonschema`.
-Set `SCHEMA` to the path to the schema.
+From the bundle root, run the command below with Python 3.11+ and `jsonschema`.
+Set `SCHEMA` to the path to the schema and keep the bundle root off `PYTHONPATH`.
+Safe-path mode keeps the bundle root out of Python's default import path. The
+command checks strict JSON, validates UTC timestamps with up to nine fractional
+digits, and recomputes file digests.
 
 ```sh
-python3 - "$SCHEMA" <<'PY'
+python3 -P - "$SCHEMA" <<'PY'
 import hashlib
 import json
+import math
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+def reject_constant(token):
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+def finite_float(token):
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {token}")
+    return number
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+def load_json(path):
+    try:
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=reject_constant,
+            parse_float=finite_float,
+            object_pairs_hook=unique_object,
+        )
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"{path}: {error}") from None
+
+def parse_utc_timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("Expected a UTC timestamp string")
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z",
+        value,
+    )
+    if match is None:
+        raise ValueError("Expected a UTC timestamp with up to nine fractional digits")
+    seconds, fraction = match.groups()
+    # Preserve all fractional digits for ordering runs within the same second.
+    return datetime.fromisoformat(seconds + "+00:00"), (fraction or "").ljust(9, "0")
+
 formats = FormatChecker()
 
 @formats.checks("date-time", raises=ValueError)
 def utc_timestamp(value):
-    return (
-        isinstance(value, str)
-        and value.endswith("Z")
-        and datetime.fromisoformat(value).tzinfo is not None
-    )
+    parse_utc_timestamp(value)
+    return True
 
-schema = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+if formats.conforms("2026-02-30T00:00:00Z", "date-time"):
+    raise SystemExit("The date-time format checker accepted an impossible date")
+
+schema = load_json(Path(sys.argv[1]))
+manifest = load_json(Path("manifest.json"))
 Draft202012Validator.check_schema(schema)
 Draft202012Validator(schema, format_checker=formats).validate(manifest)
-if datetime.fromisoformat(manifest["completedAtUtc"]) < datetime.fromisoformat(manifest["startedAtUtc"]):
+started_at = parse_utc_timestamp(manifest["startedAtUtc"])
+completed_at = parse_utc_timestamp(manifest["completedAtUtc"])
+if completed_at < started_at:
     raise SystemExit("Run end precedes start")
 root = Path.cwd().resolve()
 reports = (*manifest["adapterProfiles"].values(), *manifest["phases"].values())
