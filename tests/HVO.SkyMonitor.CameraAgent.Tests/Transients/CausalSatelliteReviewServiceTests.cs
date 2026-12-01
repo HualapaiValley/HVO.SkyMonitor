@@ -5,6 +5,7 @@ using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Tests.Transients;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
@@ -136,6 +137,118 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
         }
 
         [TestMethod]
+        public async Task SnapshotSelectionRequiresOneUnambiguousSourceAndAnExactFit()
+        {
+            using var scenario = new CausalReviewScenario();
+            var id = await scenario.SaveAsync(scenario.Assessment).ConfigureAwait(false);
+            var hash = new string('A', 64);
+            foreach (var selection in new CausalReviewReassessment[]
+            {
+                new(null, null, hash), new(hash, null, hash), new(null, hash, hash), new(hash, hash, hash, hash),
+                new(null, null, hash, "missing"), new(null, null, "missing", hash)
+            })
+            {
+                var failure = await Assert.ThrowsExactlyAsync<CausalReviewException>(() => scenario.Service
+                    .ReassessAsync(scenario.Candidate.CandidateId, id, selection, default).AsTask()).ConfigureAwait(false);
+                Assert.AreEqual(CausalReviewFailure.Invalid, failure.Failure);
+            }
+            using var cancelled = new CancellationTokenSource();
+            await cancelled.CancelAsync().ConfigureAwait(false);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => scenario.Service.ReassessAsync(scenario.Candidate.CandidateId,
+                id, new(null, null, hash, hash), cancelled.Token).AsTask()).ConfigureAwait(false);
+            scenario.Reassessment.VerifyNoOtherCalls();
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task RetrospectivePacketRestoresExactInputsWhenTheOriginalSnapshotWasUnavailable(bool withheldPlan)
+        {
+            using var scenario = new CausalReviewScenario();
+            var f = new CaptureSatelliteFixture();
+            var original = f.Input.Plan;
+            var cutoff = original.Availability.OriginalCutoffUtc;
+            var late = cutoff.AddHours(2);
+            var snapshot = OrbitalSnapshot.Create(f.Snapshot.Records, [f.Snapshot.Manifest.Sources.Single() with { RetrievedUtc = late }],
+                f.Snapshot.Manifest.Coverage);
+            var options = new CaptureSatelliteTracksOptions
+            {
+                CatalogNumbers = original.Objects.Select(o => o.CatalogNumber).ToArray(),
+                Bounds = original.Bounds
+            };
+            var missing = new CaptureOrbitalPredictionInput(f.Descriptor, original.Observer, original.Geometry, original.Timing, original.Model,
+                original.Bounds, original.Availability, OrbitalSnapshotReadResult.Unavailable(OrbitalSnapshotUnavailableReason.NotConfigured),
+                new(original.SelectionPolicy.Sources), original.Objects);
+            var carrier = f.Evidence with
+            {
+                Plan = withheldPlan ? (ReadOnlyMemory<byte>?)null : missing.SerializePlan(),
+                SnapshotManifest = null,
+                SnapshotRecords = null,
+                UnavailableReason = withheldPlan ? nameof(CaptureSatelliteReason.SnapshotNotOriginallyAvailable) : null,
+                RequestOptions = JsonSerializer.SerializeToElement(options)
+            };
+            var assessment = scenario.Assessment with { Capture = CausalSatelliteCaptureV1.FromDescriptor(f.Descriptor) };
+            var selected = RetrospectiveSatellitePacketProducer.BuildInput(carrier, withheldPlan ? null : missing.Plan, snapshot,
+                assessment, new string('B', 64), cutoff, late);
+            var restored = CaptureSatelliteProducts.Restore(selected, OrbitalSnapshotReadResult.Available(snapshot));
+            Assert.AreEqual(original.DescriptorSha256, restored.Plan.DescriptorSha256);
+            Assert.AreEqual(original.Model, restored.Plan.Model);
+            Assert.AreEqual(original.Timing.Exposure, restored.Plan.Timing.Exposure);
+            Assert.AreEqual(original.SelectionPolicy.IdentitySha256, restored.Plan.SelectionPolicy.IdentitySha256);
+            Assert.AreEqual(new CaptureOrbitalAvailabilityV1(CaptureOrbitalAssessmentMode.RetrospectiveReassessment,
+                cutoff, late, original.Availability.TimeDataAvailableUtc), restored.Plan.Availability);
+            Assert.AreEqual(snapshot.Manifest.ManifestSha256, restored.Plan.SnapshotManifest!.ManifestSha256);
+            Assert.IsNotNull(Assert.ContainsSingle(restored.Plan.Selections).SelectedRecord);
+            Assert.IsNull(CaptureSatelliteProducts.ReadSnapshotManifest(carrier));
+
+            var originalBytes = CaptureSatelliteProducts.SerializeInput(carrier);
+            var selectedBytes = CaptureSatelliteProducts.SerializeInput(selected);
+            var exact = OrbitalSnapshotReadResult.Available(snapshot);
+            var result = await CaptureSatelliteProducts.PredictAsync(selected, f.Raw, "retrospective", default, exactSnapshot: exact).ConfigureAwait(false);
+            Assert.IsNotNull(result);
+            var laterPacket = CausalSatellitePredictionEvidence.Read(selectedBytes, result.Payload, exact);
+            var originalPacket = CausalSatellitePredictionEvidence.Read(originalBytes, null, null);
+            Assert.AreEqual(CausalSatelliteReason.MissingSnapshot, originalPacket.Reason);
+            Assert.AreNotEqual(originalPacket.Pin.EvidenceSha256, laterPacket.Pin.EvidenceSha256);
+            Assert.AreEqual(restored.Plan.Availability, laterPacket.Pin.Availability);
+            Assert.AreEqual(snapshot.Manifest.ManifestSha256, laterPacket.Pin.SnapshotId);
+            Assert.IsNotEmpty(laterPacket.Product!.Tracks);
+            var retry = RetrospectiveSatellitePacketProducer.BuildInput(carrier, withheldPlan ? null : missing.Plan, snapshot,
+                assessment, new string('B', 64), cutoff, late.AddDays(1));
+            CollectionAssert.AreEqual(selectedBytes, CaptureSatelliteProducts.SerializeInput(retry));
+        }
+
+        [TestMethod]
+        [DataRow("stale")]
+        [DataRow("missing-object")]
+        [DataRow("future")]
+        [DataRow("wrong-shutter")]
+        [DataRow("withheld-geometry")]
+        public void RetrospectivePacketRejectsUnverifiedShutterPopulationAndAvailability(string failure)
+        {
+            using var scenario = new CausalReviewScenario();
+            var f = new CaptureSatelliteFixture();
+            var original = f.Input.Plan;
+            var late = original.Availability.OriginalCutoffUtc.AddHours(2);
+            var capture = CausalSatelliteCaptureV1.FromDescriptor(f.Descriptor);
+            var records = f.Snapshot.Records.Select(r => OrbitalContract.CreateRecord(failure switch
+            {
+                "stale" => r with { EpochUtc = capture.Exposure.StartUtc.AddDays(-20) },
+                "missing-object" => r with { ObjectIdentity = new("norad", "12345") },
+                _ => r
+            })).ToArray();
+            var snapshot = OrbitalSnapshot.Create(records, [f.Snapshot.Manifest.Sources.Single() with { RetrievedUtc = late }],
+                f.Snapshot.Manifest.Coverage);
+            if (failure == "wrong-shutter")
+                capture = capture with { Exposure = new(capture.Exposure.StartUtc.AddSeconds(-1), capture.Exposure.EndUtc) };
+            var carrier = failure == "withheld-geometry" ? f.Evidence with { Plan = null, UnavailableReason = "CaptureReadoutProfileMismatch" } : f.Evidence;
+            var exception = Assert.ThrowsExactly<CausalReviewException>(() => RetrospectiveSatellitePacketProducer.BuildInput(
+                carrier, failure == "withheld-geometry" ? null : original, snapshot, scenario.Assessment with { Capture = capture },
+                new string('B', 64), original.Availability.OriginalCutoffUtc, failure == "future" ? late.AddMinutes(-1) : late));
+            Assert.AreEqual(CausalReviewFailure.Unavailable, exception.Failure);
+        }
+
+        [TestMethod]
         public async Task ReassessmentRejectsAChangedSiblingObservationEvenWhenTheRequestedCandidateMatches()
         {
             using var scenario = new CausalReviewScenario();
@@ -218,7 +331,10 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
             return Retained?.ReadPredictionAsync(capture, evidenceSha256, predictionSha256, token) ??
                 throw CausalReviewException.Unavailable("The selected packet expired.");
         }
-        public ValueTask<CameraAgentRetainedAstrometry> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solution, CancellationToken token) =>
+        public ValueTask<CausalSatellitePredictionEvidence> ProducePredictionAsync(CausalSatelliteAssessmentV1 assessment,
+            string snapshotSha256, CausalReviewFit fit, CancellationToken token) =>
+            Retained?.ProducePredictionAsync(assessment, snapshotSha256, fit, token) ?? throw CausalReviewException.Unavailable("The selected snapshot expired.");
+        public ValueTask<CausalReviewFit> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solution, CancellationToken token) =>
             Retained?.ReadFitAsync(capture, solution, token) ?? throw CausalReviewException.Unavailable("The selected fit expired.");
     }
 
@@ -355,8 +471,9 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing
                 installed.As<ICelestialCatalogMetadataSource>().SetupGet(source => source.PreprocessingVersion).Returns("unspecified");
                 installed.Setup(source => source.QueryCandidatesAsync(It.IsAny<CatalogCandidateQuery>(), It.IsAny<CancellationToken>()))
                     .Returns((CatalogCandidateQuery query, CancellationToken cancel) => catalog.QueryCandidatesAsync(query, cancel));
-                using var provider = CreateProvider(root, fixture, new Clock(fixture.Descriptor.Timing.DurableIngressUtc),
-                    configure: services => services.AddSingleton(installed.Object));
+                var clock = new Clock(fixture.Descriptor.Timing.DurableIngressUtc);
+                using var provider = CreateProvider(root, fixture, clock, configure: services =>
+                    services.AddSingleton(installed.Object).AddSingleton<ICaptureProcessingFaultInjector>(new RetrospectivePublicationFault()));
                 var config = Configuration(root, fixture);
                 var durable = new CaptureProcessingPublicationPolicy(CaptureProcessingPersistenceMode.DurableLocal);
                 config = config with
@@ -413,6 +530,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing
                     }
                 }).ConfigureAwait(false);
                 await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, default).ConfigureAwait(false);
+                clock.Now += TimeSpan.FromMinutes(1);
                 var lane = await ProcessAsync(provider, config).ConfigureAwait(false);
                 Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, lane.Outcome, lane.Reason);
                 var input = ExtractTrail(receipt.Manifest.Descriptor, fixture.Raw, image, clean);
@@ -444,49 +562,89 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing
                 service.ReassessAsync(id, original, selection, default).AsTask()).ConfigureAwait(false)).Failure);
             var decision = await service.DecideAsync(id, original, new(Guid.NewGuid(), "needs-review", "Compare later availability."), "owner", default).ConfigureAwait(false);
 
-            // Publish a second canonical packet through a durable metadata producer; both packets remain selectable.
             var processing = provider.GetRequiredService<SqliteCaptureProcessingStore>();
             var inputs = await processing.ReadCaptureProductsAsync(input.Capture.CaptureId, CaptureSatelliteProducts.InputSchema, 2, default).ConfigureAwait(false);
-            var carrier = CaptureSatelliteProducts.ParseInput(await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider,
-                Assert.ContainsSingle(inputs).ArtifactId, default).ConfigureAwait(false));
-            var plan = retained.Prediction!.Product!.Input;
-            var later = plan.Availability with
-            {
-                Mode = CaptureOrbitalAssessmentMode.RetrospectiveReassessment,
-                AssessmentCutoffUtc = plan.Availability.AssessmentCutoffUtc.AddHours(1)
-            };
-            var selected = carrier with
-            {
-                Plan = OrbitalContract.SerializeCanonical(plan with { Availability = later }),
-                SnapshotRecords = fixture.Snapshot.SerializePayload()
-            };
-            var restored = CaptureSatelliteProducts.Restore(selected);
-            var result = CaptureOrbitalPredictionJson.Serialize(retained.Prediction.Product with
-            { Input = restored.Plan, InputIdentitySha256 = restored.IdentitySha256 }, restored);
-            var descriptor = carrier.Descriptor;
-            var payload = await provider.GetRequiredService<SiloArtifactStorage>().ReadLiveRawAsync(descriptor, default).ConfigureAwait(false);
-            Assert.IsNotNull(payload);
-            var raw = CenteredWindowArtifactHeader.FromRaw(descriptor) with { Payload = payload };
-            var products = CaptureSatelliteProducts.Create(selected, raw, "retrospective", result);
-            var persist = provider.GetRequiredService<CaptureProcessingPersistence>();
-            foreach (var product in products.Where(p => p.SchemaVersion is CaptureSatelliteProducts.InputSchema or CaptureOrbitalPredictionJson.SchemaVersion))
-                await persist.PersistCenteredViewProductAsync(descriptor, product, default).ConfigureAwait(false);
-            var laterSelection = selection with
-            {
-                EvidenceSha256 = ProcessingIdentity.ComputePayloadSha256(CaptureSatelliteProducts.SerializeInput(selected)),
-                PredictionSha256 = ProcessingIdentity.ComputePayloadSha256(result)
-            };
+            var clock = (Clock)provider.GetRequiredService<TimeProvider>();
+            var later = await PublishLaterSnapshotAsync(provider, fixture, clock, 1).ConfigureAwait(false);
+            var laterSelection = new CausalReviewReassessment(null, null, selection.SolutionSha256, later.Manifest.ManifestSha256);
+            Assert.AreEqual(CausalReviewFailure.Unavailable, (await Assert.ThrowsExactlyAsync<CausalReviewException>(() =>
+                service.ReassessAsync(id, original, laterSelection, default).AsTask()).ConfigureAwait(false)).Failure);
+            Assert.ContainsSingle(await processing.ReadCaptureProductsAsync(input.Capture.CaptureId, CaptureSatelliteProducts.InputSchema,
+                10, default, includeReassessments: true).ConfigureAwait(false));
+            Assert.ContainsSingle((await service.HistoryAsync(id, null, null, default).ConfigureAwait(false)).Items);
             var revision = await service.ReassessAsync(id, original, laterSelection, default).ConfigureAwait(false);
             Assert.AreNotEqual(original, revision.AssessmentSha256);
-            Assert.AreEqual(revision, await service.ReassessAsync(id, original, laterSelection, default).ConfigureAwait(false));
             var revised = await service.DetailAsync(id, revision.AssessmentSha256, default).ConfigureAwait(false);
-            Assert.AreEqual(later, revised.Prediction.Availability);
+            Assert.AreEqual(originalPin.Availability.OriginalCutoffUtc, revised.Prediction.Availability!.OriginalCutoffUtc);
+            Assert.AreEqual(CaptureOrbitalAssessmentMode.RetrospectiveReassessment, revised.Prediction.Availability.Mode);
+            Assert.AreEqual(clock.Now, revised.Prediction.Availability.AssessmentCutoffUtc);
+            Assert.AreEqual(originalPin.Availability.TimeDataAvailableUtc, revised.Prediction.Availability.TimeDataAvailableUtc);
+            Assert.AreEqual(later.Manifest.ManifestSha256, revised.Prediction.SnapshotId);
+            Assert.AreEqual(detail.Capture, revised.Capture);
+            Assert.AreEqual(detail.ExtractionSha256, revised.ExtractionSha256);
             Assert.AreEqual(detail.Candidate.ObservationId, revised.Candidate.ObservationId);
+            Assert.AreEqual(detail.Candidate.EventId, revised.Candidate.EventId);
+            Assert.AreEqual(detail.Astrometry, revised.Astrometry);
+            var track = Assert.ContainsSingle(revised.Tracks);
+            Assert.AreEqual(later.RecordsFor(track.ObjectIdentity).Single().RecordSha256, track.RecordSha256);
+            Assert.AreNotEqual(Assert.ContainsSingle(detail.Tracks).TrackSha256, track.TrackSha256);
+            var alternative = Assert.ContainsSingle(revised.Candidate.Alternatives);
+            Assert.AreEqual(track.TrackSha256, alternative.TrackSha256);
+            Assert.IsTrue(alternative.Residuals.EnvelopePixels > 0 && alternative.Residuals.MaximumPathPixels >= 0);
+            Assert.AreEqual(input.Capture.Exposure, track.CoveredInterval);
             Assert.IsNotEmpty(revised.Geometry.Predicted);
-            Assert.AreEqual(decision, Assert.ContainsSingle((await service.CorrectionsAsync(id, original, null, null, default).ConfigureAwait(false)).Items));
-            Assert.IsEmpty((await service.CorrectionsAsync(id, revision.AssessmentSha256, null, null, default).ConfigureAwait(false)).Items);
-            var history = await service.HistoryAsync(id, null, null, default).ConfigureAwait(false);
-            CollectionAssert.AreEquivalent(new[] { originalPin.Availability, later }, history.Items.Select(i => i.Availability).ToArray());
+            var laterDecision = await service.DecideAsync(id, revision.AssessmentSha256,
+                new(Guid.NewGuid(), "confirm", "Verified the revised track.", track.TrackSha256), "second-owner", default).ConfigureAwait(false);
+
+            var newest = await PublishLaterSnapshotAsync(provider, fixture, clock, 2).ConfigureAwait(false);
+            var next = await service.ReassessAsync(id, revision.AssessmentSha256,
+                laterSelection with { SnapshotSha256 = newest.Manifest.ManifestSha256 }, default).ConfigureAwait(false);
+            Assert.AreNotEqual(revision, next);
+            var reopened = new CausalSatelliteReviewService(source, new CausalSatelliteJournal(root),
+                provider.GetRequiredService<ICausalSatelliteReassessment>(), CausalReviewScenario.OptionsFor(true), clock);
+            Assert.AreEqual(revision, await reopened.ReassessAsync(id, original, laterSelection, default).ConfigureAwait(false));
+            Assert.AreEqual(revision, await reopened.ReassessAsync(id, revision.AssessmentSha256, laterSelection, default).ConfigureAwait(false));
+            Assert.AreEqual(revision, await reopened.ReassessAsync(id, original,
+                new(revised.Prediction.EvidenceSha256, revised.Prediction.PredictionSha256, selection.SolutionSha256), default).ConfigureAwait(false));
+            var reread = await provider.GetRequiredService<ICausalSatelliteInputReader>().ReadAsync(input.Capture, default).ConfigureAwait(false);
+            Assert.AreEqual(originalPin, reread.Prediction!.Pin);
+            var reproduced = CausalSatelliteAssociation.Assess(input, reread.Prediction, reread.Solution, reread.Mapping);
+            Assert.AreEqual(original, ProcessingIdentity.ComputePayloadSha256(CausalSatelliteAssociationJson.Serialize(reproduced)));
+            var history = await reopened.HistoryAsync(id, null, null, default).ConfigureAwait(false);
+            CollectionAssert.AreEquivalent(new[] { original, revision.AssessmentSha256, next.AssessmentSha256 },
+                history.Items.Select(i => i.AssessmentSha256).ToArray());
+            Assert.AreEqual(decision, Assert.ContainsSingle((await reopened.CorrectionsAsync(id, original, null, null, default).ConfigureAwait(false)).Items));
+            Assert.AreEqual(laterDecision, Assert.ContainsSingle((await reopened.CorrectionsAsync(id, revision.AssessmentSha256, null, null, default).ConfigureAwait(false)).Items));
+            Assert.IsEmpty((await reopened.CorrectionsAsync(id, next.AssessmentSha256, null, null, default).ConfigureAwait(false)).Items);
+
+            foreach (var invalid in new[]
+            {
+                laterSelection with { SnapshotSha256 = new string('0', 64) },
+                laterSelection with { SolutionSha256 = new string('0', 64) },
+                laterSelection with { SnapshotSha256 = originalPin.SnapshotId },
+                new CausalReviewReassessment(revised.Prediction.EvidenceSha256, originalPin.PredictionSha256, selection.SolutionSha256)
+            })
+                Assert.AreEqual(CausalReviewFailure.Unavailable, (await Assert.ThrowsExactlyAsync<CausalReviewException>(() =>
+                    reopened.ReassessAsync(id, original, invalid, default).AsTask()).ConfigureAwait(false)).Failure);
+            var otherShutter = input.Capture with { RawArtifactId = Guid.NewGuid() };
+            Assert.AreEqual(CausalReviewFailure.Unavailable, (await Assert.ThrowsExactlyAsync<CausalReviewException>(() =>
+                exact.ReadFitAsync(otherShutter, selection.SolutionSha256, default).AsTask()).ConfigureAwait(false)).Failure);
+            var verifiedFit = await exact.ReadFitAsync(input.Capture, selection.SolutionSha256, default).ConfigureAwait(false);
+            Assert.AreEqual(CausalReviewFailure.Unavailable, (await Assert.ThrowsExactlyAsync<CausalReviewException>(() =>
+                exact.ProducePredictionAsync(assessment with { Capture = otherShutter }, later.Manifest.ManifestSha256, verifiedFit, default).AsTask()).ConfigureAwait(false)).Failure);
+            Assert.HasCount(3, await processing.ReadCaptureProductsAsync(input.Capture.CaptureId, CaptureSatelliteProducts.InputSchema,
+                10, default, includeReassessments: true).ConfigureAwait(false));
+
+            // A live assessment without measured geometry can retain its original orbit and use the later accepted fit.
+            var withoutFit = CausalSatelliteAssociation.Assess(input, retained.Prediction, null, null);
+            var withoutFitId = (await journal.AppendAssessmentAsync(withoutFit, default).ConfigureAwait(false)).Id;
+            var fitRevision = await reopened.ReassessAsync(id, withoutFitId,
+                laterSelection with { SnapshotSha256 = originalPin.SnapshotId }, default).ConfigureAwait(false);
+            var fitted = await reopened.DetailAsync(id, fitRevision.AssessmentSha256, default).ConfigureAwait(false);
+            Assert.AreEqual(originalPin.SnapshotId, fitted.Prediction.SnapshotId);
+            Assert.AreEqual(detail.Astrometry, fitted.Astrometry);
+            Assert.IsNotEmpty(fitted.Geometry.Predicted);
+            Assert.IsNull((await reopened.DetailAsync(id, withoutFitId, default).ConfigureAwait(false)).Astrometry);
 
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder
             { DataSource = Path.Combine(root, "journal", "raw-ingress.db"), Pooling = false }.ToString());
@@ -501,6 +659,43 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing
             Assert.IsEmpty(afterQuarantine.Geometry.Predicted);
             Assert.IsNotNull(afterQuarantine.Geometry.PredictedUnavailable);
             Assert.IsNotEmpty((await service.DetailAsync(id, revision.AssessmentSha256, default).ConfigureAwait(false)).Geometry.Predicted);
+        }
+
+        private sealed class RetrospectivePublicationFault : ICaptureProcessingFaultInjector
+        {
+            private bool fired;
+            public void Inject(CaptureProcessingFaultPoint point, string nodeId)
+            {
+                if (!fired && point == CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit &&
+                    nodeId.StartsWith(RetrospectiveSatellitePacketProducer.NodePrefix, StringComparison.Ordinal))
+                {
+                    fired = true;
+                    throw new IOException("Interrupted after Silo publication.");
+                }
+            }
+        }
+
+        private static async Task<OrbitalSnapshot> PublishLaterSnapshotAsync(ServiceProvider provider, CaptureSatelliteFixture fixture,
+            Clock clock, int revision)
+        {
+            clock.Now += TimeSpan.FromDays(1);
+            var records = fixture.Snapshot.Records.Select(r => OrbitalContract.CreateRecord(r with
+            {
+                Elements = r.Elements with { MeanAnomalyDegrees = r.Elements.MeanAnomalyDegrees + revision * 0.0001 }
+            })).ToArray();
+            var raw = OrbitalContract.SerializeCanonical(records);
+            var source = fixture.Snapshot.Manifest.Sources.Single() with
+            {
+                RetrievedUtc = clock.Now,
+                RawSha256 = ProcessingIdentity.ComputePayloadSha256(raw),
+                RawLengthBytes = raw.Length
+            };
+            var snapshot = OrbitalSnapshot.Create(records, [source], fixture.Snapshot.Manifest.Coverage);
+            var store = provider.GetRequiredService<IOrbitalElementsStore>();
+            var attempt = await store.TryBeginAttemptAsync("review-" + revision, OrbitalAttemptTrigger.Manual, default).ConfigureAwait(false);
+            Assert.AreEqual(OrbitalAdmissionStatus.Admitted, attempt.Status);
+            await store.PublishAndActivateAsync(attempt.AttemptId!, snapshot, raw, default).ConfigureAwait(false);
+            return snapshot;
         }
 
         internal static CausalSatelliteExtractionV1 CreateReviewExtraction()

@@ -13,12 +13,16 @@ internal sealed record CausalReviewBinding(CausalSatelliteCaptureV1 Capture, Tra
     TransientCandidateV1 Candidate, Guid ObservationId, IReadOnlyList<Guid> OrderedObservationIds,
     TransientDetectorInputDescriptorV1? Detector);
 
+internal sealed record CausalReviewFit(MeasuredAstrometrySolutionV1 Solution, AstrometricMapping Mapping, DateTimeOffset CommittedUtc);
+
 internal interface ICausalReviewEvidence
 {
     ValueTask<CausalReviewBinding> BindAsync(Guid candidateId, CancellationToken token);
     ValueTask<CausalSatellitePredictionEvidence> ReadPredictionAsync(CausalSatelliteCaptureV1 capture,
         string evidenceSha256, string predictionSha256, CancellationToken token);
-    ValueTask<CameraAgentRetainedAstrometry> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256, CancellationToken token);
+    ValueTask<CausalSatellitePredictionEvidence> ProducePredictionAsync(CausalSatelliteAssessmentV1 assessment,
+        string snapshotSha256, CausalReviewFit fit, CancellationToken token);
+    ValueTask<CausalReviewFit> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256, CancellationToken token);
 }
 
 internal sealed partial class SqliteCameraAgentTransientOperatorProjection
@@ -85,7 +89,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection
 
 internal sealed class CausalSatelliteReviewEvidence(SqliteCameraAgentTransientOperatorProjection projection,
     SqliteCaptureProcessingStore processing, SiloArtifactStorage silo, IOrbitalSnapshotReader snapshots,
-    ICameraAgentRetainedAstrometryService astrometry) : ICausalReviewEvidence
+    ICameraAgentRetainedAstrometryService astrometry, RetrospectiveSatellitePacketProducer producer) : ICausalReviewEvidence
 {
     public ValueTask<CausalReviewBinding> BindAsync(Guid candidateId, CancellationToken token) =>
         projection.ReadCausalReviewBindingAsync(candidateId, token);
@@ -115,17 +119,16 @@ internal sealed class CausalSatelliteReviewEvidence(SqliteCameraAgentTransientOp
 
     private async ValueTask<DurableCaptureProduct> FindAsync(Guid captureId, string schema, string hash, CancellationToken token)
     {
-        var products = await processing.ReadCaptureProductsAsync(captureId, schema,
-            SqliteCaptureProcessingStore.MaximumProductQueryCount, token).ConfigureAwait(false);
-        if (products.Count == SqliteCaptureProcessingStore.MaximumProductQueryCount)
-            throw CausalReviewException.Unavailable("The retained product inventory exceeds the bounded selection.");
-        var matches = products.Where(p => p.CaptureId == captureId && p.AvailabilityState == "Available" &&
-            p.ContentIdentitySha256 == hash).Take(2).ToArray();
-        return matches is [var product] ? product :
+        var matches = await processing.ReadCaptureProductsAsync(captureId, schema, 2, token,
+            contentIdentitySha256: hash, includeReassessments: true).ConfigureAwait(false);
+        return matches is [{ AvailabilityState: "Available" } product] ? product :
             throw CausalReviewException.Unavailable("The exact pinned product is expired, ambiguous or unavailable.");
     }
 
-    public async ValueTask<CameraAgentRetainedAstrometry> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256,
+    public ValueTask<CausalSatellitePredictionEvidence> ProducePredictionAsync(CausalSatelliteAssessmentV1 assessment,
+        string snapshotSha256, CausalReviewFit fit, CancellationToken token) => producer.ProduceAsync(assessment, snapshotSha256, fit, token);
+
+    public async ValueTask<CausalReviewFit> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256,
         CancellationToken token)
     {
         var product = await FindAsync(capture.CaptureId, MeasuredAstrometrySolutionV1.CurrentSchemaVersion, solutionSha256, token).ConfigureAwait(false);
@@ -143,6 +146,6 @@ internal sealed class CausalSatelliteReviewEvidence(SqliteCameraAgentTransientOp
             !string.Equals(solution.ReadoutIdentitySha256, capture.MeasuredLayoutSha256, StringComparison.OrdinalIgnoreCase) ||
             frame.ExposureStartUtc != capture.Exposure.StartUtc || frame.ExposureEndUtc != capture.Exposure.EndUtc)
             throw CausalReviewException.Unavailable("The selected accepted astrometric fit cannot be verified for this shutter and readout.");
-        return fit;
+        return new(solution, fit.Mapping!, product.CommittedUtc);
     }
 }

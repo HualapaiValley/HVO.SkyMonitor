@@ -77,14 +77,17 @@ public sealed class CameraAgentCausalSatelliteEndpointsTests
         Assert.IsTrue((await users.CreateAsync(new ApplicationUser { UserName = viewerEmail, Email = viewerEmail, EmailConfirmed = true }).ConfigureAwait(false)).Succeeded);
         await app.StartAsync().ConfigureAwait(false);
         var request = new CausalReviewDecision(Guid.NewGuid(), "needs-review", "Review both hypotheses.");
-        var selection = new CausalReviewReassessment(new string('1', 64), new string('2', 64), new string('3', 64));
+        var selection = new { snapshotSha256 = new string('1', 64), solutionSha256 = new string('3', 64) };
         using var anonymous = Client();
         await ExpectAsync(anonymous.GetAsync(new Uri(history, UriKind.Relative)), HttpStatusCode.Unauthorized).ConfigureAwait(false);
         await ExpectAsync(anonymous.PostAsJsonAsync(corrections, request), HttpStatusCode.Unauthorized).ConfigureAwait(false);
+        await ExpectAsync(anonymous.PostAsJsonAsync(reassess, selection), HttpStatusCode.Unauthorized).ConfigureAwait(false);
         using var viewer = Client();
         await ExpectAsync(viewer.PostAsync(new Uri("/login/" + viewerEmail, UriKind.Relative), null), HttpStatusCode.OK).ConfigureAwait(false);
         await ExpectAsync(viewer.GetAsync(new Uri(detail, UriKind.Relative)), HttpStatusCode.Forbidden).ConfigureAwait(false);
         await ExpectAsync(viewer.PostAsJsonAsync(corrections, request), HttpStatusCode.Forbidden).ConfigureAwait(false);
+
+        await ExpectAsync(viewer.PostAsJsonAsync(reassess, selection), HttpStatusCode.Forbidden).ConfigureAwait(false);
 
         using var session = Client();
         await ExpectAsync(session.PostAsync(new Uri("/login/" + ownerEmail, UriKind.Relative), null), HttpStatusCode.OK).ConfigureAwait(false);

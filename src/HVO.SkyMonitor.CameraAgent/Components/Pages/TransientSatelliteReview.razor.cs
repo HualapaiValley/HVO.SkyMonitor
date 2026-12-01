@@ -29,11 +29,14 @@ public sealed partial class TransientSatelliteReview : ComponentBase, IDisposabl
     private CausalReviewPage<CausalSatelliteCorrectionV1>? _corrections;
     private Guid _correctionId;
     private string _decision = "needs-review", _reason = "", _track = "", _predecessor = "";
-    private string _inputs = "", _prediction = "", _solution = "";
+    private enum PredictionSource { Snapshot, Packet }
+    private PredictionSource _source;
+    private string _inputs = "", _prediction = "", _snapshot = "", _solution = "";
 
     private bool CanWrite => !_busy && _authorizedWrite && _history?.AssociationEnabled == true && _detail is not null;
     private bool CanSubmit => CanWrite && !string.IsNullOrWhiteSpace(_reason) && (_decision != "confirm" || _track.Length != 0);
-    private bool CanReassess => CanWrite && _inputs.Length == 64 && _prediction.Length == 64 && _solution.Length == 64;
+    private bool CanReassess => CanWrite && _solution.Length == 64 &&
+        (_source == PredictionSource.Packet ? _inputs.Length == 64 && _prediction.Length == 64 : _snapshot.Length == 64);
     private bool HasPreview => !_previewFailed && Preview is not null && _detail?.Capture is { } capture &&
         Preview.CaptureId == capture.CaptureId && Preview.ArtifactId == capture.RawArtifactId &&
         string.Equals(Preview.ChecksumSha256, capture.RawSha256, StringComparison.OrdinalIgnoreCase);
@@ -73,6 +76,7 @@ public sealed partial class TransientSatelliteReview : ComponentBase, IDisposabl
         if (detail.Candidate.CandidateId != CandidateId || detail.Summary.AssessmentSha256 != sha) return;
         _detail = detail;
         _solution = detail.Astrometry?.SolutionSha256 ?? "";
+        _snapshot = detail.Prediction.SnapshotId ?? "";
         await LoadDecisionsAsync(null, token);
     }
 
@@ -82,7 +86,8 @@ public sealed partial class TransientSatelliteReview : ComponentBase, IDisposabl
         _corrections = null;
         _correctionCursor = null;
         _showMeasured = _showPredicted = _previewFailed = false;
-        _inputs = _prediction = _solution = "";
+        _source = PredictionSource.Snapshot;
+        _inputs = _prediction = _snapshot = _solution = "";
         ResetDecision();
     }
 
@@ -115,7 +120,8 @@ public sealed partial class TransientSatelliteReview : ComponentBase, IDisposabl
 
     private Task ReassessAsync() => !CanReassess ? Task.CompletedTask : RunAsync(async (_, token) =>
     {
-        var revision = await Review.ReassessAsync(CandidateId, _detail!.Summary.AssessmentSha256, new(_inputs, _prediction, _solution), token);
+        var selection = _source == PredictionSource.Packet ? new CausalReviewReassessment(_inputs, _prediction, _solution) : new(null, null, _solution, _snapshot);
+        var revision = await Review.ReassessAsync(CandidateId, _detail!.Summary.AssessmentSha256, selection, token);
         token.ThrowIfCancellationRequested();
         var history = await Review.HistoryAsync(CandidateId, null, null, token);
         token.ThrowIfCancellationRequested();

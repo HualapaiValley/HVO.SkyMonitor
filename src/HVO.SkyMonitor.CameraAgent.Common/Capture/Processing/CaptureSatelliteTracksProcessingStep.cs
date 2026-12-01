@@ -212,27 +212,9 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         CaptureOrbitalPredictionInput? plan = null;
         if (reason is null)
         {
-            var readout = descriptor.Layout.Readout!;
-            var projection = RigProjectionContextFactory.Create(context.Config.Rig);
-            var geometry = new OrbitalGeometryFacts(OrbitalGeometryBasis.ConfiguredRig, descriptor.Profiles.Rig.Sha256,
-                CaptureContractJson.ComputeCanonicalJsonSha256(readout), readout,
-                CaptureContractJson.ComputeCanonicalJsonSha256(context.Config.Rig.Optics), null, null,
-                OrbitalProjectionCoordinates.ReadoutView, projection,
-                ProjectedSceneImageTransformV1.Identity(descriptor.Layout.Width, descriptor.Layout.Height), HorizonPolicy.GeometricHorizon);
-            // A millisecond readout report in the shutter-close bucket cannot establish its exact ordering.
-            var readoutUtc = descriptor.Timing.ReadoutCompletedUtc >= exposure.EndUtc
-                ? descriptor.Timing.ReadoutCompletedUtc : (DateTimeOffset?)null;
-            var timing = new OrbitalTimingFacts(exposure, OrbitalTimingBasis.Reported, readoutUtc,
-                readoutUtc is null ? OrbitalTimingBasis.Unknown : OrbitalTimingBasis.Reported,
-                virtualShutter is null ? "capture-descriptor-command-status-observations-v1" : "virtual-sky-named-shutter-utc-ticks-v1",
-                AstrometricClockFacts.NotSupplied);
-            var model = OrbitalPredictionModel.Create(time.Data!, assumeEllipsoidalHeight: true);
-            plan = new(descriptor, observer!.Value, geometry, timing, model, Options.Bounds,
-                new(CaptureOrbitalAssessmentMode.OriginalAvailability, descriptor.Timing.DurableIngressUtc,
-                    descriptor.Timing.DurableIngressUtc, available!.Value), snapshot,
-                selectionPolicy,
-                Options.CatalogNumbers.Select(static n => new OrbitalObjectIdentity("norad", n)),
-                context.Config.Rig.HorizonObstruction is null ? null : context.Config.Rig, virtualShutter);
+            plan = CreatePlan(descriptor, context.Config.Rig, observer!.Value, exposure, virtualShutter,
+                time.Data!, Options, new(CaptureOrbitalAssessmentMode.OriginalAvailability, descriptor.Timing.DurableIngressUtc,
+                    descriptor.Timing.DurableIngressUtc, available!.Value), snapshot, selectionPolicy);
             if (pin?.ExpectedRecords is { } records && plan.Plan.Selections.Any(selection =>
                     selection.SelectedRecord?.RecordSha256 != records[selection.ObjectIdentity.CatalogNumber]))
             {
@@ -254,6 +236,31 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
                 OverrideAvailableUtc = Options.OverrideTimeDataAvailableUtc
             })
         };
+    }
+
+    internal static CaptureOrbitalPredictionInput CreatePlan(ReconstructionDescriptor descriptor, CameraRigConfig rig,
+        ObserverLocation observer, OrbitalUtcInterval exposure, VirtualExposureProvenance? virtualShutter, OrbitalTimeData time,
+        CaptureSatelliteTracksOptions options, CaptureOrbitalAvailabilityV1 availability, OrbitalSnapshotReadResult snapshot,
+        OrbitalSelectionPolicy selectionPolicy)
+    {
+        var readout = descriptor.Layout.Readout!;
+        var projection = RigProjectionContextFactory.Create(rig);
+        var geometry = new OrbitalGeometryFacts(OrbitalGeometryBasis.ConfiguredRig, descriptor.Profiles.Rig.Sha256,
+            CaptureContractJson.ComputeCanonicalJsonSha256(readout), readout,
+            CaptureContractJson.ComputeCanonicalJsonSha256(rig.Optics), null, null,
+            OrbitalProjectionCoordinates.ReadoutView, projection,
+            ProjectedSceneImageTransformV1.Identity(descriptor.Layout.Width, descriptor.Layout.Height), HorizonPolicy.GeometricHorizon);
+        // A millisecond readout report in the shutter-close bucket cannot establish its exact ordering.
+        var readoutUtc = descriptor.Timing.ReadoutCompletedUtc >= exposure.EndUtc
+            ? descriptor.Timing.ReadoutCompletedUtc : (DateTimeOffset?)null;
+        var timing = new OrbitalTimingFacts(exposure, OrbitalTimingBasis.Reported, readoutUtc,
+            readoutUtc is null ? OrbitalTimingBasis.Unknown : OrbitalTimingBasis.Reported,
+            virtualShutter is null ? "capture-descriptor-command-status-observations-v1" : "virtual-sky-named-shutter-utc-ticks-v1",
+            AstrometricClockFacts.NotSupplied);
+        var model = OrbitalPredictionModel.Create(time, assumeEllipsoidalHeight: true);
+        return new(descriptor, observer, geometry, timing, model, options.Bounds, availability, snapshot, selectionPolicy,
+            options.CatalogNumbers.Select(static n => new OrbitalObjectIdentity("norad", n)),
+            rig.HorizonObstruction is null ? null : rig, virtualShutter);
     }
 
     private bool MatchesNamedPass(VirtualSkyNamedPass.NamedPassPredictionLineage named, OrbitalSelectionPolicy selection)

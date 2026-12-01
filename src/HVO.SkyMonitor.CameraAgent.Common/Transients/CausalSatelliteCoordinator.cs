@@ -53,7 +53,7 @@ internal sealed class RetainedCausalSatelliteInputReader(SqliteCaptureProcessing
         if (cache?.Evidence is not { } retained)
         {
             var products = await processing.ReadCaptureProductsAsync(capture.CaptureId, CaptureSatelliteProducts.InputSchema,
-                2, cancellationToken).ConfigureAwait(false);
+                2, cancellationToken, includeReassessments: false).ConfigureAwait(false);
             if (products.Count == 0)
                 return astrometryTerminal ? WithoutAstrometry(waitingPin) : new(null, null, null, CausalSatelliteReason.MissingSnapshot);
             if (products is not [{ AvailabilityState: "Available" } product])
