@@ -158,6 +158,26 @@ public sealed class SatellitePopulationTests
     }
 
     [TestMethod]
+    public async Task ChecksumInventoryReproducesEveryFileAndExcludesItself()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("population-hash");
+        try
+        {
+            var nested = Directory.CreateDirectory(Path.Combine(root, "enabled"));
+            await File.WriteAllBytesAsync(Path.Combine(nested.FullName, "signal"), "abc"u8.ToArray(), TestContext.CancellationToken)
+                .ConfigureAwait(false);
+            var expected = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  " + Path.Combine("enabled", "signal");
+            for (var i = 0; i < 2; i++)
+            {
+                await SatellitePopulationPerformanceTests.WriteChecksumsAsync(root, TestContext.CancellationToken).ConfigureAwait(false);
+                var lines = await File.ReadAllLinesAsync(Path.Combine(root, "SHA256SUMS"), TestContext.CancellationToken).ConfigureAwait(false);
+                CollectionAssert.AreEqual(new[] { expected }, lines);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
     public void TruthScoringDistinguishesCrossingsWrongCatalogIdsDuplicatesAndEmptyFields()
     {
         OpticalTruth[] truth = [new(OpticalSource.Meteor, null, new(20, 0), new(20, 40), 100),

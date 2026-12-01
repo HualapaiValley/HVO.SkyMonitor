@@ -118,9 +118,7 @@ public sealed class SatellitePopulationPerformanceTests
         await WriteAsync(Path.Combine(output, "results.json"), new { manifestSha256 = manifestSha, baseline, enabled, scores }, token)
             .ConfigureAwait(false);
         await ExportImagesAsync(output, enabled, token).ConfigureAwait(false);
-        var checksums = Directory.EnumerateFiles(output, "*", SearchOption.AllDirectories)
-            .Order(StringComparer.Ordinal).Select(p => $"{HashFile(p)}  {Path.GetRelativePath(output, p)}");
-        await File.WriteAllLinesAsync(Path.Combine(output, "SHA256SUMS"), checksums, token).ConfigureAwait(false);
+        await WriteChecksumsAsync(output, token).ConfigureAwait(false);
         TestContext.WriteLine($"Evidence {output}");
         CollectionAssert.AreEqual(baseline.Report.Frames.Select(f => f.RawSha256).ToArray(),
             enabled.Report.Frames.Select(f => f.RawSha256).ToArray(), "Paired arms received different raw pixels.");
@@ -382,6 +380,16 @@ public sealed class SatellitePopulationPerformanceTests
     }
 
     private static string Name(int i, string suffix) => FormattableString.Invariant($"frame-{i:D2}-{suffix}");
+    internal static Task WriteChecksumsAsync(string root, CancellationToken token)
+    {
+        var destination = Path.Combine(root, "SHA256SUMS");
+        // Snapshot the inventory before opening the output. A deferred enumeration could hash its own partial output.
+        var lines = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Where(path => path != destination).Order(StringComparer.Ordinal)
+            .Select(path => $"{HashFile(path)}  {Path.GetRelativePath(root, path)}").ToArray();
+        return File.WriteAllLinesAsync(destination, lines, token);
+    }
+
     private static string HashFile(string path)
     {
         using var stream = File.OpenRead(path);
