@@ -775,6 +775,41 @@ class QueueReviewedHead(unittest.TestCase):
         self.assertIn(f"Verified 1 entries to protected base {landed}", result.stdout)
         self.assertNotIn(["api", "--hostname", "github.com", statuses(head), "--paginate", "--slurp"], self.calls())
 
+    def test_two_earlier_entries_land_during_the_walk(self):
+        (first_head, _), (_, second_entry), (last_head, _) = self.make_chain(3)
+        self.data[associations(first_head)] = {"pages": [[]]}
+        old, landed = base_response(self.base), base_response(second_entry)
+        # The first three tip reads verify the last two PRs. A and B then
+        # land either before the walk visits A or during A's association read.
+        for old_reads in (3, 4):
+            with self.subTest(old_reads=old_reads):
+                self.data[endpoint(BASE_API)] = {"sequence": [old] * old_reads + [landed]}
+                result = self.run_command()
+                self.assert_pass(result)
+                self.assertIn(f"#{PR} queued head {last_head} verified", result.stdout)
+                self.assertIn(f"Verified 1 entries to protected base {second_entry}", result.stdout)
+                self.assertEqual(any(associations(first_head) in call for call in self.calls()), old_reads == 4)
+                self.assertEqual(self.writes(), [])
+
+    def test_whole_group_lands_during_an_earlier_pr_lookup(self):
+        (first_head, _), _ = self.make_chain(2)
+        self.data[associations(first_head)] = {"pages": [[]]}
+        self.data[endpoint(BASE_API)] = {"sequence": [base_response(self.base)] * 2 + [base_response(self.group)]}
+        self.assert_fails(self.run_command(), "merge group contains no queued PRs")
+
+    def test_tip_on_another_line_cannot_end_the_walk(self):
+        (first_head, first_entry), _, _ = self.make_chain(3)
+        self.switch(first_entry)
+        self.write("other.txt", "a different merge line\n")
+        other_tip = self.commit("advance outside the queue's first-parent chain")
+        self.git("branch", "other", other_tip)
+        self.data[associations(first_head)] = {"pages": [[]]}
+        old, other = base_response(self.base), base_response(other_tip)
+        for old_reads in (3, 4):
+            with self.subTest(old_reads=old_reads):
+                self.data[endpoint(BASE_API)] = {"sequence": [old] * old_reads + [other]}
+                self.assert_fails(self.run_command(), "cannot resolve an open PR")
+
     def test_mid_walk_tip_must_descend_from_the_trusted_checkout(self):
         (head, landed), _ = self.make_chain(2)
         checkout = base_response(self.advance())
