@@ -576,7 +576,7 @@ public sealed class CaptureSatelliteBindingTests
             Assert.AreEqual(input.Capture, capture);
             Assert.AreEqual(solution.SolutionIdentitySha256, solutionSha256);
             return ValueTask.FromResult(new CameraAgentRetainedAstrometry(capture.CaptureId, "Available", "fixture", Solution: solution)
-                { Mapping = mapping });
+            { Mapping = mapping });
         }
     }
 }
