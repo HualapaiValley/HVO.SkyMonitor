@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Independent catalog acceptance evidence for issue 1388",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "issue", "executionMode", "verdict", "summary", "sourceCommit",
+    "releaseTag", "imageSha256", "startedAt", "finishedAt", "target", "virtualization",
+    "captureSource", "hyg42Required", "measuredAssociationLayerConflated", "catalogs",
+    "phases", "performance", "replay", "artifacts"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "issue": { "const": 1388 },
+    "executionMode": { "enum": ["live-canary", "synthetic-example"] },
+    "verdict": { "$ref": "#/$defs/verdict" },
+    "summary": { "$ref": "#/$defs/note" },
+    "sourceCommit": { "type": "string", "pattern": "^[a-f0-9]{40}$", "maxLength": 40 },
+    "releaseTag": {
+      "type": ["string", "null"],
+      "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:dev|beta|rc)\\.(0|[1-9][0-9]*))?(?![\\s\\S])"
+    },
+    "imageSha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+    "startedAt": { "$ref": "#/$defs/timestamp" },
+    "finishedAt": { "$ref": "#/$defs/timestamp" },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "platform", "camera"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}(?![\\s\\S])" },
+        "platform": { "enum": ["linux/amd64", "linux/arm64", "unknown"] },
+        "camera": { "$ref": "#/$defs/note" }
+      }
+    },
+    "virtualization": { "enum": ["none", "virtual-machine", "emulated", "unknown"] },
+    "captureSource": { "enum": ["physical", "virtual", "unknown"] },
+    "hyg42Required": { "type": "boolean" },
+    "measuredAssociationLayerConflated": { "type": "boolean" },
+    "catalogs": { "$ref": "#/$defs/catalogs" },
+    "phases": { "$ref": "#/$defs/phases" },
+    "performance": { "anyOf": [{ "$ref": "#/$defs/performance" }, { "type": "null" }] },
+    "replay": { "anyOf": [{ "$ref": "#/$defs/replay" }, { "type": "null" }] },
+    "artifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/artifact" }
+    }
+  },
+  "if": { "required": ["verdict"], "properties": { "verdict": { "const": "pass" } } },
+  "then": {
+    "properties": {
+      "executionMode": { "const": "live-canary" },
+      "releaseTag": { "type": "string" },
+      "imageSha256": { "$ref": "#/$defs/sha256" },
+      "target": { "properties": { "platform": { "enum": ["linux/amd64", "linux/arm64"] } } },
+      "virtualization": { "const": "none" },
+      "captureSource": { "const": "physical" },
+      "hyg42Required": { "const": false },
+      "measuredAssociationLayerConflated": { "const": false },
+      "catalogs": {
+        "properties": {
+          "star": {
+            "$ref": "#/$defs/catalog",
+            "properties": {
+              "databaseSha256": { "const": "2cc06890de1d4168f1eb91ca4ef5cde1c4923f275a52a1aedfec002df42a3321" }
+            }
+          },
+          "deepSky": {
+            "$ref": "#/$defs/catalog",
+            "properties": {
+              "databaseSha256": { "const": "f98dee575f92d3684321c575b4526673af6b133a6cb865da5fd4f19c060ece39" }
+            }
+          }
+        }
+      },
+      "phases": {
+        "properties": {
+          "independentCatalogLifecycle": { "properties": { "verdict": { "const": "pass" }, "checks": { "minItems": 6 } } },
+          "openNgcQuery": { "properties": { "verdict": { "const": "pass" }, "checks": { "minItems": 4 } } },
+          "overlayConfiguration": { "properties": { "verdict": { "const": "pass" }, "checks": { "minItems": 4 } } },
+          "performanceAndReplay": { "properties": { "verdict": { "const": "pass" }, "checks": { "minItems": 4 } } }
+        }
+      },
+      "performance": { "$ref": "#/$defs/performance" },
+      "replay": { "$ref": "#/$defs/replay" },
+      "artifacts": {
+        "items": { "properties": { "role": { "not": { "const": "schema-fixture" } } } },
+        "allOf": [
+          { "contains": { "properties": { "role": { "const": "release-manifest" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "release-checksums" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "release-attestations" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "star-bundle" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "deep-sky-bundle" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "lifecycle" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "query" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "overlay" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "performance" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "replay" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "captured-scene" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "replayed-scene" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "captured-svg" } } }, "maxContains": 1 },
+          { "contains": { "properties": { "role": { "const": "reopened-svg" } } }, "maxContains": 1 }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "verdict": { "enum": ["pass", "fail", "blocked", "not-run"] },
+    "note": { "type": "string", "maxLength": 2048, "pattern": "\\S" },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])(?![\\s\\S])"
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
+      "maxLength": 36
+    },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["catalogId", "packageVersion", "databaseSha256", "manifestSha256", "archiveSha256"],
+      "properties": {
+        "catalogId": { "enum": ["hyg-v44-production", "openngc-production"] },
+        "packageVersion": { "type": "string", "maxLength": 64 },
+        "databaseSha256": { "$ref": "#/$defs/sha256" },
+        "manifestSha256": { "$ref": "#/$defs/sha256" },
+        "archiveSha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "catalogs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["star", "deepSky"],
+      "properties": {
+        "star": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "$ref": "#/$defs/catalog",
+              "properties": {
+                "catalogId": { "const": "hyg-v44-production" },
+                "packageVersion": { "pattern": "^hyg-v4\\.4-p4-s3-r[1-9][0-9]{0,9}(?![\\s\\S])" }
+              }
+            }
+          ]
+        },
+        "deepSky": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "$ref": "#/$defs/catalog",
+              "properties": {
+                "catalogId": { "const": "openngc-production" },
+                "packageVersion": { "pattern": "^openngc-v20260501-p6-s5-r[1-9][0-9]{0,9}(?![\\s\\S])" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "phase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "checks", "notes"],
+      "properties": {
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "checks": { "type": "array", "uniqueItems": true },
+        "notes": { "$ref": "#/$defs/note" }
+      }
+    },
+    "phases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["independentCatalogLifecycle", "openNgcQuery", "overlayConfiguration", "performanceAndReplay"],
+      "properties": {
+        "independentCatalogLifecycle": {
+          "$ref": "#/$defs/phase",
+          "properties": { "checks": { "items": { "enum": [
+            "release-provenance", "star-transition", "deep-sky-transition", "protected-and-unreferenced-gc",
+            "star-only-startup", "refusal-and-recovery"
+          ] } } }
+        },
+        "openNgcQuery": {
+          "$ref": "#/$defs/phase",
+          "properties": { "checks": { "items": { "enum": [
+            "designation-union", "magnitude-and-size", "unknown-source-values", "bounded-approximate-geometry"
+          ] } } }
+        },
+        "overlayConfiguration": {
+          "$ref": "#/$defs/phase",
+          "properties": { "checks": { "items": { "enum": [
+            "typed-revision", "visibility-isolation", "labels-outlines-style", "retained-unchanged"
+          ] } } }
+        },
+        "performanceAndReplay": {
+          "$ref": "#/$defs/phase",
+          "properties": { "checks": { "items": { "enum": [
+            "bounded-latency", "archive-reopen", "frozen-replay", "original-raw-unchanged"
+          ] } } }
+        }
+      }
+    },
+    "timingSamples": {
+      "type": "array",
+      "minItems": 30,
+      "items": { "type": "number", "minimum": 0 }
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["p95LimitMs", "maxLimitMs", "p95IncreaseLimitMs", "disabledMs", "enabledMs"],
+      "properties": {
+        "p95LimitMs": { "type": "number", "exclusiveMinimum": 0 },
+        "maxLimitMs": { "type": "number", "exclusiveMinimum": 0 },
+        "p95IncreaseLimitMs": { "type": "number", "minimum": 0 },
+        "disabledMs": { "$ref": "#/$defs/timingSamples" },
+        "enabledMs": { "$ref": "#/$defs/timingSamples" }
+      }
+    },
+    "performance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budgetSetAt", "projectedScene", "svgOverlay"],
+      "properties": {
+        "budgetSetAt": { "$ref": "#/$defs/timestamp" },
+        "projectedScene": { "$ref": "#/$defs/timing" },
+        "svgOverlay": { "$ref": "#/$defs/timing" }
+      }
+    },
+    "replay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["captureId", "executionId", "graphRevisionId", "sceneIdentitySha256", "rawSha256Before", "rawSha256After"],
+      "properties": {
+        "captureId": { "$ref": "#/$defs/uuid" },
+        "executionId": { "$ref": "#/$defs/uuid" },
+        "graphRevisionId": { "$ref": "#/$defs/sha256" },
+        "sceneIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "rawSha256Before": { "$ref": "#/$defs/sha256" },
+        "rawSha256After": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "path", "sha256"],
+      "properties": {
+        "role": { "enum": [
+          "release-manifest", "release-checksums", "release-attestations", "star-bundle", "deep-sky-bundle",
+          "lifecycle", "query", "overlay", "performance", "replay",
+          "captured-scene", "replayed-scene", "captured-svg", "reopened-svg", "evidence", "schema-fixture"
+        ] },
+        "path": {
+          "type": "string",
+          "maxLength": 240,
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*(?![\\s\\S])"
+        },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    }
+  }
+}

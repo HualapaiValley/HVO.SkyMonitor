@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "issue": 1388,
+  "executionMode": "synthetic-example",
+  "verdict": "not-run",
+  "summary": "Synthetic schema validation fixture only. No live-canary acceptance run took place. Catalog digests are illustrative.",
+  "sourceCommit": "0000000000000000000000000000000000000000",
+  "releaseTag": null,
+  "imageSha256": null,
+  "startedAt": "2026-11-28T00:00:00Z",
+  "finishedAt": "2026-11-28T00:00:01Z",
+  "target": {
+    "id": "schema-fixture",
+    "platform": "unknown",
+    "camera": "No camera used"
+  },
+  "virtualization": "unknown",
+  "captureSource": "unknown",
+  "hyg42Required": false,
+  "measuredAssociationLayerConflated": false,
+  "catalogs": {
+    "star": {
+      "catalogId": "hyg-v44-production",
+      "packageVersion": "hyg-v4.4-p4-s3-r1",
+      "databaseSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "manifestSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "archiveSha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "deepSky": {
+      "catalogId": "openngc-production",
+      "packageVersion": "openngc-v20260501-p6-s5-r1",
+      "databaseSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "manifestSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "archiveSha256": "6666666666666666666666666666666666666666666666666666666666666666"
+    }
+  },
+  "phases": {
+    "independentCatalogLifecycle": { "verdict": "not-run", "checks": [], "notes": "Illustrative package identities only." },
+    "openNgcQuery": { "verdict": "not-run", "checks": [], "notes": "No projected scene produced." },
+    "overlayConfiguration": { "verdict": "not-run", "checks": [], "notes": "No graph or browser changes made." },
+    "performanceAndReplay": { "verdict": "not-run", "checks": [], "notes": "No physical capture, timing, or replay evidence." }
+  },
+  "performance": null,
+  "replay": null,
+  "artifacts": [
+    {
+      "role": "schema-fixture",
+      "path": "independent-catalog-acceptance-evidence.schema.json",
+      "sha256": "d2eea49d9cea9f9890655de3c8bcad2490df244a49c8914da3ebca9c95946a69"
+    }
+  ]
+}
