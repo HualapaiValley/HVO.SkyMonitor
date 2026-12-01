@@ -1529,7 +1529,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         IReadOnlyList<SourceRow> sources,
         CancellationToken cancellationToken)
     {
-        var (count, bytes, oldest, quarantined) = await ReadActiveTotalsAsync(
+        var (count, bytes, oldest, quarantined, priorPressure, projection) = await ReadPressureTotalsAsync(
             connection, transaction, cancellationToken).ConfigureAwait(false);
         var additionalBytes = 0L;
         var replacedCaptureWork = 0L;
@@ -1537,31 +1537,14 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         {
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
-            command.CommandText = """
-                SELECT EXISTS(
-                    SELECT 1
-                    FROM transient_candidate_sources s
-                    JOIN transient_candidates c ON c.candidate_id = s.candidate_id
-                    WHERE s.raw_capture_row_id = $raw AND c.source_hold_released = 0
-                    UNION ALL
-                    SELECT 1 FROM transient_capture_work
-                    WHERE raw_capture_row_id = $raw AND state = 'pending');
-                """;
-            command.Parameters.AddWithValue("$raw", source.RawCaptureRowId);
-            var held = Convert.ToInt64(
-                await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-                System.Globalization.CultureInfo.InvariantCulture) == 1;
-            if (!held)
+            projection.Configure(command, _required, source.RawCaptureRowId);
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (!reader.GetBoolean(0))
             {
                 additionalBytes = checked(additionalBytes + source.PayloadLength);
             }
-            using var staged = connection.CreateCommand();
-            staged.Transaction = transaction;
-            staged.CommandText = "SELECT EXISTS(SELECT 1 FROM transient_capture_work WHERE raw_capture_row_id = $raw AND state = 'pending');";
-            staged.Parameters.AddWithValue("$raw", source.RawCaptureRowId);
-            replacedCaptureWork += Convert.ToInt64(
-                await staged.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-                System.Globalization.CultureInfo.InvariantCulture);
+            replacedCaptureWork += reader.GetInt64(1);
         }
         var maximumCount = _required
             ? _limits.RequiredMaximumPendingCount
@@ -1573,12 +1556,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             ? _limits.RequiredMaximumOldestAgeMinutes
             : _limits.OptionalMaximumOldestAgeMinutes;
         var age = oldest is null ? TimeSpan.Zero : _timeProvider.GetUtcNow() - oldest.Value;
-        using var pressure = connection.CreateCommand();
-        pressure.Transaction = transaction;
-        pressure.CommandText = "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';";
-        var priorPressure = Convert.ToInt32(
-            await pressure.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture);
         var recovered = quarantined == 0 &&
                         count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
                         !CaptureLanePressureMath.IsAtOrAbovePercentage(
@@ -1894,7 +1871,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         SqliteTransaction transaction,
         CancellationToken cancellationToken)
     {
-        var (count, bytes, oldest, quarantined) = await ReadActiveTotalsAsync(
+        var (count, bytes, oldest, quarantined, prior, _) = await ReadPressureTotalsAsync(
             connection, transaction, cancellationToken).ConfigureAwait(false);
         var maximumCount = _required
             ? _limits.RequiredMaximumPendingCount
@@ -1917,15 +1894,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                       CaptureLanePressureMath.IsAtOrAbovePercentage(
                           bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
                       age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
-        using var read = connection.CreateCommand();
-        read.Transaction = transaction;
-        read.CommandText = "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';";
-        var value = await read.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        if (value is null)
-        {
-            throw new InvalidOperationException("Transient lane pressure state is not initialized.");
-        }
-        var prior = Convert.ToInt32(value, System.Globalization.CultureInfo.InvariantCulture);
         var next = hard || prior == 2 && !recovered ? 2 : warning ? 1 : 0;
         using var update = connection.CreateCommand();
         update.Transaction = transaction;
@@ -2100,6 +2068,20 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 new TransientTimingProvenanceV1(reader.GetString(12), reader.GetString(13))));
         }
         return sources;
+    }
+
+    private async Task<(long Count, long Bytes, DateTimeOffset? Oldest, long Quarantined, int Prior, TransientLanePressure Projection)> ReadPressureTotalsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        var projection = await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false);
+        projection.Configure(command, _required);
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false)) throw new InvalidOperationException("Transient lane pressure state is not initialized.");
+        return (reader.GetInt64(0), reader.GetInt64(1), await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
+            reader.GetInt64(3), reader.GetInt32(4), projection);
     }
 
     private static async Task<(long Count, long Bytes, DateTimeOffset? Oldest, long Quarantined)> ReadActiveTotalsAsync(

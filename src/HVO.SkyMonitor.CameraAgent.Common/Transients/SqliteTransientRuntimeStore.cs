@@ -271,6 +271,13 @@ internal sealed record TransientRuntimeTotals(long Frames, long Candidates, long
 
 internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement, IDisposable
 {
+    // These two finished causal frames provide the predecessor window for another dispatch.
+    // Count older history left by an interrupted retirement, and keep all held bytes in custody accounting.
+    internal const string RecentCausalHistorySql = """
+        SELECT raw_capture_row_id FROM transient_worker_frames
+        WHERE state = 'history' ORDER BY raw_capture_row_id DESC LIMIT 2
+        """;
+
     private static readonly JsonSerializerOptions CaptureContextJson = new(JsonSerializerDefaults.Web);
     private readonly SiloArtifactStorage _silo;
 
@@ -1513,25 +1520,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     {
         using var totals = connection.CreateCommand();
         totals.Transaction = transaction;
-        totals.CommandText = """
-            SELECT
-                (SELECT COUNT(*) FROM transient_capture_work WHERE state IN ('pending', 'quarantined')) +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0),
-                (SELECT COALESCE(SUM(payload_length), 0) FROM raw_captures WHERE raw_capture_row_id IN (
-                    SELECT raw_capture_row_id FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                    UNION
-                    SELECT s.raw_capture_row_id FROM transient_candidate_sources s
-                    JOIN transient_candidates c ON c.candidate_id = s.candidate_id
-                    WHERE c.source_hold_released = 0)),
-                (SELECT MIN(created_unix_ms) FROM (
-                    SELECT created_unix_ms FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                    UNION ALL
-                    SELECT created_unix_ms FROM transient_candidates WHERE source_hold_released = 0)),
-                (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined') +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE phase = 'quarantined') +
-                    (SELECT COUNT(*) FROM transient_candidate_conflicts),
-                (SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient');
-            """;
+        TransientLanePressure.WithHistory.Configure(totals, _required);
         using var reader = await totals.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
