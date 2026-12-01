@@ -12,12 +12,15 @@ VirtualSky and simulated-data completion have their own acceptance criteria.
 
 ## Retained diagnostic evidence
 
-- Full CameraAgent on ARM64 with ASI676MC intermittently stopped near 97–101 durable captures with
-  `ASI_EXP_FAILED` . The camera stayed present at 5 Gbit/s, health stayed Healthy, and the host reported
-  no throttle, container restart, or OOM. Camera close/open recycling failed to prevent recurrence. Full
-  SDK reload reached 105 captures, disturbed cadence, and was reverted.
+- Full CameraAgent on ARM64 with ASI676MC intermittently stopped after 78–101 durable captures.
+  Diagnostics preserved `ASI_EXP_FAILED` after 97 and 101 captures. The camera stayed present at
+  5 Gbit/s. On the later runs, health stayed Healthy with no reported throttle, container restart, or OOM.
+  Camera close/open recycling failed to prevent recurrence. Full SDK reload reached 105 captures,
+  disturbed cadence, and was reverted.
   [Issue #288 findings](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/288) ·
-  [Retained #268 diagnosis](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268#issuecomment-5187685052)
+  [78-capture run](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268#issuecomment-5180773093) ·
+  [97-capture run](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268#issuecomment-5184740460) ·
+  [101-capture run](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268#issuecomment-5185547685)
 - After the failed WiFi connection was replaced with wired Ethernet and the ARM64 host rebooted, three
   no-recycle probes each produced 110 distinct full-frame payloads. The probes ran a directly linked
   native C program on the host, the exact C# `AsiNativeApi` on the host, and that adapter in the
@@ -45,12 +48,13 @@ VirtualSky and simulated-data completion have their own acceptance criteria.
 ## Software and storage baseline
 
 The target is a fresh disposable install on the `0.10.0-beta.1` state-contract baseline,
-`cameraagent-silo-state-v1` , from an operator-approved immutable build of `development/v1` . Use new
+`cameraagent-silo-state-v1`, from an operator-approved immutable build of `development/v1`. Use new
 instance state and an empty versioned bucket with one CameraAgent writer and one pinned stock Silo on a
-private network on each native Linux host. Use local ext4 NVMe and the qualified `MINIO_FS_OSYNC=on`
-setting. Use local storage only for this campaign. Pre-Silo state is outside the baseline. Migration and
-rollback from pre-Silo builds have no supported path. The soak measures local durability during normal
-operation and orderly restart. Abrupt power-loss qualification belongs to #2126.
+private network on each Linux host, with native execution on the target architecture. Use local ext4 NVMe
+and the qualified `MINIO_FS_OSYNC=on` setting. Use local storage only for this campaign. Pre-Silo state
+is outside the baseline. Migration and rollback from pre-Silo builds have no supported path. The soak
+measures local durability during normal operation and orderly restart. Abrupt power-loss qualification
+belongs to #2126.
 [#1964 release decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964) ·
 [Install state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline) ·
 [Cutover contract](cameraagent-silo-cutover.md#2-clean-start-and-release-boundary) ·
@@ -58,21 +62,29 @@ operation and orderly restart. Abrupt power-loss qualification belongs to #2126.
 [Durability setting](../runbooks/cameraagent-silo-runtime.md#durability-setting) ·
 [#2126](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2126)
 
+The retained #268 storage falls outside this campaign's Silo baseline. The ARM64 runtime was on XFS
+on NVMe, and the frozen x64 identity ran on ext4 `/dev/sda1` in a KVM guest. At activation, pin new
+instance-owned state and Silo roots on local ext4 NVMe on each host. Restoring the frozen x64 identity
+also requires an explicit storage decision. For a VM, pin the hypervisor, USB passthrough, virtual disk,
+and backing device. The operator must explicitly authorize any exception to use local ext4 on storage
+other than NVMe for the restored x64 instance. Record the pins and any exception in the campaign manifest.
+[Retained #268 storage pins](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268#issuecomment-5164414201)
+
 `ZwoAsiCameraModule` preflight validates configuration without loading the SDK or touching USB. `ASI676MC`
 and `ASI178MC` are the individually validated model presets. Other models require
 `useUnvalidatedCameraAtOwnRisk: true` and still have to satisfy runtime validation. On native Linux x64 or
 ARM64, `AsiNativeApi` checks the ABI and binds the required exports. The module checks SDK V1.41
 major/minor, selects the camera by exact model and private serial, and checks native geometry, pitch, ADC
 depth, color/CFA, RAW16/bin capability, writable controls, and ROI/control readback. `SelectCamera` skips
-a property probe that throws `AsiException` , including `AsiErrorCode.CameraRemoved` , and requires a
+a property probe that throws `AsiException`, including `AsiErrorCode.CameraRemoved`, and requires a
 unique accessible match. `GetDataAfterExposure` is synchronous into the frame buffer, whose ownership
 stays with the module until the call returns.
 [ZWO configuration](../runbooks/zwo-asi-sdk.md#configuration) ·
 [Module source](../../src/HVO.SkyMonitor.CameraAgent.Modules.Zwo/ZwoAsiCameraModule.cs) ·
 [Native adapter source](../../src/HVO.SkyMonitor.CameraAgent.Modules.Zwo/AsiNativeApi.cs)
 
-Both presets use full-frame bin-1 RGGB RAW16, origin `(0,0)` , byte-aligned little-endian storage,
-`OpaqueContainerV1` , and `StoredContainer` levels `0..65535` . Those levels describe the stored
+Both presets use full-frame bin-1 RGGB RAW16, origin `(0,0)`, byte-aligned little-endian storage,
+`OpaqueContainerV1`, and `StoredContainer` levels `0..65535`. Those levels describe the stored
 container. #288 verifies controls, cadence, byte-for-byte durability and reconstruction of the recorded
 layout and lineage. The ADC-to-container mapping remains unestablished. Controlled RAW8/RAW16 packing and
 a validated stored-code mapping are prerequisites for processing that decodes sensor samples. Physical
@@ -112,11 +124,11 @@ Hardware smoke is a separate preflight signal.
 | ARM64 single-camera soak | ASI676MC, 3552 × 3552, 12-bit ADC, 7,104-byte stride, 25,233,408-byte payload, gain 82 / offset 1 | Only the selected ASI camera attached to the host and only its USB node mapped | Five full CameraAgent/Silo trials |
 | x64 single-camera soak | ASI178MC, 3096 × 2080, 14-bit ADC, 6,192-byte stride, 12,879,360-byte payload, gain 150 / offset 10 | Only the selected ASI camera attached to the host and only its USB node mapped | Five full CameraAgent/Silo trials |
 | ARM64 multi-camera isolation | Same ARM64 camera, controls, cable, and port | Add the ASI676MM and ASI120MM Mini from the retained topology on separate buses, each unmapped and idle | Restricted inventory probe, then one full CameraAgent/Silo trial |
-| x64 multi-camera isolation | Same x64 camera, controls, cable, and port | Add the operator-approved ASI inventory devices on separate buses, each unmapped and idle | Restricted inventory probe, then one full CameraAgent/Silo trial |
+| x64 multi-camera isolation (conditional) | Same x64 camera, controls, cable, and port | Add the operator-approved ASI inventory devices on separate buses, each unmapped and idle | Restricted inventory probe, then one full CameraAgent/Silo trial. Required only when the activated x64 topology connects multiple ASI cameras on the same host/controller. |
 
 In each multi-camera probe retain host and SDK inventory, per-index property results, actual container
 access, and evidence of the selected session. Require the unmapped entries to be skipped when the property
-probe returns `CameraRemoved` , and require the selected camera alone to produce exposures. Include a
+probe returns `CameraRemoved`, and require the selected camera alone to produce exposures. Include a
 separate negative preflight with the selected node withheld. Selection must fail closed with zero
 exposures and zero admissions. Restore the declared mapping before the soak. If the multi-camera setup
 cannot expose the inaccessible-entry case, retain the observation and leave that coverage provisional. A
@@ -132,11 +144,12 @@ historical failure range. Keep one acquisition session per trial without camera 
 SDK reload during acquisition. The proposed bounds reuse #268's interval limits. Each of 287 measured
 start intervals must be at least 24.9 s, with median at most 25.5 s, p95 at most 27.5 s, and maximum at
 most 30 s. Each measured start must reach durable local admission in under 25 s. Bound measured
-acquisition to 125 minutes from its first start. Verify in preflight that the trial controls can pause
-intake at the declared capture count, and bound drain to 10 minutes after the pause. Freeze run order,
-stop limits, timing bounds, and the approved reset rule before measurement. Readiness, warmups, drain,
-ordinary restart, and evidence export have separate timing boundaries. Retain every declared attempt,
-including aborted and failed trials.
+acquisition from its first start through final durable admission to 130 minutes. With nearest-rank p95,
+the interval limits allow up to 127 min 19.5 s between the first and last starts, plus under 25 s for
+final admission. Verify in preflight that the trial controls can pause intake at the declared capture
+count, and bound drain to 10 minutes after the pause. Freeze run order, stop limits, timing bounds, and
+the approved reset rule before measurement. Readiness, warmups, drain, ordinary restart, and evidence
+export have separate timing boundaries. Retain every declared attempt, including aborted and failed trials.
 [#268 campaign record](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268) ·
 [Warmup variation rationale](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/268#issuecomment-5182903481)
 · [Measurement record](performance-validation.md#3-evidence-record)
@@ -225,14 +238,14 @@ cancellations.
 | Diagnostic or incomplete attempt | Same identity and timeline records, actual run boundary, failure/status transitions, available state and USB/initiation evidence, missing fields with reasons, and cleanup proof. Keep preflight refusals and cancellation separate from successful capture totals. |
 | Cleanup and sharing | Record process exit and device release, final owned-container/resource inventory and retained state, and the outcome of any failed cleanup. Remove credentials, raw serials, internal network and filesystem identities from shared copies. Seal an independently manifested sanitized bundle when sharing; restrict private originals and raw scene bytes to authorized custody. |
 
-Write a `manifest.json` per trial or diagnostic and one for the campaign. Record `schemaVersion` ,
-`sourceSha` , `campaignId` , `outcome` , and when applicable `stratum` and `attempt` . Include each
-evidence member under a unique root-relative `files[].path` , `files[].bytes` as exact byte count, and
+Write a `manifest.json` per trial or diagnostic and one for the campaign. Record `schemaVersion`,
+`sourceSha`, `campaignId`, `outcome`, and when applicable `stratum` and `attempt`. Include each
+evidence member under a unique root-relative `files[].path`, `files[].bytes` as exact byte count, and
 `files[].sha256` as uppercase SHA-256. Use paths without traversal or control characters. `fileCount` is
 the number of listed files and `totalBytes` is the sum of their lengths. Sort paths and account for every
 required regular file. Exclude each manifest from its own inventory. The campaign inventory includes the
 child manifests. With the same compact sorted JSON output and trailing newline as
-`jq -cS 'del(.evidenceIdentitySha256)'` , compute the uppercase SHA-256 into `evidenceIdentitySha256` .
+`jq -cS 'del(.evidenceIdentitySha256)'`, compute the uppercase SHA-256 into `evidenceIdentitySha256`.
 
 Run `./scripts/issue-268-verify-manifest MANIFEST ROOT` on each compatible manifest. It recomputes the
 canonical identity, checks declared count/byte totals and unique paths, and resolves each member under the
@@ -248,15 +261,18 @@ workload and durability schema. [Manifest verifier](../../scripts/issue-268-veri
 
 The operator records activation, scheduling and access approval in #288 after selecting the ARM64 and x64
 equipment and authorizing the controlled power, cooling and USB setup. The approval identifies the frozen
-x64 baseline to restore or explicitly authorizes a replacement. Before capture, approve and freeze the
-source, host and workload manifests, the safety and resource bounds, and any conditional reset allowance.
+x64 baseline to restore, with its storage decision, or explicitly authorizes a replacement. Before
+capture, approve and freeze the source, host and workload manifests, the safety and resource bounds,
+and any conditional reset allowance. Record whether the activated x64 topology requires the isolation row.
 Until then this document supplies preparation only and #288 remains open under RM-012.
 [Authoritative issue #288](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/288) ·
 [Operator deferral](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/288#issuecomment-5463646632)
 
-**Accepted** applies to a pinned configuration with all declared clean trials and isolation probes passing
-the cadence, fault, resource, durability, and evidence rules. An issue can also reach an accepted
-diagnostic outcome when a deterministic reproducer isolates the failing layer and the required
+**Accepted** requires evidence from the ARM64 restricted-inventory probe and selected-node-withheld
+negative preflight, plus the same x64 probes when the conditional x64 isolation row applies. For clean
+soak qualification, the required probes and all declared full trials, including applicable isolation
+trials, must pass the cadence, fault, resource, durability, and evidence rules. A deterministic reproducer
+can also support an accepted diagnostic outcome when it isolates the failing layer and the required
 restricted-container behavior is tested and documented. Such a diagnosis leaves the affected configuration
 without a clean soak qualification.
 
@@ -268,9 +284,10 @@ capability or acceptance boundary. Scope that decision to the exact model, setti
 topology demonstrated.
 
 Record the outcome and manifest anchors in #288, the authoritative live status tracker. The operator can
-close #288 once five clean sustained trials on each target rig and the restricted multi-camera isolation
-evidence have been accepted, or a deterministic failing-layer diagnosis and the required isolation
-evidence have been accepted. Publish the bounded results as hardware qualification. Pixel decoding and
-celestial acceptance proceed under their own evidence requirements.
+close #288 after accepting either five clean sustained trials on each target rig plus the applicable
+full isolation trials or a deterministic failing-layer diagnosis. Both routes require accepted ARM64
+isolation evidence and, when the conditional x64 row applies, accepted x64 isolation evidence. Publish
+the bounded results as hardware qualification. Pixel decoding and celestial acceptance proceed under
+their own evidence requirements.
 [Issue #288 acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/288) ·
 [Documentation ownership](../README.md)
