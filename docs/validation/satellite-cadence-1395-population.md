@@ -1,6 +1,8 @@
 # Satellite cadence with a representative orbital population · #1395 Slice 4
 
-On the M5 Max W1 run, **24/26 baseline exposures** and **12/26 satellite-enabled exposures** published their complete causal result before the next actual image. The 12 enabled completions covered named targets. The other 14 exposures returned explicit incomplete results. The longest complete publication took 962.5 ms. All four exposures that requested full-catalog coverage exceeded the 32-track limit. This workload fails the five-second completeness requirement.
+On the M5 Max W1 run, **all 26 terminal statuses in each arm were readable before the next actual completed image**, for zero wall-clock timing misses. The baseline published **24/26 complete causal results**. The enabled arm published **12/26 complete causal results** for named targets, the workload’s completeness ceiling on any hardware with these inputs and caps.
+
+Ten enabled exposures produced the intended explicit incomplete result for deliberately degraded inputs (two each of `Stale`, `Missing`, `PoorClock`, `PoorGeometry` and `Clipping`). The four full-catalog exposures exceeded the capture recipe’s **32-track cap**. Exposures 5 and 18 also exceeded the detector’s **32-candidate cap**. The full survey found 1,379–1,403 visible tracks per active exposure.
 
 ## Workload and publication contract
 
@@ -12,14 +14,15 @@ On every enabled exposure with active elements, including warm-up, the shutter s
 
 Timing starts when VirtualSky returns the completed pixel buffer. Each arm hashes and publishes the exact raw bytes and descriptor through the local atomic file publisher. A separate worker reopens the three checksummed sources, normalizes the target, and runs the causal detector. The baseline endpoint is readback of its extraction and detector receipt. The enabled endpoint also requires the capture-bound prediction, assessment when candidates exist, grouped SVG when complete, and final local status readback. The pose comes from a separate synthetic stellar fit for the exact capture. The worker receives the checksummed raw bytes and descriptors and a reconstruction configuration with the camera’s optical scenario removed. Production detection and association receive no optical labels. The detector uses the empty star-mask catalog from Slice 1. All 560 catalog stars are available to the virtual camera and its rendered stellar background enters the detector as pixels. The independent scorer opens the test-only truth sidecar after both arms finish. [Processing and readback](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/SatellitePopulationProcessing.cs) · [Optics and scoring](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/SatellitePopulationScene.cs)
 
-A complete result must be retrievable **before the next actual completed image**. A late complete result and an incomplete, dropped or missing result each miss that deadline. Time to read an explicit incomplete status is recorded separately. The bounded dispatch queue holds four descriptors and preserves the raw on overflow. Samples every 100 ms and at admission and completion distinguish work waiting for the worker from all admitted, unsettled work. The drain limit is 45 s, and the sampled process working-set budget is 4 GiB. This fixture publishes causal products only. Centered N−2…N+2 timing and actual contributor counts are measured independently in the earlier slices. [Cadence harness](satellite-cadence-1395.md) · [Installed publication](satellite-cadence-1395-installed.md) · [Contention and recovery](satellite-cadence-1395-contention.md)
+The fixture’s on-time complete count requires a complete result retrievable **before the next actual completed image**. Late complete, incomplete, dropped and missing results each miss that criterion. The timing measurement records when the terminal status, including an explicit incomplete result, becomes readable. The bounded dispatch queue holds four descriptors and preserves the raw on overflow. Samples every 100 ms and at admission and completion distinguish work waiting for the worker from all admitted, unsettled work. The drain limit is 45 s, and the sampled process working-set budget is 4 GiB. This fixture publishes causal products only. Centered N−2…N+2 timing and actual contributor counts are measured independently in the earlier slices. [Cadence harness](satellite-cadence-1395.md) · [Installed publication](satellite-cadence-1395-installed.md) · [Contention and recovery](satellite-cadence-1395-contention.md)
 
 ## Measured W1 cadence
 
 | Measurement | Satellite work disabled | Satellite work enabled |
 | --- | ---: | ---: |
-| Complete results before next arrival | 24 / 26 | 12 / 26 |
-| Late complete / incomplete misses | 0 / 2 | 0 / 14 |
+| Terminal statuses read before next arrival | 26 / 26 | 26 / 26 |
+| Complete causal results | 24 / 26 | 12 / 26 |
+| Explicit incomplete results | 2 / 26 | 14 / 26 |
 | Inter-arrival range, ms | 4,957.2–5,022.8 | 4,978.3–5,019.3 |
 | Device readout after the 1,000 ms shutter, ms | 53.1–126.0 | 54.5–83.9 |
 | Complete result p50 / p95 / max, ms (n) | 315.8 / 394.2 / 422.6 (24) | 837.7 / — / 962.5 (12) |
@@ -38,7 +41,7 @@ A complete result must be retrievable **before the next actual completed image**
 | Raw admission to worker start, p50 / max ms | 0.052 / 0.073 | 0.043 / 0.062 |
 | Drain after sentinel, ms / remaining work | 3.1 / 0 | 0.5 / 0 |
 
-Latency distributions use nearest-rank observations. P95 requires at least 20 observations in that distribution and p99 requires 100. Neither arm has enough observations for p99. A dash denotes insufficient observations. The admission and worker-start stamps capture short waits between backlog samples. The successive shutters share background frames, so the percentiles describe this run. Incomplete results enter the terminal-status distribution and count as deadline misses. Process totals cover warm-up through drain, with the prepared catalog resident in both arms. The baseline ran first in the same process, so the comparison includes JIT and cache effects. Logical I/O counts fixture payload operations. Physical disk traffic, kernel buffers and native allocations were uninstrumented.
+Latency distributions use nearest-rank observations. P95 requires at least 20 observations in that distribution and p99 requires 100. Neither arm has enough observations for p99. A dash denotes insufficient observations. The admission and worker-start stamps capture short waits between backlog samples. The successive shutters share background frames, so the percentiles describe this run. The terminal-status distribution includes the time to read explicit incomplete results. Process totals cover warm-up through drain, with the prepared catalog resident in both arms. The baseline ran first in the same process, so the comparison includes JIT and cache effects. Logical I/O counts fixture payload operations. Physical disk traffic, kernel buffers and native allocations were uninstrumented.
 
 ### Per-exposure deadlines
 
@@ -75,7 +78,7 @@ All times are milliseconds from completed-image availability. The gap is the mea
 
 ### Full population and fault behavior
 
-All 22 measured exposures with active elements visited 16,754 distinct objects apiece, for 368,588 object visits. Those searches returned 1,379–1,403 tracks per exposure. On measured exposure 5, one batch reported `IncompleteInterval`, and its full-catalog result was withheld. Two batches also reported that reason during the second warm-up. The historical and missing exposures each supply their own input. Successful named-target overlays cover the objects in their capture plan.
+All 22 measured exposures with active elements visited 16,754 distinct objects apiece, for 368,588 object visits. On measured exposure 5, one batch reported `IncompleteInterval`, and its full-catalog result was withheld. Two batches also reported that reason during the second warm-up. The historical and missing exposures each supply their own input. Successful named-target overlays cover the objects in their capture plan.
 
 | Exposure | Survey probes | Visible / clipped tracks | Capture objects evaluated / requested | Returned tracks | Extracted candidates |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,7 +111,9 @@ The 0.5 s clock-error bound exceeds the association limit of 0.05 s and produced
 | Faint | 2 | 0 | 2 | 2 | 0 | 2 | 0 | 0 |
 | **Total** | 204 | 94 | 110 | 200 | 8 | 192 | 0 | 3 |
 
-Both meteors and both aircraft-like streaks produced measured candidates classified as `Unidentified`. Neither empty control produced a candidate. The bright ISS and train cases expose missed associations even where the pixel detector found the streak. Of the 110 missed detections, 108 came from crowded exposures and two from the faint control. The count includes signals withheld by the detector cap. These counts describe this published synthetic cohort.
+Both meteors and both aircraft-like streaks produced measured candidates classified as `Unidentified`. Neither empty control produced a candidate. The bright ISS and train cases expose missed associations even where the pixel detector found the streak. The short W1 ISS streak failed the existing 25% length-mismatch check and remains a #530 follow-up. Of the 110 missed detections, 108 came from crowded exposures and two from the faint control. The count includes signals withheld by the detector cap.
+
+The noise-free synthetic pose fit had about `3.4e-13 px` of error, which pinned the association tolerance at its `1 px` minimum. The zero false matches were measured at that strictest tolerance.
 
 ## Run artifacts
 
@@ -154,17 +159,18 @@ The manifest was written before acquisition. Both arms used commit `53dc8fdef315
 
 ## Reproduction
 
-Run from the repository root with the pinned SDK first on the path. The measured host used native macOS 27.0.1 (26A434), Darwin 27.0.0, an Apple M5 Max with 18 logical CPUs, 128 GiB RAM, internal APFS SSD storage, and .NET 10.0.15 ARM64. The benchmark takes about five minutes plus setup. It writes into a new run directory on every invocation. The `Manual` category and environment opt-in follow Slice 1. Check out the measurement commit above to reproduce the recorded code and merge base. Both operating modes share the same binary, raw inputs and camera settings.
+Run from the repository root with the pinned SDK and `flock` on `PATH`. Set `TMPDIR` to a short private temporary directory and `HVO_1395_BUILD_LOCK` to the host’s shared build lock file. The measured host used native macOS 27.0.1 (26A434), Darwin 27.0.0, an Apple M5 Max with 18 logical CPUs, 128 GiB RAM, internal APFS SSD storage, and .NET 10.0.15 ARM64. The benchmark takes about five minutes plus setup. It writes into a new run directory on every invocation. The `Manual` category and environment opt-in follow Slice 1. Check out the measurement commit above to reproduce the recorded code and merge base. Both operating modes share the same binary, raw inputs and camera settings.
 
 ```bash
-export PATH="$HOME/.dotnet:/opt/homebrew/bin:$PATH"
-export MSBUILDDISABLENODEREUSE=1 TMPDIR=/tmp/s1395p
+: "${TMPDIR:?Set a short private temporary directory}"
+export MSBUILDDISABLENODEREUSE=1 TMPDIR
 mkdir -p "$TMPDIR" && chmod 0700 "$TMPDIR"
 test "$(dotnet --version)" = 10.0.402
 unset DOCKER_HOST
 solution=HVO.SkyMonitor.v9.slnx
 project=tests/HVO.SkyMonitor.CameraAgent.Tests
-gate=/tmp/hvo-heavy-gate.lock
+gate=${HVO_1395_BUILD_LOCK:?Set the shared build lock file}
+disabled_docker_host="unix://${TMPDIR%/}/hvo-no-docker.sock"
 export HVO_1395_EVIDENCE_ROOT="$PWD/TestResults/1395-population/measured"
 export HVO_1395_CANDIDATE="$(git rev-parse HEAD)"
 export HVO_1395_BASELINE="$(git merge-base HEAD origin/development/v1)"
@@ -173,24 +179,24 @@ mkdir -p "$HVO_1395_EVIDENCE_ROOT"
 skia="$HOME/.nuget/packages/skiasharp.nativeassets.macos/4.158.0/runtimes/osx/native"
 sqlite="$HOME/.nuget/packages/sqlitepclraw.lib.e_sqlite3/3.53.3/runtimes/osx-arm64/native"
 
-/opt/homebrew/bin/flock --close "$gate" dotnet tool restore
-/opt/homebrew/bin/flock --close "$gate" dotnet restore "$solution"
-/opt/homebrew/bin/flock --close "$gate" dotnet build "$solution" --no-restore -c Release -warnaserror
-DOCKER_HOST=unix:///tmp/hvo-no-docker.sock /opt/homebrew/bin/flock --close "$gate" \
+flock --close "$gate" dotnet tool restore
+flock --close "$gate" dotnet restore "$solution"
+flock --close "$gate" dotnet build "$solution" --no-restore -c Release -warnaserror
+DOCKER_HOST="$disabled_docker_host" flock --close "$gate" \
   env DYLD_LIBRARY_PATH="$skia:$sqlite" dotnet test "$project" -c Release --no-build \
   --filter 'TestCategory=Unit&FullyQualifiedName~SatellitePopulationTests'
-/opt/homebrew/bin/flock --close "$gate" env DYLD_LIBRARY_PATH="$skia" \
+flock --close "$gate" env DYLD_LIBRARY_PATH="$skia" \
   dotnet test "$project" -c Release --no-build \
   --filter 'TestCategory=Manual&FullyQualifiedName~SatellitePopulationPerformanceTests' \
   --results-directory "$HVO_1395_EVIDENCE_ROOT" --logger 'trx;LogFileName=population.trx'
-/opt/homebrew/bin/flock --close "$gate" dotnet build \
+flock --close "$gate" dotnet build \
   scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj -c Release
-/opt/homebrew/bin/flock --close "$gate" dotnet \
+flock --close "$gate" dotnet \
   scripts/test-categories/bin/Release/net10.0/HVO.SkyMonitor.TestCategoryAudit.dll
-/opt/homebrew/bin/flock --close "$gate" dotnet format "$solution" --no-restore --verify-no-changes \
+flock --close "$gate" dotnet format "$solution" --no-restore --verify-no-changes \
   --include "$project"/Capture/Processing/SatellitePopulation*.cs
-/opt/homebrew/bin/flock --close "$gate" dotnet build "$solution" --no-restore -c Debug -warnaserror
-/opt/homebrew/bin/flock --close "$gate" env UseAppHost=false ./scripts/package:audit
+flock --close "$gate" dotnet build "$solution" --no-restore -c Debug -warnaserror
+flock --close "$gate" env UseAppHost=false ./scripts/package:audit
 ./scripts/docs:audit-operations
 ./scripts/release:changelog --check
 git diff --check origin/development/v1...HEAD
@@ -200,6 +206,8 @@ git merge-tree --write-tree origin/development/v1 HEAD
 For a later replay of this exact revision, set the manifest’s merge base to the recorded SHA if the target branch has advanced past the measurement commit. Set the hardware description to the machine being measured. The category audit runs as a managed DLL because the repository’s default apphost targets Linux. The macOS native library path supplies the renderer for grouped SVG. SQLite is used by earlier contract tests in the wider Unit selection. Slice 4’s publication fixture uses managed file I/O. The publisher flushes each file and reopens it by checksum. Directory synchronization is implemented on Linux. The macOS measurements establish local retrievability with file flushing.
 
 Each run directory contains `manifest.json`, `results.json`, `population.csv`, private scoring input `truth.json` and `SHA256SUMS`. The two arm directories retain the raw buffers, descriptors, extractions, predictions, assessments, statuses and completed overlays. The first meteor crossing also has a lossless big-endian Mono16 PGM and separate detector and prediction SVGs. Open the combined SVG from the same exposure to inspect both layers in their common W1 coordinates. From the run directory, verify all artifacts with `shasum -a 256 -c SHA256SUMS`. The generation pins reproduce across runs. Capture identifiers, publication stamps, resource samples and the resulting run hashes identify each individual measurement.
+
+Borderline streaks with association scores near the `1.0` cutoff can shift the exact ID count by about ±1 across runs. An independent replay produced 7/200 correct IDs using the same raw pixels and detections as the recorded 8/200 run.
 
 ## Validation and remaining acceptance
 
@@ -217,13 +225,17 @@ To reproduce the two broader Unit selections, reuse the environment, project and
 ```bash
 camera_filter='TestCategory=Unit&(FullyQualifiedName~SatellitePopulationTests|FullyQualifiedName~SatelliteCadenceHarnessTests|FullyQualifiedName~CelesTrakGpNormalizerTests|FullyQualifiedName~ConnectionPoolClearContractTests)'
 processing_filter='TestCategory=Unit&(FullyQualifiedName~CaptureOrbitalPredictionRecipeTests|FullyQualifiedName~CausalSatelliteAssociationTests)'
-DOCKER_HOST=unix:///tmp/hvo-no-docker.sock /opt/homebrew/bin/flock --close "$gate" \
+DOCKER_HOST="$disabled_docker_host" flock --close "$gate" \
   env DYLD_LIBRARY_PATH="$skia:$sqlite" dotnet test "$project" -c Release --no-build --filter "$camera_filter"
-DOCKER_HOST=unix:///tmp/hvo-no-docker.sock /opt/homebrew/bin/flock --close "$gate" \
+DOCKER_HOST="$disabled_docker_host" flock --close "$gate" \
   env DYLD_LIBRARY_PATH="$skia:$sqlite" dotnet test tests/HVO.SkyMonitor.Processing.Tests -c Release --no-build --filter "$processing_filter"
 ./scripts/ci:classify pull_request origin/development/v1 HEAD
 ```
 
 The classifier selected `mode=full`, `cameraagent=true`, `complete=false`, `deployment=false` and `docs_fast_path=false`. The target branch uses **Development v1 / Preflight** and **Development v1 / Build and Unit**. Those protected Linux checks are downstream of this local branch handoff.
 
-Slice 4 supplies the AC 4 representative-population comparison and the synthetic sensor cases in AC 5. The installed stock Silo has separate measurements from Slice 2. Running this population through the installed system and establishing a supported machine-specific five-second configuration remain open under #1395. The held-out accuracy evaluation belongs to #530, physical Pi 5 qualification to #1171, and physical on-sky sensitivity requires additional evidence. [Installed Silo measurements](satellite-cadence-1395-installed.md) · [Parent cadence qualification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) · [Held-out accuracy](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530) · [Pi 5 qualification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1171)
+Slice 4 supplies the AC 4 representative-population comparison and the AC 5 synthetic sensor cases described here. The injected streaks have fixed brightness during their visible segments. Inactive-object and rocket-body records serve only as orbital inputs.
+
+- AC 5 still needs immutable real-sensor cases under #529/#530 with test-only truth. These include ISS, constellation alternatives, inactive objects and rocket bodies where data exists, faint, clipped and variable-brightness streaks, a meteor crossing a prediction, aircraft-like confusers and no-satellite controls. Publication of representative raw, detection, prediction and combined images with checksums and reproduction commands also remains open. The artifact table records hashes for this synthetic run. [Predicted tracks #529](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529) · [Association and held-out accuracy #530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530)
+- #1395 still needs a run of this population through installed stock Silo and a supported machine-specific five-second configuration. Should an explicit incomplete result returned on time for a deliberately degraded input count against the supported five-second claim? [Installed Silo measurements](satellite-cadence-1395-installed.md) · [Parent cadence qualification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
+- #530 tracks the held-out accuracy evaluation, and #1171 tracks physical Pi 5 qualification. Physical on-sky sensitivity requires additional evidence. [Pi 5 qualification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1171)
