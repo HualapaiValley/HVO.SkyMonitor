@@ -125,6 +125,10 @@ public sealed partial class ProtectedDeploymentLocationStore(
     private DeploymentLocationHistory? _history;
     private DeploymentLocationHistory? _bootstrapHistory;
     private RetainedIntegrityLedger? _integrity;
+    private readonly Lock _disposeLock = new();
+    private readonly object _lifetime = new();
+    private readonly CancellationTokenSource _shutdown = new();
+    private int _activeOperations;
     private bool _disposed;
     private ManualDeploymentLocationRecord? _manual;
     private DeploymentLocationSeed? _configurationSeed;
@@ -164,35 +168,38 @@ public sealed partial class ProtectedDeploymentLocationStore(
     }
 
     public ValueTask<DeploymentLocationSnapshot> InitializeAsync(DeploymentLocationSeed seed, CancellationToken cancellationToken)
-        => RunFullVerificationAsync(seed, false, null, cancellationToken);
+        => RunVerificationAsync(seed, strict: false, fullScrub: true, null, cancellationToken);
 
     public ValueTask<DeploymentLocationSnapshot> VerifyInstallationAsync(DeploymentLocationSeed seed, CancellationToken cancellationToken)
-        => InitializeCoreAsync(seed, strictRetainedValidation: true, fullScrub: false, null, cancellationToken);
+        => RunVerificationAsync(seed, strict: true, fullScrub: false, null, cancellationToken);
 
     public ValueTask<DeploymentLocationSnapshot> FullVerifyAsync(DeploymentLocationSeed seed, CancellationToken cancellationToken)
-        => RunFullVerificationAsync(seed, true, null, cancellationToken);
+        => RunVerificationAsync(seed, strict: true, fullScrub: true, null, cancellationToken);
 
-    public async ValueTask<DeploymentLocationSnapshot> LoadCurrentAsync(DeploymentLocationSeed seed, bool verification,
+    public ValueTask<DeploymentLocationSnapshot> LoadCurrentAsync(DeploymentLocationSeed seed, bool verification,
         Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
-    {
-        return await InitializeCoreAsync(seed, strictRetainedValidation: verification, fullScrub: false,
-            configurationStillCurrent, cancellationToken, startupRecentOnly: !verification).ConfigureAwait(false);
-    }
+        => RunVerificationAsync(seed, verification, fullScrub: false, configurationStillCurrent, cancellationToken, startupRecentOnly: !verification);
 
     public ValueTask<DeploymentLocationSnapshot> ScrubCurrentAsync(DeploymentLocationSeed seed,
         Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
-        => RunFullVerificationAsync(seed, false, configurationStillCurrent, cancellationToken, allowIncremental: true);
+        => RunVerificationAsync(seed, strict: false, fullScrub: true, configurationStillCurrent, cancellationToken, allowIncremental: true);
 
     public ValueTask<DeploymentLocationSnapshot> FullScrubCurrentAsync(DeploymentLocationSeed seed,
         Func<bool> configurationStillCurrent, CancellationToken cancellationToken)
-        => RunFullVerificationAsync(seed, false, configurationStillCurrent, cancellationToken);
+        => RunVerificationAsync(seed, strict: false, fullScrub: true, configurationStillCurrent, cancellationToken);
 
-    private async ValueTask<DeploymentLocationSnapshot> RunFullVerificationAsync(DeploymentLocationSeed seed,
-        bool strict, Func<bool>? configurationStillCurrent, CancellationToken cancellationToken, bool allowIncremental = false)
+    private async ValueTask<DeploymentLocationSnapshot> RunVerificationAsync(DeploymentLocationSeed seed,
+        bool strict, bool fullScrub, Func<bool>? configurationStillCurrent, CancellationToken cancellationToken,
+        bool startupRecentOnly = false, bool allowIncremental = false)
     {
-        await _scrubGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try { return await InitializeCoreAsync(seed, strict, true, configurationStillCurrent, cancellationToken, allowIncremental: allowIncremental).ConfigureAwait(false); }
-        finally { _scrubGate.Release(); }
+        using var operation = BeginOperation(cancellationToken);
+        if (fullScrub) await _scrubGate.WaitAsync(operation.Token).ConfigureAwait(false);
+        try
+        {
+            return await InitializeCoreAsync(seed, strict, fullScrub, configurationStillCurrent, operation.Token,
+                startupRecentOnly, allowIncremental).ConfigureAwait(false);
+        }
+        finally { if (fullScrub) _scrubGate.Release(); }
     }
 
     private async ValueTask<DeploymentLocationSnapshot> InitializeCoreAsync(
@@ -441,7 +448,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
         string idempotencyKey,
         CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var operation = BeginOperation(cancellationToken);
+        await _gate.WaitAsync(operation.Token).ConfigureAwait(false);
         try
         {
             // Search the durable replay window, which is larger than the operator-facing history projection.
@@ -459,6 +467,8 @@ public sealed partial class ProtectedDeploymentLocationStore(
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        using var operation = BeginOperation(cancellationToken);
+        cancellationToken = operation.Token;
         var started = Stopwatch.GetTimestamp();
         var outcome = "failed";
         using var activity = DeploymentLocationTelemetry.ActivitySource.StartActivity("deployment-location.manual");
@@ -1770,14 +1780,57 @@ public sealed partial class ProtectedDeploymentLocationStore(
         }
     }
 
+    // A scrub can temporarily release both the store gate and the ledger barrier.
+    // Keep its whole operation (including the final reacquisition) inside the store lifetime.
+    private Operation BeginOperation(CancellationToken cancellationToken)
+    {
+        lock (_lifetime)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var operation = new Operation(this, cancellationToken);
+            _activeOperations++;
+            return operation;
+        }
+    }
+
+    private readonly struct Operation(ProtectedDeploymentLocationStore owner, CancellationToken cancellationToken) : IDisposable
+    {
+        private readonly CancellationTokenSource? _linked = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(owner._shutdown.Token, cancellationToken)
+            : null;
+
+        internal CancellationToken Token => _linked?.Token ?? owner._shutdown.Token;
+
+        public void Dispose()
+        {
+            _linked?.Dispose();
+            lock (owner._lifetime)
+            {
+                if (--owner._activeOperations == 0 && owner._disposed) Monitor.PulseAll(owner._lifetime);
+            }
+        }
+    }
+
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _integrity?.Dispose();
-        _gate.Dispose();
-        _scrubGate.Dispose();
-        GC.SuppressFinalize(this);
+        lock (_disposeLock)
+        {
+            lock (_lifetime)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
+            _shutdown.Cancel();
+            lock (_lifetime)
+            {
+                while (_activeOperations != 0) Monitor.Wait(_lifetime);
+            }
+            _shutdown.Dispose();
+            _integrity?.Dispose();
+            _gate.Dispose();
+            _scrubGate.Dispose();
+            GC.SuppressFinalize(this);
+        }
     }
 
     private sealed record DeploymentLocationHistory(

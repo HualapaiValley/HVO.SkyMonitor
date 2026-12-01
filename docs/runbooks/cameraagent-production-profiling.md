@@ -9,15 +9,15 @@ retention, and restore workflows belong to the
 
 ## Configure and read the signals
 
-Set `Telemetry__ProductionProfiling` before starting the instance. `Baseline`
-(the default) keeps the existing runtime, scrape, and configured OTLP behavior.
-`Enabled` adds the bounded profile below to the existing telemetry pipeline.
-Use it on a disposable instance or authorized soak until the
-[qualification campaign](../validation/cameraagent-profiling-qualification.md)
-establishes the overhead budget on the intended host. `Disabled` is the
-comparison control. It leaves local console logs and health available while
-skipping metrics and trace collection and all OTLP export. Keep console
-verbosity identical in all three cases.
+Set `Telemetry__ProductionProfiling` before starting the instance. The default,
+`Baseline`, collects ordinary CameraAgent and runtime metrics with bounded views
+and uses 1% parent-based root trace sampling. `Enabled` adds the workload and
+Blazor circuit instruments. Both modes apply the same limits to their Prometheus
+and configured OTLP readers. W1 Mono16 met the measured overhead limits with
+Enabled. Keep Baseline for W2 RGGB16 and qualify an installed device with its
+own canary. `Disabled` leaves console logging and health available and turns
+off metrics, traces and OTLP export. Keep console verbosity identical when
+comparing modes. [Workload measurements](../validation/cameraagent-telemetry-overhead-244.md#stock-silo-overhead)
 
 Load [prometheus.yml](../../deploy/observability/cameraagent/prometheus.yml) and
 the [rules](../../deploy/observability/cameraagent/cameraagent.rules.yml) into
@@ -40,44 +40,48 @@ before declaring recovery.
 | Is CameraAgent CPU-bound? | `dotnet.process.cpu.time` rate gives CPU cores used. Compare with quota and cgroup throttled periods. | A high value identifies pressure. Use on-CPU stacks to locate work. |
 | Is memory managed, native, or cache pressure? | Process working set, allocations, GC collections and pause time, heap generation sizes including LOH/POH, and cgroup memory/current limit and OOM events. | RSS includes native memory and mapped pages. Compare trends before asking for a managed heap or native profile. |
 | Are workers blocked or starving? | ThreadPool queue/workers, monitor contentions and exceptions, plus ingress/lane SQLite lock waits, processing dependency waits, and storage lifecycle waits. | These are selected waits and aggregate signals. Compare repeated stacks or an approved contention capture. |
-| Is work piling up? | Ingress, lane, graph and outbox pending counts and oldest age. Use pending bytes where exposed, retry/quarantine counters and commit or completion rates. `camera_agent.ingress.projected_scene.backlog` covers staged scenes. `camera_agent.workload.materialization.pending` counts on-demand saves waiting for storage. | Graph pending is aggregate. Attribute sustained growth with accepted/processed rates and the configured dependency graph. |
-| Is SQLite slow or contended? | `camera_agent.workload.duration` for `sqlite_write` and `sqlite_checkpoint`, plus existing ingress transaction, checkpoint and lane lock metrics. `busy` and `locked` are terminal SQLite return codes. `incomplete` on a passive checkpoint means some WAL frames stayed uncheckpointed. | Provider-internal retries that ultimately succeed are only reflected in elapsed time. No SQL text or statements are collected. |
-| Is the filesystem, Silo, HTTP or network delaying work? | Compare ingress atomic publication and configured Silo readiness/publication duration and outcome against local HTTP status/duration, process I/O, block-device stalls, cgroup I/O PSI and network counters. Silo timings include readiness checks or an explicit publication attempt. | Host signals can aggregate unrelated work. Match the device and interval, then use host attribution. |
-| Is UI or layered-product work material? | Active and connected Blazor circuits, Current Sky refresh latency, staged scene serialization duration/bytes, SVG cache hit/miss/eviction, SVG render wall latency and current-thread allocations, and compositor/encoder latency. Refresh `observed` describes duration and `incomplete` records a deadline. | Circuit errors use operational logs and process error signals. SVG CPU stacks require a short profile. Current-thread allocation excludes native allocations and other threads. |
+| Is work piling up? | Ingress, lane, graph and local replay pending counts and oldest age. Use pending bytes where exposed, retry/quarantine counters and commit or completion rates. `camera_agent.ingress.projected_scene.backlog` covers staged scenes. The **Enabled-only** `camera_agent.workload.materialization.pending` counts on-demand saves waiting for storage. | Graph pending is aggregate. Attribute sustained growth with accepted/processed rates and the configured dependency graph. |
+| Is SQLite slow or contended? | Use ingress transaction, checkpoint and lane lock metrics in both collecting modes. The **Enabled-only** `camera_agent.workload.duration` reports `sqlite_write` and `sqlite_checkpoint` outcomes. `busy` and `locked` are terminal SQLite return codes. `incomplete` on a passive checkpoint means some WAL frames stayed uncheckpointed. | Provider-internal retries that ultimately succeed are only reflected in elapsed time. No SQL text or statements are collected. |
+| Is the filesystem, Silo, HTTP or network delaying work? | Compare local HTTP status/duration, process I/O, block-device stalls, cgroup I/O PSI and network counters. The **Enabled-only** `camera_agent.workload.duration` adds `ingress_file_publication`, `silo_readiness` and `silo_publish` duration and outcome. | Host signals can aggregate unrelated work. Match the device and interval, then use host attribution. |
+| Is UI or layered-product work material? | The **Enabled-only** `camera_agent.workload.*` signals cover Current Sky refresh latency, staged scene serialization duration/bytes, SVG cache hit/miss/eviction, SVG render wall latency and current-thread allocations, and compositor/encoder latency. Refresh `observed` describes duration and `incomplete` records a deadline. Enabled also collects active and connected Blazor circuits. | Circuit errors use operational logs and process error signals. SVG CPU stacks require a short profile. Current-thread allocation excludes native allocations and other threads. |
 
 ### Collection policy
 
-- Scrape every 30 seconds, with a 5-second timeout. Use 15 seconds only after
-  qualifying that cadence. The example accepts at most 10,000 samples and 4 MB
-  per CameraAgent scrape and 256 samples per optional matched host target.
-  A limit rejection marks the scrape failed. Review `scrape_samples_post_metric_relabeling`,
-  missing series and overflow before adjusting the deployment.
-- The enabled provider limits each reader to 512 streams and 64 labeled
-  points per stream, plus the SDK’s unlabelled and overflow points. The
-  added application meter uses nine operation values and seven possible
-  outcomes. Even the full cross-product fits under 64 and yields at most
-  819 duration series (63 × 13). The two byte histograms, the cache counter and the pending gauge add
-  fewer than 60 series, including SDK unlabelled and overflow points. Budget at most 4,000 total live series per agent in the qualified
-  collector profile. Count the live series and reject unexpected overflow.
+- Scrape every 30 seconds with a 5-second timeout. Qualify a 15-second cadence
+  separately. Plan for about 4,000 samples per CameraAgent scrape in steady
+  state. The full-feature incident budget is 12,949. The private target accepts
+  up to 16,000 samples and 4 MB per scrape. The optional host target has its own
+  256-sample limit. Trend `scrape_samples_post_metric_relabeling{job="cameraagent"}`
+  and investigate sustained growth above 4,000 or unexpected `otel_metric_overflow`.
+  Crossing the guard rejects the whole scrape and sets `up=0`. After two minutes
+  `CameraAgentMetricsUnavailable` fires. Check the target's last scrape error,
+  busiest metric families, lane changes and failure outcomes before changing the
+  limit. [Per-producer budget](../validation/cameraagent-telemetry-overhead-244.md#prometheus-sample-budget)
+- Baseline and Enabled limit each reader to 512 streams and 64 labeled points
+  per stream, plus the SDK's unlabelled and overflow points. In Enabled, nine
+  workload operations and seven outcomes budget 63 duration label sets. Each
+  exports 11 buckets, sum and count, for up to 819 samples.
 - Explicit duration buckets in seconds are `0.001, 0.005, 0.025, 0.1, 0.25, 1,
   5, 15, 60, 300` (scaled by 1,000 for millisecond instruments). The top
   bucket groups longer operations. Compare counts and rates before interpreting
   p95, and use median and range in controlled reports with fewer than 30 samples.
 - Workload labels are fixed operation, outcome and cache-event names. The
-  enabled HTTP duration view keeps only the numeric response status. Routing
+  shared HTTP duration view keeps only the numeric response status. Routing
   metrics keep only match status and fallback status. Circuit views remove
   all dimensions. Keep existing configuration and enum labels bounded.
   Never add job, artifact, user or correlation IDs, paths, object keys, SQL,
   timestamps, query strings or payloads as metric labels. Exemplars are off.
-- If OTLP is configured, use TLS and private credentials. Enabled mode uses
-  parent-based sampling with a 1% root ratio, honors local parents and drops
-  remote-parent spans to prevent external requests from choosing the sampling
-  decision. Keep the periodic OTLP metrics interval at 60 seconds and use
-  bounded exporter queues and timeouts. During rollout check the collector's
-  accepted/refused telemetry, queue size/capacity and failed sends. Keep the
-  collector's resource and queue telemetry separate from application measurements.
-- Retain aggregate metrics for 15 days initially and restrict dashboard and
-  collector access to operations. Explicit alerts cover missing scrape,
+- If OTLP is configured, use TLS and private credentials. Baseline and Enabled
+  sample 1% of new root traces, inherit local parent decisions and drop spans
+  with remote parents, including sampled remote parents. The StandaloneW6
+  qualification environment has an explicit Baseline trace override. The OTLP
+  metric reader defaults to 30 seconds and clamps the interval to 15–30 seconds.
+  Export deadlines are at most five seconds. The batch trace exporter queues up
+  to 2,048 spans and sends up to 512 per batch. During rollout check the
+  collector's accepted/refused telemetry, queue size/capacity and failed sends.
+  Measure collector resource use separately.
+- Retain aggregate metrics for 15 days initially and sampled traces for at most
+  seven days. Restrict dashboard and collector access to operations. Explicit alerts cover missing scrape,
   nonaccepting ingress and OOM. These use availability or invariant thresholds.
   Select resource, throttling, backlog and duration thresholds from an approved
   workload baseline before enabling paging for them.
