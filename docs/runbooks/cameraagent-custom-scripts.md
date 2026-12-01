@@ -300,24 +300,20 @@ that happened before termination.
 
 ## Required qualification
 
-On Linux the sandbox Integration setup **fails** if the complete probe cannot run;
-it never converts missing enforcement into an inconclusive pass. The main and
-CameraAgent full-qualification Integration lanes provision `bubblewrap`,
-`busybox-static` and `gcc`, start the disposable runner's user manager, and verify
-prerequisites through `scripts/ci:script-sandbox --provision`. This changes only
-test-runner setup, not installer/runtime topology. The positive Unit selection
-remains Docker-free; unavailable hosts are qualified as unavailable in Unit tests.
+On Linux, sandbox Integration setup **fails** unless the complete probe succeeds.
+The Docker-free Unit selection verifies that the adapter reports unavailable hosts.
 Non-Linux Integration execution explicitly reports Linux-only qualification.
-The development-v1 protected profile still runs only Preflight and Build and Unit;
-local Linux Integration evidence remains separately required for this adapter.
-For ARM64 qualification, run the sandbox Integration selection in a native
-Linux ARM64 environment as the service user. Use
-`scripts/ci:script-sandbox --verify` to check tools, the user manager and
-`nsdelegate`. A Docker container needs its own working user manager and
-delegated CPU, memory and PID controllers to exercise the full adapter.
-The probe must succeed, and the sandbox Integration tests must execute without
-skips. Issue #1767 separately tracks release provisioning and production
-service start, restart, cancellation and capacity qualification on target hardware.
+The protected `Development v1` profile runs `Preflight` and `Build and Unit`.
+Local Linux Integration evidence remains separately required for this adapter.
+
+The `Integration Tests` and `CameraAgent Component` jobs run
+`./scripts/ci:script-sandbox --provision` on disposable CI runners. This installs
+`bubblewrap`, `busybox-static` and `gcc`, starts the runner's systemd user manager,
+and then checks prerequisites. The standalone `./scripts/ci:script-sandbox --verify`
+checks the existing non-root Linux environment for `bwrap`, `busybox`, `prlimit`,
+`gcc`, `systemd-run`, a working systemd user manager, and cgroup v2 `nsdelegate`.
+A Docker container needs its own working user manager and delegated CPU, memory
+and PID controllers to exercise the full adapter.
 
 Native fixtures are freestanding, bounded C helpers compiled against the
 native Linux syscall headers under the test's scratch root. They check memfd,
@@ -333,6 +329,37 @@ above the script's descriptor ceiling and verify refusal without touching host
 state outside their synthetic fixture. Cleanup/start assertions observe only
 descendants of the current testhost and their exact script cgroups, so unrelated
 sleep processes and other owners' script scopes cannot affect the assertions.
+
+### Verified x64 Full-Qualification Receipt
+
+The `CI` workflow (`.github/workflows/ci.yml`) passed full qualification on
+protected `main` on 2026-11-18 UTC at commit
+`da4d1bb703695ae4945ea3b1c839dc697708a08b`.
+[Run 44393493376](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/44393493376)
+
+The Linux x64 `Integration Tests` job passed the
+`Provision required script sandbox qualification` step before running the
+Integration suites. For #1137 AC6, the job's `integration-test-evidence` TRX
+recorded these results in `HVO.SkyMonitor.CameraAgent.Tests`.
+[Integration Tests job](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/44393493376/job/135117298366)
+
+| Integration test class | Passed | Skipped |
+| --- | ---: | ---: |
+| `CustomScriptSandboxIntegrationTests` | 33 | 0 |
+| `CustomScriptMissedOccurrencesIntegrationTests` | 1 | 0 |
+
+### Remaining Open #1767 Gates
+
+- **ARM64 on target hardware.** Run `./scripts/ci:script-sandbox --verify` and the
+  sandbox Integration selection on native Linux ARM64 as the CameraAgent service
+  user. Require a successful complete probe and zero test skips.
+- **Release provisioning.** Provision the sandbox prerequisites and the
+  non-root systemd service context with delegated cgroup controllers through the
+  new release's installer and runtime path.
+  [Release scope decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1767#issuecomment-7227358055)
+- **Production service qualification.** On target hardware under the service
+  manager, verify service start and restart, subprocess launch and timeout,
+  cancellation, and capacity and resource budgets.
 
 ## Acceptance and qualification
 
