@@ -23,7 +23,7 @@ internal static class SatellitePopulationScene
     internal const double EndpointTolerance = 6; // Source pixels, either orientation.
     internal static readonly PopulationCase[] Cycle = [PopulationCase.Zenith, PopulationCase.Population, PopulationCase.Population,
         PopulationCase.Train, PopulationCase.MeteorCrossing, PopulationCase.Aircraft, PopulationCase.Empty, PopulationCase.Stale,
-        PopulationCase.Missing, PopulationCase.PoorClock, PopulationCase.PoorGeometry, PopulationCase.Clipping, PopulationCase.Faint];
+        PopulationCase.Missing, PopulationCase.PoorClock, PopulationCase.Clipping, PopulationCase.PoorGeometry, PopulationCase.Faint];
     internal static int Frames => Warmup + Cycles * Cycle.Length;
     internal static PopulationCase Case(int index) => index < Warmup ? PopulationCase.Warmup : Cycle[(index - Warmup) % Cycle.Length];
 

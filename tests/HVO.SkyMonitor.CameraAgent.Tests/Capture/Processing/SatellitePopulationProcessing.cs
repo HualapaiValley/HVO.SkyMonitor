@@ -106,7 +106,7 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
                 PopulationCase.Population => Train,
                 PopulationCase.Train => Train[16..28],
                 PopulationCase.Stale => [Vanguard],
-                PopulationCase.Clipping => new[] { Iss, survey!.Clipped[0] }.Distinct().ToArray(),
+                PopulationCase.Clipping => [Iss, HorizonCrossings[(index - SatellitePopulationScene.Warmup) / SatellitePopulationScene.Cycle.Length]],
                 PopulationCase.Zenith => [Iss, Rocket],
                 _ => [Iss]
             };

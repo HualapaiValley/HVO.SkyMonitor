@@ -142,9 +142,9 @@ public sealed class SatellitePopulationPerformanceTests
         var camera = new VirtualSkyCameraModule(cameraClock, catalog, new ProjectedSceneStore());
         await using var lifetime = camera.ConfigureAwait(false);
         await camera.InitializeAsync(cameraConfig, token).ConfigureAwait(false);
-        // The detector receives only the geometry and stellar catalog, with no camera rendering options or labels.
+        // Slice 1 uses an empty star-mask catalog. Fixed-scene camera stars still enter detection through the raw pixels.
         var processing = new SatellitePopulationProcessing(fixture, cameraConfig with { Module = new("VirtualSky") },
-            h, files, enabled, new(catalog));
+            h, files, enabled, new(new InMemoryCelestialCatalog([])));
         var queue = Channel.CreateBounded<int>(new BoundedChannelOptions(Capacity) { SingleReader = true, SingleWriter = true });
         var pending = new ConcurrentDictionary<int, Stamp>();
         var waiting = new ConcurrentDictionary<int, Stamp>();
@@ -251,7 +251,7 @@ public sealed class SatellitePopulationPerformanceTests
                 var window = new List<SatelliteCadenceStorage.Raw>();
                 for (var i = Math.Max(0, index - 2); i <= index; i++)
                 {
-                    // Mark worker start before reloading any history, including the descriptor.
+                    // Use the dequeue stamp for the target even though its retained descriptor is read last.
                     var bytes = await files.ReadAsync(Name(i, "descriptor.json"), descriptorPins[i], stop.Token).ConfigureAwait(false);
                     var descriptor = JsonSerializer.Deserialize<ReconstructionDescriptor>(bytes, EvidenceJson)!;
                     if (i == index) h.DetectorStarted(descriptor.Capture.CaptureId, workerStarted);
@@ -298,10 +298,19 @@ public sealed class SatellitePopulationPerformanceTests
             Assert.AreEqual(OrbitalPredictionReason.ResultBudget, row.PredictionReason);
             Assert.IsNull(row.OverlaySha256);
         }
+        Assert.IsTrue(measured.Any(r => r.Case == PopulationCase.Population &&
+            r.DetectorReason == TransientCandidateExtractionReasonCodes.CandidateLimit));
+        foreach (var frame in arm.Report.Frames.Where(f => !f.Warmup && !f.Sentinel))
+        {
+            var row = arm.Rows[checked((int)frame.Sequence - 1)];
+            Assert.AreEqual(frame.State == CausalState.Published, row.OverlaySha256 is not null);
+            if (frame.State != CausalState.Published) Assert.AreEqual(Deadline.Missed, frame.Deadline);
+        }
         Assert.IsTrue(measured.Any(r => r.Case == PopulationCase.Train && r.Tracks == 12 && r.Observations.Count >= 6));
         Assert.IsTrue(measured.Any(r => r.Case == PopulationCase.Zenith && r.PeakAltitudeDegrees > 85 && r.PeakAngularSpeedDegreesPerSecond > .8));
         foreach (var row in measured.Where(r => r.Case == PopulationCase.Clipping))
         {
+            Assert.AreEqual(Population, row.Survey!.Visited);
             Assert.IsTrue(row.ClippedTracks > 0 && row.TrackReasons.Contains(CausalSatelliteReason.ClippedTrack));
             Assert.IsNull(row.OverlaySha256);
         }

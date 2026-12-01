@@ -23,6 +23,8 @@ internal sealed class SatellitePopulationFixture
     internal static readonly ObserverLocation Site = new(47.4527207341, -126.1184162231, 50);
     internal static readonly OrbitalObjectIdentity Iss = new("norad", "25544");
     internal static readonly OrbitalObjectIdentity Vanguard = new("norad", "5");
+    // Frozen descending horizon crossings in the two clipping shutters of the generated catalog.
+    internal static readonly OrbitalObjectIdentity[] HorizonCrossings = [new("norad", "806824"), new("norad", "800924")];
     internal static readonly OrbitalObjectIdentity Rocket = new("norad", "25160");
     internal static readonly OrbitalObjectIdentity[] Train = Enumerable.Range(0, TrainSize)
         .Select(i => new OrbitalObjectIdentity("norad", (700000 + i).ToString(CultureInfo.InvariantCulture))).ToArray();
