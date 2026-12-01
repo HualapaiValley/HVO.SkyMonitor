@@ -274,6 +274,8 @@ public sealed class CameraAgentTelemetryContractTests
                 optionsUsedByExporters.Add(options);
 
                 // Give the loopback HTTP requests CI headroom independently of the production option limits.
+                // This test-only override bypasses the named IHttpClientFactory clients (OtlpMetricExporter and
+                // OtlpTraceExporter) and their logging handlers because OpenTelemetry applies the 5-second timeout cap to those clients.
                 var createClient = options.HttpClientFactory;
                 options.HttpClientFactory = () =>
                 {
