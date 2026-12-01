@@ -1,0 +1,542 @@
+"""Evidence gates for the CameraAgent clean-install handoff and obsolete-instance closeout."""
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from cameraagent_silo_runtime import Commands, QualificationError, create_file, encode, private, require, sync_directory
+
+
+RELEASE = "0.10.0-beta.1"
+SUMMARY = "canary-rehearsal-summary.json"
+STEPS = (
+    "identify-disposable", "stop-obsolete", "reboot-and-check", "install-held",
+    "fault-before-resume", "fix-forward-held", "resume-and-fault-first-admission",
+    "recover-new-layout", "resume-and-verify",
+)
+
+
+def checksum(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def field(record, name, kind=str):
+    require(isinstance(record, dict) and type(record.get(name)) is kind, f"missing or invalid {name}")
+    value = record[name]
+    if kind is str:
+        require(value and value == value.strip() and value.isprintable(), f"empty or invalid {name}")
+    return value
+
+
+def matches(record, **expected):
+    for name, value in expected.items():
+        actual = field(record, name, type(value))
+        require(encode(actual) == encode(value), f"unexpected {name}")
+
+
+def digest_field(record, name):
+    value = field(record, name)
+    require(re.fullmatch(r"[0-9a-f]{64}", value), f"invalid {name} SHA-256")
+    return value
+
+
+def count(record, name, minimum=0):
+    value = field(record, name, int)
+    require(value >= minimum, f"{name} must be at least {minimum}")
+    return value
+
+
+def instance_id(group):
+    value = field(group, "instanceId")
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value)
+            and uuid.UUID(value).int != 0, "expected a canonical instance UUID")
+    return value
+
+
+def timestamp(record, name):
+    value = field(record, name)
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise QualificationError(f"invalid {name} timestamp") from error
+    require(parsed.utcoffset() == dt.timedelta(), f"{name} must be UTC")
+    return parsed
+
+
+def physical_path(record, name, *, allow_root=False):
+    value = field(record, name)
+    path = PurePosixPath(value)
+    require(path.root == "/" and str(path) == value and ".." not in path.parts
+            and not any(char in value for char in "*?[]\\") and (allow_root or value != "/"),
+            f"{name} must be an exact absolute canonical path")
+    return path
+
+
+def location(record):
+    # Both coordinates come from the target host. Resolving on the controller
+    # would lose bind-mount aliases and could consult an unrelated filesystem.
+    filesystem = field(record, "filesystem")
+    require(re.fullmatch(r"[a-z0-9][a-z0-9._:-]*", filesystem), "expected canonical backing filesystem ID")
+    return (physical_path(record, "path"), filesystem,
+            physical_path(record, "fsPath", allow_root=True))
+
+
+def intersects(left, right):
+    return left == right or left in right.parents or right in left.parents
+
+
+def overlaps(left, right):
+    a_path, a_fs, a_source = left
+    b_path, b_fs, b_source = right
+    return intersects(a_path, b_path) or (a_fs == b_fs and intersects(a_source, b_source))
+
+
+def resources(group, *, owned=False):
+    roots = field(group, "roots", list)
+    require(roots or not owned, "an owned inventory requires roots")
+    paths = [location(item) for item in roots + field(group, "mounts", list)]
+    ids = {}
+    for key, pattern in (("containers", r"[0-9a-f]{64}"), ("services", r"[A-Za-z0-9_:@.\-]+")):
+        values = field(group, key, list)
+        require(all(isinstance(v, str) and re.fullmatch(pattern, v) for v in values),
+                f"{key} must contain exact identities")
+        require(len(set(values)) == len(values), f"duplicate {key}")
+        ids[key] = set(values)
+    return paths, ids
+
+
+def disjoint(left, right, label):
+    paths, ids = left
+    other_paths, other_ids = right
+    for a in paths:
+        for b in other_paths:
+            require(not overlaps(a, b), f"{label}: path or backing mount overlaps ({a[0]}, {b[0]})")
+    for key in ids:
+        require(not (ids[key] & other_ids[key]), f"{label}: {key} overlap")
+
+
+def validate_sheet(sheet):
+    matches(sheet, release=RELEASE, startHistory="empty", initialExpiryHeld=True)
+    for name in ("hostId", "daemonId", "site", "camera", "rig", "endpoint", "authPrincipal",
+                 "owner", "store", "bucket", "retentionPolicy"):
+        field(sheet, name)
+    require(field(sheet, "profile") in ("local-only", "local-plus-archive"), "unknown Silo profile")
+    digest_field(sheet, "storageBindingId")
+    proof = field(sheet, "releaseProof", dict)
+    require(re.fullmatch(r"[0-9a-f]{40}", field(proof, "commit")), "invalid release commit")
+    for key in ("checksumsSha256", "cameraAgentSha256", "siloSha256"):
+        digest_field(proof, key)
+    count(sheet, "interruptionSeconds", 1)
+    count(sheet, "minFreeBytes", 1)
+    catalogs = field(sheet, "catalogs", list)
+    require(catalogs, "pinned catalogs required")
+    for catalog in catalogs:
+        field(catalog, "id")
+        field(catalog, "version")
+        digest_field(catalog, "sha256")
+
+    placement = field(sheet, "placement", dict)
+    placed = {key: location(field(placement, key, dict)) for key in ("state", "silo", "backup", "catalog")}
+    for primary in ("state", "silo"):
+        require(not overlaps(placed[primary], placed["backup"]), "backup overlaps primary storage")
+    old = field(sheet, "obsolete", dict)
+    active = field(sheet, "active", dict)
+    authority = field(sheet, "cutoverAuthorization", dict)
+    matches(authority, hostId=sheet["hostId"], daemonId=sheet["daemonId"], camera=sheet["camera"],
+            newInstance=instance_id(active), oldInstance=instance_id(old))
+    for key in ("record", "operator"):
+        field(authority, key)
+    require(field(authority, "scope") in ("disposable", "site"), "invalid cutover authorization scope")
+    old_resources = resources(old, owned=True)
+    active_resources = resources(active, owned=True)
+    active_resources[0].extend(placed.values())
+    for group in ("recoveryUnit", "references"):
+        paths, ids = resources(field(sheet, group, dict), owned=group == "recoveryUnit")
+        active_resources[0].extend(paths)
+        for key in ids:
+            active_resources[1][key].update(ids[key])
+
+    require(old["instanceId"] != active["instanceId"], "obsolete and active instance IDs coincide")
+    disjoint(old_resources, active_resources, "obsolete/active")
+    owners = {old["instanceId"], active["instanceId"]}
+    for sibling in field(sheet, "siblings", list):
+        owner = instance_id(sibling)
+        require(owner not in owners, "duplicate sibling instance ID")
+        owners.add(owner)
+        sibling_resources = resources(sibling, owned=True)
+        disjoint(old_resources, sibling_resources, "obsolete/sibling")
+        disjoint(active_resources, sibling_resources, "active/sibling")
+    return checksum(sheet)
+
+
+def admission(receipt, sheet):
+    matches(receipt, instanceId=sheet["active"]["instanceId"])
+    field(receipt, "captureId")
+    digest_field(receipt, "sha256")
+    count(receipt, "bytes", 1)
+    return receipt
+
+
+def publication(receipt, sheet):
+    admission(receipt, sheet)
+    matches(receipt, store=sheet["store"], bucket=sheet["bucket"])
+    field(receipt, "key")
+    require(field(receipt, "versionId").lower() not in ("latest", "null", "current"), "exact versionId required")
+    return receipt
+
+
+def same_capture(receipt, witnessed):
+    matches(receipt, **{key: witnessed[key] for key in ("captureId", "instanceId", "sha256", "bytes")})
+
+
+def same_version(read, committed, sheet):
+    publication(read, sheet)
+    matches(read, **{key: committed[key] for key in
+                     ("instanceId", "captureId", "store", "bucket", "key", "versionId", "sha256", "bytes")})
+
+
+def check_ready(row, sheet, admitted):
+    for key in ("site", "rig", "camera", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
+                "storageBindingId", "releaseProof"):
+        matches(row, **{key: sheet[key]})
+    matches(row, instanceId=sheet["active"]["instanceId"], release=RELEASE, authenticated=True,
+            bindingVerified=True, expiryHeld=True, admissionHeld=True, admissions=admitted, writers=[],
+            cameraHolders=[sheet["active"]["instanceId"]], obsoleteDisabled=True)
+    require(count(row, "freeBytes") >= sheet["minFreeBytes"], "capacity stop limit reached")
+
+
+def check_step(step, row, sheet, history):
+    active = sheet["active"]["instanceId"]
+    old = sheet["obsolete"]["instanceId"]
+    matches(row, hostId=sheet["hostId"], daemonId=sheet["daemonId"], camera=sheet["camera"])
+    if step != "identify-disposable":
+        matches(row, obsoleteRunning=False)
+    if step == "identify-disposable":
+        matches(row, disposable=True, oldInstance=old, newInstance=active,
+                authorizationRecord=sheet["cutoverAuthorization"]["record"], releaseProof=sheet["releaseProof"],
+                checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet))
+        field(row, "bootId")
+    elif step in ("stop-obsolete", "reboot-and-check"):
+        matches(row, instanceId=old, restartEnabled=False, cameraHolders=[], writers=[])
+        boot = field(row, "bootId")
+        require((boot == history["identify-disposable"]["bootId"]) == (step == "stop-obsolete"),
+                "unexpected boot identity at obsolete shutdown or reboot")
+    elif step in ("install-held", "fix-forward-held"):
+        check_ready(row, sheet, 0)
+        if step == "fix-forward-held":
+            matches(row, route="fix-forward")
+    elif step == "fault-before-resume":
+        matches(row, instanceId=active, candidateStopped=True, obsoleteDisabled=True, cameraHolders=[],
+                writers=[], admissions=0, journalAndSpoolChecked=True)
+    elif step == "resume-and-fault-first-admission":
+        matches(row, instanceId=active, resumeAccepted=True, writersAtResume=[active], holdersAtResume=[active],
+                faultAt="first-durable-admission", admissions=1, candidateStopped=True, obsoleteDisabled=True,
+                writers=[], cameraHolders=[])
+        admission(field(row, "firstAdmission", dict), sheet)
+    elif step == "recover-new-layout":
+        check_ready(row, sheet, 1)
+        matches(row, route="new-layout-recovery")
+        recovered = admission(field(row, "recoveredAdmission", dict), sheet)
+        same_capture(recovered, history["resume-and-fault-first-admission"]["firstAdmission"])
+    elif step == "resume-and-verify":
+        matches(row, instanceId=active, resumeAccepted=True, writers=[active], cameraHolders=[active],
+                obsoleteDisabled=True, owner=sheet["owner"], expiryHeld=True, centralRequests=0)
+        archive = "disabled" if sheet["profile"] == "local-only" else "reachable"
+        matches(row, archiveState=archive)
+        require(count(row, "freeBytes") >= sheet["minFreeBytes"], "capacity stop limit reached")
+        require(count(row, "interruptionSeconds") <= sheet["interruptionSeconds"], "interruption budget exceeded")
+        retained = publication(field(row, "retained", dict), sheet)
+        same_capture(retained, history["recover-new-layout"]["recoveredAdmission"])
+        fresh = publication(field(row, "settled", dict), sheet)
+        require(fresh["captureId"] != retained["captureId"], "a newly settled exposure is required")
+        matches(row, currentSkyCaptureId=fresh["captureId"])
+        same_version(field(row, "recentRead", dict), fresh, sheet)
+        same_version(field(row, "restoredRead", dict), retained, sheet)
+        digest_field(row, "backupReceiptSha256")
+        require(field(row, "backupRecoveryDaemonId") != sheet["daemonId"], "backup recovery used the primary daemon")
+        same_version(field(row, "backupRecoveryRead", dict), retained, sheet)
+    else:
+        raise QualificationError(f"unknown rehearsal step: {step}")
+
+
+def parse_json(content):
+    def reject_constant(value):
+        raise QualificationError(f"invalid JSON constant: {value}")
+
+    parsed = json.loads(content, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+    encode(parsed)  # Also reject numeric overflow to infinity before recording any evidence.
+    return parsed
+
+
+def read_json(path):
+    return parse_json(Path(path).read_text(encoding="utf-8"))
+
+
+def save_summary(directory, summary):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(encode(summary) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            pending.replace(directory / SUMMARY)
+            sync_directory(directory)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def rehearse(sheet, output, mode, run=None):
+    # Claim a new evidence directory before the first action. A killed driver
+    # leaves an incomplete record identifying the last attempted command.
+    private(output.parent)
+    output.mkdir(mode=0o700)
+    summary = {"format": 1, "mode": mode, "status": "incomplete", "steps": [], "observations": {}}
+    try:
+        summary["sheetSha256"] = validate_sheet(sheet)
+        summary["steps"] = list(STEPS)
+        if mode == "dry-run":
+            summary["status"] = "planned"
+        else:
+            require(mode in ("simulation", "disposable-driver") and callable(run), "missing rehearsal runner")
+            matches(sheet["cutoverAuthorization"], scope="disposable")
+            for step in STEPS:
+                summary["pending"] = step
+                save_summary(output, summary)
+                row = run(step, sheet, summary["observations"])
+                try:
+                    check_step(step, row, sheet, summary["observations"])
+                except QualificationError:
+                    summary["refusedObservation"] = row
+                    raise
+                summary["observations"][step] = row
+            del summary["pending"]
+            summary["status"] = "passed"
+    except (KeyboardInterrupt, Exception) as error:
+        summary["status"] = "refused"
+        summary["reason"] = str(error) or type(error).__name__
+        raise
+    finally:
+        save_summary(output, summary)
+    return summary
+
+
+class DisposableFixture:
+    """Model a reboot and capture faults on temporary files. Never opens a device or daemon."""
+
+    def __init__(self, root):
+        self.root = root
+        self.boot_id = str(uuid.uuid4())
+        self.autostart = root / "obsolete-autostart"
+        self.autostart.touch()
+        self.spool = root / "first-admission"
+        self.capture = str(uuid.uuid4())
+
+    def receipt(self, path, capture, sheet):
+        data = path.read_bytes()
+        return {"instanceId": sheet["active"]["instanceId"], "captureId": capture,
+                "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+    def run(self, step, sheet, history):
+        old, active = sheet["obsolete"]["instanceId"], sheet["active"]["instanceId"]
+        row = {key: sheet[key] for key in ("hostId", "daemonId", "camera")}
+        if step == "identify-disposable":
+            row.update(disposable=True, bootId=self.boot_id, oldInstance=old, newInstance=active,
+                       authorizationRecord=sheet["cutoverAuthorization"]["record"], releaseProof=sheet["releaseProof"],
+                       checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet))
+        elif step in ("stop-obsolete", "reboot-and-check"):
+            if step == "stop-obsolete":
+                self.autostart.unlink()
+            else:
+                self.boot_id = str(uuid.uuid4())
+            running = self.autostart.exists()
+            row.update(instanceId=old, bootId=self.boot_id, obsoleteRunning=running, restartEnabled=running,
+                       writers=[old] if running else [], cameraHolders=[old] if running else [])
+        elif step in ("install-held", "fix-forward-held", "recover-new-layout"):
+            row.update({key: sheet[key] for key in
+                        ("site", "rig", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
+                         "storageBindingId", "releaseProof")})
+            row.update(instanceId=active, release=RELEASE, authenticated=True, bindingVerified=True, expiryHeld=True,
+                       admissionHeld=True, admissions=int(self.spool.exists()), writers=[], cameraHolders=[active],
+                       obsoleteDisabled=not self.autostart.exists(), freeBytes=sheet["minFreeBytes"])
+            if step == "fix-forward-held":
+                row["route"] = "fix-forward"
+            if step == "recover-new-layout":
+                row.update(route="new-layout-recovery", recoveredAdmission=self.receipt(self.spool, self.capture, sheet))
+        elif step == "fault-before-resume":
+            row.update(instanceId=active, candidateStopped=True, obsoleteDisabled=not self.autostart.exists(),
+                       cameraHolders=[], writers=[], admissions=int(self.spool.exists()), journalAndSpoolChecked=True)
+        elif step == "resume-and-fault-first-admission":
+            create_file(self.spool, str(uuid.uuid4()))
+            row.update(instanceId=active, resumeAccepted=True, writersAtResume=[active], holdersAtResume=[active],
+                       faultAt="first-durable-admission", admissions=1, candidateStopped=True,
+                       obsoleteDisabled=not self.autostart.exists(), cameraHolders=[], writers=[],
+                       firstAdmission=self.receipt(self.spool, self.capture, sheet))
+        elif step == "resume-and-verify":
+            def publish(path, capture):
+                version = str(uuid.uuid4())
+                (self.root / version).write_bytes(path.read_bytes())
+                return dict(self.receipt(path, capture, sheet), store=sheet["store"], bucket=sheet["bucket"],
+                            key=capture, versionId=version)
+
+            def read_version(committed, directory):
+                read = self.receipt(directory / committed["versionId"], committed["captureId"], sheet)
+                return {**committed, **read}
+
+            recent = self.root / "next-admission"
+            create_file(recent, str(uuid.uuid4()))
+            retained = publish(self.spool, self.capture)
+            settled = publish(recent, str(uuid.uuid4()))
+            backup = self.root / "backup"
+            backup.mkdir()
+            for item in (retained, settled):
+                (backup / item["versionId"]).write_bytes((self.root / item["versionId"]).read_bytes())
+            row.update(instanceId=active, resumeAccepted=True, writers=[active], cameraHolders=[active],
+                       obsoleteDisabled=not self.autostart.exists(), owner=sheet["owner"], expiryHeld=True,
+                       centralRequests=0, archiveState="disabled" if sheet["profile"] == "local-only" else "reachable",
+                       freeBytes=sheet["minFreeBytes"], interruptionSeconds=0, retained=retained, settled=settled,
+                       currentSkyCaptureId=settled["captureId"], recentRead=read_version(settled, self.root),
+                       restoredRead=read_version(retained, self.root), backupReceiptSha256=checksum([retained, settled]),
+                       backupRecoveryDaemonId="simulated-recovery-" + self.boot_id,
+                       backupRecoveryRead=read_version(retained, backup))
+        else:
+            raise QualificationError(f"unknown fixture step: {step}")
+        if step != "identify-disposable":
+            row["obsoleteRunning"] = self.autostart.exists()
+        return row
+
+
+def space_readings(record, key, filesystems):
+    readings = field(record, key, dict)
+    require(set(readings) == filesystems, f"{key} must cover the obsolete inventory filesystems")
+    return {fs: count(readings, fs) for fs in filesystems}
+
+
+def verify_decommission(sheet, phase, observed=None, evidence=None, *, now=None):
+    fingerprint = validate_sheet(sheet)
+    result = {"format": 1, "phase": phase, "sheetSha256": fingerprint}
+    if phase == "inventory":
+        return dict(result, status="isolated")
+
+    # The observed sheet is a fresh census of the same immutable selection,
+    # including sibling resources, recovery dependencies and all backing paths.
+    require(validate_sheet(observed) == fingerprint, "ownership recheck differs from approved sheet")
+    active, old = sheet["active"]["instanceId"], sheet["obsolete"]["instanceId"]
+    auth = field(evidence, "authorization", dict)
+    matches(auth, action="purge", decision="approved", instanceId=old, sheetSha256=fingerprint,
+            hostId=sheet["hostId"], daemonId=sheet["daemonId"])
+    field(auth, "operator")
+    field(auth, "record")
+    field(auth, "observationRecord")
+    matches(evidence, confirmInstanceId=old)
+    recheck = field(evidence, "recheck", dict)
+    matches(recheck, instanceId=old, obsoleteDisabled=True, obsoleteRunning=False, cameraHolders=[active], writers=[active],
+            hostId=sheet["hostId"], daemonId=sheet["daemonId"], sheetSha256=fingerprint)
+    checked_at = timestamp(recheck, "atUtc")
+    require(timestamp(auth, "atUtc") <= checked_at, "ownership recheck predates site authorization")
+    valid_seconds = count(auth, "recheckValidSeconds", 1)
+    now = now or dt.datetime.now(dt.timezone.utc)
+    filesystems = {item["filesystem"] for item in sheet["obsolete"]["roots"] + sheet["obsolete"]["mounts"]}
+    before = space_readings(recheck, "freeBytes", filesystems)
+    allocated = space_readings(recheck, "ownedAllocatedBytes", filesystems)
+    require(sum(allocated.values()) > 0, "no obsolete physical allocation to reclaim")
+    high_sequence = count(recheck, "highestSequence")
+    retained = publication(field(recheck, "retained", dict), sheet)
+    if phase == "pre-purge":
+        require(0 <= (now - checked_at).total_seconds() <= valid_seconds, "ownership recheck is stale or in the future")
+        return dict(result, status="pre-purge-verified")
+
+    require(phase == "post-purge", "unknown decommission phase")
+    purge = field(evidence, "purge", dict)
+    matches(purge, instanceId=old, hostId=sheet["hostId"], daemonId=sheet["daemonId"],
+            sheetSha256=fingerprint, inventoryRemoved=True)
+    operation = field(purge, "operationId")
+    started, finished = timestamp(purge, "startedUtc"), timestamp(purge, "finishedUtc")
+    post = field(evidence, "after", dict)
+    settled_at = timestamp(post, "settledUtc")
+    require(0 <= (started - checked_at).total_seconds() <= valid_seconds, "ownership recheck was stale at removal")
+    require(checked_at <= started <= finished < settled_at <= timestamp(post, "atUtc") <= now,
+            "expected pre-removal recheck, purge, new settlement, then reads")
+    matches(post, hostId=sheet["hostId"], daemonId=sheet["daemonId"], instanceId=active,
+            cameraHolders=[active], writers=[active], siblingInventoryIntact=True, operationId=operation)
+    after = space_readings(post, "freeBytes", filesystems)
+    require(not any(space_readings(post, "ownedAllocatedBytes", filesystems).values()),
+            "obsolete allocation remains after purge")
+    deltas = {fs: after[fs] - before[fs] for fs in filesystems}
+    require(all(delta >= 0 and (not allocated[fs] or delta > 0) for fs, delta in deltas.items()),
+            "no verified space recovery on an inventoried filesystem")
+    settled = publication(field(post, "settled", dict), sheet)
+    require(count(post, "settledSequence") > high_sequence, "settled exposure predates the pre-purge watermark")
+    require(settled["captureId"] != retained["captureId"], "newly settled exposure repeats retained capture")
+    same_version(field(post, "recentRead", dict), settled, sheet)
+    same_version(field(post, "restoredRead", dict), retained, sheet)
+    return dict(result, status="post-purge-verified", recoveredBytes=deltas)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    rehearsal = commands.add_parser("rehearse", description="Rehearse on a disposable fixture or an approved lab driver.")
+    rehearsal.add_argument("--sheet", required=True, type=Path)
+    rehearsal.add_argument("--output", required=True, type=Path, help="new owner-only evidence directory")
+    rehearsal.add_argument("--max-seconds", type=int, default=3600, help="total deadline for the disposable driver")
+    modes = rehearsal.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--dry-run", action="store_true", help="validate identities and emit a plan")
+    modes.add_argument("--simulate", action="store_true", help="exercise the handoff on temporary fixture bytes")
+    modes.add_argument("--driver", type=Path, help="trusted executable on the disposable host's controller")
+    verify = commands.add_parser("decommission", description="Verify supplied evidence without changing the target.")
+    verify.add_argument("--sheet", required=True, type=Path)
+    verify.add_argument("--phase", required=True, choices=("inventory", "pre-purge", "post-purge"))
+    verify.add_argument("--observed-sheet", type=Path, help="immediate pre-removal census")
+    verify.add_argument("--evidence", type=Path, help="authorization, recheck and phase observations")
+    args = parser.parse_args(argv)
+    try:
+        sheet = read_json(args.sheet)
+        if args.command == "decommission":
+            if args.phase == "inventory":
+                result = verify_decommission(sheet, args.phase)
+            else:
+                require(args.observed_sheet and args.evidence, "pre/post-purge require --observed-sheet and --evidence")
+                require(not args.sheet.samefile(args.observed_sheet), "supply a separately collected ownership recheck")
+                result = verify_decommission(sheet, args.phase, read_json(args.observed_sheet), read_json(args.evidence))
+        elif args.dry_run:
+            result = rehearse(sheet, args.output, "dry-run")
+        elif args.simulate:
+            with tempfile.TemporaryDirectory() as folder:
+                result = rehearse(sheet, args.output, "simulation", DisposableFixture(Path(folder)).run)
+        else:
+            driver = args.driver.resolve(strict=True)
+            require(driver.is_file() and os.access(driver, os.X_OK), "expected an executable disposable driver")
+            require(args.max_seconds > 0, "driver deadline must be positive")
+            commands = Commands(args.max_seconds)
+
+            def run(step, sheet, history):
+                raw = commands.run([str(driver), step], data=encode({"sheet": sheet, "observations": history}),
+                                   seconds=args.max_seconds)
+                return parse_json(raw)
+
+            result = rehearse(sheet, args.output, "disposable-driver", run)
+        print(encode(result))
+        return 0
+    except (QualificationError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(encode({"status": "refused", "reason": str(error)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

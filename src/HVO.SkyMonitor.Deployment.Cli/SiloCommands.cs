@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
@@ -102,9 +103,24 @@ internal sealed class SiloFirstBootClient(Uri baseAddress, HttpMessageHandler? h
 /// </summary>
 internal static class SiloCommands
 {
-    internal static Func<Uri, SiloFirstBootClient> ClientFactory { get; set; } = static uri => new SiloFirstBootClient(uri);
+    private static readonly AsyncLocal<Func<Uri, SiloFirstBootClient>?> ClientFactoryOverride = new();
+    private static readonly AsyncLocal<Func<DockerClient>?> DockerFactoryOverride = new();
+    private static readonly Func<Uri, SiloFirstBootClient> DefaultClientFactory = static uri => new SiloFirstBootClient(uri);
+    private static readonly Func<DockerClient> DefaultDockerFactory = static () => new DockerClient(new ProcessRunner());
 
-    internal static Func<DockerClient> DockerFactory { get; set; } = static () => new DockerClient(new ProcessRunner());
+    [AllowNull]
+    internal static Func<Uri, SiloFirstBootClient> ClientFactory
+    {
+        get => ClientFactoryOverride.Value ?? DefaultClientFactory;
+        set => ClientFactoryOverride.Value = value;
+    }
+
+    [AllowNull]
+    internal static Func<DockerClient> DockerFactory
+    {
+        get => DockerFactoryOverride.Value ?? DefaultDockerFactory;
+        set => DockerFactoryOverride.Value = value;
+    }
 
     public static async Task<JsonObject> ExecuteAsync(SiloCommandRequest request, CancellationToken cancellationToken)
     {

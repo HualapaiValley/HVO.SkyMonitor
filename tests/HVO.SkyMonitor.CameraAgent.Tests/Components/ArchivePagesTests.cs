@@ -1158,11 +1158,9 @@ public sealed class ArchivePagesTests
     public void Transients_PassCalendarRangeAndLinkSourceCaptures()
     {
         using var context = new BunitContext();
+        var captures = Configure(context);
         var transient = new RecordingTransientUiService();
         context.Services.AddSingleton<ICameraAgentTransientUiService>(transient);
-        var captures = new TestOperatorUiService();
-        context.Services.AddSingleton<ICameraAgentOperatorUiService>(captures);
-        context.Services.AddSingleton<IObservingDayCalendarProvider>(new FixedObservingDayCalendarProvider(ObservingDayCalendar.Create("America/Phoenix")));
         context.Services.AddSingleton<ICameraAgentEventEvidenceUiService>(new CameraAgentEventEvidenceUiService(transient, captures, new ProcessingExecutionPagesTests.GraphUiService(), captures));
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         navigation.NavigateTo("/transients?from=2026-07-21T19:00:00&to=2026-07-22T18:59:59");
@@ -1196,6 +1194,7 @@ public sealed class ArchivePagesTests
         var detail = context.Render<TransientDetail>(parameters => parameters.Add(page => page.CandidateId, candidateId));
         detail.WaitForAssertion(() =>
         {
+            Assert.AreEqual("Absent", detail.Find(".satellite-assessment strong").TextContent);
             var link = detail.Find(".context-frame a");
             Assert.AreEqual("/gallery/00000000-0000-0000-0000-000000000002", link.GetAttribute("href"));
             StringAssert.Contains(link.TextContent, "Capture #41", StringComparison.Ordinal);
@@ -1218,6 +1217,7 @@ public sealed class ArchivePagesTests
         LargeImageViewerTestSupport.Configure(context);
         ProductDetailTestSupport.Configure(context);
         TimeLapsePlayerTestSupport.Configure(context);
+        TransientSatelliteReviewTests.ConfigureAbsentReview(context);
         var service = new TestOperatorUiService();
         context.Services.AddSingleton<ICameraAgentOperatorUiService>(service);
         context.Services.AddSingleton<TimeProvider>(new FixedTimeProvider(OperatorUiTestData.Now));

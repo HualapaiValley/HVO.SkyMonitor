@@ -15,9 +15,9 @@ documents the serializer and offline checks. Build from the pinned input, or
 explicitly request the pinned HTTPS download.
 
 ```bash
-./scripts/catalog/build-hyg-v44.sh --source /secure-cache/hyg_v44.csv.gz ./artifacts/hyg-v44
+./scripts/catalog/build-hyg-v44.sh --source ./hyg_v44.csv.gz ./artifacts/hyg-v44
 # With network access, use --fetch in place of --source and its path.
-./scripts/catalog/test-hyg-v44-reproducibility.sh /secure-cache/hyg_v44.csv.gz
+./scripts/catalog/test-hyg-v44-reproducibility.sh ./hyg_v44.csv.gz
 ```
 
 The build output directory must be new. It contains the bundle
@@ -29,30 +29,32 @@ verified database with the same checks.
 
 A fresh CameraAgent installation installs its verified star bundle. To add a
 verified revision independently, run the deployment CLI as the deployment
-runtime user.
+runtime user from the directory containing the bundle folder. Omit
+`--product-root` to use the
+[production root selected by the host policy](../runbooks/deployment-installer.md#production-product-root-on-another-filesystem).
 
 ```bash
-hvo-sky-install catalog install \
-  --catalog-bundle /mnt/catalog-bundles/hyg-v4.4-p4-s3-r1.bundle \
-  --product-root /var/lib/hvo-sky
+bundle="$(realpath hyg-v4.4-p4-s3-r1.bundle)"
+hvo-sky-install catalog install --catalog-bundle "$bundle"
 ```
 
 The CLI validates the exact four files, database bytes and schema against the
-approved registry. It publishes the immutable package under
-`/var/lib/hvo-sky/catalogs/hyg-v44-production/versions/hyg-v4.4-p4-s3-r1`
-and updates the lineage's `current` pointer. Each installer-managed instance
-pins an explicit version. Activate a new revision with
+approved registry. It publishes the immutable package at
+`catalogs/hyg-v44-production/versions/hyg-v4.4-p4-s3-r1` beneath the product
+root and initializes the lineage's `current` pointer only when it is absent.
+Each installer-managed instance pins an explicit version. Activate an
+installed revision for an instance with
 `hvo-sky-install catalog select --instance-id UUID --catalog-version VERSION`.
-See [Silo lifecycle operations](../runbooks/cameraagent-silo-runtime.md#silo-lifecycle-operations)
-for the Silo layout.
 
 A directly configured CameraAgent uses `Catalog:Root` pointing to the lineage
 root, `Catalog:RequiredCatalogId=hyg-v44-production` and
 `Catalog:RequiredPackageKind=Production`. It uses `current` when the exact
 `Catalog:RequiredPackageVersion` is unset. For the repository local Compose or
 `scripts/with-env` profile, run `catalog install` with
-`HVO_INSTALLER_ALLOW_TEST_ROOT=1` and pass the absolute repository `data`
-directory as `--product-root`. Mount `data/catalogs/hyg-v44-production` in Compose.
+`HVO_INSTALLER_ALLOW_TEST_ROOT=1` and pass the absolute runtime data directory
+as `--product-root`. `HVO_RUNTIME_DATA_ROOT` selects that directory, which
+defaults to the checkout's `data/`. Compose mounts `catalogs/hyg-v44-production`
+from that directory read-only.
 
 Verify the Catalog health check reports the expected ID, revision, checksum
 and 119,613 rows. CameraAgent reads the database locally and read-only.

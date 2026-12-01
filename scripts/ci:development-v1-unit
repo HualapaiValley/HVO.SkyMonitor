@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Development v1 Unit inventory, with two isolated CameraAgent test hosts."""
+"""Run the Development v1 Unit inventory with isolated CameraAgent test hosts."""
 
 import collections
 import json
@@ -16,7 +16,11 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
 CAMERA_AGENT = "HVO.SkyMonitor.CameraAgent.Tests"
-SHARDS = ("cameraagent-shard-1", "cameraagent-shard-2")
+SHARD_MAP = "scripts/ci/cameraagent-unit-shards.json"
+SHARD_PREFIX = "cameraagent-shard-"
+AREA = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*")
+IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+QUALIFIED_TYPE = re.compile(rf"{IDENTIFIER}(?:\.{IDENTIFIER})+")
 UNIT_FILTER = "TestCategory=Unit&TestCategory!=Performance"
 DOCKER_DISABLED = "unix:///tmp/hvo-no-docker.sock"
 TRX = {"trx": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
@@ -29,21 +33,73 @@ def case_id(value):
     return str(identifier)
 
 
-def partition(area_groups, discovered):
-    if not isinstance(area_groups, list) or len(area_groups) != len(SHARDS):
-        raise ValueError("exactly two CameraAgent Area groups are required")
-    owners = {}
-    for shard, areas in zip(SHARDS, area_groups):
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("repeated property in CameraAgent shard JSON")
+    return result
+
+
+def shard_areas(manifest):
+    if (not isinstance(manifest, dict) or not {"areaGroups"} <= manifest.keys() <= {"areaGroups", "methodGroup"}
+            or ("methodGroup" in manifest and not isinstance(manifest["methodGroup"], dict))):
+        raise ValueError("invalid CameraAgent shard map")
+    area_groups = manifest["areaGroups"]
+    if not isinstance(area_groups, list) or len(area_groups) < 2:
+        raise ValueError("at least two CameraAgent Area groups are required")
+    shards = {}
+    seen = set()
+    for index, areas in enumerate(area_groups, 1):
+        shard = f"{SHARD_PREFIX}{index}"
         if not isinstance(areas, list) or not areas:
             raise ValueError(f"{shard} must declare at least one Area")
         for area in areas:
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*", area) or area in owners:
+            if not isinstance(area, str) or not AREA.fullmatch(area) or area.casefold() in seen:
                 raise ValueError(f"invalid or repeated CameraAgent Area {area!r}")
-            owners[area] = shard
+            seen.add(area.casefold())
+        shards[shard] = areas
+    return shards
 
-    planned = {shard: {} for shard in SHARDS}
+
+def partition(manifest, discovered):
+    shards = shard_areas(manifest)
+    owners = {area: shard for shard, areas in shards.items() for area in areas}
+    predicates = {shard: {area: f"Area={area}" for area in areas} for shard, areas in shards.items()}
+    method_group = manifest.get("methodGroup")
+    moved_area = None
+    target = None
+    moved_methods = {}
+    if method_group is not None:
+        if method_group.keys() != {"area", "shard", "class", "methods"}:
+            raise ValueError("invalid CameraAgent method group")
+        moved_area = method_group["area"]
+        target = method_group["shard"]
+        class_name = method_group["class"]
+        methods = method_group["methods"]
+        if (not isinstance(moved_area, str) or moved_area not in owners
+                or not isinstance(target, str) or target not in shards or target == owners[moved_area]
+                or not isinstance(class_name, str) or not QUALIFIED_TYPE.fullmatch(class_name)
+                or not isinstance(methods, list) or not methods):
+            raise ValueError("invalid CameraAgent method group")
+        for method in methods:
+            if not isinstance(method, str) or not re.fullmatch(IDENTIFIER, method):
+                raise ValueError(f"invalid CameraAgent test method {method!r}")
+            full_name = f"{class_name}.{method}"
+            moved_methods[full_name.casefold()] = full_name
+        if len(moved_methods) != len(methods):
+            raise ValueError("repeated CameraAgent method in method group")
+
+        # VSTest compares full names case-insensitively. Pair the inclusion with
+        # its complement so all data rows and future methods have one owner.
+        include = "|".join(f"FullyQualifiedName={name}" for name in moved_methods.values())
+        exclude = "&".join(f"FullyQualifiedName!={name}" for name in moved_methods.values())
+        predicates[target][moved_area] = f"(Area={moved_area}&({include}))"
+        predicates[owners[moved_area]][moved_area] = f"(Area={moved_area}&{exclude})"
+
+    planned = {shard: {} for shard in shards}
     seen_cases = set()
     seen_areas = set()
+    seen_methods = set()
     for test in discovered:
         identifier = case_id(test["Id"])
         name = test["Name"]
@@ -57,13 +113,20 @@ def partition(area_groups, discovered):
         seen_areas.add(area)
         categories = {category.casefold() for category in test["Categories"]}
         if "unit" in categories and "performance" not in categories:
-            planned[owners[area]][identifier] = name
+            shard = owners[area]
+            if area == moved_area and name.casefold() in moved_methods:
+                shard = target
+                seen_methods.add(name.casefold())
+            planned[shard][identifier] = name
 
     if set(owners) != seen_areas:
         raise ValueError(f"CameraAgent shard map contains unused Areas {sorted(set(owners) - seen_areas)}")
+    if missing := moved_methods.keys() - seen_methods:
+        raise ValueError(f"CameraAgent method group contains undiscovered Unit methods {sorted(moved_methods[key] for key in missing)}")
     if not all(planned.values()):
         raise ValueError("each CameraAgent shard must select Unit cases")
-    return planned
+    filters = {shard: f"{UNIT_FILTER}&({'|'.join(criteria.values())})" for shard, criteria in predicates.items()}
+    return planned, filters
 
 
 def read_results(path, planned, assembly):
@@ -112,16 +175,22 @@ def read_results(path, planned, assembly):
     return by_id
 
 
-def verify(evidence, plan):
-    if plan.keys() != set(SHARDS) or any(not value["cases"] for value in plan.values()):
-        raise ValueError("CameraAgent execution plan must contain two nonempty shard inventories")
+def verify(evidence, plan, shard_names):
+    expected = set(shard_names)
+    if plan.keys() != expected or any(not isinstance(item["cases"], dict) or not item["cases"] for item in plan.values()):
+        raise ValueError("CameraAgent execution plan must contain the configured nonempty shard inventories")
+    unit_results = evidence / "unit"
+    present = {path.stem for path in unit_results.glob(f"{SHARD_PREFIX}*.trx") if path.is_file()}
+    if present != expected:
+        raise ValueError(f"CameraAgent shard TRX inventory differs; missing: {sorted(expected - present)}; "
+                         f"unexpected: {sorted(present - expected)}")
     reported = {}
-    for shard in SHARDS:
+    for shard in shard_names:
         item = plan[shard]
-        results = read_results(evidence / "unit" / f"{shard}.trx", item["cases"], Path(item["assembly"]))
+        results = read_results(unit_results / f"{shard}.trx", item["cases"], Path(item["assembly"]))
         overlap = reported.keys() & results.keys()
         if overlap:
-            raise ValueError(f"{len(overlap)} CameraAgent cases appear in both shard TRXs")
+            raise ValueError(f"{len(overlap)} CameraAgent cases appear in multiple shard TRXs")
         reported.update(results)
         counts = collections.Counter(results.values())
         print(f"{shard}: {len(results)} accounted cases, {counts['Passed']} passed, "
@@ -141,13 +210,13 @@ def other_test_projects(solution):
 def run(evidence, skip_deployment_cli=False):
     if os.environ.get("DOCKER_HOST") != DOCKER_DISABLED:
         raise ValueError(f"Development v1 Unit requires DOCKER_HOST={DOCKER_DISABLED}")
-    area_groups = json.loads((ROOT / "scripts/ci/cameraagent-unit-shards.json").read_text())
+    manifest = json.loads((ROOT / SHARD_MAP).read_text(), object_pairs_hook=unique_keys)
     discovery = subprocess.run(
         ["dotnet", "run", "--project", "scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj",
          "--configuration", "Release", "--", "--emit-cameraagent-discovery"],
         cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True,
     )
-    partitions = partition(area_groups, json.loads(discovery.stdout))
+    partitions, filters = partition(manifest, json.loads(discovery.stdout))
 
     solution = ROOT / "HVO.SkyMonitor.v9.slnx"
     solution_filter = evidence / "other-unit.slnf"
@@ -172,14 +241,13 @@ def run(evidence, skip_deployment_cli=False):
         other_filter += "&FullyQualifiedName!~HVO.SkyMonitor.Deployment.Cli.Tests"
     other_args = [str(solution_filter), f"-p:SkipDeploymentCliTests={str(skip_deployment_cli).lower()}"]
     selections = [("other-unit", other_args, other_filter, "trx")]
-    for shard, areas in zip(SHARDS, area_groups):
+    for shard, cases in partitions.items():
         target = isolated / shard
         shutil.copytree(release / "net10.0", target)
         assembly = target / f"{CAMERA_AGENT}.dll"
-        filter_expression = "|".join(f"Area={area}" for area in areas)
-        plan[shard] = {"assembly": str(assembly), "cases": partitions[shard]}
+        plan[shard] = {"assembly": str(assembly), "cases": cases}
         selection = [str(ROOT / "tests" / CAMERA_AGENT / f"{CAMERA_AGENT}.csproj"), f"-p:OutDir={target}/"]
-        selections.append((shard, selection, f"{UNIT_FILTER}&({filter_expression})", f"trx;LogFileName={shard}.trx"))
+        selections.append((shard, selection, filters[shard], f"trx;LogFileName={shard}.trx"))
     (evidence / "cameraagent-shard-plan.json").write_text(json.dumps(plan, sort_keys=True))
 
     processes = []
@@ -195,7 +263,7 @@ def run(evidence, skip_deployment_cli=False):
         failed = [name for name, process in processes if process.wait()]
         if failed:
             raise ValueError(f"Unit selection failed in {', '.join(failed)}")
-        verify(evidence, plan)
+        verify(evidence, plan, partitions)
     finally:
         for _, process in processes:
             if process.poll() is None:
@@ -210,7 +278,9 @@ def main(arguments):
         run(Path(arguments[1]).resolve(), skip_deployment_cli=True)
     elif len(arguments) == 2 and arguments[0] == "--verify":
         evidence = Path(arguments[1]).resolve()
-        verify(evidence, json.loads((evidence / "cameraagent-shard-plan.json").read_text()))
+        manifest = json.loads((ROOT / SHARD_MAP).read_text(), object_pairs_hook=unique_keys)
+        plan = json.loads((evidence / "cameraagent-shard-plan.json").read_text(), object_pairs_hook=unique_keys)
+        verify(evidence, plan, shard_areas(manifest))
     else:
         raise ValueError("usage: scripts/ci:development-v1-unit [--skip-deployment-cli | --verify] EVIDENCE_ROOT")
 

@@ -21,6 +21,13 @@ names the store that keeps it, and a group is the unit of one write.
 | `virtualSky` | `virtualSky.rendererCandidateCap` | operator settings file (`CameraAgent:VirtualSky:RendererCandidateCap`) | at once |
 | `schedule` | `schedule.activeRevision` | capture schedule revisions | at the next capture boundary |
 | `currentSky` | `currentSky.minimumRefreshSeconds` | operator settings file (`CameraAgent:CurrentSky:MinimumRefreshSeconds`) | at once |
+| `orbitalElements` | `orbitalElements.enabled` | operator settings file (`CameraAgent:OrbitalElements:Enabled`) | at the next CameraAgent start |
+| `satellitePlanning` | `satellitePlanning.enabled` | operator settings file (`CameraAgent:SatellitePlanning:Enabled`) | at once |
+| `timeDataRefresh` | `timeDataRefresh.enabled` | operator settings file (`CameraAgent:SatellitePlanning:TimeDataRefreshEnabled`) | at once |
+| `spaceWeather` | `spaceWeather.enabled` | operator settings file (`CameraAgent:SpaceWeather:Enabled`) | at the next CameraAgent start |
+
+The four `enabled` settings use the `Enum` type. Their wire values are the
+strings `"false"` (Off, the default) and `"true"` (On).
 
 Every setting carries `key`, `group`, `title`, `description`, `type` (`Integer`, `Number`, `String`, `Enum`),
 `nullable`, `minimum`/`maximum` (numbers), `maximumLength` (text), `allowedValues` (enum value, label and

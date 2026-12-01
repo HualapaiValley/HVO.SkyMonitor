@@ -1,0 +1,21 @@
+.satellite-assessment { min-width: 0; margin-top: .75rem; overflow-wrap: anywhere; }
+header, .assessments, .layers { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+header { justify-content: space-between; }
+h3, h4, details, fieldset { margin-top: 1.25rem; }
+dl { display: grid; grid-template-columns: minmax(8rem, 14rem) minmax(0, 1fr); gap: .35rem 1rem; }
+dt { color: var(--bs-secondary-color); }
+dd { margin: 0; }
+.hypotheses li, .decisions li { margin-block: .75rem; }
+.exposure-grid { display: block; max-width: 100%; max-height: 26rem; background: #101519; border: 1px solid #49535b; }
+polyline { fill: none; vector-effect: non-scaling-stroke; stroke-width: 2; }
+.measured { stroke: #7ce3bc; }
+.predicted { stroke: #f4bd6a; stroke-dasharray: 5 3; }
+fieldset { display: grid; gap: .6rem; max-width: 44rem; }
+fieldset label { display: grid; gap: .2rem; }
+select, textarea, input { min-width: 0; max-width: 100%; }
+button { width: fit-content; }
+button[aria-pressed=true] { outline: 2px solid currentColor; }
+@media (max-width: 38rem) {
+    dl { grid-template-columns: 1fr; }
+    dd { margin-bottom: .5rem; }
+}

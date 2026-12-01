@@ -230,8 +230,8 @@
         },
         {
           "refId": "D",
-          "expr": "hvo_cameraagent_outbox_oldest_age_seconds{job=\"cameraagent\"}",
-          "legendFormat": "Outbox {{instance}}"
+          "expr": "camera_agent_processing_replay_oldest_age_seconds{job=\"cameraagent\"}",
+          "legendFormat": "Local replay {{instance}}"
         }
       ]
     },

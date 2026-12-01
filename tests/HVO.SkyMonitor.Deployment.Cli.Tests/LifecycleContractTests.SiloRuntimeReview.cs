@@ -289,6 +289,29 @@ public sealed partial class LifecycleContractTests
         StringAssert.Contains(refusal.Message, "instance marker does not bind this instance", StringComparison.Ordinal);
     }
 
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloInstallation_RefusesAnInstalledDataRootRemountedOnAnotherDevice()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
+        harness.SiloImage = harness.Identity.ImageId;
+        harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
+        var docker = harness.Docker(out var runner);
+
+        Task<SiloVerification> VerifyAsync() => SiloInstallation.VerifyAsync(
+            docker, fixture.Paths, fixture.InstanceId, harness.Identity, fixture.Manifest.Image, CancellationToken.None);
+        await VerifyAsync();
+        runner.Calls.Clear();
+
+        harness.DataRootMountInfo = SiloHarness.MountLine("259:100", "/", "/");
+
+        var refusal = await Assert.ThrowsExactlyAsync<InstallerException>(() => VerifyAsync());
+        Assert.IsTrue(refusal.IsRefusal);
+        StringAssert.Contains(refusal.Message, "no longer on the filesystem it was installed on", StringComparison.Ordinal);
+        Assert.IsEmpty(runner.Calls, "The changed device must be detected before querying Docker.");
+    }
+
     private static void AssertCredential(string bootstrap, string accessPath, string secretPath, string access, string secret)
     {
         Assert.AreEqual(access, File.ReadAllText(accessPath));

@@ -141,10 +141,9 @@ the scheduling-only requirement to finish all #143 research, promote all
 RM-008, or obtain optional fleet candidate-ready enrollment for this slice.
 It does not resolve the technical decisions by itself.
 
-- #527 remains research-only. Its reviewed source/model/policy/contract
-  checkpoint, with explicit accepted and unresolved decisions, precedes
-  #1402's minimal executable contracts and portable conformance fixtures.
-  Remaining #527 research is retained rather than closed by an early handoff.
+- #527's reviewed source, model and policy checkpoint preceded #1402's
+  executable contracts and portable conformance fixtures. #527 remains open
+  for broader coverage and qualification research.
 - After that approved checkpoint and #1402 delivery (or an explicitly
   coordinated stack), #528 acquisition and #529 propagation against frozen
   fixtures may proceed in parallel. #528 remains a live-integration dependency
@@ -164,8 +163,9 @@ It does not resolve the technical decisions by itself.
   Broader V2, other environmental adapters, main promotion, external messaging,
   automatic camera actions and live deployment are outside this activation.
 
-The [orbital decision checkpoint](planning/orbital-data-decision-527.md)
-records policies, contracts, reference inputs and remaining research. Cross-host
+Roy approved the [#527 source and update policy](planning/orbital-data-decision-527.md#decision-ledger)
+for standalone CameraAgent on 2026-11-26. The ledger records attribution,
+optional per-site Space-Track use and remaining research. Cross-host
 handoffs use remotely accessible immutable commits/artifacts and hashes, never
 an assumption that a local POC directory exists on the other host.
 
@@ -182,11 +182,12 @@ activate this exact bounded software/virtual sequence on `development/v1`:
 
 This supersedes the historical scheduling-only manual reservations on #523,
 #529 and #1393 for these five issues. Existing claims and each issue's technical
-acceptance still govern ownership and execution. The approved #527 checkpoint,
-#1402 contracts and #528 acquisition are delivered prerequisites; the wider
-#527 source/coverage/physical research remains research, and wider #526/#527/#530
-work is not blanket-activated. Configured-rig predictions do not establish
-accepted measured calibration, detection, physical visibility or sensitivity.
+acceptance still govern ownership and execution. The #527 software checkpoint,
+#1402 contracts and #528 acquisition are delivered prerequisites. The
+[#527 coverage and physical qualification work](planning/orbital-data-decision-527.md#remaining-research-and-qualification)
+and wider #526/#530 acceptance retain their own gates. Configured-rig prediction
+and accepted measured calibration, detection, visibility and sensitivity each
+require their own evidence.
 Deferred performance, native ARM, hardware/resolution qualification, broader V2,
 main/release promotion, automatic calibration write-back, automatic camera
 actions and external messaging retain their separate gates. This priority does
@@ -215,7 +216,7 @@ portfolio initiatives.
 | `RM-016` | Provider-neutral LogicHost object storage | Delivered the provider-neutral `IObjectStore` boundary, host-neutral filesystem primitives, qualified one-writer native Linux same-host ext4 profile and supported filesystem deployment/fixture adoption without MinIO server/control-plane ownership. The [final qualification disposition](validation/logichost-filesystem-qualification-586.md#final-disposition) preserves exact measurement/image identities and topology limits. Optional #587 and future RM-019 profiles are separate. | [Epic #499](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/499); #584, #592, #585, #586 and #506 are closed. |
 | `RM-001` | Virtual-first SkyMonitor platform | Standalone CameraAgent plus optional reconstructable LogicHost processing, weather/cloud/transient workflows, UI, recovery, and production-readiness foundations. | [Epic #89](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/89). Nested epics #59, #60, #62, #64, #65, #109, #205, and #243 inherit this ID. |
 | `RM-002` | Deferred Phase 14 evidence campaign | Imported, executed, aggregated, and dispositioned exhaustive evidence without reopening virtual-first completion. | [#305](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/305); children #318-#322 inherit this ID. |
-| `RM-003` | Installable and lifecycle-managed deployment | Delivered multi-instance-safe persistent layout, a self-contained installer, transactional upgrade/rollback/uninstall, and signed release/catalog distribution without adding physical-camera discovery or vendor SDK installation. | [#414](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/414), [#415](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/415), [#416](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/416), and [#417](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/417) |
+| `RM-003` | Installable and lifecycle-managed deployment | Delivered multi-instance-safe persistent layout, a self-contained installer, and transactional upgrade, rollback, and uninstall for the earlier lifecycle without adding physical-camera discovery or vendor SDK installation. The [current release trust model](runbooks/releases.md) uses `SHA256SUMS` and GitHub build-provenance attestations for release assets, including catalog bundles. | [#414](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/414), [#415](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/415), [#416](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/416), and [#417](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/417) |
 | `RM-005` | Local-first processing graphs and distributed runners | Delivered CameraAgent edge processing graphs, central graph execution, processing-runner-v1 with the self-hosted runner, fair scheduling and entitlements, and elastic provider boundaries with the local-process adapter; the LogicHost-only test and heterogeneous-fleet follow-ups #632, #854, and #613 are dispositioned. | [Epic #421](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/421); children #422-#430 |
 | `RM-004` | Canonical layered capture products | Delivered immutable base imagery, durable projected scenes and analytical layers, deterministic on-demand presentation, and explicit materialization across standalone CameraAgent and LogicHost. | [Epic #436](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/436); CameraAgent PR #454 and LogicHost PR #456 |
 | `RM-011` | Direct ZWO camera enablement | Added the optional direct ZWO CameraAgent adapter and retained Linux x64 ASI178MC and ARM64 ASI676MC functional deployment evidence. | [#265](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/265), [#266](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/266), and [#267](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/267) |

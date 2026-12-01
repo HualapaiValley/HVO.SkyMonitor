@@ -1,0 +1,1 @@
+- Review satellite hypotheses for a detected streak, compare its measured and predicted paths, and record decisions or reopen retained reassessments in event detail and the operations API. (#530)

@@ -41,21 +41,16 @@ while the transport responds. Idle heartbeats do not write durable state or eval
 2. The installer takes the existing deployment lock. Upgrade, backup and other
    installer mutations cannot overlap the runtime lifecycle. It durably journals
    **Draining** before pausing acquisition with the expected version. The current
-   exposure must finish through durable ingress. Accepted raw, lane, processing
-   and artifact-delivery pending/leased counts must all reach zero within two
-   minutes using a monotonic elapsed-time budget. Current pending/leased work, including
-   held delivery retries/quarantine, can time out. Fresh numerical observations remain
+   exposure must finish through durable ingress. Both Drain and Scheduled
+   Restart require current observations showing zero pending and zero leased
+   work in raw ingress, capture lanes and capture processing within the
+   two-minute monotonic drain budget. Fresh numerical observations remain
    usable when a historical raw reconciliation warning marks health Degraded;
    unavailable, initializing, unhealthy or stale observations never prove drain.
    The command does not purge, acknowledge or bypass accepted evidence. Explicit archived
    replay retains the existing installer checkpoint semantics: pinned queued
    replay is preserved and interrupted claims recover, rather than blocking drain.
-3. A standalone **Drain** has finish semantics, not checkpoint semantics. After
-   its pause, all four accepted queue families must finish: raw ingress, capture
-   lanes, processing and artifact delivery (outbox) must each report zero pending
-   and zero leased work, from fresh observations, within the two-minute monotonic
-   bound of step 2. A standalone Drain never resumes capture and never purges
-   accepted work. It ends with one of these terminal codes.
+3. A standalone **Drain** ends with one of these terminal codes.
 
    Once its pause has been issued, capture stays paused until an explicit,
    authorized resume:
@@ -125,9 +120,8 @@ while the transport responds. Idle heartbeats do not write durable state or eval
    writable, instead of having its receipt refused.
    A cancellation recorded after the post-drain boundary is too late to change
    the outcome: the receipt stays `lifecycle.drained-paused`, and Recent control
-   receipts shows the late cancellation beside it. Pause itself remains the
-   existing admission-only operation: it does not wait for every accepted
-   processing/delivery queue to empty.
+   receipts shows the late cancellation beside it. Ordinary Pause closes
+   capture admission while accepted lane and processing work can continue.
 4. The registered **Scheduled CameraAgent Restart** task delegates the same
    sequence to the installer. Its reserved definition is `cameraagent-restart`,
    its target is `installed-cameraagent`, and its periodic interval is 3,600 to
@@ -224,7 +218,8 @@ For an offline instance, use preserve-by-default uninstall, restore if supported
 and needed, then reinstall. Reinstall requires a preserved uninstalled instance.
 Restore requires an eligible target and a verified archive. On an installed
 instance, `cameraagent rollback` can start a retained earlier build that shares
-the baseline state contract. [CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
+the baseline state contract. See the [installer's lifecycle guidance](deployment-installer.md#cameraagent-lifecycle)
+for the recovery commands.
 
 A retained nonterminal control projection can refuse recovery's final resume with
 409 even after the recovered image and paused boundary have committed. In that
@@ -253,12 +248,13 @@ case leave both journals intact and complete these steps:
    resume authority does not transfer. Capture remains paused until the recovery
    command resumes it. Terminal-but-unpublished receipts use the worker's existing
    publication path, which does not need the deployment lock.
-3. Rerun the same reinstall command with `--resume`, or use `rollback --resume`
-   for an already committed legacy rollback. The committed retry verifies the
-   recovered instance, resumes through the native authority, and completes the
-   journal without another image start. For a precommit reinstall failure, correct
-   the reported failure before resuming. For an interrupted legacy rollback
-   before commit, retain both journals and escalate for transaction-aware recovery.
+3. Rerun the same reinstall command with `--resume`. If rollback committed and
+   final settlement was interrupted, rerun the same `cameraagent rollback` command
+   with `--resume`. The committed retry verifies the recovered instance, resumes
+   through the native authority, and completes the journal without another image
+   start. For a precommit reinstall failure, correct the reported failure before
+   resuming. If rollback was interrupted before commit, retain both journals and
+   escalate for transaction-aware recovery.
    A worker started while the manifest
    says Uninstalled refreshes the retained identity under deployment authority;
    after reinstall completes it accepts new runtime-control requests without a

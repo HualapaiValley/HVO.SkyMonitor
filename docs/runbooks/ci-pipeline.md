@@ -44,13 +44,17 @@ risk-file floors, and unauthorized v1 exclusions. The recalibrated 0.10.0-beta.1
 coverage floors apply the same comparison for `development/v1` and `main`.
 
 The Docker-disabled Unit selection runs the [active CameraAgent and shared test projects](#active-test-selection).
-`CameraAgent.Tests` runs in two concurrent test hosts with private Release
+`CameraAgent.Tests` runs in four concurrent test hosts with private Release
 outputs because Coverlet instruments assemblies in place. One solution-filtered
 invocation applies the Unit filter to every other test project in the solution.
-The shard map groups class-level Area traits by measured class time (#2072).
-VSTest must discover a mapped Area for each CameraAgent case. The gate matches
+The shard map groups class-level Area traits by measured runtime. The
+`Capture.Processing` Area includes a serialized graph-operations class whose
+runtime exceeded the target for a full shard. The map moves all data rows of six
+named methods to shard 2 and leaves the remaining Area cases on shard 1.
+VSTest must discover a mapped Area for each CameraAgent case and at least one
+Unit case for each named method. The gate matches
 each shard's TRX against its planned case IDs and rejects omissions, overlap,
-and missing or malformed evidence. Existing platform and prerequisite skips
+and missing, extra, or malformed evidence. Existing platform and prerequisite skips
 remain visible in the TRX. Per-shard wall and CPU measurements are retained in
 the `timing/` directory.
 
@@ -65,7 +69,7 @@ selected. The same applies to linked build or test inputs such as
 and `docs/runbooks/cameraagent-silo-runtime.md`. The skip applies only to the
 other-projects host, which disables `Deployment.Cli.Tests` through
 `SkipDeploymentCliTests` in `Directory.Build.targets` and excludes it in the
-VSTest filter. Both CameraAgent shards still run.
+VSTest filter. All CameraAgent shards still run.
 
 Merge groups, full pushes, and PRs with any classification failure or endpoint
 disagreement select `Deployment.Cli.Tests`. The coverage baseline check also
