@@ -342,7 +342,7 @@ public sealed class SatelliteCadenceHarnessTests
         internal bool Stale { get; init; }
 
         public async ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
         {
             if (WaitForCancellation)
             {

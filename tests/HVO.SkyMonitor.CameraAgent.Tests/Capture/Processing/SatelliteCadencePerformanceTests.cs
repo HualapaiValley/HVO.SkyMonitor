@@ -658,7 +658,7 @@ public sealed class SatelliteCadencePerformanceTests
     {
         internal (CausalSatelliteCaptureV1 Capture, CausalSatelliteInputs Inputs)? Current { get; set; }
         public ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (Current is not { } current || capture != current.Capture)
