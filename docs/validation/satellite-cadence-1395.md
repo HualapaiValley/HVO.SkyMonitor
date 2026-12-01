@@ -174,9 +174,13 @@ fixture-supplied fit so it can exercise comparison on candidate frames without
 interpreting measured-producer stride as per-frame availability. [Causal association contract](../contracts/causal-satellite-association-v1.md)
 
 #1395 stays open for the full composed production graph, storage barriers and
-operator retrieval, representative orbital population, held-out accuracy,
+operator retrieval, held-out accuracy,
 and supported machine-specific five-second acceptance. Physical Raspberry Pi 5
 evidence remains with #1171 and #1395. [Issue and acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) ·
 [Workstream #1391](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391) ·
 [Centered design #1918](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1918) ·
 [Pi 5 qualification #1171](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1171)
+
+Slice 4 measures the representative synthetic orbital population, dense train,
+degraded inputs and detector confusers on the W1 managed file fixture.
+[Population measurements and scope](satellite-cadence-1395-population.md)
