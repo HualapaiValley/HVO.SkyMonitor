@@ -130,7 +130,7 @@ public sealed class SatellitePopulationPerformanceTests
             Assert.IsTrue(arm.Report.Summary.WorkingSetBytes.Maximum < 4L << 30);
             Assert.IsEmpty(arm.Report.Windows);
         }
-        CheckMatrix(enabled);
+        CheckMatrix(enabled, scores);
     }
 
     private async Task<Arm> RunAsync(string output, bool enabled, SatellitePopulationFixture fixture, CameraModuleConfig cameraConfig,
@@ -290,7 +290,7 @@ public sealed class SatellitePopulationPerformanceTests
         }
     }
 
-    private static void CheckMatrix(Arm arm)
+    private static void CheckMatrix(Arm arm, PopulationScore[] scores)
     {
         var measured = arm.Rows.Skip(Warmup).ToArray();
         foreach (var row in measured)
@@ -310,9 +310,24 @@ public sealed class SatellitePopulationPerformanceTests
             r.DetectorReason == TransientCandidateExtractionReasonCodes.CandidateLimit));
         foreach (var frame in arm.Report.Frames.Where(f => !f.Warmup && !f.Sentinel))
         {
-            var row = arm.Rows[checked((int)frame.Sequence - 1)];
+            var index = checked((int)frame.Sequence - 1);
+            var row = arm.Rows[index];
             Assert.AreEqual(frame.State == CausalState.Published, row.OverlaySha256 is not null);
             if (frame.State != CausalState.Published) Assert.AreEqual(Deadline.Missed, frame.Deadline);
+            if (row.Case is PopulationCase.MeteorCrossing or PopulationCase.Aircraft)
+            {
+                var score = scores[index];
+                Assert.AreEqual(1, score.OpticalSources);
+                Assert.AreEqual(0, score.Satellites);
+                Assert.AreEqual(1, score.Detected, row.Case.ToString());
+                Assert.AreEqual(0, score.FalseSatelliteMatches, row.Case.ToString());
+                Assert.AreEqual(CausalSatelliteDisposition.Unidentified, row.Observations.Single().Disposition, row.Case.ToString());
+            }
+            if (row.Case == PopulationCase.Empty)
+            {
+                Assert.AreEqual(0, scores[index].OpticalSources);
+                Assert.IsEmpty(row.Observations);
+            }
         }
         Assert.IsTrue(measured.Any(r => r.Case == PopulationCase.Train && r.Tracks == 12 && r.Observations.Count >= 6));
         Assert.IsTrue(measured.Any(r => r.Case == PopulationCase.Zenith && r.PeakAltitudeDegrees > 85 && r.PeakAngularSpeedDegreesPerSecond > .8));
