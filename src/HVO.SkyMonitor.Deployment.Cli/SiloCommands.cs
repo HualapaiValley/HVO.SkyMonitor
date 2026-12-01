@@ -108,6 +108,12 @@ internal static class SiloCommands
     private static readonly Func<Uri, SiloFirstBootClient> DefaultClientFactory = static uri => new SiloFirstBootClient(uri);
     private static readonly Func<DockerClient> DefaultDockerFactory = static () => new DockerClient(new ProcessRunner());
 
+    /// <summary>Creates a Silo first-boot client. Tests can override the factory.</summary>
+    /// <remarks>
+    /// <see cref="AsyncLocal{T}"/> isolates override changes across sibling async flows. Child tasks started within the
+    /// override scope inherit its value through normal <see cref="ExecutionContext"/> flow. Reset the override to
+    /// <see langword="null"/> in a <c>finally</c> block to restore the default.
+    /// </remarks>
     [AllowNull]
     internal static Func<Uri, SiloFirstBootClient> ClientFactory
     {
@@ -115,6 +121,12 @@ internal static class SiloCommands
         set => ClientFactoryOverride.Value = value;
     }
 
+    /// <summary>Creates a Docker client for Silo commands. Tests can override the factory.</summary>
+    /// <remarks>
+    /// <see cref="AsyncLocal{T}"/> isolates override changes across sibling async flows. Child tasks started within the
+    /// override scope inherit its value through normal <see cref="ExecutionContext"/> flow. Reset the override to
+    /// <see langword="null"/> in a <c>finally</c> block to restore the default.
+    /// </remarks>
     [AllowNull]
     internal static Func<DockerClient> DockerFactory
     {

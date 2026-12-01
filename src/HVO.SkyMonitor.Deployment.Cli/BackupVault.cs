@@ -97,11 +97,22 @@ internal interface IBackupVault
 
 internal static class BackupVault
 {
+    private static readonly AsyncLocal<Func<string, IBackupVault>?> VaultOverride = new();
+
     /// <summary>The vault's folder under the product root.</summary>
     public const string FolderName = "backups";
 
-    /// <summary>Replaces the vault a lifecycle command uses, given the product root. Tests set it; production leaves it unset.</summary>
-    internal static Func<string, IBackupVault>? Override { get; set; }
+    /// <summary>Lets tests replace the backup vault factory, which receives the product root.</summary>
+    /// <remarks>
+    /// <see cref="AsyncLocal{T}"/> isolates override changes across sibling async flows. Child tasks started within the
+    /// override scope inherit its value through normal <see cref="ExecutionContext"/> flow. Reset the override to
+    /// <see langword="null"/> in a <c>finally</c> block to restore the default.
+    /// </remarks>
+    internal static Func<string, IBackupVault>? Override
+    {
+        get => VaultOverride.Value;
+        set => VaultOverride.Value = value;
+    }
 
     /// <summary>The vault of <paramref name="request"/>'s product root, <c>&lt;product-root&gt;/backups</c>.</summary>
     public static IBackupVault For(LifecycleRequest request)
