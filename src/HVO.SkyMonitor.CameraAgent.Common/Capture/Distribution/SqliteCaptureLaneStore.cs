@@ -844,7 +844,8 @@ LIMIT 1;
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        var waitingWork = (await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false)).WaitingWorkSql;
+        var projection = await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false);
+        var waitingWork = projection.WaitingWorkSql;
         command.Parameters.AddWithValue("$required", lane.Required);
         command.CommandText = ValidTransientAbandonmentsCteSql + "\n" + $"""
             SELECT
@@ -875,7 +876,7 @@ LIMIT 1;
                     SELECT created_unix_ms FROM capture_lane_work
                     WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
                     UNION ALL
-                    SELECT created_unix_ms FROM transient_capture_work work
+                    SELECT {projection.WaitingCreatedUnixMsSql} FROM transient_capture_work work
                     WHERE {waitingWork} OR
                         (state = 'abandoned' AND NOT EXISTS (SELECT 1 FROM valid_abandonments operation
                             WHERE operation.raw_capture_row_id = work.raw_capture_row_id

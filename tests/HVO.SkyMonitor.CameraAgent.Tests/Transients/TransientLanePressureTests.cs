@@ -29,23 +29,32 @@ public sealed class TransientLanePressureTests
             var operations = await fixture.ReadTransientLaneSnapshotAsync().ConfigureAwait(false);
             Assert.AreEqual((long)waiting, operations.PendingCount);
             Assert.AreEqual(sequence * 100L, operations.PendingBytes);
-            Assert.AreEqual(waiting == 0, operations.OldestPendingUtc is null);
+            Assert.AreEqual(sequence <= 2 ? null : custody.OldestCreatedUtc, operations.OldestPendingUtc);
         }
     }
 
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public async Task RuntimeAgeChecksRetainedHistoryUnderDefaultLimits(bool required)
+    public async Task RuntimeAgeChecksWaitingWorkInsteadOfRecentHistory(bool required)
     {
         using var fixture = await Fixture.CreateAsync(required: required).ConfigureAwait(false);
         var runtime = fixture.CreateRuntimeStore();
         await KeepHistoryAsync(fixture, runtime, 1).ConfigureAwait(false);
         await KeepHistoryAsync(fixture, runtime, 2).ConfigureAwait(false);
         var custody = await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false);
-        var later = fixture.CreateRuntimeStoreAt(custody.OldestCreatedUtc!.Value.AddMinutes(custody.MaximumOldestAgeMinutes + 60));
+        Assert.IsNotNull(custody.OldestCreatedUtc);
+        using var later = fixture.CreateRuntimeStoreAt(custody.OldestCreatedUtc.Value.AddMinutes(custody.MaximumOldestAgeMinutes + 60));
         await later.RetireBeforeAsync("agent", 0, default).ConfigureAwait(false);
-        Assert.AreEqual(required ? 2 : 0, (await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false)).PressureLevel);
+        var afterIdle = await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false);
+        Assert.AreEqual(0, afterIdle.PressureLevel);
+        Assert.AreEqual(custody.OldestCreatedUtc, afterIdle.OldestCreatedUtc);
+        Assert.AreEqual(200L, afterIdle.HeldSourceBytes);
+
+        await StageAndCompleteDispatchAsync(fixture, 3).ConfigureAwait(false);
+        await later.RetireBeforeAsync("agent", 0, default).ConfigureAwait(false);
+        Assert.AreEqual(2, (await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false)).PressureLevel,
+            "The same elapsed time must still trigger pressure for a waiting stage.");
     }
 
     [TestMethod]
@@ -79,11 +88,52 @@ public sealed class TransientLanePressureTests
         Assert.AreEqual(300L, operations.PendingBytes);
     }
 
-    private static async Task KeepHistoryAsync(Fixture fixture, SqliteTransientRuntimeStore runtime, int sequence)
+    [TestMethod]
+    public async Task StagedCaptureWithActiveDispatchCountsOnce()
+    {
+        using var fixture = await Fixture.CreateAsync(new CaptureDistributionOptions { OptionalMaximumPendingCount = 2 }).ConfigureAwait(false);
+        var context = await fixture.CreateLaneContextAsync(1, 100).ConfigureAwait(false);
+        await fixture.Journal.StageCaptureAsync(context, default).ConfigureAwait(false);
+
+        var custody = await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false);
+        Assert.AreEqual(0, custody.PressureLevel, "One leased dispatch and its staged capture must stay below the two-item limit.");
+        var operations = await fixture.ReadTransientLaneSnapshotAsync().ConfigureAwait(false);
+        Assert.AreEqual(1L, operations.LeasedCount);
+        Assert.AreEqual(1L, operations.PendingCount);
+        Assert.AreEqual(100L, operations.PendingBytes);
+    }
+
+    [TestMethod]
+    public async Task ReservationReplacesOnlyAStageChargedToPressure()
+    {
+        using var fixture = await Fixture.CreateAsync(new CaptureDistributionOptions { OptionalMaximumPendingCount = 1 }).ConfigureAwait(false);
+        using var runtime = fixture.CreateRuntimeStore();
+        await KeepHistoryAsync(fixture, runtime, 1).ConfigureAwait(false);
+        await StageAndCompleteDispatchAsync(fixture, 2).ConfigureAwait(false);
+        var frames = await runtime.LoadWindowAsync("agent", 2, [-1, 0], default).ConfigureAwait(false);
+
+        var historyReservation = Fixture.CreateReservation(frames[-1].Source);
+        await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(
+            () => fixture.Journal.ReserveAsync(historyReservation, default).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(0L, await fixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+
+        var waitingReservation = Fixture.CreateReservation(frames[0].Source);
+        var reserved = await fixture.Journal.ReserveAsync(waitingReservation, default).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Created, reserved.Disposition);
+        Assert.AreEqual(1L, await fixture.ScalarLongAsync(
+            "SELECT COUNT(*) FROM transient_capture_work WHERE state = 'candidate_persisted';").ConfigureAwait(false));
+    }
+
+    private static async Task StageAndCompleteDispatchAsync(Fixture fixture, int sequence)
     {
         var context = await fixture.CreateLaneContextAsync(sequence, 100).ConfigureAwait(false);
         await fixture.Journal.StageCaptureAsync(context, default).ConfigureAwait(false);
         await fixture.ExecuteAsync("UPDATE capture_lane_work SET state = 'completed', lease_token = NULL, lease_owner = NULL, lease_expires_unix_ms = NULL WHERE state = 'leased';").ConfigureAwait(false);
+    }
+
+    private static async Task KeepHistoryAsync(Fixture fixture, SqliteTransientRuntimeStore runtime, int sequence)
+    {
+        await StageAndCompleteDispatchAsync(fixture, sequence).ConfigureAwait(false);
         await runtime.InitializeAsync(default).ConfigureAwait(false);
         var work = await runtime.ReadNextAsync(default).ConfigureAwait(false);
         Assert.IsNotNull(work);

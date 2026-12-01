@@ -18,6 +18,7 @@ internal sealed class TransientLanePressure
     private readonly string _totalsSql;
     private readonly string _sourceChargeSql;
     internal string WaitingWorkSql { get; }
+    internal string WaitingCreatedUnixMsSql { get; }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only the two fixed schema projections can construct these statements; policy and row identity are bound parameters.")]
     internal void Configure(SqliteCommand command, bool required, long? sourceRow = null)
@@ -35,12 +36,18 @@ internal sealed class TransientLanePressure
                 SELECT 1 FROM capture_lane_work lane WHERE lane.work_id = work.lane_work_id
                     AND lane.state IN ('pending', 'leased', 'retry_wait', 'quarantined')))
             """;
+        // Keep the required count charge for retained context. Its age does not describe waiting work.
+        WaitingCreatedUnixMsSql = $"""
+            CASE WHEN $required AND work.state IN ('pending', 'candidate_persisted')
+                AND work.raw_capture_row_id IN ({recentHistory}) THEN NULL ELSE work.created_unix_ms END
+            """;
         var sources = $"""
         WITH dispatch AS (
             SELECT raw_capture_row_id, created_unix_ms, state FROM capture_lane_work
             WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
         ), charged_stages AS (
-            SELECT raw_capture_row_id, created_unix_ms, state FROM transient_capture_work
+            SELECT raw_capture_row_id, {WaitingCreatedUnixMsSql} AS created_unix_ms, state
+            FROM transient_capture_work work
             WHERE (state = 'quarantined' OR (state = 'pending' AND ($required OR raw_capture_row_id NOT IN ({recentHistory}))))
               AND raw_capture_row_id NOT IN (SELECT raw_capture_row_id FROM dispatch)
         ), held_sources AS (
