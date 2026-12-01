@@ -66,6 +66,7 @@ CAMERA_PIXEL_FORMATS = ("Mono16", "BayerRggb16")
 SAFE_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 SAFE_KEY = re.compile(r"(?:p|m|j)/[A-Za-z0-9_./-]{1,400}")
 HASH = re.compile(r"[0-9a-f]{64}")
+ADMISSION_HASH = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def fixture(scale):
@@ -144,6 +145,11 @@ def read_sql(path, sql, params=()):
         return [dict(row) for row in connection.execute(sql, params)]
 
 
+def normalize_admission_sha256(value):
+    require(isinstance(value, str) and ADMISSION_HASH.fullmatch(value), "invalid SHA-256 in raw admission evidence")
+    return value.lower()
+
+
 def admissions(path, after=0):
     result = read_sql(path, """
         SELECT raw_capture_row_id AS cursor, replace(capture_id, '-', '') AS capture, capture_sequence AS sequence,
@@ -152,8 +158,8 @@ def admissions(path, after=0):
         FROM raw_captures WHERE raw_capture_row_id > ? ORDER BY raw_capture_row_id LIMIT 256
         """, (after,))
     for row in result:
-        require(re.fullmatch("[0-9a-f]{32}", row["capture"]) and HASH.fullmatch(row["sha256"]),
-                "invalid capture identity in admission journal")
+        require(re.fullmatch("[0-9a-f]{32}", row["capture"]), "invalid capture identity in admission journal")
+        row["sha256"] = normalize_admission_sha256(row["sha256"])
     return result
 
 

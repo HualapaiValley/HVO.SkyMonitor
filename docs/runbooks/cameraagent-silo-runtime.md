@@ -1516,11 +1516,14 @@ the actual cut time in UTC and controls the physical test equipment separately.
 
 Select `admission`, `staging`, `object-write`, or `group-commit`. Use the
 requested boundary in the witness's `boundaries` array and the timestamp of
-the sample to coordinate the cut. The boundary is an observed interval
-sample. Retain the independently recorded cut time and the equipment
-evidence for the exact injected boundary. A normal timeout, signal, or
-command failure cleans up the disposable run. An abrupt power interruption
-leaves the runtime and installer state on disk for verification.
+the sample to coordinate the cut. Synchronize the test host and the
+independent cut recorder to UTC. The latest checkpoint must show the requested
+boundary and fall within the two seconds ending at the cut. This allows one second
+beyond the checkpoint heartbeat for delivery and clock skew. Retain the
+independently recorded cut time and equipment evidence for the exact injected
+boundary. A normal timeout, signal, or command failure cleans up the
+disposable run. An abrupt power interruption leaves the runtime and
+installer state on disk for verification.
 
 After power restoration and reboot, give the verifier the same run root
 and release, the retained witness, and the independently observed UTC cut
@@ -1536,11 +1539,13 @@ time.
 Verification requires a changed boot ID and the original CameraAgent and
 Silo image identities. It reopens witnessed admissions, exact commit segments,
 manifests and required payload versions, then checks sampled interrupted
-groups for complete visibility or continued closure. The witness reports the
-admission and publication boundaries it observed. A capture which finishes
-between the last external witness write and the cut has no external
-acknowledgment. Verification failures retain the isolated runtime for
-investigation and retry. Successful verification cleans up the runtime.
+groups for complete visibility or continued closure. Checkpoints, admission
+commits and timestamped publication observations after the reported cut fail
+verification. The witness reports the admission and publication boundaries it
+observed. A capture which finishes between the last external witness write and
+the cut has no external acknowledgment. Verification failures retain the
+isolated runtime for investigation and retry. Successful verification cleans
+up the runtime.
 
 ### Read the results
 
