@@ -19,11 +19,11 @@ Linux hardware. The software reference is `development/v1` at
 This canary qualifies profiling overhead, signal usefulness during physical
 Collector and Silo faults, short diagnostic attachment and operational paging.
 Issue #1974 owns installed Silo qualification across architectures, storage
-profiles, capacity and restore scenarios. Issue #1973 owns storage-specific
-readiness and capacity surfaces. Use their existing evidence and operator
-surfaces where relevant. Use profiles to inform optimization follow-up under
-#241 and database diagnosis under #243. Physical power-loss durability belongs
-to #2126. [#1974](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1974) ·
+profiles, capacity and restore scenarios. Closed issues #241, #243 and #1973
+provide the optimization measurements, critical-section and SQLite baseline,
+and storage readiness and capacity surfaces, respectively. Physical power-loss
+durability belongs to #2126.
+[#1974](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1974) ·
 [#1973](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1973) ·
 [#241](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/241) ·
 [#243](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/243) ·
@@ -58,11 +58,20 @@ require site evidence. [Slice 4 results](../validation/cameraagent-profiling-clo
 
 1. Record the exact application commit, platform image digest, Silo image
    digest and effective configuration fingerprint. Record hardware class,
-   architecture, OS, kernel, libc, .NET runtime and GC mode. Verify the
-   CameraAgent systemd service runs its application process as a non-root UID.
-   For a unit supervising a container, verify the application PID and UID in
-   the container too. Verify the deployed image contents against its inventory
-   and record the five non-goal guards.
+   architecture, OS, kernel, libc, .NET runtime and GC mode. Use the installed
+   Docker Compose project and record `serviceManager` as `docker-compose`,
+   including when a host unit starts the project. Inspect the running
+   `cameraagent` container for the configured non-root `user:`, read-only root
+   filesystem, `cap_drop: [ALL]` with zero capability additions, and
+   `restart: unless-stopped`. Verify the CameraAgent PID in the container's
+   PID namespace and read its effective UID and capabilities from
+   `/proc/<pid>/status`. Confirm the UID matches the configured non-root UID
+   and the effective capability set is empty. Record the process PID, UID,
+   read-only root and dropped capabilities in `targetHost.cameraAgentContainer`.
+   Use `systemd` for a separately provisioned native service and verify its
+   running PID and non-root UID. Verify the deployed image contents against
+   its inventory and record the five non-goal guards.
+   [Installer Compose model](../../src/HVO.SkyMonitor.Deployment.Cli/ComposeDeployment.cs)
 2. Use the installed stock Silo layout with state and local ext4 Silo data
    roots, a verified writer fence and `MINIO_FS_OSYNC=on`. Record the Silo
    profile, device/media for state and Silo, whether those roots share a device,
@@ -86,6 +95,11 @@ require site evidence. [Slice 4 results](../validation/cameraagent-profiling-clo
    `/metrics` scrape on a separate path from the OTLP fault. Use an owner-issued
    Read key and verify 200 with the key and 401 or 403 without it. Record the
    independent Collector, Prometheus and observer versions and settings.
+   For Compose, enable the commented `cameraagent-host` cAdvisor job in the
+   private canary Prometheus configuration. Point it at the private cAdvisor
+   endpoint and match the actual installed CameraAgent container in the `name`
+   relabel rule. Confirm a fresh `container_oom_events_total` series for that
+   container under `job="cameraagent-host"` and record the enrollment.
    [Host registration](../../src/HVO.SkyMonitor.CameraAgent/Program.cs) ·
    [OTLP and health registration](../../src/HVO.SkyMonitor.Common/Observability/SkyMonitorObservabilityExtensions.cs) ·
    [Scrape policy](../../deploy/observability/cameraagent/prometheus.yml)
@@ -250,15 +264,16 @@ measurements. [Fixture publication verification](../../tests/HVO.SkyMonitor.Came
    operator-controlled I/O workload restricted to separate disposable files
    on that device, with explicit byte, rate and time limits. Correlate
    `iostat`, process I/O and cgroup I/O PSI deltas with Silo publish/readiness
-   durations, ingress and required-lane backlog, `sqlite_checkpoint` duration,
-   ingress checkpoint outcomes and the lock waits. Record `busy`, `locked`
-   and `incomplete` counts. Zero is valid with observed writes and checkpoints.
-   Use a real checkpoint from raw ingress reconciliation. If the live window
-   produces none, schedule a separate graceful canary startup under bounded
-   device pressure after fault recovery and drain are proved. Keep startup
+   durations, ingress and required-lane backlog, and SQLite write outcomes and
+   lock waits. Record `busy` and `locked` for observed writes. Collect
+   `sqlite_checkpoint` durations and their `busy`, `locked` and `incomplete`
+   outcomes during raw ingress initialization, when the reconciler runs its
+   checkpoints. If needed, schedule a separate graceful canary startup under
+   bounded device pressure after fault recovery and drain are proved. Keep startup
    timing separate from steady state. Record max latency when fewer than 30
    checkpoints were seen. Use the timeline to distinguish storage waits from
    SQL lock pressure.
+   [Raw ingress reconciliation](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawIngressReconciler.cs) ·
    [SQLite checkpoint implementation](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/SqliteRawCaptureJournal.cs) ·
    [Silo signals](../../src/HVO.SkyMonitor.CameraAgent.Common/Silo/SiloOperationsTelemetry.cs)
 3. Confirm the degraded and restored operator symptoms in local health and
@@ -311,12 +326,15 @@ measurements. [Fixture publication verification](../../tests/HVO.SkyMonitor.Came
 ## Paging and alert verification
 
 Start with the shipped `CameraAgentMetricsUnavailable` and
-`CameraAgentIngressNotAccepting` (two minutes), and `CameraAgentContainerOom`
-(any increase in a five-minute lookback on the scoped host target). Keep these
-availability/invariant alerts active. Operate the following proposed rules in
-shadow first. Resolve each formula to the site's accepted Warning Baseline
-and retain both the resolved numbers and the live input mapping.
-[Shipped rules](../../deploy/observability/cameraagent/cameraagent.rules.yml)
+`CameraAgentIngressNotAccepting` (two minutes), and `CameraAgentContainerOom`.
+The container OOM rule detects any increase in five minutes and depends on the
+`cameraagent-host` cAdvisor job enrolled in preflight. Verify the OOM source and
+routing for the deployment and keep the applicable availability and invariant
+alerts active. Operate the following proposed rules in shadow first. Resolve
+each formula to the site's accepted Warning Baseline and retain both the resolved
+numbers and the live input mapping.
+[Shipped rules](../../deploy/observability/cameraagent/cameraagent.rules.yml) ·
+[cAdvisor scrape configuration](../../deploy/observability/cameraagent/prometheus.yml)
 
 Use a five-minute rolling evaluation window unless the row says otherwise.
 Use capture control cycle and processing graph duration for the respective
@@ -337,7 +355,7 @@ and recovery. Use admitted capacity per required queue and filesystem.
 | OTLP drops (`otlpDropRate`, spans/minute) | 1 | 10 | Zero. Use observed local queue-full deltas when available. Track backend failures separately on the independent Collector. |
 | Collector unreachable (`collectorUnreachable`, seconds) | 60 seconds unavailable | 300 seconds unavailable | The reachable probe and push receipts recover. Use the independent receiver probe and last successful expected export. |
 | SQLite busy/locked rate (`sqliteBusyRate`, outcomes/minute) | 1 | 3 | Zero. Inspect SQLite lock waits, checkpoint outcomes and the device before attributing SQL contention. |
-| SQLite checkpoint p95 (`sqliteCheckpointP95`, seconds) | 1.25 × L | 1.50 × L | Below 1.10 × L. Use an appropriately extended checkpoint window with at least 30 observations. |
+| SQLite checkpoint p95 (`sqliteCheckpointP95`, seconds) | 1.25 × L | 1.50 × L | Below 1.10 × L. Evaluate across raw ingress startup/reconciler checkpoints. With fewer than 30, record the count and maximum, mark the p95 unavailable, and use `sqliteBusyRate` for steady-state contention. |
 | RSS / LOH slope (`rssGrowth`, `lohGrowth`, bytes/hour) | 16 MiB/h | 32 MiB/h | At most 4 MiB/h. Use rolling 30-minute slopes, with comparable post-GC LOH samples. Check cgroup memory and confirm the trend. |
 | CPU throttling (`cpuThrottledRatio`, throttled periods / periods) | 0.10 | 0.25 | Below 0.05. Use `cpu.stat` deltas over the window and compare with cadence. |
 | Cgroup memory headroom (`memoryHeadroomRatio`) | 0.20 free | 0.10 free | Above 0.25 free. Compute remaining bytes divided by the effective memory limit. |
@@ -365,16 +383,33 @@ router. Record the owner's decision before activating site paging.
 
 | Gate | Pass criteria |
 | --- | --- |
-| Matched overhead | For each W3M, W3P and applicable W4 level, compare median trial results. CPU/capture, allocation rate, exposure-start p95 and local publication p95 increase by at most 5%. Throughput is at least 95% of the matched control. Peak RSS and LOH each rise by at most the greater of 5% of control peak or 4 MiB. Apply the screen to Enabled versus Baseline and to Baseline versus Disabled. For the Information comparison, report the result and require restoration to Warning. Require no sustained backlog growth, no loss of acknowledged output, drain within the predeclared deadline and no resource-limit breach. Collector incremental use is at most 0.05 CPU core and 128 MiB RSS per agent. Respect the scrape, stream and label budgets above. |
+| Matched overhead | For each W3M, W3P and applicable W4 level, compare median trial results. To admit Enabled versus Baseline, allow at most 5% increases in CPU/capture, allocation rate, exposure-start p95 and local publication p95. Require throughput of at least 95% of Baseline. Allow peak RSS and LOH each to rise by at most the greater of 5% of the Baseline peak or 4 MiB. Report Baseline-versus-Disabled deltas alongside the admission decision. Report the Information comparison and verify restoration to Warning. Require zero sustained backlog growth, zero loss of acknowledged output, drain within the predeclared deadline and operation within resource limits. Collector incremental use is at most 0.05 CPU core and 128 MiB RSS per agent. Respect the scrape, stream and label budgets above. |
 | Collector faults | Both 120–300 second faults meet the capture and digest gates. At least one metric interval is missed per fault, and local trace drops and receiver gaps are accounted for within the observation coverage and configured bounds. Apply the matched RSS/LOH peak allowance with zero OOM increments. The median RSS of the last fault minute rises by no more than 4 MiB over the previous minute. Metric recovery, fresh trace, drain and post-recovery drop checks meet the stated deadlines. |
 | Silo fault and stall | Observe the degraded and restored state, local spool progress, measured I/O stalls and SQLite write/checkpoint signals on the real device. Drain within the deadline, with zero capture loss, digest mismatch or attributable terminal backlog and reserves intact. |
 | Escalation | One external tool at a time, 5–60 seconds of collection, at most 1 MiB for the counters helper or 64 MiB for raw attribution. Compare against the matched no-tool control with the same overhead screen. With fewer than 30 outputs during the attach, use repeated matched windows for the p95 population and report the worst observed attach-window latency against the declared per-operation deadline. Require no deadline misses, digest mismatch or sustained queue growth. Verify complete tool/access teardown and an accepted Warning Baseline observation within 300 seconds of restoration. |
 | Paging | Record resolved values, timing and routing. Verify warning, page, missing-data behavior, clear and cooldown for each site rule and record owner sign-off. Retain sample windows and the verification results. |
 
-The comparative overhead budgets come from the profiling qualification
-plan. The installed fault windows, drain and memory plateau screens, and
-paging rubric above are predeclared canary criteria. Record any stricter site
-limits before trials. [Source budgets](../validation/cameraagent-profiling-qualification.md#admission-thresholds)
+Record `enabledVsBaselineBudgetPassed`, `admission.decision` and
+`admission.rationale` for each applicable workload and W4 level. Record the
+overall decision and rationale in `workloads.admission`.
+
+- `admitted-enabled` admits Enabled only when it meets the Enabled-versus-Baseline
+  budget and the applicable site gates. Overall Enabled admission requires
+  Enabled admission for every applicable workload and level.
+- `narrowed-to-baseline` retains Warning Baseline for the measured workload or
+  overall operating profile when that configuration meets the applicable site
+  gates. Record the reason and which Enabled signals to leave off. For example,
+  a W3P exposure-start p95 over the Enabled allowance can yield this decision
+  and a passing canary if the retained Baseline and all other gates pass.
+- `rejected` means the workload or overall operating profile cannot be admitted.
+  Record the unmet gates and the evidence. Rejection of any applicable workload
+  or level blocks an overall pass.
+
+The profiling qualification plan sets the Enabled-versus-Baseline budgets and
+calls for reporting Baseline-versus-Disabled deltas. The installed fault windows,
+drain and memory plateau screens, and paging rubric above are predeclared
+canary criteria. Record any stricter site limits before trials.
+[Source budgets](../validation/cameraagent-profiling-qualification.md#admission-thresholds)
 
 Save a manifest conforming to the [Draft 2020-12 schema](installed-profiling-canary-evidence.schema.json)
 and keep its packet in the restricted evidence store. Index one
@@ -391,29 +426,82 @@ and worst cases in the packet.
 | --- | --- |
 | `build-and-preflight` | Immutable build, profile, installed limits, tool/source versions, signal enrollment, image inventory and guards. |
 | `workload-manifest` | Exact inputs/driver, rates, warm-up, trial order, time bounds, baseline and fault budgets and W4 rationale. |
-| `workload-measurements` | Per-arm samples, controls, budget calculations, scrape cardinality and Collector resource/transport counts. |
+| `workload-measurements` | Per-arm samples, controls, Baseline-versus-Disabled deltas, Enabled-versus-Baseline budget calculations, admission rationales, scrape cardinality and Collector resource/transport counts. |
 | `capture-integrity` | Expected versus observed sequence, read-back raw/preview hashes, version lineage and durable-state reconciliation. |
 | `collector-outage` | Both fault timelines, independent receive/export evidence, local drop windows, RSS checks and fresh recovery receipts. |
 | `silo-pressure` | Outage, device I/O and checkpoint evidence, operator states and drain. |
 | `escalation` | Tool scope/timings, redacted derived evidence, artifact hashes, observer cost, teardown and baseline return. |
 | `paging-verification` | Resolved rule inputs and threshold/clear/cooldown checks, missing-data routing and owner sign-off. |
 
-Validate with Python and `jsonschema`, with its date-time checker installed.
-Set `schema_file`, `manifest_file` and `packet_dir` to the schema, manifest
-and packet root respectively. The synthetic fixture exercises schema
-validation with illustrative digests.
+Validate with Python 3.11 or newer for `-P` and the `jsonschema` package.
+The validator registers its own UTC timestamp checker for whole seconds or
+one to nine fractional digits. Set `schema_file`, `manifest_file` and
+`packet_dir` to the schema, manifest and packet root respectively. The
+synthetic fixture exercises schema validation with illustrative digests.
 
 ```bash
-python3 - "$schema_file" "$manifest_file" "$packet_dir" <<'PY'
+python3 -P - "$schema_file" "$manifest_file" "$packet_dir" <<'PY'
 import hashlib
 import json
+import math
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from jsonschema import Draft202012Validator, FormatChecker
 
-schema, manifest = (json.loads(Path(name).read_text(encoding="utf-8")) for name in sys.argv[1:3])
+
+def reject_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {value}")
+    return number
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def load_json(name):
+    return json.loads(
+        Path(name).read_text(encoding="utf-8"),
+        parse_constant=reject_constant,
+        parse_float=finite_float,
+        object_pairs_hook=unique_object,
+    )
+
+
+format_checker = FormatChecker()
+
+
+@format_checker.checks("date-time", raises=ValueError)
+def valid_utc_timestamp(value):
+    if not isinstance(value, str):
+        return False
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z",
+        value,
+    ):
+        return False
+    datetime.fromisoformat(value[:19])  # Validate the calendar and clock through whole seconds.
+    return True
+
+
+if format_checker.conforms("2026-02-30T00:00:00Z", "date-time"):
+    raise SystemExit("The date-time checker accepted an impossible UTC timestamp")
+
+schema, manifest = (load_json(name) for name in sys.argv[1:3])
 Draft202012Validator.check_schema(schema)
-Draft202012Validator(schema, format_checker=FormatChecker()).validate(manifest)
+Draft202012Validator(schema, format_checker=format_checker).validate(manifest)
 if manifest["executionMode"] == "installed-canary":
     root = Path(sys.argv[3]).resolve(strict=True)
     seen = set()
@@ -437,8 +525,10 @@ shape and declared invariants. Applied build, hardware events and review
 require the packet witnesses. Strip credentials, addresses, sensitive paths,
 payloads and identifiers from shared summaries.
 
-Record `fail` for a measured gate failure and `incomplete` for missing
-required evidence. A `pass` requires all applicable installed gates and the
-verified evidence packet. Issue #244 stays **OPEN** until the owner accepts a
-reviewed, passing installed canary packet or explicitly defers the installed
-evidence on the issue. [Installed evidence disposition](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/244#issuecomment-7314899472)
+Record `fail` for a measured gate failure, including any capture loss or digest
+mismatch even when other evidence is missing. Use `incomplete` when required
+evidence is missing and there is no measured gate failure. A `pass` requires
+all applicable installed gates and the verified evidence packet. Issue #244
+stays **OPEN** until the owner accepts a reviewed, passing installed canary
+packet or explicitly defers the installed evidence on the issue.
+[Installed evidence disposition](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/244#issuecomment-7314899472)

@@ -66,6 +66,34 @@
     },
     {
       "if": {
+        "required": ["integrity"],
+        "properties": {
+          "integrity": {
+            "anyOf": [
+              {
+                "required": ["captureLossCount"],
+                "properties": {
+                  "captureLossCount": { "type": "integer", "minimum": 1 }
+                }
+              },
+              {
+                "required": ["digestMismatchCount"],
+                "properties": {
+                  "digestMismatchCount": { "type": "integer", "minimum": 1 }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "verdict": { "const": "fail" }
+        }
+      }
+    },
+    {
+      "if": {
         "required": ["verdict"],
         "properties": {
           "verdict": { "const": "pass" }
@@ -76,13 +104,31 @@
           "executionMode": { "const": "installed-canary" },
           "targetHost": {
             "properties": {
-              "serviceManager": { "const": "systemd" },
+              "serviceManager": { "enum": ["docker-compose", "systemd"] },
               "nonRootServiceUser": { "const": true },
               "cgroupVersion": { "const": 2 },
               "storageLayout": {
                 "properties": {
                   "siloFilesystem": { "const": "ext4" },
                   "synchronousSiloWrites": { "const": true }
+                }
+              }
+            },
+            "if": {
+              "required": ["serviceManager"],
+              "properties": {
+                "serviceManager": { "const": "docker-compose" }
+              }
+            },
+            "then": {
+              "required": ["cameraAgentContainer"],
+              "properties": {
+                "cameraAgentContainer": {
+                  "properties": {
+                    "effectiveUid": { "minimum": 1 },
+                    "readOnlyRoot": { "const": true },
+                    "allCapabilitiesDropped": { "const": true }
+                  }
                 }
               }
             }
@@ -213,7 +259,7 @@
     "utc": {
       "type": "string",
       "format": "date-time",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z(?![\\s\\S])"
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z(?![\\s\\S])"
     },
     "count": { "type": "integer", "minimum": 0 },
     "nonNegative": { "type": "number", "minimum": 0 },
@@ -266,6 +312,17 @@
         },
         "serviceManager": { "$ref": "#/$defs/text" },
         "nonRootServiceUser": { "type": "boolean" },
+        "cameraAgentContainer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["inContainerPid", "effectiveUid", "readOnlyRoot", "allCapabilitiesDropped"],
+          "properties": {
+            "inContainerPid": { "type": "integer", "minimum": 1 },
+            "effectiveUid": { "$ref": "#/$defs/count" },
+            "readOnlyRoot": { "type": "boolean" },
+            "allCapabilitiesDropped": { "type": "boolean" }
+          }
+        },
         "cgroupVersion": {
           "enum": [1, 2]
         },
@@ -347,7 +404,7 @@
     "workloads": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["W3M", "W3P", "W4", "informationComparison", "observabilityLimits"],
+      "required": ["W3M", "W3P", "W4", "admission", "informationComparison", "observabilityLimits"],
       "properties": {
         "W3M": {
           "$ref": "#/$defs/workloadComparison",
@@ -383,6 +440,7 @@
           }
         },
         "W4": { "$ref": "#/$defs/w4" },
+        "admission": { "$ref": "#/$defs/admission" },
         "informationComparison": { "$ref": "#/$defs/informationComparison" },
         "observabilityLimits": { "$ref": "#/$defs/observabilityLimits" }
       }
@@ -492,7 +550,7 @@
     "workloadComparison": {
       "type": ["object", "null"],
       "additionalProperties": false,
-      "required": ["inputs", "disabled", "baseline", "profilingEnabled", "overheadBudgetPassed"],
+      "required": ["inputs", "disabled", "baseline", "profilingEnabled", "enabledVsBaselineBudgetPassed", "admission"],
       "properties": {
         "inputs": { "$ref": "#/$defs/workloadInputs" },
         "disabled": {
@@ -516,7 +574,40 @@
             "logLevel": { "const": "Warning" }
           }
         },
-        "overheadBudgetPassed": { "type": "boolean" }
+        "enabledVsBaselineBudgetPassed": { "type": "boolean" },
+        "admission": { "$ref": "#/$defs/admission" }
+      },
+      "if": {
+        "properties": {
+          "admission": { "$ref": "#/$defs/enabledAdmission" }
+        }
+      },
+      "then": {
+        "properties": {
+          "enabledVsBaselineBudgetPassed": { "const": true }
+        }
+      }
+    },
+    "admission": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["decision", "rationale"],
+      "properties": {
+        "decision": { "enum": ["admitted-enabled", "narrowed-to-baseline", "rejected"] },
+        "rationale": { "$ref": "#/$defs/text" }
+      }
+    },
+    "enabledAdmission": {
+      "type": "object",
+      "required": ["decision"],
+      "properties": {
+        "decision": { "const": "admitted-enabled" }
+      }
+    },
+    "passingAdmission": {
+      "type": "object",
+      "properties": {
+        "decision": { "enum": ["admitted-enabled", "narrowed-to-baseline"] }
       }
     },
     "informationComparison": {
@@ -619,7 +710,12 @@
         "disabled": { "$ref": "#/$defs/fiveTrials" },
         "baseline": { "$ref": "#/$defs/fiveTrials" },
         "profilingEnabled": { "$ref": "#/$defs/fiveTrials" },
-        "overheadBudgetPassed": { "const": true }
+        "admission": { "$ref": "#/$defs/passingAdmission" }
+      }
+    },
+    "enabledComparison": {
+      "properties": {
+        "admission": { "$ref": "#/$defs/enabledAdmission" }
       }
     },
     "completedWorkloads": {
@@ -646,6 +742,7 @@
             }
           }
         },
+        "admission": { "$ref": "#/$defs/passingAdmission" },
         "informationComparison": {
           "not": { "type": "null" },
           "properties": {
@@ -660,6 +757,28 @@
             "peakCollectorRssBytesPerAgent": { "maximum": 134217728 },
             "peakScrapeSamples": { "minimum": 1, "maximum": 16000 },
             "streamAndCardinalityBudgetsPassed": { "const": true }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "admission": { "$ref": "#/$defs/enabledAdmission" }
+        }
+      },
+      "then": {
+        "properties": {
+          "W3M": { "$ref": "#/$defs/enabledComparison" },
+          "W3P": { "$ref": "#/$defs/enabledComparison" },
+          "W4": {
+            "properties": {
+              "levels": {
+                "properties": {
+                  "1": { "$ref": "#/$defs/enabledComparison" },
+                  "4": { "$ref": "#/$defs/enabledComparison" },
+                  "8": { "$ref": "#/$defs/enabledComparison" }
+                }
+              }
+            }
           }
         }
       }

@@ -17,8 +17,14 @@
     "kernelVersion": "6.18.56",
     "libc": "glibc 2.39",
     "gcMode": "server",
-    "serviceManager": "systemd",
+    "serviceManager": "docker-compose",
     "nonRootServiceUser": true,
+    "cameraAgentContainer": {
+      "inContainerPid": 1,
+      "effectiveUid": 1000,
+      "readOnlyRoot": true,
+      "allCapabilitiesDropped": true
+    },
     "cgroupVersion": 2,
     "cpuQuotaCores": 4,
     "memoryLimitBytes": 8589934592,
@@ -113,7 +119,11 @@
           "drainSeconds": 48
         }
       },
-      "overheadBudgetPassed": true
+      "enabledVsBaselineBudgetPassed": true,
+      "admission": {
+        "decision": "admitted-enabled",
+        "rationale": "Enabled meets the illustrative W3M overhead and drain limits."
+      }
     },
     "W3P": {
       "inputs": {
@@ -181,7 +191,7 @@
           "allocationBytesPerSecond": 158100000,
           "peakRssBytes": 956301312,
           "peakLohBytes": 259522560,
-          "captureStartP95Ms": 7,
+          "captureStartP95Ms": 7.4,
           "captureP95Ms": 569,
           "processingP95Ms": 1130,
           "publicationP95Ms": 1510,
@@ -192,12 +202,20 @@
           "drainSeconds": 59
         }
       },
-      "overheadBudgetPassed": true
+      "enabledVsBaselineBudgetPassed": false,
+      "admission": {
+        "decision": "narrowed-to-baseline",
+        "rationale": "Enabled raises illustrative W3P exposure-start p95 from 6.8 to 7.4 ms, above the 5% allowance. Retain Warning Baseline for this workload."
+      }
     },
     "W4": {
       "applicability": "not-applicable",
       "rationale": "The fictional topology has one scheduled capture stream and no concurrent UI, archive restores or independent read clients during capture.",
       "levels": null
+    },
+    "admission": {
+      "decision": "narrowed-to-baseline",
+      "rationale": "Retain Warning Baseline across the illustrative operating profile because W3P exceeds the Enabled exposure-start allowance."
     },
     "informationComparison": {
       "information": {
