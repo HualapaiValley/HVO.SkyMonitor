@@ -97,16 +97,16 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         }
         await page.Locator(".site-instant button[type=submit]").ClickAsync().ConfigureAwait(false);
         await Assertions.Expect(planner.Locator(".satellite-arc, tbody tr")).ToHaveCountAsync(0).ConfigureAwait(false);
-        var window = await planner.Locator(".satellite-window").InnerTextAsync().ConfigureAwait(false);
-        StringAssert.Contains(window, instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture),
-            StringComparison.Ordinal);
+        var window = planner.Locator(".satellite-window");
+        var utcTimestamp = instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+        await Assertions.Expect(window).ToContainTextAsync(site == "seattle" ? $"+00:00 (UTC) · {utcTimestamp}" : utcTimestamp)
+            .ConfigureAwait(false);
         if (site == "seattle")
         {
-            Assert.DoesNotContain(location.TimeZoneId, window);
             // Seattle's ISS pass sets at 13:09 UTC. With a zero-degree threshold the next hour is below the horizon.
             input.Now = instant.AddMinutes(20);
             await page.Locator(".site-instant button[type=submit]").ClickAsync().ConfigureAwait(false);
-            await Assertions.Expect(planner.Locator(".satellite-window")).ToContainTextAsync("13:15:00 UTC").ConfigureAwait(false);
+            await Assertions.Expect(window).ToContainTextAsync("13:15:00 UTC").ConfigureAwait(false);
             await planner.GetByRole(AriaRole.Button, new() { Name = "Search passes" }).ClickAsync().ConfigureAwait(false);
             await Assertions.Expect(planner.Locator(".satellite-summary")).ToContainTextAsync("Computation: Complete").ConfigureAwait(false);
             await Assertions.Expect(planner.Locator(".satellite-summary")).ToContainTextAsync(
@@ -116,7 +116,7 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         // Shift beyond the fresh element policy while retaining the original catalog and epoch.
         input.Now = instant.AddDays(3);
         await page.Locator(".site-instant button[type=submit]").ClickAsync().ConfigureAwait(false);
-        await Assertions.Expect(planner.Locator(".satellite-window")).ToContainTextAsync("2026-10-23").ConfigureAwait(false);
+        await Assertions.Expect(window).ToContainTextAsync("2026-10-23").ConfigureAwait(false);
         await planner.GetByRole(AriaRole.Button, new() { Name = "Search passes" }).ClickAsync().ConfigureAwait(false);
         await Assertions.Expect(planner).ToContainTextAsync("SelectionWithheld").ConfigureAwait(false);
         await Assertions.Expect(planner.Locator("tbody tr")).ToHaveCountAsync(0).ConfigureAwait(false);

@@ -300,7 +300,8 @@ internal sealed class CenteredViewLayerProducer(
 
     internal static bool MatchesSatelliteShutter(CenteredViewExposure source, OrbitalUtcInterval interval, ArtifactManifestV2? manifest)
     {
-        if (manifest is null || CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor) !=
+        if (interval.StartUtc.Offset != TimeSpan.Zero || interval.EndUtc.Offset != TimeSpan.Zero ||
+            manifest is null || CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor) !=
             CaptureContractJson.ComputeDescriptorSha256(source.Input.Raw))
             return false;
         if (manifest.CenteredExposure is { Source: var admission } &&

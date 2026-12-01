@@ -116,6 +116,9 @@ public sealed partial class SqliteCaptureProcessingSchemaTests
         Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(otherCamera, interval, bound));
         Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, descriptorInterval, manifest));
         Assert.IsTrue(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval, manifest));
+        var nonUtcOffset = TimeSpan.FromHours(1);
+        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { StartUtc = start.ToOffset(nonUtcOffset) }, manifest));
+        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { EndUtc = interval.EndUtc.ToOffset(nonUtcOffset) }, manifest));
         Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { StartUtc = start.AddTicks(-1) }, manifest));
         Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { EndUtc = interval.EndUtc.AddTicks(1) }, manifest));
         Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, new(start.AddMinutes(-3), start.AddMinutes(2)), manifest));
