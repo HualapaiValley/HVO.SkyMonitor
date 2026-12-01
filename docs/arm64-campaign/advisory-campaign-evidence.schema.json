@@ -29,12 +29,12 @@
     "campaignSpanHours": {
       "type": "number",
       "minimum": 0,
-      "description": "Elapsed UTC hours between the first and last qualifying native job start, without rounding up."
+      "description": "Exact, unrounded elapsed UTC hours between the first and last qualifying native job start."
     },
     "thermalThrottlingDetected": { "$ref": "#/$defs/observedFlag" },
     "storageCorruptionDetected": { "$ref": "#/$defs/observedFlag" },
     "leakedContainerCount": { "$ref": "#/$defs/observedCount" },
-    "x64JobLeakageDetected": { "$ref": "#/$defs/observedFlag" },
+    "x64JobLeakageDetected": { "$ref": "#/$defs/x64JobLeakage" },
     "scheduledRuns": {
       "type": "array",
       "uniqueItems": true,
@@ -143,6 +143,10 @@
     "attempt": { "type": "integer", "minimum": 1 },
     "count": { "type": "integer", "minimum": 0 },
     "observedFlag": { "type": ["boolean", "null"] },
+    "x64JobLeakage": {
+      "$ref": "#/$defs/observedFlag",
+      "description": "True when an x64 job was assigned to the ARM64 runner. False requires reconciled runner history showing zero x64 assignments. The three authorized ARM64 co-tenant workflows are expected occupancy."
+    },
     "observedCount": { "type": ["integer", "null"], "minimum": 0 },
     "observedMeasure": { "type": ["number", "null"], "minimum": 0 },
     "optionalTimestamp": { "oneOf": [{ "$ref": "#/$defs/utcTimestamp" }, { "type": "null" }] },
@@ -244,16 +248,25 @@
         "imageArchitecture": { "const": "linux/arm64" },
         "artifactId": { "$ref": "#/$defs/id" },
         "artifactSha256": { "$ref": "#/$defs/sha256" },
-        "imageConfigSha256": { "$ref": "#/$defs/sha256" },
+        "imageConfigSha256": {
+          "$ref": "#/$defs/sha256",
+          "description": "Reproducibility SHA-256 of the image.tar config blob recorded in image-config-digest.txt, without the sha256: prefix."
+        },
         "releaseBuildPassed": { "$ref": "#/$defs/observedFlag" },
         "nativeUnitPassed": { "$ref": "#/$defs/observedFlag" },
         "checksumVerified": { "$ref": "#/$defs/observedFlag" },
         "moduleDiscoveryPassed": { "$ref": "#/$defs/observedFlag" },
         "sqliteCatalogPassed": { "$ref": "#/$defs/observedFlag" },
         "virtualSkySmokePassed": { "$ref": "#/$defs/observedFlag" },
-        "supplementalEvidenceRef": { "$ref": "#/$defs/optionalReference" },
+        "supplementalEvidenceRef": {
+          "$ref": "#/$defs/optionalReference",
+          "description": "Reference to reconciled runner history, queue attribution, pre-run thermal readings and other supplemental host evidence."
+        },
         "peakTempC": { "type": ["number", "null"] },
-        "thermalHeadroomC": { "type": ["number", "null"] },
+        "thermalHeadroomC": {
+          "type": ["number", "null"],
+          "description": "Minimum headroom in degrees Celsius to the calibrated throttle limit across pre-run and in-job CPU thermal readings."
+        },
         "throttled": { "$ref": "#/$defs/observedFlag", "description": "Includes observed throttle or power flags." },
         "peakMemoryMiB": { "$ref": "#/$defs/observedMeasure" },
         "minAvailableMemoryMiB": { "$ref": "#/$defs/observedMeasure" },
@@ -272,7 +285,7 @@
         "leakedImages": { "$ref": "#/$defs/observedCount" },
         "leakedNetworks": { "$ref": "#/$defs/observedCount" },
         "storageCorruptionDetected": { "$ref": "#/$defs/observedFlag" },
-        "x64JobLeakageDetected": { "$ref": "#/$defs/observedFlag" }
+        "x64JobLeakageDetected": { "$ref": "#/$defs/x64JobLeakage" }
       },
       "allOf": [
         {

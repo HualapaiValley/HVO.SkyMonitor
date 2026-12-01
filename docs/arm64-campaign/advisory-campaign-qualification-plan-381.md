@@ -105,9 +105,25 @@ branch, workflow and harness at the intended start and after material changes.
    `[self-hosted, linux, x64, hvo-skymonitor-build]` except for the hosted
    proof path on a push with verified queue evidence. Self-hosted full
    qualification selects `[self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]`.
-   Check runner history for zero x64 or unrelated Docker-heavy assignments
-   during the window. [Development v1 workflow][dev-workflow] ·
+   Require zero x64 and unauthorized workload assignments during the window.
+   Reconcile each assignment against the authorized ARM64 routes below.
+   [Development v1 workflow][dev-workflow] ·
    [Full CI workflow][full-workflow] · [Runner capacity](../runbooks/ci-runner-capacity.md#build-and-unit-allocation)
+
+   In addition to the advisory job, three workflows deliberately use
+   `hvo-skymonitor-arm64` at the source snapshot.
+
+   - `performance-pi5.yml` runs the Pi 5 Performance job on every
+     `development/v1` push, daily at 09:00 UTC, and on manual dispatch from
+     `development/v1`. It requires `[self-hosted, linux, arm64, pi5, hvo-skymonitor-arm64]`
+     and has a 30-minute timeout. [Pi 5 performance workflow][pi5-workflow]
+   - `prerelease.yml` runs the ARM64 pre-release install and upgrade job on
+     matching tag pushes. It requires `[self-hosted, linux, ARM64, hvo-skymonitor-arm64]`
+     and has a 45-minute timeout. [Pre-release workflow][prerelease-workflow]
+   - `release.yml` runs the ARM64 leg of the release install and upgrade
+     job on matching tag pushes. It requires `[self-hosted, linux, ARM64, hvo-skymonitor-arm64]`
+     and has a 45-minute timeout. [Release workflow][release-workflow]
+
 4. **Verify evidence collection before accepting a run.** The native sampler
    writes temperature, throttle, available memory, load, temp and Docker
    free KiB, and aggregate disk sectors at five-second intervals. It lacks
@@ -150,8 +166,8 @@ on its existing triggers and resolve dispatch conflicts before the first slot.
    window if its effect on the workload is reviewed and recorded. Use the
    continuity rules for a material change. Archive evidence as each slot
    finishes, while the transfer artifact is still available.
-4. Calculate `campaignSpanHours` from the earliest to the latest **native job
-   start** among the qualifying runs, in UTC, with no rounding up. Require at
+4. Record the exact, unrounded `campaignSpanHours` from the earliest to the
+   latest **native job start** among the qualifying runs, in UTC. Require at
    least 20 such runs and at least 336 hours. The slot ledger establishes
    separate days and makes the denominator, gaps and excluded attempts
    auditable. A historical campaign can be admitted only with the same
@@ -174,22 +190,67 @@ gh api "repos/$repo/actions/artifacts/$ARTIFACT_ID/zip" > "$ARCHIVE_FILE"
 sha256sum "$ARCHIVE_FILE"
 ```
 
+### Runner history and queue attribution
+
+For each eligible runner, reconcile its service assignment log with paginated
+Actions job records from the first nominal slot through the last slot's
+completion or disposition. Include jobs already running when the window opens
+and retain the last preceding assignment for each advisory start. Inspect all
+events and attempts for the advisory and three co-tenant workflows. Resolve
+other assignments against their job records too. Use the registered runner ID
+to select Actions jobs, and pair each service assignment with one job record
+using the available IDs, job name and UTC interval. Record workflow path and job
+at the exact head SHA, ref, event, run ID, attempt, job ID, requested labels,
+runner ID, queue/start/end times and conclusion in the restricted archive.
+Verify that each co-tenant assignment matches the job, routing and trigger of
+its workflow at that revision.
+
+Record authorized ARM64 co-tenants as expected occupancy. An x64 assignment
+sets `x64JobLeakageDetected` to `true` and is an isolation incident, as is any
+other verified unauthorized assignment. Treat unmatched assignments or missing
+history as evidence gaps. Record `x64JobLeakageDetected: false` only after
+reconciliation establishes zero x64 assignments for the run or window.
+Qualifying runs and a decision-ready window both require `false`.
+
+For each advisory native job, intersect its `created_at`–`started_at` queue
+interval with the execution intervals of co-tenants on the same runner. Record
+the workflow and job IDs, overlapping UTC intervals and seconds, including for
+a preceding Pi 5 Performance job. Attribute overlap to co-tenant occupancy
+for the seconds when availability records show that no other eligible runner
+was free to take the job. Record the cause of the remaining wait when evidenced
+and mark unverified attribution as unresolved. Use the full
+native queue wait for the promotion budgets, including any attributed seconds.
+Keep the reconciliation and attribution with the supplemental evidence.
+[Capacity measurement method](../runbooks/ci-runner-capacity.md#2-baseline-observed)
+
 ### Per-run evidence
 
 | Check | Evidence and acceptance |
 | --- | --- |
 | Routing and timing | Verify the native job labels against the approved inventory and its selected runner. Store labels as spelled in the workflow, with capability labels if present. Use native job `created_at`, `started_at` and `completed_at` as the queue and execution authority. Native queue is start minus job creation, native duration is completion minus start, and workflow wall time is last job completion minus workflow run creation. Report cron-to-workflow creation separately. Keep `workflow-start.json` and `phase-durations.csv` for phase diagnosis. [Capacity measurement method](../runbooks/ci-runner-capacity.md#2-baseline-observed) · [Workflow][workflow] |
 | Release build and Unit | Require the Linux build RID contract from `./scripts/test:linux-build-rids --output "$RESULTS/build-rid-contract.json"`, then Release `--runtime linux-arm64 -warnaserror` builds and passing native TRX for CameraAgent, CameraAgent Acceptance, Catalog SQLite and Deployment CLI. The harness runs positive `TestCategory=Unit` selection with both catalog bundles and an invalid Docker endpoint. Inspect `unit-filter.txt` for the category exclusions and the single named macOS-only exclusion `HVO.SkyMonitor.CameraAgent.Tests.ZwoAsiCameraModuleTests.InitializeOnMacOsRejectsBeforeRuntimeAccess`. Require a nonempty selection per project and zero skipped, inconclusive or failed selected cases. [Native harness][harness] |
-| Publish, image and provenance | The apphost publish uses `--configuration Release --runtime linux-arm64 --self-contained false -p:UseAppHost=true`. Retain the AArch64 ELF evidence for both apphosts, SkiaSharp and SQLite, and the ReplayRunner protocol v1 capability result. Require no test assemblies in the CameraAgent publish. Verify `cameraagent-linux-arm64.sha256` and `replay-runner-linux-arm64.sha256` with `sha256sum --check --strict` against the exact output trees before cleanup or from the immutable archived outputs. Check the built image's `linux/arm64` platform, resolved base-image digests, embedded revision and OCI source revision against `source-revision.txt` and `head_sha`. Compare `image-config-digest.txt` to `image-id.txt` and the ID in `image-inspect.json`, then match the smoke container's image ID. Retain image history and capability results. The image config digest, catalog/file hashes and workflow archive digest each identify distinct bytes. [Native harness][harness] |
+| Publish, image and provenance | The apphost publish uses `--configuration Release --runtime linux-arm64 --self-contained false -p:UseAppHost=true`. Retain the AArch64 ELF evidence for both apphosts, SkiaSharp and SQLite, and the ReplayRunner protocol v1 capability result. Require no test assemblies in the CameraAgent publish. Verify `cameraagent-linux-arm64.sha256` and `replay-runner-linux-arm64.sha256` with `sha256sum --check --strict` against the exact output trees before cleanup or from the immutable archived outputs. Check the built image's `linux/arm64` platform, resolved base-image digests, embedded revision and OCI source revision against `source-revision.txt` and `head_sha`. Require `image-id.txt`, `image-inspect.json[0].Id` and `container-inspect.json[0].Image` to match. With the containerd image store, as on the Pi 5 runner with Docker 29.10.0, Docker uses the OCI image manifest digest as the image ID. Use `image-config-digest.txt` solely as the reproducibility SHA-256 of the config blob extracted from `image.tar`. The harness records that digest, loads the image and deletes `image.tar`. Retain image history and capability results. [Native harness][harness] · [Image reproduction runbook](../runbooks/releases.md#reproducing-a-cameraagent-image) |
 | Artifact integrity | Download and hash the original API ZIP for each retained artifact. Record the native artifact ID and digest in `artifactId` and `artifactSha256` (64 hex digits without the `sha256:` prefix). Compare the digest to Actions metadata and preserve producer and consumer identifiers, hosted evidence and transfer ledger. Verify the native runtime HYG database SHA-256 and bytes against its approved specification and the installed manifest. Store the image config hash without its prefix in `imageConfigSha256`. Set `checksumVerified` only after each check passes. [Workflow][workflow] · [Approved catalog specifications][catalog-spec] |
 | Runtime smoke | Require the published apphost to emit both the VirtualSky module-initialized and Silo-ready signals within 120 seconds, remain live and exit cleanly. Require the read-only container built from that run's image to reach healthy within 180 seconds, report native `aarch64`, and meet the detailed health checks including catalog, capture, ingress and Silo. Check the installation report for the deployed HYG 4.4 catalog `hyg-v44-production` (`hyg-v4.4-p4-s3-r1`, 119,613 rows) and its digest, size, schema, configuration and deployment identity. Verify module discovery and initialization from the VirtualSky log markers and absence of ZWO creation. Reject `ERR`, `FTL` or unhandled exceptions in either smoke log. [Native harness][harness] |
 | Durable capture and integrity | Require at least three committed raw captures and three container telemetry samples within the 120-second observation bound. Verify the first three capture sequences are consecutive with 1.5–5 s between exposure starts. Check exact Silo object versions, manifest and journal agreement, lengths and SHA-256, and the presence of committed Raw, Preview and AnnotatedPreview roles. Require graceful zero-exit shutdown, completed-only capture-lane drain and `PRAGMA quick_check` returning `ok` on the deployed catalog and each smoke SQLite database. Retain `capture-evidence.json`, `capture-cadence.json`, `artifact-role-counts.json`, `silo-runtime.json`, `capture-lane-backlog.json` and the integrity results. [Native harness][harness] · [Silo verifier][smoke] |
 | Host headroom and cleanup | Correlate `preflight.json`, `host-samples.csv`, `postflight.json`, container samples, host supplement and Actions timings by run and attempt. Require zero throttle or power flags across the window, zero I/O or SQLite corruption, and zero run-owned containers, images, networks and volumes remaining after job exit. `cleanup.json` must record exit 0 and `cleanupFailed: false`. Its native inventory covers containers, images and networks. Retain the before/after volume comparison as supplemental evidence. [Native harness][harness] · [Runner runbook](../runbooks/cameraagent-arm64-ci.md#routine-operation) |
 
-For the supplemental checks, sample at five-second intervals across the native
-job and capture before/after readings. Use the relevant CPU thermal zone and
-calibrated throttle limit, taking the peak in °C and the headroom to that
-limit. On a Pi record `vcgencmd get_throttled` before, during and after, with
+Sample the host at five-second intervals before, during and after the native
+job, covering any co-tenant handoff. Use the relevant CPU thermal zone and
+calibrated throttle limit. For each start, retain the last sample at or before
+the native job's `started_at`, within five seconds and at or after any
+preceding job's completion. When a handoff falls between samples, use the first
+sample after `started_at` within five seconds and before the native harness
+workload starts. Record the sample's UTC timestamp, CPU thermal zone,
+temperature, throttle limit, headroom (limit minus temperature) and
+throttle/power flags with the run and attempt. For a preceding co-tenant,
+including Pi 5 Performance, record the job ID, its completion time, its last
+thermal reading and flags at or before completion, and the elapsed seconds
+from completion to the advisory start. Keep this evidence even when there is
+no queue overlap. Include the pre-run sample in `peakTempC` and in the
+minimum `thermalHeadroomC` used for the promotion margin.
+
+On a Pi record `vcgencmd get_throttled` before, during and after, with
 `0x0` throughout including historical flags. On other hosts retain a working
 kernel throttle counter or event record and thermal samples from the Linux
 kernel log or host telemetry. Treat an unavailable source, data gap or
@@ -254,8 +315,8 @@ sample count, maximum and the raw timings as well.
 
 | Dimension | Evidence for promoting a bounded subset |
 | --- | --- |
-| Reliability | At least 20 qualifying first-attempt scheduled successes spanning at least 336 hours, plus the five-slot streak. Require a first-attempt qualified pass rate of at least 95% over **all** expected slots, including attributable provider outages. Require zero unexplained flakes, throttle/power events, corruption, leaks, runner instability and x64 or unrelated workload assignments. |
-| Queue and capacity | Native queue p95 ≤ 5 minutes and max ≤ 15 minutes. Native duration p95 ≤ 75 minutes leaves 15 minutes before the 90-minute timeout. Workflow wall time p95 ≤ 90 minutes. Require p95 from nominal slot to workflow completion ≤ 18 hours and no spill into the next slot. Compare same-period hosted and x64 queue and execution distributions against a comparable baseline, with sample sizes and attribution for waits over 60 seconds. Require zero contention attributable to the ARM64 lane. [Runner capacity](../runbooks/ci-runner-capacity.md#2-baseline-observed) |
+| Reliability | At least 20 qualifying first-attempt scheduled successes spanning at least 336 hours, plus the five-slot streak. Require a first-attempt qualified pass rate of at least 95% over **all** expected slots, including attributable provider outages. Require zero unexplained flakes, throttle/power events, corruption, leaks, runner instability and unauthorized assignments, with `x64JobLeakageDetected: false` supported by reconciled history. |
+| Queue and capacity | Native queue p95 ≤ 5 minutes and max ≤ 15 minutes, including waits attributable to authorized ARM64 co-tenants. Native duration p95 ≤ 75 minutes leaves 15 minutes before the 90-minute timeout. Workflow wall time p95 ≤ 90 minutes. Require p95 from nominal slot to workflow completion ≤ 18 hours and no spill into the next slot. Compare same-period hosted and x64 queue and execution distributions against a comparable baseline, with sample sizes and attribution for waits over 60 seconds. Require zero contention imposed by the ARM64 lane on hosted or x64 jobs. [Runner history](#runner-history-and-queue-attribution) · [Runner capacity](../runbooks/ci-runner-capacity.md#2-baseline-observed) |
 | Resource headroom | Keep at least 10 °C below the host throttle limit, at least 1,536 MiB available RAM, at most 256 MiB used swap and no sustained paging or OOM events. Retain at least 20 GiB and 100,000 free inodes on each runner filesystem throughout. Require p95 utilization ≤ 80% for each backing device and explain any I/O or filesystem error before using the window. |
 | Maintenance and recovery | Record the owner, routine and incident effort, updates, credentials, isolation, recovery and decommissioning. Demonstrate safe update/reboot recovery, native readiness and clean teardown on the intended runner configuration. Budget ≤ 2 operator-hours and ≤ 1 unplanned intervention per week. Require at least two independently provisioned eligible native runners, a demonstrated failover with the proposed subset routed to the remaining runner, and evidence that it still meets queue and execution budgets. [Runner runbook](../runbooks/cameraagent-arm64-ci.md#registration) |
 
@@ -287,13 +348,15 @@ unavailable measurements or an unobserved check, and zero or false only when
 supported by evidence. A quota row requires complete measurements and passed
 checks. Archive interrupted windows separately from the active cohort.
 
-With Python's `jsonschema` and its `format` extra installed, pass the
-manifest path as the second argument below. Use the example path to check the
-fixture. A live ledger additionally needs the comparisons below because JSON
-Schema cannot compute durations, sum evidence or establish GitHub provenance.
+Install Python's `jsonschema`. From the repository root, set `MANIFEST` to
+the ledger or linked fixture path and run the command below. The validator
+checks UTC calendar dates with the Python standard library and rejects
+non-JSON numeric constants and duplicate object keys. It also recomputes the
+quota and timing totals. Verify GitHub provenance against the primary
+evidence before signing.
 
 ```bash
-python3 - docs/arm64/advisory-campaign-evidence.schema.json "$MANIFEST" <<'PY'
+python3 - docs/arm64-campaign/advisory-campaign-evidence.schema.json "$MANIFEST" <<'PY'
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -301,16 +364,45 @@ import sys
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-schema, evidence = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
-Draft202012Validator.check_schema(schema)
-Draft202012Validator(schema, format_checker=FormatChecker()).validate(evidence)
+def reject_constant(token):
+    raise ValueError(f"invalid JSON numeric constant: {token}")
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
 
 def utc(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not value.endswith("Z"):
+        raise ValueError("expected a UTC timestamp ending in Z")
+    timestamp = datetime.fromisoformat(value[:-1] + "+00:00")
+    if timestamp.isoformat(timespec="seconds").replace("+00:00", "Z") != value:
+        raise ValueError("expected a whole-second UTC timestamp")
+    return timestamp
 
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+checker = FormatChecker()
+
+@checker.checks("date-time", raises=ValueError)
+def check_utc(value):
+    if isinstance(value, str):
+        utc(value)
+    return True
+
+require("date-time" in checker.checkers, "date-time format checker unavailable")
+schema, evidence = (
+    json.loads(Path(path).read_text(encoding="utf-8"),
+               parse_constant=reject_constant, object_pairs_hook=unique_object)
+    for path in sys.argv[1:]
+)
+Draft202012Validator.check_schema(schema)
+Draft202012Validator(schema, format_checker=checker).validate(evidence)
 
 runs = evidence["scheduledRuns"]
 keys = {(r["runId"], r["runAttempt"]) for r in runs}
@@ -383,6 +475,9 @@ the decision review reference.
 [workflow]: ../../.github/workflows/cameraagent-arm64.yml
 [dev-workflow]: ../../.github/workflows/development-v1.yml
 [full-workflow]: ../../.github/workflows/ci.yml
+[pi5-workflow]: ../../.github/workflows/performance-pi5.yml
+[prerelease-workflow]: ../../.github/workflows/prerelease.yml
+[release-workflow]: ../../.github/workflows/release.yml
 [harness]: ../../scripts/test:cameraagent-arm64-ci
 [restore]: ../../scripts/test:cameraagent-arm64-restore
 [hosted-tests]: ../../scripts/test:openngc-contracts

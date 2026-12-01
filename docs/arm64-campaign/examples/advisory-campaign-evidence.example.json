@@ -39,7 +39,7 @@
       "moduleDiscoveryPassed": true,
       "sqliteCatalogPassed": true,
       "virtualSkySmokePassed": true,
-      "supplementalEvidenceRef": "synthetic-host-health-record",
+      "supplementalEvidenceRef": "synthetic-host-health-and-runner-history-record",
       "peakTempC": 52.5,
       "thermalHeadroomC": 27.5,
       "throttled": false,
