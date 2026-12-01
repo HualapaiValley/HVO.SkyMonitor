@@ -8,6 +8,7 @@ using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry.Metrics;
 
 namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests.Telemetry;
@@ -32,6 +33,12 @@ public sealed class CameraAgentTelemetryOverheadTests
     [DataRow("W2", "Refused", DisplayName = "W2Refused")]
     public async Task MeasureStandaloneTelemetry(string workload, string arm)
     {
+        var logLevel = Environment.GetEnvironmentVariable("HVO_244_LOG_LEVEL") switch
+        {
+            null or "Warning" => LogLevel.Warning,
+            "Information" => LogLevel.Information,
+            _ => throw new InvalidOperationException("HVO_244_LOG_LEVEL must be Warning or Information.")
+        };
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(10));
         var token = deadline.Token;
         var receiver = new OtlpTestReceiver();
@@ -52,7 +59,7 @@ public sealed class CameraAgentTelemetryOverheadTests
             var settings = new ConfigurationBuilder().AddJsonStream(stream).Build();
             services.AddSingleton(SiloInstalledSettings.ReadHostConfiguration(settings));
             services.AddSingleton<SiloInstalledStorage>();
-        }).ConfigureAwait(false);
+        }, logLevel).ConfigureAwait(false);
         var provider = host.Services.GetService<MeterProvider>();
         Assert.AreEqual(arm == "Disabled", provider is null);
         using var client = await host.CreateClientAsync().ConfigureAwait(false);
@@ -108,6 +115,7 @@ public sealed class CameraAgentTelemetryOverheadTests
         {
             workload,
             arm,
+            logLevel = logLevel.ToString(),
             store = siloSettings is null ? "in-memory" : "stock",
             sampleResources,
             modules = new[] { typeof(Program), typeof(RawIngressTelemetry),

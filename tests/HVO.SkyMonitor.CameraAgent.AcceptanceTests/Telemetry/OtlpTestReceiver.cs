@@ -34,9 +34,13 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
         => Task.WhenAll(metrics.Warmed.Task, traces.Warmed.Task).WaitAsync(TimeSpan.FromSeconds(5));
     internal Task<CancellationToken[]> WaitForStalledExportsAsync(CancellationToken token)
         => Task.WhenAll(metrics.Held.Task, traces.Held.Task).WaitAsync(token);
+    internal Task<CancellationToken> WaitForStalledTraceAsync(CancellationToken token)
+        => traces.Held.Task.WaitAsync(token);
     internal Task WaitForRecoveredExportsAsync()
         => Task.WhenAll(metrics.Rejected.Task, traces.Rejected.Task, metrics.Recovered.Task, traces.Recovered.Task)
             .WaitAsync(TimeSpan.FromSeconds(5));
+    internal Task WaitForRecoveredTraceAsync(CancellationToken token)
+        => Task.WhenAll(traces.Rejected.Task, traces.Recovered.Task).WaitAsync(token);
     internal void Recover() => release.TrySetResult();
 
     private async Task ReceiveAsync(HttpContext context, string signal)

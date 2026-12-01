@@ -252,6 +252,82 @@ public sealed class CameraAgentTelemetryContractTests
     }
 
     [TestMethod]
+    [Timeout(30_000)]
+    public async Task TraceQueueDropsContinuedOverloadAndRecoversAfterCollectorStall()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var receiver = new OtlpTestReceiver();
+        await using var receiverLifetime = receiver.ConfigureAwait(false);
+        await receiver.StartAsync().ConfigureAwait(false);
+        var host = new TelemetryWorkload();
+        await using var hostLifetime = host.ConfigureAwait(false);
+        await host.InitializeAsync("small", "Enabled", receiver.Endpoint).ConfigureAwait(false);
+
+        long dropped = 0;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == "otel.sdk.experimental" &&
+                instrument.Name == "otel.sdk.processor.span.processed")
+                meterListener.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, count, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "error.type" && tag.Value is "queue_full")
+                    Interlocked.Add(ref dropped, count);
+            }
+        });
+        listener.Start();
+
+        var tracer = host.Services.GetRequiredService<TracerProvider>();
+        using var source = new ActivitySource("HVO.SkyMonitor.CameraAgent.RawIngress");
+        var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        receiver.Stall();
+        OfferSpans(1);
+        var flush = Task.Run(() => tracer.ForceFlush(5000), deadline.Token);
+        const int burstSize = 1024;
+        const int burstCount = 4;
+        long overloadDrops;
+        try
+        {
+            var held = await receiver.WaitForStalledTraceAsync(deadline.Token).ConfigureAwait(false);
+            Assert.AreEqual(0L, Volatile.Read(ref dropped), "The seed and any startup spans fit in the queue.");
+            for (var burst = 0; burst < burstCount; burst++)
+            {
+                if (burst > 0)
+                    await Task.Delay(TimeSpan.FromMilliseconds(250), deadline.Token).ConfigureAwait(false);
+                OfferSpans(burstSize);
+            }
+            Assert.IsFalse(held.IsCancellationRequested, "The collector must still hold the original batch.");
+            overloadDrops = Volatile.Read(ref dropped);
+            Assert.IsGreaterThanOrEqualTo(burstSize * burstCount - 2048L, overloadDrops);
+        }
+        finally
+        {
+            receiver.Recover();
+            await flush.ConfigureAwait(false);
+        }
+
+        Assert.IsTrue(tracer.ForceFlush(5000), "The queued spans must drain after collector recovery.");
+        await receiver.WaitForRecoveredTraceAsync(deadline.Token).ConfigureAwait(false);
+        OfferSpans(1);
+        Assert.IsTrue(tracer.ForceFlush(5000), "New spans must flush through the same provider.");
+        Assert.AreEqual(overloadDrops, Volatile.Read(ref dropped), "A fresh span fits after the queue drains.");
+        TestContext.WriteLine($"OTLP trace queue reported {overloadDrops} dropped spans during {burstSize * burstCount} offers with the collector held.");
+
+        void OfferSpans(int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                using var span = source.StartActivity("telemetry-overload", ActivityKind.Internal, parent);
+                Assert.IsTrue(span?.Recorded);
+            }
+        }
+    }
+
+    [TestMethod]
     [Timeout(45_000)]
     public async Task CaptureAndLocalPublicationCompleteDuringAnUnacknowledgedOtlpRequest()
     {

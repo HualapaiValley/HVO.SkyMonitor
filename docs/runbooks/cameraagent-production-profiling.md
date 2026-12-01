@@ -13,11 +13,13 @@ Set `Telemetry__ProductionProfiling` before starting the instance. The default,
 `Baseline`, collects ordinary CameraAgent and runtime metrics with bounded views
 and uses 1% parent-based root trace sampling. `Enabled` adds the workload and
 Blazor circuit instruments. Both modes apply the same limits to their Prometheus
-and configured OTLP readers. W1 Mono16 met the measured overhead limits with
-Enabled. Keep Baseline for W2 RGGB16 and qualify an installed device with its
-own canary. `Disabled` leaves console logging and health available and turns
-off metrics, traces and OTLP export. Keep console verbosity identical when
-comparing modes. [Workload measurements](../validation/cameraagent-telemetry-overhead-244.md#stock-silo-overhead)
+and configured OTLP readers. In the stock-Silo comparison at Warning verbosity,
+W1 Mono16 met the limits with Enabled and W2 RGGB16 with Baseline. Qualify the
+logging level on each installed device with a canary. `Disabled` leaves console
+logging and health available and turns off metrics, traces and OTLP export.
+Keep console verbosity identical when
+comparing modes. [Stock Silo measurements](../validation/cameraagent-telemetry-overhead-244.md#stock-silo-overhead) ·
+[Information-level measurements and trace-queue recovery](../validation/cameraagent-profiling-closeout-244.md)
 
 Load [prometheus.yml](../../deploy/observability/cameraagent/prometheus.yml) and
 the [rules](../../deploy/observability/cameraagent/cameraagent.rules.yml) into
@@ -76,9 +78,14 @@ before declaring recovery.
   with remote parents, including sampled remote parents. The StandaloneW6
   qualification environment has an explicit Baseline trace override. The OTLP
   metric reader defaults to 30 seconds and clamps the interval to 15–30 seconds.
-  Export deadlines are at most five seconds. The batch trace exporter queues up
-  to 2,048 spans and sends up to 512 per batch. During rollout check the
-  collector's accepted/refused telemetry, queue size/capacity and failed sends.
+  Metric and trace export deadlines are at most five seconds. The batch trace
+  exporter queues up to 2,048 spans, sends up to 512 per batch and drops excess
+  spans when the queue is full. The pinned Serilog sink batches up to 1,000 log
+  records and queues up to 100,000 independently. During rollout check
+  the collector's accepted/refused telemetry, queue size/capacity and failed sends.
+  Collector receipts cannot account for spans dropped before transmission.
+  The [local trace overload contract](../validation/cameraagent-profiling-closeout-244.md#trace-queue-overload-and-recovery)
+  reads those drops from the SDK.
   Measure collector resource use separately.
 - Retain aggregate metrics for 15 days initially and sampled traces for at most
   seven days. Restrict dashboard and collector access to operations. Explicit alerts cover missing scrape,
@@ -206,6 +213,19 @@ Rising wait/stall time without high process CPU points toward scheduling or
 I/O pressure. Capture only the relevant numeric counters. Exclude cmdline,
 environment, mount listings and full container inspection from the bundle.
 
+When investigating missing sampled spans, use a separate counters window in
+the same diagnostic context. The pinned OpenTelemetry SDK reports
+`error.type=queue_full` on the span processor metric. Compare this delta with
+collector refusals to distinguish local queue pressure from downstream loss.
+Keep the terminal output private. The helper's runtime bundle uses its fixed
+`System.Runtime` list.
+
+```bash
+timeout --signal=INT --kill-after=2s 30s dotnet-counters monitor \
+  --process-id "$pid" --refresh-interval 2 \
+  --counters 'otel.sdk.experimental[otel.sdk.processor.span.processed]'
+```
+
 ### Tier 3. Short attribution
 
 Check the process start time and cgroup again before each manual attach. For
@@ -259,8 +279,9 @@ Check managed symbolization in the qualification environment before trusting
 missing frames. When host policy allows BCC, use a PID-scoped aggregate such as
 `offcputime -p "$pid" 40`, `runqlat -p "$pid" 10 4`, or
 `tcprtt -i 10 -d 40` on a disposable host where that workload owns the observed
-traffic. Use `biolatency 10 4` for device-level latency, then correlate it with
-PID I/O. BCC tool names/flags can vary by distro. Confirm scoping via the
+traffic. On ext4, use `ext4dist -p "$pid" 10 4` for filesystem operation latency
+without filenames. Use `biolatency 10 4` for device-level latency, then correlate
+it with PID I/O. BCC tool names/flags can vary by distro. Confirm scoping via the
 installed tool's help. Keep histograms and stack counts private and avoid
 filename, command-line, or per-packet tracing.
 

@@ -13,6 +13,7 @@ using HVO.SkyMonitor.CameraAgent.AcceptanceTests.Infrastructure;
 using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 
@@ -30,7 +31,7 @@ internal sealed class TelemetryWorkload : IAsyncDisposable
     internal Task<HttpClient> CreateClientAsync() => fixture!.CreateOwnerClientAsync();
 
     internal async Task InitializeAsync(string workload, string mode, string endpoint,
-        Action<IServiceCollection>? observe = null)
+        Action<IServiceCollection>? observe = null, LogLevel logLevel = LogLevel.Warning)
     {
         // Program reads these while constructing its builder, before TestServer applies service overrides.
         // Restore on startup failure too. Both callers are nonparallel, with a private host per arm.
@@ -39,7 +40,7 @@ internal sealed class TelemetryWorkload : IAsyncDisposable
             ["Telemetry__ProductionProfiling"] = mode,
             ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint,
             ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
-            ["Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common"] = "Warning"
+            ["Logging__LogLevel__HVO.SkyMonitor.CameraAgent.Common"] = logLevel.ToString()
         };
         var saved = settings.ToDictionary(pair => pair.Key, pair => Environment.GetEnvironmentVariable(pair.Key));
         try
