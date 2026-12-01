@@ -11,12 +11,8 @@ public sealed partial class StoragePage : SiteTimeComponent, IAsyncDisposable
     private const string PolicyTriggerId = "storage-policy";
     private const string FocusFallbackId = "storage-refresh";
 
-    /// <summary>
-    /// No on-demand reconciliation command exists. Raw ingress reconciles once as the agent starts and derived products
-    /// every five minutes, so the action stays visible but disabled with this explanation.
-    /// </summary>
     internal const string ReconcileUnavailableReason =
-        "Reconciliation runs automatically: raw ingress when the agent starts, derived products every 5 minutes. There is no on-demand command.";
+        "CameraAgent checks raw ingress at startup and reconciles Silo storage in the background.";
 
     private readonly CancellationTokenSource _lifetime = new();
     private CameraAgentOperationsView? _view;

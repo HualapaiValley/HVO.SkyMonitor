@@ -30,6 +30,7 @@ public sealed class FileCameraAgentConfigurationLoader(
     internal const string ActivitySourceName = "HVO.SkyMonitor.CameraAgent.Configuration";
     internal static ActivitySource ActivitySource { get; } = new(ActivitySourceName);
     private const string SampleAgentId = "use-local-device-id";
+    private const string StorageOptionsMustBeObject = "Storage.Options must be a JSON object.";
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = false,
@@ -189,6 +190,7 @@ public sealed class FileCameraAgentConfigurationLoader(
             configurationSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(snapshot.RootElement);
             _lastConfigurationSha256 = configurationSha256;
             document = snapshot.RootElement.Deserialize<CameraModuleDocument>(SerializerOptions);
+            RejectExplicitNullStorageOptions(snapshot.RootElement, document?.Pipeline?.Steps);
         }
 
         if (document is null)
@@ -258,6 +260,22 @@ public sealed class FileCameraAgentConfigurationLoader(
         return new InstallationConfigurationSnapshot(config, configurationSha256);
     }
 
+    private static void RejectExplicitNullStorageOptions(JsonElement configuration, IReadOnlyList<CaptureProcessingStepConfig>? steps)
+    {
+        if (steps is not { Count: > 0 }) return;
+
+        // The nullable JSON element treats an omitted options member and explicit JSON null alike.
+        var sourceSteps = configuration.GetProperty("pipeline").GetProperty("steps");
+        for (var index = 0; index < steps.Count; index++)
+        {
+            if (steps[index] is { Options: null } step && IsStorageStep(step) && sourceSteps[index].TryGetProperty("options", out _))
+                throw new InvalidOperationException(StorageOptionsMustBeObject);
+        }
+    }
+
+    private static bool IsStorageStep(CaptureProcessingStepConfig step) =>
+        string.Equals(step.Type, "Storage", StringComparison.OrdinalIgnoreCase);
+
     internal static void ValidateConfig(CameraModuleConfig config)
         => _ = ValidateConfigCore(config);
 
@@ -276,9 +294,10 @@ public sealed class FileCameraAgentConfigurationLoader(
 
         foreach (var step in config.Pipeline.Steps)
         {
-            if (!string.Equals(step.Type, "Storage", StringComparison.OrdinalIgnoreCase) ||
-                step.Options is not { ValueKind: JsonValueKind.Object } storage)
+            if (!IsStorageStep(step) || step.Options is not { } storage)
                 continue;
+            if (storage.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException(StorageOptionsMustBeObject);
 
             foreach (var option in storage.EnumerateObject())
             {

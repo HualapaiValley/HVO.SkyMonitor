@@ -115,6 +115,9 @@ public sealed class StorageRootIdentityTests
                 capacity.State = new(200 * gib, 10 * gib);
                 await AssertPressureAsync(capacity.Silo, held: true).ConfigureAwait(false);
 
+                capacity.State = new(200 * gib, 8 * gib);
+                await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
+
                 capacity.Silo = new(100 * gib, 70 * gib);
                 await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
 
