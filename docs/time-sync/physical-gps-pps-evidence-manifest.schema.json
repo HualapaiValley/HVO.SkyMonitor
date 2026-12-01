@@ -1,0 +1,388 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CameraAgent physical GPS/PPS qualification evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "evidenceStatus", "protocolSourceCommit", "summary", "run"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "evidenceStatus": {
+      "enum": ["example-template", "executed-pass", "executed-fail", "executed-aborted", "executed-incomplete"]
+    },
+    "protocolSourceCommit": {
+      "description": "Source revision audited when preparing the protocol.",
+      "$ref": "#/$defs/gitCommit"
+    },
+    "summary": { "$ref": "#/$defs/note" },
+    "run": { "type": ["object", "null"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "example-template" } } },
+      "then": { "properties": { "run": { "type": "null" } } },
+      "else": { "properties": { "run": { "$ref": "#/$defs/run" } } }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-pass" } } },
+      "then": { "properties": { "run": { "$ref": "#/$defs/passingRun" } } }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-fail" } } },
+      "then": { "properties": { "run": { "$ref": "#/$defs/runWithFailedCase" } } }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-incomplete" } } },
+      "then": { "properties": { "run": { "$ref": "#/$defs/incompleteRun" } } }
+    }
+  ],
+  "$defs": {
+    "gitCommit": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 30,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?Z(?![\\s\\S])"
+    },
+    "token": {
+      "type": "string",
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*(?![\\s\\S])"
+    },
+    "label": { "type": "string", "minLength": 1, "maxLength": 160, "pattern": "\\S" },
+    "note": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S" },
+    "physicalTty": {
+      "type": "string",
+      "maxLength": 255,
+      "pattern": "^/dev/tty(?:S|USB|ACM|AMA)[0-9]+(?![\\s\\S])"
+    },
+    "hostDeviceNode": {
+      "type": "string",
+      "maxLength": 255,
+      "pattern": "^/dev/(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.-]*(?![\\s\\S])"
+    },
+    "baudRate": { "enum": [4800, 9600, 38400, 115200] },
+    "unsignedMs": { "type": "number", "minimum": 0, "maximum": 86400000 },
+    "signedMs": { "type": "number", "minimum": -86400000, "maximum": 86400000 },
+    "sampleCount": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId", "environment", "authorizationRef", "startedUtc", "endedUtc",
+        "cameraAgentCommit", "cameraAgentArtifactSha256", "platform", "receiver", "transport",
+        "reference", "cases", "ppsTiming", "clockComparisons"
+      ],
+      "properties": {
+        "runId": { "$ref": "#/$defs/token" },
+        "environment": { "enum": ["bench", "site"] },
+        "authorizationRef": { "$ref": "#/$defs/token" },
+        "benchManifestSha256": { "$ref": "#/$defs/sha256" },
+        "startedUtc": { "$ref": "#/$defs/utc" },
+        "endedUtc": { "$ref": "#/$defs/utc" },
+        "cameraAgentCommit": { "$ref": "#/$defs/gitCommit" },
+        "cameraAgentArtifactSha256": { "$ref": "#/$defs/sha256" },
+        "platform": { "$ref": "#/$defs/platform" },
+        "receiver": { "$ref": "#/$defs/receiver" },
+        "transport": { "$ref": "#/$defs/transport" },
+        "reference": { "anyOf": [{ "$ref": "#/$defs/reference" }, { "type": "null" }] },
+        "cases": { "$ref": "#/$defs/cases" },
+        "ppsTiming": { "$ref": "#/$defs/ppsTiming" },
+        "clockComparisons": { "$ref": "#/$defs/clockComparisons" }
+      },
+      "if": { "properties": { "environment": { "const": "site" } } },
+      "then": { "required": ["benchManifestSha256"] },
+      "else": { "not": { "required": ["benchManifestSha256"] } }
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "architecture", "kernelRelease", "deployment"],
+      "properties": {
+        "os": { "const": "linux" },
+        "architecture": { "enum": ["x64", "arm64"] },
+        "kernelRelease": { "$ref": "#/$defs/label" },
+        "deployment": { "enum": ["native", "container"] }
+      }
+    },
+    "receiver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["makeAndModel", "firmware", "antennaAndSkyView"],
+      "properties": {
+        "makeAndModel": { "$ref": "#/$defs/label" },
+        "firmware": { "$ref": "#/$defs/label" },
+        "antennaAndSkyView": { "$ref": "#/$defs/note" }
+      }
+    },
+    "transport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapterChipset", "linuxDriver", "hostTty", "agentTty", "deviceAccess", "dcdWiring", "hostDiscipline"],
+      "properties": {
+        "adapterChipset": { "$ref": "#/$defs/label" },
+        "linuxDriver": { "$ref": "#/$defs/label" },
+        "hostTty": { "$ref": "#/$defs/hostDeviceNode" },
+        "agentTty": { "$ref": "#/$defs/physicalTty" },
+        "deviceAccess": {
+          "description": "Retain the tty identity, effective runtime UID and group access, mapping, node mode and ownership, and tty dedication findings.",
+          "$ref": "#/$defs/note"
+        },
+        "dcdWiring": {
+          "description": "Retain electrical levels, ground, pin routing and the physical-to-logical polarity.",
+          "$ref": "#/$defs/note"
+        },
+        "hostDiscipline": { "$ref": "#/$defs/note" }
+      }
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "identity", "calibrationAndAlignment"],
+      "properties": {
+        "method": {
+          "enum": ["pps-disciplined-ntp", "ptp", "utc-referenced-oscilloscope", "other-independent-utc"]
+        },
+        "identity": { "$ref": "#/$defs/label" },
+        "calibrationAndAlignment": { "$ref": "#/$defs/note" }
+      }
+    },
+    "cases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "benchReadiness", "nmea4800", "nmea9600", "nmea38400", "nmea115200",
+        "settingsRoundTrip", "nmeaDiagnostics", "nmeaExpiry",
+        "ppsOneHz", "ppsMultiHz", "ppsRejectsAmbiguity", "sntpPrecedence",
+        "ppsWithinTolerance", "ppsDrift", "ppsUnsynchronized", "ppsInconclusive",
+        "deviceFaultRecovery", "configurationRecovery", "gracefulShutdown", "rollback"
+      ],
+      "properties": {
+        "benchReadiness": { "$ref": "#/$defs/caseResult" },
+        "nmea4800": { "$ref": "#/$defs/caseResult" },
+        "nmea9600": { "$ref": "#/$defs/caseResult" },
+        "nmea38400": { "$ref": "#/$defs/caseResult" },
+        "nmea115200": { "$ref": "#/$defs/caseResult" },
+        "settingsRoundTrip": { "$ref": "#/$defs/caseResult" },
+        "nmeaDiagnostics": { "$ref": "#/$defs/caseResult" },
+        "nmeaExpiry": { "$ref": "#/$defs/caseResult" },
+        "ppsOneHz": { "$ref": "#/$defs/caseResult" },
+        "ppsMultiHz": { "$ref": "#/$defs/caseResult" },
+        "ppsRejectsAmbiguity": { "$ref": "#/$defs/caseResult" },
+        "sntpPrecedence": { "$ref": "#/$defs/caseResult" },
+        "ppsWithinTolerance": { "$ref": "#/$defs/caseResult" },
+        "ppsDrift": { "$ref": "#/$defs/caseResult" },
+        "ppsUnsynchronized": { "$ref": "#/$defs/caseResult" },
+        "ppsInconclusive": { "$ref": "#/$defs/caseResult" },
+        "deviceFaultRecovery": { "$ref": "#/$defs/caseResult" },
+        "configurationRecovery": { "$ref": "#/$defs/caseResult" },
+        "gracefulShutdown": { "$ref": "#/$defs/caseResult" },
+        "rollback": { "$ref": "#/$defs/caseResult" }
+      }
+    },
+    "caseResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["result", "observations", "artifacts"],
+      "properties": {
+        "result": { "enum": ["not-run", "pass", "fail", "inconclusive"] },
+        "observations": { "$ref": "#/$defs/note" },
+        "artifacts": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/artifact" }
+        }
+      },
+      "if": { "properties": { "result": { "const": "not-run" } } },
+      "then": { "properties": { "artifacts": { "maxItems": 0 } } },
+      "else": { "properties": { "artifacts": { "minItems": 1 } } }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "sha256"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(?![\\s\\S])"
+        },
+        "kind": {
+          "enum": [
+            "timing-trace", "reference-record", "health-snapshot", "ui-capture",
+            "operator-settings", "log-excerpt", "device-audit", "procedure-record"
+          ]
+        },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "ppsTiming": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["oneHz", "multiHz"],
+      "properties": {
+        "oneHz": { "anyOf": [{ "$ref": "#/$defs/timingProfile" }, { "type": "null" }] },
+        "multiHz": { "anyOf": [{ "$ref": "#/$defs/timingProfile" }, { "type": "null" }] }
+      }
+    },
+    "timingProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "baudRate", "configuredRmcRateHz", "pulsesSampled", "utcDcdEdge", "minDcdHighMs", "maxDcdHighMs",
+        "worstDcdDeliveryErrorBoundMs", "widestDcdBracketMs", "latestRmcEndAfterDcdMs",
+        "latestRmcAcceptAfterFirstHighMs", "firstHighReadEmpty", "firstRmcNamesPulse", "rmcStartsAfterDcd",
+        "fractionalFixesObserved", "fractionalFixesPreservedPair"
+      ],
+      "properties": {
+        "baudRate": { "$ref": "#/$defs/baudRate" },
+        "configuredRmcRateHz": { "type": "number", "exclusiveMinimum": 0, "maximum": 115200 },
+        "pulsesSampled": { "$ref": "#/$defs/sampleCount" },
+        "utcDcdEdge": { "enum": ["rising", "falling", "unobserved"] },
+        "minDcdHighMs": { "$ref": "#/$defs/unsignedMs" },
+        "maxDcdHighMs": { "$ref": "#/$defs/unsignedMs" },
+        "worstDcdDeliveryErrorBoundMs": { "$ref": "#/$defs/unsignedMs" },
+        "widestDcdBracketMs": { "$ref": "#/$defs/unsignedMs" },
+        "latestRmcEndAfterDcdMs": { "$ref": "#/$defs/signedMs" },
+        "latestRmcAcceptAfterFirstHighMs": { "$ref": "#/$defs/signedMs" },
+        "firstHighReadEmpty": { "type": "boolean" },
+        "firstRmcNamesPulse": { "type": "boolean" },
+        "rmcStartsAfterDcd": { "type": "boolean" },
+        "fractionalFixesObserved": { "$ref": "#/$defs/sampleCount" },
+        "fractionalFixesPreservedPair": { "type": ["boolean", "null"] }
+      }
+    },
+    "qualifiedTimingProfile": {
+      "type": "object",
+      "properties": {
+        "pulsesSampled": { "minimum": 2 },
+        "utcDcdEdge": { "const": "rising" },
+        "minDcdHighMs": { "exclusiveMinimum": 0 },
+        "maxDcdHighMs": { "exclusiveMinimum": 0 },
+        "worstDcdDeliveryErrorBoundMs": { "maximum": 5 },
+        "widestDcdBracketMs": { "maximum": 100 },
+        "latestRmcEndAfterDcdMs": { "exclusiveMinimum": 0, "maximum": 800 },
+        "latestRmcAcceptAfterFirstHighMs": { "minimum": 0, "exclusiveMaximum": 800 },
+        "firstHighReadEmpty": { "const": true },
+        "firstRmcNamesPulse": { "const": true },
+        "rmcStartsAfterDcd": { "const": true }
+      }
+    },
+    "clockComparisons": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["withinTolerance", "drift", "unsynchronized", "inconclusive"],
+      "properties": {
+        "withinTolerance": { "anyOf": [{ "$ref": "#/$defs/clockComparison" }, { "type": "null" }] },
+        "drift": { "anyOf": [{ "$ref": "#/$defs/clockComparison" }, { "type": "null" }] },
+        "unsynchronized": { "anyOf": [{ "$ref": "#/$defs/clockComparison" }, { "type": "null" }] },
+        "inconclusive": { "anyOf": [{ "$ref": "#/$defs/clockComparison" }, { "type": "null" }] }
+      }
+    },
+    "clockComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sampleUtc", "gpsPpsOffsetMs", "gpsPpsUncertaintyMs", "referenceOffsetMs",
+        "referenceUncertaintyMs", "alignmentUncertaintyMs", "toleranceMs", "kernelStatus", "clockStatus"
+      ],
+      "properties": {
+        "sampleUtc": { "$ref": "#/$defs/utc" },
+        "gpsPpsOffsetMs": { "$ref": "#/$defs/signedMs" },
+        "gpsPpsUncertaintyMs": { "$ref": "#/$defs/unsignedMs", "minimum": 5 },
+        "referenceOffsetMs": { "$ref": "#/$defs/signedMs" },
+        "referenceUncertaintyMs": { "$ref": "#/$defs/unsignedMs" },
+        "alignmentUncertaintyMs": { "$ref": "#/$defs/unsignedMs" },
+        "toleranceMs": { "type": "number", "minimum": 10, "maximum": 60000 },
+        "kernelStatus": { "enum": ["Synchronized", "Unsynchronized", "Unknown"] },
+        "clockStatus": {
+          "enum": ["Disabled", "NotMeasured", "InTolerance", "HostSynchronized", "Drifting", "Unsynchronized", "Unverified"]
+        }
+      }
+    },
+    "passingRun": {
+      "properties": {
+        "reference": { "type": "object" },
+        "cases": { "$ref": "#/$defs/allCasesPassed" },
+        "ppsTiming": {
+          "properties": {
+            "oneHz": {
+              "$ref": "#/$defs/qualifiedTimingProfile",
+              "properties": {
+                "configuredRmcRateHz": { "const": 1 },
+                "fractionalFixesObserved": { "const": 0 },
+                "fractionalFixesPreservedPair": { "type": "null" }
+              }
+            },
+            "multiHz": {
+              "$ref": "#/$defs/qualifiedTimingProfile",
+              "properties": {
+                "configuredRmcRateHz": { "exclusiveMinimum": 1 },
+                "fractionalFixesObserved": { "minimum": 1 },
+                "fractionalFixesPreservedPair": { "const": true }
+              }
+            }
+          }
+        },
+        "clockComparisons": {
+          "properties": {
+            "withinTolerance": {
+              "type": "object",
+              "properties": {
+                "kernelStatus": { "enum": ["Synchronized", "Unknown"] },
+                "clockStatus": { "const": "InTolerance" }
+              }
+            },
+            "drift": { "type": "object", "properties": { "clockStatus": { "const": "Drifting" } } },
+            "unsynchronized": {
+              "type": "object",
+              "properties": {
+                "kernelStatus": { "const": "Unsynchronized" },
+                "clockStatus": { "const": "Unsynchronized" }
+              }
+            },
+            "inconclusive": {
+              "type": "object",
+              "if": { "properties": { "kernelStatus": { "const": "Synchronized" } } },
+              "then": { "properties": { "clockStatus": { "const": "HostSynchronized" } } },
+              "else": { "properties": { "clockStatus": { "const": "Unverified" } } }
+            }
+          }
+        }
+      }
+    },
+    "allCasesPassed": {
+      "patternProperties": {
+        ".+": { "properties": { "result": { "const": "pass" } } }
+      }
+    },
+    "runWithFailedCase": {
+      "properties": {
+        "cases": {
+          "not": {
+            "patternProperties": {
+              ".+": { "properties": { "result": { "not": { "const": "fail" } } } }
+            }
+          }
+        }
+      }
+    },
+    "incompleteRun": {
+      "not": { "$ref": "#/$defs/runWithFailedCase" },
+      "properties": {
+        "cases": { "not": { "$ref": "#/$defs/allCasesPassed" } }
+      }
+    }
+  }
+}

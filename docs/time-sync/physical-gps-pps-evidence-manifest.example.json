@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "evidenceStatus": "example-template",
+  "protocolSourceCommit": "e68d2c21900eea9e437b43816e607a63467b0e00",
+  "summary": "Preparation only. This template records no physical receiver run or measurements.",
+  "run": null
+}
