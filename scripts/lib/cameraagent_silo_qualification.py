@@ -24,8 +24,8 @@ import uuid
 from urllib.parse import urlencode, urlsplit
 
 from cameraagent_silo_evidence import (BUDGETS, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, Ledger, Witness,
-                                      admissions, aggregate_reports, fixture, in_flight, percentile, publications,
-                                      read_sql, report, verify_publication)
+                                      admissions, aggregate_reports, fixture, in_flight, normalize_admission_sha256,
+                                      percentile, publications, read_sql, report, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
@@ -41,10 +41,23 @@ INSTALLER_CAMERA_PATH = "/app/cameraagent.deploy.json"
 FIXTURE_CAMERA_PATH = "/app/data/raw/qualification-camera.json"
 FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
+CHECKPOINT_HEARTBEAT_SECONDS = 1
+# Allow another second for observation, delivery and clock skew.
+MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
 
 
 def utc():
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def parse_utc_timestamp(value, message):
+    require(isinstance(value, str), message)
+    try:
+        timestamp = dt.datetime.fromisoformat(value)
+    except ValueError as error:
+        raise QualificationError(message) from error
+    require(timestamp.utcoffset() == dt.timedelta(0), message)
+    return timestamp
 
 
 def unix_ms():
@@ -1475,7 +1488,7 @@ def arm(agent, state, root, args, started, runtime):
                 ledger.write({"kind": "admission", **row})
             for row in agent.sample(seen):
                 seen = (row["generation"], row["sequence"], row["ordinal"])
-                ledger.write({"kind": "publication", **row})
+                ledger.write({"kind": "publication", **row, "utc": utc()})
                 acknowledged += 1
             if acknowledged:
                 pending = in_flight(agent.publisher)
@@ -1493,7 +1506,7 @@ def arm(agent, state, root, args, started, runtime):
                                   "publications": acknowledged, "inFlight": pending,
                                   "acquisitionAttempts": len(activity), "boundaries": sorted(observed)})
                     checkpoint = snapshot
-                    next_heartbeat = now + 1
+                    next_heartbeat = now + CHECKPOINT_HEARTBEAT_SECONDS
             time.sleep(0.05)
         raise QualificationError("arm deadline expired with no external interruption")
     finally:
@@ -1538,9 +1551,13 @@ def verify(agent, state, args, evidence, started, runtime):
             "witness does not name this installation, release, and previous boot")
     require(header["runtime"] == runtime and runtime["osync"] == "on",
             "runtime changed since arm or witness lacked MINIO_FS_OSYNC=on")
-    fault_time = dt.datetime.fromisoformat(args.fault_utc)
-    require(fault_time.utcoffset() == dt.timedelta(0) and fault_time < dt.datetime.now(dt.timezone.utc),
-            "fault time must be an observed UTC timestamp in the past")
+    fault_window = header.get("faultWindow")
+    require(fault_window in POWER_LOSS_WINDOWS, "witness names an invalid fault window")
+    fault_time_error = "fault time must be an observed UTC timestamp in the past"
+    fault_time = parse_utc_timestamp(args.fault_utc, fault_time_error)
+    require(fault_time < dt.datetime.now(dt.timezone.utc), fault_time_error)
+    since_epoch = fault_time - dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+    fault_ms = since_epoch // dt.timedelta(milliseconds=1)
     publications_verified = total = admissions_verified = 0
     seen = set()
     seen_admissions = {}
@@ -1550,11 +1567,15 @@ def verify(agent, state, args, evidence, started, runtime):
                    SELECT group_id AS groupId, revision_id AS revisionId, state FROM staged_groups
                    """)}
     last_checkpoint = None
-    fault_checkpoint = None
+    last_checkpoint_time = None
     for row in records:
         require(time.monotonic() - started < args.max_seconds, "power-loss verification deadline elapsed")
         kind = row.pop("kind")
         if kind == "publication":
+            # Earlier witnesses recorded the publication without an observation time.
+            if "utc" in row:
+                observed = parse_utc_timestamp(row["utc"], "publication observation time must be a UTC timestamp")
+                require(observed <= fault_time, "witness contains a publication observed after the reported cut")
             identity = (row["groupId"], row["revisionId"])
             require(identity not in seen, "duplicate publication in witness")
             seen.add(identity)
@@ -1563,21 +1584,33 @@ def verify(agent, state, args, evidence, started, runtime):
             require(recovered == [{"state": "visible"}], "exact witnessed revision is not visible after restart")
             publications_verified += 1
         elif kind == "admission":
+            committed_ms = row.get("committedMs")
+            require(type(committed_ms) is int, "witness admission lacks a valid commit time")
+            require(committed_ms <= fault_ms, "witness contains an admission committed after the reported cut")
             require(row["capture"] not in seen_admissions, "duplicate capture in witness")
-            seen_admissions[row["capture"]] = (row["sha256"], row["length"])
+            checksum = normalize_admission_sha256(row.get("sha256"))
             prior = read_sql(agent.admissions, """
                 SELECT payload_sha256 AS sha256, payload_length AS length, state
                 FROM raw_captures WHERE replace(capture_id, '-', '')=? AND capture_sequence=?
                 """, (row["capture"], row["sequence"]))
-            require(prior == [{"sha256": row["sha256"], "length": row["length"], "state": "committed"}],
+            if len(prior) == 1:
+                prior[0]["sha256"] = normalize_admission_sha256(prior[0]["sha256"])
+            require(prior == [{"sha256": checksum, "length": row["length"], "state": "committed"}],
                     "witnessed admission did not survive")
+            seen_admissions[row["capture"]] = (checksum, row["length"])
             admissions_verified += 1
         elif kind == "checkpoint":
+            checkpoint_time = parse_utc_timestamp(row.get("utc"), "checkpoint time must be a UTC timestamp")
+            require(checkpoint_time <= fault_time, "witness contains a checkpoint after the reported cut")
+            require(last_checkpoint_time is None or last_checkpoint_time <= checkpoint_time,
+                    "witness checkpoint timestamps went backwards")
+            boundaries = row.get("boundaries")
+            require(isinstance(boundaries, list) and all(boundary in POWER_LOSS_WINDOWS for boundary in boundaries),
+                    "witness checkpoint has invalid fault-window boundaries")
             require(row["publications"] == publications_verified,
                     "witness publication count disagrees with its checkpoint")
+            last_checkpoint_time = checkpoint_time
             last_checkpoint = row
-            if header["faultWindow"] in row["boundaries"] and dt.datetime.fromisoformat(row["utc"]) <= fault_time:
-                fault_checkpoint = row
             for item in row["inFlight"]:
                 identity = item["groupId"], item["revisionId"]
                 pending[identity] = pending.get(identity, False) or item["state"] == "recorded"
@@ -1585,9 +1618,10 @@ def verify(agent, state, args, evidence, started, runtime):
             raise QualificationError("unknown witness record")
     require(publications_verified > 0 and admissions_verified > 0 and last_checkpoint is not None,
             "witness must include admissions, acknowledged groups and a checkpoint")
-    require(fault_checkpoint is not None, "the requested fault window was never observed before the reported cut")
-    delay = (fault_time - dt.datetime.fromisoformat(fault_checkpoint["utc"])).total_seconds()
-    require(delay >= 0, "the reported cut preceded the sampled fault window")
+    require(fault_window in last_checkpoint["boundaries"], "latest checkpoint does not show the requested fault window")
+    sample_age = fault_time - last_checkpoint_time
+    require(sample_age <= MAX_FAULT_SAMPLE_AGE, "latest fault-window checkpoint is too old for the reported cut")
+    delay = sample_age.total_seconds()
     for capture, (checksum, length) in seen_admissions.items():
         role = retry(lambda: read_sql(agent.catalog, """
             SELECT m.sha256, m.length, m.store_id, m.bucket, m.key, m.version_id AS versionId
@@ -1613,14 +1647,14 @@ def verify(agent, state, args, evidence, started, runtime):
         else:
             settled["hidden"] += 1
     elapsed = time.monotonic() - started
-    evidence.write({"kind": "power-loss", "recordedFaultWindow": header["faultWindow"],
+    evidence.write({"kind": "power-loss", "recordedFaultWindow": fault_window,
                     "lastWitnessUtc": last_checkpoint["utc"], "observedFaultUtc": fault_time.isoformat(),
                     "secondsFromSampleToFault": delay, "truncatedTailIgnored": truncated_tail,
                     "publicationsVerified": publications_verified,
                     "admissionsVerified": admissions_verified, "verifiedBytes": total,
                     "secondsFromVerificationStart": round(elapsed, 3), "reconciliation": dict(settled), "osync": "on"})
     return {"powerLossVerifySeconds": round(elapsed, 3), "powerLossVerificationMbps": round(total * 8e-6 / elapsed, 3),
-            "recordedFaultWindow": header["faultWindow"], "boundaryGapSeconds": delay, "truncatedTailIgnored": truncated_tail,
+            "recordedFaultWindow": fault_window, "boundaryGapSeconds": delay, "truncatedTailIgnored": truncated_tail,
             "powerLossElapsedFromCutSeconds": round((dt.datetime.now(dt.timezone.utc) - fault_time).total_seconds(), 3)}
 
 
