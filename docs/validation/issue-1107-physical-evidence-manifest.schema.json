@@ -1,0 +1,743 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Issue 1107 profile-specific physical astrometry evidence",
+  "description": "A campaign index for one rig, readout and operating envelope. Validate referenced evidence and cross-record claims separately.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "issue", "epic", "campaignId", "templateOnly", "disposition", "dispositionReason", "limitations",
+    "declaredBeforeMeasurement", "authorization", "declaration", "profile", "provenance",
+    "partitions", "tolerances", "resourceLimits", "evidence"
+  ],
+  "properties": {
+    "$schema": { "const": "issue-1107-physical-evidence-manifest.schema.json" },
+    "schema": { "const": "physical-astrometry-evidence-manifest-v1" },
+    "issue": { "const": 1107 },
+    "epic": { "const": 1166 },
+    "campaignId": { "$ref": "#/$defs/id" },
+    "templateOnly": { "type": "boolean" },
+    "disposition": { "enum": ["unactivated_template", "accepted", "provisional", "unsupported"] },
+    "dispositionReason": { "$ref": "#/$defs/text" },
+    "limitations": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/text" } },
+    "declaredBeforeMeasurement": { "type": "boolean" },
+    "authorization": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/authorization" }] },
+    "declaration": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/seal" }] },
+    "profile": { "$ref": "#/$defs/profile" },
+    "provenance": { "$ref": "#/$defs/provenance" },
+    "partitions": { "$ref": "#/$defs/partitions" },
+    "tolerances": { "$ref": "#/$defs/tolerances" },
+    "resourceLimits": { "$ref": "#/$defs/resourceMetrics" },
+    "evidence": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/evidence" }] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "templateOnly": { "const": true } } },
+      "then": {
+        "properties": {
+          "disposition": { "const": "unactivated_template" },
+          "declaredBeforeMeasurement": { "const": false },
+          "authorization": { "type": "null" },
+          "declaration": { "type": "null" },
+          "evidence": { "type": "null" },
+          "provenance": {
+            "properties": {
+              "software": { "type": "null" },
+              "catalog": { "type": "null" },
+              "calibration": { "type": "null" },
+              "algorithms": { "type": "null" },
+              "externalReference": { "type": "null" }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "disposition": { "enum": ["accepted", "provisional", "unsupported"] },
+          "declaredBeforeMeasurement": { "const": true },
+          "authorization": { "type": "object" },
+          "declaration": { "type": "object" },
+          "evidence": { "type": "object" },
+          "profile": {
+            "properties": {
+              "moduleType": { "not": { "pattern": "^([Vv][Ii][Rr][Tt][Uu][Aa][Ll][Ss][Kk][Yy]|synthetic-template)$" } }
+            }
+          },
+          "provenance": {
+            "properties": {
+              "software": { "type": "object" },
+              "catalog": { "type": "object" },
+              "calibration": { "type": "object" },
+              "algorithms": { "type": "object" },
+              "externalReference": { "type": "object" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "disposition": { "enum": ["provisional", "unsupported"] } } },
+      "then": { "properties": { "limitations": { "minItems": 1 } } }
+    },
+    {
+      "if": { "properties": { "disposition": { "const": "accepted" } } },
+      "then": {
+        "properties": {
+          "profile": {
+            "properties": {
+              "readout": {
+                "properties": {
+                  "storedCodeTransform": { "enum": ["IdentityV1", "RightAlignedV1", "LeftShiftedV1", "FullRangeScaledV1"] },
+                  "containerDepthBits": { "const": 16 },
+                  "pixelFormat": { "enum": ["Mono16", "BayerRggb16"] },
+                  "packing": { "const": "ByteAligned" },
+                  "byteOrder": { "const": "LittleEndian" },
+                  "width": { "minimum": 16, "maximum": 65536 },
+                  "height": { "minimum": 16, "maximum": 65536 }
+                }
+              },
+              "exposureSeconds": { "properties": { "maximum": { "maximum": 1 } } }
+            }
+          },
+          "provenance": {
+            "properties": {
+              "catalog": {
+                "properties": {
+                  "packageKind": { "const": "production" },
+                  "completeForRequestedMagnitude": { "const": true },
+                  "selectionCount": { "minimum": 1 }
+                }
+              }
+            }
+          },
+          "evidence": {
+            "properties": {
+              "captures": {
+                "items": {
+                  "if": { "properties": { "partition": { "enum": ["tuning", "held_out"] } } },
+                  "then": {
+                    "properties": {
+                      "clock": {
+                        "properties": {
+                          "synchronization": { "const": "Synchronized" },
+                          "maximumErrorSeconds": { "type": "number" },
+                          "snapshot": { "type": "object" }
+                        }
+                      }
+                    }
+                  }
+                },
+                "allOf": [
+                  { "contains": { "properties": { "partition": { "const": "tuning" } } }, "minContains": 3 },
+                  { "contains": { "properties": { "partition": { "const": "held_out" } } }, "minContains": 3 }
+                ]
+              },
+              "gates": { "patternProperties": { "^.+$": { "$ref": "#/$defs/passedGate" } } },
+              "floor": { "type": "object" },
+              "distortion": { "type": "object", "properties": { "decision": { "const": "k1_sufficient" } } },
+              "operator": {
+                "properties": {
+                  "review": { "type": "object", "properties": { "decision": { "const": "accepted" } } },
+                  "noAutomaticWriteBack": {
+                    "type": "object",
+                    "properties": { "verified": { "const": true }, "afterDraftAcceptance": { "type": "object" } }
+                  },
+                  "rejection": { "type": "object", "properties": { "priorRetained": { "const": true } } },
+                  "activation": { "$ref": "#/$defs/verifiedTransition" },
+                  "rollback": { "$ref": "#/$defs/verifiedTransition" }
+                }
+              },
+              "resources": { "type": "object" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "disposition": { "const": "provisional" } } },
+      "then": {
+        "properties": {
+          "evidence": {
+            "properties": {
+              "gates": {
+                "patternProperties": { "^.+$": { "properties": { "status": { "enum": ["passed", "blocked"] } } } },
+                "not": { "patternProperties": { "^.+$": { "$ref": "#/$defs/passedGate" } } }
+              },
+              "distortion": { "properties": { "decision": { "not": { "const": "higher_terms_required" } } } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "disposition": { "const": "unsupported" } } },
+      "then": {
+        "properties": {
+          "evidence": {
+            "properties": {
+              "gates": {
+                "not": {
+                  "patternProperties": { "^.+$": { "properties": { "status": { "enum": ["passed", "blocked"] } } } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+    "text": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,7})?(Z|\\+00:00)$"
+    },
+    "sha256": { "type": "string", "pattern": "^[0-9A-Fa-f]{64}$", "minLength": 64, "maxLength": 64 },
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+      "minLength": 36,
+      "maxLength": 36,
+      "not": { "const": "00000000-0000-0000-0000-000000000000" }
+    },
+    "positive": { "type": "number", "exclusiveMinimum": 0 },
+    "nonnegative": { "type": "number", "minimum": 0 },
+    "count": { "type": "integer", "minimum": 0 },
+    "positiveCount": { "type": "integer", "minimum": 1 },
+    "fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+    "sigmaPixels": { "type": "number", "minimum": 0, "maximum": 10 },
+    "artifact": {
+      "description": "Opaque evidence-pack ID, byte SHA-256 and exact size. Resolve the ID through the pack index.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "sha256", "bytes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "$ref": "#/$defs/positiveCount" }
+      }
+    },
+    "optionalArtifact": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/artifact" }] },
+    "seal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sealedAtUtc", "artifact"],
+      "properties": {
+        "sealedAtUtc": { "$ref": "#/$defs/utc" },
+        "artifact": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operatorId", "issuedUtc", "windowStartUtc", "windowEndUtc", "referenceMethodId", "record"],
+      "properties": {
+        "operatorId": { "$ref": "#/$defs/id" },
+        "issuedUtc": { "$ref": "#/$defs/utc" },
+        "windowStartUtc": { "$ref": "#/$defs/utc" },
+        "windowEndUtc": { "$ref": "#/$defs/utc" },
+        "referenceMethodId": { "$ref": "#/$defs/id" },
+        "record": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profileId", "rigRevisionId", "cameraRevisionId", "opticsRevisionId", "mountRevisionId", "siteId",
+        "cameraModel", "cameraUnitId", "sensorModel", "moduleType", "driverVersion",
+        "lensModel", "lensUnitId", "lensSetting", "mountSetting", "projectionModel", "aperture",
+        "pixelPitchMicrometers", "horizontalFlip", "readout", "exposureSeconds"
+      ],
+      "properties": {
+        "profileId": { "$ref": "#/$defs/id" },
+        "rigRevisionId": { "$ref": "#/$defs/id" },
+        "cameraRevisionId": { "$ref": "#/$defs/id" },
+        "opticsRevisionId": { "$ref": "#/$defs/id" },
+        "mountRevisionId": { "$ref": "#/$defs/id" },
+        "siteId": { "$ref": "#/$defs/id" },
+        "cameraModel": { "$ref": "#/$defs/text" },
+        "cameraUnitId": { "$ref": "#/$defs/id" },
+        "sensorModel": { "$ref": "#/$defs/text" },
+        "moduleType": { "$ref": "#/$defs/id" },
+        "driverVersion": { "$ref": "#/$defs/text" },
+        "lensModel": { "$ref": "#/$defs/text" },
+        "lensUnitId": { "$ref": "#/$defs/id" },
+        "lensSetting": { "$ref": "#/$defs/text" },
+        "mountSetting": { "$ref": "#/$defs/text" },
+        "projectionModel": {
+          "enum": ["EquidistantFisheye", "EquisolidFisheye", "OrthographicFisheye", "StereographicFisheye", "Perspective"]
+        },
+        "aperture": { "enum": ["Circular", "Rectangular"] },
+        "pixelPitchMicrometers": { "$ref": "#/$defs/positive" },
+        "horizontalFlip": { "type": "boolean" },
+        "readout": { "$ref": "#/$defs/readout" },
+        "exposureSeconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minimum", "maximum"],
+          "properties": {
+            "minimum": { "$ref": "#/$defs/positive" },
+            "maximum": { "type": "number", "exclusiveMinimum": 0, "maximum": 86400 }
+          }
+        }
+      },
+      "if": { "properties": { "projectionModel": { "const": "Perspective" } } },
+      "then": { "properties": { "aperture": { "const": "Rectangular" } } },
+      "else": { "properties": { "aperture": { "const": "Circular" } } }
+    },
+    "readout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width", "height", "strideBytes", "pixelFormat", "packing", "byteOrder", "sampleDepthBits", "containerDepthBits",
+        "storedCodeTransform", "levelCodeSpace", "blackLevel", "whiteLevel", "cfaPattern", "nativeWidth", "nativeHeight",
+        "roiX", "roiY", "roiWidth", "roiHeight", "binX", "binY", "binningAlgorithm", "cfaOriginX", "cfaOriginY"
+      ],
+      "properties": {
+        "width": { "$ref": "#/$defs/positiveCount" },
+        "height": { "$ref": "#/$defs/positiveCount" },
+        "strideBytes": { "$ref": "#/$defs/positiveCount" },
+        "pixelFormat": { "enum": ["Mono8", "Mono16", "Rgb24", "BayerRggb16", "BayerRggb8"] },
+        "packing": { "enum": ["ByteAligned", "Packed"] },
+        "byteOrder": { "enum": ["NotApplicable", "LittleEndian", "BigEndian"] },
+        "sampleDepthBits": { "$ref": "#/$defs/positiveCount" },
+        "containerDepthBits": { "$ref": "#/$defs/positiveCount" },
+        "storedCodeTransform": {
+          "enum": [null, "IdentityV1", "RightAlignedV1", "LeftShiftedV1", "FullRangeScaledV1", "OpaqueContainerV1"]
+        },
+        "levelCodeSpace": { "enum": [null, "NativeSample", "StoredContainer"] },
+        "blackLevel": { "type": ["number", "null"], "minimum": 0 },
+        "whiteLevel": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "cfaPattern": { "enum": ["None", "Rggb"] },
+        "nativeWidth": { "$ref": "#/$defs/positiveCount" },
+        "nativeHeight": { "$ref": "#/$defs/positiveCount" },
+        "roiX": { "$ref": "#/$defs/count" },
+        "roiY": { "$ref": "#/$defs/count" },
+        "roiWidth": { "$ref": "#/$defs/positiveCount" },
+        "roiHeight": { "$ref": "#/$defs/positiveCount" },
+        "binX": { "$ref": "#/$defs/positiveCount" },
+        "binY": { "$ref": "#/$defs/positiveCount" },
+        "binningAlgorithm": { "enum": ["IdentityV1", "ChargeSumV1", "DigitalSumV1", "DigitalAverageV1"] },
+        "cfaOriginX": { "enum": [null, 0, 1] },
+        "cfaOriginY": { "enum": [null, 0, 1] }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["software", "catalog", "calibration", "algorithms", "externalReference"],
+      "properties": {
+        "software": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/software" }] },
+        "catalog": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/catalog" }] },
+        "calibration": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/calibration" }] },
+        "algorithms": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/algorithms" }] },
+        "externalReference": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/externalReference" }] }
+      }
+    },
+    "software": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceCommit", "release", "build", "configuration"],
+      "properties": {
+        "sourceCommit": { "type": "string", "pattern": "^[0-9a-f]{40}$", "minLength": 40, "maxLength": 40 },
+        "release": { "$ref": "#/$defs/text" },
+        "build": { "$ref": "#/$defs/artifact" },
+        "configuration": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "catalogId", "packageVersion", "packageKind", "preprocessingVersion", "packageManifest", "database", "selection",
+        "catalogIdentitySha256", "selectionIdentitySha256", "maximumMagnitude", "maximumEntries", "selectionCount",
+        "completeForRequestedMagnitude"
+      ],
+      "properties": {
+        "catalogId": { "$ref": "#/$defs/id" },
+        "packageVersion": { "$ref": "#/$defs/text" },
+        "packageKind": { "enum": ["production", "fixture"] },
+        "preprocessingVersion": { "$ref": "#/$defs/text" },
+        "packageManifest": { "$ref": "#/$defs/artifact" },
+        "database": { "$ref": "#/$defs/artifact" },
+        "selection": { "$ref": "#/$defs/artifact" },
+        "catalogIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "selectionIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "maximumMagnitude": { "type": "number", "minimum": -30, "maximum": 30 },
+        "maximumEntries": { "type": "integer", "minimum": 1, "maximum": 2500 },
+        "selectionCount": { "type": "integer", "minimum": 0, "maximum": 2500 },
+        "completeForRequestedMagnitude": { "type": "boolean" }
+      }
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calibrationVersion", "calibrationIdentitySha256", "rigIdentitySha256", "processingReadoutIdentitySha256",
+        "nominalNative", "readoutCalibration", "rawCalibrationState", "siteSurvey"
+      ],
+      "properties": {
+        "calibrationVersion": { "$ref": "#/$defs/text" },
+        "calibrationIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "rigIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "processingReadoutIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "nominalNative": { "$ref": "#/$defs/artifact" },
+        "readoutCalibration": { "$ref": "#/$defs/artifact" },
+        "rawCalibrationState": { "$ref": "#/$defs/artifact" },
+        "siteSurvey": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "algorithms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "detectorVersion", "detectionSettingsIdentitySha256", "solverVersion", "solverSettingsIdentitySha256",
+        "fitterVersion", "estimatorVersion", "coordinateModel", "refraction", "settings"
+      ],
+      "properties": {
+        "detectorVersion": { "$ref": "#/$defs/id" },
+        "detectionSettingsIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "solverVersion": { "$ref": "#/$defs/id" },
+        "solverSettingsIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "fitterVersion": { "$ref": "#/$defs/id" },
+        "estimatorVersion": { "$ref": "#/$defs/id" },
+        "coordinateModel": { "const": "j2000-fixed-position-iau1976-mean-of-date-v1" },
+        "refraction": { "const": "none-geometric" },
+        "settings": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "externalReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["methodId", "datasetVersion", "dataset", "reduction", "uncertaintyModel", "independentOfFit"],
+      "properties": {
+        "methodId": { "$ref": "#/$defs/id" },
+        "datasetVersion": { "$ref": "#/$defs/text" },
+        "dataset": { "$ref": "#/$defs/artifact" },
+        "reduction": { "$ref": "#/$defs/artifact" },
+        "uncertaintyModel": { "$ref": "#/$defs/artifact" },
+        "independentOfFit": { "const": true }
+      }
+    },
+    "partitions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "splitBy", "tuning", "heldOut", "radialEdgesNormalized", "azimuthEdgesDegrees", "minimumReferenceStarsPerSector",
+        "minimumSkyRotationDegrees", "minimumAltitudeDegrees", "temperatureBandC"
+      ],
+      "properties": {
+        "splitBy": { "const": "whole_sessions" },
+        "tuning": { "$ref": "#/$defs/partitionBounds" },
+        "heldOut": { "$ref": "#/$defs/partitionBounds" },
+        "radialEdgesNormalized": {
+          "type": "array", "minItems": 3, "uniqueItems": true, "items": { "$ref": "#/$defs/fraction" },
+          "allOf": [{ "contains": { "const": 0 } }, { "contains": { "const": 1 } }]
+        },
+        "azimuthEdgesDegrees": {
+          "type": "array", "minItems": 5, "uniqueItems": true,
+          "items": { "type": "number", "minimum": 0, "maximum": 360 },
+          "allOf": [{ "contains": { "const": 0 } }, { "contains": { "const": 360 } }]
+        },
+        "minimumReferenceStarsPerSector": { "$ref": "#/$defs/positiveCount" },
+        "minimumSkyRotationDegrees": { "type": "number", "exclusiveMinimum": 0, "maximum": 180 },
+        "minimumAltitudeDegrees": { "type": "number", "minimum": 0, "exclusiveMaximum": 90 },
+        "temperatureBandC": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minimum", "maximum"],
+          "properties": { "minimum": { "type": "number" }, "maximum": { "type": "number" } }
+        }
+      }
+    },
+    "partitionBounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minimumSessions", "minimumSkyTimes", "minimumCaptures"],
+      "properties": {
+        "minimumSessions": { "type": "integer", "minimum": 2 },
+        "minimumSkyTimes": { "type": "integer", "minimum": 3 },
+        "minimumCaptures": { "type": "integer", "minimum": 3 }
+      }
+    },
+    "tolerances": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "principalPointErrorNativePx", "relativeFocalError", "absoluteK1Error", "referenceErrorArcsec",
+        "angularErrorP95Arcsec", "roundTripErrorReadoutPx", "heldOutRmsReadoutPx", "sectorBiasReadoutPx",
+        "falseAssociationFraction", "minimumRecall", "minimumUsableSnr", "linearityErrorFraction",
+        "saturatedStarFraction", "clockErrorSeconds", "clockSnapshotAgeSeconds", "principalPointDriftNativePx",
+        "relativeFocalDrift", "absoluteK1Drift", "minimumDistortionGainReadoutPx", "minimumBiasRepeatSessions",
+        "minimumIndependentCoverageUnits", "coverageLevels", "coverageError", "unexpectedWithholdFraction"
+      ],
+      "properties": {
+        "principalPointErrorNativePx": { "$ref": "#/$defs/positive" },
+        "relativeFocalError": { "$ref": "#/$defs/fraction" },
+        "absoluteK1Error": { "$ref": "#/$defs/positive" },
+        "referenceErrorArcsec": { "$ref": "#/$defs/positive" },
+        "angularErrorP95Arcsec": { "$ref": "#/$defs/positive" },
+        "roundTripErrorReadoutPx": { "$ref": "#/$defs/positive" },
+        "heldOutRmsReadoutPx": { "$ref": "#/$defs/positive" },
+        "sectorBiasReadoutPx": { "$ref": "#/$defs/positive" },
+        "falseAssociationFraction": { "$ref": "#/$defs/fraction" },
+        "minimumRecall": { "$ref": "#/$defs/fraction" },
+        "minimumUsableSnr": { "$ref": "#/$defs/positive" },
+        "linearityErrorFraction": { "$ref": "#/$defs/fraction" },
+        "saturatedStarFraction": { "$ref": "#/$defs/fraction" },
+        "clockErrorSeconds": { "$ref": "#/$defs/positive" },
+        "clockSnapshotAgeSeconds": { "$ref": "#/$defs/positive" },
+        "principalPointDriftNativePx": { "$ref": "#/$defs/positive" },
+        "relativeFocalDrift": { "$ref": "#/$defs/fraction" },
+        "absoluteK1Drift": { "$ref": "#/$defs/positive" },
+        "minimumDistortionGainReadoutPx": { "$ref": "#/$defs/positive" },
+        "minimumBiasRepeatSessions": { "type": "integer", "minimum": 2 },
+        "minimumIndependentCoverageUnits": { "type": "integer", "minimum": 2 },
+        "coverageLevels": { "const": [0.6827, 0.95, 0.99] },
+        "coverageError": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+        "unexpectedWithholdFraction": { "$ref": "#/$defs/fraction" }
+      }
+    },
+    "resourceMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "coldSolveMaxMs", "warmSolveMaxMs", "sessionFitMaxMs", "workerP95Ms", "cpuMsPerCapture",
+        "allocatedBytesPerCapture", "peakWorkingSetBytes", "readBytesPerCapture", "writeBytesPerCapture",
+        "throughputCapturesPerMinute", "backlogPeakCaptures", "drainSeconds"
+      ],
+      "properties": {
+        "coldSolveMaxMs": { "$ref": "#/$defs/nonnegative" },
+        "warmSolveMaxMs": { "$ref": "#/$defs/nonnegative" },
+        "sessionFitMaxMs": { "$ref": "#/$defs/nonnegative" },
+        "workerP95Ms": { "$ref": "#/$defs/nonnegative" },
+        "cpuMsPerCapture": { "$ref": "#/$defs/nonnegative" },
+        "allocatedBytesPerCapture": { "$ref": "#/$defs/count" },
+        "peakWorkingSetBytes": { "$ref": "#/$defs/count" },
+        "readBytesPerCapture": { "$ref": "#/$defs/count" },
+        "writeBytesPerCapture": { "$ref": "#/$defs/count" },
+        "throughputCapturesPerMinute": { "$ref": "#/$defs/nonnegative" },
+        "backlogPeakCaptures": { "$ref": "#/$defs/count" },
+        "drainSeconds": { "$ref": "#/$defs/nonnegative" }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packIndex", "captures", "gates", "floor", "distortion", "operator", "resources", "decisionReport"],
+      "properties": {
+        "packIndex": { "$ref": "#/$defs/artifact" },
+        "captures": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/capture" } },
+        "gates": { "$ref": "#/$defs/gates" },
+        "floor": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/floor" }] },
+        "distortion": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/distortion" }] },
+        "operator": { "$ref": "#/$defs/operator" },
+        "resources": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/resources" }] },
+        "decisionReport": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "captureId", "sourceArtifactId", "captureSequence", "partition", "sessionId", "skyTimeId", "rigRevisionId",
+        "sourceDescriptorSha256", "raw", "sidecar", "processingReadoutIdentitySha256", "observerIdentitySha256",
+        "exposureStartUtc", "exposureEndUtc", "midpointUtc", "controls", "clock", "environment", "retainedEvidence"
+      ],
+      "properties": {
+        "captureId": { "$ref": "#/$defs/uuid" },
+        "sourceArtifactId": { "$ref": "#/$defs/uuid" },
+        "captureSequence": { "$ref": "#/$defs/positiveCount" },
+        "partition": { "enum": ["tuning", "held_out", "negative_control", "lifecycle"] },
+        "sessionId": { "$ref": "#/$defs/id" },
+        "skyTimeId": { "$ref": "#/$defs/id" },
+        "rigRevisionId": { "$ref": "#/$defs/id" },
+        "sourceDescriptorSha256": { "$ref": "#/$defs/sha256" },
+        "raw": { "$ref": "#/$defs/artifact" },
+        "sidecar": { "$ref": "#/$defs/artifact" },
+        "processingReadoutIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "observerIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "exposureStartUtc": { "$ref": "#/$defs/utc" },
+        "exposureEndUtc": { "$ref": "#/$defs/utc" },
+        "midpointUtc": { "$ref": "#/$defs/utc" },
+        "controls": { "$ref": "#/$defs/artifact" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "environment": { "$ref": "#/$defs/artifact" },
+        "retainedEvidence": { "$ref": "#/$defs/optionalArtifact" }
+      }
+    },
+    "clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "synchronization", "maximumErrorSeconds", "snapshot"],
+      "properties": {
+        "source": { "$ref": "#/$defs/text" },
+        "synchronization": { "enum": ["NotSupplied", "Unknown", "Unsynchronized", "Synchronized"] },
+        "maximumErrorSeconds": { "type": ["number", "null"], "minimum": 0, "maximum": 86400 },
+        "snapshot": { "$ref": "#/$defs/optionalArtifact" }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["acquisition", "optics", "sensorResponse", "stability", "uncertaintyCoverage", "application", "provenance", "resources"],
+      "properties": {
+        "acquisition": { "$ref": "#/$defs/gate" },
+        "optics": { "$ref": "#/$defs/gate" },
+        "sensorResponse": { "$ref": "#/$defs/gate" },
+        "stability": { "$ref": "#/$defs/gate" },
+        "uncertaintyCoverage": { "$ref": "#/$defs/gate" },
+        "application": { "$ref": "#/$defs/gate" },
+        "provenance": { "$ref": "#/$defs/gate" },
+        "resources": { "$ref": "#/$defs/gate" }
+      }
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason", "report"],
+      "properties": {
+        "status": { "enum": ["passed", "failed", "blocked"] },
+        "reason": { "$ref": "#/$defs/text" },
+        "report": { "$ref": "#/$defs/optionalArtifact" }
+      },
+      "if": { "properties": { "status": { "enum": ["passed", "failed"] } } },
+      "then": { "properties": { "report": { "type": "object" } } }
+    },
+    "passedGate": { "properties": { "status": { "const": "passed" } } },
+    "floor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "systematicPixelSigma", "commonModePixelSigma", "optionsIdentitySha256", "tuningReport", "seal"],
+      "properties": {
+        "origin": { "const": "physical_tuning" },
+        "systematicPixelSigma": { "$ref": "#/$defs/sigmaPixels" },
+        "commonModePixelSigma": { "$ref": "#/$defs/sigmaPixels" },
+        "optionsIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "tuningReport": { "$ref": "#/$defs/artifact" },
+        "seal": { "$ref": "#/$defs/seal" }
+      }
+    },
+    "distortion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseline", "decision", "tuningResidualMap", "heldOutResidualMap", "comparisonReport"],
+      "properties": {
+        "baseline": { "const": "fixed_family_k1" },
+        "decision": { "enum": ["k1_sufficient", "higher_terms_required", "inconclusive"] },
+        "tuningResidualMap": { "$ref": "#/$defs/artifact" },
+        "heldOutResidualMap": { "$ref": "#/$defs/artifact" },
+        "comparisonReport": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "operator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["review", "noAutomaticWriteBack", "rejection", "activation", "rollback"],
+      "properties": {
+        "review": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/review" }] },
+        "noAutomaticWriteBack": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/noAutomaticWriteBack" }] },
+        "rejection": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/rejection" }] },
+        "activation": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/rigTransition" }] },
+        "rollback": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/rigTransition" }] }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operatorId", "reviewedUtc", "reviewedRigRevisionId", "selectionVersion", "fitIdentitySha256",
+        "trainingCaptureIds", "heldOutCaptureIds", "decision", "candidateRigRevisionId", "candidateOpticsRevisionId",
+        "qualificationAuthorityReceipt", "receipt"
+      ],
+      "properties": {
+        "operatorId": { "$ref": "#/$defs/id" },
+        "reviewedUtc": { "$ref": "#/$defs/utc" },
+        "reviewedRigRevisionId": { "$ref": "#/$defs/id" },
+        "selectionVersion": { "$ref": "#/$defs/count" },
+        "fitIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "trainingCaptureIds": { "type": "array", "minItems": 3, "maxItems": 8, "uniqueItems": true, "items": { "$ref": "#/$defs/uuid" } },
+        "heldOutCaptureIds": { "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": { "$ref": "#/$defs/uuid" } },
+        "decision": { "enum": ["accepted", "rejected", "blocked"] },
+        "candidateRigRevisionId": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/id" }] },
+        "candidateOpticsRevisionId": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/id" }] },
+        "qualificationAuthorityReceipt": { "$ref": "#/$defs/optionalArtifact" },
+        "receipt": { "$ref": "#/$defs/artifact" }
+      },
+      "if": { "properties": { "decision": { "const": "accepted" } } },
+      "then": {
+        "properties": {
+          "candidateRigRevisionId": { "type": "string" },
+          "candidateOpticsRevisionId": { "type": "string" },
+          "qualificationAuthorityReceipt": { "type": "object" }
+        }
+      },
+      "else": {
+        "properties": {
+          "candidateRigRevisionId": { "type": "null" },
+          "candidateOpticsRevisionId": { "type": "null" }
+        }
+      }
+    },
+    "noAutomaticWriteBack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["beforeFit", "afterReview", "afterDraftAcceptance", "verified"],
+      "properties": {
+        "beforeFit": { "$ref": "#/$defs/artifact" },
+        "afterReview": { "$ref": "#/$defs/artifact" },
+        "afterDraftAcceptance": { "$ref": "#/$defs/optionalArtifact" },
+        "verified": { "type": "boolean" }
+      }
+    },
+    "rejection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fitIdentitySha256", "activeRigRevisionId", "priorRetained", "receipt", "selectionReadback"],
+      "properties": {
+        "fitIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "activeRigRevisionId": { "$ref": "#/$defs/id" },
+        "priorRetained": { "type": "boolean" },
+        "receipt": { "$ref": "#/$defs/artifact" },
+        "selectionReadback": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "rigTransition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fromRigRevisionId", "toRigRevisionId", "scheduleRevisionId", "scheduleProfileSha256", "preview",
+        "stage", "restart", "readback", "firstVerifiedCaptureId", "result"
+      ],
+      "properties": {
+        "fromRigRevisionId": { "$ref": "#/$defs/id" },
+        "toRigRevisionId": { "$ref": "#/$defs/id" },
+        "scheduleRevisionId": { "$ref": "#/$defs/id" },
+        "scheduleProfileSha256": { "$ref": "#/$defs/sha256" },
+        "preview": { "$ref": "#/$defs/artifact" },
+        "stage": { "$ref": "#/$defs/artifact" },
+        "restart": { "$ref": "#/$defs/artifact" },
+        "readback": { "$ref": "#/$defs/artifact" },
+        "firstVerifiedCaptureId": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/uuid" }] },
+        "result": { "enum": ["verified", "failed"] }
+      },
+      "if": { "properties": { "result": { "const": "verified" } } },
+      "then": { "properties": { "firstVerifiedCaptureId": { "$ref": "#/$defs/uuid" } } }
+    },
+    "verifiedTransition": { "type": "object", "properties": { "result": { "const": "verified" } } },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["environment", "workload", "observed", "report"],
+      "properties": {
+        "environment": { "$ref": "#/$defs/artifact" },
+        "workload": { "$ref": "#/$defs/artifact" },
+        "observed": { "$ref": "#/$defs/resourceMetrics" },
+        "report": { "$ref": "#/$defs/artifact" }
+      }
+    }
+  }
+}
