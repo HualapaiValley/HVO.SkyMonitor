@@ -1,0 +1,326 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CameraAgent physical focuser qualification evidence",
+  "description": "Index of an attended non-production qualification run and its artifacts. The example template contains no run data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "issue", "auditedBaseCommit", "evidenceStatus", "softwarePrerequisites", "run"],
+  "properties": {
+    "schemaVersion": { "const": "hvo.cameraagent.physical-focuser-evidence.v1" },
+    "issue": { "const": 1712 },
+    "auditedBaseCommit": { "$ref": "#/$defs/commit" },
+    "evidenceStatus": {
+      "enum": ["example-template", "executed-pass", "executed-fail", "executed-aborted", "executed-incomplete"]
+    },
+    "softwarePrerequisites": { "$ref": "#/$defs/softwarePrerequisites" },
+    "run": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/run" }] }
+  },
+  "if": { "properties": { "evidenceStatus": { "const": "example-template" } } },
+  "then": {
+    "properties": {
+      "softwarePrerequisites": { "patternProperties": { ".": { "properties": { "status": { "const": "pending" } } } } },
+      "run": { "type": "null" }
+    }
+  },
+  "else": {
+    "properties": {
+      "softwarePrerequisites": { "patternProperties": { ".": { "properties": { "status": { "const": "verified" } } } } },
+      "run": { "type": "object" }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-pass" } } },
+      "then": {
+        "properties": {
+          "run": {
+            "properties": {
+              "checks": { "items": { "properties": { "outcome": { "const": "pass" } } } },
+              "focusSessionExports": { "$ref": "#/$defs/passingExportSet" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-fail" } } },
+      "then": {
+        "properties": {
+          "run": {
+            "properties": {
+              "checks": {
+                "items": { "properties": { "outcome": { "enum": ["pass", "fail", "not-run"] } } },
+                "contains": { "properties": { "outcome": { "const": "fail" } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-aborted" } } },
+      "then": {
+        "properties": {
+          "run": { "properties": { "checks": { "contains": { "properties": { "outcome": { "const": "aborted" } } } } } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "const": "executed-incomplete" } } },
+      "then": {
+        "properties": {
+          "run": {
+            "properties": {
+              "checks": {
+                "items": { "properties": { "outcome": { "enum": ["pass", "not-run"] } } },
+                "allOf": [
+                  { "contains": { "properties": { "outcome": { "const": "pass" } } } },
+                  { "contains": { "properties": { "outcome": { "const": "not-run" } } } }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "commit": { "type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$" },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z(?![\\s\\S])"
+    },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])" },
+    "label": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._+ -]{0,127}(?![\\s\\S])" },
+    "steps": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "durationMs": { "type": "number", "exclusiveMinimum": 0, "maximum": 86400000 },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "bytes", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Slash-delimited path relative to the evidence bundle. Use portable ASCII filenames.",
+          "maxLength": 240,
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_-]*/)*[A-Za-z0-9][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9][A-Za-z0-9_-]*)*(?![\\s\\S])"
+        },
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "softwarePrerequisites": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "physicalMotorAdapter", "physicalCameraPreview", "boundedMotionAndStop", "exclusiveRigOwnership",
+        "opticalPositionRecovery", "restartAndPositionGate", "independentEvidenceCapture"
+      ],
+      "properties": {
+        "physicalMotorAdapter": { "$ref": "#/$defs/prerequisite" },
+        "physicalCameraPreview": { "$ref": "#/$defs/prerequisite" },
+        "boundedMotionAndStop": { "$ref": "#/$defs/prerequisite" },
+        "exclusiveRigOwnership": { "$ref": "#/$defs/prerequisite" },
+        "opticalPositionRecovery": { "$ref": "#/$defs/prerequisite" },
+        "restartAndPositionGate": { "$ref": "#/$defs/prerequisite" },
+        "independentEvidenceCapture": { "$ref": "#/$defs/prerequisite" }
+      }
+    },
+    "prerequisite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "evidence"],
+      "properties": {
+        "status": { "enum": ["pending", "verified"] },
+        "evidence": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/artifact" }] }
+      },
+      "if": { "properties": { "status": { "const": "verified" } } },
+      "then": { "properties": { "evidence": { "type": "object" } } },
+      "else": { "properties": { "evidence": { "type": "null" } } }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId", "environment", "operatorId", "authorization", "startedUtc", "endedUtc", "software", "hardware",
+        "travel", "acceptanceLimits", "checks", "focusSessionExports", "disposition"
+      ],
+      "properties": {
+        "runId": { "$ref": "#/$defs/id" },
+        "environment": { "const": "non-production" },
+        "operatorId": { "$ref": "#/$defs/id" },
+        "authorization": { "$ref": "#/$defs/artifact", "description": "Recorded release for the scoped rig and permitted test phases and faults." },
+        "startedUtc": { "$ref": "#/$defs/utc" },
+        "endedUtc": { "$ref": "#/$defs/utc" },
+        "software": { "$ref": "#/$defs/software" },
+        "hardware": { "$ref": "#/$defs/hardware" },
+        "travel": { "$ref": "#/$defs/travel" },
+        "acceptanceLimits": { "$ref": "#/$defs/acceptanceLimits" },
+        "checks": {
+          "type": "array",
+          "minItems": 7,
+          "items": false,
+          "prefixItems": [
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "bench-travel" } } },
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "acquisition-ownership" } } },
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "bench-interruptions" } } },
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "restart-recovery" } } },
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "sky-autofocus" } } },
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "sky-reject-and-restore" } } },
+            { "$ref": "#/$defs/check", "properties": { "id": { "const": "evidence-integrity" } } }
+          ]
+        },
+        "focusSessionExports": {
+          "type": "array",
+          "maxItems": 1000,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/focusSessionExport" }
+        },
+        "disposition": { "$ref": "#/$defs/artifact", "description": "Operator review and decision, including recovery actions and any limits on release." }
+      }
+    },
+    "software": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceCommit", "cameraAgentBuildSha256", "configurationSha256", "cameraModuleType", "motorAdapter", "driverRevision", "transport"],
+      "properties": {
+        "sourceCommit": { "$ref": "#/$defs/commit" },
+        "cameraAgentBuildSha256": { "$ref": "#/$defs/sha256" },
+        "configurationSha256": { "$ref": "#/$defs/sha256" },
+        "cameraModuleType": { "$ref": "#/$defs/label" },
+        "motorAdapter": { "$ref": "#/$defs/label" },
+        "driverRevision": { "$ref": "#/$defs/label" },
+        "transport": { "$ref": "#/$defs/label" }
+      }
+    },
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rigId", "focuserId", "controllerId", "controllerFirmware", "cameraId", "opticsId", "inventory"],
+      "properties": {
+        "rigId": { "$ref": "#/$defs/id" },
+        "focuserId": { "$ref": "#/$defs/id" },
+        "controllerId": { "$ref": "#/$defs/id" },
+        "controllerFirmware": { "$ref": "#/$defs/label" },
+        "cameraId": { "$ref": "#/$defs/id" },
+        "opticsId": { "$ref": "#/$defs/id" },
+        "inventory": { "$ref": "#/$defs/artifact", "description": "Exact equipment revisions, wiring, mounting, loading and reference instruments." }
+      }
+    },
+    "travel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minimumPosition", "maximumPosition", "backlashSteps", "calibration"],
+      "properties": {
+        "minimumPosition": { "$ref": "#/$defs/steps" },
+        "maximumPosition": { "$ref": "#/$defs/steps", "minimum": 1 },
+        "backlashSteps": { "$ref": "#/$defs/steps" },
+        "calibration": { "$ref": "#/$defs/artifact", "description": "Hard stops, safe endpoints, margin, direction, step scale, measured play and uncertainty." }
+      }
+    },
+    "acceptanceLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "minimumStopMarginSteps", "maximumPositionErrorSteps", "maximumOpticalRestoreErrorMicrometers",
+        "maximumSettleMs", "maximumStopMs", "maximumCaptureHoldMs", "minimumSweepsPerCondition",
+        "maximumSelectedPositionSpreadSteps", "maximumReturnHfdSpreadPixels", "maximumReturnHfdPixels", "testEnvelope"
+      ],
+      "properties": {
+        "minimumStopMarginSteps": { "$ref": "#/$defs/steps", "minimum": 1 },
+        "maximumPositionErrorSteps": { "type": "number", "minimum": 0, "maximum": 2147483647 },
+        "maximumOpticalRestoreErrorMicrometers": { "type": "number", "minimum": 0, "maximum": 1000000 },
+        "maximumSettleMs": { "$ref": "#/$defs/durationMs" },
+        "maximumStopMs": { "$ref": "#/$defs/durationMs" },
+        "maximumCaptureHoldMs": { "$ref": "#/$defs/durationMs" },
+        "minimumSweepsPerCondition": { "type": "integer", "minimum": 3, "maximum": 995 },
+        "maximumSelectedPositionSpreadSteps": { "$ref": "#/$defs/steps" },
+        "maximumReturnHfdSpreadPixels": { "type": "number", "minimum": 0, "maximum": 32 },
+        "maximumReturnHfdPixels": { "type": "number", "exclusiveMinimum": 0, "maximum": 32 },
+        "testEnvelope": { "$ref": "#/$defs/artifact", "description": "Approved conditions, exposure and gain, timing budgets, start positions, allowed schedule loss and fault cases." }
+      }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "outcome", "detail", "artifacts"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "outcome": { "enum": ["pass", "fail", "aborted", "not-run"] },
+        "detail": { "type": "string", "maxLength": 1024, "pattern": "\\S" },
+        "artifacts": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "$ref": "#/$defs/artifact" } }
+      },
+      "if": { "properties": { "outcome": { "const": "not-run" } } },
+      "then": { "properties": { "artifacts": { "maxItems": 0 } } },
+      "else": { "properties": { "artifacts": { "minItems": 1 } } }
+    },
+    "focusSessionExport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phase", "conditionId", "recordId", "artifact", "headerSha256", "qualifiesPhysicalFocus", "endReason", "sampleCount", "appliedPosition"],
+      "properties": {
+        "phase": { "enum": ["bench", "sky"] },
+        "conditionId": { "$ref": "#/$defs/id" },
+        "recordId": { "type": "string", "minLength": 49, "maxLength": 49, "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}$" },
+        "artifact": {
+          "$ref": "#/$defs/artifact",
+          "properties": { "path": { "pattern": "\\.json(?![\\s\\S])" }, "bytes": { "maximum": 524288 } }
+        },
+        "headerSha256": { "$ref": "#/$defs/sha256", "description": "The X-Artifact-SHA256 header from the verified export." },
+        "qualifiesPhysicalFocus": { "const": true },
+        "endReason": {
+          "enum": [
+            "autofocus-complete", "autofocus-invalid-sample", "autofocus-unbracketed", "autofocus-verification-failed",
+            "motor-move-failed", "motor-position-unverified", "stopped-by-operator", "owner-not-observing", "safety-timeout",
+            "host-stopping", "camera-withdrawn", "sample-deadline-exceeded", "capture-admission-unavailable", "loop-failed"
+          ]
+        },
+        "sampleCount": { "type": "integer", "minimum": 0, "maximum": 6 },
+        "appliedPosition": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/steps" }] }
+      },
+      "if": { "properties": { "endReason": { "const": "autofocus-complete" } } },
+      "then": { "properties": { "sampleCount": { "const": 6 }, "appliedPosition": { "type": "integer" } } },
+      "else": { "properties": { "appliedPosition": { "type": "null" } } },
+      "allOf": [
+        {
+          "if": { "properties": { "endReason": { "const": "autofocus-invalid-sample" } } },
+          "then": { "properties": { "sampleCount": { "minimum": 1, "maximum": 5 } } }
+        },
+        {
+          "if": { "properties": { "endReason": { "const": "autofocus-unbracketed" } } },
+          "then": { "properties": { "sampleCount": { "const": 5 } } }
+        },
+        {
+          "if": { "properties": { "endReason": { "const": "autofocus-verification-failed" } } },
+          "then": { "properties": { "sampleCount": { "const": 6 } } }
+        }
+      ]
+    },
+    "passingExportSet": {
+      "description": "Minimum saved sweep evidence for a passing run. Verify distinct records and per-condition counts against the bundle.",
+      "allOf": [
+        {
+          "contains": { "properties": { "phase": { "const": "bench" }, "endReason": { "const": "stopped-by-operator" }, "sampleCount": { "const": 0 } } }
+        },
+        {
+          "contains": { "properties": { "phase": { "const": "sky" }, "endReason": { "const": "autofocus-complete" } } },
+          "minContains": 3
+        },
+        {
+          "contains": { "properties": { "phase": { "const": "sky" }, "endReason": { "const": "autofocus-invalid-sample" } } }
+        },
+        {
+          "contains": { "properties": { "phase": { "const": "sky" }, "endReason": { "const": "autofocus-unbracketed" } } }
+        },
+        {
+          "contains": { "properties": { "phase": { "const": "sky" }, "endReason": { "const": "autofocus-verification-failed" } } }
+        },
+        {
+          "contains": { "properties": { "phase": { "const": "sky" }, "endReason": { "const": "stopped-by-operator" }, "sampleCount": { "minimum": 1 } } }
+        }
+      ]
+    }
+  }
+}

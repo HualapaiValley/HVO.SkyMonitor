@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "hvo.cameraagent.physical-focuser-evidence.v1",
+  "issue": 1712,
+  "auditedBaseCommit": "e68d2c21900eea9e437b43816e607a63467b0e00",
+  "evidenceStatus": "example-template",
+  "softwarePrerequisites": {
+    "physicalMotorAdapter": { "status": "pending", "evidence": null },
+    "physicalCameraPreview": { "status": "pending", "evidence": null },
+    "boundedMotionAndStop": { "status": "pending", "evidence": null },
+    "exclusiveRigOwnership": { "status": "pending", "evidence": null },
+    "opticalPositionRecovery": { "status": "pending", "evidence": null },
+    "restartAndPositionGate": { "status": "pending", "evidence": null },
+    "independentEvidenceCapture": { "status": "pending", "evidence": null }
+  },
+  "run": null
+}
