@@ -1,0 +1,530 @@
+{
+  "schemaVersion": 1,
+  "issueNumber": 1016,
+  "executionMode": "synthetic-example",
+  "isSyntheticExample": true,
+  "disclaimer": "Synthetic schema validation fixture only — NOT a live Silo canary acceptance run. File references and digests are illustrative.",
+  "build": {
+    "commitSha": "6af1c993697dc7d3fa363a5bbbb6c6690d8071aa",
+    "releaseVersion": "0.10.0-beta.1",
+    "imageSha256": "5294a9f904b19b02c34de22f1a4f804c8938bb509aa20fa409176309b500b6c1",
+    "canaryInstallId": "example-install",
+    "freshSiloInstallVerified": false,
+    "ac1To6SliceIncluded": false,
+    "before": {
+      "commitSha": "ee4f7e26b0242d345040a235dadf19aa5cf166b3",
+      "releaseVersion": "0.10.0-beta.1",
+      "imageSha256": "f363bf358d876220b9085f78ab1e6617acecc07c9bac0f41c83894aefc5c5a11",
+      "compatibilityReceipt": {
+        "file": "review/before-compatibility.json",
+        "sha256": "a20aa0f2091a434a449bc5793eae8f8203f7ca77d5da012f3de2d67da3742821"
+      }
+    }
+  },
+  "frozenSnapshot": {
+    "observingDate": "2030-01-15",
+    "timeZoneId": "America/Phoenix",
+    "timeZoneFallback": false,
+    "dayInterpretation": "sunrise-window",
+    "calendarVersion": "hvo-sunrise-reporting-period-v1",
+    "sourcePeriodIdentitySha256": "cc90bd70930f9aad3fb3b7f90824a902acdf91bd8db051d81f9c5c91c4ff4374",
+    "windowStartUtc": "2030-01-15T14:36:10.125Z",
+    "windowEndUtc": "2030-01-16T14:35:43.625Z",
+    "frozenAtUtc": "2030-01-16T18:30:00Z",
+    "representativeCaptureId": "11111111-1111-4111-8111-111111111111",
+    "representativeArtifactId": "22222222-2222-4222-8222-222222222222",
+    "representativePreviewSha256": "5dec062e612f7f306907d6885be085c13928334f475054c27f466c6b68900dc5",
+    "scheduleRevisionId": "profile-00000003-0123456789ab",
+    "productArtifactIds": [
+      "33333333-3333-4333-8333-333333333333"
+    ],
+    "candidateIds": [],
+    "automationRunIds": [
+      "example-star-trail|0123456789abcdef|p1"
+    ],
+    "candidatesAbsent": {
+      "disposition": "empty",
+      "reason": "The synthetic inventory has an empty candidate range.",
+      "evidence": {
+        "file": "snapshots/primary.json",
+        "sha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024"
+      }
+    },
+    "receipt": {
+      "file": "snapshots/primary.json",
+      "sha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024"
+    },
+    "prototypeReference": {
+      "commitSha": "b9da049ed4e1d06f9c73c5652d4ff73e392f067e",
+      "sourcePath": "docs/prototypes/pipeline-operations/day.html",
+      "illustratedDate": "2026-08-31",
+      "genericEmptyDate": "2026-09-02",
+      "mapping": {
+        "capture=84220": {
+          "productionIds": [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222"
+          ],
+          "notes": "Synthetic capture and published preview identities."
+        },
+        "aug31-star-trail": {
+          "productionIds": [
+            "33333333-3333-4333-8333-333333333333"
+          ],
+          "notes": "Synthetic still under the selected source period."
+        },
+        "aug31-keogram": {
+          "productionIds": [],
+          "notes": "No keogram in the synthetic inventory."
+        },
+        "aug31-timelapse": {
+          "productionIds": [],
+          "notes": "No daily video in the synthetic inventory."
+        },
+        "aug31-summary": {
+          "productionIds": [],
+          "notes": "No daily summary in the synthetic inventory."
+        },
+        "august-fireball / E-1042": {
+          "productionIds": [],
+          "notes": "No candidates in the synthetic inventory."
+        },
+        "Hourly Sky Motion Timelapse": {
+          "productionIds": [],
+          "notes": "No hourly video run in the synthetic inventory."
+        },
+        "Nightly Star Trail": {
+          "productionIds": [
+            "example-star-trail|0123456789abcdef|p1"
+          ],
+          "notes": "Synthetic versioned run key."
+        },
+        "Nightly Keogram": {
+          "productionIds": [],
+          "notes": "No keogram run in the synthetic inventory."
+        },
+        "Observing Day Summary": {
+          "productionIds": [],
+          "notes": "No summary run in the synthetic inventory."
+        },
+        "generic-empty": {
+          "productionIds": [],
+          "notes": "Synthetic no-session date 2030-01-13."
+        }
+      }
+    }
+  },
+  "captureEnvironment": {
+    "chromiumVersion": "example Chromium version",
+    "osAndFonts": "Example Linux and font profile",
+    "locale": "en-US",
+    "devicePixelRatio": 1,
+    "zoomPercent": 100,
+    "appearance": "dark"
+  },
+  "captures": {
+    "desktop": {
+      "width": 1440,
+      "height": 900,
+      "referenceIllustrated": {
+        "role": "reference",
+        "state": "illustrated",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "viewport": {
+          "file": "screenshots/1440x900/reference-illustrated-viewport.png",
+          "sha256": "ef73c495e9d8b117fd60d99896df581bd54ce28fd5a9d1ba6a84b49c5a7b8304"
+        },
+        "fullPage": {
+          "file": "screenshots/1440x900/reference-illustrated-full.png",
+          "sha256": "b33e9e0658ee40691e386a6709263cb95a664b3ce77a91b5e16659052ca408a3"
+        }
+      },
+      "referenceEmpty": {
+        "role": "reference",
+        "state": "generic-empty",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "viewport": {
+          "file": "screenshots/1440x900/reference-empty-viewport.png",
+          "sha256": "6e2b17363cb3666fad02075948e464e8f5f09ff355beaf7a6898af4a839872b2"
+        },
+        "fullPage": {
+          "file": "screenshots/1440x900/reference-empty-full.png",
+          "sha256": "747f0b7c437eb5ff3e58585a07890ef85c518a3cdfa237602acfaf87c4ac74a5"
+        }
+      },
+      "productionBefore": {
+        "role": "production-before",
+        "state": "normal-night",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "route": "/archive/day/2030-01-15?calendar=hvo-sunrise-reporting-period-v1",
+        "snapshotSha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024",
+        "viewport": {
+          "file": "screenshots/1440x900/before-viewport.png",
+          "sha256": "e9345e29e8763f47160234266a38a54e1343982c509c7c42ff563f3129d93837"
+        },
+        "fullPage": {
+          "file": "screenshots/1440x900/before-full.png",
+          "sha256": "3b78d87c0932282ff9a98b39f784c7ba51816e4607a5b64902b288b9fbfdebf5"
+        }
+      },
+      "productionAfter": {
+        "role": "production-after",
+        "state": "normal-night",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "route": "/archive/day/2030-01-15?calendar=hvo-sunrise-reporting-period-v1",
+        "snapshotSha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024",
+        "viewport": {
+          "file": "screenshots/1440x900/after-viewport.png",
+          "sha256": "94c1ad40137c52737e3d27939b7c7aa9e19384270c02b788f3b5cee8740615fd"
+        },
+        "fullPage": {
+          "file": "screenshots/1440x900/after-full.png",
+          "sha256": "707518080fae16eb8cb54336daf97125fbf6812ece4872cc0f8475562f36ef45"
+        }
+      }
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "referenceIllustrated": {
+        "role": "reference",
+        "state": "illustrated",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "viewport": {
+          "file": "screenshots/390x844/reference-illustrated-viewport.png",
+          "sha256": "ccd3fc26c08e042511082bc5954cba20fb7c15c777a782f06fce39cf8cc24480"
+        },
+        "fullPage": {
+          "file": "screenshots/390x844/reference-illustrated-full.png",
+          "sha256": "e26661f3abd634ba8f32c9a93f87079bb426e64376386a376bd4633a6b157b0c"
+        }
+      },
+      "referenceEmpty": {
+        "role": "reference",
+        "state": "generic-empty",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "viewport": {
+          "file": "screenshots/390x844/reference-empty-viewport.png",
+          "sha256": "0ffe05def621bd268a0ebcb53dde2904a5476164cc2b54c7a2f9a14e0745663c"
+        },
+        "fullPage": {
+          "file": "screenshots/390x844/reference-empty-full.png",
+          "sha256": "41257b9cdec2e459ff36fb612e61764a1cd8e1d59ee088387452416d92fe78cd"
+        }
+      },
+      "productionBefore": {
+        "role": "production-before",
+        "state": "normal-night",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "route": "/archive/day/2030-01-15?calendar=hvo-sunrise-reporting-period-v1",
+        "snapshotSha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024",
+        "viewport": {
+          "file": "screenshots/390x844/before-viewport.png",
+          "sha256": "417750a91904747fe88d8f95eb716b942bae9da47d0594cd073c909e2c1e6e00"
+        },
+        "fullPage": {
+          "file": "screenshots/390x844/before-full.png",
+          "sha256": "1bcf9c6a71a8c7741bd31c8b8633cd0411641859a2a8d7d679d121fc32aab932"
+        }
+      },
+      "productionAfter": {
+        "role": "production-after",
+        "state": "normal-night",
+        "capturedAtUtc": "2030-01-16T18:35:00Z",
+        "route": "/archive/day/2030-01-15?calendar=hvo-sunrise-reporting-period-v1",
+        "snapshotSha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024",
+        "viewport": {
+          "file": "screenshots/390x844/after-viewport.png",
+          "sha256": "45a7d6825b3a6acbc6e3e65d09ee6437ceceb907d9c1413ad17157928c80af76"
+        },
+        "fullPage": {
+          "file": "screenshots/390x844/after-full.png",
+          "sha256": "2463aafde15f4b3b766b286baf45c8cf7aedbfb3634e4cc28191d63d1a38f37d"
+        }
+      }
+    }
+  },
+  "geometryChecks": {
+    "desktop": {
+      "status": "pass",
+      "heroFactsRatio": {
+        "referenceWidth": 2.14,
+        "afterWidth": 2.1,
+        "widthDelta": 0.04,
+        "referenceHeight": 1.0,
+        "afterHeight": 1.0,
+        "heightDelta": 0
+      },
+      "headingMaxDeltaPx": 2,
+      "timelineAlignment": {
+        "axisMaxDeltaPx": 1,
+        "bandMaxDeltaPx": 1,
+        "inaccurateIntervalCount": 0
+      },
+      "cardSpacing": {
+        "primarySlotCount": 3,
+        "maxDeltaPx": 2
+      },
+      "minInteractiveTargetPx": {
+        "width": 44,
+        "height": 44
+      },
+      "horizontalOverflowPx": 0,
+      "measurements": {
+        "file": "comparisons/1440x900/geometry.json",
+        "sha256": "30a0ff526b19815da3dabca72ce0258beab362b97c516d0dcd5be66313be5bed"
+      },
+      "comparisons": {
+        "referenceVsAfter": {
+          "sideBySide": {
+            "file": "comparisons/1440x900/reference-vs-after-side-by-side.png",
+            "sha256": "fd70ddd60a134be1fbedf2c13a77866047edc52397142fb8a271f0b1f51a9877"
+          },
+          "overlay": {
+            "file": "comparisons/1440x900/reference-vs-after-overlay.png",
+            "sha256": "c18f579d75163da491087424f63d0e63fea17e8bbbd99b9d58afd1887aa7b61a"
+          },
+          "pixelDiff": {
+            "file": "comparisons/1440x900/reference-vs-after-pixel-diff.png",
+            "sha256": "9e60037a0941b409735a9e6f6f6aff6664c6a3b732fcaf5efafefca11f4039af"
+          }
+        },
+        "beforeVsAfter": {
+          "sideBySide": {
+            "file": "comparisons/1440x900/before-vs-after-side-by-side.png",
+            "sha256": "af18d4736b2f6293d8c362adeac6a563e4fe1a789658b3c19c375b9eb44c655c"
+          },
+          "overlay": {
+            "file": "comparisons/1440x900/before-vs-after-overlay.png",
+            "sha256": "019de9eaa3cb8dee97b4c5955b96fb03f8026bd9620f883f918a93521bb6dd12"
+          },
+          "pixelDiff": {
+            "file": "comparisons/1440x900/before-vs-after-pixel-diff.png",
+            "sha256": "91723ddaab9eb4d72b9bb922b9ce3791c2279a88b0614c5cbfa641470d0d317b"
+          }
+        }
+      }
+    },
+    "mobile": {
+      "status": "fail",
+      "heroFactsRatio": {
+        "referenceWidth": 1.0,
+        "afterWidth": 1.0,
+        "widthDelta": 0,
+        "referenceHeight": 1.04,
+        "afterHeight": 1.1,
+        "heightDelta": 0.06
+      },
+      "headingMaxDeltaPx": 2,
+      "timelineAlignment": {
+        "axisMaxDeltaPx": 1,
+        "bandMaxDeltaPx": 1,
+        "inaccurateIntervalCount": 0
+      },
+      "cardSpacing": {
+        "primarySlotCount": 3,
+        "maxDeltaPx": 2
+      },
+      "minInteractiveTargetPx": {
+        "width": 42,
+        "height": 44
+      },
+      "horizontalOverflowPx": 0,
+      "measurements": {
+        "file": "comparisons/390x844/geometry.json",
+        "sha256": "c7925c7b4508116474877d0e0c0cd7ed8d11d213eb32f1dcbd6d5b651a865dcc"
+      },
+      "comparisons": {
+        "referenceVsAfter": {
+          "sideBySide": {
+            "file": "comparisons/390x844/reference-vs-after-side-by-side.png",
+            "sha256": "c8d2d76d09208a5dfb1b5e59ca5e9982de5eda204448ad0e1242d5a13b094105"
+          },
+          "overlay": {
+            "file": "comparisons/390x844/reference-vs-after-overlay.png",
+            "sha256": "58fa406a1cea3558d69025201e89f9707961ca5775ebf4391452c3b2d862e311"
+          },
+          "pixelDiff": {
+            "file": "comparisons/390x844/reference-vs-after-pixel-diff.png",
+            "sha256": "fc075d3fbda5006adacf4e9c87af4c248358b9df74c98741c691b5caa75ba0cd"
+          }
+        },
+        "beforeVsAfter": {
+          "sideBySide": {
+            "file": "comparisons/390x844/before-vs-after-side-by-side.png",
+            "sha256": "d9155b8308cfeb2eccf929e9e318c98b6b4724587d1b0450223ff2252db8464a"
+          },
+          "overlay": {
+            "file": "comparisons/390x844/before-vs-after-overlay.png",
+            "sha256": "79e81ed71320218d3caf661acc9179de7e29a3b68474fbcc92527bf3fb89626c"
+          },
+          "pixelDiff": {
+            "file": "comparisons/390x844/before-vs-after-pixel-diff.png",
+            "sha256": "1a53a02607feeacf48ccf413d3bd932d8c52b43de3e64d3495d966c2facfcb38"
+          }
+        }
+      }
+    },
+    "breakpoints850_650_430": {
+      "px850": {
+        "widths": [
+          851,
+          850,
+          849
+        ],
+        "status": "pass"
+      },
+      "px650": {
+        "widths": [
+          651,
+          650,
+          649
+        ],
+        "status": "pass"
+      },
+      "px430": {
+        "widths": [
+          431,
+          430,
+          429
+        ],
+        "status": "pass"
+      },
+      "measurements": {
+        "file": "comparisons/breakpoints.json",
+        "sha256": "37d31f88ff66ea4aeff41e0f2cac4a2362925f1503afc1a8d77729db54e252f1"
+      }
+    },
+    "mobileStackOrderVerified": true
+  },
+  "stateMatrix": {
+    "normalNight": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "inProgress": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "partialNight": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "sparseOrEmpty": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "noPreview": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "brokenPreview": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "unassessedQuality": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "catalogUnavailable": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "noProducts": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "noEvents": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "noAutomations": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "invalidDate": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "availableProducts": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "availableEvents": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    }
+  },
+  "interactionChecks": {
+    "previousNext": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "calendarReturn": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "viewCaptures": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "captureDetail": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "viewEvents": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "eventDetail": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "viewAllProducts": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "artifactDetail": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "automations": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "errorRetryRecovery": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    },
+    "keyboardFocus": {
+      "status": "not-run",
+      "observations": "Synthetic example. No canary observations."
+    }
+  },
+  "realDataDifferences": [
+    {
+      "surface": "Event panel",
+      "referenceOrBefore": "Illustrated fireball classification and review.",
+      "productionAfter": "The synthetic example inventory has no event records.",
+      "sourceEvidence": {
+        "file": "snapshots/primary.json",
+        "sha256": "26b89679731dbff43383f1445b1a13776ae760433974c806851e7506ca6c8024"
+      }
+    }
+  ],
+  "additionalArtifacts": [
+    {
+      "file": "interactions/example-trace.zip",
+      "sha256": "19df57ae8909024331ac77fb8b5fcfa7c0025abaa7abb9fcdcd20adb368bece4"
+    }
+  ],
+  "verdict": {
+    "status": "pending",
+    "mandatoryGates": {
+      "ac7": "not-run",
+      "ac8": "not-run",
+      "ac9": "not-run"
+    },
+    "notes": "Schema validation example. The 42 px mobile target illustrates a failed measurement."
+  }
+}

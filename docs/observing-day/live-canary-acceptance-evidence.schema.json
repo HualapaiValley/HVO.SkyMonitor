@@ -1,0 +1,750 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Issue #1016 Observing Day live canary acceptance evidence",
+  "description": "Index of redacted evidence for AC7–AC9. The protocol defines the file, identity and source checks that require review outside JSON Schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "issueNumber", "executionMode", "isSyntheticExample", "build",
+    "frozenSnapshot", "captureEnvironment", "captures", "geometryChecks", "stateMatrix",
+    "interactionChecks", "realDataDifferences", "additionalArtifacts", "verdict"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "issueNumber": { "const": 1016 },
+    "executionMode": { "enum": ["live-canary", "synthetic-example"] },
+    "isSyntheticExample": { "type": "boolean" },
+    "disclaimer": { "$ref": "#/$defs/text" },
+    "build": { "$ref": "#/$defs/build" },
+    "frozenSnapshot": { "$ref": "#/$defs/frozenSnapshot" },
+    "captureEnvironment": { "$ref": "#/$defs/captureEnvironment" },
+    "captures": { "$ref": "#/$defs/captures" },
+    "geometryChecks": { "$ref": "#/$defs/geometryChecks" },
+    "stateMatrix": { "$ref": "#/$defs/stateMatrix" },
+    "interactionChecks": { "$ref": "#/$defs/interactionChecks" },
+    "realDataDifferences": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/dataDifference" }
+    },
+    "additionalArtifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/artifact" }
+    },
+    "verdict": { "$ref": "#/$defs/verdict" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "executionMode": { "const": "live-canary" } } },
+      "then": {
+        "properties": {
+          "isSyntheticExample": { "const": false },
+          "disclaimer": false,
+          "build": {
+            "required": ["ac1To6MergeSha", "canaryQualification"],
+            "properties": {
+              "freshSiloInstallVerified": { "const": true },
+              "ac1To6SliceIncluded": { "const": true }
+            }
+          }
+        }
+      },
+      "else": {
+        "required": ["disclaimer"],
+        "properties": { "isSyntheticExample": { "const": true } }
+      }
+    },
+    {
+      "if": { "properties": { "verdict": { "properties": { "mandatoryGates": { "properties": { "ac7": { "const": "pass" } } } } } } },
+      "then": { "$ref": "#/$defs/ac7Evidence" }
+    },
+    {
+      "if": { "properties": { "verdict": { "properties": { "mandatoryGates": { "properties": { "ac8": { "const": "pass" } } } } } } },
+      "then": { "$ref": "#/$defs/ac8Evidence" }
+    },
+    {
+      "if": { "properties": { "verdict": { "properties": { "status": { "const": "accepted" } } } } },
+      "then": {
+        "properties": {
+          "executionMode": { "const": "live-canary" },
+          "verdict": {
+            "required": ["reviewerSignOff"],
+            "properties": {
+              "mandatoryGates": {
+                "properties": {
+                  "ac7": { "const": "pass" },
+                  "ac8": { "const": "pass" },
+                  "ac9": { "const": "pass" }
+                }
+              },
+              "reviewerSignOff": {
+                "required": ["attachmentReference", "attachmentReceipt"],
+                "properties": { "decision": { "const": "approved" } }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "verdict": { "properties": { "mandatoryGates": { "properties": { "ac9": { "not": { "const": "pass" } } } } } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "opaqueId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$" },
+    "gitSha": { "type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$" },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "date": { "type": "string", "format": "date", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$" },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "guid": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "not": { "const": "00000000-0000-0000-0000-000000000000" }
+    },
+    "guidList": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/guid" } },
+    "releaseVersion": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "route": {
+      "type": "string",
+      "pattern": "^/(archive|gallery|transients|operations)([/?#][A-Za-z0-9_./%?=&+:#~,-]*)?$"
+    },
+    "dayRoute": {
+      "$ref": "#/$defs/route",
+      "pattern": "^/archive/day/[0-9]{4}-[0-9]{2}-[0-9]{2}(\\?|$)"
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "sha256"],
+      "properties": {
+        "file": { "type": "string", "pattern": "^([a-z0-9][a-z0-9_-]*/)*[a-z0-9][a-z0-9_.-]*\\.(png|json|zip|txt)$" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "png": { "$ref": "#/$defs/artifact", "properties": { "file": { "pattern": "\\.png$" } } },
+    "jsonArtifact": { "$ref": "#/$defs/artifact", "properties": { "file": { "pattern": "\\.json$" } } },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commitSha", "releaseVersion", "imageSha256", "canaryInstallId", "freshSiloInstallVerified", "ac1To6SliceIncluded"],
+      "properties": {
+        "commitSha": { "$ref": "#/$defs/gitSha" },
+        "releaseVersion": { "$ref": "#/$defs/releaseVersion" },
+        "imageSha256": { "$ref": "#/$defs/sha256" },
+        "canaryInstallId": { "$ref": "#/$defs/opaqueId" },
+        "freshSiloInstallVerified": { "type": "boolean" },
+        "ac1To6SliceIncluded": { "type": "boolean" },
+        "ac1To6MergeSha": { "$ref": "#/$defs/gitSha" },
+        "canaryQualification": { "$ref": "#/$defs/jsonArtifact" },
+        "before": { "$ref": "#/$defs/beforeBuild" }
+      }
+    },
+    "beforeBuild": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commitSha", "releaseVersion", "imageSha256", "compatibilityReceipt"],
+      "properties": {
+        "commitSha": { "$ref": "#/$defs/gitSha" },
+        "releaseVersion": { "$ref": "#/$defs/releaseVersion" },
+        "imageSha256": { "$ref": "#/$defs/sha256" },
+        "compatibilityReceipt": { "$ref": "#/$defs/jsonArtifact" }
+      }
+    },
+    "frozenSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "observingDate", "timeZoneId", "timeZoneFallback", "dayInterpretation", "calendarVersion",
+        "windowStartUtc", "windowEndUtc", "frozenAtUtc", "representativeCaptureId", "representativeArtifactId",
+        "representativePreviewSha256", "scheduleRevisionId", "productArtifactIds", "candidateIds",
+        "automationRunIds", "receipt", "prototypeReference"
+      ],
+      "properties": {
+        "observingDate": { "$ref": "#/$defs/date" },
+        "timeZoneId": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+.-]+)*$" },
+        "timeZoneFallback": { "type": "boolean" },
+        "dayInterpretation": { "enum": ["sunrise-window", "legacy-noon"] },
+        "calendarVersion": { "enum": ["hvo-sunrise-reporting-period-v1", "hvo-noon-observing-day-v1"] },
+        "sourcePeriodIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "windowStartUtc": { "$ref": "#/$defs/utc" },
+        "windowEndUtc": { "$ref": "#/$defs/utc" },
+        "frozenAtUtc": { "$ref": "#/$defs/utc" },
+        "representativeCaptureId": { "$ref": "#/$defs/guid" },
+        "representativeArtifactId": { "$ref": "#/$defs/guid" },
+        "representativePreviewSha256": { "$ref": "#/$defs/sha256" },
+        "scheduleRevisionId": { "$ref": "#/$defs/opaqueId" },
+        "productArtifactIds": { "$ref": "#/$defs/guidList" },
+        "candidateIds": { "$ref": "#/$defs/guidList" },
+        "automationRunIds": {
+          "description": "Exact durable LocalAutomationRun.RunKey values for the frozen in-range history.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/text" }
+        },
+        "productsAbsent": { "$ref": "#/$defs/absentInventory" },
+        "candidatesAbsent": { "$ref": "#/$defs/absentInventory" },
+        "automationRunsAbsent": { "$ref": "#/$defs/absentInventory" },
+        "receipt": { "$ref": "#/$defs/jsonArtifact" },
+        "prototypeReference": { "$ref": "#/$defs/prototypeReference" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "productArtifactIds": { "maxItems": 0 } } },
+          "then": { "required": ["productsAbsent"] },
+          "else": { "properties": { "productsAbsent": false } }
+        },
+        {
+          "if": { "properties": { "candidateIds": { "maxItems": 0 } } },
+          "then": { "required": ["candidatesAbsent"] },
+          "else": { "properties": { "candidatesAbsent": false } }
+        },
+        {
+          "if": { "properties": { "automationRunIds": { "maxItems": 0 } } },
+          "then": { "required": ["automationRunsAbsent"] },
+          "else": { "properties": { "automationRunsAbsent": false } }
+        }
+      ],
+      "if": { "properties": { "dayInterpretation": { "const": "sunrise-window" } } },
+      "then": {
+        "required": ["sourcePeriodIdentitySha256"],
+        "properties": {
+          "calendarVersion": { "const": "hvo-sunrise-reporting-period-v1" },
+          "timeZoneFallback": { "const": false }
+        }
+      },
+      "else": {
+        "properties": {
+          "calendarVersion": { "const": "hvo-noon-observing-day-v1" },
+          "sourcePeriodIdentitySha256": false
+        }
+      }
+    },
+    "absentInventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disposition", "reason", "evidence"],
+      "properties": {
+        "disposition": { "enum": ["empty", "unavailable"] },
+        "reason": { "$ref": "#/$defs/text" },
+        "evidence": { "$ref": "#/$defs/jsonArtifact" }
+      }
+    },
+    "prototypeReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commitSha", "sourcePath", "illustratedDate", "genericEmptyDate", "mapping"],
+      "properties": {
+        "commitSha": { "const": "b9da049ed4e1d06f9c73c5652d4ff73e392f067e" },
+        "sourcePath": { "const": "docs/prototypes/pipeline-operations/day.html" },
+        "illustratedDate": { "const": "2026-08-31" },
+        "genericEmptyDate": { "const": "2026-09-02" },
+        "mapping": { "$ref": "#/$defs/prototypeMapping" }
+      }
+    },
+    "prototypeMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capture=84220", "aug31-star-trail", "aug31-keogram", "aug31-timelapse", "aug31-summary",
+        "august-fireball / E-1042", "Hourly Sky Motion Timelapse", "Nightly Star Trail",
+        "Nightly Keogram", "Observing Day Summary", "generic-empty"
+      ],
+      "properties": {
+        "capture=84220": {
+          "$ref": "#/$defs/mappingRow",
+          "properties": { "productionIds": { "$ref": "#/$defs/guidList", "minItems": 2, "maxItems": 2 } }
+        },
+        "aug31-star-trail": { "$ref": "#/$defs/mappingRow" },
+        "aug31-keogram": { "$ref": "#/$defs/mappingRow" },
+        "aug31-timelapse": { "$ref": "#/$defs/mappingRow" },
+        "aug31-summary": { "$ref": "#/$defs/mappingRow" },
+        "august-fireball / E-1042": { "$ref": "#/$defs/mappingRow" },
+        "Hourly Sky Motion Timelapse": { "$ref": "#/$defs/mappingRow" },
+        "Nightly Star Trail": { "$ref": "#/$defs/mappingRow" },
+        "Nightly Keogram": { "$ref": "#/$defs/mappingRow" },
+        "Observing Day Summary": { "$ref": "#/$defs/mappingRow" },
+        "generic-empty": { "$ref": "#/$defs/mappingRow" }
+      }
+    },
+    "mappingRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["productionIds", "notes"],
+      "properties": {
+        "productionIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/text" } },
+        "notes": { "$ref": "#/$defs/text" }
+      }
+    },
+    "captureEnvironment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chromiumVersion", "osAndFonts", "locale", "devicePixelRatio", "zoomPercent", "appearance"],
+      "properties": {
+        "chromiumVersion": { "$ref": "#/$defs/text" },
+        "osAndFonts": { "$ref": "#/$defs/text" },
+        "locale": { "$ref": "#/$defs/text" },
+        "devicePixelRatio": { "const": 1 },
+        "zoomPercent": { "const": 100 },
+        "appearance": { "const": "dark" }
+      }
+    },
+    "captures": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "desktop": {
+          "$ref": "#/$defs/viewportCaptures",
+          "properties": { "width": { "const": 1440 }, "height": { "const": 900 } }
+        },
+        "mobile": {
+          "$ref": "#/$defs/viewportCaptures",
+          "properties": { "width": { "const": 390 }, "height": { "const": 844 } }
+        }
+      }
+    },
+    "viewportCaptures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "referenceIllustrated": { "$ref": "#/$defs/screenshotPair", "properties": { "role": { "const": "reference" }, "state": { "const": "illustrated" } } },
+        "referenceEmpty": { "$ref": "#/$defs/screenshotPair", "properties": { "role": { "const": "reference" }, "state": { "const": "generic-empty" } } },
+        "productionBefore": { "$ref": "#/$defs/screenshotPair", "properties": { "role": { "const": "production-before" }, "state": { "const": "normal-night" } } },
+        "productionAfter": { "$ref": "#/$defs/screenshotPair", "properties": { "role": { "const": "production-after" }, "state": { "const": "normal-night" } } }
+      }
+    },
+    "screenshotPair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "state", "capturedAtUtc", "viewport", "fullPage"],
+      "properties": {
+        "role": { "enum": ["reference", "production-before", "production-after"] },
+        "state": { "enum": ["illustrated", "generic-empty", "normal-night"] },
+        "capturedAtUtc": { "$ref": "#/$defs/utc" },
+        "route": { "$ref": "#/$defs/dayRoute" },
+        "snapshotSha256": { "$ref": "#/$defs/sha256" },
+        "viewport": { "$ref": "#/$defs/png" },
+        "fullPage": { "$ref": "#/$defs/png" }
+      },
+      "if": { "properties": { "role": { "const": "reference" } } },
+      "then": { "properties": { "route": false, "snapshotSha256": false } },
+      "else": { "required": ["route", "snapshotSha256"] }
+    },
+    "geometryChecks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "desktop": { "$ref": "#/$defs/viewportGeometry" },
+        "mobile": {
+          "$ref": "#/$defs/viewportGeometry",
+          "if": { "$ref": "#/$defs/passed" },
+          "then": { "properties": { "horizontalOverflowPx": { "const": 0 } } }
+        },
+        "breakpoints850_650_430": { "$ref": "#/$defs/breakpoints" },
+        "mobileStackOrderVerified": { "type": "boolean" }
+      }
+    },
+    "distance": { "type": "number", "minimum": 0 },
+    "count": { "type": "integer", "minimum": 0 },
+    "viewportGeometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status", "heroFactsRatio", "headingMaxDeltaPx", "timelineAlignment", "cardSpacing",
+        "minInteractiveTargetPx", "horizontalOverflowPx", "measurements", "comparisons"
+      ],
+      "properties": {
+        "status": { "enum": ["pass", "fail"] },
+        "heroFactsRatio": { "$ref": "#/$defs/heroFactsRatio" },
+        "headingMaxDeltaPx": { "$ref": "#/$defs/distance" },
+        "timelineAlignment": { "$ref": "#/$defs/timelineAlignment" },
+        "cardSpacing": { "$ref": "#/$defs/cardSpacing" },
+        "minInteractiveTargetPx": { "$ref": "#/$defs/targetSize" },
+        "horizontalOverflowPx": { "$ref": "#/$defs/distance" },
+        "measurements": { "$ref": "#/$defs/jsonArtifact" },
+        "comparisons": { "$ref": "#/$defs/comparisons" }
+      },
+      "if": { "$ref": "#/$defs/passed" },
+      "then": {
+        "properties": {
+          "heroFactsRatio": { "properties": { "widthDelta": { "maximum": 0.10 }, "heightDelta": { "maximum": 0.20 } } },
+          "headingMaxDeltaPx": { "maximum": 8 },
+          "timelineAlignment": {
+            "properties": { "axisMaxDeltaPx": { "maximum": 2 }, "bandMaxDeltaPx": { "maximum": 2 }, "inaccurateIntervalCount": { "const": 0 } }
+          },
+          "cardSpacing": { "properties": { "primarySlotCount": { "const": 3 }, "maxDeltaPx": { "maximum": 4 } } },
+          "minInteractiveTargetPx": { "properties": { "width": { "minimum": 44 }, "height": { "minimum": 44 } } }
+        }
+      }
+    },
+    "heroFactsRatio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["referenceWidth", "afterWidth", "widthDelta", "referenceHeight", "afterHeight", "heightDelta"],
+      "properties": {
+        "referenceWidth": { "type": "number", "exclusiveMinimum": 0 },
+        "afterWidth": { "type": "number", "exclusiveMinimum": 0 },
+        "widthDelta": { "$ref": "#/$defs/distance" },
+        "referenceHeight": { "type": "number", "exclusiveMinimum": 0 },
+        "afterHeight": { "type": "number", "exclusiveMinimum": 0 },
+        "heightDelta": { "$ref": "#/$defs/distance" }
+      }
+    },
+    "timelineAlignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["axisMaxDeltaPx", "bandMaxDeltaPx", "inaccurateIntervalCount"],
+      "properties": {
+        "axisMaxDeltaPx": { "$ref": "#/$defs/distance" },
+        "bandMaxDeltaPx": { "$ref": "#/$defs/distance" },
+        "inaccurateIntervalCount": { "$ref": "#/$defs/count" }
+      }
+    },
+    "cardSpacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["primarySlotCount", "maxDeltaPx"],
+      "properties": {
+        "primarySlotCount": { "$ref": "#/$defs/count" },
+        "maxDeltaPx": { "$ref": "#/$defs/distance" }
+      }
+    },
+    "targetSize": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": { "width": { "$ref": "#/$defs/distance" }, "height": { "$ref": "#/$defs/distance" } }
+    },
+    "comparisons": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["referenceVsAfter", "beforeVsAfter"],
+      "properties": {
+        "referenceVsAfter": { "$ref": "#/$defs/comparisonImages" },
+        "beforeVsAfter": { "$ref": "#/$defs/comparisonImages" }
+      }
+    },
+    "comparisonImages": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sideBySide", "overlay", "pixelDiff"],
+      "properties": {
+        "sideBySide": { "$ref": "#/$defs/png" },
+        "overlay": { "$ref": "#/$defs/png" },
+        "pixelDiff": { "$ref": "#/$defs/png" }
+      }
+    },
+    "breakpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["px850", "px650", "px430", "measurements"],
+      "properties": {
+        "px850": { "$ref": "#/$defs/breakpoint", "properties": { "widths": { "const": [851, 850, 849] } } },
+        "px650": { "$ref": "#/$defs/breakpoint", "properties": { "widths": { "const": [651, 650, 649] } } },
+        "px430": { "$ref": "#/$defs/breakpoint", "properties": { "widths": { "const": [431, 430, 429] } } },
+        "measurements": { "$ref": "#/$defs/jsonArtifact" }
+      }
+    },
+    "breakpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["widths", "status"],
+      "properties": { "widths": { "type": "array" }, "status": { "enum": ["pass", "fail"] } }
+    },
+    "stateMatrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "normalNight", "inProgress", "partialNight", "sparseOrEmpty", "noPreview", "brokenPreview",
+        "unassessedQuality", "catalogUnavailable", "noProducts", "noEvents", "noAutomations",
+        "invalidDate", "availableProducts", "availableEvents"
+      ],
+      "properties": {
+        "normalNight": { "$ref": "#/$defs/mandatoryStateCase" },
+        "inProgress": { "$ref": "#/$defs/mandatoryStateCase" },
+        "partialNight": { "$ref": "#/$defs/mandatoryStateCase" },
+        "sparseOrEmpty": { "$ref": "#/$defs/mandatoryStateCase" },
+        "noPreview": { "$ref": "#/$defs/mandatoryStateCase" },
+        "brokenPreview": { "$ref": "#/$defs/mandatoryStateCase" },
+        "unassessedQuality": { "$ref": "#/$defs/mandatoryStateCase" },
+        "catalogUnavailable": { "$ref": "#/$defs/mandatoryStateCase" },
+        "noProducts": { "$ref": "#/$defs/mandatoryStateCase" },
+        "noEvents": { "$ref": "#/$defs/mandatoryStateCase" },
+        "noAutomations": { "$ref": "#/$defs/mandatoryStateCase" },
+        "invalidDate": { "$ref": "#/$defs/mandatoryStateCase" },
+        "availableProducts": { "$ref": "#/$defs/stateCase" },
+        "availableEvents": { "$ref": "#/$defs/stateCase" }
+      }
+    },
+    "mandatoryStateCase": {
+      "$ref": "#/$defs/stateCase",
+      "properties": { "status": { "$ref": "#/$defs/gateStatus" } }
+    },
+    "caseStatus": { "enum": ["pass", "fail", "blocked", "not-run", "not-applicable"] },
+    "stateCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "observations"],
+      "properties": {
+        "status": { "$ref": "#/$defs/caseStatus" },
+        "observations": { "$ref": "#/$defs/text" },
+        "route": { "$ref": "#/$defs/route" },
+        "snapshot": { "$ref": "#/$defs/jsonArtifact" },
+        "evidence": { "$ref": "#/$defs/jsonArtifact" },
+        "fullPageScreenshots": { "$ref": "#/$defs/stateScreenshots" }
+      },
+      "if": { "$ref": "#/$defs/passed" },
+      "then": { "required": ["route", "snapshot", "evidence", "fullPageScreenshots"] },
+      "else": { "$ref": "#/$defs/requireAbsenceEvidence" }
+    },
+    "stateScreenshots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["desktop1440x900", "mobile390x844"],
+      "properties": {
+        "desktop1440x900": { "$ref": "#/$defs/png" },
+        "mobile390x844": { "$ref": "#/$defs/png" }
+      }
+    },
+    "interactionChecks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "previousNext", "calendarReturn", "viewCaptures", "captureDetail", "viewEvents", "eventDetail",
+        "viewAllProducts", "artifactDetail", "automations", "errorRetryRecovery", "keyboardFocus"
+      ],
+      "properties": {
+        "previousNext": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "calendarReturn": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "viewCaptures": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "captureDetail": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "viewEvents": { "$ref": "#/$defs/interactionCase" },
+        "eventDetail": { "$ref": "#/$defs/interactionCase" },
+        "viewAllProducts": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "artifactDetail": { "$ref": "#/$defs/interactionCase" },
+        "automations": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "errorRetryRecovery": { "$ref": "#/$defs/mandatoryInteractionCase" },
+        "keyboardFocus": { "$ref": "#/$defs/mandatoryInteractionCase" }
+      }
+    },
+    "interactionCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "observations"],
+      "properties": {
+        "status": { "$ref": "#/$defs/caseStatus" },
+        "observations": { "$ref": "#/$defs/text" },
+        "sourceRoute": { "$ref": "#/$defs/route" },
+        "destinationRoute": { "$ref": "#/$defs/route" },
+        "evidence": { "$ref": "#/$defs/jsonArtifact" }
+      },
+      "if": { "$ref": "#/$defs/passed" },
+      "then": { "required": ["sourceRoute", "destinationRoute", "evidence"] },
+      "else": { "$ref": "#/$defs/requireAbsenceEvidence" }
+    },
+    "mandatoryInteractionCase": {
+      "$ref": "#/$defs/interactionCase",
+      "properties": { "status": { "$ref": "#/$defs/gateStatus" } }
+    },
+    "passed": { "properties": { "status": { "const": "pass" } } },
+    "notApplicable": { "properties": { "status": { "const": "not-applicable" } } },
+    "requireAbsenceEvidence": {
+      "if": { "$ref": "#/$defs/notApplicable" },
+      "then": { "required": ["evidence"] }
+    },
+    "dataDifference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface", "referenceOrBefore", "productionAfter", "sourceEvidence"],
+      "properties": {
+        "surface": { "$ref": "#/$defs/text" },
+        "referenceOrBefore": { "$ref": "#/$defs/text" },
+        "productionAfter": { "$ref": "#/$defs/text" },
+        "sourceEvidence": { "$ref": "#/$defs/jsonArtifact" }
+      }
+    },
+    "gateStatus": { "enum": ["pass", "fail", "blocked", "not-run"] },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "mandatoryGates", "notes"],
+      "properties": {
+        "status": { "enum": ["pending", "blocked", "failed", "accepted"] },
+        "mandatoryGates": { "$ref": "#/$defs/mandatoryGates" },
+        "truthChecks": { "$ref": "#/$defs/truthChecks" },
+        "reviewerSignOff": { "$ref": "#/$defs/reviewerSignOff" },
+        "notes": { "$ref": "#/$defs/text" }
+      }
+    },
+    "mandatoryGates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ac7", "ac8", "ac9"],
+      "properties": {
+        "ac7": { "$ref": "#/$defs/gateStatus" },
+        "ac8": { "$ref": "#/$defs/gateStatus" },
+        "ac9": { "$ref": "#/$defs/gateStatus" }
+      }
+    },
+    "truthChecks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["crossDayImageSubstitutions", "fabricatedCloudClaims", "fabricatedUsableClaims", "fabricatedConfirmedMeteorClaims"],
+      "properties": {
+        "crossDayImageSubstitutions": { "$ref": "#/$defs/count" },
+        "fabricatedCloudClaims": { "$ref": "#/$defs/count" },
+        "fabricatedUsableClaims": { "$ref": "#/$defs/count" },
+        "fabricatedConfirmedMeteorClaims": { "$ref": "#/$defs/count" }
+      }
+    },
+    "reviewerSignOff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewerId", "reviewedAtUtc", "decision", "reviewRecord"],
+      "properties": {
+        "reviewerId": { "$ref": "#/$defs/opaqueId" },
+        "reviewedAtUtc": { "$ref": "#/$defs/utc" },
+        "decision": { "enum": ["approved", "changes-requested"] },
+        "reviewRecord": { "$ref": "#/$defs/jsonArtifact" },
+        "attachmentReference": { "$ref": "#/$defs/text" },
+        "attachmentReceipt": { "$ref": "#/$defs/jsonArtifact" }
+      }
+    },
+    "ac7Evidence": {
+      "properties": {
+        "build": { "required": ["before"] },
+        "captures": {
+          "required": ["desktop", "mobile"],
+          "properties": {
+            "desktop": { "$ref": "#/$defs/requiredCapturePairs" },
+            "mobile": { "$ref": "#/$defs/requiredCapturePairs" }
+          }
+        }
+      }
+    },
+    "requiredCapturePairs": { "required": ["referenceIllustrated", "referenceEmpty", "productionBefore", "productionAfter"] },
+    "ac8Evidence": {
+      "properties": {
+        "geometryChecks": { "$ref": "#/$defs/passingGeometry" },
+        "stateMatrix": { "$ref": "#/$defs/passingStates" },
+        "interactionChecks": { "$ref": "#/$defs/passingInteractions" },
+        "verdict": {
+          "required": ["truthChecks"],
+          "properties": {
+            "mandatoryGates": { "properties": { "ac7": { "const": "pass" } } },
+            "truthChecks": {
+              "properties": {
+                "crossDayImageSubstitutions": { "const": 0 },
+                "fabricatedCloudClaims": { "const": 0 },
+                "fabricatedUsableClaims": { "const": 0 },
+                "fabricatedConfirmedMeteorClaims": { "const": 0 }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              { "properties": { "frozenSnapshot": { "properties": { "productArtifactIds": { "minItems": 1 } } } } },
+              { "properties": { "stateMatrix": { "properties": { "availableProducts": { "$ref": "#/$defs/passed" } } } } }
+            ]
+          },
+          "then": {
+            "properties": {
+              "stateMatrix": { "properties": { "availableProducts": { "$ref": "#/$defs/passed" } } },
+              "interactionChecks": { "properties": { "artifactDetail": { "$ref": "#/$defs/passed" } } }
+            }
+          },
+          "else": {
+            "properties": {
+              "stateMatrix": { "properties": { "availableProducts": { "$ref": "#/$defs/notApplicable" } } },
+              "interactionChecks": { "properties": { "artifactDetail": { "$ref": "#/$defs/notApplicable" } } }
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "properties": { "frozenSnapshot": { "properties": { "candidateIds": { "minItems": 1 } } } } },
+              { "properties": { "stateMatrix": { "properties": { "availableEvents": { "$ref": "#/$defs/passed" } } } } }
+            ]
+          },
+          "then": {
+            "properties": {
+              "stateMatrix": { "properties": { "availableEvents": { "$ref": "#/$defs/passed" } } },
+              "interactionChecks": {
+                "properties": { "viewEvents": { "$ref": "#/$defs/passed" }, "eventDetail": { "$ref": "#/$defs/passed" } }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "stateMatrix": { "properties": { "availableEvents": { "$ref": "#/$defs/notApplicable" } } },
+              "interactionChecks": {
+                "properties": { "viewEvents": { "$ref": "#/$defs/notApplicable" }, "eventDetail": { "$ref": "#/$defs/notApplicable" } }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "passingGeometry": {
+      "required": ["desktop", "mobile", "breakpoints850_650_430", "mobileStackOrderVerified"],
+      "properties": {
+        "desktop": { "$ref": "#/$defs/passed" },
+        "mobile": { "$ref": "#/$defs/passed" },
+        "mobileStackOrderVerified": { "const": true },
+        "breakpoints850_650_430": {
+          "properties": {
+            "px850": { "$ref": "#/$defs/passed" },
+            "px650": { "$ref": "#/$defs/passed" },
+            "px430": { "$ref": "#/$defs/passed" }
+          }
+        }
+      }
+    },
+    "passingStates": {
+      "properties": {
+        "normalNight": { "$ref": "#/$defs/passed" },
+        "inProgress": { "$ref": "#/$defs/passed" },
+        "partialNight": { "$ref": "#/$defs/passed" },
+        "sparseOrEmpty": { "$ref": "#/$defs/passed" },
+        "noPreview": { "$ref": "#/$defs/passed" },
+        "brokenPreview": { "$ref": "#/$defs/passed" },
+        "unassessedQuality": { "$ref": "#/$defs/passed" },
+        "catalogUnavailable": { "$ref": "#/$defs/passed" },
+        "noProducts": { "$ref": "#/$defs/passed" },
+        "noEvents": { "$ref": "#/$defs/passed" },
+        "noAutomations": { "$ref": "#/$defs/passed" },
+        "invalidDate": { "$ref": "#/$defs/passed" }
+      }
+    },
+    "passingInteractions": {
+      "properties": {
+        "previousNext": { "$ref": "#/$defs/passed" },
+        "calendarReturn": { "$ref": "#/$defs/passed" },
+        "viewCaptures": { "$ref": "#/$defs/passed" },
+        "captureDetail": { "$ref": "#/$defs/passed" },
+        "viewAllProducts": { "$ref": "#/$defs/passed" },
+        "automations": { "$ref": "#/$defs/passed" },
+        "errorRetryRecovery": { "$ref": "#/$defs/passed" },
+        "keyboardFocus": { "$ref": "#/$defs/passed" }
+      }
+    }
+  }
+}
