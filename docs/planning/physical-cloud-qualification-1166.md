@@ -35,18 +35,56 @@ Freeze a versioned campaign manifest with the following inputs.
   Record the effective rather than requested settings for each capture, plus UTC
   exposure bounds, temperature, sky/precipitation context and raw SHA-256.
 
-## Qualify and bind the clear reference
+## Live software prerequisites
 
-`ZwoAsiCameraModule` currently admits only `OpaqueContainerV1` with
-`StoredContainer`, `BlackLevel == 0`, and `WhiteLevel == 65535`. It requires
-`useUnvalidatedCameraAtOwnRisk: true` for models other than `ASI676MC` and
-`ASI178MC`. `CloudAssessmentRecipe` rejects opaque input with `InvalidLayout`.
-Before physical ASI174 captures can pass `CloudAssessment`, establish a decoded
-linear stored-code transform from controlled ASI174 packing evidence and update
-`ZwoAsiCameraModule` to admit it with calibrated integer black and white levels
-in the declared `levelCodeSpace`. For the model gate, validate and add ASI174 to
-the validated list or record explicit owner risk acknowledgement.
-[ZWO ASI SDK runbook](../runbooks/zwo-asi-sdk.md)
+1. **ASI174 linear readout.** `ZwoAsiCameraModule` currently admits only
+   `OpaqueContainerV1` with `StoredContainer`, `BlackLevel == 0`, and
+   `WhiteLevel == 65535`. On an installed CameraAgent graph,
+   `CaptureProcessingPipelineFactory` rejects a `$raw` cloud node with opaque
+   readout at graph build, before it can pass **Validate**, with
+   `does not support the configured raw readout layout`.
+   `CloudAssessmentRecipe` also rejects opaque input with `InvalidLayout`.
+   Establish a decoded linear stored-code transform from controlled ASI174 packing
+   evidence and update the module to admit it with calibrated integer black and
+   white levels in the declared `levelCodeSpace`. The module requires
+   `useUnvalidatedCameraAtOwnRisk: true` for models other than `ASI676MC` and
+   `ASI178MC`. Validate and add ASI174 to the validated list or record explicit
+   owner risk acknowledgement.
+   [ZWO ASI SDK runbook](../runbooks/zwo-asi-sdk.md) · [Graph layout check](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureProcessingPipelineFactory.cs#L607) · [Recipe frame validation](../../src/HVO.SkyMonitor.Processing/BuiltInProcessingRecipes.cs#L382)
+2. **Geometry-mask forwarding.** `CloudAssessmentRecipe` supports normalized
+   geometry through `ImageCircle`, `HorizonRadiusMillionths`, and `ExcludedRegions`.
+   `CloudAssessmentCaptureProcessingStep` forwards only the seven scalar options,
+   leaving the geometry options `null`. The step-option JSON binder silently
+   ignores those keys, but adding them to the stored processing configuration
+   still changes `Profiles.Processing.Sha256`. Implement forwarding before
+   claiming agreement over the masked footprint.
+3. **Clear-reference provisioning.** The raw descriptor's
+   `Profiles.Processing.Sha256` includes the step options as raw JSON, including
+   `clearReferenceManifestPath`. Ordinary capture hashes the active capture
+   profile's pipeline. Centered exposure hashes the bound graph's pipeline.
+   The recipe requires the reference and current capture to have matching
+   processing hashes. The raw artifact ID depends on the actual frame timestamp,
+   so the running capture loop cannot bind that ID before ingesting the reference.
+   Binding `silo/raw/<artifact-id>.json` after ingest in the configuration used
+   for the hash changes it for every subsequent capture using that binding. The
+   reference retains its original hash. An otherwise usable capture then returns
+   `InsufficientEvidence` with `cloud.incompatible-clear-reference`.
+   [Raw descriptor factory](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawCaptureDescriptorFactory.cs) · [Step option storage](../../src/HVO.SkyMonitor.AgentCore/CameraModuleConfig.cs#L87) · [Reference compatibility identity](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CameraAgentClearReferenceLoader.cs#L147)
+
+   The #1722 VirtualSky test computed the reference artifact ID from a prepared
+   frame and set the option before ingest. Both captures therefore carried the
+   same processing hash, allowing `Quantified` results. The calibration library
+   accepts only bias, dark, flat, and defect bundles, so it cannot register a
+   clear-sky frame.
+   [Test setup](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/ProcessingGraphOperationsTests.CloudProfile.cs#L85) · [Library validation](../../src/HVO.SkyMonitor.Processing/CalibrationLibraryContracts.cs#L243) · [Allowed reference kinds](../../src/HVO.SkyMonitor.Processing/ReferenceCalibrationRecipe.cs#L9)
+
+   Require a reviewed provisioning software change before requesting a clear-sky
+   hardware window. Options include excluding `clearReferenceManifestPath` from
+   the compatibility hash or supporting a stable operator-registered reference
+   identity that can be configured before capture. Until then, the installed-rig
+   clear-reference criterion is blocked.
+
+## Qualify and bind the clear reference
 
 1. Collect clear candidates with the fixed readout and calibration. Qualify a
    clear exposure independently using the approved reference method, including
@@ -56,24 +94,19 @@ the validated list or record explicit owner risk acknowledgement.
    must exclude the assessed artifact from its source lineage.
 2. Retain the settled v2 `ArtifactManifestV2` and its immutable linear pixel
    payload in Silo. Record the artifact ID, manifest and payload SHA-256, and
-   source lineage. Designate it explicitly with
-   `CloudAssessment.options.clearReferenceManifestPath` using
-   `silo/raw/<artifact-id>.json` (32 hexadecimal GUID digits, no hyphens), or a
-   manifest name already registered to exactly one eligible calibration-library
-   artifact. The loader verifies reconstructability from the retained layout and
-   checksum. CameraAgent bundles no clear reference and never selects one
-   automatically. [Provisioning runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning)
+   source lineage. Bind the reference explicitly through the reviewed provisioning
+   path. The current `CloudAssessment.options.clearReferenceManifestPath` syntax
+   for a raw Silo reference is `silo/raw/<artifact-id>.json` (32 hexadecimal GUID
+   digits, no hyphens). The loader verifies reconstructability from the retained
+   layout and checksum. CameraAgent bundles no clear reference and never selects
+   one automatically. [Provisioning runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning)
 3. Check an actual retained input against the reference under the exact candidate
    binding. The recipe compares layout, including the stored-code transform and
    `levelCodeSpace`, integration, and the recorded rig, orientation, calibration,
-   mask, sensor, setpoint, processing-profile and location identities. Ordinary
-   capture hashes the active capture profile's processing configuration. Centered
-   exposure uses the bound graph's processing configuration. Changing the
-   reference setting in the hashed configuration can invalidate a previously
-   compatible reference. If the supported capture and provisioning path cannot
-   settle a compatible pair, leave the candidate provisional and retain the
-   mismatch evidence. Preserve both descriptors unchanged.
-   [Compatibility check](../../src/HVO.SkyMonitor.Processing/CloudAssessmentRecipe.cs)
+   mask, sensor, setpoint, processing-profile and location identities. If
+   compatibility fails, withhold acceptance and retain the mismatch evidence.
+   Preserve both descriptors unchanged.
+   [Compatibility check](../../src/HVO.SkyMonitor.Processing/CloudAssessmentRecipe.cs#L319)
 
 ## Compare fractional cloud cover
 
@@ -87,16 +120,10 @@ annotations, disagreements and adjudication with checksums. Include uncertainty
 from timing, registration and labels in each reference fraction. Keep these
 reference labels outside the processing graph.
 
-`CloudAssessmentRecipe` supports normalized geometry through `ImageCircle`,
-`HorizonRadiusMillionths`, and `ExcludedRegions`. The current
-`CloudAssessmentCaptureProcessingStep` forwards only the seven scalar recipe
-options and leaves all three geometry options `null`. The step-option JSON binder
-silently ignores those keys. Adding them to the stored processing configuration
-still changes `Profiles.Processing.Sha256`. Implement geometry-mask forwarding in
-`CloudAssessmentCaptureProcessingStep` before claiming masked-footprint agreement.
-With the current step, reconstruct support using its effective unmasked
-`CloudAssessmentOptions`. Use the retained grid and region counts to document
-where that support differs from the independently masked sky footprint.
+Until geometry-mask forwarding is available, reconstruct support using the
+effective unmasked `CloudAssessmentOptions`. Use the retained grid and region
+counts to document where that support differs from the independently masked sky
+footprint.
 
 Compute the independent labeled cloud fraction on the same valid tiles and
 accepted sample support as `cloud-assessment-v1`. Reconstruct that support from
@@ -181,6 +208,11 @@ result, activation or rollback evidence, reviewer, and next action.
 | `provisional` | Authorization or evidence is pending, including an unrun condition or inconclusive comparison. Keep the prior selection while resolving the gap. |
 | `unsupported` | A demonstrated compatibility, accuracy or operator acceptance failure rules out the declared configuration. Record the failed gate, prior selection and any narrower scope to evaluate. |
 
-Initial entry: installed ASI174 profile, reference, sky strata, presentation and
-rollback are `provisional` and **unrun** pending operator authorization. The
-physical acceptance items remain open in [#1166](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1166).
+Initial ledger for the installed ASI174 profile.
+
+| Scope | Initial disposition | Next action |
+| --- | --- | --- |
+| Clear-reference compatibility and input calibration | `provisional`, **blocked** | Resolve the [live software prerequisites](#live-software-prerequisites) before requesting the clear-sky hardware window. |
+| Physical rig run, sky strata, presentation and rollback | `provisional`, **unrun** | Physical execution remains unactivated pending operator authorization. |
+
+The physical acceptance items remain open in [#1166](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1166).
