@@ -10,7 +10,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 
 internal enum PopulationCase { Warmup, Zenith, Population, Train, MeteorCrossing, Aircraft, Empty, Stale, Missing, PoorClock, PoorGeometry, Clipping, Faint }
 internal enum OpticalSource { Satellite, Meteor, Aircraft }
-internal sealed record OpticalTruth(OpticalSource Source, string? CatalogNumber, PixelPoint Start, PixelPoint End, double ElectronsPerSecond);
+internal sealed record OpticalTruth(OpticalSource Source, string? CatalogNumber, PixelPoint Start, PixelPoint End, double ElectronsPerSecond,
+    double StartOffsetSeconds = 0, double EndOffsetSeconds = 1);
 internal sealed record PopulationObservation(Guid Id, PixelPoint? Start, PixelPoint? End, CausalSatelliteDisposition? Disposition, string? CatalogNumber);
 internal sealed record PopulationScore(int OpticalSources, int Detected, int MissedDetections, int Satellites, int CorrectSatelliteMatches,
     int MissedSatelliteMatches, int FalseSatelliteMatches, int UnassignedDetections);
@@ -61,15 +62,19 @@ internal static class SatellitePopulationScene
                 {
                     PopulationCase.Population => Train[..40],
                     PopulationCase.Train => Train[16..28],
+                    PopulationCase.Clipping => [Iss, HorizonCrossings[(i - Warmup) / Cycle.Length]],
                     _ => [Iss]
                 };
                 var prediction = await fixture.PredictAsync(geometry, Timing(Epoch.AddSeconds(seconds)), ids,
                     Bounds with { MaximumTracks = ids.Length }, token).ConfigureAwait(false);
-                Assert.AreEqual(ids.Length, prediction.Products.Count, "All optical paths must cover the declared shutter.");
+                Assert.AreEqual(ids.Length, prediction.Products.Count, "Each optical source needs a projected track.");
                 foreach (var track in prediction.Products)
                 {
-                    var a = track.Samples[0].Pixel!.Value;
-                    var b = track.Samples[^1].Pixel!.Value;
+                    var segment = track.Segments.Single();
+                    var first = track.Samples[segment.StartSampleIndex];
+                    var last = track.Samples[segment.StartSampleIndex + segment.SampleCount - 1];
+                    var a = first.Pixel!.Value;
+                    var b = last.Pixel!.Value;
                     var middle = new PixelPoint((a.X + b.X) / 2, (a.Y + b.Y) / 2);
                     var length = double.Hypot(b.X - a.X, b.Y - a.Y);
                     switch (kind)
@@ -86,7 +91,8 @@ internal static class SatellitePopulationScene
                             break;
                         default:
                             sources.Add(new(OpticalSource.Satellite, track.Lineage.ObjectIdentity.CatalogNumber, a, b,
-                                kind == PopulationCase.Faint ? 15 : 180_000));
+                                kind == PopulationCase.Faint ? 15 : 180_000, (first.Utc - track.RequestedInterval.StartUtc).TotalSeconds,
+                                (last.Utc - track.RequestedInterval.StartUtc).TotalSeconds));
                             break;
                     }
                 }
@@ -96,9 +102,10 @@ internal static class SatellitePopulationScene
             {
                 if (j == keys.Count) keys.Add([]);
                 var source = sources[j];
-                var end = seconds + Exposure.TotalSeconds;
-                keys[j].Add(Key(seconds - .001, source.Start, 0));
-                keys[j].Add(Key(seconds, source.Start, source.ElectronsPerSecond));
+                var start = seconds + source.StartOffsetSeconds;
+                var end = seconds + source.EndOffsetSeconds;
+                keys[j].Add(Key(start - .001, source.Start, 0));
+                keys[j].Add(Key(start, source.Start, source.ElectronsPerSecond));
                 keys[j].Add(Key(end, source.End, source.ElectronsPerSecond));
                 keys[j].Add(Key(end + .001, source.End, 0));
             }

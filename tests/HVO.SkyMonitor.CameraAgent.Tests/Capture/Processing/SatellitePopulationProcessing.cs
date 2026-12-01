@@ -99,7 +99,7 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
                 ReadoutCompletedUtc = descriptor.Timing.ReadoutCompletedUtc,
                 ReadoutBasis = OrbitalTimingBasis.Reported
             };
-            if (mode is PopulationCase.Population or PopulationCase.Clipping)
+            if (mode is not (PopulationCase.Missing or PopulationCase.Stale))
                 survey = await population.SurveyAsync(geometry, timing, token).ConfigureAwait(false);
             var targets = mode switch
             {
@@ -160,6 +160,8 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
                 extraction = outcome.Identity,
                 assessment = assessmentSha,
                 prediction = product.ChecksumSha256,
+                coverage = mode == PopulationCase.Population ? "full-catalog" : "explicit-configured-objects",
+                targets,
                 state,
                 reason,
                 overlay
@@ -185,7 +187,7 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
         if (prediction.Input.Selections.Any(s => s.Candidates.Any(c => c.Eligibility is OrbitalSelectionEligibility.OutsidePolicyWindow
             or OrbitalSelectionEligibility.StaleWithheld))) return CausalSatelliteReason.StaleSnapshot.ToString();
         if (mode == PopulationCase.Population && survey is not null && (survey.Visited != survey.Requested ||
-            survey.IncompleteBatches.Count != 0 || survey.Tracks > Bounds.MaximumTracks)) return "population-incomplete";
+            survey.IncompleteBatches.Count != 0 || survey.Tracks > Bounds.MaximumTracks || survey.Tracks != prediction.Tracks.Count)) return "population-incomplete";
         if (prediction.Status != OrbitalExecutionStatus.Complete) return prediction.Reason.ToString();
         if (assessment is null) return null;
         if (assessment.Reason != CausalSatelliteReason.Compared) return assessment.Reason.ToString();

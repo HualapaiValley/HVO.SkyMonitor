@@ -62,6 +62,11 @@ public sealed class SatellitePopulationPerformanceTests
             populationCsvSha256 = HashFile(csvPath),
             active = population.Active.Manifest,
             inactive = population.Historical.Manifest,
+            cameraStarCount = SatelliteCadenceFit.Catalog.Stars.Count,
+            stellarCatalogSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(SatelliteCadenceFit.Catalog.Stars),
+            detectorStellarMaskCatalogCount = 0,
+            horizonCrossings = HorizonCrossings,
+            surveyScope = "every enabled exposure with the active catalog; missing and historical inputs replace it",
             model = population.Nominal.Track.Model,
             selectionPolicy = population.Nominal.Policy.IdentitySha256,
             captureBounds = Bounds,
@@ -290,6 +295,11 @@ public sealed class SatellitePopulationPerformanceTests
     private static void CheckMatrix(Arm arm)
     {
         var measured = arm.Rows.Skip(Warmup).ToArray();
+        foreach (var row in measured)
+        {
+            if (row.Case is PopulationCase.Stale or PopulationCase.Missing) Assert.IsNull(row.Survey);
+            else Assert.AreEqual(Population, row.Survey?.Visited);
+        }
         foreach (var row in measured.Where(r => r.Case == PopulationCase.Population))
         {
             Assert.AreEqual(Population, row.Survey!.Visited);
