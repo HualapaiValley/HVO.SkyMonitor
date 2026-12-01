@@ -1,0 +1,403 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CameraAgent native Linux ARM64 advisory campaign evidence",
+  "description": "Issue #381 operator evidence. Validate date-time formats and reconcile reported aggregates against the runs and primary evidence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "executionMode",
+    "campaignStatus",
+    "window",
+    "qualifyingScheduledSuccessCount",
+    "campaignSpanHours",
+    "thermalThrottlingDetected",
+    "storageCorruptionDetected",
+    "leakedContainerCount",
+    "x64JobLeakageDetected",
+    "scheduledRuns",
+    "incidents",
+    "decision"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "executionMode": { "enum": ["scheduled-campaign", "synthetic-example"] },
+    "campaignStatus": { "enum": ["collecting", "extension-needed", "decision-ready", "synthetic-fixture"] },
+    "disclaimer": { "const": "Synthetic schema validation fixture only — NOT a live 20-run ARM64 scheduled campaign." },
+    "window": { "oneOf": [{ "$ref": "#/$defs/window" }, { "type": "null" }] },
+    "qualifyingScheduledSuccessCount": { "$ref": "#/$defs/count" },
+    "campaignSpanHours": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Elapsed UTC hours between the first and last qualifying native job start, without rounding up."
+    },
+    "thermalThrottlingDetected": { "$ref": "#/$defs/observedFlag" },
+    "storageCorruptionDetected": { "$ref": "#/$defs/observedFlag" },
+    "leakedContainerCount": { "$ref": "#/$defs/observedCount" },
+    "x64JobLeakageDetected": { "$ref": "#/$defs/observedFlag" },
+    "scheduledRuns": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/run" }
+    },
+    "incidents": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/incident" }
+    },
+    "decision": { "oneOf": [{ "$ref": "#/$defs/decision" }, { "type": "null" }] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "executionMode": { "const": "synthetic-example" } } },
+      "then": {
+        "required": ["disclaimer"],
+        "properties": {
+          "campaignStatus": { "const": "synthetic-fixture" },
+          "window": { "type": "null" },
+          "qualifyingScheduledSuccessCount": { "const": 0 },
+          "campaignSpanHours": { "const": 0 },
+          "decision": { "type": "null" },
+          "scheduledRuns": { "items": { "properties": { "countsTowardQuota": { "const": false } } } }
+        }
+      },
+      "else": {
+        "properties": {
+          "disclaimer": false,
+          "campaignStatus": { "enum": ["collecting", "extension-needed", "decision-ready"] }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "campaignStatus": { "const": "collecting" } } },
+      "then": { "properties": { "decision": { "type": "null" } } }
+    },
+    {
+      "if": { "properties": { "campaignStatus": { "const": "extension-needed" } } },
+      "then": {
+        "properties": {
+          "decision": { "type": "object", "properties": { "outcome": { "const": "extend-campaign" } } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "campaignStatus": { "const": "decision-ready" } } },
+      "then": {
+        "properties": {
+          "executionMode": { "const": "scheduled-campaign" },
+          "window": {
+            "type": "object",
+            "properties": { "recoveryEvidenceRef": { "$ref": "#/$defs/nonBlank" } }
+          },
+          "qualifyingScheduledSuccessCount": { "minimum": 20 },
+          "campaignSpanHours": { "minimum": 336 },
+          "thermalThrottlingDetected": { "const": false },
+          "storageCorruptionDetected": { "const": false },
+          "leakedContainerCount": { "const": 0 },
+          "x64JobLeakageDetected": { "const": false },
+          "scheduledRuns": {
+            "contains": { "properties": { "countsTowardQuota": { "const": true } } },
+            "minContains": 20,
+            "items": { "$ref": "#/$defs/noObservedHazards" }
+          },
+          "incidents": {
+            "items": {
+              "properties": {
+                "triggerEvent": { "enum": ["schedule", "missing-schedule"] },
+                "scheduledSlotUtc": { "$ref": "#/$defs/utcTimestamp" },
+                "classification": { "const": "external-transient" },
+                "disposition": { "const": "window-retained" }
+              }
+            }
+          },
+          "decision": {
+            "type": "object",
+            "properties": { "outcome": { "enum": ["keep-advisory", "promote-bounded-subset-required"] } }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonBlank": { "type": "string", "pattern": "\\S" },
+    "id": { "type": "string", "pattern": "^[1-9][0-9]*(?![\\s\\S])" },
+    "commitSha": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-fA-F]{40}$"
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "minLength": 20,
+      "maxLength": 20,
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$"
+    },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "count": { "type": "integer", "minimum": 0 },
+    "observedFlag": { "type": ["boolean", "null"] },
+    "observedCount": { "type": ["integer", "null"], "minimum": 0 },
+    "observedMeasure": { "type": ["number", "null"], "minimum": 0 },
+    "optionalTimestamp": { "oneOf": [{ "$ref": "#/$defs/utcTimestamp" }, { "type": "null" }] },
+    "optionalReference": { "oneOf": [{ "$ref": "#/$defs/nonBlank" }, { "type": "null" }] },
+    "trigger": { "enum": ["schedule", "workflow_dispatch", "push"] },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baselineCommitSha", "firstSlotUtc", "lastSlotUtc", "readinessEvidenceRef", "recoveryEvidenceRef"],
+      "properties": {
+        "baselineCommitSha": { "$ref": "#/$defs/commitSha" },
+        "firstSlotUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "lastSlotUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "readinessEvidenceRef": { "$ref": "#/$defs/nonBlank" },
+        "recoveryEvidenceRef": { "$ref": "#/$defs/optionalReference" }
+      }
+    },
+    "runnerLabels": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["self-hosted", "linux", "ARM64", "hvo-skymonitor-arm64", "dotnet", "docker", "pi5"] },
+      "allOf": [
+        { "contains": { "const": "self-hosted" } },
+        { "contains": { "const": "linux" } },
+        { "contains": { "const": "ARM64" } },
+        { "contains": { "const": "hvo-skymonitor-arm64" } }
+      ]
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runId",
+        "runAttempt",
+        "nativeJobId",
+        "triggerEvent",
+        "countsTowardQuota",
+        "conclusion",
+        "headBranch",
+        "commitSha",
+        "scheduledSlotUtc",
+        "workflowCreatedAtUtc",
+        "queuedAtUtc",
+        "startedAtUtc",
+        "completedAtUtc",
+        "durationSeconds",
+        "queueWaitSeconds",
+        "runnerLabels",
+        "binaryArchitecture",
+        "imageArchitecture",
+        "artifactId",
+        "artifactSha256",
+        "imageConfigSha256",
+        "releaseBuildPassed",
+        "nativeUnitPassed",
+        "checksumVerified",
+        "moduleDiscoveryPassed",
+        "sqliteCatalogPassed",
+        "virtualSkySmokePassed",
+        "supplementalEvidenceRef",
+        "peakTempC",
+        "thermalHeadroomC",
+        "throttled",
+        "peakMemoryMiB",
+        "minAvailableMemoryMiB",
+        "peakSwapMiB",
+        "minFreeDiskGiB",
+        "minFreeInodes",
+        "diskReadMiB",
+        "diskWriteMiB",
+        "diskP95UtilizationPercent",
+        "leakedContainers",
+        "leakedVolumes",
+        "leakedImages",
+        "leakedNetworks",
+        "storageCorruptionDetected",
+        "x64JobLeakageDetected"
+      ],
+      "properties": {
+        "runId": { "$ref": "#/$defs/id" },
+        "runAttempt": { "$ref": "#/$defs/attempt" },
+        "nativeJobId": { "$ref": "#/$defs/id" },
+        "triggerEvent": { "$ref": "#/$defs/trigger" },
+        "countsTowardQuota": { "type": "boolean" },
+        "conclusion": {
+          "enum": ["success", "failure", "cancelled", "skipped", "timed_out", "action_required", "neutral", "startup_failure", "stale"]
+        },
+        "headBranch": { "$ref": "#/$defs/nonBlank" },
+        "commitSha": { "$ref": "#/$defs/commitSha" },
+        "scheduledSlotUtc": { "$ref": "#/$defs/optionalTimestamp" },
+        "workflowCreatedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "queuedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "startedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "completedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "durationSeconds": { "$ref": "#/$defs/count" },
+        "queueWaitSeconds": { "$ref": "#/$defs/count" },
+        "runnerLabels": { "$ref": "#/$defs/runnerLabels" },
+        "binaryArchitecture": { "const": "linux/arm64" },
+        "imageArchitecture": { "const": "linux/arm64" },
+        "artifactId": { "$ref": "#/$defs/id" },
+        "artifactSha256": { "$ref": "#/$defs/sha256" },
+        "imageConfigSha256": { "$ref": "#/$defs/sha256" },
+        "releaseBuildPassed": { "$ref": "#/$defs/observedFlag" },
+        "nativeUnitPassed": { "$ref": "#/$defs/observedFlag" },
+        "checksumVerified": { "$ref": "#/$defs/observedFlag" },
+        "moduleDiscoveryPassed": { "$ref": "#/$defs/observedFlag" },
+        "sqliteCatalogPassed": { "$ref": "#/$defs/observedFlag" },
+        "virtualSkySmokePassed": { "$ref": "#/$defs/observedFlag" },
+        "supplementalEvidenceRef": { "$ref": "#/$defs/optionalReference" },
+        "peakTempC": { "type": ["number", "null"] },
+        "thermalHeadroomC": { "type": ["number", "null"] },
+        "throttled": { "$ref": "#/$defs/observedFlag", "description": "Includes observed throttle or power flags." },
+        "peakMemoryMiB": { "$ref": "#/$defs/observedMeasure" },
+        "minAvailableMemoryMiB": { "$ref": "#/$defs/observedMeasure" },
+        "peakSwapMiB": { "$ref": "#/$defs/observedMeasure" },
+        "minFreeDiskGiB": { "$ref": "#/$defs/observedMeasure" },
+        "minFreeInodes": { "$ref": "#/$defs/observedCount" },
+        "diskReadMiB": { "$ref": "#/$defs/observedMeasure" },
+        "diskWriteMiB": { "$ref": "#/$defs/observedMeasure" },
+        "diskP95UtilizationPercent": {
+          "$ref": "#/$defs/observedMeasure",
+          "maximum": 100,
+          "description": "Maximum of the per-device p95 utilizations over the job."
+        },
+        "leakedContainers": { "$ref": "#/$defs/observedCount" },
+        "leakedVolumes": { "$ref": "#/$defs/observedCount" },
+        "leakedImages": { "$ref": "#/$defs/observedCount" },
+        "leakedNetworks": { "$ref": "#/$defs/observedCount" },
+        "storageCorruptionDetected": { "$ref": "#/$defs/observedFlag" },
+        "x64JobLeakageDetected": { "$ref": "#/$defs/observedFlag" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "triggerEvent": { "enum": ["workflow_dispatch", "push"] } } },
+          "then": { "properties": { "scheduledSlotUtc": { "type": "null" } } }
+        },
+        {
+          "if": { "properties": { "countsTowardQuota": { "const": true } } },
+          "then": {
+            "properties": {
+              "triggerEvent": { "const": "schedule" },
+              "conclusion": { "const": "success" },
+              "runAttempt": { "const": 1 },
+              "headBranch": { "const": "development/v1" },
+              "scheduledSlotUtc": { "$ref": "#/$defs/utcTimestamp" },
+              "durationSeconds": { "minimum": 1 },
+              "releaseBuildPassed": { "const": true },
+              "nativeUnitPassed": { "const": true },
+              "checksumVerified": { "const": true },
+              "moduleDiscoveryPassed": { "const": true },
+              "sqliteCatalogPassed": { "const": true },
+              "virtualSkySmokePassed": { "const": true },
+              "supplementalEvidenceRef": { "$ref": "#/$defs/nonBlank" },
+              "peakTempC": { "type": "number" },
+              "thermalHeadroomC": { "type": "number" },
+              "throttled": { "const": false },
+              "peakMemoryMiB": { "type": "number" },
+              "minAvailableMemoryMiB": { "type": "number" },
+              "peakSwapMiB": { "type": "number" },
+              "minFreeDiskGiB": { "type": "number" },
+              "minFreeInodes": { "type": "integer" },
+              "diskReadMiB": { "type": "number" },
+              "diskWriteMiB": { "type": "number" },
+              "diskP95UtilizationPercent": { "type": "number" },
+              "leakedContainers": { "const": 0 },
+              "leakedVolumes": { "const": 0 },
+              "leakedImages": { "const": 0 },
+              "leakedNetworks": { "const": 0 },
+              "storageCorruptionDetected": { "const": false },
+              "x64JobLeakageDetected": { "const": false }
+            }
+          }
+        }
+      ]
+    },
+    "noObservedHazards": {
+      "properties": {
+        "throttled": { "enum": [false, null] },
+        "leakedContainers": { "enum": [0, null] },
+        "leakedVolumes": { "enum": [0, null] },
+        "leakedImages": { "enum": [0, null] },
+        "leakedNetworks": { "enum": [0, null] },
+        "storageCorruptionDetected": { "enum": [false, null] },
+        "x64JobLeakageDetected": { "enum": [false, null] }
+      }
+    },
+    "incident": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["triggerEvent", "scheduledSlotUtc", "runId", "runAttempt", "classification", "disposition", "summary", "evidenceRef"],
+      "properties": {
+        "triggerEvent": { "enum": ["schedule", "workflow_dispatch", "push", "repository_dispatch", "missing-schedule"] },
+        "scheduledSlotUtc": { "$ref": "#/$defs/optionalTimestamp" },
+        "runId": { "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+        "runAttempt": { "oneOf": [{ "$ref": "#/$defs/attempt" }, { "type": "null" }] },
+        "classification": { "enum": ["external-transient", "product", "harness", "runner", "isolation", "evidence-gap", "unexplained"] },
+        "disposition": { "enum": ["open", "window-retained", "window-reset"] },
+        "summary": { "$ref": "#/$defs/nonBlank" },
+        "evidenceRef": { "$ref": "#/$defs/nonBlank" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "triggerEvent": { "const": "missing-schedule" } } },
+          "then": {
+            "properties": {
+              "scheduledSlotUtc": { "$ref": "#/$defs/utcTimestamp" },
+              "runId": { "type": "null" },
+              "runAttempt": { "type": "null" }
+            }
+          },
+          "else": {
+            "properties": {
+              "runId": { "$ref": "#/$defs/id" },
+              "runAttempt": { "$ref": "#/$defs/attempt" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "triggerEvent": { "enum": ["workflow_dispatch", "push", "repository_dispatch"] } } },
+          "then": { "properties": { "scheduledSlotUtc": { "type": "null" } } }
+        }
+      ]
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outcome", "rationale", "approver", "approvedAtUtc", "evidenceReviewRef"],
+      "properties": {
+        "outcome": { "enum": ["keep-advisory", "promote-bounded-subset-required", "extend-campaign"] },
+        "rationale": { "$ref": "#/$defs/nonBlank" },
+        "approver": { "$ref": "#/$defs/nonBlank" },
+        "approvedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+        "evidenceReviewRef": { "$ref": "#/$defs/nonBlank" },
+        "promotion": { "$ref": "#/$defs/promotion" }
+      },
+      "if": { "properties": { "outcome": { "const": "promote-bounded-subset-required" } } },
+      "then": { "required": ["promotion"] },
+      "else": { "properties": { "promotion": false } }
+    },
+    "promotion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["targetBranch", "requiredCheckContext", "workloadSteps", "eligibleRunnerCount", "failoverEvidenceRef"],
+      "properties": {
+        "targetBranch": { "$ref": "#/$defs/nonBlank" },
+        "requiredCheckContext": { "$ref": "#/$defs/nonBlank" },
+        "workloadSteps": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["release-build", "native-unit", "linux-arm64-publish", "canonical-catalog", "native-image", "virtualsky-smoke"] }
+        },
+        "eligibleRunnerCount": { "type": "integer", "minimum": 2 },
+        "failoverEvidenceRef": { "$ref": "#/$defs/nonBlank" }
+      }
+    }
+  }
+}
