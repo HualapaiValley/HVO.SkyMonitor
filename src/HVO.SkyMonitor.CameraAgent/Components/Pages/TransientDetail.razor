@@ -9,7 +9,7 @@
 <PageTitle>Event evidence</PageTitle>
 
 <div class="transient-detail archive-main">
-    <nav class="breadcrumb" aria-label="Breadcrumb"><a href="@BackUrl">Detected events</a><span>/</span><span aria-current="page">Candidate evidence</span></nav>
+    <nav class="breadcrumb" aria-label="Breadcrumb"><a href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "Detected events" : "Back to observing day")</a><span>/</span><span aria-current="page">Candidate evidence</span></nav>
     @if (_isLoading)
     {
         <header class="event-detail-heading"><h1>Event evidence</h1></header>
@@ -18,7 +18,7 @@
     else if (_errorMessage is not null || _detail is null || _evidence is null)
     {
         <header class="event-detail-heading"><h1>Event evidence</h1></header>
-        <section class="detail-state detail-state--error" role="alert"><div><strong>Candidate unavailable</strong><p>@(_errorMessage ?? "The requested transient candidate was not found.")</p></div><a class="btn btn-outline-light" href="@BackUrl">Return to events</a></section>
+        <section class="detail-state detail-state--error" role="alert"><div><strong>Candidate unavailable</strong><p>@(_errorMessage ?? "The requested transient candidate was not found.")</p></div><a class="btn btn-outline-light" href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "Return to events" : "Back to observing day")</a></section>
     }
     else
     {

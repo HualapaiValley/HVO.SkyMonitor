@@ -21,6 +21,9 @@ public sealed partial class TransientPage : SiteTimeComponent, IAsyncDisposable
 
     [Inject] internal ICameraAgentEventEvidenceUiService EventEvidence { get; set; } = default!;
     [Inject] internal IObservingDayCalendarProvider ObservingDays { get; set; } = default!;
+    [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
+    public string? DayReturn { get; set; }
+
     [Parameter, SupplyParameterFromQuery(Name = "classification")] public string? Classification { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "date")] public string? Date { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "month")] public string? Month { get; set; }
@@ -46,7 +49,7 @@ public sealed partial class TransientPage : SiteTimeComponent, IAsyncDisposable
         }
     }
     private DateTimeOffset RecordedUtc(CameraAgentTransientOperatorCandidate candidate)
-        => Evidence(candidate.CandidateId)?.RecordedUtc ?? candidate.CreatedUtc;
+        => ObservationRange ? candidate.TimelineUtc : Evidence(candidate.CandidateId)?.RecordedUtc ?? candidate.CreatedUtc;
     private DateOnly? ObservingDate(CameraAgentTransientOperatorCandidate candidate)
         => _calendar.TryResolve(RecordedUtc(candidate), out var day) ? day.Date : null;
     private string ObservingDateLabel(CameraAgentTransientOperatorCandidate candidate)
@@ -97,6 +100,8 @@ public sealed partial class TransientPage : SiteTimeComponent, IAsyncDisposable
     [Parameter, SupplyParameterFromQuery(Name = "from")] public string? From { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "to")] public string? To { get; set; }
 
+    [Parameter, SupplyParameterFromQuery(Name = "time")] public string? TimeBasis { get; set; }
+    private bool ObservationRange => TimeBasis == "observation";
     private bool HasRange => TryDate(From, out _) || TryDate(To, out _);
 
     private string RangeLabel => $"{(TryDate(From, out var from) && from is { } f ? FormatTime(f) : "the beginning")} and {(TryDate(To, out var to) && to is { } t ? FormatTime(t) : "now")}";
@@ -136,7 +141,7 @@ public sealed partial class TransientPage : SiteTimeComponent, IAsyncDisposable
                 return;
             }
             var result = await TransientService.GetPageAsync(
-                new CameraAgentTransientOperatorQuery(PageSize, Cursor, fromUtc, toUtc), cancellation.Token);
+                new CameraAgentTransientOperatorQuery(PageSize, Cursor, fromUtc, toUtc, ObservationRange), cancellation.Token);
             if (generation != Volatile.Read(ref _generation))
             {
                 return;

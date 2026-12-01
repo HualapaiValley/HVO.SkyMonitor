@@ -15,7 +15,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 [TestClass]
 [TestCategory("Unit")]
 [TestProperty("Area", "Transients")]
-public sealed class SqliteCameraAgentTransientOperatorProjectionTests
+public sealed partial class SqliteCameraAgentTransientOperatorProjectionTests
 {
     private static readonly DateTimeOffset Epoch = new(2026, 7, 20, 12, 0, 0, TimeSpan.Zero);
     private static readonly Guid CandidateId = Guid.Parse("10000000-0000-0000-0000-000000000001");

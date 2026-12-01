@@ -43,23 +43,37 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
             throw new CameraAgentTransientOperatorQueryException(
                 $"Page size must be between 1 and {MaximumPageSize}.");
         }
-        var from = query.FromUtc?.ToUniversalTime().ToUnixTimeMilliseconds();
-        var to = query.ToUtc?.ToUniversalTime().ToUnixTimeMilliseconds();
+        var from = query.UseObservationTime ? query.FromUtc?.UtcTicks : query.FromUtc?.ToUnixTimeMilliseconds();
+        var to = query.UseObservationTime ? query.ToUtc?.UtcTicks : query.ToUtc?.ToUnixTimeMilliseconds();
         if (from > to)
         {
             throw new CameraAgentTransientOperatorQueryException("The time range is invalid.");
         }
-        var cursor = DecodeCursor(query.Cursor, from, to);
+        var cursor = DecodeCursor(query.Cursor, from, to, query.UseObservationTime);
         await _rawIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         var hasRuntime = await RuntimeTableExistsAsync(connection, cancellationToken).ConfigureAwait(false);
-        using var command = CreateSummaryCommand(connection, cursor, from, to, pageSize, hasRuntime);
+        var hasSources = query.UseObservationTime &&
+            await TableExistsAsync(connection, "transient_candidate_sources", cancellationToken).ConfigureAwait(false);
+        using var command = CreateSummaryCommand(connection, cursor, from, to, pageSize, hasRuntime, query.UseObservationTime, hasSources);
+        long? total = query.UseObservationTime ? 0 : null;
         var rows = new List<SummaryRow>(pageSize + 1);
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                rows.Add(await ReadSummaryRowAsync(reader, cancellationToken).ConfigureAwait(false));
+                var row = await ReadSummaryRowAsync(reader, cancellationToken).ConfigureAwait(false);
+                if (query.UseObservationTime)
+                {
+                    var candidate = row.Candidate with
+                    {
+                        ObservationStartedUtc = await reader.IsDBNullAsync(12, cancellationToken).ConfigureAwait(false) ? null : new DateTimeOffset(reader.GetInt64(12), TimeSpan.Zero),
+                        ObservationEndedUtc = await reader.IsDBNullAsync(13, cancellationToken).ConfigureAwait(false) ? null : new DateTimeOffset(reader.GetInt64(13), TimeSpan.Zero)
+                    };
+                    row = row with { Candidate = candidate };
+                    total = reader.GetInt64(14);
+                }
+                rows.Add(row);
             }
         }
         var hasMore = rows.Count > pageSize;
@@ -69,7 +83,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         }
         return new CameraAgentTransientOperatorPage(
             rows.Select(static row => row.Candidate).ToArray(),
-            hasMore && rows.Count > 0 ? EncodeCursor(rows[^1], from, to) : null);
+            hasMore && rows.Count > 0 ? EncodeCursor(rows[^1], from, to, query.UseObservationTime) : null, total);
     }
 
     public async ValueTask<CameraAgentTransientOperatorDetail?> GetCandidateAsync(
@@ -529,7 +543,13 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
                 receipt.Event.LastObservedUtc,
                 receipt.Event.Observations.Count,
                 receipt.Event.Assessments.Count,
-                receipt.ReceiptIdentitySha256);
+                receipt.ReceiptIdentitySha256,
+                receipt.Event.Reviews.Count,
+                receipt.Event.Reviews.OrderBy(review => review.CreatedUtc).ThenBy(review => review.ReviewId).LastOrDefault()?.Disposition.ToString(),
+                receipt.Event.Assessments.OrderBy(assessment => assessment.CreatedUtc).ThenBy(assessment => assessment.AssessmentId)
+                    .LastOrDefault() is { } assessment ? new CameraAgentTransientAssessmentEvidence("Available",
+                        assessment.AssessmentId, assessment.Authority.ToString(), assessment.Classification.ToString(),
+                        assessment.MeteorSeverity?.ToString(), assessment.ConfidenceMillionths, assessment.EvidenceObservationIds.Count) : null);
 
     private static string StageState(bool available, string phase) => available
         ? "Available"
@@ -566,16 +586,16 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         }
     }
 
-    // The cursor carries the created-time range it was issued under so a
-    // keyset position is never applied to a different range.
-    private static string EncodeCursor(SummaryRow row, long? fromUnixMilliseconds, long? toUnixMilliseconds)
+    // Bind the keyset to both range and time basis. Legacy creation cursors use Unix milliseconds;
+    // observation cursors use UTC ticks so sub-millisecond boundaries survive paging.
+    private static string EncodeCursor(SummaryRow row, long? from, long? to, bool observed)
         => Convert.ToBase64String(Encoding.UTF8.GetBytes(
-            $"{row.CreatedUtc.ToUnixTimeMilliseconds()}:{row.CandidateId:N}:{RangeToken(fromUnixMilliseconds)}:{RangeToken(toUnixMilliseconds)}"))
+            $"{(observed ? "o:" : string.Empty)}{(observed ? row.Candidate.TimelineUtc.UtcTicks : row.CreatedUtc.ToUnixTimeMilliseconds())}:{row.CandidateId:N}:{RangeToken(from)}:{RangeToken(to)}"))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private static string RangeToken(long? value) => value?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "-";
 
-    private static Cursor? DecodeCursor(string? value, long? fromUnixMilliseconds, long? toUnixMilliseconds)
+    private static Cursor? DecodeCursor(string? value, long? from, long? to, bool observed)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -590,9 +610,12 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
             var normalized = value.Replace('-', '+').Replace('_', '/');
             normalized = normalized.PadRight(normalized.Length + (4 - normalized.Length % 4) % 4, '=');
             var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(normalized));
-            var parts = decoded.Split(':');
+            var observationCursor = decoded.StartsWith("o:", StringComparison.Ordinal);
+            if (observationCursor != observed)
+                throw new CameraAgentTransientOperatorQueryException("The cursor does not match the requested time basis.");
+            var parts = (observed ? decoded[2..] : decoded).Split(':');
             // A cursor issued before ranges existed carries two parts and is valid only without a range.
-            if (parts.Length == 2 && fromUnixMilliseconds is null && toUnixMilliseconds is null)
+            if (parts.Length == 2 && from is null && to is null)
             {
                 parts = [parts[0], parts[1], "-", "-"];
             }
@@ -600,19 +623,19 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
                     parts[0],
                     System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture,
-                    out var created) ||
+                    out var position) ||
                 !Guid.TryParseExact(parts[1], "N", out var candidateId) ||
                 candidateId == Guid.Empty)
             {
                 throw new CameraAgentTransientOperatorQueryException("The cursor is invalid.");
             }
-            if (!string.Equals(parts[2], RangeToken(fromUnixMilliseconds), StringComparison.Ordinal) ||
-                !string.Equals(parts[3], RangeToken(toUnixMilliseconds), StringComparison.Ordinal))
+            if (!string.Equals(parts[2], RangeToken(from), StringComparison.Ordinal) ||
+                !string.Equals(parts[3], RangeToken(to), StringComparison.Ordinal))
             {
                 throw new CameraAgentTransientOperatorQueryException("The cursor does not match the requested range.");
             }
-            _ = DateTimeOffset.FromUnixTimeMilliseconds(created);
-            return new(created, candidateId.ToString("N"));
+            _ = observed ? new DateTimeOffset(position, TimeSpan.Zero) : DateTimeOffset.FromUnixTimeMilliseconds(position);
+            return new(position, candidateId.ToString("N"));
         }
         catch (CameraAgentTransientOperatorQueryException)
         {
@@ -667,10 +690,10 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
     private static SqliteCommand CreateSummaryCommand(
         SqliteConnection connection,
         Cursor? cursor,
-        long? fromUnixMilliseconds,
-        long? toUnixMilliseconds,
+        long? from,
+        long? to,
         int pageSize,
-        bool hasRuntime)
+        bool hasRuntime, bool observed, bool hasSources)
     {
         var command = connection.CreateCommand();
         var runtimeColumns = hasRuntime
@@ -679,45 +702,98 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         var runtimeJoin = hasRuntime
             ? "LEFT JOIN transient_worker_candidates w ON w.candidate_id = j.candidate_id"
             : string.Empty;
+        // Final event receipts own observation bounds. Before finalization only the detector's
+        // center source locates the candidate; surrounding context frames are not event duration.
+        // Preserve tick precision at sunrise and for two observations within the same millisecond.
+        var cte = string.Empty;
+        var journal = "transient_candidates";
+        var position = "j.created_unix_ms";
+        var bounds = string.Empty;
+        if (observed)
+        {
+            connection.CreateFunction("utc_ticks", (string? stamp) => DateTimeOffset.TryParse(stamp,
+                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal,
+                out var time) ? time.UtcTicks : (long?)null, isDeterministic: true);
+            var centerJoin = hasSources ? """
+                LEFT JOIN transient_candidate_sources s ON s.candidate_id = c.candidate_id
+                    AND s.evidence_id = replace(json_extract(c.candidate_json, '$.centerEvidenceId'), '-', '')
+                """ : string.Empty;
+            var centerStart = hasSources ? "s.observation_started_utc_ticks" : "NULL";
+            var centerEnd = hasSources ? "s.observation_ended_utc_ticks" : "NULL";
+            var payloadCenter = """
+                FROM json_each(c.candidate_json, '$.contextSources') src
+                WHERE CASE WHEN src.type = 'object' THEN json_extract(src.value, '$.evidenceId') END
+                    = json_extract(c.candidate_json, '$.centerEvidenceId')
+                LIMIT 1
+                """;
+            cte = $"""
+                WITH documents AS (
+                    SELECT candidate_id, created_unix_ms,
+                        CASE WHEN json_valid(CAST(candidate_payload AS TEXT)) THEN CAST(candidate_payload AS TEXT) END AS candidate_json,
+                        CASE WHEN json_valid(CAST(finalization_payload AS TEXT)) THEN CAST(finalization_payload AS TEXT) END AS final_json
+                    FROM transient_candidates
+                ), bounds AS MATERIALIZED (
+                    SELECT c.candidate_id,
+                        coalesce(utc_ticks(json_extract(c.final_json, '$.event.firstObservedUtc')), {centerStart},
+                            (SELECT utc_ticks(json_extract(src.value, '$.observationStartedUtc')) {payloadCenter})) AS first_tick,
+                        coalesce(utc_ticks(json_extract(c.final_json, '$.event.lastObservedUtc')), {centerEnd},
+                            (SELECT utc_ticks(json_extract(src.value, '$.observationEndedUtc')) {payloadCenter})) AS last_tick,
+                        c.created_unix_ms * {TimeSpan.TicksPerMillisecond} + {DateTimeOffset.UnixEpoch.UtcTicks} AS created_tick
+                    FROM documents c {centerJoin}
+                ), matches AS (
+                    SELECT *, coalesce(first_tick, created_tick) AS position, count(*) OVER () AS total
+                    FROM bounds
+                    WHERE (coalesce(first_tick, created_tick) >= $from OR (first_tick IS NOT NULL AND last_tick > $from))
+                      AND coalesce(first_tick, created_tick) <= $to
+                )
+                """;
+            journal = "matches b JOIN transient_candidates";
+            position = "b.position";
+            bounds = ", b.first_tick, b.last_tick, b.total";
+        }
         var predicates = new List<string>(3);
+        if (observed) predicates.Add("b.candidate_id = j.candidate_id");
         if (cursor is not null)
         {
-            predicates.Add("(j.created_unix_ms < $cursor_created OR (j.created_unix_ms = $cursor_created AND j.candidate_id < $cursor_candidate))");
+            predicates.Add($"({position} < $cursor_created OR ({position} = $cursor_created AND j.candidate_id < $cursor_candidate))");
         }
-        if (fromUnixMilliseconds is not null)
+        if (!observed && from is not null)
         {
             predicates.Add("j.created_unix_ms >= $from");
         }
-        if (toUnixMilliseconds is not null)
+        if (!observed && to is not null)
         {
             predicates.Add("j.created_unix_ms <= $to");
         }
         var cursorPredicate = predicates.Count == 0 ? string.Empty : "WHERE " + string.Join(" AND ", predicates);
         command.CommandText = $"""
+            {cte}
             SELECT j.candidate_id, j.event_id, j.state, j.phase,
                    j.created_unix_ms, j.updated_unix_ms,
                    j.candidate_state,
                    j.candidate_payload IS NOT NULL,
                    j.finalization_payload IS NOT NULL,
-                   {runtimeColumns}
-            FROM transient_candidates j
+                   {runtimeColumns}{bounds}
+            FROM {journal} j
             {runtimeJoin}
             {cursorPredicate}
-            ORDER BY j.created_unix_ms DESC, j.candidate_id DESC
+            ORDER BY {position} DESC, j.candidate_id DESC
             LIMIT $limit;
             """;
         if (cursor is not null)
         {
-            command.Parameters.AddWithValue("$cursor_created", cursor.CreatedUnixMilliseconds);
+            command.Parameters.AddWithValue("$cursor_created", cursor.Position);
             command.Parameters.AddWithValue("$cursor_candidate", cursor.CandidateId);
         }
-        if (fromUnixMilliseconds is not null)
+        if (observed)
         {
-            command.Parameters.AddWithValue("$from", fromUnixMilliseconds.Value);
+            command.Parameters.AddWithValue("$from", from.GetValueOrDefault(DateTimeOffset.MinValue.UtcTicks));
+            command.Parameters.AddWithValue("$to", to.GetValueOrDefault(DateTimeOffset.MaxValue.UtcTicks));
         }
-        if (toUnixMilliseconds is not null)
+        else
         {
-            command.Parameters.AddWithValue("$to", toUnixMilliseconds.Value);
+            if (from is { } lower) command.Parameters.AddWithValue("$from", lower);
+            if (to is { } upper) command.Parameters.AddWithValue("$to", upper);
         }
         command.Parameters.AddWithValue("$limit", pageSize + 1);
         return command;
@@ -761,7 +837,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         => new("Durable transient operator evidence is corrupt.");
 
     private sealed record Payload(string Identity, byte[] Bytes);
-    private sealed record Cursor(long CreatedUnixMilliseconds, string CandidateId);
+    private sealed record Cursor(long Position, string CandidateId);
     private sealed record SummaryRow(
         CameraAgentTransientOperatorCandidate Candidate,
         DateTimeOffset CreatedUtc,

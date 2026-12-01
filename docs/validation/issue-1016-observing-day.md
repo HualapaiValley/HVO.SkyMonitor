@@ -1,9 +1,10 @@
 # Observing Day acceptance reconciliation (#1016)
 
-Status: **partial implementation evidence; full issue implementation and visual acceptance remain open**.
-Target profile: `development-v1`. Tier B UI work; the operator additionally
-requires the complete local Unit/Integration, warning-clean Debug/Release and
-format gate. Starting target: `7d5ec63b09a67ab4b675ba6a29641013df1247d8`.
+The AC1–6 software slice targets `development/v1`. Issue #1016 stays open for
+the same-night Playwright comparison and owner review on the fresh Silo canary
+in [#1975](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1975).
+The earlier implementation and reference captures below started at
+`7d5ec63b09a67ab4b675ba6a29641013df1247d8`.
 
 The exact design authority is `docs/prototypes/pipeline-operations/day.html`
 at `b9da049ed4e1d06f9c73c5652d4ff73e392f067e`, with its styles and scripts.
@@ -55,39 +56,29 @@ are 369.20px wide and appear in one column before events and automations.
   unavailable statement. Another capture is never substituted. Its factual
   selection caption overlays the hero, and product cards stack at 650px.
 
-The timeline has its own Razor/code-behind/scoped CSS. No product selection,
-generation, state, or historical attribution was changed. The #1709/PR #1728
-time-lapse slot is now inherited through the target merge at `2a7a7233`;
-its state logic and product markup are preserved. PR #1732 owns the daily
-summary. Full three-slot fidelity, retained metadata and real-state navigation
-remain to be established; inheriting the time-lapse work does not prove them.
-The correction aligns available/unavailable hourly slot geometry only.
+## Software evidence for the current slice
 
-## Criterion audit
-
-All issue acceptance checkboxes remain unchecked pending reviewed evidence.
-“Covered” below describes software regression coverage, not owner acceptance.
-
-| Original criterion | Current software evidence | Remaining acceptance |
+| Criterion | Delivered behavior | Behavioral evidence |
 | --- | --- | --- |
-| Archive navigation, heading, previous/next, selected range and calendar | Existing `ArchivePagesTests` cover exact return/range links, invalid dates and calendar versions; new HTTP Integration cases cover empty and invalid days. Sunrise ownership is retained, with explicit legacy noon mode. | Review desktop/mobile navigation on the pinned real snapshot. |
-| Representative hero and factual health panel | Exact-day archive policy retained; new Unit preview-failure case and real VirtualSky HTTP Integration verify the representative's capture and image destination. Unknown cloud remains unassessed. | Review real hero/facts ratio, selection, quality/integration/count facts and partial states. |
-| Proportional timeline, gaps, evidence times and unavailable lanes | New timeline Unit cases cover half-open boundaries, precise sparse widths, gaps, absent lanes, truncation, exact links, DST and UTC fallback. | Candidate summary is creation-time filtered and lacks observation times. It explicitly says record time, not observation time; reconcile with #991 evidence before claiming this criterion. Review real timeline geometry and historical schedule caveats. |
-| Three daily product slots with durable state and artifact navigation | Delivered still-product behavior and inherited #1709 time-lapse state retained; no generator changes. | #1713/PR #1732 remains separately owned. Establish consistent slots, retained source-count/creation facts, actual IDs/lineage/span, available/unavailable states and exact-day navigation. Current delivered product UI can show more than three tiles. |
-| Event preview and scheduled automations | Delivered local-candidate links and actual bounded automation-run history retained. No confirmed meteor, quality, confidence, duration, media or authoritative-review facts are invented. | Existing candidate summary is not the complete evidence-backed event preview. Reconcile independent media/classification/review availability under #991, and pin real definition/run evidence. |
-| Empty/loading/error/retry, focus, phone stacking and 44px controls | Existing page tests retained; new empty-lane/preview-failure cases, explicit focus styles and phone stacking. Glyph-sized marker targets have equivalent 44px candidate-list links. Browser regressions hit-test and click two newest-first records at 10/15/20/30/43px separation at desktop/phone sizes. | Full-page control/mobile measurements and Day retry-to-success/exact-preview recovery remain open. Coincident glyphs use the equivalent full-size list. |
-| Real before/reference/after at 1440x900 and 390x844 | No production evidence asserted. VirtualSky tests are automated software evidence only. | Approved real-state source, immutable snapshot, screenshots and owner review are absent. No fixture substitution is acceptable. |
-| State matrix, side-by-side and pixel/overlay comparisons, interactions | Numerical timeline regression assertions retained. | Real visual comparison and interaction recording remain open; rough/source-level fidelity is not acceptance. |
-| Reviewed evidence and ownership boundaries | #988 remains delivered; #993 generation and #991 events retain their ownership. | #1016 remains open; this PR references it without a closure directive. |
+| AC1 · Navigation | Direct and ranged capture/event links carry the selected date and calendar back to the day. The product library filters the exact report date. | `ArchivePagesTests`, `ObservedRangeSelectsFinalBoundsAcrossCreationDaysBeforePagingAndBindsItsCursor`, and the authenticated capture round trip in `ObservingDayEvidenceIntegrationTests`. |
+| AC2 · Night facts | Committed captures retain their exposure instants when duration is missing. The sum discloses its denominator. Usability means usable for source detection in a retained exposure measurement. Cloud reports the latest available assessment and its time. Event and review counts name the number of distinct events with final evidence. | `ObservingDayGalleryFactsTests` checks legacy/malformed durations, zero, and the next period boundary. `ObservingDayFidelityTests` exercises mixed quality, incomplete integration and independent review availability. |
+| AC3 · Timeline | Selection precedes pagination. A final event's observation bounds take precedence, then the candidate's center source, then creation time. Intervals crossing a boundary appear on both affected days. The marker clips to the visible period. Usability and cloud marks show only measured exposures. | SQLite `ObservedRange*` cases cover cross-day creation, overlap, sub-millisecond boundaries, paging and cursor provenance. Component tests verify positions, missing lanes, clipped sparse capture bins, DST and record-time labels. |
+| AC4 · Products | The primary grid has star trail, keogram and time-lapse slots. Each displays retained source count, observation span and creation time or an explicit unavailable state. The daily summary and job history remain accessible below it. Available videos and hourly segments belong to the selected source-period identity. | `ThreePrimarySlotsCarryLineageAndDayFilteredBrowseWithSeparateSummary`, `ArchivePagesTests`, daily-summary viewer and time-lapse state tests cover lineage, partial/missing records, viewer links, retry and alternate periods. |
+| AC5 · Events and automation | Source preview, detector classification and confidence, observed duration, centered status, and final review records have independent availability. Automation names come from the frozen occurrence or a matching definition revision, with the definition ID as fallback. | `CandidateMediaAssessmentFinalReviewAndCenteredEvidenceCanArriveSeparately` and `AutomationRowsPreferFrozenNamesThenMatchingRevisionsAndFinallyTheId` exercise independent sources, absent receipts, and renamed definitions. |
+| AC6 · Recovery and access | The page retries a failed day read at the same date and interpretation. A failed representative image retries that exact capture, with keyboard focus returned to its link. The long list provides a full-size alternative to overlapping timeline glyphs. | `SameDayRetryRecoversAndFailedPreviewRetriesExactlyTheOriginalCapture`, the existing stale-navigation tests, and `ObservingDayTimelineBrowserTests` cover the recovery, focus targets and responsive navigation. |
+
+The gallery test reads a quantified cloud assessment from its retained Silo
+artifact and verifies that it appears only on the capture's observing day.
+The automation store test renames a definition, reopens SQLite and checks the
+original name on both sides of the half-open day boundary. A queued generation
+request keeps the last published daily video and its lineage available.
+
+The SQL quality read checks the newest 32 completed outputs of each measurement
+type per day and discloses truncation. Cloud coverage and exposure usability
+are independent. A zero-cloud sample does not establish conditions between
+exposures. A local classifier score does not establish human review.
 
 ## Required real-state evidence packet
-
-The full issue also still needs observation-evidence day association,
-independent quality/event/media/review facts, consistent product slots and
-retained source-count/created-time facts, exact-day navigation/return, actual
-automation definition names with historical/missing-definition fallback, and
-Day retry/recovery evidence. These are implementation/evidence gaps, not Low
-findings or gaps explained away by the absence of production screenshots.
 
 Before any owner acceptance, retain a manifest with the observing date, calendar
 version and resolved UTC boundaries, site/timezone and fallback state,
@@ -106,38 +97,17 @@ and pointer previous/next, exact capture/event/product/automation destinations,
 range preservation, retry and return-focus behavior. Explain data differences
 separately from layout differences. Never populate production with test fixtures.
 
-No deployed CameraAgent container or existing retained #1016 evidence packet was
-found on this work host. The operator prohibits deployment, production restart,
-networking and secret changes; this work does not request or perform those
-actions. An approved existing read-only source or later owner-run supported
-rollout is needed for the real before/after packet. No acceptance or production
-qualification is inferred from local tests or development-v1 checks.
+The production comparison uses a real night captured after the #1975 fresh
+installation. The retained prototype captures and automated fixtures cover
+different evidence. All issue acceptance checkboxes await owner review of the
+real packet.
 
-## Reproduction and retained local evidence
+## Reproduction
 
-Use SDK 10.0.402 and `HVO.SkyMonitor.v9.slnx`. Run the classifier on the committed
-review range; retain its output with the gate ledger. The full local gate is the
-block in `AGENTS.md`, with canonical `tests/coverage.runsettings` and XPlat
-coverage for both selections. Unit must pass with
-`DOCKER_HOST=unix:///tmp/hvo-no-docker.sock`; Integration uses Docker.
-
-Focused tests:
-
-```bash
-dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj --configuration Release --filter 'FullyQualifiedName~ObservingDayEvidenceTests|FullyQualifiedName~ArchivePagesTests'
-dotnet test tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj --configuration Release --filter 'FullyQualifiedName~ObservingDayEvidenceIntegrationTests'
-```
-
-The Integration cases use the real in-process host and SQLite archive. The
-available-preview case waits for normal VirtualSky acquisition, checks the
-selected period, follows the thumbnail's real retained-artifact redirect, opens
-the exact capture page, and verifies the artifact belongs to that capture.
-This requires no physical camera, production state or live provider.
-
-The PR's append-only ledger records the exact head, classifier, full gate
-results/counts and independent review. Local logs, TRX and coverage are retained
-under `TestResults/issue-1016/` in this worktree; they are not production visual
-acceptance evidence.
+Use SDK 10.0.402. Run the CameraAgent Unit project with Docker disabled, the
+`ObservingDayEvidenceIntegrationTests` class with the supported Linux Silo, and
+the category and connection-pool contract checks. The branch handoff on #1016
+records counts, timings, candidate SHA and merge base.
 
 ## Browser execution and qualification limitation (review O1)
 

@@ -26,7 +26,7 @@
                 <p class="eyebrow">Archive / observing day</p>
                 <div class="day-title">
                     <a class="btn btn-outline-light btn-sm day-title__step" href="@DayUrl(-1)" aria-label="Previous observing day"><i class="bi bi-chevron-left" aria-hidden="true"></i></a>
-                    <h1 id="day-heading" tabindex="-1">@DayTitle</h1>
+                    <h1 id="day-heading" tabindex="-1" @ref="_heading">@DayTitle</h1>
                     <a class="btn btn-outline-light btn-sm day-title__step" href="@DayUrl(1)" aria-label="Next observing day"><i class="bi bi-chevron-right" aria-hidden="true"></i></a>
                 </div>
                 <p class="day-lead">@DayLead</p>
@@ -51,7 +51,7 @@
         else if (_errorMessage is not null)
         {
             <PageStateNotice Kind="PageStateNotice.PageStateKind.Error" Title="Observing day unavailable" Message="@_errorMessage">
-                <button type="button" class="btn btn-outline-light btn-sm" @onclick="LoadAsync">Try again</button>
+                <button type="button" class="btn btn-outline-light btn-sm" @onclick="RetryDayAsync">Try again</button>
             </PageStateNotice>
         }
         else if (_view is { } view)
@@ -60,7 +60,7 @@
                 <div class="day-hero__image">
                     @if (view.RepresentativeCaptureId is { } representative)
                     {
-                        <a href="/gallery/@representative.ToString("D")" aria-label="Open the representative capture">
+                        <a @ref="_representativeLink" href="@ArchiveCalendarPage.WithDayReturn($"/gallery/{representative:D}", view.Day.Day)" aria-label="Open the representative capture">
                             @if (_failedRepresentativePreviews.Contains(representative))
                             {
                                 <span class="day-hero__empty" role="status"><strong>Representative preview unavailable</strong><span>Open this capture to inspect its retained evidence. No other image has been substituted.</span></span>
@@ -70,6 +70,10 @@
                                 <RetainedPreviewImage Source="@ArchiveCalendarPage.ThumbnailUrl(representative)" Alt="@($"Representative capture of {DayTitle}")" OnFailure="() => _failedRepresentativePreviews.Add(representative)" />
                             }
                         </a>
+                        @if (_failedRepresentativePreviews.Contains(representative))
+                        {
+                            <button type="button" class="btn btn-outline-light day-hero__retry" aria-label="Retry the representative capture preview" @onclick="() => RetryPreviewAsync(representative)">Retry preview</button>
+                        }
                         <p class="day-hero__caption"><span>Representative capture</span><strong>@RepresentativeCaption(view)</strong></p>
                     }
                     else
@@ -86,10 +90,17 @@
                         <div><dt>Scheduled window</dt><dd>@ScheduledWindow(view)</dd></div>
                         <div><dt>Capture coverage</dt><dd>@Coverage(view)</dd></div>
                         <div><dt>Retained captures</dt><dd>@view.Day.CaptureCount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)</dd></div>
-                        <div><dt>Cloud quality</dt><dd>Not assessed for this day</dd></div>
-                        <div><dt>Total integration</dt><dd>@FormatDuration(view.TotalIntegration)</dd></div>
+                        <div><dt>Usable captures</dt><dd>@UsableFact(view)</dd></div>
+                        <div><dt>Cloud quality</dt><dd>@CloudFact(view)</dd></div>
+                        <div><dt>Total integration</dt><dd>@IntegrationFact(view)</dd></div>
                         <div><dt>Local candidates</dt><dd>@view.Day.CandidateCount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)</dd></div>
+                        <div><dt>Validated events</dt><dd>@EventFact(view, reviews: false)</dd></div>
+                        <div><dt>Reviewed events</dt><dd>@EventFact(view, reviews: true)</dd></div>
                     </dl>
+                    @if (view.QualitySamplesTruncated)
+                    {
+                        <p class="day-facts__note">Partial quality history. Only the latest @CameraAgentObservingDayDetail.QualitySampleLimit captures with each measurement type were checked.</p>
+                    }
                     @if (view.Schedule is not null)
                     {
                         <p class="day-facts__note" role="note">Windows come from the active schedule definition; operator overrides and manual pause are not reflected.@(view.Schedule.ActiveRevisionCaveat ? " This night predates the active revision, which was created after it." : "")</p>
@@ -98,11 +109,11 @@
             </section>
 
             <ObservingDayTimeline Day="@view.Day.Day" ExposureInstantsUtc="@view.ExposureInstantsUtc"
-                                  ScheduleWindows="@view.Schedule?.OpenWindows" Candidates="@view.Candidates"
+                                  QualitySamples="@view.QualitySamples" ScheduleWindows="@view.Schedule?.OpenWindows" Candidates="@view.Candidates"
                                   CandidatesTruncated="@view.CandidatesTruncated" ActiveRevisionCaveat="@(view.Schedule?.ActiveRevisionCaveat == true)" />
 
             <section class="daily-products" aria-label="Generated products" aria-busy="@(_nightlyLoading ? "true" : "false")">
-                <header><div><p class="eyebrow">Nightly products</p><h2>Generated products</h2><p>Recorded evaluations of this sunrise period. No capture image is substituted for a product.</p></div><a href="@ProductsPage.RetainedPath">Browse retained outputs</a></header>
+                <header><div><p class="eyebrow">Nightly products</p><h2>Generated products</h2><p>Recorded evaluations of this sunrise period. No capture image is substituted for a product.</p></div><a href="@ArchiveCalendarPage.WithDayReturn($"/archive/products?day={DateText}", view.Day.Day)">View all products</a></header>
                 @if (view.Day.Day.SunrisePeriod is null)
                 {
                     <p class="daily-products__note" role="note">Nightly products belong to sunrise report dates, so this noon-to-noon view does not show them. <a href="@SunriseDayUrl">Switch to sunrise periods</a></p>
@@ -119,13 +130,13 @@
                 {
                     var sample = _nightly.TimeLapseSample;
                     var cards = Cards(view, period, _nightly.Day);
-                    <div class="product-slots">
-                        @foreach (var card in cards)
-                        {
-                            var kind = card.Kind;
-                            var label = NightlyProductLinks.KindLabel(kind);
-                            var noun = NightlyProductLinks.KindNoun(kind);
-                            <article class="product-slot" data-product-kind="@noun" data-nightly-state="@card.Badge.CssClass" aria-label="Nightly @noun">
+                    RenderFragment StillTile(ProductCard card)
+                    {
+                        var kind = card.Kind;
+                        var label = NightlyProductLinks.KindLabel(kind);
+                        var noun = NightlyProductLinks.KindNoun(kind);
+                        return
+                            @<article class="product-slot" data-product-kind="@noun" data-nightly-state="@card.Badge.CssClass" aria-label="Nightly @noun">
                                 @if (CanOpen(card))
                                 {
                                     <button type="button" id="@TileId(kind)" class="product-slot__media" aria-haspopup="dialog" aria-label="@($"Open the nightly {noun} of {DayTitle} and its details")" @onclick="() => OpenViewer(kind)">
@@ -150,6 +161,11 @@
                                 }
                                 <h3>@label</h3>
                                 <p>@ProductFacts(card)</p>
+                                <dl class="product-slot__facts">
+                                    <div><dt>Sources</dt><dd>@(card.Product?.SourceCount.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) ?? "Unavailable")</dd></div>
+                                    <div><dt>Observation span</dt><dd>@(card.Product is { } retained ? LocalSpan(retained.FirstObservationUtc, retained.LastObservationUtc) : "Unavailable")</dd></div>
+                                    <div><dt>Created</dt><dd>@(card.Product is { } created ? LocalDateTime(created.CreatedUtc) : "Unavailable")</dd></div>
+                                </dl>
                                 <div class="product-slot__chips">
                                     <span class="hvo-chip @ChipClass(card.Badge.State)" title="@card.Badge.Description">@ChipLabel(card.Badge.State)</span>
                                     @if (card.Hours.Count > 0)
@@ -157,16 +173,27 @@
                                         <span class="product-slot__hourly">@HourlySummary(card)</span>
                                     }
                                 </div>
-                            </article>
-                        }
-                        @if (_nightly.TimeLapses is { } videos && (videos.Jobs.Count > 0 || sample is null))
+                            </article>;
+                    }
+                    var videos = VideosForPeriod(_nightly.TimeLapses, period.IdentitySha256);
+                    var dailyJobs = videos?.Jobs.Where(job => job.ParentJobId is null && job.Window.Policy.Kind == LocalAutomationSourceWindowKind.SunriseDay)
+                        .OrderByDescending(job => job.UpdatedUtc).ThenBy(job => job.JobId).ToList() ?? [];
+                    var dailyJob = dailyJobs.FirstOrDefault();
+                    var publishedIds = dailyJobs.Where(job => job.ProductId.HasValue).Select(job => job.ProductId!.Value).ToHashSet();
+                    var video = videos?.Products.Where(product => product.IsDaily && !product.IsGapFiller && publishedIds.Contains(product.ProductId))
+                        .OrderByDescending(product => product.CreatedUtc).ThenBy(product => product.ProductId).FirstOrDefault();
+                    var videoFacts = VideoFacts(video, videos);
+                    <div class="product-slots" aria-label="Primary daily products">
+                        @foreach (var still in cards.Where(card => card.Kind != NightlyProductKind.DailySummary))
                         {
-                            <TimeLapseDayProducts Day="@videos" Enabled="@_nightly.TimeLapseGenerationEnabled" />
+                            @StillTile(still)
                         }
-                        else
-                        {
                         <article class="product-slot @(sample is null ? "product-slot--pending" : "product-slot--sample")" data-product-kind="time-lapse" aria-label="Night time-lapse">
-                            @if (sample is not null)
+                            @if (video is not null)
+                            {
+                                <a class="product-slot__media" href="@ArchiveCalendarPage.WithDayReturn(TimeLapseLinks.Detail(video.ProductId), view.Day.Day)" aria-label="Open the recorded daily time-lapse"><i class="bi bi-play-circle" aria-hidden="true"></i>Open video</a>
+                            }
+                            else if (sample is not null && dailyJob is null)
                             {
                                 <button type="button" id="@TimeLapseTileId" class="product-slot__media" aria-haspopup="dialog" aria-label="Play the time-lapse sample, not generated from this night" @onclick="OpenTimeLapse">
                                     <span class="product-slot__play"><i class="bi bi-play-circle" aria-hidden="true"></i>Play sample</span>
@@ -178,14 +205,41 @@
                                 <div class="product-slot__media" aria-hidden="true"><i class="bi bi-film"></i></div>
                             }
                             <h3>Night time-lapse</h3>
-                            <p>@TimeLapseState.Message @(sample is null ? "Nothing is substituted for it." : "A configured sample can be played; it was not generated from this night and is not counted as a product.")</p>
+                            @if (dailyJob is not null)
+                            {
+                                <p>Latest daily job: @TimeLapseDayProducts.StateLabel(dailyJob.State) @dailyJob.ReasonCode</p>
+                                @if (dailyJob.ProductId.HasValue && !videos!.Products.Any(product => product.ProductId == dailyJob.ProductId))
+                                {
+                                    <p>Video metadata unavailable for this job.</p>
+                                }
+                                @if (video is not null && video.ProductId != dailyJob.ProductId)
+                                {
+                                    <p>Showing the latest retained daily video.</p>
+                                }
+                            }
+                            else
+                            {
+                                <p>@(videos is { Jobs.Count: > 0 } ? "Hourly jobs are recorded. No daily time-lapse was requested." : TimeLapseState.Message) @(sample is null ? "Nothing is substituted for it." : "A configured sample can be played; it was not generated from this night and is not counted as a product.")</p>
+                            }
+                            <dl class="product-slot__facts">
+                                <div><dt>Sources</dt><dd>@videoFacts.Sources</dd></div>
+                                <div><dt>Observation span</dt><dd>@videoFacts.Span</dd></div>
+                                <div><dt>Created</dt><dd>@(video is null ? "Unavailable" : LocalDateTime(video.CreatedUtc))</dd></div>
+                            </dl>
                             <div class="product-slot__chips">
-                                <span class="hvo-chip hvo-chip--neutral">@TimeLapseState.Label</span>
-                                @if (sample is not null) { <span class="hvo-chip hvo-chip--info">Sample</span> }
+                                <span class="hvo-chip hvo-chip--neutral">@(video?.HasGaps == true ? "Partial coverage" : video is not null ? "Produced" : dailyJob is not null ? TimeLapseDayProducts.StateLabel(dailyJob.State) : TimeLapseState.Label)</span>
+                                @if (sample is not null && dailyJob is null) { <span class="hvo-chip hvo-chip--info">Sample</span> }
                             </div>
                         </article>
-                        }
                     </div>
+                    <details class="daily-products__additional">
+                        <summary>Daily summary and time-lapse jobs</summary>
+                        @StillTile(cards.Single(card => card.Kind == NightlyProductKind.DailySummary))
+                        @if (videos is { Jobs.Count: > 0 })
+                        {
+                            <TimeLapseDayProducts Day="@videos" DayReturn="@ArchiveCalendarPage.DayUrl(view.Day.Day)" Enabled="@_nightly.TimeLapseGenerationEnabled" />
+                        }
+                    </details>
                     var viewed = _viewerKind is { } viewedKind ? cards.Find(card => card.Kind == viewedKind) : null;
                     var viewedId = viewed?.Product?.ProductId;
                     <LargeImageViewer Open="@ViewerOpen(viewed, sample)" OpenChanged="ViewerOpenChanged" Eyebrow="@(viewed is null ? "Sample, not from this night" : "Nightly product")" Title="@ViewerTitle(viewed)" CloseLabel="Close the product viewer" Source="@ViewerSource(viewed)" Alt="@(viewed is null ? "" : $"Nightly {NightlyProductLinks.KindNoun(viewed.Kind)} of {DayTitle}")" TriggerId="@ViewerTriggerId" OnImageError="() => MarkViewedPreviewFailed(viewedId)">
@@ -245,7 +299,7 @@
                                                     <li>
                                                         @if (hour.FinalProduct is { } hourly)
                                                         {
-                                                            <a href="@NightlyProductLinks.Detail(hourly.ProductId)" title="@HourTitle(hour)" aria-label="@($"Hourly {noun} {HourTitle(hour)}")">@HourLabel(viewed, hour)</a>
+                                                            <a href="@ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(hourly.ProductId), view.Day.Day)" title="@HourTitle(hour)" aria-label="@($"Hourly {noun} {HourTitle(hour)}")">@HourLabel(viewed, hour)</a>
                                                         }
                                                         else
                                                         {
@@ -259,7 +313,7 @@
                                     @if (viewed.Product is { } linked)
                                     {
                                         <div class="product-viewer__actions">
-                                            <a class="btn btn-outline-light btn-sm" href="@NightlyProductLinks.Detail(linked.ProductId)">Product detail</a>
+                                            <a class="btn btn-outline-light btn-sm" href="@ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(linked.ProductId), view.Day.Day)">Product detail</a>
                                             <a class="btn btn-outline-light btn-sm" href="@NightlyProductLinks.PreviewDownload(linked.ProductId)" download>Download preview</a>
                                         </div>
                                     }
@@ -284,7 +338,7 @@
                                                 <li>
                                                     @NightlyProductLinks.KindLabel(kind): @OtherPeriodFacts(_nightly.Day, other, kind)@if (nightly is not null)
                                                     {
-                                                        <text> · </text><a href="@NightlyProductLinks.Detail(nightly.ProductId)">Product detail</a>
+                                                        <text> · </text><a href="@ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(nightly.ProductId), view.Day.Day)">Product detail</a>
                                                     }
                                                 </li>
                                             }
@@ -294,6 +348,19 @@
                             </ul>
                         </div>
                     }
+                }
+                @if (view.Day.Day.SunrisePeriod is null || _nightly is null)
+                {
+                    <div class="product-slots" aria-label="Primary daily products">
+                        @foreach (var label in new[] { "Star trail", "Keogram", "Night time-lapse" })
+                        {
+                            <article class="product-slot" aria-label="@label">
+                                <h3>@label</h3>
+                                <p>@(view.Day.Day.SunrisePeriod is null ? "Unavailable for a legacy noon period" : _nightlyLoading ? "Loading" : "Product status unavailable")</p>
+                                <dl class="product-slot__facts"><div><dt>Sources</dt><dd>Unavailable</dd></div><div><dt>Observation span</dt><dd>Unavailable</dd></div><div><dt>Created</dt><dd>Unavailable</dd></div></dl>
+                            </article>
+                        }
+                    </div>
                 }
             </section>
 
@@ -309,7 +376,24 @@
                         <ol class="candidate-list">
                             @foreach (var candidate in view.Candidates)
                             {
-                                <li><a href="/transients/@candidate.CandidateId.ToString("D")"><strong>@LocalTime(candidate.CreatedUtc)</strong><span>@OperationsPage.SplitWords(candidate.CandidateState)</span><small>@OperationsPage.SplitWords(candidate.WorkflowPhase)</small></a></li>
+                                var evidence = view.EventEvidence.GetValueOrDefault(candidate.CandidateId);
+                                var final = evidence?.Detail.FinalEvidence;
+                                var assessment = final?.LatestAssessment ?? evidence?.Detail.AssessmentEvidence;
+                                <li>
+                                    <a href="@ArchiveCalendarPage.WithDayReturn($"/transients/{candidate.CandidateId:D}", view.Day.Day)"><strong>@LocalTime(candidate.TimelineUtc)</strong><span>@OperationsPage.SplitWords(candidate.CandidateState)</span><small>@OperationsPage.SplitWords(candidate.WorkflowPhase)</small></a>
+                                    @if (evidence?.Reference?.Image?.PreviewUrl is { } preview && !_failedEventPreviews.Contains(candidate.CandidateId))
+                                    {
+                                        <RetainedPreviewImage Source="@preview.OriginalString" Alt="Reference frame for this candidate" OnFailure="() => _failedEventPreviews.Add(candidate.CandidateId)" />
+                                    }
+                                    else { <p>Source preview unavailable</p> }
+                                    <dl class="event-facts">
+                                        <div><dt>Classification</dt><dd>@(evidence is null ? "Unavailable" : CameraAgentEventFacts.Classification(assessment))</dd></div>
+                                        <div><dt>Confidence</dt><dd>@CameraAgentEventFacts.Confidence(assessment)</dd></div>
+                                        <div><dt>Observed duration</dt><dd>@EventDuration(final)</dd></div>
+                                        <div><dt>Centered evidence</dt><dd>@(evidence?.Detail.CenteredEvidence is { State: "Available", CenteredContextConverged: { } centered } ? (centered ? "Converged" : "Incomplete") : "Unavailable")</dd></div>
+                                        <div><dt>Recorded reviews</dt><dd>@(final is { State: "Available", ReviewCount: { } reviews } ? reviews.ToString(System.Globalization.CultureInfo.InvariantCulture) : "Unavailable") @final?.LatestReviewDisposition</dd></div>
+                                    </dl>
+                                </li>
                             }
                         </ol>
                         @if (view.CandidatesTruncated)
@@ -329,7 +413,7 @@
                         <ol class="automation-list">
                             @foreach (var run in view.AutomationRuns)
                             {
-                                <li class="automation-run automation-run--@run.Outcome.ToString().ToLowerInvariant()"><div><strong>@run.DefinitionId</strong><span>@OperationsPage.SplitWords(run.Outcome.ToString())@(string.IsNullOrWhiteSpace(run.Detail) ? "" : $" / {run.Detail}")</span></div><time datetime="@run.ScheduledForUtc.ToString("O")">@LocalTime(run.ScheduledForUtc)</time></li>
+                                <li class="automation-run automation-run--@run.Outcome.ToString().ToLowerInvariant()"><div><strong>@view.AutomationNames.GetValueOrDefault(run.Sequence, run.DefinitionId)</strong><span>@OperationsPage.SplitWords(run.Outcome.ToString())@(string.IsNullOrWhiteSpace(run.Detail) ? "" : $" / {run.Detail}")</span></div><time datetime="@run.ScheduledForUtc.ToString("O")">@LocalTime(run.ScheduledForUtc)</time></li>
                             }
                         </ol>
                     }

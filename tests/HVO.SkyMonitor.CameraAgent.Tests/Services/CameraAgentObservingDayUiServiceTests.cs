@@ -70,7 +70,7 @@ public sealed class CameraAgentObservingDayUiServiceTests
         // A real, uninitialized coordinator truthfully has no active schedule and touches no persistence/module.
         using var schedule = new CaptureScheduleRuntimeCoordinator(null!, null!, null!, null!, null!, TimeProvider.System);
         var service = new CameraAgentObservingDayUiService(authentication.Object, authorization.Object, archive.Object,
-            transients.Object, automations.Object, schedule, NullLogger<CameraAgentObservingDayUiService>.Instance);
+            transients.Object, automations.Object, schedule, NullLogger<CameraAgentObservingDayUiService>.Instance, Mock.Of<ICameraAgentEventEvidenceUiService>());
 
         var result = await service.GetAsync(date, SunriseReportingPeriod.CurrentVersion, CancellationToken.None)
             .ConfigureAwait(false);

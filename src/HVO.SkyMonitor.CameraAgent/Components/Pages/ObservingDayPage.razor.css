@@ -34,7 +34,7 @@
 .daily-products { margin-top: 1.1rem; }
 .daily-products header { align-items: end; margin-bottom: .65rem; }
 .daily-products header a, .day-automations header a { color: #58a6ff; font-size: .7rem; font-weight: 700; text-decoration: none; }
-.product-slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); grid-auto-rows: 1fr; gap: .7rem; }
+.product-slots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: .7rem; }
 .product-slot { display: flex; min-width: 0; flex-direction: column; padding: .7rem; border: 1px solid var(--hvo-border-muted); border-radius: .5rem; background: rgba(9, 15, 24, .86); }
 .product-slot__media { position: relative; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); width: calc(100% + 1.4rem); aspect-ratio: 16 / 10; place-items: center; overflow: hidden; margin: -.7rem -.7rem .7rem; padding: 0; border: 0; border-radius: .5rem .5rem 0 0; color: var(--hvo-muted); background: #020408; font-size: 1.65rem; }
 button.product-slot__media { min-height: 0; cursor: zoom-in; }
@@ -93,3 +93,13 @@ button.product-slot__media:hover .product-slot__open, button.product-slot__media
 
 .day-title__step:focus-visible, .day-actions a:focus-visible, .day-hero__image > a:focus-visible, .day-events a:focus-visible, .day-automations a:focus-visible { outline: 3px solid var(--hvo-info-strong); outline-offset: 2px; }
 .daily-products header a, .day-automations header a { display: inline-flex; min-height: 44px; align-items: center; }
+
+.day-hero__retry { position: absolute; inset: .75rem .75rem auto auto; min-height: 44px; }
+.day-hero__retry:focus-visible, .daily-products__additional summary:focus-visible { outline: 3px solid var(--hvo-info-strong); }
+.daily-products__additional { margin-top: .65rem; }
+.daily-products__additional summary { min-height: 44px; align-content: center; cursor: pointer; }
+.product-slot__facts, .event-facts { display: flex; flex-wrap: wrap; gap: .25rem .8rem; margin: .3rem 0 .6rem; }
+.product-slot__facts dt, .event-facts dt { color: var(--hvo-muted); font-size: .65rem; }
+.product-slot__facts dd, .event-facts dd { margin: 0; font-size: .75rem; }
+.candidate-list li > p { color: var(--hvo-muted); font-size: .72rem; }
+.candidate-list ::deep img { width: min(100%, 15rem); height: auto; }

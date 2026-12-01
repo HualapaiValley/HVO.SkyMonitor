@@ -339,13 +339,13 @@ public sealed class ArchivePagesTests
                 cut.Find(".night-timeline__note a").GetAttribute("href"));
             Assert.AreEqual("-1", cut.Find("#day-candidates").GetAttribute("tabindex"));
             var listLinks = cut.FindAll("#day-candidates .candidate-list a");
-            CollectionAssert.AreEqual(new[] { candidate, olderCandidate }.Select(item => $"/transients/{item.CandidateId:D}").ToArray(),
+            CollectionAssert.AreEqual(new[] { candidate, olderCandidate }.Select(item => ArchiveCalendarPage.WithDayReturn($"/transients/{item.CandidateId:D}", day)).ToArray(),
                 listLinks.Select(link => link.GetAttribute("href")).ToArray());
             Assert.HasCount(7, cut.FindAll(".timeline-hours span"));
             StringAssert.Contains(cut.Find(".night-timeline__range").TextContent, "21 Jul", StringComparison.Ordinal);
             StringAssert.Contains(cut.Find(".night-timeline__range").TextContent, "22 Jul", StringComparison.Ordinal);
             StringAssert.Contains(cut.Find(".timeline-key").TextContent, "Cloud/usable intervals: unavailable", StringComparison.Ordinal);
-            Assert.IsEmpty(cut.FindAll(".product-slot"));
+            Assert.HasCount(3, cut.FindAll(".product-slots > .product-slot"));
             StringAssert.Contains(cut.Find(".daily-products__note").TextContent, "belong to sunrise report dates", StringComparison.Ordinal);
             Assert.AreEqual("/archive/day/2026-07-21?calendar=" + SunriseReportingPeriod.CurrentVersion,
                 cut.Find(".daily-products__note a").GetAttribute("href"));
@@ -353,7 +353,7 @@ public sealed class ArchivePagesTests
             StringAssert.Contains(cut.Find(".day-events").TextContent, "not confirmed meteors", StringComparison.Ordinal);
             Assert.AreEqual("/archive/day/2026-07-20", cut.FindAll(".day-title__step")[0].GetAttribute("href"));
             Assert.AreEqual("/archive/day/2026-07-22", cut.FindAll(".day-title__step")[1].GetAttribute("href"));
-            Assert.AreEqual("/gallery?from=2026-07-21T19:00:00.000&to=2026-07-22T18:59:59.999", cut.Find(".day-actions a").GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn("/gallery?from=2026-07-21T19:00:00.000&to=2026-07-22T18:59:59.999", day), cut.Find(".day-actions a").GetAttribute("href"));
         });
         Assert.IsEmpty(Nightly(context).Days);
     }
@@ -380,8 +380,8 @@ public sealed class ArchivePagesTests
                 : new(nextRead.Task)
         });
         var cut = context.Render<ObservingDayPage>(parameters => parameters.Add(page => page.DateText, "2026-07-21"));
-        Assert.AreEqual(ArchiveCalendarPage.CapturesUrl(firstDay), cut.Find(".day-actions a[href^='/gallery']").GetAttribute("href"));
-        Assert.AreEqual(ArchiveCalendarPage.CandidatesUrl(firstDay), cut.Find(".day-actions a[href^='/transients']").GetAttribute("href"));
+        Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(ArchiveCalendarPage.CapturesUrl(firstDay), firstDay), cut.Find(".day-actions a[href^='/gallery']").GetAttribute("href"));
+        Assert.AreEqual(ArchiveCalendarPage.ObservedCandidatesUrl(firstDay), cut.Find(".day-actions a[href^='/transients']").GetAttribute("href"));
 
         cut.Render(parameters => parameters.Add(page => page.DateText, "2026-07-22"));
         try
@@ -411,8 +411,8 @@ public sealed class ArchivePagesTests
             }
             else
             {
-                Assert.AreEqual(ArchiveCalendarPage.CapturesUrl(nextDay), cut.Find(".day-actions a[href^='/gallery']").GetAttribute("href"));
-                Assert.AreEqual(ArchiveCalendarPage.CandidatesUrl(nextDay), cut.Find(".day-actions a[href^='/transients']").GetAttribute("href"));
+                Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(ArchiveCalendarPage.CapturesUrl(nextDay), nextDay), cut.Find(".day-actions a[href^='/gallery']").GetAttribute("href"));
+                Assert.AreEqual(ArchiveCalendarPage.ObservedCandidatesUrl(nextDay), cut.Find(".day-actions a[href^='/transients']").GetAttribute("href"));
             }
         });
     }
@@ -461,8 +461,8 @@ public sealed class ArchivePagesTests
             // The hourly list, links and downloads belong to the viewer, so every tile keeps one size.
             Assert.IsNull(starTrail.QuerySelector(".product-hours"));
             Assert.IsEmpty(cut.FindAll(".product-slots a"));
-            Assert.AreEqual(ProductsPage.RetainedPath,
-                cut.FindAll("a").Single(static link => link.TextContent == "Browse retained outputs").GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn("/archive/products?day=2026-10-01", NightlyProductFixture.Calendar.Resolve(NightlyDayFixture.Date)),
+                cut.FindAll("a").Single(static link => link.TextContent == "View all products").GetAttribute("href"));
 
             var keogram = cut.Find("[data-product-kind='keogram']");
             Assert.AreEqual("unavailable not-produced", keogram.GetAttribute("data-nightly-state"));
@@ -502,14 +502,14 @@ public sealed class ArchivePagesTests
             Assert.AreEqual("Hourly: 1 of 2 completed hours produced", details.QuerySelector(".product-hours__label")!.TextContent);
             var hours = details.QuerySelectorAll(".product-hours li");
             Assert.HasCount(2, hours);
-            Assert.AreEqual($"/archive/products/nightly/{hourly.ProductId:D}", hours[0].QuerySelector("a")!.GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(hourly.ProductId), NightlyProductFixture.Calendar.Resolve(NightlyDayFixture.Date)), hours[0].QuerySelector("a")!.GetAttribute("href"));
             Assert.AreEqual("21:00–22:00: produced from 5 segment products", hours[0].QuerySelector("a")!.GetAttribute("title"));
             Assert.AreEqual("21:00", hours[0].QuerySelector("a")!.TextContent);
             Assert.IsNull(hours[1].QuerySelector("a"));
             StringAssert.Contains(hours[1].QuerySelector("span")!.GetAttribute("title"), "not produced, no segment window admitted a frame",
                 StringComparison.Ordinal);
             var actions = details.QuerySelectorAll(".product-viewer__actions a");
-            Assert.AreEqual($"/archive/products/nightly/{daily.ProductId:D}", actions[0].GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(daily.ProductId), NightlyProductFixture.Calendar.Resolve(NightlyDayFixture.Date)), actions[0].GetAttribute("href"));
             Assert.AreEqual($"/api/v1/operations/still-products/{daily.ProductId:D}/preview?download=1", actions[1].GetAttribute("href"));
             Assert.IsNotNull(actions[1].GetAttribute("download"));
         });
@@ -605,7 +605,7 @@ public sealed class ArchivePagesTests
             Assert.IsEmpty(cut.FindAll("img"));
             StringAssert.Contains(cut.Find(".product-viewer__empty").TextContent, "No nightly product to show", StringComparison.Ordinal);
             var details = cut.Find("[data-viewer-kind='keogram']");
-            Assert.AreEqual($"/archive/products/nightly/{hourly.ProductId:D}", details.QuerySelector(".product-hours a")!.GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(hourly.ProductId), NightlyProductFixture.Calendar.Resolve(NightlyDayFixture.Date)), details.QuerySelector(".product-hours a")!.GetAttribute("href"));
             Assert.IsNull(details.QuerySelector(".product-viewer__actions"));
         });
     }
@@ -659,7 +659,7 @@ public sealed class ArchivePagesTests
             Assert.HasCount(3, facts);
             StringAssert.StartsWith(facts[0], "Star trail: nightly star trail produced · Product detail", StringComparison.Ordinal);
             Assert.AreEqual("Keogram: no nightly keogram evaluation; 1 of 1 hourly keograms produced", facts[1]);
-            Assert.AreEqual(NightlyProductLinks.Detail(otherProduct.ProductId), note.QuerySelector("a")!.GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(otherProduct.ProductId), NightlyProductFixture.Calendar.Resolve(NightlyDayFixture.Date)), note.QuerySelector("a")!.GetAttribute("href"));
             Assert.HasCount(1, note.QuerySelectorAll("a"));
         });
     }
@@ -694,7 +694,7 @@ public sealed class ArchivePagesTests
         var unavailable = context.Render<ObservingDayPage>(parameters => parameters.Add(page => page.DateText, "2026-10-01"));
         unavailable.WaitForAssertion(() =>
         {
-            Assert.IsEmpty(unavailable.FindAll(".product-slot"));
+            Assert.HasCount(3, unavailable.FindAll(".product-slots > .product-slot"));
             StringAssert.Contains(unavailable.Find(".daily-products__note--warning").TextContent,
                 "Nightly product status unavailable. Nightly products are temporarily unavailable.", StringComparison.Ordinal);
             Assert.IsNotNull(unavailable.Find(".day-facts"));
