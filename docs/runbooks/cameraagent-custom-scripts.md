@@ -1,6 +1,6 @@
 # CameraAgent custom-script adapter (#1137)
 
-The Linux x64 custom-script adapter adds owner-registered scripts to the predefined
+The Linux x64 and ARM64 custom-script adapter adds owner-registered scripts to the predefined
 automation wizard (#1133) and the durable schedule contract (#1136). Operators can
 run a script definition on demand and stop a specific attempt. Issue #1767 tracks
 the remaining #1137 work. Qualification in this runbook covers virtual devices
@@ -111,19 +111,27 @@ paths, environment overrides or credentials.
 
 ## Execution boundary
 
-The qualified implementation requires non-root Linux x64 with
+The adapter requires a native, little-endian Linux x64 or ARM64 process with
 `/usr/bin/systemd-run`, `/usr/bin/bwrap` (supporting `--disable-userns` and
 `--assert-userns-disabled`), `/usr/bin/prlimit`, a **statically linked**
 `/usr/bin/busybox`, and a systemd user manager with delegated cgroup v2 memory,
 CPU and process controllers. The cgroup2 mount must have `nsdelegate`; availability
-and every execution fail closed without it. The interpreter ELF is checked for
-absence of a dynamic interpreter. The complete launch is probed before targets
-are published. No weaker fallback exists. Stock runtime images without these
-prerequisites remain unavailable. Installer/runtime provisioning is tracked in
-#1767. Every non-x64 architecture, including ARM64, returns
-`script.sandbox-architecture-unqualified` before probing or launching;
-there is no arm64 syscall table or support claim. ARM64 requires a separately
-qualified architecture policy and real subprocess evidence before enablement.
+and every execution fail closed without it. At startup the adapter runs the complete
+launch before publishing targets. Each launch rechecks its prerequisites and
+requires a native ELF64 interpreter with a file-backed executable entry point.
+
+| Linux process ABI | Required BusyBox machine | Policy in the registration digest |
+| --- | --- | --- |
+| x64 | `EM_X86_64` (62) | `hvo-custom-script-linux-x64-v4` |
+| ARM64 | `EM_AARCH64` (183) | `hvo-custom-script-linux-arm64-v1` |
+
+Check `uname -m` and run `readelf -h -lW /usr/bin/busybox`. On ARM64, expect
+`aarch64`, ELF64, little endian, machine AArch64, an executable `LOAD` segment
+and **zero** `INTERP` or `DYNAMIC` segments. A foreign or dynamically linked
+BusyBox yields `script.sandbox-static-shell-required`. Missing tools yield
+`script.sandbox-tools-required`. Other Linux architectures yield
+`script.sandbox-architecture-unqualified`. macOS and Windows cannot publish or run
+registrations. Installer/runtime provisioning is tracked in #1767.
 
 Bubblewrap creates private user, PID, mount, network, IPC, UTS and supported
 cgroup namespaces, drops capabilities and starts a new session. It disables and
@@ -146,11 +154,17 @@ creation, mounts, sockets (including non-IP families), memfd/anonymous temporary
 files, SysV IPC, io_uring, keys, tracing and executable mmap/mprotect are denied.
 There is no dynamic loader or LD_PRELOAD injection path. Ordinary named files,
 including O_TMPFILE, remain confined to the size-limited `/work` mount; proc and
-the rest of the root are read-only. The policy version is part of each target
-identity; this correction is `hvo-custom-script-linux-x64-v4`, so earlier registrations
-are deliberately not reinterpreted. The qualified x64 policy permits the
-verified shell operations for background jobs and `wait`, glob expansion,
-readability tests and `touch`, while retaining the native-code restrictions.
+the rest of the root are read-only. Each filter checks the kernel audit
+architecture before decoding a syscall number. The ARM64 filter uses
+`AUDIT_ARCH_AARCH64` and the Linux AArch64 syscall table. Both filters permit
+`execve` for the static shell and applets, reject `execveat`, and restrict
+`clone`, `mmap` and `mprotect` by argument. Supported shell operations include
+background jobs and `wait`, glob expansion, readability tests and `touch`.
+
+The policy identity is part of every target digest. Existing x64 v4 targets
+keep their identity. Moving an identical script to ARM64 produces a different
+target. An occurrence pinned to the other architecture is unavailable. Select
+the new registration and save a new definition revision to run it there.
 
 A dedicated launching thread stays alive until the child exits. This matters
 because Bubblewrap's parent-death signal is tied to the **forking thread**, and
@@ -296,12 +310,21 @@ remains Docker-free; unavailable hosts are qualified as unavailable in Unit test
 Non-Linux Integration execution explicitly reports Linux-only qualification.
 The development-v1 protected profile still runs only Preflight and Build and Unit;
 local Linux Integration evidence remains separately required for this adapter.
-Issue #1767 tracks provisioning through the release installer and runtime,
-along with qualification under the production service manager.
+For ARM64 qualification, run the sandbox Integration selection in a native
+Linux ARM64 environment as the service user. Use
+`scripts/ci:script-sandbox --verify` to check tools, the user manager and
+`nsdelegate`. A Docker container needs its own working user manager and
+delegated CPU, memory and PID controllers to exercise the full adapter.
+The probe must succeed, and the sandbox Integration tests must execute without
+skips. Issue #1767 separately tracks release provisioning and production
+service start, restart, cancellation and capacity qualification on target hardware.
 
-Native fixtures are freestanding, bounded C helpers compiled under the test's
-scratch root. They prove memfd rejection, namespace/mount refusal, socket refusal,
-non-executable mappings and preload rejection through the actual script boundary.
+Native fixtures are freestanding, bounded C helpers compiled against the
+native Linux syscall headers under the test's scratch root. They check memfd,
+namespace, mount, socket, ptrace, BPF, io_uring, alternate exec, executable
+mapping and preload rejection through the script boundary. The suite also
+supplies the foreign ABI filter to Bubblewrap and checks for kernel SIGSYS
+before the shell emits output.
 The fixture source is retained; no host escape, unbounded resource load or hardware
 is required. Tests also qualify delayed cancellation recovery and continued built-in
 refresh progress during repeated real script timeouts.
