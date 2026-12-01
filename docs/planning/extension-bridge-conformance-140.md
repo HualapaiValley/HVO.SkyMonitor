@@ -17,7 +17,7 @@ and the [package certification specification](extension-package-certification-14
 | --- | --- |
 | RM-004 product contract, [#431](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/431) and [#436](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/436) | Carry the canonical product, scene, layer and materialization identities into the frozen request and through validation. Preserve the immutable base artifact, typed roles and ordered lineage. |
 | RM-005 durable runner contract | Consume the host-owned claim, attempt, lease, cancellation, deadline and publication semantics. [Processing Runner v1](../contracts/processing-runner-v1.md#boundary), delivered by [#428](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/428), records the retired central contract. Standalone CameraAgent's replay contract governs current local work. |
-| CameraAgent archived replay, [#425](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/425) | Use the host's existing replay admission, lease renewal, fencing, recovery and completion. [`ProcessingReplayWorker`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/ProcessingReplayWorker.cs) drives the store methods [`ClaimReplayAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingReplayStore.cs#L923), [`RenewReplayAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingReplayStore.cs#L1096) and [`CompleteReplayAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingReplayStore.cs#L1204). |
+| CameraAgent archived replay, [#424](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/424) ([PR #519](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/519)) | Use the host's existing replay admission, lease renewal, fencing, recovery and completion. [`ProcessingReplayWorker`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/ProcessingReplayWorker.cs) drives the store methods [`ClaimReplayAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingReplayStore.cs#L923), [`RenewReplayAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingReplayStore.cs#L1096) and [`CompleteReplayAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingReplayStore.cs#L1204). |
 | CameraAgent Silo | Submit validated bytes through the existing host persistence and publication boundary. Only CameraAgent can commit, make a product discoverable, or apply current-view, archive or expiry policy. Use [Silo catalog publication](../design/cameraagent-silo-catalog.md#publication), [`CaptureProcessingPersistence`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureProcessingPersistence.cs) and [`SiloPublisher`](../../src/HVO.SkyMonitor.CameraAgent.Common/Silo/SiloPublisher.cs). |
 
 The bridge consumes the running attempt. Its request correlates one invocation
@@ -34,28 +34,41 @@ cannot race a late commit.
 
 ### Archived replay eligibility
 
-`REPLAY-LOCAL-001` restricts the CameraAgent replay runner to **explicitly
-requested archived replay**. Newly acquired and live graph work **must never
-use the CameraAgent replay runner**. CameraAgent checks the durable host-selected
-execution class and profile before dispatch. Request metadata, an old timestamp,
-and an automatic replay or repair of live work cannot establish eligibility.
-The live graph remains in the ordered in-process lane. See the
-[project plan](../project-plan.md#32-project-boundaries) and
-[`CameraAgentRecipeExecutionAdapter.ExecuteAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CameraAgentRecipeExecutionAdapter.cs#L65).
+`REPLAY-LOCAL-001` reserves any replay runner use for **explicitly requested
+archived replay** and keeps newly acquired and live graph work in CameraAgent's
+ordered in-process lane. See the [project plan](../project-plan.md#32-project-boundaries)
+and [`CameraAgentRecipeExecutionAdapter.ExecuteAsync`](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CameraAgentRecipeExecutionAdapter.cs#L65).
+
+Under [#2177](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2177)
+([PR #2200](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2200)), standalone
+Silo CameraAgent runs [archived replay](../runbooks/deployment-installer.md#archived-replay)
+strictly `InProcess`, as recorded in the
+[replay runbook](../runbooks/processing-runner.md#cameraagent-archived-replay-runner).
+The installer refuses `--replay-profile local-runner` in [request validation](../../src/HVO.SkyMonitor.Deployment.Cli/InstallRequest.cs#L156-L159)
+and [Silo Compose validation](../../src/HVO.SkyMonitor.Deployment.Cli/ComposeDeployment.cs#L372-L373),
+as documented in the [Silo runtime runbook](../runbooks/cameraagent-silo-runtime.md#install).
+CameraAgent unconditionally refuses `ReplayProfile=LocalRunner` at
+[startup](../../src/HVO.SkyMonitor.CameraAgent.Common/DependencyInjection/CameraAgentServiceCollectionExtensions.cs#L68-L70).
+[`ReplayProtocol`](../../src/HVO.SkyMonitor.CameraAgent.Replay/ReplayProtocol.cs),
+[`ReplayProjection`](../../src/HVO.SkyMonitor.CameraAgent.Replay/ReplayProjection.cs),
+and [`HVO.SkyMonitor.CameraAgent.ReplayRunner`](../../HVO.SkyMonitor.v9.slnx#L7)
+remain in the solution as reference and protocol code. `LocalRunner` is
+unavailable in the Silo-only release. Any future `#140` bridge slice must keep
+`LocalRunner` disabled and exclude it from the slice's dependencies and changes.
 
 The first future bridge slice may run only in an explicitly authorized archived
 graph that CameraAgent owns under the `InProcess` replay profile. CameraAgent
-orchestrates it and the qualified sandbox executes the single external operation.
-The existing `LocalRunner` profile retains its eligible recipes, authenticated
-local transport and frozen projection, without bridge egress or package loading.
-Unsupported placement is refused before execution. An absent, cold, saturated
-or disconnected runner follows its existing bounded pending and attempt rules
-without fallback. The existing single-process built-in replay path stays
-available. Any future external topology for newly acquired or live processing,
-including live-triggered secondary work, requires an **explicit project-plan
-architecture amendment** and evidence of acquisition and lane independence.
-See [`ReplayProtocol`](../../src/HVO.SkyMonitor.CameraAgent.Replay/ReplayProtocol.cs) and
-[`ReplayProjection`](../../src/HVO.SkyMonitor.CameraAgent.Replay/ReplayProjection.cs).
+checks the durable host-selected execution class and profile before dispatch.
+Request metadata, an old timestamp, and an automatic replay or repair of live
+work cannot establish eligibility. CameraAgent orchestrates the graph and the
+qualified sandbox executes the single external operation. Unsupported placement
+is refused before execution. If the future bridge worker is absent, cold,
+saturated, or disconnected, follow the
+[bounded pending and attempt dispositions below](#invocation-validation-and-recovery)
+without fallback. Any future external topology for newly acquired or live
+processing, including live-triggered secondary work, requires an **explicit
+project-plan architecture amendment** and evidence of acquisition and lane
+independence.
 
 ## Invocation, validation and recovery
 
@@ -85,8 +98,9 @@ See [`ReplayProtocol`](../../src/HVO.SkyMonitor.CameraAgent.Replay/ReplayProtoco
    [processing contracts](../../src/HVO.SkyMonitor.Processing/ProcessingContracts.cs)
    and [identity rules](../../src/HVO.SkyMonitor.Processing/ProcessingIdentity.cs).
 4. Stage validated products in bounded host-owned storage. Publish through the
-   existing durable writer, checking the current lease, deadline, cancellation
-   and trust decision. A replay of equivalent committed output is idempotent.
+   existing durable writer, checking the current lease, deadline, cancellation,
+   trust and host compatibility. A replay of equivalent committed output is
+   idempotent.
    Conflicting content for the same identity is quarantined. Restarts reconcile
    staging against committed state and reclaim abandoned scratch without
    losing the source or a product already accepted by CameraAgent.
@@ -152,9 +166,10 @@ the same frozen requests against every transport the proposed slice enables.
 | --- | --- | --- |
 | Certified sample and scope | Validate signed bounded in-process sample, then install and activate at rig A. Submit identical inputs to rig A, rig B and a second instance. Restart each. | Validation produces zero invocations and state mutations. Rig A uses the sample without rebuild or redeploy. Other scopes retain their selections and outputs. Recovery exposes one complete revision. |
 | Trust and compatibility | With a fixed clock, exercise unsigned, altered, expired, revoked, blocked, duplicate and wrong SDK/family/ABI variants. Race revocation after claim and before commit. Replay an older trust snapshot. | Use stable distinct reason codes. No refused package executes or becomes selectable. The late product is fenced. Existing accepted bytes and immutable audit retain their identity. |
-| Canonical configuration and lifecycle | Reorder JSON keys and vary permitted equivalent numeric encodings. Change one semantic value. Hold one old job at claim across upgrade, rollback, disable, remove and restart. Race two writes from the same policy revision. | Equivalent configurations hash identically. A changed value changes the pin. Exactly one revision wins the race. Every admitted job and product keeps its original exact pins. A retained historical job reproduces its checksum. Referenced packages remain held until eligible for reclamation. |
+| Canonical configuration and lifecycle | Reorder JSON keys and vary permitted equivalent numeric encodings. Change one semantic value. Hold one old job at claim across package upgrade, rollback, disable, remove and restart. Race two writes from the same policy revision. | Equivalent configurations hash identically. A changed value changes the pin. Exactly one revision wins the race. Every admitted job and product keeps its original exact pins. A retained historical job reproduces its checksum. Referenced packages remain held until eligible for reclamation. |
+| Host image lifecycle | Populate extension state with trust, active and staged selections, admitted pins and Silo holds. Retain immutable package archives. Upgrade to CameraAgent images with compatible and incompatible host tuples. Roll back and perform a data-preserving uninstall and reinstall. Attempt a new admission, a queued claim and a historical replay after each transition. | Re-evaluate every selection and pin before admission or claim. On an incompatible tuple, selections and pins are unavailable with a stable host incompatibility reason and zero extension invocations. Package custody and Silo holds survive reinstall. Historical reproduction matches the retained checksum on a compatible tuple and fails closed with the same reason outside it. Upgrade checkpoints exclude bulk package bytes. The preceding image reads compatible state directly or after verified restoration per the [install contract](../hvo-install-contract.md#cameraagent-state-contract-baseline). |
 | Typed products | Exercise every selected family with normal and incompatible inputs. Include ordered multi-source/window input and layered composition. For decoder qualification include a native fixture and its expected canonical linear descriptor. | Verify schemas, truthfully typed roles, layouts, declared versions and source lineage. Base/native digests remain byte-identical. Reordering or changing a bound semantic identity gives a different result identity. |
-| Replay placement | Submit newly acquired/live work, an automatic archive-like retry, explicit archived replay, and explicit replay with an unsupported or unavailable runner selection. Observe actual dispatch counts. | Zero external dispatch for live/new/automatic work. Only the authorized archived profile dispatches. Existing `LocalRunner` eligibility, absence and backlog rules hold. Neither route gains publication authority or a silent alternate placement. |
+| Replay placement | Submit newly acquired/live work, an automatic archive-like retry, and explicit archived replay with and without bridge authorization. Select `LocalRunner` at install and configure it directly at startup. Observe actual dispatch counts. | Archived Silo replay remains `InProcess`. Installation and startup refuse `LocalRunner` with zero bridge dispatch. External dispatch occurs only for explicitly authorized archived work under `InProcess`. CameraAgent retains publication authority and follows the defined outcomes without fallback. |
 | Equivalent transports | Run one pinned sample and frozen input through a local executable and an authenticated service fixture. Repeat with a wrong service identity or implementation digest. | Valid requests yield equal output identity, descriptors, checksum and ordered sources, with accurate transport provenance. Unauthorized or mismatched routes fail before input disclosure. |
 | Malformed and oversized response | Vary lengths, digests, media type, decoded size, descriptor, recipe, source order, schema, extra bytes and a second response using the same invocation. | Zero new discoverable products from invalid responses. A bounded quarantine record carries the expected reason and disposition. Raw evidence and previously accepted products keep their identities. |
 | Cancellation and deadlines | With a fake clock and phase barriers, cancel during input, execution and output. Cross idle and absolute timeouts. Lose the lease or preempt immediately before publication and submit the late response. | No publication or successful completion for a fenced attempt. Drain and release all buffers, handles and child processes within the declared bound. Attempt accounting and retry classification match durable state. |

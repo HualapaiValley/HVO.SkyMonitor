@@ -13,16 +13,21 @@ algorithm ownership, and AgentCore retains its capture and artifact contracts.
 The [roadmap](../roadmap.md#future) and [standalone backlog direction in #1848](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1848)
 define the release boundary for [#140](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/140).
 
-The first future in-process profile loads signed definitions and data into
-host-owned adapters with enforced operation, memory, and result limits. The
-adapters expose the processing contracts below. Certification must show that
-each admitted representation can be interrupted at a bounded checkpoint and
-cannot allocate or schedule work outside its budget. A publisher signature
-authenticates bytes. A CLR load context separates dependency resolution. Neither
-provides fault containment for arbitrary managed or native code. Packages that
-need such code require a separately qualified execution boundary under the
-[bridge conformance plan](extension-bridge-conformance-140.md). Keep package
+`#140` governs third-party extension package execution. Only host-owned
+adapters consuming signed definitions and data may run in-process under this
+contract. The adapters expose the processing contracts below and enforce
+operation, memory, and result limits. Certification must show that each
+admitted representation can be interrupted at a bounded checkpoint and cannot
+allocate or schedule work outside its budget. A publisher signature
+authenticates bytes. A CLR load context separates dependency resolution.
+Executable extension code requires fault containment through the separately
+qualified [external bridge](extension-bridge-conformance-140.md). Keep package
 execution off raw admission, device control, and required live graph paths.
+
+Track reconciliation of the earlier operator-trusted `#140`-certified in-process
+code references in the Fireball V2 [architecture](../projects/fireball-detection-v2-architecture.md#51-assets-and-trust-boundaries)
+and [research](../projects/fireball-detection-v2-research.md#5-reuse-versus-reimplement-decision-ledger)
+as a separate documentation follow-up to [#143](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/143).
 
 ## Signed package and certification record
 
@@ -60,13 +65,15 @@ Accept authenticated issuer revocations and owner blocks for a publisher,
 signing key, certification, or exact package digest. Persist a monotonic trust
 revision with issuer, scope, effective time, and safe reason. Refuse stale or
 rolled-back trust updates. An unavailable, expired, or unverifiable trust
-snapshot denies extension use while built-in work continues. Recheck trust at
-activation, claim, invocation, and final publication. When a block takes
+snapshot denies extension use while built-in work continues. Recheck trust and
+match the running host's compatibility tuple against the package certification
+at activation, claim, invocation, and final publication. When a block takes
 effect, withdraw the selection, fence active attempts against publication, and
 signal cancellation at the next bounded checkpoint. Settle affected work through
 the existing host-owned disposition path and preserve its pins and source
-evidence. Compare trust revision at the same publication boundary that verifies
-the attempt so a late result cannot race the block.
+evidence. Verify the trust revision and compatibility match at the same
+publication boundary that verifies the attempt, fencing late results when a
+check fails.
 
 Keep previously accepted bytes, lineage, and the certification decision on
 record. Surface subsequent trust changes separately in operator history.
@@ -108,7 +115,10 @@ these pins with every accepted extension output. Existing built-in and historica
 jobs without extension bindings keep their original identities and resolution.
 Resolve retries and explicit reproducibility runs from retained pins, even after
 activation changes. Missing or currently untrusted exact bytes give an explicit
-unavailable disposition and preserve the original evidence.
+unavailable disposition. A running host outside the package's certified tuple
+gives an unavailable disposition with a distinct, stable host incompatibility
+reason, even when the exact bytes are present and trusted. Preserve the original
+evidence and perform zero extension invocations in each case.
 
 Hold the package, its exact dependencies, and configuration preimage while a
 queued or active job, retained output, or retained historical replay requires
@@ -116,11 +126,26 @@ them. Establish the hold with admission and keep it across recovery. Reconcile
 holds with the owning durable records after restart before reclamation. A disk
 budget denies additional staging or admission before it can evict pinned data.
 Extension custody belongs to CameraAgent and must respect the
-[Silo cutover boundary in #1964](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964),
-[Silo dependency holds](cameraagent-silo-cutover.md#71-hold-model), and the
-[clean-install state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
-Package rollback changes an extension selection within that instance. Image
-rollback and state compatibility belong to the installed lifecycle contract.
+[Silo cutover boundary in #1964](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
+and [Silo dependency holds](cameraagent-silo-cutover.md#71-hold-model).
+Package rollback changes an extension selection within that instance. A
+CameraAgent image upgrade, rollback, or data-preserving reinstall triggers
+re-evaluation of every active and staged selection and every admitted pin
+before the next admission or claim. CameraAgent matches the running host's
+compatibility tuple against each package's certification and marks incompatible
+selections and pins unavailable with the same stable host incompatibility
+reason. An incompatible selection or pin yields zero extension invocations.
+Package custody and Silo holds survive data-preserving uninstall and reinstall.
+
+Each post-`0.10.0-beta.1` release that introduces extension state must follow the
+[CameraAgent state contract baseline](../hvo-install-contract.md#cameraagent-state-contract-baseline).
+Declare the extension stores in `stateContracts` and preserve shipped schemas
+with forward-only migrations. Keep small SQLite metadata, trust, and hold
+stores separate from bulk immutable package archives so upgrade checkpoints
+exclude the bulk bytes. Qualify `upgrade`, `reinstall`, and `rollback` with
+populated extension state. The preceding image must read the resulting state
+or have a verified rollback procedure that restores compatible state and
+accounts for writes made after the upgrade.
 
 ## Lifecycle operations
 
