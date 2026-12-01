@@ -706,7 +706,7 @@ public sealed class CausalSatelliteHeldOutQualificationTests
     private sealed class RetainedInputs(CausalSatelliteCaptureV1 expected, CausalSatelliteInputs retained) : ICausalSatelliteInputReader
     {
         public ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Assert.AreEqual(expected, capture);
