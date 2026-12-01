@@ -85,7 +85,11 @@ public sealed record CameraAgentCaptureProfileFacts(
     double? FieldOfViewDegrees,
     string ProjectionModel,
     TimeSpan EffectiveInterval,
-    CaptureCadenceMode? CadenceMode);
+    CaptureCadenceMode? CadenceMode)
+{
+    public string? RigProfileSha256 { get; init; }
+    public string? OpticalCalibrationVersion { get; init; }
+}
 
 public sealed record CameraAgentGalleryLayout(
     int Width,
