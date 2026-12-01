@@ -41,10 +41,17 @@ except ImportError:
 print(f"Workflow YAML parser: PyYAML {yaml.__version__} ({sys.executable})")
 
 root = pathlib.Path(sys.argv[1])
+
+
+def read_queue_source(path):
+    # Text-mode reads normalize line endings before the exact-source comparison.
+    return path.read_bytes().decode("utf-8")
+
+
 short = (root / ".github/workflows/development-v1.yml").read_text()
 full = (root / ".github/workflows/ci.yml").read_text()
 promotion = (root / ".github/workflows/promote-main.yml").read_text()
-queue_gate = (root / ".github/workflows/merge-queue-reviewed-head.yml").read_text()
+queue_gate = read_queue_source(root / ".github/workflows/merge-queue-reviewed-head.yml")
 pi5 = (root / ".github/workflows/performance-pi5.yml").read_text()
 
 
@@ -222,7 +229,7 @@ unit_filter_assignment = 'UNIT_FILTER = "TestCategory=Unit&TestCategory!=Perform
 unit_filter_error = "Unit driver must select Unit cases and exclude Performance cases"
 directory_build_targets = (root / "Directory.Build.targets").read_text()
 coverage_policy_script = (root / "scripts/coverage:policy").read_text()
-expected_queue_workflow = (root / "tests/fixtures/development-v1-ci/merge-queue-reviewed-head.expected.txt").read_text()
+expected_queue_workflow = read_queue_source(root / "tests/fixtures/development-v1-ci/merge-queue-reviewed-head.expected.txt")
 policy_components = subprocess.check_output(
     [str(root / "scripts/coverage:component"), "--list-components"], text=True
 ).splitlines()
@@ -798,6 +805,14 @@ if not any("reusable caller can compose" in error for error in violations(short,
 errors = violations(short, full)
 if errors:
     raise SystemExit("Development v1 CI contracts failed:\n- " + "\n- ".join(errors))
+
+# A single CRLF leaves the parsed YAML and gate commands intact. Only the
+# whole-file pin should detect it, through the same file reader as Preflight.
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory) / "merge-queue-reviewed-head.yml"
+    path.write_bytes(queue_gate.replace("\n", "\r\n", 1).encode("utf-8"))
+    if violations(short, full, read_queue_source(path)) != ["queue whole workflow matches approved source"]:
+        raise SystemExit("Queue workflow source pin missed a line-ending-only change")
 
 # Mutation controls prove the checks reject costly creep and silent loss of gates.
 mutations = (
