@@ -202,31 +202,44 @@ public sealed partial class VirtualSkyCameraModuleTests
     public async Task CenteredClosureHostedLoop_IsolatesAndRetriesInterruptedClose()
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-centered-close-failure");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        var token = timeout.Token;
+        using var fixtureTimeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        // Fixture setup can queue behind other tests on the process-wide SQLite configuration gate.
+        fixtureTimeout.CancelAfter(TimeSpan.FromMinutes(2));
+        var fixtureStarted = Stopwatch.GetTimestamp();
         var clock = new CenteredClock();
         var fault = new CenteredClosePermissionFailure();
         try
         {
             using var provider = CenteredRuntimeProvider(root, clock,
                 services => services.AddSingleton<ICaptureProcessingFaultInjector>(fault));
-            var windows = await SeedCenteredWorkerWindowsAsync(provider, root, clock, windowCount: 2, token).ConfigureAwait(false);
+            var windows = await SeedCenteredWorkerWindowsAsync(provider, root, clock, windowCount: 2, fixtureTimeout.Token)
+                .ConfigureAwait(false);
             var first = windows[0];
             var next = windows[1];
             var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
             var journal = provider.GetRequiredService<ICenteredWindowJournal>();
             var logger = new CenteredWorkerFailureLogger<CenteredWindowCoordinator>(6191);
             var wakeup = provider.GetRequiredService<CenteredWindowWakeup>();
-            using var coordinator = new CenteredWindowCoordinator(store, journal, clock, logger,
+            // Use a manual clock so the next sweep requires a committed wakeup.
+            var sweepClock = new ExposureTestTimeProvider(clock.UtcNow);
+            using var coordinator = new CenteredWindowCoordinator(store, journal, sweepClock, logger,
                 provider.GetRequiredService<RawCaptureIngress>(), wakeup);
             fault.BlockedWindow = first.WindowIdentity;
             using var host = new HostBuilder().ConfigureServices(services => services.AddSingleton<IHostedService>(coordinator)).Build();
-            await host.StartAsync(token).ConfigureAwait(false);
+            fixtureTimeout.Token.ThrowIfCancellationRequested();
+            TestContext.WriteLine($"Centered closure fixture setup took {Stopwatch.GetElapsedTime(fixtureStarted)}.");
+            var workerStarted = Stopwatch.GetTimestamp();
+            using var workerTimeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+            workerTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var token = workerTimeout.Token;
             try
             {
-                var healthy = await WaitForCenteredWorkerDispositionAsync(coordinator, store, next.WindowIdentity,
-                    disposition => disposition.Closure.CanRegister, token).ConfigureAwait(false);
+                await host.StartAsync(token).ConfigureAwait(false);
+                // Wait for the entire initial sweep to finish before clearing the fault.
+                await sweepClock.TimerCreated.Task.WaitAsync(token).ConfigureAwait(false);
+                var healthy = await store.ReadCenteredWindowDispositionAsync(next.WindowIdentity, token).ConfigureAwait(false);
+                Assert.IsNotNull(healthy);
+                Assert.IsTrue(healthy.Closure.CanRegister);
                 Assert.AreEqual(next.DeadlineUtc, healthy.Closure.EvidenceCutoffUtc);
                 var reported = await logger.Failure.Task.WaitAsync(token).ConfigureAwait(false);
                 Assert.IsInstanceOfType<UnauthorizedAccessException>(reported.Exception);
@@ -241,6 +254,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                 Assert.AreEqual(first.DeadlineUtc, recovered.Closure.EvidenceCutoffUtc);
                 Assert.AreEqual(first.ReferenceCaptureId, recovered.Closure.Center.Input!.Key.CaptureId);
                 Assert.IsFalse(host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested);
+                TestContext.WriteLine($"Hosted closure verified failure isolation and retry in {Stopwatch.GetElapsedTime(workerStarted)}.");
             }
             finally
             {
