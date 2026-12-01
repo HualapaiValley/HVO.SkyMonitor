@@ -73,5 +73,10 @@ They do not establish physical ASI174 sensor/optics accuracy or qualify a clear
 reference for an installed physical rig. The default 85% tile transmission
 threshold can classify some broadly attenuated partial-cloud fixtures as fully
 cloudy; tile coverage is a sample-weighted algorithm result, not a universal
-meteorological sky fraction. Physical reference and accuracy qualification remain
-tracked by #1004; no live activation or deployment is part of this change.
+meteorological sky fraction. The #1004 software scope closed after
+[PR #1722 merged](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1722)
+(`4708bbc3`). [#1166](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1166)
+owns qualification of the compatible v2 clear-reference manifest and fractional
+cloud-cover accuracy on the installed full-frame ASI174 sensor and optics. See the
+[physical cloud qualification protocol](../planning/physical-cloud-qualification-1166.md)
+for the pending operator authorization and acceptance criteria.
