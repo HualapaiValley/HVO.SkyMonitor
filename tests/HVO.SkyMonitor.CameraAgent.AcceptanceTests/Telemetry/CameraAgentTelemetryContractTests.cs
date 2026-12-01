@@ -32,6 +32,8 @@ public sealed class CameraAgentTelemetryContractTests
     public TestContext TestContext { get; set; } = null!;
 
     private const string Canary = "private-job/2026-01-01/select-user-1234";
+    private const int OtlpFlushTimeoutMilliseconds = 17_000;
+    private static readonly TimeSpan OtlpHttpTimeout = TimeSpan.FromSeconds(15);
     private static readonly string[] Forbidden =
         ["job.id", "artifact.id", "file.path", "object.key", "db.statement", "db.query.text", "timestamp",
          "user.id", "enduser.id", "correlation.id", "trace.id", "url.path", "http.route", "server.address", "variant", "recipe", "step"];
@@ -252,16 +254,24 @@ public sealed class CameraAgentTelemetryContractTests
     }
 
     [TestMethod]
-    [Timeout(30_000)]
+    [Timeout(45_000)]
     public async Task TraceQueueDropsContinuedOverloadAndRecoversAfterCollectorStall()
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        const int queueSize = 2048;
+        const int offeredSpans = 4096;
         var receiver = new OtlpTestReceiver();
         await using var receiverLifetime = receiver.ConfigureAwait(false);
         await receiver.StartAsync().ConfigureAwait(false);
         var host = new TelemetryWorkload();
         await using var hostLifetime = host.ConfigureAwait(false);
-        await host.InitializeAsync("small", "Enabled", receiver.Endpoint).ConfigureAwait(false);
+        var optionsUsedByExporters = new ConcurrentBag<OtlpExporterOptions>();
+        await host.InitializeAsync("small", "Enabled", receiver.Endpoint, services =>
+            ConfigureLoopbackOtlpExporters(services, optionsUsedByExporters)).ConfigureAwait(false);
+        var batch = optionsUsedByExporters.Single(o => o.ExportProcessorType == ExportProcessorType.Batch);
+        Assert.AreEqual(queueSize, batch.BatchExportProcessorOptions.MaxQueueSize);
+        Assert.AreEqual(512, batch.BatchExportProcessorOptions.MaxExportBatchSize);
+        Assert.AreEqual(5000, batch.BatchExportProcessorOptions.ExporterTimeoutMilliseconds);
+        Assert.AreEqual(5000, batch.TimeoutMilliseconds);
 
         long dropped = 0;
         using var listener = new MeterListener();
@@ -284,25 +294,26 @@ public sealed class CameraAgentTelemetryContractTests
         var tracer = host.Services.GetRequiredService<TracerProvider>();
         using var source = new ActivitySource("HVO.SkyMonitor.CameraAgent.RawIngress");
         var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+
+        const string warmupSpan = "telemetry-overload-warmup";
+        var warmed = receiver.ExpectTrace(warmupSpan);
+        OfferSpans(1, warmupSpan);
+        Assert.IsTrue(tracer.ForceFlush(OtlpFlushTimeoutMilliseconds), "The warm-up span must flush.");
+        await warmed.WaitAsync(OtlpHttpTimeout).ConfigureAwait(false);
+
         receiver.Stall();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         OfferSpans(1);
-        var flush = Task.Run(() => tracer.ForceFlush(5000), deadline.Token);
-        const int burstSize = 1024;
-        const int burstCount = 4;
+        var flush = Task.Run(() => tracer.ForceFlush(OtlpFlushTimeoutMilliseconds));
         long overloadDrops;
         try
         {
             var held = await receiver.WaitForStalledTraceAsync(deadline.Token).ConfigureAwait(false);
-            Assert.AreEqual(0L, Volatile.Read(ref dropped), "The seed and any startup spans fit in the queue.");
-            for (var burst = 0; burst < burstCount; burst++)
-            {
-                if (burst > 0)
-                    await Task.Delay(TimeSpan.FromMilliseconds(250), deadline.Token).ConfigureAwait(false);
-                OfferSpans(burstSize);
-            }
+            Assert.AreEqual(0L, Volatile.Read(ref dropped), "The warm-up and seed spans fit in the queue.");
+            OfferSpans(offeredSpans);
             Assert.IsFalse(held.IsCancellationRequested, "The collector must still hold the original batch.");
             overloadDrops = Volatile.Read(ref dropped);
-            Assert.IsGreaterThanOrEqualTo(burstSize * burstCount - 2048L, overloadDrops);
+            Assert.AreEqual(offeredSpans - (long)queueSize, overloadDrops);
         }
         finally
         {
@@ -310,18 +321,21 @@ public sealed class CameraAgentTelemetryContractTests
             await flush.ConfigureAwait(false);
         }
 
-        Assert.IsTrue(tracer.ForceFlush(5000), "The queued spans must drain after collector recovery.");
-        await receiver.WaitForRecoveredTraceAsync(deadline.Token).ConfigureAwait(false);
-        OfferSpans(1);
-        Assert.IsTrue(tracer.ForceFlush(5000), "New spans must flush through the same provider.");
+        Assert.IsTrue(tracer.ForceFlush(OtlpFlushTimeoutMilliseconds), "The queued spans must drain after collector recovery.");
+        await receiver.WaitForRecoveredTraceAsync(OtlpHttpTimeout).ConfigureAwait(false);
+        const string postDrainSpan = "telemetry-overload-post-drain";
+        var received = receiver.ExpectTrace(postDrainSpan);
+        OfferSpans(1, postDrainSpan);
+        Assert.IsTrue(tracer.ForceFlush(OtlpFlushTimeoutMilliseconds), "New spans must flush through the same provider.");
+        await received.WaitAsync(OtlpHttpTimeout).ConfigureAwait(false);
         Assert.AreEqual(overloadDrops, Volatile.Read(ref dropped), "A fresh span fits after the queue drains.");
-        TestContext.WriteLine($"OTLP trace queue reported {overloadDrops} dropped spans during {burstSize * burstCount} offers with the collector held.");
+        TestContext.WriteLine($"OTLP trace queue reported {overloadDrops} dropped spans during {offeredSpans} offers with the collector held. The receiver acknowledged the post-drain span.");
 
-        void OfferSpans(int count)
+        void OfferSpans(int count, string name = "telemetry-overload")
         {
             for (var i = 0; i < count; i++)
             {
-                using var span = source.StartActivity("telemetry-overload", ActivityKind.Internal, parent);
+                using var span = source.StartActivity(name, ActivityKind.Internal, parent);
                 Assert.IsTrue(span?.Recorded);
             }
         }
@@ -331,8 +345,6 @@ public sealed class CameraAgentTelemetryContractTests
     [Timeout(45_000)]
     public async Task CaptureAndLocalPublicationCompleteDuringAnUnacknowledgedOtlpRequest()
     {
-        var exportTimeout = TimeSpan.FromSeconds(15);
-        const int flushTimeoutMilliseconds = 17_000;
         var receiver = new OtlpTestReceiver();
         await using var receiverLifetime = receiver.ConfigureAwait(false);
         await receiver.StartAsync().ConfigureAwait(false);
@@ -341,25 +353,7 @@ public sealed class CameraAgentTelemetryContractTests
         var optionsUsedByExporters = new ConcurrentBag<OtlpExporterOptions>();
         await host.InitializeAsync("small", "Enabled", receiver.Endpoint, services =>
         {
-            services.PostConfigure<OtlpExporterOptions>(options =>
-            {
-                options.TimeoutMilliseconds = 60_000;
-                options.ExportProcessorType = ExportProcessorType.Simple;
-                options.BatchExportProcessorOptions.MaxQueueSize = 8192;
-                options.BatchExportProcessorOptions.MaxExportBatchSize = 1024;
-                optionsUsedByExporters.Add(options);
-
-                // Give the loopback HTTP requests CI headroom independently of the production option limits.
-                // This test-only override bypasses the named IHttpClientFactory clients (OtlpMetricExporter and
-                // OtlpTraceExporter) and their logging handlers because OpenTelemetry applies the 5-second timeout cap to those clients.
-                var createClient = options.HttpClientFactory;
-                options.HttpClientFactory = () =>
-                {
-                    var client = createClient();
-                    client.Timeout = exportTimeout;
-                    return client;
-                };
-            });
+            ConfigureLoopbackOtlpExporters(services, optionsUsedByExporters);
             services.PostConfigure<MetricReaderOptions>(options =>
             {
                 options.PeriodicExportingMetricReaderOptions.ExportIntervalMilliseconds = 1;
@@ -397,8 +391,8 @@ public sealed class CameraAgentTelemetryContractTests
             receiver.Stall();
             deadline.CancelAfter(budget);
         }
-        var export = Task.Run(() => provider.ForceFlush(flushTimeoutMilliseconds));
-        var traceExport = Task.Run(() => tracer.ForceFlush(flushTimeoutMilliseconds));
+        var export = Task.Run(() => provider.ForceFlush(OtlpFlushTimeoutMilliseconds));
+        var traceExport = Task.Run(() => tracer.ForceFlush(OtlpFlushTimeoutMilliseconds));
         TelemetryWorkload.FrameResult frame;
         TimeSpan heldAfter;
         TimeSpan publishedAfter;
@@ -428,5 +422,27 @@ public sealed class CameraAgentTelemetryContractTests
         await host.VerifyPublishedPreviewAsync(frame.Sequence, default).ConfigureAwait(false);
         TestContext.WriteLine(FormattableString.Invariant(
             $"OTLP stall to durable publication: {publishedAfter.TotalMilliseconds:F1} ms (both requests held at {heldAfter.TotalMilliseconds:F1} ms, budget {budget.TotalMilliseconds:F0} ms)."));
+    }
+
+    private static void ConfigureLoopbackOtlpExporters(IServiceCollection services, ConcurrentBag<OtlpExporterOptions> optionsUsedByExporters)
+    {
+        services.PostConfigure<OtlpExporterOptions>(options =>
+        {
+            options.TimeoutMilliseconds = 60_000;
+            options.ExportProcessorType = ExportProcessorType.Simple;
+            options.BatchExportProcessorOptions.MaxQueueSize = 8192;
+            options.BatchExportProcessorOptions.MaxExportBatchSize = 1024;
+            optionsUsedByExporters.Add(options);
+
+            // Give the loopback HTTP requests CI headroom independently of the production option limits.
+            // OpenTelemetry applies the 5-second timeout cap to its named IHttpClientFactory clients.
+            var createClient = options.HttpClientFactory;
+            options.HttpClientFactory = () =>
+            {
+                var client = createClient();
+                client.Timeout = OtlpHttpTimeout;
+                return client;
+            };
+        });
     }
 }

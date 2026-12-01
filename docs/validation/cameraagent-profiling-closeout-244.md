@@ -68,17 +68,25 @@ deferral for closure.
 ## Trace queue overload and recovery
 
 The Docker-disabled Unit test uses an actual standalone host, the production
-trace exporter, its ordinary timeout and an HTTP/protobuf loopback collector.
-A trusted in-process parent makes the test spans deterministic under the
-production sampler. The collector holds one request while four 1,024-span
-bursts arrive 250 ms apart. A local listener counts the SDK's
+trace exporter and an HTTP/protobuf loopback collector. It verifies the
+2,048-span queue, 512-span batch limit and five-second configured timeout.
+The test HTTP client allows 15 seconds and `ForceFlush` allows 17 seconds for
+CI contention. A trusted in-process parent makes the test spans deterministic
+under the production sampler. After the collector acknowledges a warm-up span,
+the stall deadline starts. The collector holds one request while the test offers
+4,096 more spans without sleeps. A local listener counts the SDK's
 `otel.sdk.processor.span.processed` points with `error.type=queue_full`.
 The collector returns 503 to the held batch and acknowledges later batches
-from the same provider. The queue drains and a new span causes zero additional
-drops. The Linux ARM64 Unit run observed 2,048 queue drops for 4,096 offered
-spans. The existing outage test published a durable preview in 438.1 ms with
+from the same provider. After the queue drains, the collector acknowledges a
+fresh span and the drop count stays at 2,048. The existing outage test
+published a durable preview in 438.1 ms on Linux ARM64 with
 both metric and trace requests still held, then verified collector recovery
 and preview bytes. [Contract tests](../../tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/Telemetry/CameraAgentTelemetryContractTests.cs)
+
+The JSON ledger's `harnessSourceSha256` records the exact source hashes captured
+during the 50-trial benchmark run. `CameraAgentTelemetryOverheadTests.cs` and
+`TelemetryWorkload.cs` still match their recorded hashes.
+[Trial ledger](cameraagent-profiling-closeout-244-results.json)
 
 The overload test counts trace queue drops. The matched receiver separately
 accounts for accepted and refused metric points, spans and log records. The
@@ -154,6 +162,8 @@ cover the measured capture window.
   to Baseline against Disabled flagged W1 start p95 (+25.00%) and publication
   p95 (+25.07%). W2 Baseline met the limits against Disabled. W2 Enabled
   exceeded the 5% start-p95 limit against Baseline (+5.65%).
+- W2 Refused had a median start p95 of 15.2 µs versus 12.4 µs for Information
+  Baseline (+22.58%) and a 225.9 MiB higher median peak RSS (+7.92%).
 - The private collector peaked at 0.00153 CPU core and 76.2 MiB RSS, within
   its separate 0.05-core and 128-MiB allowances. Disabled and Refused
   delivered zero points, spans and logs. Reachable arms delivered metric

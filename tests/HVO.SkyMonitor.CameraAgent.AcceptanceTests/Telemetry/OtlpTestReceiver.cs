@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -15,6 +16,7 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
     private readonly WebApplication server;
 
     private volatile bool stall;
+    private ExpectedTrace? expectedTrace;
 
     internal OtlpTestReceiver()
     {
@@ -39,8 +41,14 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
     internal Task WaitForRecoveredExportsAsync()
         => Task.WhenAll(metrics.Rejected.Task, traces.Rejected.Task, metrics.Recovered.Task, traces.Recovered.Task)
             .WaitAsync(TimeSpan.FromSeconds(5));
-    internal Task WaitForRecoveredTraceAsync(CancellationToken token)
-        => Task.WhenAll(traces.Rejected.Task, traces.Recovered.Task).WaitAsync(token);
+    internal Task WaitForRecoveredTraceAsync(TimeSpan timeout)
+        => Task.WhenAll(traces.Rejected.Task, traces.Recovered.Task).WaitAsync(timeout);
+    internal Task ExpectTrace(string spanName)
+    {
+        var expected = new ExpectedTrace(Encoding.UTF8.GetBytes(spanName));
+        Volatile.Write(ref expectedTrace, expected);
+        return expected.Received.Task;
+    }
     internal void Recover() => release.TrySetResult();
 
     private async Task ReceiveAsync(HttpContext context, string signal)
@@ -50,7 +58,9 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
             context.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
             return;
         }
-        await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted).ConfigureAwait(false);
+        var expected = signal == "traces" ? Volatile.Read(ref expectedTrace) : null;
+        using var body = expected is null ? null : new MemoryStream();
+        await context.Request.Body.CopyToAsync(body ?? Stream.Null, context.RequestAborted).ConfigureAwait(false);
         var export = signal switch { "metrics" => metrics, "traces" => traces, _ => null };
         if (stall && !release.Task.IsCompleted)
         {
@@ -70,6 +80,13 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
             var acknowledged = release.Task.IsCompleted ? export.Recovered : export.Warmed;
             await context.Response.CompleteAsync().ConfigureAwait(false);
             acknowledged.TrySetResult();
+
+            // The named test span is a UTF-8 string in the protobuf body. Earlier batches cannot satisfy this receipt.
+            if (expected is not null && body is not null && body.GetBuffer().AsSpan(0, (int)body.Length).IndexOf(expected.SpanName) >= 0)
+            {
+                Interlocked.CompareExchange(ref expectedTrace, null, expected);
+                expected.Received.TrySetResult();
+            }
         }
     }
 
@@ -85,5 +102,10 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
         internal readonly TaskCompletionSource<CancellationToken> Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Recovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed record ExpectedTrace(byte[] SpanName)
+    {
+        internal readonly TaskCompletionSource Received = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

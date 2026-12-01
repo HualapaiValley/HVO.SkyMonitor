@@ -14,11 +14,12 @@ Set `Telemetry__ProductionProfiling` before starting the instance. The default,
 and uses 1% parent-based root trace sampling. `Enabled` adds the workload and
 Blazor circuit instruments. Both modes apply the same limits to their Prometheus
 and configured OTLP readers. In the stock-Silo comparison at Warning verbosity,
-W1 Mono16 met the limits with Enabled and W2 RGGB16 with Baseline. Qualify the
-logging level on each installed device with a canary. `Disabled` leaves console
-logging and health available and turns off metrics, traces and OTLP export.
-Keep console verbosity identical when
-comparing modes. [Stock Silo measurements](../validation/cameraagent-telemetry-overhead-244.md#stock-silo-overhead) ·
+W1 Mono16 met the limits with Enabled and W2 RGGB16 with Baseline. W1 Baseline
+exceeded the latency budget at the shipped `Information` logging default in the
+separate in-memory comparison. Qualify the logging level on each installed
+device with a canary. `Disabled` leaves console logging and health available
+and turns off metrics, traces and OTLP export. Keep console verbosity identical
+when comparing modes. [Stock Silo measurements](../validation/cameraagent-telemetry-overhead-244.md#stock-silo-overhead) ·
 [Information-level measurements and trace-queue recovery](../validation/cameraagent-profiling-closeout-244.md)
 
 Load [prometheus.yml](../../deploy/observability/cameraagent/prometheus.yml) and
