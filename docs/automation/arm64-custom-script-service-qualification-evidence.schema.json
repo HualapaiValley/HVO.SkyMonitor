@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CameraAgent custom-script service qualification evidence",
+  "description": "Evidence for one native Linux host and release profile under issues 1767 and 1137. A hardware pass records the A–D result for that profile. Issue closure also requires Phase E and the repository review and merge gates.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "issueNumbers", "executionMode", "sourceCommit", "releaseVersion",
+    "releaseAssetSha256", "startedAtUtc", "completedAtUtc", "targetHost", "prerequisites",
+    "phases", "artifacts", "verdict"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "issueNumbers": { "const": [1767, 1137] },
+    "executionMode": { "enum": ["target-hardware", "synthetic-example"] },
+    "disclaimer": {
+      "const": "Synthetic schema validation fixture only — NOT a live ARM64 target-hardware qualification run."
+    },
+    "sourceCommit": { "type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$" },
+    "releaseVersion": { "$ref": "#/$defs/nonemptyText" },
+    "releaseAssetSha256": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/sha256" }] },
+    "startedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+    "completedAtUtc": { "$ref": "#/$defs/utcTimestamp" },
+    "targetHost": { "$ref": "#/$defs/targetHost" },
+    "prerequisites": { "$ref": "#/$defs/prerequisites" },
+    "phases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phaseA", "phaseB", "phaseC", "phaseD", "phaseE"],
+      "properties": {
+        "phaseA": { "$ref": "#/$defs/phaseA" },
+        "phaseB": { "$ref": "#/$defs/phaseB" },
+        "phaseC": { "$ref": "#/$defs/phaseC" },
+        "phaseD": { "$ref": "#/$defs/phaseD" },
+        "phaseE": { "$ref": "#/$defs/phaseE" }
+      }
+    },
+    "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" }, "uniqueItems": true },
+    "verdict": { "enum": ["pass", "fail", "blocked"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "executionMode": { "const": "synthetic-example" } } },
+      "then": {
+        "required": ["disclaimer"],
+        "properties": { "verdict": { "enum": ["fail", "blocked"] } }
+      },
+      "else": { "properties": { "disclaimer": false } }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "pass" } } },
+      "then": {
+        "properties": {
+          "executionMode": { "const": "target-hardware" },
+          "releaseAssetSha256": { "$ref": "#/$defs/sha256" },
+          "targetHost": {
+            "properties": {
+              "containerized": { "const": false },
+              "serviceUser": { "not": { "const": "root" } },
+              "serviceUid": { "minimum": 1 },
+              "delegateEnabled": { "const": true },
+              "nsdelegate": { "const": true },
+              "delegatedCgroupPath": { "type": "string" }
+            }
+          },
+          "prerequisites": {
+            "properties": {
+              "bwrap": { "type": "object" },
+              "busyboxStatic": {
+                "type": "object",
+                "properties": {
+                  "elfClass": { "const": "ELF64" },
+                  "littleEndian": { "const": true },
+                  "staticLinked": { "const": true },
+                  "fileBackedExecutableEntry": { "const": true }
+                }
+              },
+              "prlimit": { "type": "object" },
+              "systemdRun": { "type": "object" }
+            }
+          },
+          "phases": {
+            "properties": {
+              "phaseA": { "properties": { "status": { "const": "passed" } } },
+              "phaseB": { "properties": { "status": { "const": "passed" } } },
+              "phaseC": { "properties": { "status": { "const": "passed" } } },
+              "phaseD": { "properties": { "status": { "const": "passed" } } },
+              "phaseE": { "properties": { "status": { "enum": ["passed", "pending-1133"] } } }
+            }
+          },
+          "artifacts": { "$ref": "#/$defs/hardwarePassArtifacts" }
+        },
+        "if": { "properties": { "targetHost": { "properties": { "architecture": { "const": "arm64" } } } } },
+        "then": {
+          "properties": {
+            "prerequisites": {
+              "properties": {
+                "busyboxStatic": { "properties": { "elfMachine": { "const": "EM_AARCH64" } } }
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "prerequisites": {
+              "properties": {
+                "busyboxStatic": { "properties": { "elfMachine": { "const": "EM_X86_64" } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "phases": { "properties": { "phaseE": { "properties": { "status": { "const": "passed" } } } } }
+        }
+      },
+      "then": {
+        "properties": {
+          "artifacts": { "contains": { "properties": { "role": { "const": "wizard-evidence" } } } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonemptyText": { "type": "string", "pattern": "\\S" },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z(?![\\s\\S])"
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "nullableCount": { "type": ["integer", "null"], "minimum": 0 },
+    "positiveInteger": { "type": "integer", "minimum": 1 },
+    "artifactPath": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*(?![\\s\\S])"
+    },
+    "targetHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "architecture", "policyId", "hardwareModel", "kernelVersion", "osRelease", "systemdVersion",
+        "pageSizeBytes", "cgroupVersion", "containerized", "serviceUser", "serviceUid",
+        "systemdUnit", "delegateEnabled", "nsdelegate", "delegatedCgroupPath"
+      ],
+      "properties": {
+        "architecture": { "enum": ["arm64", "x64"] },
+        "policyId": { "enum": ["hvo-custom-script-linux-arm64-v1", "hvo-custom-script-linux-x64-v4"] },
+        "hardwareModel": { "$ref": "#/$defs/nonemptyText" },
+        "kernelVersion": { "$ref": "#/$defs/nonemptyText" },
+        "osRelease": { "$ref": "#/$defs/nonemptyText" },
+        "systemdVersion": { "$ref": "#/$defs/nonemptyText" },
+        "pageSizeBytes": { "$ref": "#/$defs/positiveInteger" },
+        "cgroupVersion": { "const": 2 },
+        "containerized": { "type": "boolean" },
+        "serviceUser": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*(?![\\s\\S])" },
+        "serviceUid": { "$ref": "#/$defs/count" },
+        "systemdUnit": { "type": "string", "pattern": "^[A-Za-z0-9_.@-]+\\.service(?![\\s\\S])" },
+        "delegateEnabled": { "type": "boolean" },
+        "nsdelegate": { "type": "boolean" },
+        "delegatedCgroupPath": {
+          "description": "Observed cgroup path for the service account's delegated user manager.",
+          "type": ["string", "null"],
+          "pattern": "^(/[A-Za-z0-9_.@-]+)+(?![\\s\\S])"
+        }
+      },
+      "if": { "properties": { "architecture": { "const": "arm64" } } },
+      "then": { "properties": { "policyId": { "const": "hvo-custom-script-linux-arm64-v1" } } },
+      "else": { "properties": { "policyId": { "const": "hvo-custom-script-linux-x64-v4" } } }
+    },
+    "prerequisites": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bwrap", "busyboxStatic", "prlimit", "systemdRun"],
+      "properties": {
+        "bwrap": {
+          "$ref": "#/$defs/binary",
+          "properties": { "path": { "const": "/usr/bin/bwrap" } }
+        },
+        "busyboxStatic": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": [
+            "path", "version", "provenance", "sha256", "elfClass", "elfMachine", "littleEndian",
+            "staticLinked", "fileBackedExecutableEntry"
+          ],
+          "properties": {
+            "path": { "const": "/usr/bin/busybox" },
+            "version": { "$ref": "#/$defs/nonemptyText" },
+            "provenance": { "$ref": "#/$defs/nonemptyText" },
+            "sha256": { "$ref": "#/$defs/sha256" },
+            "elfClass": { "enum": ["ELF32", "ELF64"] },
+            "elfMachine": { "enum": ["EM_AARCH64", "EM_X86_64", "other"] },
+            "littleEndian": { "type": "boolean" },
+            "staticLinked": { "type": "boolean" },
+            "fileBackedExecutableEntry": { "type": "boolean" }
+          }
+        },
+        "prlimit": {
+          "$ref": "#/$defs/binary",
+          "properties": { "path": { "const": "/usr/bin/prlimit" } }
+        },
+        "systemdRun": {
+          "$ref": "#/$defs/binary",
+          "properties": { "path": { "const": "/usr/bin/systemd-run" } }
+        }
+      }
+    },
+    "binary": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["path", "version", "provenance", "sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "version": { "$ref": "#/$defs/nonemptyText" },
+        "provenance": { "$ref": "#/$defs/nonemptyText" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "phaseStatus": { "enum": ["passed", "failed", "blocked", "not-run"] },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outcome", "observation", "artifactPaths"],
+      "properties": {
+        "outcome": { "$ref": "#/$defs/phaseStatus" },
+        "observation": { "$ref": "#/$defs/nonemptyText" },
+        "artifactPaths": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/artifactPath" },
+          "uniqueItems": true
+        }
+      },
+      "if": { "properties": { "outcome": { "const": "passed" } } },
+      "then": { "properties": { "artifactPaths": { "minItems": 1 } } }
+    },
+    "passedCases": {
+      "patternProperties": { ".+": { "properties": { "outcome": { "const": "passed" } } } }
+    },
+    "phaseA": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "nativeTarget", "foreignTarget", "cases"],
+      "properties": {
+        "status": { "$ref": "#/$defs/phaseStatus" },
+        "nativeTarget": { "$ref": "#/$defs/readinessTarget" },
+        "foreignTarget": { "$ref": "#/$defs/readinessTarget" },
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "freshInstall", "missingPrerequisite", "foreignElfRefusal", "dynamicElfRefusal", "nativeReadiness"
+          ],
+          "properties": {
+            "freshInstall": { "$ref": "#/$defs/case" },
+            "missingPrerequisite": { "$ref": "#/$defs/case" },
+            "foreignElfRefusal": { "$ref": "#/$defs/case" },
+            "dynamicElfRefusal": { "$ref": "#/$defs/case" },
+            "nativeReadiness": { "$ref": "#/$defs/case" }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": {
+        "properties": {
+          "nativeTarget": { "type": "string" },
+          "foreignTarget": { "type": "string" },
+          "cases": { "$ref": "#/$defs/passedCases" }
+        }
+      }
+    },
+    "readinessTarget": {
+      "type": ["string", "null"],
+      "pattern": "^qual-readiness\\.[A-F0-9]{64}(?![\\s\\S])"
+    },
+    "phaseB": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "measurements", "cases"],
+      "properties": {
+        "status": { "$ref": "#/$defs/phaseStatus" },
+        "measurements": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["foreignAbiExitCode", "foreignAbiStdoutBytes"],
+          "properties": {
+            "foreignAbiExitCode": { "$ref": "#/$defs/count" },
+            "foreignAbiStdoutBytes": { "$ref": "#/$defs/count" }
+          }
+        },
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "privateNamespaces", "clearedEnvironment", "closedDescriptors", "readOnlyFilesystem",
+            "nativeSeccomp", "foreignAbiSigsys"
+          ],
+          "properties": {
+            "privateNamespaces": { "$ref": "#/$defs/case" },
+            "clearedEnvironment": { "$ref": "#/$defs/case" },
+            "closedDescriptors": { "$ref": "#/$defs/case" },
+            "readOnlyFilesystem": { "$ref": "#/$defs/case" },
+            "nativeSeccomp": { "$ref": "#/$defs/case" },
+            "foreignAbiSigsys": { "$ref": "#/$defs/case" }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": {
+        "properties": {
+          "measurements": {
+            "type": "object",
+            "properties": {
+              "foreignAbiExitCode": { "const": 159 },
+              "foreignAbiStdoutBytes": { "const": 0 }
+            }
+          },
+          "cases": { "$ref": "#/$defs/passedCases" }
+        }
+      }
+    },
+    "phaseC": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "measurements", "orphanProcessCount", "cameraAgentServiceRemainedHealthy", "cases"],
+      "properties": {
+        "status": { "$ref": "#/$defs/phaseStatus" },
+        "measurements": { "$ref": "#/$defs/resourceMeasurements" },
+        "orphanProcessCount": { "$ref": "#/$defs/nullableCount" },
+        "cameraAgentServiceRemainedHealthy": { "type": ["boolean", "null"] },
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "memoryContainment", "pidContainment", "cpuThrottling", "timeoutTreeDrain",
+            "scratchLimit", "outputLimit"
+          ],
+          "properties": {
+            "memoryContainment": { "$ref": "#/$defs/case" },
+            "pidContainment": { "$ref": "#/$defs/case" },
+            "cpuThrottling": { "$ref": "#/$defs/case" },
+            "timeoutTreeDrain": { "$ref": "#/$defs/case" },
+            "scratchLimit": { "$ref": "#/$defs/case" },
+            "outputLimit": { "$ref": "#/$defs/case" }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": {
+        "properties": {
+          "measurements": {
+            "type": "object",
+            "properties": {
+              "memoryMaxBytes": { "const": 67108864 },
+              "memorySwapMaxBytes": { "const": 0 },
+              "memoryOomKillsDelta": { "minimum": 1 },
+              "pidsMax": { "const": 16 },
+              "pidsMaxEventsDelta": { "minimum": 1 },
+              "cpuQuotaMicros": { "minimum": 1 },
+              "cpuPeriodMicros": { "minimum": 1 },
+              "cpuThrottledPeriodsDelta": { "minimum": 1 },
+              "timeoutSeconds": { "minimum": 1, "maximum": 300 },
+              "runtimeMaxSeconds": { "minimum": 11, "maximum": 310 },
+              "timeoutDrainMilliseconds": { "minimum": 1 },
+              "scratchConfiguredBytes": { "minimum": 4096, "maximum": 8388608 },
+              "scratchEffectiveBytes": { "minimum": 4096, "maximum": 8388608 },
+              "outputThresholdBytes": { "const": 256 },
+              "rawOutputRetainedBytes": { "const": 0 }
+            }
+          },
+          "orphanProcessCount": { "const": 0 },
+          "cameraAgentServiceRemainedHealthy": { "const": true },
+          "cases": { "$ref": "#/$defs/passedCases" }
+        }
+      }
+    },
+    "resourceMeasurements": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "memoryMaxBytes", "memorySwapMaxBytes", "memoryOomKillsDelta", "pidsMax", "pidsMaxEventsDelta",
+        "cpuQuotaMicros", "cpuPeriodMicros", "cpuThrottledPeriodsDelta", "timeoutSeconds", "runtimeMaxSeconds",
+        "timeoutDrainMilliseconds", "scratchConfiguredBytes", "scratchEffectiveBytes", "outputThresholdBytes",
+        "stdoutBytes", "stderrBytes", "rawOutputRetainedBytes"
+      ],
+      "properties": {
+        "memoryMaxBytes": { "$ref": "#/$defs/count" },
+        "memorySwapMaxBytes": { "$ref": "#/$defs/count" },
+        "memoryOomKillsDelta": { "$ref": "#/$defs/count" },
+        "pidsMax": { "$ref": "#/$defs/count" },
+        "pidsMaxEventsDelta": { "$ref": "#/$defs/count" },
+        "cpuQuotaMicros": { "$ref": "#/$defs/count" },
+        "cpuPeriodMicros": { "$ref": "#/$defs/count" },
+        "cpuThrottledPeriodsDelta": { "$ref": "#/$defs/count" },
+        "timeoutSeconds": { "$ref": "#/$defs/count" },
+        "runtimeMaxSeconds": { "$ref": "#/$defs/count" },
+        "timeoutDrainMilliseconds": { "$ref": "#/$defs/count" },
+        "scratchConfiguredBytes": { "$ref": "#/$defs/count" },
+        "scratchEffectiveBytes": { "$ref": "#/$defs/count" },
+        "outputThresholdBytes": { "$ref": "#/$defs/count" },
+        "stdoutBytes": { "$ref": "#/$defs/count" },
+        "stderrBytes": { "$ref": "#/$defs/count" },
+        "rawOutputRetainedBytes": { "$ref": "#/$defs/count" }
+      }
+    },
+    "phaseD": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "measurements", "orphanProcessCount", "cameraAgentServiceRemainedHealthy", "cases"],
+      "properties": {
+        "status": { "$ref": "#/$defs/phaseStatus" },
+        "measurements": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": [
+            "duplicateExecutions", "missedOccurrences", "missedReplayCount", "peakConcurrentScriptRuns",
+            "captureBaselineSeconds", "captureSoakSeconds", "captureFramesCompleted", "refreshRunsCompleted"
+          ],
+          "properties": {
+            "duplicateExecutions": { "$ref": "#/$defs/count" },
+            "missedOccurrences": { "$ref": "#/$defs/count" },
+            "missedReplayCount": { "$ref": "#/$defs/count" },
+            "peakConcurrentScriptRuns": { "$ref": "#/$defs/count" },
+            "captureBaselineSeconds": { "$ref": "#/$defs/count" },
+            "captureSoakSeconds": { "$ref": "#/$defs/count" },
+            "captureFramesCompleted": { "$ref": "#/$defs/count" },
+            "refreshRunsCompleted": { "$ref": "#/$defs/count" }
+          }
+        },
+        "orphanProcessCount": { "$ref": "#/$defs/nullableCount" },
+        "cameraAgentServiceRemainedHealthy": {
+          "description": "Health preserved outside the planned restart and crash windows, with recovery demonstrated after each.",
+          "type": ["boolean", "null"]
+        },
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "durableRunNow", "exactRunStop", "orderlyRestart", "crashRecovery", "missedRuns", "captureSoak"
+          ],
+          "properties": {
+            "durableRunNow": { "$ref": "#/$defs/case" },
+            "exactRunStop": { "$ref": "#/$defs/case" },
+            "orderlyRestart": { "$ref": "#/$defs/case" },
+            "crashRecovery": { "$ref": "#/$defs/case" },
+            "missedRuns": { "$ref": "#/$defs/case" },
+            "captureSoak": { "$ref": "#/$defs/case" }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": {
+        "properties": {
+          "measurements": {
+            "type": "object",
+            "properties": {
+              "duplicateExecutions": { "const": 0 },
+              "missedOccurrences": { "const": 4 },
+              "missedReplayCount": { "const": 0 },
+              "peakConcurrentScriptRuns": { "const": 1 },
+              "captureBaselineSeconds": { "minimum": 1 },
+              "captureSoakSeconds": { "minimum": 1 },
+              "captureFramesCompleted": { "minimum": 1 },
+              "refreshRunsCompleted": { "minimum": 1 }
+            }
+          },
+          "orphanProcessCount": { "const": 0 },
+          "cameraAgentServiceRemainedHealthy": { "const": true },
+          "cases": { "$ref": "#/$defs/passedCases" }
+        }
+      }
+    },
+    "phaseE": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cases"],
+      "properties": {
+        "status": { "enum": ["passed", "pending-1133", "failed", "blocked", "not-run"] },
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "taskListAndSourcePeriods", "triggerAndNextRunPreview", "saveAndRepair",
+            "durableRunNowAndStop", "antiforgery"
+          ],
+          "properties": {
+            "taskListAndSourcePeriods": { "$ref": "#/$defs/case" },
+            "triggerAndNextRunPreview": { "$ref": "#/$defs/case" },
+            "saveAndRepair": { "$ref": "#/$defs/case" },
+            "durableRunNowAndStop": { "$ref": "#/$defs/case" },
+            "antiforgery": { "$ref": "#/$defs/case" }
+          }
+        }
+      },
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": { "properties": { "cases": { "$ref": "#/$defs/passedCases" } } }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "role", "sha256"],
+      "properties": {
+        "path": { "$ref": "#/$defs/artifactPath" },
+        "role": {
+          "enum": [
+            "install-verification", "host-preflight", "systemd-snapshot", "journal-excerpt", "integration-trx",
+            "integration-log", "kernel-observation", "durable-run-history", "capture-soak", "wizard-evidence"
+          ]
+        },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "hardwarePassArtifacts": {
+      "allOf": [
+        { "contains": { "properties": { "role": { "const": "install-verification" } } } },
+        { "contains": { "properties": { "role": { "const": "host-preflight" } } } },
+        { "contains": { "properties": { "role": { "const": "systemd-snapshot" } } } },
+        { "contains": { "properties": { "role": { "const": "journal-excerpt" } } } },
+        { "contains": { "properties": { "role": { "const": "integration-trx" } } } },
+        { "contains": { "properties": { "role": { "const": "integration-log" } } } },
+        { "contains": { "properties": { "role": { "const": "kernel-observation" } } } },
+        { "contains": { "properties": { "role": { "const": "durable-run-history" } } } },
+        { "contains": { "properties": { "role": { "const": "capture-soak" } } } }
+      ]
+    }
+  }
+}

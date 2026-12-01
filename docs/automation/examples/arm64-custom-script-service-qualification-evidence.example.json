@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "issueNumbers": [1767, 1137],
+  "executionMode": "synthetic-example",
+  "disclaimer": "Synthetic schema validation fixture only — NOT a live ARM64 target-hardware qualification run.",
+  "sourceCommit": "d3b50bacf0f06f890b4454466cc2a85bf34a9d05",
+  "releaseVersion": "synthetic-fixture",
+  "releaseAssetSha256": null,
+  "startedAtUtc": "2026-12-01T12:00:00Z",
+  "completedAtUtc": "2026-12-01T12:01:00Z",
+  "targetHost": {
+    "architecture": "arm64",
+    "policyId": "hvo-custom-script-linux-arm64-v1",
+    "hardwareModel": "Synthetic ARM64 profile",
+    "kernelVersion": "6.12.0-fixture",
+    "osRelease": "Debian GNU/Linux 12 (fixture)",
+    "systemdVersion": "252-fixture",
+    "pageSizeBytes": 4096,
+    "cgroupVersion": 2,
+    "containerized": false,
+    "serviceUser": "cameraagent-fixture",
+    "serviceUid": 1234,
+    "systemdUnit": "cameraagent-fixture.service",
+    "delegateEnabled": true,
+    "nsdelegate": true,
+    "delegatedCgroupPath": "/user.slice/user-1234.slice/user@1234.service"
+  },
+  "prerequisites": {
+    "bwrap": {
+      "path": "/usr/bin/bwrap",
+      "version": "fixture",
+      "provenance": "Synthetic package metadata",
+      "sha256": "0c797bf1d115cdcb95d183106ecd3ca5c0f17f9b7580f3942ce884b08ae0c8d8"
+    },
+    "busyboxStatic": {
+      "path": "/usr/bin/busybox",
+      "version": "fixture",
+      "provenance": "Synthetic package metadata",
+      "sha256": "3e280e882ed2d84cfcb345357de97959818738b0f6f94fe36105bed006cab546",
+      "elfClass": "ELF64",
+      "elfMachine": "EM_AARCH64",
+      "littleEndian": true,
+      "staticLinked": true,
+      "fileBackedExecutableEntry": true
+    },
+    "prlimit": {
+      "path": "/usr/bin/prlimit",
+      "version": "fixture",
+      "provenance": "Synthetic package metadata",
+      "sha256": "cd19107d65c4ee181efb7812bf9aab4d328dd089d4cc15d742bb6bac04d92da6"
+    },
+    "systemdRun": {
+      "path": "/usr/bin/systemd-run",
+      "version": "fixture",
+      "provenance": "Synthetic package metadata",
+      "sha256": "78d2b58096c8e10a0c5b2f726f916d4a1914123c8c69821508ca9f601ce1869a"
+    }
+  },
+  "phases": {
+    "phaseA": {
+      "status": "not-run",
+      "nativeTarget": null,
+      "foreignTarget": null,
+      "cases": {
+        "freshInstall": {
+          "outcome": "not-run",
+          "observation": "Fixture metadata only. The illustrative artifact path has no file.",
+          "artifactPaths": ["synthetic/host-preflight.txt"]
+        },
+        "missingPrerequisite": { "outcome": "not-run", "observation": "No probe executed.", "artifactPaths": [] },
+        "foreignElfRefusal": { "outcome": "not-run", "observation": "No foreign ELF tested.", "artifactPaths": [] },
+        "dynamicElfRefusal": { "outcome": "not-run", "observation": "No dynamic ELF tested.", "artifactPaths": [] },
+        "nativeReadiness": { "outcome": "not-run", "observation": "No service started.", "artifactPaths": [] }
+      }
+    },
+    "phaseB": {
+      "status": "not-run",
+      "measurements": null,
+      "cases": {
+        "privateNamespaces": { "outcome": "not-run", "observation": "No namespaces observed.", "artifactPaths": [] },
+        "clearedEnvironment": { "outcome": "not-run", "observation": "No environment inspected.", "artifactPaths": [] },
+        "closedDescriptors": { "outcome": "not-run", "observation": "No descriptor probe executed.", "artifactPaths": [] },
+        "readOnlyFilesystem": { "outcome": "not-run", "observation": "No mounts inspected.", "artifactPaths": [] },
+        "nativeSeccomp": { "outcome": "not-run", "observation": "No syscall probe executed.", "artifactPaths": [] },
+        "foreignAbiSigsys": { "outcome": "not-run", "observation": "No foreign filter applied.", "artifactPaths": [] }
+      }
+    },
+    "phaseC": {
+      "status": "not-run",
+      "measurements": null,
+      "orphanProcessCount": null,
+      "cameraAgentServiceRemainedHealthy": null,
+      "cases": {
+        "memoryContainment": { "outcome": "not-run", "observation": "No memory load applied.", "artifactPaths": [] },
+        "pidContainment": { "outcome": "not-run", "observation": "No process load applied.", "artifactPaths": [] },
+        "cpuThrottling": { "outcome": "not-run", "observation": "No CPU load applied.", "artifactPaths": [] },
+        "timeoutTreeDrain": { "outcome": "not-run", "observation": "No timeout observed.", "artifactPaths": [] },
+        "scratchLimit": { "outcome": "not-run", "observation": "No scratch writes attempted.", "artifactPaths": [] },
+        "outputLimit": { "outcome": "not-run", "observation": "No script output generated.", "artifactPaths": [] }
+      }
+    },
+    "phaseD": {
+      "status": "not-run",
+      "measurements": null,
+      "orphanProcessCount": null,
+      "cameraAgentServiceRemainedHealthy": null,
+      "cases": {
+        "durableRunNow": { "outcome": "not-run", "observation": "No attempt queued.", "artifactPaths": [] },
+        "exactRunStop": { "outcome": "not-run", "observation": "No stop submitted.", "artifactPaths": [] },
+        "orderlyRestart": { "outcome": "not-run", "observation": "No service restarted.", "artifactPaths": [] },
+        "crashRecovery": { "outcome": "not-run", "observation": "No process fault injected.", "artifactPaths": [] },
+        "missedRuns": { "outcome": "not-run", "observation": "No schedule evaluated.", "artifactPaths": [] },
+        "captureSoak": { "outcome": "not-run", "observation": "No capture workload measured.", "artifactPaths": [] }
+      }
+    },
+    "phaseE": {
+      "status": "not-run",
+      "cases": {
+        "taskListAndSourcePeriods": { "outcome": "not-run", "observation": "No wizard opened.", "artifactPaths": [] },
+        "triggerAndNextRunPreview": { "outcome": "not-run", "observation": "No preview evaluated.", "artifactPaths": [] },
+        "saveAndRepair": { "outcome": "not-run", "observation": "No definition written.", "artifactPaths": [] },
+        "durableRunNowAndStop": { "outcome": "not-run", "observation": "No operator control exercised.", "artifactPaths": [] },
+        "antiforgery": { "outcome": "not-run", "observation": "No HTTP request made.", "artifactPaths": [] }
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "path": "synthetic/host-preflight.txt",
+      "role": "host-preflight",
+      "sha256": "88a026c412660adf2b4430bb475fb05c94d0ab1c517c76dd55835dc4c980cc13"
+    }
+  ],
+  "verdict": "blocked"
+}
