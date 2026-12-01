@@ -7,6 +7,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
@@ -18,6 +19,19 @@ public sealed partial class SiloRetentionTests
         {"expiryHeld":false,"roles":[],"captureProfiles":[{"name":"day","windowIds":["morning"],
           "skyConditions":["day"],"variants":[{"role":"raw","maximumAge":"00:00:00"}]}]}
         """;
+
+    [TestMethod]
+    [DataRow("manifest")]
+    [DataRow("MANIFEST")]
+    public void CaptureProfileValidationRejectsManifestRole(string role)
+    {
+        var policy = new SiloRetentionPolicy(true, [], [new("day", [new(role, TimeSpan.Zero)], SkyConditions: ["day"])]);
+
+        var error = Assert.ThrowsExactly<ArgumentException>(() => policy.ToRecord());
+
+        Assert.AreEqual(nameof(SiloRetentionPolicy.CaptureProfiles), error.ParamName);
+        StringAssert.Contains(error.Message, "Capture profile variants cannot use the 'manifest' role.", StringComparison.Ordinal);
+    }
 
     [TestMethod]
     public async Task PreviewRejectsNullBeforeReadingRetentionState()
@@ -74,6 +88,7 @@ public sealed partial class SiloRetentionTests
                 ("invalid condition", (_, profile, _) => profile["skyConditions"] = new JsonArray("rain")),
                 ("malformed name", (_, profile, _) => profile["name"] = "not a token"),
                 ("malformed role", (_, _, variant) => variant["role"] = "not a token"),
+                ("manifest variant", (_, _, variant) => variant["role"] = "manifest"),
                 ("malformed media type", (_, _, variant) => variant["mediaType"] = "image/\nraw"),
                 ("malformed variant", (_, _, variant) => variant["variant"] = "bad\nvariant"),
                 ("duplicate window", (_, profile, _) => profile["windowIds"] = new JsonArray("morning", "morning")),
@@ -96,6 +111,11 @@ public sealed partial class SiloRetentionTests
                 change(request, profile, profile["variants"]![0]!.AsObject());
                 using var response = await client.PutAsJsonAsync(uri, request, token).ConfigureAwait(false);
                 Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode, name);
+                if (name == "manifest variant")
+                {
+                    var problem = await response.Content.ReadFromJsonAsync<ProblemDetails>(token).ConfigureAwait(false);
+                    StringAssert.Contains(problem?.Detail, "Capture profile variants cannot use the 'manifest' role.", StringComparison.Ordinal);
+                }
             }
 
             var after = await storage.Index.ReadRetentionPolicyAsync(token).ConfigureAwait(false);
@@ -123,6 +143,25 @@ public sealed partial class SiloRetentionTests
         var profile = Assert.ContainsSingle(policy.CaptureProfiles!);
         Assert.AreEqual("day", profile.Name);
         Assert.AreEqual(TimeSpan.Zero, Assert.ContainsSingle(profile.Variants).MaximumAge);
+    }
+
+    [TestMethod]
+    public async Task CapturePolicyJournalReplayAcceptsPreviouslyWrittenManifestRule()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        using var json = JsonDocument.Parse("""
+            {"expiryHeld":true,"roles":[{"role":"manifest"}],
+             "captureProfiles":[{"name":"day","skyConditions":["day"],
+               "variants":[{"role":"manifest","maximumAge":"00:00:00"}]}]}
+            """);
+        await silo.AppendAsync(new SiloPolicyRecord(SiloRetentionPolicy.PolicyId, json.RootElement)).ConfigureAwait(false);
+        await silo.DeleteCatalogAndRebuildAsync().ConfigureAwait(false);
+
+        var policy = await silo.Index.ReadRetentionPolicyAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(policy.ExpiryHeld);
+        Assert.AreEqual("manifest", Assert.ContainsSingle(policy.Roles).Role);
+        Assert.AreEqual("manifest", Assert.ContainsSingle(Assert.ContainsSingle(policy.CaptureProfiles!).Variants).Role);
     }
 
     [TestMethod]
