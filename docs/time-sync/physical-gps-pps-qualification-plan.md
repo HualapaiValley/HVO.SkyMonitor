@@ -34,9 +34,9 @@ Keep unsupported or untested combinations open.
    interface, signal levels, ground, pin routing, and pulse polarity. Wire
    PPS to the adapter's DCD input and confirm that the intended UTC edge is a
    logical low-to-high transition at the tty. Measure high width and the
-   low interval under representative load. Both states must be observable
-   across the worker's nominal 10 ms PPS polling interval and actual
-   scheduling variation.
+   low interval under representative load against the Phase 2 bounds. Both
+   states must be observable across the worker's nominal 10 ms PPS polling
+   interval and actual scheduling variation.
 3. Reserve the tty for CameraAgent. Keep `gpsd`, `chronyd`, serial consoles and
    terminal tools off that tty while the worker is active. CameraAgent owns
    one descriptor for its session and does not request a tty exclusivity
@@ -47,15 +47,19 @@ Keep unsupported or untested combinations open.
 4. Confirm host node ownership/mode and effective runtime UID, GID and
    supplementary group access under the deployment's actual device and
    security policy. If using udev for permissions, verify the result again
-   after reconnect. For a native process use the host tty. In a container
+   after reconnect. For a native process, record the same resolved physical
+   tty node in `transport.hostTty` and `transport.agentTty`. In a container,
    supply a single host-device mapping to an allowed, numbered character
    device name inside CameraAgent. For example, a bench Docker deployment
    can supply `--device=/dev/ttyUSB0:/dev/ttyUSB0:r` and the appropriate
    runtime group access. Configure the **inside** path. Confirm that the
-   runtime permits read and the tty ioctls with that mapping. Record both
-   paths and the device identity. The installer-generated CameraAgent
-   Compose template supplies no GPS device mapping and drops all
-   capabilities. The native adapter expects the deployment to provide access.
+   runtime permits read and the tty ioctls with that mapping. Container
+   `transport.hostTty` may be a udev alias under `/dev/serial/by-path/` with
+   colons. Record the resolved physical tty and its identity in
+   `transport.deviceAccess`. Verify the mapping reaches that tty. The
+   installer-generated CameraAgent Compose template supplies no GPS device
+   mapping and drops all capabilities. The native adapter expects the
+   deployment to provide access.
    [LinuxGpsSerialDevice](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/LinuxGpsSerialDevice.cs) ·
    [ComposeDeployment](../../src/HVO.SkyMonitor.Deployment.Cli/ComposeDeployment.cs)
 5. Verify that the mapped node is the intended receiver. The adapter opens
@@ -178,14 +182,18 @@ sample traces should use metadata only and must not add a second tty reader.
 [GpsReceiverMonitor.PollAsync](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/GpsReceiverMonitor.cs)
 
 1. Run first at 1 Hz RMC and then at a configured rate greater than 1 Hz
-   with actual fractional timestamps. For both profiles, predeclare a
-   capture window, repeat over consecutive pulses under representative
-   workload, and record duration, pulse count and missed observations.
-   Correlate independent UTC, the electrical DCD edge, UART line start
-   and completion, and driver-side availability of the DCD change. Use
-   calibrated instruments and metadata-only kernel or process tracing.
-   Bound the worst absolute DCD delivery error at the tty versus UTC
-   to **≤5 ms**, including the adapter and measurement uncertainty.
+   with actual fractional timestamps. For each profile, predeclare a
+   capture window under representative load. Sample at least **60 consecutive
+   1 Hz PPS pulses** over **at least 60 s** and require **zero missed
+   observations**. Count each reference pulse without a usable worker edge
+   and RMC observation as missed. Record `captureDurationS`, `pulsesSampled`
+   and `missedObservations`. Record `minDcdHighMs`, `maxDcdHighMs` and
+   `minDcdLowMs`. Each must be **≥10 ms and <1000 ms**. Check
+   `minDcdHighMs <= maxDcdHighMs` against the trace during evidence review.
+   Correlate independent UTC, the electrical DCD edge, UART line start and
+   completion, and driver-side availability of the DCD change. Bound the
+   worst absolute DCD delivery error at the tty versus UTC to **≤5 ms**,
+   including the adapter and measurement uncertainty.
    Electrical PPS at the receiver alone cannot prove this bound. The
    application adds 5 ms to its uncertainty and does not measure or
    enforce that delivery assumption.
@@ -194,13 +202,9 @@ sample traces should use metadata only and must not add a second tty reader.
    carrier read. The bracket must be **≤100 ms**, and that first-high
    poll must return zero serial bytes. A receiver that sends serial bytes
    too soon for the worker to observe high separately can miss pairing.
-   Trace those boundaries at the application level or independently bound
-   them with equivalent measurements. A syscall-only interval can omit
-   execution time outside the ioctl. A pulse seen only on a scope or an `Available`
-   **PPS signal** does not establish a qualified pair. Use timing
-   instrumentation with measured overhead and record the effect on
-   scheduling. Treat unobservable or inadequately bounded timing as
-   inconclusive.
+   Measure or conservatively bound the worker timestamps. A pulse seen on
+   a scope or an `Available` **PPS signal** alone cannot establish a
+   qualified pair. [Observation method](#observation-method)
 3. Verify the first parsed RMC after the edge names that UTC second
    with an integral timestamp, starts after the edge and ends
    **≤800 ms** after the physical rising edge. Separately verify the
@@ -217,19 +221,19 @@ sample traces should use metadata only and must not add a second tty reader.
 4. Record both profiles in `ppsTiming`, with waveform and timing evidence
    in `ppsOneHz` and `ppsMultiHz`. At multi-Hz, capture status after the
    whole-second pair and after fractional fixes within that same second.
-   Compare `Utc`, the new NMEA receipt and arrival offset, and the paired
-   `PpsMeasuredUtc`, `PpsOffset` and `PpsUncertainty`. The PPS offset
-   stays anchored to the original edge and projects against current host
-   UTC. The uncertainty uses the original bracket plus 5 ms and the
-   current wall-clock sampling time. Account for that sampling time
-   and for any host slew when comparing values. After a captured fractional
-   fix, suppress subsequent pulses and RMC on the bench while keeping
-   the tty open and DCD readable. Sample just before and at or after five
-   seconds from the paired edge, while the later RMC is still fresh. The
-   PPS pair expires from its own edge time. Resume pulses and RMC to
-   establish a new pair. Use a read-only bench observation of the reader's
-   current status for timing and pair details that the rendered panel rounds
-   or omits. [GpsTimeReader.GetStatus and PpsPair](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/GpsTimeReader.cs)
+   Correlate decoded RMC UTC with the new NMEA receipt and arrival offset.
+   Use the poll trace and Time panel to verify the PPS measurement stays
+   anchored to the original edge. Check **Measured** when the headline uses
+   PPS. The PPS offset projects from that edge against current host UTC.
+   The uncertainty uses the original bracket plus 5 ms and the current
+   wall-clock sampling time. Account for that sampling time, any host slew,
+   and the Phase 3 display-rounding allowance. After a captured fractional
+   fix, suppress subsequent pulses and RMC on the bench while keeping the tty
+   open and DCD readable. Use fresh views with sample times bounded just
+   before and at or after five seconds from the paired edge, while the later
+   RMC is still fresh. Confirm the PPS pair expires from its own edge time.
+   Resume pulses and RMC to establish a new pair.
+   [GpsTimeReader.GetStatus and PpsPair](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/GpsTimeReader.cs)
 5. Use controlled negative inputs on the isolated bench and record
    `ppsRejectsAmbiguity`. Observe startup with DCD already high, carrier
    unreadable with valid NMEA, no dated RMC, an expired edge, queued bytes at
@@ -240,6 +244,47 @@ sample traces should use metadata only and must not add a second tty reader.
    between trials where needed. Hardware-free boundary tests can support
    fault diagnosis. Keep evidence from an injected signal identified as
    such and use the real receiver for the positive timing profiles.
+
+### Observation method
+
+Use the exact unmodified release identified by `run.cameraAgentCommit`
+and `run.cameraAgentArtifactSha256`. At the inspected source revision,
+receiver logs expose state changes, and the Time panel shows rounded PPS
+values. The worker's edge timestamps, bracket and first-high byte count
+require separate observation.
+
+- Passively capture DCD and UART TX against the independent UTC reference
+  with an oscilloscope or logic analyzer. Correlate the waveform with the
+  driver's carrier-state update to bound the DCD delivery error. Keep
+  CameraAgent as the sole tty reader.
+- Trace the worker's tty descriptor with read-only kernel or process probes.
+  Record monotonic timestamps, the DCD bit returned by `ioctl(TIOCMGET)`,
+  and `read` results and counts without serial payloads. The worker treats
+  `EAGAIN` and `EINTR` as empty reads. To conservatively bound the worker's
+  edge bracket, start at the read return from the poll preceding the last
+  low and end at the read entry immediately after the first high. Those
+  events enclose both worker timestamps, including time outside the ioctls.
+  Correlate decoded frame boundaries with the traced read counts. The
+  first-high ioctl return and the next poll's ioctl entry after the read
+  containing the RMC's LF bound the elapsed time to acceptance when that
+  RMC is identifiable. Read-only probes on the release process can confirm
+  reader boundaries and pair identity where the trace alone is ambiguous.
+  [GpsReceiverMonitor.PollAsync](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/GpsReceiverMonitor.cs) ·
+  [GpsTimeReader.Accept](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/GpsTimeReader.cs)
+- Measure probe overhead with tracing off and on under representative load.
+  Record the scheduling effect and account for probe overhead, timestamp
+  alignment and measurement error in the timing bounds. Inspect reader state
+  in dumps only outside timed windows and keep dump contents out of the shared
+  evidence. Treat measurements with unresolved timing or pair identity as
+  inconclusive.
+
+A separately built diagnostic artifact is permitted on the isolated bench for
+supporting observations. If used, record its distinct SHA-256, the probes and
+measurement method, and the measured upper bound on added timing overhead in
+`run.instrumentation` (`artifactSha256`, `description` and `overheadMs`). Identify
+which artifacts came from each build. Every passing case and the final verdict
+require confirmation on the exact unmodified release. A read-only endpoint or
+EventSource for unrounded values can be a separate follow-up.
 
 ## Phase 3 — Clock verification and independent reference
 
@@ -258,10 +303,26 @@ tolerance defaults to 500 ms, clamped to 10 ms–60 s.
 [TimeSyncSettings](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/TimeSyncSettings.cs)
 
 Compare the qualified PPS offset with the independent reference at the
-same monotonic sample instant. Record both offsets as **reference minus
-host** in milliseconds and keep the uncertainty of each measurement and the
-alignment uncertainty. Compare the unrounded values. The absolute
-difference must be at most the sum of those three uncertainty bounds.
+same monotonic sample instant. Trace the reader sample or bracket it with
+the **Refresh** request and updated Time panel render, then account for
+timebase alignment and any offset change across that interval in
+`alignmentUncertaintyMs`. Choose a bench tolerance and controlled offsets
+that keep both PPS readouts in millisecond format. `ClockFormat` uses
+`Math.Round` for whole-millisecond display. Record both offsets as
+**reference minus host** in milliseconds. A displayed host offset marked
+**ahead** is negative in `gpsPpsOffsetMs`, **behind** is positive, and
+**0 ms** is zero. Record the displayed uncertainty in `gpsPpsUncertaintyMs`
+and the effective configured tolerance in `toleranceMs`.
+[ClockFormat](../../src/HVO.SkyMonitor.CameraAgent/Components/Operations/ClockFormat.cs)
+
+Allow **±0.5 ms per rounded PPS quantity**. The absolute difference
+between the recorded PPS and reference offsets must be at most the sum
+of the displayed PPS uncertainty, the reference and alignment uncertainties,
+and **1.0 ms** total display allowance (0.5 ms for each PPS quantity).
+For the table below, use the signed PPS offset and uncertainty ranges
+implied by their rounding, respecting the 5 ms uncertainty floor. Each
+inequality must hold across those ranges. Repeat a trial with clearer
+margins or record it as inconclusive if rounding prevents a determination.
 Use independently observed offset intervals wholly within or wholly beyond
 the configured tolerance for the corresponding pass and drift trials,
 including alignment error. An independent reference too uncertain to
@@ -335,19 +396,8 @@ healthy or degraded, and **Set host clock** stays disabled (**Host only**).
    bytes, while native EOF or other errors terminate the session.
    [LinuxGpsSerialDevice.Read and Dispose](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/LinuxGpsSerialDevice.cs)
 
-The separate `GpsTimeReader.ReadAsync` stream API is exercised by
-hardware-free tests. It serializes caller-owned, cancellation-aware
-streams with a 4096-byte cap and a two-second deadline including queued
-time. Expected stream faults revoke evidence, including I/O, timeout, denied
-access, a disposed stream, or cancellation from the stream independent of
-the caller, deadline and lifetime tokens. Caller cancellation preserves
-the caller token and deadline expiry alone returns normally.
-Disposal revokes diagnostics, wakes active and queued reads and yields
-`ObjectDisposedException` for a pending read canceled by disposal.
-Resource disposal waits for admitted reads to unwind, unexpected stream
-exceptions propagate, and later calls do not touch the stream. These
-are stream API checks. The physical shutdown case uses the worker's native
-polling and cancellation path. [GpsTimeReader.ReadAsync and Dispose](../../src/HVO.SkyMonitor.CameraAgent.Common/TimeSync/GpsTimeReader.cs) ·
+Hardware-free coverage of the separate stream API is documented in
+[Cancellation and software validation](gps-preparation.md#cancellation-and-software-validation) ·
 [GpsTimeReaderTests](../../tests/HVO.SkyMonitor.CameraAgent.Tests/TimeSync/GpsTimeReaderTests.cs)
 
 ## Abort, rollback and evidence decision
@@ -393,17 +443,20 @@ The checked-in template has `evidenceStatus=example-template` and a null
 `run`. After a real attempt, fill `run` with actual observations and use
 `executed-pass`, `executed-fail`, `executed-aborted` or
 `executed-incomplete`. Record the reason for stopping in `summary` for
-an aborted run. Record each case with observed outcomes and
-artifact references. Use null for a timing profile or comparison that
-could not be measured and explain the gap. Use `not-run` for a case that
-did not start and `inconclusive` for a case that started and lacked
-sufficient evidence. A correctly observed clock fallback can pass the
+an aborted run, which must have at least one case that did not pass.
+Record each case with observed outcomes and artifact references. A measured
+case can pass only with its corresponding qualified timing profile or clock
+comparison, regardless of the overall run status. Use null for a timing
+profile or comparison that could not be measured and explain the gap.
+Use `not-run` for a case that did not start and `inconclusive` for a case
+that started and lacked sufficient evidence. A correctly observed clock
+fallback can pass the
 `ppsInconclusive` case. Use the independent recorder's UTC for the run
 window and the comparison timestamps. For an authorized site replay, record
 the separate authorization reference and the hash of the corresponding
 passing bench manifest. Keep deliberate fault and clock-state injection on
-the isolated bench. A site replay with skipped cases remains incomplete
-under this protocol.
+the isolated bench. A site replay provides site-readiness evidence and
+cannot be `executed-pass`.
 
 Retain a dated trace, sanitized Time/Health captures, a scoped settings
 diff or values, device and kernel observations, and the reference
@@ -417,10 +470,30 @@ the final sanitized bytes. Record external operator authorization by an
 opaque reference. Store the executed manifest, supporting artifacts
 and checksum of the manifest together for the #1710 evidence review.
 
-Validate using JSON Schema 2020-12 with date-time format checking. Then
-verify each referenced artifact hash from the retained files and review
+Install `jsonschema` and `rfc3339-validator` in the Python validation
+environment. Run the Draft 2020-12 reference command from the repository
+root, using the executed manifest path in place of the example when ready.
+
+```bash
+python3 - docs/time-sync/physical-gps-pps-evidence-manifest.example.json <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from jsonschema import Draft202012Validator, FormatChecker
+
+schema_path = Path("docs/time-sync/physical-gps-pps-evidence-manifest.schema.json")
+schema = json.loads(schema_path.read_text(encoding="utf-8"))
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+Draft202012Validator.check_schema(schema)
+checker = FormatChecker(formats=["date-time"])
+Draft202012Validator(schema, format_checker=checker).validate(manifest)
+PY
+```
+
+Verify each referenced artifact hash from the retained files and review
 the trace against the phase criteria. Confirm start/end order, correct
-hardware and build identity, coherent timing extrema, time alignment,
-offset agreement and tolerance calculations. A schema pass confirms
-structure and its encoded bounds. The qualification verdict requires the
-actual artifacts and their contents.
+hardware and build identity, matching native tty paths, coherent timing
+extrema, time alignment, offset agreement and tolerance calculations.
+A schema pass confirms structure and its encoded bounds. The qualification
+verdict requires the actual artifacts and their contents.

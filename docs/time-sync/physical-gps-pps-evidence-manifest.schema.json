@@ -32,7 +32,23 @@
     },
     {
       "if": { "properties": { "evidenceStatus": { "const": "executed-incomplete" } } },
-      "then": { "properties": { "run": { "$ref": "#/$defs/incompleteRun" } } }
+      "then": { "properties": { "run": { "not": { "$ref": "#/$defs/runWithFailedCase" } } } }
+    },
+    {
+      "if": { "properties": { "evidenceStatus": { "enum": ["executed-aborted", "executed-incomplete"] } } },
+      "then": { "properties": { "run": { "properties": { "cases": { "not": { "$ref": "#/$defs/allCasesPassed" } } } } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "run": {
+            "type": "object",
+            "required": ["environment"],
+            "properties": { "environment": { "const": "site" } }
+          }
+        }
+      },
+      "then": { "properties": { "evidenceStatus": { "not": { "const": "executed-pass" } } } }
     }
   ],
   "$defs": {
@@ -64,12 +80,14 @@
     "physicalTty": {
       "type": "string",
       "maxLength": 255,
-      "pattern": "^/dev/tty(?:S|USB|ACM|AMA)[0-9]+(?![\\s\\S])"
+      "pattern": "^/dev/tty(S|USB|ACM|AMA)[0-9]+$",
+      "not": { "pattern": "\\n" }
     },
     "hostDeviceNode": {
       "type": "string",
       "maxLength": 255,
-      "pattern": "^/dev/(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.-]*(?![\\s\\S])"
+      "pattern": "^/dev/([A-Za-z0-9][A-Za-z0-9_.:-]*/)*[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "not": { "pattern": "^/dev/(pts|null)(/|$)|\\n" }
     },
     "baudRate": { "enum": [4800, 9600, 38400, 115200] },
     "unsignedMs": { "type": "number", "minimum": 0, "maximum": 86400000 },
@@ -91,7 +109,11 @@
         "startedUtc": { "$ref": "#/$defs/utc" },
         "endedUtc": { "$ref": "#/$defs/utc" },
         "cameraAgentCommit": { "$ref": "#/$defs/gitCommit" },
-        "cameraAgentArtifactSha256": { "$ref": "#/$defs/sha256" },
+        "cameraAgentArtifactSha256": {
+          "description": "SHA-256 of the exact unmodified CameraAgent release artifact.",
+          "$ref": "#/$defs/sha256"
+        },
+        "instrumentation": { "$ref": "#/$defs/instrumentation" },
         "platform": { "$ref": "#/$defs/platform" },
         "receiver": { "$ref": "#/$defs/receiver" },
         "transport": { "$ref": "#/$defs/transport" },
@@ -100,9 +122,176 @@
         "ppsTiming": { "$ref": "#/$defs/ppsTiming" },
         "clockComparisons": { "$ref": "#/$defs/clockComparisons" }
       },
-      "if": { "properties": { "environment": { "const": "site" } } },
-      "then": { "required": ["benchManifestSha256"] },
-      "else": { "not": { "required": ["benchManifestSha256"] } }
+      "allOf": [
+        {
+          "if": { "properties": { "environment": { "const": "site" } } },
+          "then": {
+            "required": ["benchManifestSha256"],
+            "not": { "required": ["instrumentation"] }
+          },
+          "else": { "not": { "required": ["benchManifestSha256"] } }
+        },
+        {
+          "if": { "properties": { "platform": { "properties": { "deployment": { "const": "native" } } } } },
+          "then": { "properties": { "transport": { "properties": { "hostTty": { "$ref": "#/$defs/physicalTty" } } } } }
+        },
+        {
+          "if": {
+            "properties": {
+              "cases": {
+                "properties": { "ppsOneHz": { "properties": { "result": { "const": "pass" } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ppsTiming": {
+                "properties": {
+                  "oneHz": {
+                    "$ref": "#/$defs/qualifiedTimingProfile",
+                    "properties": {
+                      "configuredRmcRateHz": { "const": 1 },
+                      "fractionalFixesObserved": { "const": 0 },
+                      "fractionalFixesPreservedPair": { "type": "null" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cases": {
+                "properties": { "ppsMultiHz": { "properties": { "result": { "const": "pass" } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "ppsTiming": {
+                "properties": {
+                  "multiHz": {
+                    "$ref": "#/$defs/qualifiedTimingProfile",
+                    "properties": {
+                      "configuredRmcRateHz": { "exclusiveMinimum": 1 },
+                      "fractionalFixesObserved": { "minimum": 1 },
+                      "fractionalFixesPreservedPair": { "const": true }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cases": {
+                "properties": { "ppsWithinTolerance": { "properties": { "result": { "const": "pass" } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "clockComparisons": {
+                "properties": {
+                  "withinTolerance": {
+                    "type": "object",
+                    "properties": {
+                      "kernelStatus": { "enum": ["Synchronized", "Unknown"] },
+                      "clockStatus": { "const": "InTolerance" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cases": {
+                "properties": { "ppsDrift": { "properties": { "result": { "const": "pass" } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "clockComparisons": {
+                "properties": {
+                  "drift": {
+                    "type": "object",
+                    "properties": { "clockStatus": { "const": "Drifting" } }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cases": {
+                "properties": { "ppsUnsynchronized": { "properties": { "result": { "const": "pass" } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "clockComparisons": {
+                "properties": {
+                  "unsynchronized": {
+                    "type": "object",
+                    "properties": {
+                      "kernelStatus": { "const": "Unsynchronized" },
+                      "clockStatus": { "const": "Unsynchronized" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cases": {
+                "properties": { "ppsInconclusive": { "properties": { "result": { "const": "pass" } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "clockComparisons": {
+                "properties": {
+                  "inconclusive": {
+                    "type": "object",
+                    "if": { "properties": { "kernelStatus": { "const": "Synchronized" } } },
+                    "then": { "properties": { "clockStatus": { "const": "HostSynchronized" } } },
+                    "else": { "properties": { "clockStatus": { "const": "Unverified" } } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "instrumentation": {
+      "description": "Separate diagnostic build used for supplementary bench evidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifactSha256", "description", "overheadMs"],
+      "properties": {
+        "artifactSha256": { "$ref": "#/$defs/sha256" },
+        "description": { "$ref": "#/$defs/note" },
+        "overheadMs": {
+          "description": "Measured upper bound on added timing overhead in milliseconds.",
+          "$ref": "#/$defs/unsignedMs"
+        }
+      }
     },
     "platform": {
       "type": "object",
@@ -132,10 +321,13 @@
       "properties": {
         "adapterChipset": { "$ref": "#/$defs/label" },
         "linuxDriver": { "$ref": "#/$defs/label" },
-        "hostTty": { "$ref": "#/$defs/hostDeviceNode" },
+        "hostTty": {
+          "description": "The resolved physical tty for native deployment, or the host mapping path for a container.",
+          "$ref": "#/$defs/hostDeviceNode"
+        },
         "agentTty": { "$ref": "#/$defs/physicalTty" },
         "deviceAccess": {
-          "description": "Retain the tty identity, effective runtime UID and group access, mapping, node mode and ownership, and tty dedication findings.",
+          "description": "Retain the resolved tty node and identity, effective runtime UID and group access, mapping, node mode and ownership, and tty dedication findings.",
           "$ref": "#/$defs/note"
         },
         "dcdWiring": {
@@ -240,7 +432,8 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "baudRate", "configuredRmcRateHz", "pulsesSampled", "utcDcdEdge", "minDcdHighMs", "maxDcdHighMs",
+        "baudRate", "configuredRmcRateHz", "captureDurationS", "pulsesSampled", "missedObservations",
+        "utcDcdEdge", "minDcdHighMs", "maxDcdHighMs", "minDcdLowMs",
         "worstDcdDeliveryErrorBoundMs", "widestDcdBracketMs", "latestRmcEndAfterDcdMs",
         "latestRmcAcceptAfterFirstHighMs", "firstHighReadEmpty", "firstRmcNamesPulse", "rmcStartsAfterDcd",
         "fractionalFixesObserved", "fractionalFixesPreservedPair"
@@ -248,10 +441,16 @@
       "properties": {
         "baudRate": { "$ref": "#/$defs/baudRate" },
         "configuredRmcRateHz": { "type": "number", "exclusiveMinimum": 0, "maximum": 115200 },
+        "captureDurationS": { "type": "number", "minimum": 0 },
         "pulsesSampled": { "$ref": "#/$defs/sampleCount" },
+        "missedObservations": {
+          "description": "Reference pulses in the capture window without a usable worker edge and RMC observation.",
+          "$ref": "#/$defs/sampleCount"
+        },
         "utcDcdEdge": { "enum": ["rising", "falling", "unobserved"] },
         "minDcdHighMs": { "$ref": "#/$defs/unsignedMs" },
         "maxDcdHighMs": { "$ref": "#/$defs/unsignedMs" },
+        "minDcdLowMs": { "$ref": "#/$defs/unsignedMs" },
         "worstDcdDeliveryErrorBoundMs": { "$ref": "#/$defs/unsignedMs" },
         "widestDcdBracketMs": { "$ref": "#/$defs/unsignedMs" },
         "latestRmcEndAfterDcdMs": { "$ref": "#/$defs/signedMs" },
@@ -266,10 +465,13 @@
     "qualifiedTimingProfile": {
       "type": "object",
       "properties": {
-        "pulsesSampled": { "minimum": 2 },
+        "captureDurationS": { "minimum": 60 },
+        "pulsesSampled": { "minimum": 60 },
+        "missedObservations": { "maximum": 0 },
         "utcDcdEdge": { "const": "rising" },
-        "minDcdHighMs": { "exclusiveMinimum": 0 },
-        "maxDcdHighMs": { "exclusiveMinimum": 0 },
+        "minDcdHighMs": { "minimum": 10, "exclusiveMaximum": 1000 },
+        "maxDcdHighMs": { "minimum": 10, "exclusiveMaximum": 1000 },
+        "minDcdLowMs": { "minimum": 10, "exclusiveMaximum": 1000 },
         "worstDcdDeliveryErrorBoundMs": { "maximum": 5 },
         "widestDcdBracketMs": { "maximum": 100 },
         "latestRmcEndAfterDcdMs": { "exclusiveMinimum": 0, "maximum": 800 },
@@ -299,8 +501,15 @@
       ],
       "properties": {
         "sampleUtc": { "$ref": "#/$defs/utc" },
-        "gpsPpsOffsetMs": { "$ref": "#/$defs/signedMs" },
-        "gpsPpsUncertaintyMs": { "$ref": "#/$defs/unsignedMs", "minimum": 5 },
+        "gpsPpsOffsetMs": {
+          "description": "Displayed PPS offset converted to reference minus host in milliseconds.",
+          "$ref": "#/$defs/signedMs"
+        },
+        "gpsPpsUncertaintyMs": {
+          "description": "Displayed PPS uncertainty in milliseconds, before adding display-rounding allowances.",
+          "$ref": "#/$defs/unsignedMs",
+          "minimum": 5
+        },
         "referenceOffsetMs": { "$ref": "#/$defs/signedMs" },
         "referenceUncertaintyMs": { "$ref": "#/$defs/unsignedMs" },
         "alignmentUncertaintyMs": { "$ref": "#/$defs/unsignedMs" },
@@ -314,52 +523,7 @@
     "passingRun": {
       "properties": {
         "reference": { "type": "object" },
-        "cases": { "$ref": "#/$defs/allCasesPassed" },
-        "ppsTiming": {
-          "properties": {
-            "oneHz": {
-              "$ref": "#/$defs/qualifiedTimingProfile",
-              "properties": {
-                "configuredRmcRateHz": { "const": 1 },
-                "fractionalFixesObserved": { "const": 0 },
-                "fractionalFixesPreservedPair": { "type": "null" }
-              }
-            },
-            "multiHz": {
-              "$ref": "#/$defs/qualifiedTimingProfile",
-              "properties": {
-                "configuredRmcRateHz": { "exclusiveMinimum": 1 },
-                "fractionalFixesObserved": { "minimum": 1 },
-                "fractionalFixesPreservedPair": { "const": true }
-              }
-            }
-          }
-        },
-        "clockComparisons": {
-          "properties": {
-            "withinTolerance": {
-              "type": "object",
-              "properties": {
-                "kernelStatus": { "enum": ["Synchronized", "Unknown"] },
-                "clockStatus": { "const": "InTolerance" }
-              }
-            },
-            "drift": { "type": "object", "properties": { "clockStatus": { "const": "Drifting" } } },
-            "unsynchronized": {
-              "type": "object",
-              "properties": {
-                "kernelStatus": { "const": "Unsynchronized" },
-                "clockStatus": { "const": "Unsynchronized" }
-              }
-            },
-            "inconclusive": {
-              "type": "object",
-              "if": { "properties": { "kernelStatus": { "const": "Synchronized" } } },
-              "then": { "properties": { "clockStatus": { "const": "HostSynchronized" } } },
-              "else": { "properties": { "clockStatus": { "const": "Unverified" } } }
-            }
-          }
-        }
+        "cases": { "$ref": "#/$defs/allCasesPassed" }
       }
     },
     "allCasesPassed": {
@@ -376,12 +540,6 @@
             }
           }
         }
-      }
-    },
-    "incompleteRun": {
-      "not": { "$ref": "#/$defs/runWithFailedCase" },
-      "properties": {
-        "cases": { "not": { "$ref": "#/$defs/allCasesPassed" } }
       }
     }
   }
