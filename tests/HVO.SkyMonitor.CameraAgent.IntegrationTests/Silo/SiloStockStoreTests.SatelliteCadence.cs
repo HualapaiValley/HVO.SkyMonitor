@@ -185,6 +185,9 @@ public sealed partial class SiloStockStoreTests
                 Assert.IsLessThanOrEqualTo(2 * CadenceCaptureCount, peak.LaneCount);
                 Assert.IsLessThanOrEqualTo(CadenceCaptureCount * CausalSatelliteAssociation.MaximumCandidates, end.CandidateCount);
                 Assert.AreEqual(CadenceCaptureCount, (await journal.ReadAllAsync(token).ConfigureAwait(false)).Count);
+                // Reopen the observed revisions after the timed drain to avoid competing with capture for Silo reads.
+                foreach (var view in window.Revisions)
+                    await reader.AssertCenteredExactAsync(view, token).ConfigureAwait(false);
                 if (satellites)
                 {
                     var slowRead = services.GetRequiredService<CadenceCausalReader>().CancelledReadDuration;
@@ -741,7 +744,7 @@ public sealed partial class SiloStockStoreTests
                 }
                 catch (InvalidOperationException error) when (error.Message == "Causal satellite reassessment is at capacity.")
                 {
-                    // The idle hosted worker may be polling the journal with the same execution permit.
+                    // The hosted worker may hold the execution permit while it processes a journal job.
                     return null;
                 }
             }, token).ConfigureAwait(false);
@@ -799,8 +802,8 @@ public sealed partial class SiloStockStoreTests
             }
             else
                 CollectionAssert.AreEqual(new[] { entry.CaptureId }, contributors);
-            await AssertCenteredExactAsync(current, token).ConfigureAwait(false);
 
+            var revisions = new List<CenteredView> { current };
             var layers = new List<CadenceLayer>();
             if (satellites)
             {
@@ -827,13 +830,13 @@ public sealed partial class SiloStockStoreTests
                     }
                     return finished.Count == contributors.Length && layers.Any(layer => layer.Source == entry.CaptureId) ? view : null;
                 }, token).ConfigureAwait(false);
-                await AssertCenteredExactAsync(ready, token).ConfigureAwait(false);
+                revisions.Add(ready);
             }
             return new(entry.CaptureId, definition.Kind, ArrivedToClosure: Stopwatch.GetElapsedTime(later.Available, closed),
-                ClosureToBase: Stopwatch.GetElapsedTime(closed, baseVisible), contributors, layers);
+                ClosureToBase: Stopwatch.GetElapsedTime(closed, baseVisible), contributors, layers, revisions);
         }
 
-        private async Task AssertCenteredExactAsync(CenteredView view, CancellationToken token)
+        public async Task AssertCenteredExactAsync(CenteredView view, CancellationToken token)
         {
             var exact = await storage.Catalog.ReopenAsync(view.Base.BaseId, view.Revision.RevisionId, token).ConfigureAwait(false);
             Assert.IsTrue(exact.Reopenable);
@@ -974,7 +977,7 @@ public sealed partial class SiloStockStoreTests
         CadencePrediction? Prediction, CadenceAssessment? Assessment);
     private sealed record CadenceLayer(Guid Source, string Revision, TimeSpan ClosureToDrawable);
     private sealed record CadenceCentered(Guid Reference, CenteredViewKind Kind, TimeSpan ArrivedToClosure, TimeSpan ClosureToBase, Guid[] Contributors,
-        List<CadenceLayer> Layers);
+        List<CadenceLayer> Layers, List<CenteredView> Revisions);
     private sealed record CadenceResources(long Timestamp, long LaneCount, long LaneBytes, int RawCount, long RawBytes,
         long TransientCount, long CandidateCount, int SiloGroups, long SpoolBytes, TimeSpan Oldest, long WorkingSet)
     {
