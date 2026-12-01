@@ -101,10 +101,10 @@ definable here.
 ## Storage
 
 `<raw-ingress-root>/.automation/local-automations.db`, a dedicated SQLite database
-with WAL journaling, `synchronous = FULL`, and `PRAGMA user_version` pinned to the
-contract's schema version. Startup checks the version, application ID, exact schema
-object count, and `PRAGMA integrity_check`. The baseline schema version is 1 and
-includes the retained script-stop audit table. The installer lifecycle starts with the
+with WAL journaling and `synchronous = FULL`. The baseline schema sets
+`PRAGMA user_version` to `1` and includes the retained script-stop audit table.
+Startup checks the version, application ID, exact schema object count, and
+`PRAGMA integrity_check`. The installer lifecycle starts with the
 [0.10.0-beta.1 state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
 
 Every open re-asserts that write-ahead logging is actually in force and that neither the database nor its `-wal`, `-shm`, or `-journal`
