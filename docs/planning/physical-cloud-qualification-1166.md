@@ -32,6 +32,7 @@ Freeze a versioned campaign manifest with the following inputs.
 - Pin the CameraAgent revision, active capture-profile and graph revisions,
   image circle, horizon and exclusions for the independent sky footprint, and
   the effective assessment options and processing identities.
+  Record the rig's capture mode (`ordinary` or `centeredExposure`).
   Record the effective rather than requested settings for each capture, plus UTC
   exposure bounds, temperature, sky/precipitation context and raw SHA-256.
 
@@ -55,20 +56,34 @@ Freeze a versioned campaign manifest with the following inputs.
    geometry through `ImageCircle`, `HorizonRadiusMillionths`, and `ExcludedRegions`.
    `CloudAssessmentCaptureProcessingStep` forwards only the seven scalar options,
    leaving the geometry options `null`. The step-option JSON binder silently
-   ignores those keys, but adding them to the stored processing configuration
+   ignores those keys. Adding them to the pipeline used for the processing hash
    still changes `Profiles.Processing.Sha256`. Implement forwarding before
    claiming agreement over the masked footprint.
 3. **Clear-reference provisioning.** The raw descriptor's
-   `Profiles.Processing.Sha256` includes the step options as raw JSON, including
-   `clearReferenceManifestPath`. Ordinary capture hashes the active capture
-   profile's pipeline. Centered exposure hashes the bound graph's pipeline.
-   The recipe requires the reference and current capture to have matching
-   processing hashes. The raw artifact ID depends on the actual frame timestamp,
-   so the running capture loop cannot bind that ID before ingesting the reference.
-   Binding `silo/raw/<artifact-id>.json` after ingest in the configuration used
-   for the hash changes it for every subsequent capture using that binding. The
-   reference retains its original hash. An otherwise usable capture then returns
-   `InsufficientEvidence` with `cloud.incompatible-clear-reference`.
+   `Profiles.Processing.Sha256` includes the hashed pipeline's step options as
+   raw JSON. Ordinary capture hashes the capture-host profile's pipeline.
+   Centered exposure hashes the pipeline of the graph bound to the capture.
+   [Capture host](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/CaptureHostContext.cs#L131) · [Raw ingress](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawCaptureIngress.cs#L665-L670)
+
+   For ordinary capture, ingest the clear reference and every assessed capture
+   under the same unchanged capture-profile pipeline. After ingesting the
+   reference, bind `clearReferenceManifestPath` only in the operator-activated
+   processing graph revision using [**Review activate**](#owner-validation-and-rollback).
+   Activation selects that graph for processing, and the `Named` selection
+   survives restart. With the capture profile unchanged, the raw processing hash
+   stays the same across activation and restart. A compatible reference can
+   then yield `Quantified`.
+   [Graph activation](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/ProcessingGraphOperationsCoordinator.cs#L475-L493) · [Named revision persistence](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/SqliteCaptureProcessingExecutionStore.cs#L157-L159) · [Cloud profile runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning)
+
+   The hash cycle blocks live provisioning when using centered exposure or
+   binding `clearReferenceManifestPath` in the capture-profile pipeline. The raw
+   artifact ID depends on the actual frame timestamp, so the running capture
+   loop cannot bind that ID before ingesting the reference. Adding the path
+   after ingest changes the hash for subsequent captures when it is added to
+   the bound graph for centered exposure or to the capture-profile pipeline
+   for ordinary capture. The reference retains its original hash. An otherwise
+   usable capture then returns `InsufficientEvidence` with
+   `cloud.incompatible-clear-reference`.
    [Raw descriptor factory](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawCaptureDescriptorFactory.cs) · [Step option storage](../../src/HVO.SkyMonitor.AgentCore/CameraModuleConfig.cs#L87) · [Reference compatibility identity](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CameraAgentClearReferenceLoader.cs#L147)
 
    The #1722 VirtualSky test computed the reference artifact ID from a prepared
@@ -78,11 +93,9 @@ Freeze a versioned campaign manifest with the following inputs.
    clear-sky frame.
    [Test setup](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/ProcessingGraphOperationsTests.CloudProfile.cs#L85) · [Library validation](../../src/HVO.SkyMonitor.Processing/CalibrationLibraryContracts.cs#L243) · [Allowed reference kinds](../../src/HVO.SkyMonitor.Processing/ReferenceCalibrationRecipe.cs#L9)
 
-   Require a reviewed provisioning software change before requesting a clear-sky
-   hardware window. Options include excluding `clearReferenceManifestPath` from
-   the compatibility hash or supporting a stable operator-registered reference
-   identity that can be configured before capture. Until then, the installed-rig
-   clear-reference criterion is blocked.
+   Options for a reviewed provisioning fix include excluding
+   `clearReferenceManifestPath` from the compatibility hash or supporting a stable
+   operator-registered reference identity that can be configured before capture.
 
 ## Qualify and bind the clear reference
 
@@ -94,9 +107,9 @@ Freeze a versioned campaign manifest with the following inputs.
    must exclude the assessed artifact from its source lineage.
 2. Retain the settled v2 `ArtifactManifestV2` and its immutable linear pixel
    payload in Silo. Record the artifact ID, manifest and payload SHA-256, and
-   source lineage. Bind the reference explicitly through the reviewed provisioning
-   path. The current `CloudAssessment.options.clearReferenceManifestPath` syntax
-   for a raw Silo reference is `silo/raw/<artifact-id>.json` (32 hexadecimal GUID
+   source lineage. Bind the reference explicitly as described in Prerequisite 3.
+   The current `CloudAssessment.options.clearReferenceManifestPath` syntax for
+   a raw Silo reference is `silo/raw/<artifact-id>.json` (32 hexadecimal GUID
    digits, no hyphens). The loader verifies reconstructability from the retained
    layout and checksum. CameraAgent bundles no clear reference and never selects
    one automatically. [Provisioning runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning)
@@ -212,7 +225,9 @@ Initial ledger for the installed ASI174 profile.
 
 | Scope | Initial disposition | Next action |
 | --- | --- | --- |
-| Clear-reference compatibility and input calibration | `provisional`, **blocked** | Resolve the [live software prerequisites](#live-software-prerequisites) before requesting the clear-sky hardware window. |
+| Physical ASI174 capture and input calibration | `provisional`, **blocked** | Resolve Prerequisite 1 in the [live software prerequisites](#live-software-prerequisites) before requesting the clear-sky hardware window. The ZWO module must admit a calibrated, non-opaque decoded frame layout. |
+| Clear-reference binding | `provisional`, **unrun** for ordinary capture with graph-only binding and **blocked** for centered exposure or capture-profile binding | Follow Prerequisite 3. Where the hash cycle applies, resolve it before requesting the clear-sky hardware window. |
+| Masked-footprint qualification | `provisional`, **blocked** | Resolve Prerequisite 2 before making masked-footprint claims. Use the [unmasked support method](#compare-fractional-cloud-cover) for interim comparisons. |
 | Physical rig run, sky strata, presentation and rollback | `provisional`, **unrun** | Physical execution remains unactivated pending operator authorization. |
 
 The physical acceptance items remain open in [#1166](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1166).
