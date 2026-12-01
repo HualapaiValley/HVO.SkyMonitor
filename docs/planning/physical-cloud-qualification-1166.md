@@ -23,16 +23,30 @@ Freeze a versioned campaign manifest with the following inputs.
   identity, and optical/calibration and mask revisions. Record the clock source
   and measured UTC offset for both the camera and reference instrument.
 - Pin full-frame 1936 × 1216 linear Mono16 readout, including ROI, binning, stride,
-  byte order, ADC and container depths, packing, and any stored-code transform.
+  byte order, ADC and container depths, packing, stored-code transform, and
+  `levelCodeSpace`.
   Verify effective gain, exposure, offset, temperature regime, and integer black
-  and white/saturation levels against the installed readout and its calibration
-  evidence. The sample's virtual levels describe its fixture.
+  and white/saturation levels in the declared code space against the installed
+  readout and its calibration evidence. The sample's virtual levels describe its
+  fixture.
 - Pin the CameraAgent revision, active capture-profile and graph revisions,
-  image circle, horizon and exclusions, and assessment options and identities.
+  image circle, horizon and exclusions for the independent sky footprint, and
+  the effective assessment options and processing identities.
   Record the effective rather than requested settings for each capture, plus UTC
   exposure bounds, temperature, sky/precipitation context and raw SHA-256.
 
 ## Qualify and bind the clear reference
+
+`ZwoAsiCameraModule` currently admits only `OpaqueContainerV1` with
+`StoredContainer`, `BlackLevel == 0`, and `WhiteLevel == 65535`. It requires
+`useUnvalidatedCameraAtOwnRisk: true` for models other than `ASI676MC` and
+`ASI178MC`. `CloudAssessmentRecipe` rejects opaque input with `InvalidLayout`.
+Before physical ASI174 captures can pass `CloudAssessment`, establish a decoded
+linear stored-code transform from controlled ASI174 packing evidence and update
+`ZwoAsiCameraModule` to admit it with calibrated integer black and white levels
+in the declared `levelCodeSpace`. For the model gate, validate and add ASI174 to
+the validated list or record explicit owner risk acknowledgement.
+[ZWO ASI SDK runbook](../runbooks/zwo-asi-sdk.md)
 
 1. Collect clear candidates with the fixed readout and calibration. Qualify a
    clear exposure independently using the approved reference method, including
@@ -50,15 +64,16 @@ Freeze a versioned campaign manifest with the following inputs.
    checksum. CameraAgent bundles no clear reference and never selects one
    automatically. [Provisioning runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning)
 3. Check an actual retained input against the reference under the exact candidate
-   binding. The recipe compares layout, integration and the recorded rig,
-   orientation, calibration, mask, sensor, setpoint, processing-profile and
-   location identities. Ordinary capture hashes the active capture profile's
-   processing configuration. Centered exposure uses the bound graph's processing
-   configuration. Changing the reference setting in the hashed configuration
-   can invalidate a previously compatible reference. If the supported capture
-   and provisioning path cannot settle a compatible pair, leave the candidate
-   provisional and retain the mismatch evidence. Preserve both descriptors
-   unchanged. [Compatibility check](../../src/HVO.SkyMonitor.Processing/CloudAssessmentRecipe.cs)
+   binding. The recipe compares layout, including the stored-code transform and
+   `levelCodeSpace`, integration, and the recorded rig, orientation, calibration,
+   mask, sensor, setpoint, processing-profile and location identities. Ordinary
+   capture hashes the active capture profile's processing configuration. Centered
+   exposure uses the bound graph's processing configuration. Changing the
+   reference setting in the hashed configuration can invalidate a previously
+   compatible reference. If the supported capture and provisioning path cannot
+   settle a compatible pair, leave the candidate provisional and retain the
+   mismatch evidence. Preserve both descriptors unchanged.
+   [Compatibility check](../../src/HVO.SkyMonitor.Processing/CloudAssessmentRecipe.cs)
 
 ## Compare fractional cloud cover
 
@@ -72,13 +87,24 @@ annotations, disagreements and adjudication with checksums. Include uncertainty
 from timing, registration and labels in each reference fraction. Keep these
 reference labels outside the processing graph.
 
+`CloudAssessmentRecipe` supports normalized geometry through `ImageCircle`,
+`HorizonRadiusMillionths`, and `ExcludedRegions`. The current
+`CloudAssessmentCaptureProcessingStep` forwards only the seven scalar recipe
+options and leaves all three geometry options `null`. The step-option JSON binder
+silently ignores those keys. Adding them to the stored processing configuration
+still changes `Profiles.Processing.Sha256`. Implement geometry-mask forwarding in
+`CloudAssessmentCaptureProcessingStep` before claiming masked-footprint agreement.
+With the current step, reconstruct support using its effective unmasked
+`CloudAssessmentOptions`. Use the retained grid and region counts to document
+where that support differs from the independently masked sky footprint.
+
 Compute the independent labeled cloud fraction on the same valid tiles and
-accepted sample support as `cloud-assessment-v1`. Use the retained grid/region
-counts and reconstruct that support from the paired raw inputs and frozen
-options. Weight each tile's independent labeled fraction by its accepted sample
-count and include unknown labels in the reference uncertainty. Record the
-excluded and unknown area against the predeclared footprint. Determine pair
-eligibility from the reference evidence before inspecting product results.
+accepted sample support as `cloud-assessment-v1`. Reconstruct that support from
+the paired raw inputs and frozen effective options. Weight each tile's independent
+labeled fraction by its accepted sample count and include unknown labels in the
+reference uncertainty. Record the excluded and unknown area against the
+predeclared footprint. Determine pair eligibility from the reference evidence
+before inspecting product results.
 Report the independent solid-angle sky fraction over the common footprint.
 Declare and test any solid-angle accuracy claim separately because the product
 weighs classified tiles by accepted samples. The VirtualSky partial fixture's
@@ -132,15 +158,16 @@ applies only to the measured rig, settings, sky conditions and footprint.
   receive processing retention holds. Verify the prior reference's retention
   independently of the candidate graph's hold.
 - After owner approval for the existing installation, use **Preview plan → Save
-  immutable draft → Validate → Activate** with the candidate's qualified
-  reference already bound. Saving or generating configuration leaves activation
-  to the owner. A refused candidate leaves the prior graph and reference in use.
-  If the activated candidate fails, use **Rollback** to the eligible prior
-  revision with the current registry version. Restore any separately changed
-  capture-profile binding through its approved change procedure. Verify the
-  effective identities, raw/preview continuity and the prior layer's expected
-  availability after rollback. Preserve failed evidence without replacing the
-  prior reference. [Graph operations](../runbooks/cloud-assessment-options.md)
+  immutable draft → Validate → Review activate** with the candidate's qualified
+  reference already bound. Confirm each revision-table action in its modal. Saving
+  or generating configuration leaves activation to the owner. A refused candidate
+  leaves the prior graph and reference in use. If the activated candidate fails,
+  select **Review rollback** on the eligible prior revision in the table and confirm
+  with the current registry version. Restore any separately changed capture-profile
+  binding through its approved change procedure. Verify the effective identities,
+  raw/preview continuity and the prior layer's expected availability after rollback.
+  Preserve failed evidence without replacing the prior reference.
+  [Graph operations](../runbooks/cloud-assessment-options.md)
 
 ## Disposition ledger
 

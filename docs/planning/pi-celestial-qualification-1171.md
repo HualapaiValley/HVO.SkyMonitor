@@ -88,6 +88,11 @@ packs with the [#1170 metrics script](../validation/issue-1170-metrics.sh).
 Record any target wrapper or manifest variation by hash and qualify comparisons
 only across matching conditions.
 
+The #1170 composed harness uses `AddSiloTestInfrastructure(...)` with an
+in-memory Silo object store and `payloadSpool: null`. Its `/proc/self/io` deltas
+cover only the test process. The #1395 installed cadence run exercises a real
+stock Silo container and its storage path.
+
 - Preserve #1170's `capture`, `publish`, `claim`, `handle` and `complete`
   timing boundaries. Attribute raw checksum/durable ingress, lane wait and
   SQLite claim, raw reopen, calibration, combination, preview/annotation,
