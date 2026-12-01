@@ -142,8 +142,22 @@ internal static partial class InstallRecordStore
 
     internal const int MaximumEntryBytes = 16 * 1024;
 
+    private static readonly AsyncLocal<IProcessRunner?> PrivilegedRunnerOverride = new();
+    private static readonly IProcessRunner DefaultPrivilegedRunner = new ProcessRunner();
+
     /// <summary>Runs the privileged helper; a test substitutes it to observe the hand-off without root.</summary>
-    internal static IProcessRunner PrivilegedRunner { get; set; } = new ProcessRunner();
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// An override set inside an async helper or a <see cref="Task.Run(Action)"/> delegate stays in that flow.
+    /// The caller sees its previous value after awaiting the task. Capture the previous value and restore it in a
+    /// <c>finally</c> block. Assigning <see langword="null"/> or the cached default clears the override.
+    /// </remarks>
+    [AllowNull]
+    internal static IProcessRunner PrivilegedRunner
+    {
+        get => PrivilegedRunnerOverride.Value ?? DefaultPrivilegedRunner;
+        set => PrivilegedRunnerOverride.Value = ReferenceEquals(value, DefaultPrivilegedRunner) ? null : value;
+    }
 
     private static readonly JsonSerializerOptions CompactOptions = new(InstallRecordJsonContext.Default.Options)
     {
