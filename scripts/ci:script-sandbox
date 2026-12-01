@@ -5,7 +5,7 @@ set -euo pipefail
 case "${1:---verify}" in
   --provision)
     sudo apt-get update -qq
-    sudo apt-get install -y --no-install-recommends bubblewrap busybox-static gcc
+    sudo apt-get install -y --no-install-recommends bubblewrap busybox-static gcc libc6-dev linux-libc-dev
     sudo systemctl start "user@$(id -u).service"
     ;;
   --verify) ;;
@@ -15,6 +15,11 @@ esac
 for executable in bwrap busybox prlimit gcc systemd-run; do
   command -v "$executable" >/dev/null || { printf 'Script qualification prerequisite missing: %s\n' "$executable" >&2; exit 1; }
 done
+# Match the compiler and environment used by CustomScriptNativeFixture.
+if ! printf '#include <asm/unistd.h>\n' | env -i PATH=/usr/bin:/bin /usr/bin/gcc -E -x c -o /dev/null -; then
+  printf 'Script qualification could not preprocess <asm/unistd.h> with gcc. Install libc6-dev and linux-libc-dev.\n' >&2
+  exit 1
+fi
 XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export XDG_RUNTIME_DIR
 systemctl --user show-environment >/dev/null
