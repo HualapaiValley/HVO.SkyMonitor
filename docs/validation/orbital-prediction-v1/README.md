@@ -81,7 +81,7 @@ transition times and optical visibility remain unqualified.
 ## Capture timing coverage
 
 Raw admission retains optional qualified evidence and applies the observation
-fallback for earlier captures. CaptureAgent tests trace all four exposure and
+fallback for earlier captures. CameraAgent tests trace all four exposure and
 readout bases and all clock synchronization states through live prediction and
 retained-graph replay after restart. Replay checks exact prediction bytes and
 the retained input, status and layer checksums. Raw command/status observations

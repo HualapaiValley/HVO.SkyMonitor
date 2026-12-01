@@ -92,8 +92,12 @@ The capture must retain its actual readout and protected deployment-location
 identity. The capture-time location history and frozen rig/optics determine
 observer/projection; current settings never supply replacement coordinates.
 The projection uses readout-view coordinates and the identity image transform,
-so crop/bin/flip are not applied twice. Timing is reported command/status
-evidence; clock and physical uncertainty remain unknown when not supplied.
+so crop/bin/flip are not applied twice. Prediction uses optional camera-supplied
+exposure, readout and clock provenance. When exposure or readout evidence is
+absent, the millisecond-rounded command/status observations supply the fallback
+where they establish the required timing. The clock bound stays unknown without
+a synchronized maximum error.
+[Capture timing contract](../contracts/capture-orbital-prediction-v1.md)
 
 ### Named VirtualSky pass inputs
 

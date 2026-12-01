@@ -59,7 +59,7 @@ The propagation, projection and CSV normalization code is identical to base
 repository-reproducible baseline for the two workloads.
 
 | Workload | Status | Requested / visited / selected | Propagated / projected objects | SGP4 initialization + point calls | Projector calls | Tracks / samples |
-| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Retained sample, 1,430 CSV bytes | Complete / None | 8 / 8 / 8 | 8 / 2 | 16 + 648 | 192 | 2 / 22 |
 | Synthetic scale, 2,623,914 CSV bytes | Partial / EvaluationBudget | 16,690 / 203 / 67 | 25 / 9 | 50 + 1,998 | 831 | 9 / 95 |
 

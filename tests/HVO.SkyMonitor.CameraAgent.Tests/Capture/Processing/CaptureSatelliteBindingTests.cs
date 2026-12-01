@@ -1,15 +1,22 @@
+using System.Buffers.Binary;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
+using HVO.SkyMonitor.CameraAgent.Tests.Transients;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.Processing.Tests;
 using HVO.SkyMonitor.TestSupport;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Moq;
 
@@ -234,6 +241,101 @@ public sealed class CaptureSatelliteBindingTests
     }
 
     [TestMethod]
+    [DataRow(false, 0, 0, CausalSatelliteReason.Compared)]
+    [DataRow(true, 0, 0, CausalSatelliteReason.Compared)]
+    [DataRow(true, 1_234, -4_321, CausalSatelliteReason.ExposureNotCovered)]
+    public async Task CausalAssociationRequiresExactEqualityWithObservedExposure(bool cameraReportsTiming,
+        int startOffsetTicks, int endOffsetTicks, CausalSatelliteReason expectedReason)
+    {
+        var fixture = new CaptureSatelliteFixture();
+        var submission = CaptureSatelliteIntegrationTests.Submission(fixture);
+        var observedStart = submission.CaptureStartedUtc;
+        var duration = TimeSpan.FromSeconds(1);
+        var start = DateTimeOffset.FromUnixTimeMilliseconds(observedStart.ToUnixTimeMilliseconds());
+        var observed = new OrbitalUtcInterval(start, start + duration);
+        var exposure = new OrbitalUtcInterval(start.AddTicks(startOffsetTicks), observed.EndUtc.AddTicks(endOffsetTicks));
+        var provenance = cameraReportsTiming ? new CaptureTimingProvenance("shutter-sensor-v1",
+            new(CaptureSensorTimingBasis.Actual, exposure.StartUtc, exposure.EndUtc)) : null;
+        var clean = fixture.Raw.Payload.ToArray();
+        var image = clean.ToArray();
+        for (var y = 304; y < 308; y++)
+            for (var x = 264; x < 304; x++)
+                BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(2 * (y * fixture.Descriptor.Layout.Width + x)), 2048);
+        var frame = submission.Result.Frame!;
+        var setpoint = submission.Result.NextSetpoint with { Exposure = duration };
+        var result = submission.Result with
+        {
+            Frame = frame with { PixelData = image, Metadata = frame.Metadata with { Exposure = duration, TimingProvenance = provenance } },
+            NextSetpoint = setpoint,
+            AcquisitionTiming = new(observedStart, observedStart + duration, observedStart + duration + TimeSpan.FromMilliseconds(10))
+        };
+
+        var token = TestContext.CancellationToken;
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-satellite-timing");
+        try
+        {
+            var clock = new CaptureSatelliteIntegrationTests.Clock(fixture.Descriptor.Timing.DurableIngressUtc);
+            using var provider = CaptureSatelliteIntegrationTests.CreateProvider(root, fixture, clock,
+                configure: services => services.AddSingleton<ICameraAgentRetainedAstrometryService>(serviceProvider =>
+                    new SatelliteCadencePose(serviceProvider.GetRequiredService<SqliteCaptureProcessingStore>(), fixture.Input.Plan.Observer)));
+            var config = CaptureSatelliteIntegrationTests.Configuration(root, fixture);
+            var receipt = await CaptureSatelliteIntegrationTests.CaptureAsync(provider, config, fixture, submission: submission with
+            {
+                Request = submission.Request with { RequestedSetpoint = setpoint },
+                Result = result
+            }).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+            var lane = await CaptureSatelliteIntegrationTests.ProcessAsync(provider, config).ConfigureAwait(false);
+            Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, lane.Outcome, lane.Reason);
+
+            var descriptor = receipt.Manifest.Descriptor;
+            Assert.AreEqual(provenance, descriptor.Timing.Provenance);
+            var input = CaptureSatelliteIntegrationTests.ExtractTrail(descriptor, fixture.Raw, image, clean);
+            Assert.AreEqual(observed, input.Capture.Exposure);
+            var retained = await provider.GetRequiredService<ICausalSatelliteInputReader>().ReadAsync(input.Capture, token).ConfigureAwait(false);
+            Assert.IsNotNull(retained.Prediction?.Product);
+            Assert.IsNotNull(retained.Solution);
+            Assert.IsNotNull(retained.Mapping);
+            Assert.AreEqual(exposure, retained.Prediction.Product.Input.Timing.Exposure);
+            Assert.AreEqual(cameraReportsTiming ? OrbitalTimingBasis.Actual : OrbitalTimingBasis.Reported,
+                retained.Prediction.Product.Input.Timing.ExposureBasis);
+            Assert.AreEqual(exposure, Assert.ContainsSingle(retained.Prediction.Product.Tracks).CoveredInterval);
+
+            var assessment = CausalSatelliteAssociation.Assess(input, retained.Prediction, retained.Solution, retained.Mapping, token);
+            Assert.AreEqual(expectedReason, assessment.Reason);
+            var candidate = Assert.ContainsSingle(assessment.Candidates);
+            var journal = provider.GetRequiredService<CausalSatelliteJournal>();
+            var saved = await journal.AppendAssessmentAsync(assessment, token).ConfigureAwait(false);
+            var evidence = new CausalTimingReviewEvidence(input, provider.GetRequiredService<ICausalReviewEvidence>(),
+                retained.Solution, retained.Mapping);
+            var review = new CausalSatelliteReviewService(evidence, journal, provider.GetRequiredService<ICausalSatelliteReassessment>(),
+                CausalReviewScenario.OptionsFor(true), clock);
+            var detail = await review.DetailAsync(candidate.CandidateId, saved.Id, token).ConfigureAwait(false);
+            Assert.AreEqual(expectedReason, detail.AssessmentReason);
+            Assert.IsNotEmpty(detail.Geometry.Measured);
+            if (expectedReason == CausalSatelliteReason.ExposureNotCovered)
+            {
+                Assert.AreEqual(expectedReason, detail.Candidate.Reason);
+                Assert.AreEqual(CausalSatelliteDisposition.Unknown, detail.Candidate.Disposition);
+                Assert.AreEqual(0, detail.Candidate.PlausibleTrackCount);
+                Assert.IsEmpty(detail.Candidate.Alternatives);
+                Assert.IsEmpty(detail.Geometry.Predicted);
+                Assert.IsNotNull(detail.Geometry.PredictedUnavailable);
+            }
+            else
+            {
+                Assert.IsNotEmpty(detail.Candidate.Alternatives);
+                Assert.IsNotEmpty(detail.Geometry.Predicted);
+                Assert.IsNull(detail.Geometry.PredictedUnavailable);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public void RetainedCapturePlanRejectsTimingThatDisagreesWithTheRawDescriptor()
     {
         var f = new CaptureOrbitalPredictionFixture();
@@ -290,6 +392,137 @@ public sealed class CaptureSatelliteBindingTests
     }
 
     [TestMethod]
+    public void TimingProvenanceRequiresEvidenceAndBoundedText()
+    {
+        var timing = CreateObservedTiming();
+        var clock = new CaptureClockEvidence("camera-clock", CaptureClockSynchronization.Synchronized);
+        var valid = new CaptureTimingProvenance("camera-timing", Clock: clock);
+        Assert.IsTrue(valid.IsValidFor(timing));
+        Assert.ThrowsExactly<ArgumentNullException>(() => valid.IsValidFor(null!));
+        Assert.IsFalse(new CaptureTimingProvenance(valid.EvidenceReference).IsValidFor(timing));
+
+        foreach (var text in new[] { null!, "", " \t", "camera\nclock" })
+        {
+            Assert.IsFalse((valid with { EvidenceReference = text }).IsValidFor(timing));
+            Assert.IsFalse((valid with { Clock = clock with { Source = text } }).IsValidFor(timing));
+        }
+        Assert.IsTrue((valid with { EvidenceReference = new string('e', 512), Clock = clock with { Source = new string('c', 128) } }).IsValidFor(timing));
+        Assert.IsFalse((valid with { EvidenceReference = new string('e', 513) }).IsValidFor(timing));
+        Assert.IsFalse((valid with { Clock = clock with { Source = new string('c', 129) } }).IsValidFor(timing));
+    }
+
+    [TestMethod]
+    public void TimingProvenanceRequiresKnownExposureToBeOrderedUtcThroughTheIngressMillisecond()
+    {
+        var timing = CreateObservedTiming();
+        var start = timing.ExposureStartedUtc;
+        var end = timing.ExposureEndedUtc;
+        var utcOffset = TimeSpan.FromHours(1);
+        var lastIngressTick = timing.DurableIngressUtc.AddTicks(TimeSpan.TicksPerMillisecond - 1);
+        var exposure = new CaptureExposureTiming(CaptureSensorTimingBasis.Actual, start, end);
+        const string reference = "camera-exposure";
+        Assert.IsTrue(new CaptureTimingProvenance(reference, new(CaptureSensorTimingBasis.Unknown)).IsValidFor(timing));
+        Assert.IsTrue(new CaptureTimingProvenance(reference, exposure with { StartedUtc = end }).IsValidFor(timing));
+        Assert.IsTrue(new CaptureTimingProvenance(reference, exposure with { EndedUtc = lastIngressTick }).IsValidFor(timing));
+
+        (CaptureExposureTiming Exposure, string Reason)[] invalid =
+        [
+            (exposure with { Basis = (CaptureSensorTimingBasis)99 }, "Unknown enum value"),
+            (new(CaptureSensorTimingBasis.Unknown, StartedUtc: start), "Unknown basis with start"),
+            (new(CaptureSensorTimingBasis.Unknown, EndedUtc: end), "Unknown basis with end"),
+            (exposure with { StartedUtc = null }, "Missing start"),
+            (exposure with { EndedUtc = null }, "Missing end"),
+            (exposure with { StartedUtc = default(DateTimeOffset) }, "Default start"),
+            (exposure with { EndedUtc = default(DateTimeOffset) }, "Default end"),
+            (exposure with { StartedUtc = start.ToOffset(utcOffset) }, "Non-UTC start"),
+            (exposure with { EndedUtc = end.ToOffset(utcOffset) }, "Non-UTC end"),
+            (exposure with { StartedUtc = end.AddTicks(1) }, "Start after end"),
+            (exposure with { EndedUtc = lastIngressTick.AddTicks(1) }, "End after ingress millisecond")
+        ];
+        foreach (var (invalidExposure, reason) in invalid)
+            Assert.IsFalse(new CaptureTimingProvenance(reference, invalidExposure).IsValidFor(timing), reason);
+    }
+
+    [TestMethod]
+    public void TimingProvenanceRequiresKnownReadoutBetweenExposureEndAndTheIngressMillisecond()
+    {
+        var timing = CreateObservedTiming();
+        var end = timing.ExposureEndedUtc;
+        var lastIngressTick = timing.DurableIngressUtc.AddTicks(TimeSpan.TicksPerMillisecond - 1);
+        var readout = new CaptureReadoutTiming(CaptureSensorTimingBasis.Reported, end);
+        const string reference = "camera-readout";
+        Assert.IsTrue(new CaptureTimingProvenance(reference, Readout: new(CaptureSensorTimingBasis.Unknown)).IsValidFor(timing));
+        Assert.IsTrue(new CaptureTimingProvenance(reference, Readout: readout).IsValidFor(timing));
+        Assert.IsTrue(new CaptureTimingProvenance(reference, Readout: readout with { CompletedUtc = lastIngressTick }).IsValidFor(timing));
+
+        (CaptureReadoutTiming Readout, string Reason)[] invalid =
+        [
+            (readout with { Basis = (CaptureSensorTimingBasis)99 }, "Unknown enum value"),
+            (readout with { Basis = CaptureSensorTimingBasis.Unknown }, "Unknown basis with completion"),
+            (readout with { CompletedUtc = null }, "Missing completion"),
+            (readout with { CompletedUtc = default(DateTimeOffset) }, "Default completion"),
+            (readout with { CompletedUtc = end.ToOffset(TimeSpan.FromHours(1)) }, "Non-UTC completion"),
+            (readout with { CompletedUtc = end.AddTicks(-1) }, "Completion before observed exposure end"),
+            (readout with { CompletedUtc = lastIngressTick.AddTicks(1) }, "Completion after ingress millisecond")
+        ];
+        foreach (var (invalidReadout, reason) in invalid)
+            Assert.IsFalse(new CaptureTimingProvenance(reference, Readout: invalidReadout).IsValidFor(timing), reason);
+
+        var exposure = new CaptureExposureTiming(CaptureSensorTimingBasis.Actual, timing.ExposureStartedUtc, end.AddTicks(1));
+        Assert.IsFalse(new CaptureTimingProvenance(reference, exposure, readout).IsValidFor(timing),
+            "Completion at the observed end falls before this camera-supplied end.");
+    }
+
+    [TestMethod]
+    public void TimingProvenanceRequiresDefinedClockSynchronizationAndAcceptsErrorBounds()
+    {
+        var timing = CreateObservedTiming();
+        var clock = new CaptureClockEvidence("camera-clock", CaptureClockSynchronization.Synchronized, 0d, 86_400d);
+        var valid = new CaptureTimingProvenance("camera-timing", Clock: clock);
+        Assert.IsTrue(valid.IsValidFor(timing));
+        Assert.IsTrue((valid with { Clock = clock with { MaximumErrorSeconds = 86_400d, EstimatedErrorSeconds = 0d } }).IsValidFor(timing));
+        Assert.IsFalse((valid with { Clock = clock with { Synchronization = (CaptureClockSynchronization)99 } }).IsValidFor(timing));
+    }
+
+    [TestMethod]
+    [DataRow(-.001d)]
+    [DataRow(86_401d)]
+    [DataRow(double.NaN)]
+    [DataRow(double.PositiveInfinity)]
+    [DataRow(double.NegativeInfinity)]
+    public void TimingProvenanceRejectsInvalidClockErrors(double errorSeconds)
+    {
+        var timing = CreateObservedTiming();
+        var clock = new CaptureClockEvidence("camera-clock", CaptureClockSynchronization.Synchronized, .002, .001);
+        var valid = new CaptureTimingProvenance("camera-timing", Clock: clock);
+        Assert.IsFalse((valid with { Clock = clock with { MaximumErrorSeconds = errorSeconds } }).IsValidFor(timing));
+        Assert.IsFalse((valid with { Clock = clock with { EstimatedErrorSeconds = errorSeconds } }).IsValidFor(timing));
+    }
+
+    [TestMethod]
+    public void NamedVirtualSkyShutterSuppliesIntervalWithCameraReadoutAndClockEvidence()
+    {
+        var descriptor = new CaptureOrbitalPredictionFixture().Descriptor;
+        var observed = descriptor.Timing;
+        var virtualStart = observed.ExposureStartedUtc.AddTicks(1_234);
+        var shutter = VirtualExposureProvenance.Create(observed.RequestedStartUtc, virtualStart, virtualStart,
+            descriptor.Controls.EffectiveExposure, VirtualExposureTimeMapping.ShutterUtc);
+        var exposure = new CaptureExposureTiming(CaptureSensorTimingBasis.Actual,
+            observed.ExposureStartedUtc.AddTicks(2_345), observed.ExposureEndedUtc.AddTicks(-4_321));
+        var readout = new CaptureReadoutTiming(CaptureSensorTimingBasis.Actual, observed.ReadoutCompletedUtc.AddTicks(2_345));
+        var clock = new CaptureClockEvidence("camera-clock", CaptureClockSynchronization.Synchronized, .002, .001);
+        var evidence = new CaptureTimingProvenance("camera-timing", exposure, readout, clock);
+        descriptor = descriptor with { Timing = observed with { Provenance = evidence } };
+
+        Assert.IsTrue(shutter.MatchesObservedShutter(descriptor));
+        Assert.IsTrue(descriptor.Validate().IsValid);
+        var bound = CaptureOrbitalPredictionInput.BindTiming(descriptor, shutter);
+        Assert.AreEqual(new OrbitalTimingFacts(new(shutter.ScenarioStartUtc, shutter.ScenarioEndUtc), OrbitalTimingBasis.Reported,
+            readout.CompletedUtc, OrbitalTimingBasis.Actual, evidence.EvidenceReference,
+            new(clock.Source, AstrometricClockSynchronization.Synchronized, clock.MaximumErrorSeconds, clock.EstimatedErrorSeconds)), bound);
+    }
+
+    [TestMethod]
     public async Task GenericRawSourceCannotSubstituteForDescriptorExactSource()
     {
         var fixture = new CaptureOrbitalPredictionFixture();
@@ -307,6 +540,13 @@ public sealed class CaptureSatelliteBindingTests
         Assert.IsEmpty(outcome.Products);
     }
 
+    private static CaptureTimingDescriptor CreateObservedTiming()
+    {
+        var start = new DateTimeOffset(2026, 10, 20, 13, 3, 42, TimeSpan.Zero);
+        var end = start.AddSeconds(5);
+        return new(start, start, end, end.AddMilliseconds(10), end.AddMilliseconds(20));
+    }
+
     private static FrameArtifact AsFrameArtifact(ReconstructionDescriptor descriptor, ReadOnlyMemory<byte> payload,
         DateTimeOffset? frameTimestampUtc = null)
     {
@@ -316,5 +556,27 @@ public sealed class CaptureSatelliteBindingTests
             new(descriptor.Controls.EffectiveExposure, descriptor.Controls.EffectiveGain, 0), layout.StrideBytes)
         { Layout = layout };
         return new(descriptor.Artifact.ArtifactId, descriptor.Artifact.Role, frame, descriptor.Artifact.SourceArtifactIds);
+    }
+
+    private sealed class CausalTimingReviewEvidence(CausalSatelliteExtractionV1 input, ICausalReviewEvidence retained,
+        MeasuredAstrometrySolutionV1 solution, AstrometricMapping mapping) : ICausalReviewEvidence
+    {
+        private readonly CausalReviewTestEvidence binding = new(input);
+
+        public ValueTask<CausalReviewBinding> BindAsync(Guid candidateId, CancellationToken token) => binding.BindAsync(candidateId, token);
+
+        public ValueTask<CausalSatellitePredictionEvidence> ReadPredictionAsync(CausalSatelliteCaptureV1 capture,
+            string evidenceSha256, string predictionSha256, CancellationToken token) =>
+            retained.ReadPredictionAsync(capture, evidenceSha256, predictionSha256, token);
+
+        public ValueTask<CameraAgentRetainedAstrometry> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256,
+            CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.AreEqual(input.Capture, capture);
+            Assert.AreEqual(solution.SolutionIdentitySha256, solutionSha256);
+            return ValueTask.FromResult(new CameraAgentRetainedAstrometry(capture.CaptureId, "Available", "fixture", Solution: solution)
+                { Mapping = mapping });
+        }
     }
 }

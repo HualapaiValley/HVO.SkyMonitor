@@ -54,9 +54,18 @@ An explicit Unknown readout carries no completion time. Absent exposure evidence
 uses the recorded `Reported` interval. Absent readout evidence uses the `Reported`
 completion if it is at or after the selected exposure end, and `Unknown` otherwise.
 Absent clock evidence becomes `NotSupplied`. A verified named VirtualSky shutter
-supplies the simulated exposure interval. On restore, plans carrying provenance
-must reproduce the bound timing facts exactly. Earlier v1 descriptors and plans
-remain readable and cannot claim `Actual` without qualified evidence.
+supplies the simulated exposure interval with `Reported` exposure basis.
+Camera-supplied evidence reference, readout and clock facts still apply, subject
+to readout ordering. On restore, plans carrying provenance must reproduce the
+bound timing facts exactly. Earlier v1 descriptors and plans remain readable and
+cannot claim `Actual` without qualified evidence.
+
+Causal satellite association in #530 requires exact equality with the
+millisecond-rounded command/status exposure window. A camera-supplied interval
+that differs by even one tick produces `ExposureNotCovered` and withholds a
+satellite match. The #530 follow-up will align association with
+`CaptureTimingProvenance`.
+[Causal association contract](causal-satellite-association-v1.md#capture-and-assessment-identity)
 
 The observer and configured projection are caller-supplied retained facts, not
 inferred coordinates or measured calibration. Rig identity must match the
