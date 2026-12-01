@@ -1,12 +1,13 @@
 # Held-out causal satellite association (#530 Slice 3)
 
 This cohort exercises Slice 1 from synthetic raw sensor bytes through CameraAgent's
-ordinary causal detector and satellite association. Both revisions of the
-fixture use the production thresholds in the `src/` tree at `bcdf7890`.
-The review correction added synthetic controls around those thresholds. The test
-generates its own stellar field, sensor images and orbital tracks, and compares
-private labels to the results after extraction and association. The earlier
-nominal replay serves as exploratory evidence.
+ordinary causal detector and satellite association. The fixture and its boundary
+controls were developed against the production code at `bcdf7890`. The results
+below use those fixtures with `causal-satellite-compatibility-v2` from
+`development/v1` at `4bc73b7c`. The test generates its own stellar field, sensor
+images and orbital tracks, and compares private labels to the results after
+extraction and association. The earlier nominal replay serves as exploratory
+evidence.
 [Nominal replay evidence](satellite-nominal-evaluation-v1/README.md#actual-raw-replay)
 
 ## Raw inputs and knowledge cutoff
@@ -79,11 +80,11 @@ that association rejects a centered extraction.
 
 ## Observed results
 
-All 15 cases met the matrix outcomes. The near-parallel case retained two
-plausible tracks with distinct `RecordSha256` values. The poor-clock exposure
-retained 200 ms astrometry, predicted timing and track uncertainty facts.
-Both runs of each case produced identical canonical extraction and assessment
-bytes.
+On Linux x64 with .NET 10.0.402, all 15 cases met the matrix outcomes. The
+near-parallel case retained two plausible tracks with distinct `RecordSha256`
+values. The poor-clock exposure retained 200 ms astrometry, predicted timing
+and track uncertainty facts. Both runs of each case produced identical canonical
+extraction and assessment bytes.
 
 The intervals are exact two-sided 95% Clopper–Pearson binomial intervals,
 displayed to six decimal places. For these extreme counts, the nontrivial
@@ -110,7 +111,9 @@ estimator. The short meteor declares 2.75 px. These inputs exercise the pose
 contribution with measured stellar fits above the association's 1 px envelope
 floor. The other scenes use a 0.08 px budget. The envelope is the sum of the
 detector half-cell, twice the verification RMS, pose, projected clock and
-sampling terms, floored at 1 px. The orbit-error term is unknown for these tracks.
+sampling terms, floored at 1 px. The pose term uses the fractional focal-scale
+standard error of the measured fit. The orbit-error term is unknown for these
+tracks.
 
 For each evaluated alternative, `E = max(path / envelope, endpoint / (2 × envelope), length error / 0.25)`.
 The path margin is `envelope − path` in pixels and the decision margin is
@@ -124,22 +127,22 @@ is relative to the longer of the measured and predicted paths.
 | Crossing / 900000101 | 0.39374122837796993 | 0.39374122837796993 | 0.003085750310614793 | 1 | 0.60625877162203 | 0.60625877162203 | 717493 |
 | Crossing decoy / 900000102 | 9.656085194471851 | 9.656085194471851 | 0.0030857559259899743 | 1 | −8.656085194471851 | −8.656085194471851 | 93843 |
 | Bright fade / 900000101 | 0.01621765269927494 | 0.01621765269927494 | 1.3552965907463229e-05 | 1 | 0.9837823473007251 | 0.9837823473007251 | 984041 |
-| Faint boundary match / 900000101 | 1.6579895578926036 | 1.6579895578926036 | 2.8794878846240047e-06 | 1.8311092975298298 | 0.17311973963722616 | 0.09454364077052368 | 524809 |
-| Spatial near miss / 900000101 | 2.0579601147692475 | 2.0579601147692475 | 2.892248303030137e-06 | 1.8283171034910666 | −0.22964301127818088 | −0.1256034912322872 | 470455 |
-| Short collinear meteor / 900000101 | 4.021523020994664 | 4.021523020994664 | 0.3636450121855056 | 4.873440267982734 | 0.8519172469880703 | −0.4545800487420224 | 407402 |
+| Faint boundary match / 900000101 | 1.6579895578926036 | 1.6579895578926036 | 2.8794878846240047e-06 | 1.8311099136759938 | 0.17312035578339025 | 0.09454394544555067 | 524809 |
+| Spatial near miss / 900000101 | 2.0579601147692475 | 2.0579601147692475 | 2.892248303030137e-06 | 1.828317714458129 | −0.22964240031111838 | −0.12560311509051858 | 470455 |
+| Short collinear meteor / 900000101 | 4.021523020994664 | 4.021523020994664 | 0.3636450121855056 | 4.873432775852119 | 0.8519097548574548 | −0.4545800487420224 | 407402 |
 | Crossing meteor / 900000101 | 21.10219060002986 | 25.49453423470811 | 0.020749138312383942 | 1 | −20.10219060002986 | −20.10219060002986 | 45244 |
 | Wrong-shutter meteor / 900000101 | 35.0298168479746 | 35.0298168479746 | 1.3601095962517217e-05 | 1 | −34.0298168479746 | −34.0298168479746 | 27755 |
 | Aircraft-like / 900000101 | 8.99026048976919 | 8.99026048976919 | 1.3550549635404226e-05 | 1 | −7.99026048976919 | −7.99026048976919 | 100097 |
 | Near-parallel / 900000102 | 0.19908370525749186 | 0.19908370525749186 | 1.3563992806122486e-05 | 1 | 0.8009162947425081 | 0.8009162947425081 | 833970 |
 | Near-parallel / 900000101 | 0.22421804681336308 | 0.22421804681336308 | 1.3564274634318035e-05 | 1 | 0.7757819531866369 | 0.7757819531866369 | 816848 |
 
-- The faint match had `E = 0.9054563592294763`, so a 0.5× cutoff would reject
-  it. The near miss had `E = 1.1256034912322872`, so cutoffs from 1.5× to 8×
+- The faint match had `E = 0.9054560545544493`, so a 0.5× cutoff would reject
+  it. The near miss had `E = 1.1256031150905186`, so cutoffs from 1.5× to 8×
   would accept it. The path residual controls `E` in both cases. Removing the
-  faint match's 1.1744791071079546 px pose term would return its envelope to
+  faint match's 1.1744797232541186 px pose term would return its envelope to
   the 1 px floor and reject the match.
-- The short meteor's path and endpoint terms were `0.8251918151977874` and
-  `0.4125959075988937`. Its length term was `1.4545800487420224`. Without the
+- The short meteor's path and endpoint terms were `0.8251930837994378` and
+  `0.4125965418997189`. Its length term was `1.4545800487420224`. Without the
   length term it would pass the geometric limits.
 - The crossing ranked 900000101 first at 717493 and retained the rejected
   decoy 900000102 at 93843. The near-parallel scores differed by 17122, within
@@ -178,7 +181,7 @@ to topocentric samples through the configured rig. They test retained prediction
 contracts and measured association. Physical qualification must measure orbit
 and calibration errors, and evaluate sensitivity to thresholds, clock bounds,
 streak brightness, and residual backgrounds on supported cameras and skies.
-#530 and its umbrella #1391 track that work and the Slice 2 operator UI.
+#530 and its umbrella #1391 track the remaining physical qualification.
 [#530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530)
 [#1391](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391)
 
