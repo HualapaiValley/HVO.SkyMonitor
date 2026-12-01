@@ -1,0 +1,964 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standalone CameraAgent installed profiling canary evidence",
+  "description": "Issue #244 evidence summary and artifact index. Validate timestamps with a format checker and verify arithmetic, integrity and hardware observations against the retained packet.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "issueNumber",
+    "executionMode",
+    "build",
+    "targetHost",
+    "nonGoalGuards",
+    "workloads",
+    "physicalOutages",
+    "escalationDrill",
+    "pagingThresholds",
+    "integrity",
+    "artifacts",
+    "verdict",
+    "verdictReason"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "issueNumber": { "const": 244 },
+    "executionMode": {
+      "enum": ["installed-canary", "synthetic-example"]
+    },
+    "build": { "$ref": "#/$defs/build" },
+    "targetHost": { "$ref": "#/$defs/targetHost" },
+    "nonGoalGuards": { "$ref": "#/$defs/nonGoalGuards" },
+    "workloads": { "$ref": "#/$defs/workloads" },
+    "physicalOutages": { "$ref": "#/$defs/physicalOutages" },
+    "escalationDrill": { "$ref": "#/$defs/escalationDrill" },
+    "pagingThresholds": { "$ref": "#/$defs/pagingThresholds" },
+    "integrity": { "$ref": "#/$defs/integrity" },
+    "artifacts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/artifact" },
+      "uniqueItems": true
+    },
+    "verdict": {
+      "enum": ["pass", "fail", "incomplete"]
+    },
+    "verdictReason": { "$ref": "#/$defs/text" },
+    "disclaimer": {
+      "const": "Synthetic schema validation fixture only — NOT a live installed profiling canary run."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["executionMode"],
+        "properties": {
+          "executionMode": { "const": "synthetic-example" }
+        }
+      },
+      "then": {
+        "required": ["disclaimer"]
+      },
+      "else": {
+        "not": {
+          "required": ["disclaimer"]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["verdict"],
+        "properties": {
+          "verdict": { "const": "pass" }
+        }
+      },
+      "then": {
+        "properties": {
+          "executionMode": { "const": "installed-canary" },
+          "targetHost": {
+            "properties": {
+              "serviceManager": { "const": "systemd" },
+              "nonRootServiceUser": { "const": true },
+              "cgroupVersion": { "const": 2 },
+              "storageLayout": {
+                "properties": {
+                  "siloFilesystem": { "const": "ext4" },
+                  "synchronousSiloWrites": { "const": true }
+                }
+              }
+            }
+          },
+          "nonGoalGuards": {
+            "properties": {
+              "productionImageContainsDiagnosticSdks": { "const": false },
+              "alwaysOnMethodProfilingEnabled": { "const": false },
+              "fullFidelityTracesEnabled": { "const": false },
+              "sqlTextExportEnabled": { "const": false },
+              "scheduledHeapDumpsEnabled": { "const": false }
+            }
+          },
+          "workloads": { "$ref": "#/$defs/completedWorkloads" },
+          "physicalOutages": {
+            "properties": {
+              "collectorOutage": { "$ref": "#/$defs/passedCollectorOutage" },
+              "siloPressureObservation": { "$ref": "#/$defs/passedSiloObservation" }
+            }
+          },
+          "escalationDrill": { "$ref": "#/$defs/passedEscalationDrill" },
+          "pagingThresholds": {
+            "not": { "type": "null" },
+            "required": ["reviewedAtUtc"],
+            "properties": {
+              "rulesVerified": { "const": true },
+              "ownerApproved": { "const": true },
+              "reviewedAtUtc": { "$ref": "#/$defs/utc" }
+            }
+          },
+          "integrity": {
+            "properties": {
+              "captureLossCount": { "const": 0 },
+              "digestMismatchCount": { "const": 0 },
+              "unexpectedDuplicateCount": { "const": 0 },
+              "terminalBacklogCount": { "const": 0 },
+              "reconciled": { "const": true }
+            }
+          },
+          "artifacts": {
+            "minItems": 8,
+            "maxItems": 8,
+            "allOf": [
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "build-and-preflight" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "workload-manifest" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "workload-measurements" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "capture-integrity" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "collector-outage" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "silo-pressure" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "escalation" }
+                  }
+                }
+              },
+              {
+                "contains": {
+                  "required": ["role"],
+                  "properties": {
+                    "role": { "const": "paging-verification" }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": { "type": "string", "minLength": 1, "maxLength": 1024, "pattern": "\\S" },
+    "commitSha": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[A-Fa-f0-9]{40}$"
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[A-Fa-f0-9]{64}$"
+    },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z(?![\\s\\S])"
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "nonNegative": { "type": "number", "minimum": 0 },
+    "positive": { "type": "number", "exclusiveMinimum": 0 },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commitSha",
+        "imageSha256",
+        "siloImageSha256",
+        "configurationSha256",
+        "runtimeVersion"
+      ],
+      "properties": {
+        "commitSha": { "$ref": "#/$defs/commitSha" },
+        "imageSha256": { "$ref": "#/$defs/sha256" },
+        "siloImageSha256": { "$ref": "#/$defs/sha256" },
+        "configurationSha256": { "$ref": "#/$defs/sha256" },
+        "runtimeVersion": { "$ref": "#/$defs/text" }
+      }
+    },
+    "targetHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hardwareClass",
+        "architecture",
+        "osRelease",
+        "kernelVersion",
+        "libc",
+        "gcMode",
+        "serviceManager",
+        "nonRootServiceUser",
+        "cgroupVersion",
+        "cpuQuotaCores",
+        "memoryLimitBytes",
+        "storageLayout"
+      ],
+      "properties": {
+        "hardwareClass": { "$ref": "#/$defs/text" },
+        "architecture": {
+          "enum": ["amd64", "arm64"]
+        },
+        "osRelease": { "$ref": "#/$defs/text" },
+        "kernelVersion": { "$ref": "#/$defs/text" },
+        "libc": { "$ref": "#/$defs/text" },
+        "gcMode": {
+          "enum": ["server", "workstation"]
+        },
+        "serviceManager": { "$ref": "#/$defs/text" },
+        "nonRootServiceUser": { "type": "boolean" },
+        "cgroupVersion": {
+          "enum": [1, 2]
+        },
+        "cpuQuotaCores": { "$ref": "#/$defs/positive" },
+        "memoryLimitBytes": { "type": "integer", "minimum": 1 },
+        "storageLayout": { "$ref": "#/$defs/storageLayout" }
+      }
+    },
+    "storageLayout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "stateFilesystem",
+        "siloFilesystem",
+        "siloMedia",
+        "stateSharesSiloDevice",
+        "synchronousSiloWrites"
+      ],
+      "properties": {
+        "profile": {
+          "enum": ["local-silo", "silo-with-archive"]
+        },
+        "stateFilesystem": { "$ref": "#/$defs/text" },
+        "siloFilesystem": { "$ref": "#/$defs/text" },
+        "siloMedia": { "$ref": "#/$defs/text" },
+        "stateSharesSiloDevice": { "type": "boolean" },
+        "synchronousSiloWrites": { "type": "boolean" }
+      }
+    },
+    "nonGoalGuards": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "productionImageContainsDiagnosticSdks",
+        "alwaysOnMethodProfilingEnabled",
+        "fullFidelityTracesEnabled",
+        "sqlTextExportEnabled",
+        "scheduledHeapDumpsEnabled"
+      ],
+      "properties": {
+        "productionImageContainsDiagnosticSdks": { "type": "boolean" },
+        "alwaysOnMethodProfilingEnabled": { "type": "boolean" },
+        "fullFidelityTracesEnabled": { "type": "boolean" },
+        "sqlTextExportEnabled": { "type": "boolean" },
+        "scheduledHeapDumpsEnabled": { "type": "boolean" }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "captureLossCount",
+        "digestMismatchCount",
+        "unexpectedDuplicateCount",
+        "terminalBacklogCount",
+        "reconciled"
+      ],
+      "properties": {
+        "captureLossCount": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "digestMismatchCount": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "unexpectedDuplicateCount": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "terminalBacklogCount": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "reconciled": { "type": "boolean" }
+      }
+    },
+    "workloads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["W3M", "W3P", "W4", "informationComparison", "observabilityLimits"],
+      "properties": {
+        "W3M": {
+          "$ref": "#/$defs/workloadComparison",
+          "properties": {
+            "inputs": {
+              "required": ["metadataRecords", "windowSeconds"],
+              "properties": {
+                "metadataRecords": { "const": 10000 },
+                "windowSeconds": { "minimum": 14400 }
+              }
+            }
+          }
+        },
+        "W3P": {
+          "$ref": "#/$defs/workloadComparison",
+          "properties": {
+            "inputs": {
+              "required": [
+                "metadataRecords",
+                "payloadProfile",
+                "payloadCaptureCount",
+                "rawPayloadBytes",
+                "measuredOperations"
+              ],
+              "properties": {
+                "metadataRecords": { "const": 10000 },
+                "payloadProfile": { "const": "W2" },
+                "payloadCaptureCount": { "const": 100 },
+                "rawPayloadBytes": { "const": 1287936000 },
+                "measuredOperations": { "const": 100 }
+              }
+            }
+          }
+        },
+        "W4": { "$ref": "#/$defs/w4" },
+        "informationComparison": { "$ref": "#/$defs/informationComparison" },
+        "observabilityLimits": { "$ref": "#/$defs/observabilityLimits" }
+      }
+    },
+    "w4": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applicability", "rationale", "levels"],
+      "properties": {
+        "applicability": {
+          "enum": ["applicable", "not-applicable"]
+        },
+        "rationale": { "$ref": "#/$defs/text" },
+        "levels": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["1", "4", "8"],
+          "properties": {
+            "1": {
+              "$ref": "#/$defs/workloadComparison",
+              "properties": {
+                "inputs": {
+                  "required": ["payloadProfile", "warmupOperations", "measuredOperations"],
+                  "properties": {
+                    "payloadProfile": {
+                      "enum": ["W1", "W2"]
+                    },
+                    "warmupOperations": { "const": 20 },
+                    "measuredOperations": { "const": 200 }
+                  }
+                }
+              }
+            },
+            "4": {
+              "$ref": "#/$defs/workloadComparison",
+              "properties": {
+                "inputs": {
+                  "required": ["payloadProfile", "warmupOperations", "measuredOperations"],
+                  "properties": {
+                    "payloadProfile": {
+                      "enum": ["W1", "W2"]
+                    },
+                    "warmupOperations": { "const": 20 },
+                    "measuredOperations": { "const": 200 }
+                  }
+                }
+              }
+            },
+            "8": {
+              "$ref": "#/$defs/workloadComparison",
+              "properties": {
+                "inputs": {
+                  "required": ["payloadProfile", "warmupOperations", "measuredOperations"],
+                  "properties": {
+                    "payloadProfile": {
+                      "enum": ["W1", "W2"]
+                    },
+                    "warmupOperations": { "const": 20 },
+                    "measuredOperations": { "const": 200 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "required": ["applicability"],
+        "properties": {
+          "applicability": { "const": "not-applicable" }
+        }
+      },
+      "then": {
+        "properties": {
+          "levels": { "type": "null" }
+        }
+      }
+    },
+    "workloadInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "warmupOperations",
+        "measuredOperations",
+        "windowSeconds",
+        "cadenceSeconds",
+        "startingBacklogCount",
+        "startingBacklogBytes",
+        "drainDeadlineSeconds"
+      ],
+      "properties": {
+        "warmupOperations": { "type": "integer", "minimum": 5 },
+        "measuredOperations": { "type": "integer", "minimum": 30 },
+        "windowSeconds": { "$ref": "#/$defs/positive" },
+        "cadenceSeconds": { "$ref": "#/$defs/positive" },
+        "startingBacklogCount": { "$ref": "#/$defs/count" },
+        "startingBacklogBytes": { "$ref": "#/$defs/count" },
+        "drainDeadlineSeconds": { "$ref": "#/$defs/positive" },
+        "metadataRecords": { "$ref": "#/$defs/count" },
+        "payloadProfile": {
+          "enum": ["W1", "W2"]
+        },
+        "payloadCaptureCount": { "$ref": "#/$defs/count" },
+        "rawPayloadBytes": { "$ref": "#/$defs/count" }
+      }
+    },
+    "workloadComparison": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["inputs", "disabled", "baseline", "profilingEnabled", "overheadBudgetPassed"],
+      "properties": {
+        "inputs": { "$ref": "#/$defs/workloadInputs" },
+        "disabled": {
+          "$ref": "#/$defs/arm",
+          "properties": {
+            "telemetryMode": { "const": "Disabled" },
+            "logLevel": { "const": "Warning" }
+          }
+        },
+        "baseline": {
+          "$ref": "#/$defs/arm",
+          "properties": {
+            "telemetryMode": { "const": "Baseline" },
+            "logLevel": { "const": "Warning" }
+          }
+        },
+        "profilingEnabled": {
+          "$ref": "#/$defs/arm",
+          "properties": {
+            "telemetryMode": { "const": "Enabled" },
+            "logLevel": { "const": "Warning" }
+          }
+        },
+        "overheadBudgetPassed": { "type": "boolean" }
+      }
+    },
+    "informationComparison": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["information", "overheadBudgetPassed", "warningRestored", "disposition"],
+      "properties": {
+        "information": {
+          "$ref": "#/$defs/arm",
+          "properties": {
+            "telemetryMode": { "const": "Baseline" },
+            "logLevel": { "const": "Information" }
+          }
+        },
+        "overheadBudgetPassed": { "type": "boolean" },
+        "warningRestored": { "type": "boolean" },
+        "disposition": { "$ref": "#/$defs/text" }
+      }
+    },
+    "observabilityLimits": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "peakCollectorCpuCoresPerAgent",
+        "peakCollectorRssBytesPerAgent",
+        "peakScrapeSamples",
+        "streamAndCardinalityBudgetsPassed"
+      ],
+      "properties": {
+        "peakCollectorCpuCoresPerAgent": { "$ref": "#/$defs/nonNegative" },
+        "peakCollectorRssBytesPerAgent": { "$ref": "#/$defs/count" },
+        "peakScrapeSamples": { "$ref": "#/$defs/count" },
+        "streamAndCardinalityBudgetsPassed": { "type": "boolean" }
+      }
+    },
+    "arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["telemetryMode", "logLevel", "metrics"],
+      "properties": {
+        "telemetryMode": {
+          "enum": ["Disabled", "Baseline", "Enabled"]
+        },
+        "logLevel": {
+          "enum": ["Warning", "Information"]
+        },
+        "metrics": { "$ref": "#/$defs/armMetrics" }
+      }
+    },
+    "armMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trialCount",
+        "minTimingSamplesPerTrial",
+        "cpuMsPerCapture",
+        "allocationBytesPerSecond",
+        "peakRssBytes",
+        "peakLohBytes",
+        "captureStartP95Ms",
+        "captureP95Ms",
+        "processingP95Ms",
+        "publicationP95Ms",
+        "acknowledgedThroughputPerSecond",
+        "peakPendingCount",
+        "peakPendingBytes",
+        "peakOldestAgeSeconds",
+        "drainSeconds"
+      ],
+      "properties": {
+        "trialCount": { "type": "integer", "minimum": 1 },
+        "minTimingSamplesPerTrial": { "type": "integer", "minimum": 30 },
+        "cpuMsPerCapture": { "$ref": "#/$defs/nonNegative" },
+        "allocationBytesPerSecond": { "$ref": "#/$defs/nonNegative" },
+        "peakRssBytes": { "$ref": "#/$defs/count" },
+        "peakLohBytes": { "$ref": "#/$defs/count" },
+        "captureStartP95Ms": { "$ref": "#/$defs/nonNegative" },
+        "captureP95Ms": { "$ref": "#/$defs/nonNegative" },
+        "processingP95Ms": { "$ref": "#/$defs/nonNegative" },
+        "publicationP95Ms": { "$ref": "#/$defs/nonNegative" },
+        "acknowledgedThroughputPerSecond": { "$ref": "#/$defs/positive" },
+        "peakPendingCount": { "$ref": "#/$defs/count" },
+        "peakPendingBytes": { "$ref": "#/$defs/count" },
+        "peakOldestAgeSeconds": { "$ref": "#/$defs/nonNegative" },
+        "drainSeconds": { "$ref": "#/$defs/nonNegative" }
+      }
+    },
+    "fiveTrials": {
+      "properties": {
+        "metrics": {
+          "properties": {
+            "trialCount": { "minimum": 5 }
+          }
+        }
+      }
+    },
+    "completedComparison": {
+      "not": { "type": "null" },
+      "properties": {
+        "disabled": { "$ref": "#/$defs/fiveTrials" },
+        "baseline": { "$ref": "#/$defs/fiveTrials" },
+        "profilingEnabled": { "$ref": "#/$defs/fiveTrials" },
+        "overheadBudgetPassed": { "const": true }
+      }
+    },
+    "completedWorkloads": {
+      "properties": {
+        "W3M": { "$ref": "#/$defs/completedComparison" },
+        "W3P": { "$ref": "#/$defs/completedComparison" },
+        "W4": {
+          "if": {
+            "required": ["applicability"],
+            "properties": {
+              "applicability": { "const": "applicable" }
+            }
+          },
+          "then": {
+            "properties": {
+              "levels": {
+                "not": { "type": "null" },
+                "properties": {
+                  "1": { "$ref": "#/$defs/completedComparison" },
+                  "4": { "$ref": "#/$defs/completedComparison" },
+                  "8": { "$ref": "#/$defs/completedComparison" }
+                }
+              }
+            }
+          }
+        },
+        "informationComparison": {
+          "not": { "type": "null" },
+          "properties": {
+            "information": { "$ref": "#/$defs/fiveTrials" },
+            "warningRestored": { "const": true }
+          }
+        },
+        "observabilityLimits": {
+          "not": { "type": "null" },
+          "properties": {
+            "peakCollectorCpuCoresPerAgent": { "maximum": 0.05 },
+            "peakCollectorRssBytesPerAgent": { "maximum": 134217728 },
+            "peakScrapeSamples": { "minimum": 1, "maximum": 16000 },
+            "streamAndCardinalityBudgetsPassed": { "const": true }
+          }
+        }
+      }
+    },
+    "physicalOutages": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["collectorOutage", "siloPressureObservation"],
+      "properties": {
+        "collectorOutage": { "$ref": "#/$defs/collectorOutage" },
+        "siloPressureObservation": { "$ref": "#/$defs/siloPressureObservation" }
+      }
+    },
+    "collectorOutage": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "externalFailureDomain",
+        "metricExportIntervalSeconds",
+        "metricTraceDeadlineMilliseconds",
+        "traceQueueSpanLimit",
+        "traceBatchSpanLimit",
+        "stoppedReceiver",
+        "stalledAcknowledgement",
+        "collectorOutageRecoveryPassed"
+      ],
+      "properties": {
+        "externalFailureDomain": { "type": "boolean" },
+        "metricExportIntervalSeconds": { "$ref": "#/$defs/positive" },
+        "metricTraceDeadlineMilliseconds": { "type": "integer", "minimum": 1 },
+        "traceQueueSpanLimit": { "type": "integer", "minimum": 1 },
+        "traceBatchSpanLimit": { "type": "integer", "minimum": 1 },
+        "stoppedReceiver": { "$ref": "#/$defs/collectorTrial" },
+        "stalledAcknowledgement": { "$ref": "#/$defs/collectorTrial" },
+        "collectorOutageRecoveryPassed": { "type": "boolean" }
+      }
+    },
+    "collectorTrial": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "startedAtUtc",
+        "restoredAtUtc",
+        "faultDurationSeconds",
+        "acknowledgedCapturesDuringFault",
+        "publishedPreviewsDuringFault",
+        "missedMetricExportIntervals",
+        "traceDropObservationSecondsDuringFault",
+        "traceDropObservationSecondsAfterRecovery",
+        "traceQueueFullDropsObserved",
+        "traceQueueFullDropsAfterRecovery",
+        "metricRecoverySeconds",
+        "freshTraceRecoverySeconds",
+        "exportDrainedSeconds",
+        "peakRssBytes",
+        "rssGrowthLastMinuteBytes",
+        "resourceBoundsPassed",
+        "appProcessUnchanged"
+      ],
+      "properties": {
+        "startedAtUtc": { "$ref": "#/$defs/utc" },
+        "restoredAtUtc": { "$ref": "#/$defs/utc" },
+        "faultDurationSeconds": { "$ref": "#/$defs/positive" },
+        "acknowledgedCapturesDuringFault": { "$ref": "#/$defs/count" },
+        "publishedPreviewsDuringFault": { "$ref": "#/$defs/count" },
+        "missedMetricExportIntervals": { "$ref": "#/$defs/count" },
+        "traceDropObservationSecondsDuringFault": { "$ref": "#/$defs/nonNegative" },
+        "traceDropObservationSecondsAfterRecovery": { "$ref": "#/$defs/nonNegative" },
+        "traceQueueFullDropsObserved": { "$ref": "#/$defs/count" },
+        "traceQueueFullDropsAfterRecovery": { "$ref": "#/$defs/count" },
+        "metricRecoverySeconds": { "$ref": "#/$defs/nonNegative" },
+        "freshTraceRecoverySeconds": { "$ref": "#/$defs/nonNegative" },
+        "exportDrainedSeconds": { "$ref": "#/$defs/nonNegative" },
+        "peakRssBytes": { "$ref": "#/$defs/count" },
+        "rssGrowthLastMinuteBytes": { "type": "integer" },
+        "resourceBoundsPassed": { "type": "boolean" },
+        "appProcessUnchanged": { "type": "boolean" }
+      }
+    },
+    "passedCollectorOutage": {
+      "not": { "type": "null" },
+      "properties": {
+        "externalFailureDomain": { "const": true },
+        "metricExportIntervalSeconds": { "minimum": 15, "maximum": 30 },
+        "metricTraceDeadlineMilliseconds": { "maximum": 5000 },
+        "traceQueueSpanLimit": { "maximum": 2048 },
+        "traceBatchSpanLimit": { "maximum": 512 },
+        "stoppedReceiver": { "$ref": "#/$defs/passedCollectorTrial" },
+        "stalledAcknowledgement": { "$ref": "#/$defs/passedCollectorTrial" },
+        "collectorOutageRecoveryPassed": { "const": true }
+      }
+    },
+    "passedCollectorTrial": {
+      "not": { "type": "null" },
+      "properties": {
+        "faultDurationSeconds": { "minimum": 120, "maximum": 300 },
+        "acknowledgedCapturesDuringFault": { "minimum": 3 },
+        "publishedPreviewsDuringFault": { "minimum": 1 },
+        "missedMetricExportIntervals": { "minimum": 1 },
+        "traceDropObservationSecondsDuringFault": { "minimum": 5, "maximum": 60 },
+        "traceDropObservationSecondsAfterRecovery": { "minimum": 5, "maximum": 60 },
+        "traceQueueFullDropsAfterRecovery": { "const": 0 },
+        "metricRecoverySeconds": { "maximum": 65 },
+        "freshTraceRecoverySeconds": { "maximum": 300 },
+        "exportDrainedSeconds": { "maximum": 300 },
+        "rssGrowthLastMinuteBytes": { "maximum": 4194304 },
+        "resourceBoundsPassed": { "const": true },
+        "appProcessUnchanged": { "const": true }
+      }
+    },
+    "siloPressureObservation": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "startedAtUtc",
+        "recoveredAtUtc",
+        "siloStopSeconds",
+        "pressureSeconds",
+        "drainSeconds",
+        "ioPressureDeltaUsec",
+        "sqliteBusyOrLockedCount",
+        "incompleteCheckpointCount",
+        "checkpointObservations",
+        "checkpointWorstMs",
+        "peakPendingCount",
+        "peakPendingBytes",
+        "peakOldestAgeSeconds",
+        "readinessDegradedAndRecovered",
+        "captureAndLocalSpoolAdvanced",
+        "siloObservationPassed"
+      ],
+      "properties": {
+        "startedAtUtc": { "$ref": "#/$defs/utc" },
+        "recoveredAtUtc": { "$ref": "#/$defs/utc" },
+        "siloStopSeconds": { "$ref": "#/$defs/positive" },
+        "pressureSeconds": { "$ref": "#/$defs/positive" },
+        "drainSeconds": { "$ref": "#/$defs/nonNegative" },
+        "ioPressureDeltaUsec": { "$ref": "#/$defs/count" },
+        "sqliteBusyOrLockedCount": { "$ref": "#/$defs/count" },
+        "incompleteCheckpointCount": { "$ref": "#/$defs/count" },
+        "checkpointObservations": { "$ref": "#/$defs/count" },
+        "checkpointWorstMs": { "$ref": "#/$defs/nonNegative" },
+        "peakPendingCount": { "$ref": "#/$defs/count" },
+        "peakPendingBytes": { "$ref": "#/$defs/count" },
+        "peakOldestAgeSeconds": { "$ref": "#/$defs/nonNegative" },
+        "readinessDegradedAndRecovered": { "type": "boolean" },
+        "captureAndLocalSpoolAdvanced": { "type": "boolean" },
+        "siloObservationPassed": { "type": "boolean" }
+      }
+    },
+    "passedSiloObservation": {
+      "not": { "type": "null" },
+      "properties": {
+        "siloStopSeconds": { "minimum": 30, "maximum": 120 },
+        "pressureSeconds": { "minimum": 30, "maximum": 60 },
+        "drainSeconds": { "maximum": 600 },
+        "ioPressureDeltaUsec": { "minimum": 1 },
+        "checkpointObservations": { "minimum": 1 },
+        "readinessDegradedAndRecovered": { "const": true },
+        "captureAndLocalSpoolAdvanced": { "const": true },
+        "siloObservationPassed": { "const": true }
+      }
+    },
+    "escalationDrill": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "toolUsed",
+        "startedAtUtc",
+        "durationSeconds",
+        "artifactBytes",
+        "teardownSeconds",
+        "externalToolingOnly",
+        "overheadBudgetPassed",
+        "returnedToBaseline",
+        "escalationTeardownReturnedToBaseline"
+      ],
+      "properties": {
+        "toolUsed": {
+          "enum": ["dotnet-counters", "dotnet-trace", "perf", "bcc-ext4dist"]
+        },
+        "startedAtUtc": { "$ref": "#/$defs/utc" },
+        "durationSeconds": { "$ref": "#/$defs/positive" },
+        "artifactBytes": { "type": "integer", "minimum": 1 },
+        "teardownSeconds": { "$ref": "#/$defs/nonNegative" },
+        "externalToolingOnly": { "type": "boolean" },
+        "overheadBudgetPassed": { "type": "boolean" },
+        "returnedToBaseline": { "type": "boolean" },
+        "escalationTeardownReturnedToBaseline": { "type": "boolean" }
+      }
+    },
+    "passedEscalationDrill": {
+      "not": { "type": "null" },
+      "properties": {
+        "durationSeconds": { "minimum": 5, "maximum": 60 },
+        "artifactBytes": { "maximum": 67108864 },
+        "teardownSeconds": { "maximum": 300 },
+        "externalToolingOnly": { "const": true },
+        "overheadBudgetPassed": { "const": true },
+        "returnedToBaseline": { "const": true },
+        "escalationTeardownReturnedToBaseline": { "const": true }
+      },
+      "if": {
+        "required": ["toolUsed"],
+        "properties": {
+          "toolUsed": { "const": "dotnet-counters" }
+        }
+      },
+      "then": {
+        "properties": {
+          "artifactBytes": { "maximum": 1048576 }
+        }
+      }
+    },
+    "pagingThresholds": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["rules", "clearForSeconds", "cooldownSeconds", "rulesVerified", "ownerApproved"],
+      "properties": {
+        "rules": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "durableDepth",
+            "durableBytes",
+            "durableOldestAge",
+            "captureLatencyP95",
+            "processingLatencyP95",
+            "otlpDropRate",
+            "collectorUnreachable",
+            "sqliteBusyRate",
+            "sqliteCheckpointP95",
+            "rssGrowth",
+            "lohGrowth",
+            "cpuThrottledRatio",
+            "memoryHeadroomRatio",
+            "siloDiskHeadroom"
+          ],
+          "properties": {
+            "durableDepth": { "$ref": "#/$defs/threshold" },
+            "durableBytes": { "$ref": "#/$defs/threshold" },
+            "durableOldestAge": { "$ref": "#/$defs/threshold" },
+            "captureLatencyP95": { "$ref": "#/$defs/threshold" },
+            "processingLatencyP95": { "$ref": "#/$defs/threshold" },
+            "otlpDropRate": { "$ref": "#/$defs/threshold" },
+            "collectorUnreachable": { "$ref": "#/$defs/threshold" },
+            "sqliteBusyRate": { "$ref": "#/$defs/threshold" },
+            "sqliteCheckpointP95": { "$ref": "#/$defs/threshold" },
+            "rssGrowth": { "$ref": "#/$defs/threshold" },
+            "lohGrowth": { "$ref": "#/$defs/threshold" },
+            "cpuThrottledRatio": { "$ref": "#/$defs/threshold" },
+            "memoryHeadroomRatio": { "$ref": "#/$defs/threshold" },
+            "siloDiskHeadroom": { "$ref": "#/$defs/threshold" }
+          }
+        },
+        "clearForSeconds": { "const": 300 },
+        "cooldownSeconds": { "const": 900 },
+        "rulesVerified": { "type": "boolean" },
+        "ownerApproved": { "type": "boolean" },
+        "reviewedAtUtc": { "$ref": "#/$defs/utc" }
+      }
+    },
+    "threshold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["warning", "page", "clear", "warningForSeconds", "pageForSeconds"],
+      "properties": {
+        "warning": { "$ref": "#/$defs/nonNegative" },
+        "page": { "$ref": "#/$defs/nonNegative" },
+        "clear": { "$ref": "#/$defs/nonNegative" },
+        "warningForSeconds": { "$ref": "#/$defs/count" },
+        "pageForSeconds": { "$ref": "#/$defs/count" }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "role", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*(?![\\s\\S])"
+        },
+        "role": {
+          "enum": [
+            "build-and-preflight",
+            "workload-manifest",
+            "workload-measurements",
+            "capture-integrity",
+            "collector-outage",
+            "silo-pressure",
+            "escalation",
+            "paging-verification"
+          ]
+        },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    }
+  }
+}

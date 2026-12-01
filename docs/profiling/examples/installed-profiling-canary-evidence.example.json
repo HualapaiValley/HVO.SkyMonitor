@@ -1,0 +1,470 @@
+{
+  "schemaVersion": "1.0.0",
+  "issueNumber": 244,
+  "executionMode": "synthetic-example",
+  "disclaimer": "Synthetic schema validation fixture only — NOT a live installed profiling canary run.",
+  "build": {
+    "commitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "imageSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "siloImageSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "configurationSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "runtimeVersion": "10.0.13"
+  },
+  "targetHost": {
+    "hardwareClass": "Fictional ARM64 canary device",
+    "architecture": "arm64",
+    "osRelease": "Example Linux release",
+    "kernelVersion": "6.18.56",
+    "libc": "glibc 2.39",
+    "gcMode": "server",
+    "serviceManager": "systemd",
+    "nonRootServiceUser": true,
+    "cgroupVersion": 2,
+    "cpuQuotaCores": 4,
+    "memoryLimitBytes": 8589934592,
+    "storageLayout": {
+      "profile": "local-silo",
+      "stateFilesystem": "ext4",
+      "siloFilesystem": "ext4",
+      "siloMedia": "NVMe",
+      "stateSharesSiloDevice": true,
+      "synchronousSiloWrites": true
+    }
+  },
+  "nonGoalGuards": {
+    "productionImageContainsDiagnosticSdks": false,
+    "alwaysOnMethodProfilingEnabled": false,
+    "fullFidelityTracesEnabled": false,
+    "sqlTextExportEnabled": false,
+    "scheduledHeapDumpsEnabled": false
+  },
+  "workloads": {
+    "W3M": {
+      "inputs": {
+        "metadataRecords": 10000,
+        "warmupOperations": 5,
+        "measuredOperations": 720,
+        "windowSeconds": 14400,
+        "cadenceSeconds": 20,
+        "startingBacklogCount": 0,
+        "startingBacklogBytes": 0,
+        "drainDeadlineSeconds": 120
+      },
+      "disabled": {
+        "telemetryMode": "Disabled",
+        "logLevel": "Warning",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 720,
+          "cpuMsPerCapture": 260,
+          "allocationBytesPerSecond": 14200000,
+          "peakRssBytes": 644874240,
+          "peakLohBytes": 96468992,
+          "captureStartP95Ms": 3.4,
+          "captureP95Ms": 5102,
+          "processingP95Ms": 410,
+          "publicationP95Ms": 541,
+          "acknowledgedThroughputPerSecond": 0.05,
+          "peakPendingCount": 4,
+          "peakPendingBytes": 18833408,
+          "peakOldestAgeSeconds": 21,
+          "drainSeconds": 45
+        }
+      },
+      "baseline": {
+        "telemetryMode": "Baseline",
+        "logLevel": "Warning",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 720,
+          "cpuMsPerCapture": 265,
+          "allocationBytesPerSecond": 14400000,
+          "peakRssBytes": 650117120,
+          "peakLohBytes": 97517568,
+          "captureStartP95Ms": 3.5,
+          "captureP95Ms": 5102,
+          "processingP95Ms": 410,
+          "publicationP95Ms": 550,
+          "acknowledgedThroughputPerSecond": 0.05,
+          "peakPendingCount": 4,
+          "peakPendingBytes": 18833408,
+          "peakOldestAgeSeconds": 21,
+          "drainSeconds": 45
+        }
+      },
+      "profilingEnabled": {
+        "telemetryMode": "Enabled",
+        "logLevel": "Warning",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 720,
+          "cpuMsPerCapture": 272,
+          "allocationBytesPerSecond": 14800000,
+          "peakRssBytes": 663748608,
+          "peakLohBytes": 99614720,
+          "captureStartP95Ms": 3.6,
+          "captureP95Ms": 5110,
+          "processingP95Ms": 420,
+          "publicationP95Ms": 563,
+          "acknowledgedThroughputPerSecond": 0.05,
+          "peakPendingCount": 4,
+          "peakPendingBytes": 18833408,
+          "peakOldestAgeSeconds": 21,
+          "drainSeconds": 48
+        }
+      },
+      "overheadBudgetPassed": true
+    },
+    "W3P": {
+      "inputs": {
+        "metadataRecords": 10000,
+        "payloadProfile": "W2",
+        "payloadCaptureCount": 100,
+        "rawPayloadBytes": 1287936000,
+        "warmupOperations": 5,
+        "measuredOperations": 100,
+        "windowSeconds": 180,
+        "cadenceSeconds": 1.5,
+        "startingBacklogCount": 0,
+        "startingBacklogBytes": 0,
+        "drainDeadlineSeconds": 120
+      },
+      "disabled": {
+        "telemetryMode": "Disabled",
+        "logLevel": "Warning",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 100,
+          "cpuMsPerCapture": 681,
+          "allocationBytesPerSecond": 152000000,
+          "peakRssBytes": 931135488,
+          "peakLohBytes": 249561088,
+          "captureStartP95Ms": 6.7,
+          "captureP95Ms": 560,
+          "processingP95Ms": 1100,
+          "publicationP95Ms": 1450,
+          "acknowledgedThroughputPerSecond": 0.65,
+          "peakPendingCount": 17,
+          "peakPendingBytes": 218949120,
+          "peakOldestAgeSeconds": 29,
+          "drainSeconds": 54
+        }
+      },
+      "baseline": {
+        "telemetryMode": "Baseline",
+        "logLevel": "Warning",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 100,
+          "cpuMsPerCapture": 690,
+          "allocationBytesPerSecond": 155000000,
+          "peakRssBytes": 939524096,
+          "peakLohBytes": 251658240,
+          "captureStartP95Ms": 6.8,
+          "captureP95Ms": 560,
+          "processingP95Ms": 1100,
+          "publicationP95Ms": 1480,
+          "acknowledgedThroughputPerSecond": 0.64,
+          "peakPendingCount": 17,
+          "peakPendingBytes": 218949120,
+          "peakOldestAgeSeconds": 29,
+          "drainSeconds": 54
+        }
+      },
+      "profilingEnabled": {
+        "telemetryMode": "Enabled",
+        "logLevel": "Warning",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 100,
+          "cpuMsPerCapture": 710,
+          "allocationBytesPerSecond": 158100000,
+          "peakRssBytes": 956301312,
+          "peakLohBytes": 259522560,
+          "captureStartP95Ms": 7,
+          "captureP95Ms": 569,
+          "processingP95Ms": 1130,
+          "publicationP95Ms": 1510,
+          "acknowledgedThroughputPerSecond": 0.63,
+          "peakPendingCount": 18,
+          "peakPendingBytes": 231828480,
+          "peakOldestAgeSeconds": 31,
+          "drainSeconds": 59
+        }
+      },
+      "overheadBudgetPassed": true
+    },
+    "W4": {
+      "applicability": "not-applicable",
+      "rationale": "The fictional topology has one scheduled capture stream and no concurrent UI, archive restores or independent read clients during capture.",
+      "levels": null
+    },
+    "informationComparison": {
+      "information": {
+        "telemetryMode": "Baseline",
+        "logLevel": "Information",
+        "metrics": {
+          "trialCount": 5,
+          "minTimingSamplesPerTrial": 100,
+          "cpuMsPerCapture": 704,
+          "allocationBytesPerSecond": 155800000,
+          "peakRssBytes": 950009856,
+          "peakLohBytes": 252706816,
+          "captureStartP95Ms": 7.5,
+          "captureP95Ms": 565,
+          "processingP95Ms": 1160,
+          "publicationP95Ms": 1580,
+          "acknowledgedThroughputPerSecond": 0.62,
+          "peakPendingCount": 17,
+          "peakPendingBytes": 218949120,
+          "peakOldestAgeSeconds": 29,
+          "drainSeconds": 54
+        }
+      },
+      "overheadBudgetPassed": false,
+      "warningRestored": true,
+      "disposition": "Retain Warning in this fixture. The illustrative Information comparison exceeds both latency allowances."
+    },
+    "observabilityLimits": {
+      "peakCollectorCpuCoresPerAgent": 0.022,
+      "peakCollectorRssBytesPerAgent": 98566144,
+      "peakScrapeSamples": 3580,
+      "streamAndCardinalityBudgetsPassed": true
+    }
+  },
+  "physicalOutages": {
+    "collectorOutage": {
+      "externalFailureDomain": true,
+      "metricExportIntervalSeconds": 30,
+      "metricTraceDeadlineMilliseconds": 5000,
+      "traceQueueSpanLimit": 2048,
+      "traceBatchSpanLimit": 512,
+      "stoppedReceiver": {
+        "startedAtUtc": "2026-01-10T05:10:00Z",
+        "restoredAtUtc": "2026-01-10T05:13:00Z",
+        "faultDurationSeconds": 180,
+        "acknowledgedCapturesDuringFault": 9,
+        "publishedPreviewsDuringFault": 8,
+        "missedMetricExportIntervals": 6,
+        "traceDropObservationSecondsDuringFault": 30,
+        "traceDropObservationSecondsAfterRecovery": 30,
+        "traceQueueFullDropsObserved": 0,
+        "traceQueueFullDropsAfterRecovery": 0,
+        "metricRecoverySeconds": 56,
+        "freshTraceRecoverySeconds": 18,
+        "exportDrainedSeconds": 105,
+        "peakRssBytes": 662700032,
+        "rssGrowthLastMinuteBytes": 1048576,
+        "resourceBoundsPassed": true,
+        "appProcessUnchanged": true
+      },
+      "stalledAcknowledgement": {
+        "startedAtUtc": "2026-01-10T05:30:00Z",
+        "restoredAtUtc": "2026-01-10T05:33:00Z",
+        "faultDurationSeconds": 180,
+        "acknowledgedCapturesDuringFault": 9,
+        "publishedPreviewsDuringFault": 8,
+        "missedMetricExportIntervals": 6,
+        "traceDropObservationSecondsDuringFault": 30,
+        "traceDropObservationSecondsAfterRecovery": 30,
+        "traceQueueFullDropsObserved": 0,
+        "traceQueueFullDropsAfterRecovery": 0,
+        "metricRecoverySeconds": 60,
+        "freshTraceRecoverySeconds": 39,
+        "exportDrainedSeconds": 120,
+        "peakRssBytes": 662700032,
+        "rssGrowthLastMinuteBytes": -524288,
+        "resourceBoundsPassed": true,
+        "appProcessUnchanged": true
+      },
+      "collectorOutageRecoveryPassed": true
+    },
+    "siloPressureObservation": {
+      "startedAtUtc": "2026-01-10T06:00:00Z",
+      "recoveredAtUtc": "2026-01-10T06:01:00Z",
+      "siloStopSeconds": 60,
+      "pressureSeconds": 40,
+      "drainSeconds": 86,
+      "ioPressureDeltaUsec": 152000,
+      "sqliteBusyOrLockedCount": 0,
+      "incompleteCheckpointCount": 1,
+      "checkpointObservations": 3,
+      "checkpointWorstMs": 174,
+      "peakPendingCount": 6,
+      "peakPendingBytes": 28250112,
+      "peakOldestAgeSeconds": 85,
+      "readinessDegradedAndRecovered": true,
+      "captureAndLocalSpoolAdvanced": true,
+      "siloObservationPassed": true
+    }
+  },
+  "escalationDrill": {
+    "toolUsed": "dotnet-counters",
+    "startedAtUtc": "2026-01-10T06:20:00Z",
+    "durationSeconds": 30,
+    "artifactBytes": 14912,
+    "teardownSeconds": 144,
+    "externalToolingOnly": true,
+    "overheadBudgetPassed": true,
+    "returnedToBaseline": true,
+    "escalationTeardownReturnedToBaseline": true
+  },
+  "pagingThresholds": {
+    "rules": {
+      "durableDepth": {
+        "warning": 50,
+        "page": 80,
+        "clear": 40,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "durableBytes": {
+        "warning": 536870912,
+        "page": 858993459,
+        "clear": 429496729,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "durableOldestAge": {
+        "warning": 60,
+        "page": 120,
+        "clear": 40,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "captureLatencyP95": {
+        "warning": 6.3775,
+        "page": 7.653,
+        "clear": 5.6122,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "processingLatencyP95": {
+        "warning": 0.5125,
+        "page": 0.615,
+        "clear": 0.451,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "otlpDropRate": {
+        "warning": 1,
+        "page": 10,
+        "clear": 0,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "collectorUnreachable": {
+        "warning": 60,
+        "page": 300,
+        "clear": 0,
+        "warningForSeconds": 0,
+        "pageForSeconds": 0
+      },
+      "sqliteBusyRate": {
+        "warning": 1,
+        "page": 3,
+        "clear": 0,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "sqliteCheckpointP95": {
+        "warning": 0.15,
+        "page": 0.18,
+        "clear": 0.132,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "rssGrowth": {
+        "warning": 16777216,
+        "page": 33554432,
+        "clear": 4194304,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "lohGrowth": {
+        "warning": 16777216,
+        "page": 33554432,
+        "clear": 4194304,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "cpuThrottledRatio": {
+        "warning": 0.1,
+        "page": 0.25,
+        "clear": 0.05,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "memoryHeadroomRatio": {
+        "warning": 0.2,
+        "page": 0.1,
+        "clear": 0.25,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      },
+      "siloDiskHeadroom": {
+        "warning": 2147483648,
+        "page": 1342177280,
+        "clear": 2684354560,
+        "warningForSeconds": 300,
+        "pageForSeconds": 120
+      }
+    },
+    "clearForSeconds": 300,
+    "cooldownSeconds": 900,
+    "rulesVerified": true,
+    "ownerApproved": true,
+    "reviewedAtUtc": "2026-01-10T07:00:00Z"
+  },
+  "integrity": {
+    "captureLossCount": 0,
+    "digestMismatchCount": 0,
+    "unexpectedDuplicateCount": 0,
+    "terminalBacklogCount": 0,
+    "reconciled": true
+  },
+  "artifacts": [
+    {
+      "path": "packet/preflight.json",
+      "role": "build-and-preflight",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "path": "packet/workload-manifest.json",
+      "role": "workload-manifest",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "path": "packet/workload-measurements.json",
+      "role": "workload-measurements",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    {
+      "path": "packet/capture-integrity.json",
+      "role": "capture-integrity",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "path": "packet/collector-outage.json",
+      "role": "collector-outage",
+      "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    {
+      "path": "packet/silo-pressure.json",
+      "role": "silo-pressure",
+      "sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    {
+      "path": "packet/escalation-summary.json",
+      "role": "escalation",
+      "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+    },
+    {
+      "path": "packet/paging-verification.json",
+      "role": "paging-verification",
+      "sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+    }
+  ],
+  "verdict": "incomplete",
+  "verdictReason": "Illustrative values and digests only. No installed run or operator sign-off took place."
+}
