@@ -43,13 +43,12 @@ side-normalized separation from the threshold.
 The production algorithm never accepts `CloudScenarioProvenance`, fixture labels,
 simulator expected coverage, or truth masks.
 
-CameraAgent's opt-in `CloudAssessment` step designates the reference through
-`clearReferenceManifestPath`, a path relative to the configured CameraAgent storage
-root. The loader requires a physical, reconstructable v2 manifest and verifies its
-payload before execution. Omitting the setting produces explicit insufficient evidence.
-The shipped VirtualSky profiles and their quantified-only layer policy are
-described in the [CameraAgent cloud profile runbook](../runbooks/cameraagent-cloud-profile.md).
-Same-capture derivatives are rejected through source lineage.
+CameraAgent's opt-in `CloudAssessment` step resolves `clearReferenceManifestPath`
+to a raw artifact ID or to an artifact registered in the calibration library.
+The loader reads the v2 manifest and verifies the reconstructable payload in Silo.
+Omitting the setting produces explicit insufficient evidence. The recipe rejects
+a reference whose source IDs include the assessed artifact. See the
+[clear-reference provisioning runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning).
 
 The existing scalar options are editable in CameraAgent's generic graph draft
 panel; see [Cloud assessment options](../runbooks/cloud-assessment-options.md) for

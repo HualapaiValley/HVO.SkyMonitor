@@ -1,45 +1,64 @@
-[
-  [
-    "Capture.Processing",
-    "Environmental",
-    "Hosting",
-    "Modules.Zwo",
-    "OpticalCalibration",
-    "Options",
-    "Orbital",
-    "OrbitalPlanning",
-    "Scheduling",
-    "Silo",
-    "SiteProfile",
-    "SkyMap",
-    "Storage",
-    "TimeSync",
-    "Ui"
+{
+  "areaGroups": [
+    [
+      "Capture",
+      "Capture.Processing",
+      "Configuration",
+      "Options",
+      "Services",
+      "Sqlite",
+      "Storage",
+      "Telemetry",
+      "TimeLapses",
+      "Ui"
+    ],
+    [
+      "Automation",
+      "Capture.Focus",
+      "Diagnostics",
+      "Endpoints",
+      "Modules.Zwo",
+      "Orbital",
+      "OrbitalPlanning",
+      "SiteProfile"
+    ],
+    [
+      "Capture.Calibration",
+      "Capture.Exposure",
+      "Deployment",
+      "DeploymentLocation",
+      "Environmental",
+      "Hosting",
+      "NightlyProducts",
+      "Operations",
+      "RawIngress",
+      "Scheduling",
+      "TestInfrastructure",
+      "Transients"
+    ],
+    [
+      "Capture.Distribution",
+      "Cli",
+      "Gallery",
+      "Modules.VirtualSky",
+      "OpticalCalibration",
+      "Silo",
+      "SkyMap",
+      "SpaceWeather",
+      "TimeSync"
+    ]
   ],
-  [
-    "Automation",
-    "Capture",
-    "Capture.Calibration",
-    "Capture.Distribution",
-    "Capture.Exposure",
-    "Capture.Focus",
-    "Cli",
-    "Configuration",
-    "Deployment",
-    "DeploymentLocation",
-    "Diagnostics",
-    "Endpoints",
-    "Gallery",
-    "Modules.VirtualSky",
-    "NightlyProducts",
-    "Operations",
-    "RawIngress",
-    "Services",
-    "SpaceWeather",
-    "Sqlite",
-    "Telemetry",
-    "TestInfrastructure",
-    "TimeLapses",
-    "Transients"
-  ]
-]
+  "methodGroup": {
+    "area": "Capture.Processing",
+    "shard": "cameraagent-shard-2",
+    "class": "HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing.ProcessingGraphOperationsTests",
+    "methods": [
+      "AnnotationScalarActivationChangesPixelsAndRollbackReconstructsOldRevision",
+      "FailedRetryHistoryDownloadsOnlyWhileItsOriginalOutputsAreProvenRetained",
+      "LegacyVirtualSkyFitUsesPredictionAndPreservesExistingConsumers",
+      "RequiredTelemetryReportsUnavailableAstrometryAndKeepsSiloProducts",
+      "SceneScalarEditChangesItsExistingOutputAndRollbackReconstructsOriginal",
+      "ShippedCloudProfileRetainsVirtualSkyEvidenceAndIsolatesUnavailableReference"
+    ]
+  }
+}

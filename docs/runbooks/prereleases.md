@@ -129,9 +129,12 @@ These settings are the owner's; the workflow cannot change them:
 - **The `skymonitor-cameraagent` package's visibility.** A new GHCR package is private, so a host must sign in to
   `ghcr.io` before it can pull by digest. The offline archives need no sign-in.
 
-## Installing a pre-release on skymonitor01
+<!-- The numeric entities encode the digits in the former heading fragment so older installer links still resolve. -->
+<a name="installing-a-pre-release-on-skymonitor&#48;&#49;"></a>
 
-These steps install or upgrade the Raspberry Pi `skymonitor01` (linux-arm64) from a published pre-release. Follow the
+## Installing a pre-release
+
+These steps install or upgrade CameraAgent on a Linux ARM64 host from a published pre-release. Follow the
 operations manual's change-management rules for a live host. An upgrade pauses capture while the image changes.
 
 1. Download the arm64 files and the catalog into an owner-only folder:
@@ -196,8 +199,13 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    ./hvo-sky-install-linux-arm64 cameraagent upgrade --instance-id <uuid> --release "$release"
    ```
 
-   Or let the release's `install.sh` check the host first, verify the installer and the catalog again, and add
-   `--release "$release" --no-download` and `--catalog-bundle` itself ([install.sh](deployment-installer.md#installsh)).
+   The release's OCI archive supplies the CameraAgent image. For a fresh install with `--no-download`, preload the
+   pinned Silo image on the target Docker daemon or pass `--silo-image-archive` with a staged archive for that
+   architecture. See [staging the Silo image](cameraagent-silo-runtime.md#install).
+
+   The release's [`install.sh --from`](deployment-installer.md#installsh) checks the host, verifies the installer and
+   catalog again, and supplies `--release`, `--no-download` and `--catalog-bundle`. Stage the pinned Silo image before a
+   fresh install with this bootstrap, or pass `--silo-image-archive` with the install arguments.
    It takes the release only from a folder that you alone can change, so take the group's and others' write access
    away first (a umask of `002` leaves the downloaded files group-writable):
 
@@ -211,9 +219,8 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    | bash -s -- cameraagent install ...` downloads the release's small files itself and pulls the image by digest, which
    needs a `ghcr.io` sign-in while the package is private and `docker buildx` 0.8 or later.
 
-   To pull the image by digest instead of loading the offline archive, add `--image-source registry`. The host then
-   needs `docker buildx` 0.8 or later (`skymonitor01` has 0.38.0), which the installer uses to read the image from the
-   registry before it pulls anything, and must be signed in to `ghcr.io` while the package is private.
+   To pull the image by digest, add `--image-source registry`. The installer uses `docker buildx` 0.8 or later
+   to inspect the registry image before pulling it. Sign in to `ghcr.io` while the package is private.
 
 5. Check the running image and application readiness.
 
