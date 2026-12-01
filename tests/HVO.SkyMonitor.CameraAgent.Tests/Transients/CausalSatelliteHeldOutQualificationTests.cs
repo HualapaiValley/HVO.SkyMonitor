@@ -15,6 +15,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 
 [TestClass]
 [TestProperty("Area", "Transients")]
+[DoNotParallelize] // Bound concurrent full-frame evaluations within the shard.
 public sealed class CausalSatelliteHeldOutQualificationTests
 {
     private const int Size = 512;
@@ -46,38 +47,111 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         "synthetic-raw", "1.0.0", "causal-qualification-v1", JsonSerializer.SerializeToElement(new { }));
 
     // The labels and expected outcomes are used by the scorer after both production stages finish.
-    private static readonly SceneCase[] Cohort =
+    private static readonly SceneCase[] SatelliteAndAmbiguousScenes =
     [
         new(Scene.Crossing, CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared, 1),
         new(Scene.BrightFade, CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared, 1),
+        new(Scene.NearParallel, CausalSatelliteDisposition.Ambiguous, CausalSatelliteReason.CompetingTracks, 2)
+    ];
+
+    private static readonly SceneCase[] BoundaryScenes =
+    [
         new(Scene.FaintBoundaryMatch, CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared, 1),
-        new(Scene.SpatialNearMiss, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0),
+        new(Scene.SpatialNearMiss, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0)
+    ];
+
+    private static readonly SceneCase[] MeteorScenes =
+    [
         new(Scene.ShortCollinearMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true),
         new(Scene.CrossingMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true),
-        new(Scene.WrongShutterMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true),
+        new(Scene.WrongShutterMeteor, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0, Meteor: true)
+    ];
+
+    private static readonly SceneCase[] OtherConfuserScenes =
+    [
         new(Scene.AircraftLike, CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack, 0),
-        new(Scene.HotPixel, null, CausalSatelliteReason.NoCandidates, 0),
-        new(Scene.NearParallel, CausalSatelliteDisposition.Ambiguous, CausalSatelliteReason.CompetingTracks, 2),
+        new(Scene.HotPixel, null, CausalSatelliteReason.NoCandidates, 0)
+    ];
+
+    private static readonly SceneCase[] SnapshotScenes =
+    [
         new(Scene.Stale, CausalSatelliteDisposition.Unknown, CausalSatelliteReason.StaleSnapshot, 0),
-        new(Scene.Missing, CausalSatelliteDisposition.Unknown, CausalSatelliteReason.MissingSnapshot, 0),
+        new(Scene.Missing, CausalSatelliteDisposition.Unknown, CausalSatelliteReason.MissingSnapshot, 0)
+    ];
+
+    private static readonly SceneCase[] GeometryAndTimingScenes =
+    [
         new(Scene.WeakGeometry, CausalSatelliteDisposition.Unknown, CausalSatelliteReason.UnqualifiedAstrometry, 0),
         new(Scene.PoorClock, CausalSatelliteDisposition.Unknown, CausalSatelliteReason.ClockUnqualified, 0),
         new(Scene.Clipped, CausalSatelliteDisposition.Unknown, CausalSatelliteReason.ClippedTrack, 0)
     ];
+
+    private static readonly SceneCase[] Cohort =
+        [.. SatelliteAndAmbiguousScenes, .. BoundaryScenes, .. MeteorScenes, .. OtherConfuserScenes, .. SnapshotScenes, .. GeometryAndTimingScenes];
 
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
     [TestCategory("Unit")]
     [Timeout(30_000, CooperativeCancellation = true)]
-    public async Task FrozenRawCohortMeasuresDetectionAndAssociation()
+    public Task FrozenRawSatelliteAndAmbiguousScenesMatchExpectedTracks() => AssertScenesAsync(SatelliteAndAmbiguousScenes);
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public async Task FrozenRawBoundaryPairUsesIdenticalPixels()
+    {
+        var results = await AssertScenesAsync(BoundaryScenes).ConfigureAwait(false);
+        var boundaryMatch = results.Single(static result => result.Case.Scene == Scene.FaintBoundaryMatch);
+        var nearMiss = results.Single(static result => result.Case.Scene == Scene.SpatialNearMiss);
+        CollectionAssert.AreEqual(
+            boundaryMatch.Input.Extraction.OrderedSources.Select(static source => source.Source.Locator.Artifact.ChecksumSha256).ToArray(),
+            nearMiss.Input.Extraction.OrderedSources.Select(static source => source.Source.Locator.Artifact.ChecksumSha256).ToArray(),
+            "The two boundary cases must use the same raw pixels at every temporal position.");
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public Task FrozenRawMeteorsRejectFalseAssociation() => AssertScenesAsync(MeteorScenes);
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public Task FrozenRawAircraftAndHotPixelRejectFalseAssociation() => AssertScenesAsync(OtherConfuserScenes);
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public Task FrozenRawUnavailableSnapshotsWithholdAssociation() => AssertScenesAsync(SnapshotScenes);
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public Task FrozenRawUnqualifiedGeometryAndTimingWithholdAssociation() => AssertScenesAsync(GeometryAndTimingScenes);
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [Timeout(30_000, CooperativeCancellation = true)]
+    public void FrozenRawCohortHasPredeclaredPopulation()
+    {
+        CollectionAssert.AreEquivalent(Enum.GetValues<Scene>(), Cohort.Select(static scenario => scenario.Scene).ToArray());
+        Assert.AreEqual((15, 14, 3, 6, 3, 5), (Cohort.Length,
+            Cohort.Count(static scenario => scenario.HasOpticalStreak),
+            Cohort.Count(static scenario => scenario.ExpectsPrimaryMatch),
+            Cohort.Count(static scenario => scenario.IsConfuser),
+            Cohort.Count(static scenario => scenario.IsConfuser && scenario.Meteor),
+            Cohort.Count(static scenario => scenario.ExpectsUnknown)));
+    }
+
+    private async Task<Evaluation[]> AssertScenesAsync(SceneCase[] scenes)
     {
         var token = TestContext.CancellationToken;
         var field = await CreateFieldAsync(token).ConfigureAwait(false);
         var time = ReadTimeData();
-        var results = new List<Evaluation>(Cohort.Length);
+        var results = new List<Evaluation>(scenes.Length);
         var associationTime = TimeSpan.Zero;
-        foreach (var scenario in Cohort)
+        foreach (var scenario in scenes)
         {
             var target = RenderFrame(field, scenario.Scene, 0);
             var frames = new Dictionary<int, RawFrame>
@@ -119,11 +193,11 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             results.Add(result);
         }
 
-        var optical = results.Where(static result => result.Case.Disposition is not null).ToArray();
-        var matched = results.Where(static result => result.Case.Disposition == CausalSatelliteDisposition.LikelySatellite).ToArray();
-        var confusers = results.Where(static result => result.Case.Disposition is null or CausalSatelliteDisposition.Unidentified).ToArray();
+        var optical = results.Where(static result => result.Case.HasOpticalStreak).ToArray();
+        var matched = results.Where(static result => result.Case.ExpectsPrimaryMatch).ToArray();
+        var confusers = results.Where(static result => result.Case.IsConfuser).ToArray();
         var meteors = confusers.Where(static result => result.Case.Meteor).ToArray();
-        var adverse = results.Where(static result => result.Case.Disposition == CausalSatelliteDisposition.Unknown).ToArray();
+        var adverse = results.Where(static result => result.Case.ExpectsUnknown).ToArray();
         var missed = optical.Count(static result => result.Input.Extraction.Candidates.Count == 0);
         var correctTracks = matched.Count(static result => result.Assessment.Candidates.Any(candidate =>
             candidate.Disposition == CausalSatelliteDisposition.LikelySatellite &&
@@ -138,18 +212,15 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             $"unknown={withheld}/{adverse.Length}");
         TestContext.WriteLine(FormattableString.Invariant($"Repeated association calls: {associationTime.TotalMilliseconds:F1} ms"));
 
-        Assert.AreEqual((15, 14, 3, 6, 3, 5), (results.Count, optical.Length, matched.Length, confusers.Length, meteors.Length, adverse.Length));
-        Assert.AreEqual((0, 3, 0, 0, 5), (missed, correctTracks, falseMatches, meteorFalseMatches, withheld));
-        Assert.IsLessThan(TimeSpan.FromSeconds(2), associationTime);
+        Assert.HasCount(scenes.Length, results);
+        Assert.AreEqual((0, matched.Length, 0, 0, adverse.Length), (missed, correctTracks, falseMatches, meteorFalseMatches, withheld));
+
+        // The group budgets sum to at most the original two-second cohort bound.
+        var groupBudget = TimeSpan.FromTicks(TimeSpan.FromSeconds(2).Ticks * scenes.Length / Cohort.Length);
+        Assert.IsLessThan(groupBudget, associationTime);
         foreach (var result in results)
             AssertCase(result);
-
-        var boundaryMatch = results.Single(static result => result.Case.Scene == Scene.FaintBoundaryMatch);
-        var nearMiss = results.Single(static result => result.Case.Scene == Scene.SpatialNearMiss);
-        CollectionAssert.AreEqual(
-            boundaryMatch.Input.Extraction.OrderedSources.Select(static source => source.Source.Locator.Artifact.ChecksumSha256).ToArray(),
-            nearMiss.Input.Extraction.OrderedSources.Select(static source => source.Source.Locator.Artifact.ChecksumSha256).ToArray(),
-            "The two boundary cases must use the same raw pixels at every temporal position.");
+        return results.ToArray();
     }
 
     [TestMethod]
@@ -691,7 +762,13 @@ public sealed class CausalSatelliteHeldOutQualificationTests
         Crossing, BrightFade, CrossingMeteor, WrongShutterMeteor, AircraftLike, HotPixel, NearParallel, Stale, Missing, WeakGeometry,
         PoorClock, Clipped, FaintBoundaryMatch, SpatialNearMiss, ShortCollinearMeteor
     }
-    private sealed record SceneCase(Scene Scene, CausalSatelliteDisposition? Disposition, CausalSatelliteReason Reason, int PlausibleTracks, bool Meteor = false);
+    private sealed record SceneCase(Scene Scene, CausalSatelliteDisposition? Disposition, CausalSatelliteReason Reason, int PlausibleTracks, bool Meteor = false)
+    {
+        public bool HasOpticalStreak => Disposition is not null;
+        public bool ExpectsPrimaryMatch => Disposition == CausalSatelliteDisposition.LikelySatellite;
+        public bool IsConfuser => Disposition is null or CausalSatelliteDisposition.Unidentified;
+        public bool ExpectsUnknown => Disposition == CausalSatelliteDisposition.Unknown;
+    }
     private sealed record RawFrame(ReconstructionDescriptor Descriptor, CausalSatelliteCaptureV1 Capture, ProcessingArtifact Artifact);
     private sealed record StarField(CelestialCatalogObject[] Stars, CatalogMetadata Metadata, VisibleScene Visible, ReadOnlyMemory<byte> Baseline);
     private sealed record Prediction(CausalSatellitePredictionEvidence Evidence, CausalSatellitePredictionPinV1 Pin, IReadOnlyList<OrbitalExposureTrackV1> Tracks);

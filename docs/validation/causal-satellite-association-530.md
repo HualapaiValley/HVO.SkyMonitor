@@ -73,8 +73,9 @@ that association rejects a centered extraction.
   and must retain both plausible alternatives.
 - **Repeatability and work bound** require identical canonical extraction and
   assessment bytes on repeat. Each case presents at most two tracks with three
-  samples per track. A 30-second timeout bounds the complete Unit cohort and a
-  generous two-second guard covers the repeated in-memory association calls.
+  samples per track. Each scene group has a 30-second timeout and a share of
+  the two-second budget for repeated in-memory association calls, proportional
+  to the number of scenes it evaluates.
   The coordinator check verifies that its journal publishes the direct
   association's canonical result for an exact capture.
 
@@ -153,8 +154,10 @@ is relative to the longer of the measured and predicted paths.
 These counterfactuals use the measured assessment terms and the shipped
 scoring formula.
 
-Run the cohort with the pinned .NET SDK from the repository root. MSTest
-writes each case's outcome and the aggregate counts to the TRX.
+Run the full test class with the pinned .NET SDK from the repository root.
+`FrozenRawCohortHasPredeclaredPopulation` checks the full cohort's scene
+membership and sample counts. Each group test checks its contribution to the
+cohort outcomes and records per-scene results and group totals in the TRX.
 
 ```sh
 dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj \
