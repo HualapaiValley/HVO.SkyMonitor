@@ -70,9 +70,10 @@ version and tests refusal when neither is available.
 
 The workflow contract compares the complete queue-gate source with its approved
 fixture, including workflow/job defaults, environment and container settings.
-All workflows and job overrides reject `checks: write`, `statuses: write` and
-`write-all`; workflow tokens cannot publish an alternate required check/status.
-Job properties must use known lowercase keys. Workflow discovery includes
+Each job must declare token permissions or inherit an explicit workflow
+declaration. The allowlist rejects `checks: write`, `statuses: write` and
+`write-all`. Steps inherit the job token. Workflow and job properties must
+use known lowercase keys. Workflow discovery includes
 hidden files and case-insensitive `.yml`/`.yaml` extensions. Both lint steps enumerate with NUL delimiters, pass
 an explicit file array to actionlint and reject an empty list;
 actionlint's default discovery omits uppercase extensions. The contract exercises
@@ -100,16 +101,15 @@ GitHub queue ref as objects and verifies that it still points to the event SHA.
 The gate refreshes the destination tip through the read-only ref API and walks
 the group's first parents to that tip. It requires exactly two parents per entry,
 with a limit of 100 entries. Each second parent must equal an open PR's current
-head targeting this repository's `development/v1`. Earlier entries require a
-unique matching PR association because the diff approval binds the PR number.
-If another open PR targeting `development/v1` (including a fork PR in this
-public repository) shares an earlier queued PR A's head, the association cannot
-uniquely identify PR A when verifying a later queued PR B (`found 2`); the gate
-rejects PR B's merge group (so GitHub removes PR B from the queue and rebuilds
-the following merge group with the remaining queued PRs, which can fail
-independently if the same ambiguity persists), not PR A itself. Use a
-single-entry group so GitHub's queue ref identifies the PR directly.
-An earlier entry landing during traversal can become the trusted stopping point.
+head targeting this repository's `development/v1`. For an earlier queued PR A,
+the gate reads every page of commit associations. If multiple open PRs share
+that head, including a fork PR, it uses GitHub's merge queue to identify A by
+the exact synthetic merge commit. A must appear in the matching associations.
+The gate checks A's current head, merge tree and approval when verifying the
+later PR B's group. If GitHub cannot identify A, B's group fails. GitHub
+removes B and rebuilds the groups behind it. A keeps its own queue check.
+An earlier entry that lands during resolution becomes the stopping point once
+the protected ref confirms its exact merge commit.
 Fork PRs use commit statuses in the base repository.
 
 ### Diff-bound review approval

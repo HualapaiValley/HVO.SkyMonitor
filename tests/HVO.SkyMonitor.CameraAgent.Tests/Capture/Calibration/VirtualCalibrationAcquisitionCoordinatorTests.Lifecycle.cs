@@ -1,10 +1,12 @@
 using System.Security.Claims;
 using System.Text.Json;
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Focus;
 using HVO.SkyMonitor.CameraAgent.Common.Deployment;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Capture.Focus;
@@ -30,6 +32,8 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
 {
     private static readonly Guid LifecycleWorker = Guid.NewGuid();
     private static readonly JsonSerializerOptions LifecycleJson = new(JsonSerializerDefaults.Web);
+
+    public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
     [DataRow(CameraAgentControlPhase.Draining)]
@@ -264,10 +268,12 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
     }
 
     [TestMethod]
+    [Timeout(120_000, CooperativeCancellation = true)]
     [DataRow(CameraAgentControlPhase.Draining)]
     [DataRow(CameraAgentControlPhase.Restarting)]
     public async Task LifecycleFence_RecoveryServiceDefersPendingJobWithoutConsumingAttempts(CameraAgentControlPhase phase)
     {
+        var cancellationToken = TestContext.CancellationToken;
         var root = CreateRoot();
         try
         {
@@ -275,22 +281,35 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
             using (var interrupted = await Fixture.CreateAsync(root,
                 new OneShotCancellationFaultInjector(CalibrationPublicationFaultPoint.BeforePayloadWrite)).ConfigureAwait(false))
                 await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
-                    interrupted.Coordinator.AcquireAsync(Request("lifecycle-interrupted"), CancellationToken.None)).ConfigureAwait(false);
+                    interrupted.Coordinator.AcquireAsync(Request("lifecycle-interrupted"), cancellationToken)).ConfigureAwait(false);
             using var fixture = await Fixture.CreateAsync(root, lifecycleControls: controls).ConfigureAwait(false);
-            var pending = await fixture.Store.ReadPendingAcquisitionJobAsync(CancellationToken.None).ConfigureAwait(false);
+            var pending = await fixture.Store.ReadPendingAcquisitionJobAsync(cancellationToken).ConfigureAwait(false);
             Assert.IsNotNull(pending);
             var receipt = await ClaimLifecycleAsync(controls, phase, fixture.Admission.Snapshot.Version).ConfigureAwait(false);
-            await Assert.ThrowsExactlyAsync<CaptureControlConflictException>(() => fixture.Coordinator.ResumePendingAsync(CancellationToken.None)).ConfigureAwait(false);
-            Assert.AreEqual(pending.AttemptCount,
-                (await fixture.Store.ReadPendingAcquisitionJobAsync(CancellationToken.None).ConfigureAwait(false))!.AttemptCount);
-            using var recovery = new VirtualCalibrationAcquisitionRecoveryService(fixture.Coordinator);
-            await recovery.StartAsync(CancellationToken.None).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<CaptureControlConflictException>(() =>
+                fixture.Coordinator.ResumePendingAsync(cancellationToken)).ConfigureAwait(false);
+            var ingress = new LifecycleRecoveryIngress(controls);
+            using var recovery = new VirtualCalibrationAcquisitionRecoveryService(fixture.Coordinator, ingress);
             try
             {
-                Assert.IsFalse(recovery.ExecuteTask!.IsCompleted);
+                await recovery.StartAsync(cancellationToken).ConfigureAwait(false);
+                var execution = recovery.ExecuteTask!;
+                var retryOrExit = await Task.WhenAny(ingress.RetryStarted, execution).WaitAsync(cancellationToken).ConfigureAwait(false);
+                Assert.AreSame(ingress.RetryStarted, retryOrExit, "Recovery must reach its background retry while the fence is held.");
+                Assert.IsFalse(execution.IsCompleted);
+
+                var deferred = await fixture.Store.ReadPendingAcquisitionJobAsync(cancellationToken).ConfigureAwait(false);
+                Assert.IsNotNull(deferred);
+                Assert.AreEqual(pending.Plan.JobId, deferred.Plan.JobId);
+                Assert.AreEqual(pending.AttemptCount, deferred.AttemptCount);
+
                 await EndLifecycleAsync(controls, receipt).ConfigureAwait(false);
-                await recovery.ExecuteTask.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-                Assert.IsNull(await fixture.Store.ReadPendingAcquisitionJobAsync(CancellationToken.None).ConfigureAwait(false));
+                await execution.WaitAsync(cancellationToken).ConfigureAwait(false);
+                Assert.IsNull(await fixture.Store.ReadPendingAcquisitionJobAsync(cancellationToken).ConfigureAwait(false));
+                var recovered = await fixture.Store.GetAcquisitionJobAsync(pending.Plan.JobId, cancellationToken).ConfigureAwait(false);
+                Assert.IsNotNull(recovered);
+                Assert.AreEqual(CalibrationAcquisitionStates.Published, recovered.State);
+                Assert.AreEqual(pending.AttemptCount, recovered.AttemptCount);
             }
             finally { await recovery.StopAsync(CancellationToken.None).ConfigureAwait(false); }
         }
@@ -298,30 +317,37 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
     }
 
     [TestMethod]
+    [Timeout(120_000, CooperativeCancellation = true)]
     public async Task LifecycleFence_InFlightCalibrationCaptureCompletesAndPauseWaits()
     {
+        var cancellationToken = TestContext.CancellationToken;
         var root = CreateRoot();
-        var blocker = new BlockingFaultInjector(CalibrationPublicationFaultPoint.BeforePayloadWrite);
+        var blocker = new BlockingFaultInjector(CalibrationPublicationFaultPoint.BeforePayloadWrite, cancellationToken);
         try
         {
             using var controls = LifecycleControls(root);
             using var fixture = await Fixture.CreateAsync(root, blocker, lifecycleControls: controls).ConfigureAwait(false);
-            var acquisition = Task.Run(() => fixture.Coordinator.AcquireAsync(Request("lifecycle-in-flight"), CancellationToken.None));
+            var acquisition = Task.Run(() => fixture.Coordinator.AcquireAsync(Request("lifecycle-in-flight"), cancellationToken), cancellationToken);
+            Task? pause = null;
             try
             {
-                await blocker.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                await blocker.Entered.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
                 var receipt = await ClaimLifecycleAsync(controls, CameraAgentControlPhase.Draining, fixture.Admission.Snapshot.Version).ConfigureAwait(false);
-                var pause = fixture.Admission.PauseAsync("pause-in-flight-calibration", fixture.Admission.Snapshot.Version,
-                    "operator", "test", CancellationToken.None);
+                pause = fixture.Admission.PauseAsync("pause-in-flight-calibration", fixture.Admission.Snapshot.Version,
+                    "operator", "test", cancellationToken);
                 Assert.IsFalse(pause.IsCompleted);
                 Assert.IsFalse(acquisition.IsCompleted);
                 blocker.Release.Set();
-                Assert.AreEqual(CalibrationAcquisitionStates.Published, (await acquisition.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false)).State);
-                await pause.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                Assert.AreEqual(CalibrationAcquisitionStates.Published, (await acquisition.ConfigureAwait(false)).State);
+                await pause.ConfigureAwait(false);
                 Assert.AreEqual(CaptureAdmissionState.Paused, fixture.Admission.Snapshot.State);
                 await EndLifecycleAsync(controls, receipt).ConfigureAwait(false);
             }
-            finally { blocker.Release.Set(); await acquisition.ConfigureAwait(false); }
+            finally
+            {
+                blocker.Release.Set();
+                await Task.WhenAll(acquisition, pause ?? Task.CompletedTask).ConfigureAwait(false);
+            }
         }
         finally { blocker.Release.Dispose(); DeleteRoot(root); }
     }
@@ -373,6 +399,29 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
                 fixture.Admission.ExecuteCaptureBoundaryAsync(_ => Task.FromResult(true), CancellationToken.None)).ConfigureAwait(false);
         }
         finally { DeleteRoot(root); }
+    }
+
+    private sealed class LifecycleRecoveryIngress(CameraAgentControlStore controls) : IRawCaptureIngress
+    {
+        private readonly TaskCompletionSource _retryStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _initializations;
+
+        internal Task RetryStarted => _retryStarted.Task;
+
+        public ValueTask InitializeAsync(CancellationToken cancellationToken)
+        {
+            // Let the startup attempt encounter the real fence, then hold the background retry until it clears.
+            if (Interlocked.Increment(ref _initializations) == 1) return ValueTask.CompletedTask;
+
+            var released = controls.WaitForAdmissionReleaseAsync(cancellationToken);
+            _retryStarted.TrySetResult();
+            return new ValueTask(released);
+        }
+
+        public ValueTask<RawCaptureReceipt?> AcceptAsync(
+            CameraModuleConfig configuration,
+            CaptureLoopSubmission submission,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     private static CameraAgentControlStore LifecycleControls(string root) => new(

@@ -107,6 +107,188 @@ public sealed partial class CaptureSatelliteIntegrationTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux)]
+    public async Task CausalSatellite_WaitingForPredictionReusesVerifiedInputEvidence()
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            var fixture = new CaptureSatelliteFixture();
+            var clock = new Clock(fixture.Descriptor.Timing.DurableIngressUtc);
+            using var provider = CreateProvider(root, fixture, clock);
+            var input = await StageCausalSatelliteTrailAsync(provider, root, fixture).ConfigureAwait(false);
+            var processing = provider.GetRequiredService<SqliteCaptureProcessingStore>();
+            var journal = provider.GetRequiredService<CausalSatelliteJournal>();
+            var snapshot = new Mock<IOrbitalSnapshotReader>(MockBehavior.Strict);
+            var measured = new Mock<ICameraAgentRetainedAstrometryService>(MockBehavior.Strict);
+            var measuredState = new CameraAgentRetainedAstrometry(input.Capture.CaptureId, "Unavailable",
+                CameraAgentRetainedAstrometryService.TemporaryEvidenceUnavailable);
+            measured.Setup(service => service.GetAsync(input.Capture.CaptureId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => measuredState);
+            var reader = new RetainedCausalSatelliteInputReader(processing, provider.GetRequiredService<SiloArtifactStorage>(),
+                snapshot.Object, measured.Object);
+            using var coordinator = new CausalSatelliteCoordinator(journal, reader,
+                provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(), clock, NullLogger<CausalSatelliteCoordinator>.Instance);
+            using var database = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(root, "journal", "raw-ingress.db"), Pooling = false }.ToString());
+            await database.OpenAsync(token).ConfigureAwait(false);
+            using var hide = database.CreateCommand();
+            hide.CommandText = "UPDATE processing_outputs SET product_schema_version = $replacement WHERE product_schema_version = $schema;";
+            var fromSchema = hide.Parameters.AddWithValue("$schema", CaptureOrbitalPredictionJson.SchemaVersion);
+            var toSchema = hide.Parameters.AddWithValue("$replacement", "hidden-prediction");
+            Assert.AreEqual(1, await hide.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+
+            await coordinator.AdmitAsync(input, token).ConfigureAwait(false);
+            Assert.IsFalse(await coordinator.ProcessNextAsync(token).ConfigureAwait(false));
+            clock.Now += TimeSpan.FromMilliseconds(250);
+            var first = await journal.ReadNextAsync(clock.Now, token).ConfigureAwait(false);
+            Assert.IsNotNull(first?.WaitingPin?.EvidenceSha256);
+            Assert.IsNull(first.WaitingPin.PredictionSha256);
+
+            // The job has already verified the immutable input. A fresh read now sees the storage transition.
+            using var quarantine = database.CreateCommand();
+            quarantine.CommandText = "UPDATE processing_outputs SET availability_state = 'Quarantined' WHERE product_schema_version = $schema;";
+            quarantine.Parameters.AddWithValue("$schema", CaptureSatelliteProducts.InputSchema);
+            Assert.AreEqual(1, await quarantine.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            Assert.IsNull((await reader.ReadAsync(input.Capture, token).ConfigureAwait(false)).Waiting);
+            Assert.IsFalse(await coordinator.ProcessNextAsync(token).ConfigureAwait(false));
+            clock.Now += TimeSpan.FromMilliseconds(250);
+            var repeated = await journal.ReadNextAsync(clock.Now, token).ConfigureAwait(false);
+            Assert.AreEqual(first.WaitingPin, repeated?.WaitingPin);
+            Assert.AreEqual(CausalSatelliteReason.PredictionUnavailable, repeated?.Waiting);
+
+            fromSchema.Value = "hidden-prediction";
+            toSchema.Value = CaptureOrbitalPredictionJson.SchemaVersion;
+            Assert.AreEqual(1, await hide.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            measuredState = measuredState with { Availability = "CadenceSkipped" };
+            Assert.IsTrue(await coordinator.ProcessNextAsync(token).ConfigureAwait(false));
+            var completed = await ReadCausalSatelliteAssessmentAsync(journal, input.Capture.CaptureId).ConfigureAwait(false);
+            Assert.AreEqual(CausalSatelliteReason.MissingMeasuredGeometry, completed.Reason);
+            Assert.AreEqual(first.WaitingPin.EvidenceSha256, completed.Prediction.EvidenceSha256);
+            Assert.IsNotNull(completed.Prediction.PredictionSha256);
+            snapshot.VerifyNoOtherCalls();
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
+    [DataRow("recover")]
+    [DataRow("expire")]
+    [DataRow("absent")]
+    public async Task CausalSatellite_ExactSnapshotStorageOutageDefersWithinTheOriginalDeadline(string outcome)
+    {
+        var root = CreateRoot();
+        var token = CancellationToken.None;
+        try
+        {
+            var fixture = new CaptureSatelliteFixture();
+            var clock = new Clock(fixture.Descriptor.Timing.DurableIngressUtc);
+            using var provider = CreateProvider(root, fixture, clock);
+            var input = await StageCausalSatelliteTrailAsync(provider, root, fixture).ConfigureAwait(false);
+            var capture = input.Capture.CaptureId;
+            var journal = provider.GetRequiredService<CausalSatelliteJournal>();
+            var production = provider.GetRequiredService<IOrbitalSnapshotReader>();
+            var active = await production.ReadCurrentAsync(token).ConfigureAwait(false);
+            Assert.IsNotNull(active.Snapshot);
+            var manifest = active.Snapshot.Manifest.ManifestSha256;
+            var snapshot = new Mock<IOrbitalSnapshotReader>(MockBehavior.Strict);
+            var snapshotResult = OrbitalSnapshotReadResult.Unavailable(outcome == "absent"
+                ? OrbitalSnapshotUnavailableReason.UnknownIdentity : OrbitalSnapshotUnavailableReason.StorageUnavailable);
+            snapshot.Setup(reader => reader.ReadExactAsync(manifest, It.IsAny<CancellationToken>())).ReturnsAsync(() => snapshotResult);
+            var astrometry = await MeasuredAstrometryFixture.CreateAsync().ConfigureAwait(false);
+            var solved = await new ProcessingRecipeExecutor().ExecuteAsync(astrometry.Request()).ConfigureAwait(false);
+            var solution = MeasuredAstrometryJson.Parse(solved.Products.Single().Payload);
+            var measured = new Mock<ICameraAgentRetainedAstrometryService>(MockBehavior.Strict);
+            measured.Setup(service => service.GetAsync(capture, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new CameraAgentRetainedAstrometry(capture, "Available", "fixture", Solution: solution));
+            var inputReader = new RetainedCausalSatelliteInputReader(provider.GetRequiredService<SqliteCaptureProcessingStore>(),
+                provider.GetRequiredService<SiloArtifactStorage>(), snapshot.Object, measured.Object);
+            using var worker = new CausalSatelliteCoordinator(journal, inputReader,
+                provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(), clock, NullLogger<CausalSatelliteCoordinator>.Instance);
+            var deadline = clock.Now + CausalSatelliteCoordinator.WorkLifetime;
+            await worker.AdmitAsync(input, token).ConfigureAwait(false);
+
+            var absent = outcome == "absent";
+            Assert.AreEqual(absent, await worker.ProcessNextAsync(token).ConfigureAwait(false));
+            var expected = CausalSatelliteReason.MissingSnapshot;
+            CausalSatellitePredictionPinV1? pin = null;
+            if (!absent)
+            {
+                Assert.AreEqual(CausalSatelliteWorkState.Pending,
+                    await journal.ReadWorkStateAsync(capture, input.Extraction.ExtractionIdentitySha256, token).ConfigureAwait(false));
+                Assert.IsEmpty(await journal.ReadAssessmentIdsAsync(capture, null, token).ConfigureAwait(false));
+                clock.Now += TimeSpan.FromMilliseconds(250);
+                var waiting = await journal.ReadNextAsync(clock.Now, token).ConfigureAwait(false);
+                Assert.IsNotNull(waiting);
+                Assert.AreEqual(deadline, waiting.ExpiresUtc);
+                Assert.AreEqual(CausalSatelliteReason.Deadline, waiting.Waiting);
+                pin = waiting.WaitingPin;
+                Assert.IsNotNull(pin?.PredictionSha256);
+                Assert.AreEqual(manifest, pin.SnapshotId);
+                Assert.IsNotNull(pin.Availability);
+                Assert.IsNotNull(pin.Model);
+                if (outcome == "recover")
+                {
+                    snapshotResult = active;
+                    // The fixture enables exact track restore while leaving measured mapping unavailable.
+                    expected = CausalSatelliteReason.MissingMeasuredGeometry;
+                }
+                else
+                {
+                    clock.Now = deadline;
+                    expected = CausalSatelliteReason.Deadline;
+                }
+                Assert.IsTrue(await worker.ProcessNextAsync(token).ConfigureAwait(false));
+            }
+
+            var assessment = await ReadCausalSatelliteAssessmentAsync(journal, capture).ConfigureAwait(false);
+            Assert.AreEqual(expected, assessment.Reason);
+            if (pin is not null) Assert.AreEqual(pin, assessment.Prediction);
+            if (outcome == "recover") Assert.IsGreaterThan(0, assessment.TrackCount);
+            snapshot.Verify(reader => reader.ReadExactAsync(manifest, It.IsAny<CancellationToken>()),
+                Times.Exactly(outcome == "recover" ? 2 : 1));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task<CausalSatelliteExtractionV1> StageCausalSatelliteTrailAsync(ServiceProvider provider, string root,
+        CaptureSatelliteFixture fixture)
+    {
+        var config = Configuration(root, fixture);
+        var (raw, clean) = CreateCausalSatelliteTrail(fixture);
+        var submission = Submission(fixture);
+        var receipt = await CaptureAsync(provider, config, fixture, submission: submission with
+        {
+            Result = submission.Result with { Frame = submission.Result.Frame! with { PixelData = raw } }
+        }).ConfigureAwait(false);
+        await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, CancellationToken.None).ConfigureAwait(false);
+        var lane = await ProcessAsync(provider, config).ConfigureAwait(false);
+        Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, lane.Outcome, lane.Reason);
+        return ExtractTrail(receipt.Manifest.Descriptor, fixture.Raw, raw, clean);
+    }
+
+    internal static (byte[] Raw, byte[] Clean) CreateCausalSatelliteTrail(CaptureSatelliteFixture fixture)
+    {
+        var clean = new byte[fixture.Raw.Payload.Length];
+        var raw = clean.ToArray();
+        for (var y = 305; y < 308; y++)
+            for (var x = 264; x < 304; x++)
+                BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(2 * (y * fixture.Descriptor.Layout.Width + x)), 1800);
+        return (raw, clean);
+    }
+
+    private static async Task<CausalSatelliteAssessmentV1> ReadCausalSatelliteAssessmentAsync(CausalSatelliteJournal journal, Guid capture)
+    {
+        var token = CancellationToken.None;
+        var id = Assert.ContainsSingle(await journal.ReadAssessmentIdsAsync(capture, null, token).ConfigureAwait(false));
+        var assessment = await journal.ReadAssessmentAsync(id, token).ConfigureAwait(false);
+        Assert.IsNotNull(assessment);
+        return assessment;
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux)]
     public Task CausalSatellite_RealCaptureProductsAndMeasuredFitPersistCompared() => VerifyComparedCaptureAsync(CreateRoot());
 
     internal static async Task VerifyComparedCaptureAsync(string root,
@@ -266,7 +448,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
         return bytes;
     }
 
-    private static CausalSatelliteExtractionV1 ExtractTrail(ReconstructionDescriptor descriptor, ProcessingArtifact template,
+    internal static CausalSatelliteExtractionV1 ExtractTrail(ReconstructionDescriptor descriptor, ProcessingArtifact template,
         byte[] current, byte[] clean)
     {
         var capture = CausalSatelliteCaptureV1.FromDescriptor(descriptor);

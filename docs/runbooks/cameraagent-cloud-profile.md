@@ -11,28 +11,31 @@ validates and activates a new revision.
 ## Clear-reference provisioning
 
 Cloud assessment compares each raw linear capture against an explicitly selected
-clear image. The supplied path is
-`references/cloud/clear-reference.manifest.json`, relative to
-`CameraAgent:RawIngressRoot`. The file must contain the actual v2 artifact manifest;
-its `relativeArtifactPath` names the retained payload under the same storage root.
-The loader verifies the manifest, layout and pixel checksum and holds that
-reference against retention. Do not copy an unrelated image into this path or
-call the first frame clear automatically.
+clear image. The shipped profiles use `references/cloud/clear-reference.manifest.json`
+as a placeholder in `options.clearReferenceManifestPath`.
+
+For a retained raw artifact, configure `options.clearReferenceManifestPath` as
+`silo/raw/<artifact-id>.json`, with the raw artifact GUID written as 32 hexadecimal
+digits without hyphens. The loader also accepts a manifest name registered to one
+artifact in the calibration library. It reads the v2 manifest and pixel payload
+from Silo and verifies the layout and checksum. The resolved reference artifact
+is included in processing retention holds.
 
 The sample declares the virtual ASI174 native 12-bit codes in a 16-bit container,
 black level 64 ADU and white level 4095 ADU. The installer already declares the
 same linear regime at full sensor dimensions. These are virtual input settings,
 not a physical calibration certificate.
 
-Capture and independently qualify a clear image with the same rig, readout,
-calibration, geometry, gain, exposure and processing graph as the assessed
-captures. Keep both its original manifest and immutable pixel payload. Provision
-the designated manifest only after that qualification. The raw input and raw
-reference intentionally share one calibration domain; a calibrated derivative
-from a different graph or processing regime is not interchangeable. See the
-[cloud evidence contract](../contracts/cloud-assessment-v1.md) and
-[assessment options](cloud-assessment-options.md) for compatibility and thresholds.
-Day/night setpoint changes can legitimately make a reference incompatible.
+Qualify a clear reference with the same rig, readout, calibration, geometry,
+gain, exposure and recorded processing profile as the assessed captures. CameraAgent
+hashes the pipeline steps and their options from the active capture-profile revision
+for ordinary captures and from the bound graph revision for centered-exposure
+captures. A graph-only edit to `clearReferenceManifestPath` can therefore make a
+retained reference incompatible with new centered-exposure captures bound to that
+revision. For ordinary captures, the option affects the hash when it changes in the
+active capture profile. A day/night setpoint change can also make a reference
+incompatible. See the [cloud evidence contract](../contracts/cloud-assessment-v1.md)
+and [assessment options](cloud-assessment-options.md).
 
 No reference is bundled or downloaded. Missing references produce retained
 `cloud.missing-clear-reference` evidence with null coverage; incompatible

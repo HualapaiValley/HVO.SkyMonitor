@@ -23,6 +23,37 @@ readback stop conditions, and reproducible offline restoration evidence.
 - Verify all required checks on one reviewed candidate and its queue group;
   record the operator's observed settings and resulting SHAs in Kepler's ledger.
 
+## Gate permissions and workflow rollout
+
+The queue job reads repository contents, pull requests and statuses. Every
+workflow job must declare its token permissions or inherit an explicit
+workflow declaration. The contract rejects `checks: write`, `statuses: write`
+and `write-all`. Steps inherit the job token. Kepler uses separate credentials
+to publish the review status.
+
+The merge-group workflow runs the verifier from the trusted `development/v1`
+checkout. Roll out changes to their environment interface in two phases.
+
+1. Land the verifier on `development/v1` with support for both input formats.
+   Test both callers against the same validation rules.
+2. Update the workflow and its exact contract fixture to supply the new inputs.
+   Retire the old inputs after groups using the old caller have drained.
+
+## Resolve an earlier queue entry
+
+For a later PR B's group, the gate looks up earlier PR A by its exact head
+among open PRs targeting this repository's `development/v1`. If a fork shares
+that head, the gate reads the destination queue's entries and matches A's
+synthetic merge SHA to its PR number. The usual C4 approval checks apply to A.
+If A lands during the lookup, the gate stops at its merge commit after
+re-reading the protected tip and verifying its ancestry.
+
+GitHub can omit the association for a `main`-to-`development/v1` back-merge.
+If an earlier entry has no matching association or its queue identity is
+inconclusive, B's group fails closed. Run the back-merge in a single-entry
+group so its queue ref supplies the PR number, then rebuild the following
+group against the landed tip.
+
 ## Publish review approval
 
 Kepler records complete issue evidence and the required independent CLEAN

@@ -109,6 +109,34 @@ public sealed class SiloInfrastructureFixtureTests
         }
     }
 
+    [TestMethod]
+    public void AddSiloTestInfrastructureUsesRegisteredRawIngressCapacityForSiloAdmission()
+    {
+        var root = Directory.CreateTempSubdirectory("hvo-silo-capacity-");
+        try
+        {
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CameraAgent:RawIngressRoot"] = root.FullName
+            }).Build();
+            var services = new ServiceCollection();
+            services.AddLogging();
+            var capacity = new TightCapacityProvider();
+            services.AddSingleton<IStorageCapacityProvider>(capacity);
+            services.AddSiloTestInfrastructure(configuration);
+
+            using var provider = services.BuildServiceProvider();
+            Assert.AreSame(capacity, provider.GetRequiredService<IStorageCapacityProvider>());
+            var budget = provider.GetRequiredService<ISiloDiskBudget>();
+            Assert.IsNull(budget.TryReserve(SiloSpacePurpose.Capture, 4096));
+            Assert.IsNotNull(budget.AdmissionRelease);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     private sealed class TightCapacityProvider : IStorageCapacityProvider
     {
         public StorageCapacity GetCapacity(string storageRoot) => new(100 * SiloDiskBudget.GiB, 5 * SiloDiskBudget.GiB);
