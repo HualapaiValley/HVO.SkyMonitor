@@ -449,7 +449,7 @@ public sealed partial class SiloStockStoreTests
         public TimeSpan CancelledReadDuration => TimeSpan.FromTicks(Interlocked.Read(ref cancelledReadTicks));
 
         public async ValueTask<CausalSatelliteInputs> ReadAsync(CausalSatelliteCaptureV1 capture, CancellationToken cancellationToken,
-            CausalSatellitePredictionPinV1? waitingPin = null)
+            CausalSatellitePredictionPinV1? waitingPin = null, CausalSatelliteInputCache? cache = null)
         {
             if (arrivals.IsExposure(CadenceSlowOrdinal, capture.Exposure.StartUtc))
             {
@@ -464,7 +464,7 @@ public sealed partial class SiloStockStoreTests
                     throw;
                 }
             }
-            return await inner.ReadAsync(capture, cancellationToken, waitingPin).ConfigureAwait(false);
+            return await inner.ReadAsync(capture, cancellationToken, waitingPin, cache).ConfigureAwait(false);
         }
     }
 
