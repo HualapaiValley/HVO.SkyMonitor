@@ -1,9 +1,9 @@
 # CameraAgent environmental source adapters
 
 CameraAgent owns RM-009 adapter acquisition and commits readings to its local
-environmental journal. Acquisition defaults to disabled with an empty
-`Sources` list. Use `CameraAgent:EnvironmentalAcquisition` in the operator
-settings to enable it and configure at least one source.
+environmental journal. Acquisition defaults to disabled. Keep `Sources` empty
+when acquisition is disabled. Use `CameraAgent:EnvironmentalAcquisition` in the
+operator settings to enable it and configure at least one source.
 [Software delivery (#1727)](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1727)
 · [Open qualification (#158)](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/158#issuecomment-6806471048)
 
@@ -22,8 +22,8 @@ qualification. All profiles use the shared source timeout and queue bounds.
 | Local weather station (#1089) | Configured period for bridge samples. `OnDemand` is also supported when configured. | Configurable, 45 s / 120 s by default | Source timeout and any applicable before-capture budget. | Next configured trigger. No adapter-specific retries. |
 | Sky-facing IR (#1090) | Configured period for bridge samples. The bridge owns heater and drying timing. | Configurable, 45 s / 120 s by default | Source timeout and any applicable before-capture budget. | Next configured trigger. No adapter-specific retries. |
 | SQM (#1091) | Configured period and/or `BeforeCapture`. Retains the reported integration of more than 0 s and at most 3,600 s. | Configurable, 45 s / 120 s by default | Source timeout and any applicable before-capture budget. | Next configured trigger. No adapter-specific retries. |
-| HVO (`OnlineWeather`, #1092) | `Periodic` only, configured at 60 s or longer. Minimum request spacing is 60 s per endpoint. | 300 s / 900 s, fixed | Source timeout and the HTTP limits below. | Minimum spacing, extended by the provider backoff below. |
-| NWS (`OnlineWeather`) | `Periodic` only, configured at 300 s or longer. Minimum request spacing is 300 s per station. | 5,400 s / 7,200 s, fixed | Source timeout and the HTTP limits below. | Same provider backoff rule, with the 300 s spacing floor. |
+| HVO (`OnlineWeather`, #1092) | `Periodic` only. Set `periodSeconds` to at least 60. Minimum request spacing is 60 s per endpoint. | Set exactly 300 s / 900 s | Source timeout and the HTTP limits below. | Minimum spacing, extended by the provider backoff below. |
+| NWS (`OnlineWeather`) | `Periodic` only. Set `periodSeconds` to at least 300. Minimum request spacing is 300 s per station. | Set exactly 5,400 s / 7,200 s | Source timeout and the HTTP limits below. | Same provider backoff rule, with the 300 s spacing floor. |
 
 - **Schedules.** Hardware periodic sources use `ScheduleEpochUtc` (Unix epoch by
   default) and advance to the next future period boundary after each poll. A
@@ -61,14 +61,17 @@ qualification. All profiles use the shared source timeout and queue bounds.
 
 ### Provider HTTP deadlines and backoff
 
-The provider fetch uses a 30 s request deadline through body decoding and a
-10 s connect timeout. The source timeout also applies to waiting for the shared
-provider gate and reading its schedule. Cache and backoff state is serialized
-by HVO endpoint or NWS station across reading kinds. On `429`, or `5xx` with
-a retained `Retry-After` header, the next request attempt is
-scheduled from the start of the previous attempt using the greater of the
-minimum spacing and the resolved retry delay. A usable delay is clamped to
-60–21,600 s. A missing or invalid delay uses 1,800 s when this rule applies.
+`SourceTimeoutMilliseconds` (default 5,000 ms) covers the entire provider read,
+including the shared gate, schedule lookup and HTTP fetch through body decoding,
+so a slow provider records `TimedOut` (counting toward the `Required` Unhealthy
+rule) before the 10 s connect or 30 s request deadline can report `Missing` with
+`provider-timeout`.
+
+Cache and backoff state is serialized by HVO endpoint or NWS station across
+reading kinds. On `429`, or `5xx` with a retained `Retry-After` header, the next
+request attempt is scheduled from the start of the previous attempt using the
+greater of the minimum spacing and the resolved retry delay. A usable delay is
+clamped to 60–21,600 s. This rule uses 1,800 s for a missing or invalid delay.
 Other failures keep minimum spacing. The wire schedule is persisted separately
 from each reading's cadence, including before a request starts. A changed
 backoff is saved independently of the request cancellation token. The body and
@@ -90,18 +93,22 @@ of a reading during backoff sees the failure.
 | SQLite busy/locked writes | Before-capture claims get up to 4 attempts. Ordinary attempt recording and atomic held-poll settlement get up to 3 attempts. All use 100 ms between attempts. | Claim retry keeps the same acquisition identity and respects the preparation deadline. Exhaustion before deadline, other write errors and identity conflicts can refuse the capture cycle. |
 | Known capture receipt settlement | Independent 15 s grace window, up to 3 attempts with 50 ms between retryable writes | Retries cover I/O failures and SQLite busy, locked or I/O errors. A known result can settle after the caller timeout or during shutdown. Interrupted or expired receipt leases become unavailable. |
 
-The raw capture manifest records the acquisition identity and
-`cycleEvidence.environmentalBeforeCaptureSources`. When preparation is refused
-or the shared storage deadline expires while the caller waits for storage,
-raw admission commits `cycleEvidence.environmentalUnavailable: true` atomically
-with the capture and its lanes. The marker fences those before-capture sources
-for that capture, including after a late success or restart. Legacy markers
-use the configured before-capture source IDs. Other
-eligible periodic sources can still associate. Pending receipts defer the
-association lane without repeating after-capture reads. If an early caller
-return precedes any durable claim, the association waits through the
-preparation deadline before fencing the missing sources. A failed, missing or
-timed-out capture receipt prevents reuse of that source's older readings.
+In the raw capture manifest, non-centered captures use
+`cycleEvidence.acquisitionAttemptId` and
+`cycleEvidence.environmentalBeforeCaptureSources`. Centered-exposure captures use
+`centeredAcquisition.acquisitionAttemptId` and
+`centeredAcquisition.environmentalBeforeCaptureSources`. When preparation is
+refused or the shared storage deadline expires while the caller waits for
+storage, raw admission commits `cycleEvidence.environmentalUnavailable` or
+`centeredAcquisition.environmentalUnavailable` as `true` atomically with the
+capture and its lanes. The marker fences those before-capture sources for that
+capture, including after a late success or restart. Legacy markers use the
+configured before-capture source IDs. Other eligible periodic sources can still
+associate. Pending receipts defer the association lane without repeating
+after-capture reads. If an early caller return precedes any durable claim, the
+association waits through the preparation deadline before fencing the missing
+sources. A failed, missing or timed-out capture receipt prevents reuse of that
+source's older readings.
 The hosted workers await native claim and receipt writes on dedicated threads.
 The caller deadline bounds the wait on that work. Native SQLite work and
 receipt recovery can outlast it.
@@ -203,8 +210,9 @@ each configured field.
 Each field includes `value` and `unit`. Optional `uncertainty` scales by
 the unit conversion factor. `fault: true` suppresses the field and
 `suspect: true` preserves Suspect quality. Calm or missing wind speed makes
-direction unavailable. Keep `counterReset` true after a rain-gauge reset or
-rollover until the bridge obtains a fresh valid interval. Other station values
+direction unavailable. `counterReset: true` suppresses that station field as
+`device-sensor-fault`. After a rain-gauge reset or rollover, keep the flag true
+until the bridge obtains a fresh valid interval. Other station values
 are instantaneous samples. Rain rate requires the bridge's native interval in
 `EnvironmentalDeviceSample.ObservedFromUtc`. Simulation supplies a configurable
 `intervalSeconds` (default 60). A physical rain-rate sample without the interval
@@ -250,6 +258,7 @@ integrations produce unavailable outcomes. A bright frequency-mode response
 below 9.5 mag/arcsec² with a zero period reports `sqm-frequency-mode`.
 [SQM parser](../../src/HVO.SkyMonitor.CameraAgent.Common/Environmental/SkyQualityMeterSource.cs)
 
+Configure `BeforeCapture` (optional, `required: false`) and/or `Periodic`.
 SQM selection uses validity and freshness, including for an integration ending
 just before exposure start. A sampled `environment.association.interval`
 event reports `sqm-validity-interval-diagnostics-v1` as `policy_version`. For
@@ -272,12 +281,42 @@ Physical timing qualification remains on #158. [#1735 scope and evidence](https:
 ## Online weather
 
 `OnlineWeather` imports current conditions from a pinned NWS station or the
-confirmed HVO station. Give each reading a `stationId`. NWS uses
-`/stations/{station}/observations/latest`, expects explicit WMO unit codes and
-retains NOAA/NWS attribution for its public-domain data. Example options are
-`{ "provider": "Nws", "stationId": "KIGM" }`.
+confirmed HVO station. Set `options.stationId` and all three timing fields on
+each source entry. For HVO, set `periodSeconds` to at least 60,
+`staleAfterSeconds` to exactly 300, and `validForSeconds` to exactly 900. For NWS,
+set `periodSeconds` to at least 300, `staleAfterSeconds` to exactly 5400, and
+`validForSeconds` to exactly 7200. The shared source defaults of 30 s, 45 s, and
+120 s fail startup with `Online weather source configuration is invalid.`
 [Provider timing](#timing-and-freshness)
-· [NWS API documentation](https://www.weather.gov/documentation/services-web-api)
+
+NWS uses `/stations/{station}/observations/latest`, expects explicit WMO unit
+codes and retains NOAA/NWS attribution for its public-domain data.
+[NWS API documentation](https://www.weather.gov/documentation/services-web-api)
+
+This `CameraAgent:EnvironmentalAcquisition` example configures NWS air temperature.
+
+```json
+{
+  "enabled": true,
+  "sources": [
+    {
+      "id": "nws-temperature",
+      "type": "OnlineWeather",
+      "kind": "AirTemperature",
+      "required": false,
+      "triggers": ["Periodic"],
+      "periodSeconds": 300,
+      "staleAfterSeconds": 5400,
+      "validForSeconds": 7200,
+      "options": {
+        "provider": "Nws",
+        "stationId": "KIGM"
+      }
+    }
+  ],
+  "weatherSourcePriority": ["nws-temperature"]
+}
+```
 
 HVO uses `provider: "Hvo"` and retains Hualapai Valley Observatory attribution.
 Set `hvoStationConfirmed: true` only after the operator confirms the absolute
@@ -285,8 +324,38 @@ anonymous HTTPS `hvoEndpoint` identifies the single intended station. The URL
 must omit user info, query and fragment. The WeeWX/Davis profile reads Unix
 seconds in `dateTime`, `outTemp` (°F), `outHumidity` (%), `windSpeed` (mph),
 `windDir` (degrees true) and `barometer` (inHg). Corrected `barometer` maps to
-`SeaLevelPressure` at 3386.37526 Pa per inHg.
+`SeaLevelPressure` at 3386.37526 Pa per inHg. HVO wind gust, rain rate and cloud
+cover are always missing.
 [Provider source and schema](../../src/HVO.SkyMonitor.CameraAgent.Common/Environmental/OnlineWeatherSource.cs)
+
+For HVO air temperature, use these `CameraAgent:EnvironmentalAcquisition`
+settings with the confirmed station ID and endpoint in place of the example
+values.
+
+```json
+{
+  "enabled": true,
+  "sources": [
+    {
+      "id": "hvo-temperature",
+      "type": "OnlineWeather",
+      "kind": "AirTemperature",
+      "required": false,
+      "triggers": ["Periodic"],
+      "periodSeconds": 60,
+      "staleAfterSeconds": 300,
+      "validForSeconds": 900,
+      "options": {
+        "provider": "Hvo",
+        "stationId": "hvo-station",
+        "hvoEndpoint": "https://weather.example/current.json",
+        "hvoStationConfirmed": true
+      }
+    }
+  ],
+  "weatherSourcePriority": ["hvo-temperature"]
+}
+```
 
 Both profiles use key-free HTTPS with a User-Agent and bounded conditional
 requests with ETag or Last-Modified validators. Redirects are disabled.
@@ -299,10 +368,13 @@ Weather Underground requires written rights for normalization, retention and
 redistribution. [Provider decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1092#issuecomment-6298962571)
 · [Weather Underground terms](https://www.wunderground.com/company/legal)
 
-When online weather is configured, `weatherSourcePriority` must list configured
-source IDs explicitly in the desired order. For each kind with an online source,
-the first available source with a fresh Good or Unknown `Measured` or
-`Imported` reading wins. A typical order is local station, HVO, then NWS.
+When online weather is configured, list the configured per-kind `Sources[].id`
+values in `weatherSourcePriority` in fallback order. For `AirTemperature`, a
+typical order is `station-temperature`, `hvo-temperature`, then `nws-temperature`.
+For each kind with an online source, the first listed source with an available,
+fresh Good or Unknown `Measured` or `Imported` reading wins. For those kinds,
+omitting a source ID disables fallback to it without a validation error as long
+as the remaining list is valid and nonempty.
 Completed same-kind capture associations preserve the original selection when
 the order changes. The Environment history retains separate readings with their
 source and sample age.
