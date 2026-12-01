@@ -13,7 +13,75 @@ evidence; supported adoption, physical accuracy, optical visibility, raster
 cost, full-host contention and frame-available-to-publication cadence remain
 outside this record, including #1395.
 
-## Reproduce offline
+## Repository CSV/OMM component qualification
+
+The CI-safe `OrbitalActivePopulationQualificationTests` loads the approved
+eight-object CelesTrak CSV/OMM sample and a deterministic synthetic active-group
+workload. The retained sample spans near-Earth and deep-space periods, multiple
+inclinations and a six-digit ID. The synthetic scale case uses the existing 16,754-record #528 test
+workload with 16,690 distinct IDs, duplicate element sets and out-of-policy
+epochs. Both go through the shipped CelesTrak GP CSV normalizer. The test never
+fetches provider data. The full retained provider run later in this document
+covers the original feed at a different work budget.
+[CSV/OMM sample provenance](../../../tests/fixtures/orbital/csv-omm-v1/README.md)
+
+Run the two Unit cases together after a Release build with SDK 10.0.402.
+
+```bash
+export MSBUILDDISABLENODEREUSE=1 TMPDIR=/tmp/s529
+mkdir -p "$TMPDIR" && chmod 0700 "$TMPDIR"
+DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
+  flock --close /tmp/hvo-heavy-gate.lock dotnet test \
+  tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj \
+  --configuration Release --no-build \
+  --filter 'FullyQualifiedName~OrbitalActivePopulationQualificationTests' \
+  --logger 'console;verbosity=detailed'
+```
+
+Each scenario requests every object in its snapshot for the same Seattle
+640 × 640 configured fisheye exposure beginning at
+`2026-10-20T13:03:42.287674Z`. The window is 5 s, with at most 2,048 SGP4
+evaluations, 256 tracks, 4,096 samples and a 3,000 ms monotonic deadline.
+Maximum sampling step is 1 s and chord tolerance is 0.25 px. The test asserts
+work ceilings, result status and repeat product hashes. Latency, CPU and
+allocations are observations and have no host-speed assertions.
+
+2026-12-01, native Ubuntu 24.04 x64, Intel Core Ultra 9 285H, .NET 10.0.15,
+Release without coverage. Both cases passed in 1.849 s total. Each case ran
+three sequential queries using the same materialized snapshot and time data.
+The measured interval is the complete `PredictExposureAsync` call, including
+validation and result construction. CSV loading, normalization, request
+construction and reporting are outside it. There is no file or network I/O,
+raster handling, or queue backlog in the measured interval. CPU and allocation
+deltas are process-wide, and resident bytes are sampled at call boundaries.
+The propagation, projection and CSV normalization code is identical to base
+`9d18311e560bad5c8195ea6476f4c423679736db`. These measurements establish a
+repository-reproducible baseline for the two workloads.
+
+| Workload | Status | Requested / visited / selected | Propagated / projected objects | SGP4 initialization + point calls | Projector calls | Tracks / samples |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| Retained sample, 1,430 CSV bytes | Complete / None | 8 / 8 / 8 | 8 / 2 | 16 + 648 | 192 | 2 / 22 |
+| Synthetic scale, 2,623,914 CSV bytes | Partial / EvaluationBudget | 16,690 / 203 / 67 | 25 / 9 | 50 + 1,998 | 831 | 9 / 95 |
+
+| Workload / trial | Wall (ms) | CPU (ms) | Allocated bytes | Resident bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Retained / 1 | 29.059 | 29.069 | 2,492,984 | 195,170,304 → 196,198,400 |
+| Retained / 2 | 7.747 | 7.823 | 2,495,848 | 196,214,784 → 196,235,264 |
+| Retained / 3 | 4.610 | 4.611 | 2,491,072 | 196,239,360 → 196,243,456 |
+| Scale / 1 | 38.508 | 38.736 | 10,214,504 | 232,841,216 → 236,421,120 |
+| Scale / 2 | 30.480 | 30.513 | 10,209,928 | 236,421,120 → 238,669,824 |
+| Scale / 3 | 25.550 | 25.554 | 10,210,576 | 238,694,400 → 240,619,520 |
+
+With a controlled monotonic clock, expiry before work returns
+`Unavailable/Deadline` with zero visits, evaluations and projector calls.
+Expiry during the synthetic scale request returns `Partial/Deadline` with
+10 visits, 154 evaluations, 81 projector calls and one retained track.
+Cancellation produces `OperationCanceledException`. The scale results leave
+unvisited objects unevaluated. The cadence gate requires complete
+frame-available-to-publication measurement under contention at declared
+resolution and hardware. [#1395 cadence gate](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
+
+## Reproduce offline with the full retained provider population
 
 `satellite-resources` takes a new output directory, existing camera settings,
 canonical manifest/payload, already-local EOP/leap files, explicit UTC start,

@@ -127,12 +127,25 @@ public sealed class CaptureSatelliteBindingTests
     }
 
     [TestMethod]
-    public async Task ShippedStepRecordsExactCaptureBindingAndPredictsAtExposureMidpoint()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ShippedStepRecordsExactCaptureBindingAndPredictsAtExposureMidpoint(bool qualified)
     {
         const string nodeId = "satellite";
         var fixture = new CaptureSatelliteFixture(rawVariant: "retained-camera-raw");
         var descriptor = fixture.Descriptor;
-        var exposure = new OrbitalUtcInterval(descriptor.Timing.ExposureStartedUtc, descriptor.Timing.ExposureEndedUtc);
+        var reported = new OrbitalUtcInterval(descriptor.Timing.ExposureStartedUtc, descriptor.Timing.ExposureEndedUtc);
+        var exposure = qualified ? new(reported.StartUtc.AddTicks(1_234), reported.EndUtc.AddTicks(1_234)) : reported;
+        if (qualified)
+        {
+            descriptor = descriptor with
+            {
+                Timing = descriptor.Timing with
+                {
+                    Provenance = new("shutter-sensor-v1", new(CaptureSensorTimingBasis.Actual, exposure.StartUtc, exposure.EndUtc))
+                }
+            };
+        }
         var duration = exposure.EndUtc - exposure.StartUtc;
         var midpoint = exposure.StartUtc.AddTicks(duration.Ticks / 2);
         var raw = AsFrameArtifact(descriptor, fixture.Raw.Payload, descriptor.Artifact.CreatedUtc);
@@ -196,8 +209,8 @@ public sealed class CaptureSatelliteBindingTests
             Assert.AreEqual(CaptureContractJson.ComputeDescriptorSha256(descriptor), input.DescriptorIdentitySha256,
                 "The recorded input must retain the exact descriptor identity.");
             Assert.AreEqual(descriptor.Artifact.CreatedUtc, input.CreatedUtc);
-            Assert.AreEqual(exposure.StartUtc, input.ObservationStartedUtc, "The recorded input must carry the exact exposure start.");
-            Assert.AreEqual(exposure.EndUtc, input.ObservationEndedUtc, "The recorded input must carry the exact exposure end.");
+            Assert.AreEqual(reported.StartUtc, input.ObservationStartedUtc, "Raw source binding retains the descriptor observations.");
+            Assert.AreEqual(reported.EndUtc, input.ObservationEndedUtc, "Raw source binding retains the descriptor observations.");
             var selected = Assert.ContainsSingle(context.GetCurrentInputEvidence().Where(entry => entry.Selected));
             Assert.AreEqual(request.InputArtifactId, selected.ArtifactId);
 
@@ -207,6 +220,9 @@ public sealed class CaptureSatelliteBindingTests
             var prediction = CaptureOrbitalPredictionJson.Parse(output.Payload.Span, plan);
             var track = Assert.ContainsSingle(prediction.Tracks);
             Assert.AreEqual(exposure, prediction.Input.Timing.Exposure);
+            Assert.AreEqual(qualified ? OrbitalTimingBasis.Actual : OrbitalTimingBasis.Reported, track.Timing.ExposureBasis);
+            Assert.AreEqual(OrbitalTimingBasis.Reported, track.Timing.ReadoutBasis);
+            Assert.AreEqual(AstrometricClockFacts.NotSupplied, track.Timing.Clock);
             Assert.AreEqual(exposure, track.RequestedInterval);
             Assert.AreEqual(exposure, track.CoveredInterval);
             Assert.IsTrue(track.Samples.Any(sample => sample.Utc == midpoint), "The track must sample the exact exposure midpoint.");
@@ -215,6 +231,62 @@ public sealed class CaptureSatelliteBindingTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [TestMethod]
+    public void RetainedCapturePlanRejectsTimingThatDisagreesWithTheRawDescriptor()
+    {
+        var f = new CaptureOrbitalPredictionFixture();
+        var reported = f.Descriptor.Timing;
+        var descriptor = f.Descriptor with
+        {
+            Timing = reported with
+            {
+                Provenance = new("shutter-sensor-v1",
+                    new(CaptureSensorTimingBasis.Actual, reported.ExposureStartedUtc.AddTicks(1), reported.ExposureEndedUtc),
+                    Clock: new("capture-clock", CaptureClockSynchronization.Unsynchronized))
+            }
+        };
+        var timing = CaptureOrbitalPredictionInput.BindTiming(descriptor, null);
+        Assert.IsNotNull(f.Input(descriptor: descriptor, timing: timing));
+        Assert.ThrowsExactly<ArgumentException>(() => f.Input(timing: f.Track.Timing with { ExposureBasis = OrbitalTimingBasis.Actual }));
+        Assert.ThrowsExactly<ArgumentException>(() => f.Input(descriptor: descriptor, timing: timing with
+        {
+            Exposure = timing.Exposure with { StartUtc = reported.ExposureStartedUtc }
+        }));
+        Assert.ThrowsExactly<ArgumentException>(() => f.Input(descriptor: descriptor, timing: timing with
+        {
+            Clock = new("capture-clock", AstrometricClockSynchronization.Synchronized, .001, null)
+        }));
+    }
+
+    [TestMethod]
+    public void QualifiedShutterBeyondTheReportedReadoutLeavesReadoutUnknown()
+    {
+        var descriptor = new CaptureSatelliteFixture().Descriptor;
+        var reported = descriptor.Timing;
+        var end = reported.ReadoutCompletedUtc.AddTicks(1);
+        var evidence = new CaptureTimingProvenance("shutter-sensor-v1",
+            new(CaptureSensorTimingBasis.Actual, reported.ExposureStartedUtc, end));
+        Assert.IsTrue(evidence.IsValidFor(reported));
+        var bound = CaptureOrbitalPredictionInput.BindTiming(descriptor with { Timing = reported with { Provenance = evidence } }, null);
+        Assert.AreEqual(end, bound.Exposure.EndUtc);
+        Assert.AreEqual(OrbitalTimingBasis.Actual, bound.ExposureBasis);
+        Assert.AreEqual(OrbitalTimingBasis.Unknown, bound.ReadoutBasis);
+        Assert.IsNull(bound.ReadoutCompletedUtc);
+
+        var invalidClock = evidence with { Clock = new("clock", CaptureClockSynchronization.Synchronized, double.NaN) };
+        var invalidTimestamp = evidence with { Exposure = evidence.Exposure! with { EndedUtc = reported.DurableIngressUtc.AddMilliseconds(1) } };
+        Assert.IsFalse(invalidClock.IsValidFor(reported));
+        Assert.IsFalse(invalidTimestamp.IsValidFor(reported));
+        Assert.IsFalse((descriptor with { Timing = reported with { Provenance = invalidTimestamp } }).Validate().IsValid);
+
+        var zeroClock = new CaptureClockEvidence("clock", CaptureClockSynchronization.Synchronized, -0d) with
+        {
+            EstimatedErrorSeconds = -0d
+        };
+        Assert.IsFalse(double.IsNegative(zeroClock.MaximumErrorSeconds!.Value));
+        Assert.IsFalse(double.IsNegative(zeroClock.EstimatedErrorSeconds!.Value));
     }
 
     [TestMethod]

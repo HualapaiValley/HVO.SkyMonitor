@@ -56,9 +56,10 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         var observedShutter = lineageValid && named is not null ? VirtualSkyNamedPass.ReadObservedShutter(scene, descriptor) : null;
         var namedFailure = !lineageValid ? nameof(CaptureSatelliteReason.NamedPassPredictionLineageUnavailable) :
             named is not null && observedShutter is null ? nameof(CaptureSatelliteReason.NamedPassPredictionTimingUnavailable) : null;
-        // Whole-millisecond observations already match the descriptor. Keep their existing evidence format.
+        // Older whole-millisecond observations already match the descriptor. Keep their existing evidence format.
         var virtualShutter = observedShutter is { } shutter &&
-            (shutter.ScenarioStartUtc != descriptor.Timing.ExposureStartedUtc || shutter.ScenarioEndUtc != descriptor.Timing.ExposureEndedUtc)
+            (descriptor.Timing.Provenance?.Exposure is not null || shutter.ScenarioStartUtc != descriptor.Timing.ExposureStartedUtc ||
+                shutter.ScenarioEndUtc != descriptor.Timing.ExposureEndedUtc)
             ? shutter : null;
         CaptureSatelliteInputV1 input;
         ReadOnlyMemory<byte>? result;
@@ -139,14 +140,16 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         ReconstructionDescriptor descriptor, VirtualSkyNamedPass.NamedPassPredictionLineage? named,
         VirtualExposureProvenance? virtualShutter, string? namedFailure, CancellationToken cancellationToken)
     {
+        var timing = CaptureOrbitalPredictionInput.BindTiming(descriptor, virtualShutter);
+        var exposure = timing.Exposure;
         DeploymentLocationSnapshot? location = null;
         if (descriptor.Location is { } provenance)
         {
             if (context.Config.DeploymentLocation is { } configured && configured.ToProvenance() == provenance &&
-                configured.IsEffectiveAt(descriptor.Timing.ExposureStartedUtc)) location = configured;
+                configured.IsEffectiveAt(exposure.StartUtc)) location = configured;
             else
             {
-                try { location = locationStore?.Resolve(provenance, descriptor.Timing.ExposureStartedUtc); }
+                try { location = locationStore?.Resolve(provenance, exposure.StartUtc); }
                 catch (Exception exception) when (exception is InvalidOperationException or InvalidDataException)
                 {
                     // Retain the missing capture-time identity; a current location is never a substitute.
@@ -155,9 +158,6 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         }
         ObserverLocation? observer = location is null ? null :
             new(location.LatitudeDegrees, location.LongitudeDegrees, location.ElevationMeters);
-        var exposure = virtualShutter is { } shutter
-            ? new OrbitalUtcInterval(shutter.ScenarioStartUtc, shutter.ScenarioEndUtc)
-            : new OrbitalUtcInterval(descriptor.Timing.ExposureStartedUtc, descriptor.Timing.ExposureEndedUtc);
         // Both seams are already warmed by startup/refresh. Any cold materialization happens on this durable lane.
         var selectionPolicy = CaptureSatelliteTracksOptions.CreateSelectionPolicy(Options.AllowStaleDiagnostics);
         var pin = named?.Inputs ?? Options.PinnedInputs;
@@ -219,13 +219,6 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
                 CaptureContractJson.ComputeCanonicalJsonSha256(context.Config.Rig.Optics), null, null,
                 OrbitalProjectionCoordinates.ReadoutView, projection,
                 ProjectedSceneImageTransformV1.Identity(descriptor.Layout.Width, descriptor.Layout.Height), HorizonPolicy.GeometricHorizon);
-            // A millisecond readout report in the shutter-close bucket cannot establish its exact ordering.
-            var readoutUtc = descriptor.Timing.ReadoutCompletedUtc >= exposure.EndUtc
-                ? descriptor.Timing.ReadoutCompletedUtc : (DateTimeOffset?)null;
-            var timing = new OrbitalTimingFacts(exposure, OrbitalTimingBasis.Reported, readoutUtc,
-                readoutUtc is null ? OrbitalTimingBasis.Unknown : OrbitalTimingBasis.Reported,
-                virtualShutter is null ? "capture-descriptor-command-status-observations-v1" : "virtual-sky-named-shutter-utc-ticks-v1",
-                AstrometricClockFacts.NotSupplied);
             var model = OrbitalPredictionModel.Create(time.Data!, assumeEllipsoidalHeight: true);
             plan = new(descriptor, observer!.Value, geometry, timing, model, Options.Bounds,
                 new(CaptureOrbitalAssessmentMode.OriginalAvailability, descriptor.Timing.DurableIngressUtc,
