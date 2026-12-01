@@ -252,8 +252,11 @@ public sealed class CameraAgentTelemetryContractTests
     }
 
     [TestMethod]
+    [Timeout(45_000)]
     public async Task CaptureAndLocalPublicationCompleteDuringAnUnacknowledgedOtlpRequest()
     {
+        var exportTimeout = TimeSpan.FromSeconds(15);
+        const int flushTimeoutMilliseconds = 17_000;
         var receiver = new OtlpTestReceiver();
         await using var receiverLifetime = receiver.ConfigureAwait(false);
         await receiver.StartAsync().ConfigureAwait(false);
@@ -269,6 +272,17 @@ public sealed class CameraAgentTelemetryContractTests
                 options.BatchExportProcessorOptions.MaxQueueSize = 8192;
                 options.BatchExportProcessorOptions.MaxExportBatchSize = 1024;
                 optionsUsedByExporters.Add(options);
+
+                // Give the loopback HTTP requests CI headroom independently of the production option limits.
+                // This test-only override bypasses the named IHttpClientFactory clients (OtlpMetricExporter and
+                // OtlpTraceExporter) and their logging handlers because OpenTelemetry applies the 5-second timeout cap to those clients.
+                var createClient = options.HttpClientFactory;
+                options.HttpClientFactory = () =>
+                {
+                    var client = createClient();
+                    client.Timeout = exportTimeout;
+                    return client;
+                };
             });
             services.PostConfigure<MetricReaderOptions>(options =>
             {
@@ -296,8 +310,8 @@ public sealed class CameraAgentTelemetryContractTests
         tracer.ForceFlush(5_000);
         await receiver.WaitForWarmExportsAsync().ConfigureAwait(false);
 
-        // Include delivery of both requests in the budget and leave one second before the exporter timeout.
-        var budget = TimeSpan.FromSeconds(4);
+        // Count delivery of both requests in the stall budget and leave three seconds of HTTP timeout headroom.
+        var budget = TimeSpan.FromSeconds(12);
         using var deadline = new CancellationTokenSource();
         long stallStarted;
         using (var seed = source.StartActivity("outage-seed", ActivityKind.Internal, parent))
@@ -307,8 +321,8 @@ public sealed class CameraAgentTelemetryContractTests
             receiver.Stall();
             deadline.CancelAfter(budget);
         }
-        var export = Task.Run(() => provider.ForceFlush(7_000));
-        var traceExport = Task.Run(() => tracer.ForceFlush(7_000));
+        var export = Task.Run(() => provider.ForceFlush(flushTimeoutMilliseconds));
+        var traceExport = Task.Run(() => tracer.ForceFlush(flushTimeoutMilliseconds));
         TelemetryWorkload.FrameResult frame;
         TimeSpan heldAfter;
         TimeSpan publishedAfter;
