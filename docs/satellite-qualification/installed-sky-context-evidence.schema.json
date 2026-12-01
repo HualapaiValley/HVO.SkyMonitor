@@ -1,0 +1,655 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Standalone CameraAgent installed sky-context qualification evidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runId", "executionMode", "verdict", "virtualization", "window", "phases", "artifacts"],
+  "properties": {
+    "schemaVersion": { "const": "hvo-installed-sky-context-evidence-v1" },
+    "runId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(?![\\s\\S])"
+    },
+    "executionMode": {
+      "enum": ["live-sky-canary", "synthetic-example"]
+    },
+    "verdict": {
+      "enum": ["pass", "fail", "blocked"]
+    },
+    "virtualization": {
+      "enum": ["none", "kvm", "other", "unknown"]
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startedUtc", "endedUtc"],
+      "properties": {
+        "startedUtc": { "$ref": "#/$defs/timestamp" },
+        "endedUtc": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "note": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "disclaimer": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "software": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "baselineCommitSha",
+        "candidateCommitSha",
+        "releaseVersion",
+        "cameraAgentImageSha256",
+        "siloImageSha256",
+        "releaseChecksumsSha256"
+      ],
+      "properties": {
+        "baselineCommitSha": { "$ref": "#/$defs/commitSha" },
+        "candidateCommitSha": { "$ref": "#/$defs/commitSha" },
+        "releaseVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "cameraAgentImageSha256": { "$ref": "#/$defs/sha256" },
+        "siloImageSha256": { "$ref": "#/$defs/sha256" },
+        "releaseChecksumsSha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "phases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["orbitalCatalog", "propagationTiming", "transientCorrelation", "measuredAssociation", "configuredCadence"],
+      "properties": {
+        "orbitalCatalog": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict"],
+          "properties": {
+            "verdict": {
+              "enum": ["pass", "fail", "blocked"]
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "results": { "$ref": "#/$defs/orbitalResults" }
+          }
+        },
+        "propagationTiming": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict"],
+          "properties": {
+            "verdict": {
+              "enum": ["pass", "fail", "blocked"]
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "results": { "$ref": "#/$defs/propagationResults" }
+          }
+        },
+        "transientCorrelation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict"],
+          "properties": {
+            "verdict": {
+              "enum": ["pass", "fail", "blocked"]
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "results": { "$ref": "#/$defs/transientResults" }
+          }
+        },
+        "measuredAssociation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict"],
+          "properties": {
+            "verdict": {
+              "enum": ["pass", "fail", "blocked"]
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "results": { "$ref": "#/$defs/associationResults" }
+          }
+        },
+        "configuredCadence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict"],
+          "properties": {
+            "verdict": {
+              "enum": ["pass", "fail", "blocked"]
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "results": { "$ref": "#/$defs/cadenceResults" }
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "softwareCloseout": { "$ref": "#/$defs/artifact" },
+        "opticalCalibrationReceipt": { "$ref": "#/$defs/artifact" },
+        "gpsPpsReceipt": { "$ref": "#/$defs/artifact" },
+        "siloCanaryReceipt": { "$ref": "#/$defs/artifact" },
+        "workloadPlan": { "$ref": "#/$defs/artifact" },
+        "orbitalCatalog": { "$ref": "#/$defs/artifact" },
+        "propagationTiming": { "$ref": "#/$defs/artifact" },
+        "transientCorrelation": { "$ref": "#/$defs/artifact" },
+        "measuredAssociation": { "$ref": "#/$defs/artifact" },
+        "configuredCadence": { "$ref": "#/$defs/artifact" },
+        "originalRevision": { "$ref": "#/$defs/artifact" },
+        "reopenedOriginalRevision": { "$ref": "#/$defs/artifact" },
+        "retrospectiveRevision": { "$ref": "#/$defs/artifact" },
+        "w1PublishedSvg": { "$ref": "#/$defs/artifact" },
+        "w1ReopenedSvg": { "$ref": "#/$defs/artifact" },
+        "w1ReplayedSvg": { "$ref": "#/$defs/artifact" },
+        "w2PublishedSvg": { "$ref": "#/$defs/artifact" },
+        "w2ReopenedSvg": { "$ref": "#/$defs/artifact" },
+        "w2ReplayedSvg": { "$ref": "#/$defs/artifact" },
+        "additionalFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/artifact" }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["executionMode"],
+        "properties": {
+          "executionMode": { "const": "synthetic-example" }
+        }
+      },
+      "then": {
+        "required": ["disclaimer"],
+        "properties": {
+          "disclaimer": {
+            "const": "Synthetic schema validation fixture only — NOT a live-sky or installed-hardware qualification run."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["verdict"],
+        "properties": {
+          "verdict": { "const": "pass" }
+        }
+      },
+      "then": {
+        "required": ["software"],
+        "properties": {
+          "executionMode": { "const": "live-sky-canary" },
+          "virtualization": { "const": "none" },
+          "artifacts": {
+            "required": [
+              "softwareCloseout",
+              "opticalCalibrationReceipt",
+              "gpsPpsReceipt",
+              "siloCanaryReceipt",
+              "workloadPlan",
+              "orbitalCatalog",
+              "propagationTiming",
+              "transientCorrelation",
+              "measuredAssociation",
+              "configuredCadence",
+              "originalRevision",
+              "reopenedOriginalRevision",
+              "retrospectiveRevision",
+              "w1PublishedSvg",
+              "w1ReopenedSvg",
+              "w1ReplayedSvg",
+              "w2PublishedSvg",
+              "w2ReopenedSvg",
+              "w2ReplayedSvg"
+            ]
+          },
+          "phases": {
+            "properties": {
+              "orbitalCatalog": {
+                "required": ["results"],
+                "properties": {
+                  "verdict": { "const": "pass" },
+                  "results": {
+                    "properties": {
+                      "successfulFetchCount": { "minimum": 2 },
+                      "minimumAttemptGapSeconds": { "minimum": 7200 },
+                      "nonCompliantFetchCount": { "const": 0 },
+                      "providerHaltAndBackoffVerified": { "const": true },
+                      "staleAndExpiredWithheld": { "const": true },
+                      "offlineCacheVerified": { "const": true }
+                    }
+                  }
+                }
+              },
+              "propagationTiming": {
+                "required": ["results"],
+                "properties": {
+                  "verdict": { "const": "pass" },
+                  "results": {
+                    "properties": {
+                      "arrivalToPublicationP95Seconds": { "maximum": 5 },
+                      "withheldTimeCaptureCount": { "minimum": 1 },
+                      "fabricatedTrackOnMissingTimeCount": { "const": 0 },
+                      "drawableOverlayOnMissingTimeCount": { "const": 0 },
+                      "withheldRawReopened": { "const": true },
+                      "recoveryExactCaptureObserved": { "const": true },
+                      "trackReplayByteIdentical": { "const": true }
+                    }
+                  }
+                }
+              },
+              "transientCorrelation": {
+                "required": ["results"],
+                "properties": {
+                  "verdict": { "const": "pass" },
+                  "results": {
+                    "properties": {
+                      "comparedLocalCandidateCount": { "minimum": 1 },
+                      "originalRevisionShaPreserved": { "const": true },
+                      "originalRevisionOverwrittenCount": { "const": 0 },
+                      "originalDecisionHistoryPreserved": { "const": true },
+                      "interruptedRetryIdempotent": { "const": true }
+                    }
+                  }
+                }
+              },
+              "measuredAssociation": {
+                "required": ["results"],
+                "properties": {
+                  "verdict": { "const": "pass" },
+                  "results": {
+                    "properties": {
+                      "measuredMatchCount": { "minimum": 1 },
+                      "cloudMaskedCount": { "minimum": 1 },
+                      "horizonObstructedCount": { "minimum": 1 },
+                      "noMeasuredSourceCount": { "minimum": 1 },
+                      "replaySvgByteIdentical": { "const": true },
+                      "replaySvgMismatchCount": { "const": 0 },
+                      "associationReplayIdentityPreserved": { "const": true }
+                    }
+                  }
+                }
+              },
+              "configuredCadence": {
+                "required": ["results"],
+                "properties": {
+                  "verdict": { "const": "pass" },
+                  "results": {
+                    "properties": {
+                      "droppedCaptureCount": { "const": 0 },
+                      "w1": {
+                        "properties": {
+                          "targetIntervalSeconds": { "const": 5 },
+                          "baseline": { "$ref": "#/$defs/passingCadenceArm" },
+                          "enabled": { "$ref": "#/$defs/passingEnabledCadenceArm" }
+                        }
+                      },
+                      "w2": {
+                        "properties": {
+                          "targetIntervalSeconds": { "const": 5 },
+                          "baseline": { "$ref": "#/$defs/passingCadenceArm" },
+                          "enabled": { "$ref": "#/$defs/passingEnabledCadenceArm" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["verdict"],
+        "properties": {
+          "verdict": {
+            "enum": ["fail", "blocked"]
+          }
+        }
+      },
+      "then": {
+        "required": ["note"]
+      }
+    }
+  ],
+  "$defs": {
+    "commitSha": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9A-Fa-f]{40}$"
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9A-Fa-f]{64}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-5][0-9](\\.[0-9]{1,9})?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])(?![\\s\\S])"
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "positiveInteger": { "type": "integer", "minimum": 1 },
+    "nonnegative": { "type": "number", "minimum": 0 },
+    "positiveNumber": { "type": "number", "exclusiveMinimum": 0 },
+    "percent": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*(?![\\s\\S])"
+        },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "orbitalResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "datasetKey",
+        "attribution",
+        "snapshotManifestSha256",
+        "rawPayloadSha256",
+        "normalizedPayloadSha256",
+        "firstRetrievedUtc",
+        "lastRetrievedUtc",
+        "successfulFetchCount",
+        "minimumAttemptGapSeconds",
+        "nonCompliantFetchCount",
+        "providerHaltAndBackoffVerified",
+        "staleAndExpiredWithheld",
+        "offlineCacheVerified"
+      ],
+      "properties": {
+        "datasetKey": { "const": "celestrak:gp:active" },
+        "attribution": { "const": "US Space Force / Space-Track public GP data via CelesTrak" },
+        "snapshotManifestSha256": { "$ref": "#/$defs/sha256" },
+        "rawPayloadSha256": { "$ref": "#/$defs/sha256" },
+        "normalizedPayloadSha256": { "$ref": "#/$defs/sha256" },
+        "firstRetrievedUtc": { "$ref": "#/$defs/timestamp" },
+        "lastRetrievedUtc": { "$ref": "#/$defs/timestamp" },
+        "successfulFetchCount": { "$ref": "#/$defs/count" },
+        "minimumAttemptGapSeconds": { "$ref": "#/$defs/nonnegative" },
+        "nonCompliantFetchCount": { "$ref": "#/$defs/count" },
+        "providerHaltAndBackoffVerified": { "type": "boolean" },
+        "staleAndExpiredWithheld": { "type": "boolean" },
+        "offlineCacheVerified": { "type": "boolean" }
+      }
+    },
+    "propagationResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arrivalToPublicationP95Seconds",
+        "withheldTimeReason",
+        "withheldTimeCaptureCount",
+        "fabricatedTrackOnMissingTimeCount",
+        "drawableOverlayOnMissingTimeCount",
+        "withheldRawReopened",
+        "recoveryExactCaptureObserved",
+        "trackReplayByteIdentical"
+      ],
+      "properties": {
+        "arrivalToPublicationP95Seconds": { "$ref": "#/$defs/nonnegative" },
+        "withheldTimeReason": { "type": "string", "pattern": "^TimeInputsUnavailable:[A-Za-z][A-Za-z0-9]*(?![\\s\\S])" },
+        "withheldTimeCaptureCount": { "$ref": "#/$defs/count" },
+        "fabricatedTrackOnMissingTimeCount": { "$ref": "#/$defs/count" },
+        "drawableOverlayOnMissingTimeCount": { "$ref": "#/$defs/count" },
+        "withheldRawReopened": { "type": "boolean" },
+        "recoveryExactCaptureObserved": { "type": "boolean" },
+        "trackReplayByteIdentical": { "type": "boolean" }
+      }
+    },
+    "transientResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "comparedLocalCandidateCount",
+        "originalRevisionSha256",
+        "reopenedOriginalRevisionSha256",
+        "retrospectiveRevisionSha256",
+        "retriedRevisionSha256",
+        "originalRevisionShaPreserved",
+        "originalRevisionOverwrittenCount",
+        "originalDecisionHistoryPreserved",
+        "interruptedRetryIdempotent"
+      ],
+      "properties": {
+        "comparedLocalCandidateCount": { "$ref": "#/$defs/count" },
+        "originalRevisionSha256": { "$ref": "#/$defs/sha256" },
+        "reopenedOriginalRevisionSha256": { "$ref": "#/$defs/sha256" },
+        "retrospectiveRevisionSha256": { "$ref": "#/$defs/sha256" },
+        "retriedRevisionSha256": { "$ref": "#/$defs/sha256" },
+        "originalRevisionShaPreserved": { "type": "boolean" },
+        "originalRevisionOverwrittenCount": { "$ref": "#/$defs/count" },
+        "originalDecisionHistoryPreserved": { "type": "boolean" },
+        "interruptedRetryIdempotent": { "type": "boolean" }
+      }
+    },
+    "associationResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "measuredMatchCount",
+        "cloudMaskedCount",
+        "horizonObstructedCount",
+        "noMeasuredSourceCount",
+        "centroidRmsPixels",
+        "maxCentroidRmsPixels",
+        "medianMeasuredSnr",
+        "minMedianMeasuredSnr",
+        "replaySvgByteIdentical",
+        "replaySvgMismatchCount",
+        "associationReplayIdentityPreserved"
+      ],
+      "properties": {
+        "measuredMatchCount": { "$ref": "#/$defs/count" },
+        "cloudMaskedCount": { "$ref": "#/$defs/count" },
+        "horizonObstructedCount": { "$ref": "#/$defs/count" },
+        "noMeasuredSourceCount": { "$ref": "#/$defs/count" },
+        "centroidRmsPixels": { "$ref": "#/$defs/nonnegative" },
+        "maxCentroidRmsPixels": { "$ref": "#/$defs/positiveNumber" },
+        "medianMeasuredSnr": { "$ref": "#/$defs/nonnegative" },
+        "minMedianMeasuredSnr": { "$ref": "#/$defs/positiveNumber" },
+        "replaySvgByteIdentical": { "type": "boolean" },
+        "replaySvgMismatchCount": { "$ref": "#/$defs/count" },
+        "associationReplayIdentityPreserved": { "type": "boolean" }
+      }
+    },
+    "cadenceResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["droppedCaptureCount", "w1", "w2"],
+      "properties": {
+        "droppedCaptureCount": { "$ref": "#/$defs/count" },
+        "w1": { "$ref": "#/$defs/cadenceWorkload" },
+        "w2": { "$ref": "#/$defs/cadenceWorkload" }
+      }
+    },
+    "cadenceWorkload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hardwareProfile",
+        "architecture",
+        "targetIntervalSeconds",
+        "baselineConfigurationSha256",
+        "enabledConfigurationSha256",
+        "budgets",
+        "baseline",
+        "enabled"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "architecture": {
+          "enum": ["amd64", "arm64"]
+        },
+        "targetIntervalSeconds": { "$ref": "#/$defs/positiveNumber" },
+        "baselineConfigurationSha256": { "$ref": "#/$defs/sha256" },
+        "enabledConfigurationSha256": { "$ref": "#/$defs/sha256" },
+        "budgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "minimumMeasuredCaptures",
+            "minimumWindowSeconds",
+            "maxDrainSeconds",
+            "maxSpoolBytes",
+            "maxRssGrowthBytes",
+            "maxHostCpuPercent",
+            "minAvailableRamBytes",
+            "minFreeDiskBytes",
+            "maxClosureToBaseSeconds",
+            "maxClosureToDrawableSeconds"
+          ],
+          "properties": {
+            "minimumMeasuredCaptures": { "type": "integer", "minimum": 30 },
+            "minimumWindowSeconds": { "$ref": "#/$defs/positiveNumber" },
+            "maxDrainSeconds": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 60
+            },
+            "maxSpoolBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483648
+            },
+            "maxRssGrowthBytes": { "$ref": "#/$defs/positiveInteger" },
+            "maxHostCpuPercent": { "$ref": "#/$defs/percent" },
+            "minAvailableRamBytes": { "$ref": "#/$defs/positiveInteger" },
+            "minFreeDiskBytes": { "$ref": "#/$defs/positiveInteger" },
+            "maxClosureToBaseSeconds": { "$ref": "#/$defs/positiveNumber" },
+            "maxClosureToDrawableSeconds": { "$ref": "#/$defs/positiveNumber" }
+          }
+        },
+        "baseline": { "$ref": "#/$defs/cadenceArm" },
+        "enabled": { "$ref": "#/$defs/cadenceArm" }
+      }
+    },
+    "cadenceArm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "observedSeconds",
+        "scheduledCaptureCount",
+        "completedCaptureCount",
+        "exactRawReopenCount",
+        "scoredCaptureCount",
+        "arrivalToPublicationP50Seconds",
+        "arrivalToPublicationP95Seconds",
+        "arrivalToPublicationMaxSeconds",
+        "deadlineMissCount",
+        "cadenceViolationCount",
+        "silentDegradationCount",
+        "scoredCenteredWindowCount",
+        "nPlus2EarlyClosureCount",
+        "drawableLayerCount",
+        "centeredBudgetMissCount",
+        "maxClosureToBaseSeconds",
+        "maxClosureToDrawableSeconds",
+        "drainSeconds",
+        "peakSpoolBytes",
+        "initialRssBytes",
+        "peakRssBytes",
+        "peakHostCpuPercent",
+        "minAvailableRamBytes",
+        "minFreeDiskBytes",
+        "pendingWorkAtDrain"
+      ],
+      "properties": {
+        "observedSeconds": { "$ref": "#/$defs/nonnegative" },
+        "scheduledCaptureCount": { "$ref": "#/$defs/count" },
+        "completedCaptureCount": { "$ref": "#/$defs/count" },
+        "exactRawReopenCount": { "$ref": "#/$defs/count" },
+        "scoredCaptureCount": { "$ref": "#/$defs/count" },
+        "arrivalToPublicationP50Seconds": { "$ref": "#/$defs/nonnegative" },
+        "arrivalToPublicationP95Seconds": { "$ref": "#/$defs/nonnegative" },
+        "arrivalToPublicationMaxSeconds": { "$ref": "#/$defs/nonnegative" },
+        "deadlineMissCount": { "$ref": "#/$defs/count" },
+        "cadenceViolationCount": { "$ref": "#/$defs/count" },
+        "silentDegradationCount": { "$ref": "#/$defs/count" },
+        "scoredCenteredWindowCount": { "$ref": "#/$defs/count" },
+        "nPlus2EarlyClosureCount": { "$ref": "#/$defs/count" },
+        "drawableLayerCount": { "$ref": "#/$defs/count" },
+        "centeredBudgetMissCount": { "$ref": "#/$defs/count" },
+        "maxClosureToBaseSeconds": { "$ref": "#/$defs/nonnegative" },
+        "maxClosureToDrawableSeconds": { "$ref": "#/$defs/nonnegative" },
+        "drainSeconds": { "$ref": "#/$defs/nonnegative" },
+        "peakSpoolBytes": { "$ref": "#/$defs/count" },
+        "initialRssBytes": { "$ref": "#/$defs/positiveInteger" },
+        "peakRssBytes": { "$ref": "#/$defs/positiveInteger" },
+        "peakHostCpuPercent": { "$ref": "#/$defs/percent" },
+        "minAvailableRamBytes": { "$ref": "#/$defs/count" },
+        "minFreeDiskBytes": { "$ref": "#/$defs/count" },
+        "pendingWorkAtDrain": { "$ref": "#/$defs/count" }
+      }
+    },
+    "passingEnabledCadenceArm": {
+      "$ref": "#/$defs/passingCadenceArm",
+      "properties": {
+        "drawableLayerCount": { "minimum": 1 }
+      }
+    },
+    "passingCadenceArm": {
+      "properties": {
+        "scoredCaptureCount": { "minimum": 30 },
+        "arrivalToPublicationP95Seconds": { "maximum": 5 },
+        "arrivalToPublicationMaxSeconds": { "exclusiveMaximum": 5 },
+        "deadlineMissCount": { "const": 0 },
+        "cadenceViolationCount": { "const": 0 },
+        "silentDegradationCount": { "const": 0 },
+        "scoredCenteredWindowCount": { "minimum": 1 },
+        "nPlus2EarlyClosureCount": { "const": 0 },
+        "centeredBudgetMissCount": { "const": 0 },
+        "pendingWorkAtDrain": { "const": 0 }
+      }
+    }
+  }
+}
