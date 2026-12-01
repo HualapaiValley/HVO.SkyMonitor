@@ -1,13 +1,16 @@
 # Physical astrometry qualification campaign for #1107
 
-**Status: Unactivated hardware-qualification preparation (`#1107` remains open and unclaimed for physical hardware execution until operator equipment, capture-window, and reference-method authorization).**
+**Status — #1107 remains open and unclaimed for physical execution. Starting the
+CameraAgent campaign requires operator authorization and two software prerequisites
+under #1107 / #1166. The shipped build still needs supported non-opaque physical
+readout and a registered physical optical-alignment qualification authority.**
 
 The operator must select the actual equipment, confirm stable capture conditions,
 approve the independent reference method, and authorize access and scheduling
 before capture or rig operations. Until then, work is limited to software
 planning and offline validation. The live issue, including its 2026-10-06
-ownership clarification, places physical acceptance under #1166. The software
-prerequisite is #523, which consumes #526. The delivered #1104–#1106 virtual
+ownership clarification, places physical acceptance under #1166. The campaign
+builds on #523, which consumes #526. The delivered #1104–#1106 virtual
 evidence provides the method and handoff. Physical qualification is downstream
 of virtual closure. [#1107](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1107)
 · [Virtual qualification plan](virtual-astrometry-qualification.md)
@@ -113,11 +116,28 @@ result.
    tested SNR cut. Show recall, false association and saturated-star rejection
    against the independent eligible population. Record settings and measure
    the selected detector on physical data, including adverse or low-support
-   controls. A layout declared `OpaqueContainerV1` has unknown sample code
-   mapping and the current ordinary ZWO RAW16 path declares it. Keep it
-   unsupported for the delivered linear astrometry branch without qualified,
-   supported readout evidence. [StellarSourceMeasurer](../../src/HVO.SkyMonitor.Imaging/StellarSourceMeasurer.cs)
-   · [ZwoAsiCameraModule](../../src/HVO.SkyMonitor.CameraAgent.Modules.Zwo/ZwoAsiCameraModule.cs)
+   controls. [StellarSourceMeasurer](../../src/HVO.SkyMonitor.Imaging/StellarSourceMeasurer.cs)
+
+   `ZwoAsiCameraModule.ValidateConfiguredProfile` currently admits only
+   `OpaqueContainerV1` for physical RAW16. `TryValidateFrame` rejects that
+   layout with `InvalidLayout`. The measured-associations recipe returns that
+   failure, and the measured-astrometry recipe reports `astrometry.raw-required`
+   for the rejected raw. The UI's `OpticalAlignmentWorkflow` requires verified
+   retained associations and readout geometry from the active rig. The opaque
+   profile is therefore unsupported for retained measured solutions and UI fits.
+   [ZwoAsiCameraModule.ValidateConfiguredProfile](../../src/HVO.SkyMonitor.CameraAgent.Modules.Zwo/ZwoAsiCameraModule.cs#L448-L453)
+   · [ProcessingRecipeSupport.TryValidateFrame](../../src/HVO.SkyMonitor.Processing/BuiltInProcessingRecipes.cs#L382-L405)
+   · [MeasuredStellarAssociationRecipe](../../src/HVO.SkyMonitor.Processing/MeasuredStellarAssociationRecipe.cs#L57-L63)
+   · [MeasuredAstrometryRecipe](../../src/HVO.SkyMonitor.Processing/MeasuredAstrometryRecipe.cs#L111-L115)
+   · [OpticalAlignmentWorkflow](../../src/HVO.SkyMonitor.CameraAgent.Common/OpticalCalibration/OpticalAlignmentWorkflow.cs#L77-L85)
+
+   Qualify the selected camera and readout's ADC-to-container mapping with
+   controlled RAW8/RAW16 measurements under separately authorized bench
+   conditions. Update `ValidateConfiguredProfile` to admit the qualified
+   non-opaque readout with its verified code transform, level code space and
+   black/white levels. Verify that the emitted layout and untouched raw bytes
+   agree with that qualification before the full campaign window.
+   [ZWO RAW16 mapping evidence](../runbooks/zwo-asi-sdk.md#configuration)
 
 ## Reduce against an independent reference
 
@@ -247,11 +267,12 @@ quality score cannot substitute for reference coverage or point uncertainty.
 
 ## Use the delivered evidence and application paths
 
-The following operations belong to a future authorized window. The normal
-retained path is optional and after durable raw admission. Consult the delivered
-runbooks for the explicit v2 graph with `MeasuredAstrometry` and its durable
-scene and measured-association dependencies. The independent-prediction variant
-uses `AstrometryPrediction`. Keep storage and raw admission independent of
+The following operations require both software prerequisites and an
+operator-authorized campaign window. The normal retained path is optional and
+after durable raw admission. Consult the delivered runbooks for the explicit
+v2 graph with `MeasuredAstrometry` and its durable scene and measured-association
+dependencies. The independent-prediction variant uses `AstrometryPrediction`.
+Keep storage and raw admission independent of
 the optional analysis, keep `required: false` and durable-local publication,
 and record the exact graph revision. The owner command
 `hvo-sky astrometry configure --reference-magnitude MAG` creates, validates
@@ -321,13 +342,17 @@ closed. [Measured recipe](../runbooks/measured-astrometry.md)
    authorized. Record failures or state conflicts before any retry.
 3. **Accept as rig draft** is available for a physical fit only when
    `IOpticalAlignmentQualification.IsQualifiedAsync` authorizes the exact
-   active rig revision and exact fit identity. The shipped host registers
-   `VirtualOpticalCalibrationReviewService` with no implementation of the
-   physical authority. It therefore reports `physical-rig` and disables
-   acceptance. Save this blocked outcome if observed. A completed manifest
-   is evidence, with no application authority of its own. Keep activation
-   and rollback receipts pending until separately authorized exact-fit
-   qualification is available. Preserve the gate when adopting the workflow.
+   active rig revision and exact fit identity. The interface has no
+   implementation in `src/`, and the shipped host registers
+   `VirtualOpticalCalibrationReviewService` without one. For an otherwise
+   reviewable physical rig, the service reports `physical-rig` and disables
+   acceptance. Retain the blocked outcome if observed. AC4 and the `accepted`
+   disposition require a physical implementation, its CameraAgent registration
+   and an authority model that binds qualification to the exact rig revision
+   and fit identity. Treat the completed manifest as evidence. Keep activation
+   and rollback receipts pending until the application authority qualifies the fit.
+   [Review authority](../../src/HVO.SkyMonitor.CameraAgent.Common/OpticalCalibration/VirtualOpticalCalibrationReviewService.cs#L36-L74)
+   · [Host registration](../../src/HVO.SkyMonitor.CameraAgent/Program.cs#L395-L397)
 4. With that authority and window, save an eligible proposal as an immutable
    named-rig draft. Retain the review/decision, exact input and fit identities,
    candidate rig and optics IDs and available source evidence. Re-read the
@@ -372,9 +397,6 @@ Proposal fitting and decisions run through the UI service. The named-rig
 store commits the initialized revision through `CommitInitializedAsync`.
 [CameraRigPage](../../src/HVO.SkyMonitor.CameraAgent/Components/Pages/CameraRigPage.razor)
 · [OpticalAlignmentPanel](../../src/HVO.SkyMonitor.CameraAgent/Components/Pages/OpticalAlignmentPanel.razor)
-· [OpticalAlignmentWorkflow](../../src/HVO.SkyMonitor.CameraAgent.Common/OpticalCalibration/OpticalAlignmentWorkflow.cs)
-· [Review authority](../../src/HVO.SkyMonitor.CameraAgent.Common/OpticalCalibration/VirtualOpticalCalibrationReviewService.cs)
-· [Host registration](../../src/HVO.SkyMonitor.CameraAgent/Program.cs)
 · [Named-rig endpoints](../../src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentNamedRigEndpoints.cs)
 · [SqliteNamedRigProfileStore](../../src/HVO.SkyMonitor.CameraAgent.Common/Scheduling/SqliteNamedRigProfileStore.cs)
 · [System operations endpoints](../../src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentSystemOperationsEndpoints.cs)
@@ -412,7 +434,7 @@ Keep campaign budgets and observed results separate from those contract limits.
 | `unactivated_template` | Synthetic planning inputs alone. Authorization, declaration, actual provenance and execution evidence are empty. |
 | `accepted` | All declared gates pass against physical data and independent reference, including the sealed floor and one-term decision, session stability, complete compatible provenance, measured capacity and verified real-rig rejection, activation and rollback. Support covers the pinned envelope only. |
 | `provisional` | At least one gate is blocked by missing or inconclusive evidence, with no established failure of a declared gate. Name each unresolved check and the exact work needed. This disposition confers no authority to accept or activate installed optics. |
-| `unsupported` | A documented compatibility boundary or measured failure defeats a declared gate. Include the failed gate, reason and report, for example a higher-term requirement, unsupported readout/depth/exposure, unacceptable reference/coverage/stability, or exceeded resource limit. |
+| `unsupported` | A documented compatibility boundary or measured failure defeats a declared gate. Include the failed gate, reason and report. Examples include a higher-term requirement, unsupported readout/depth/exposure, unacceptable reference/coverage/stability, an exceeded resource limit, or an established AC4 failure such as automatic write-back, loss of prior optics after rejection, or failed activation or rollback. |
 
 The issue's acceptance criteria are indexed in the manifest as follows.
 
@@ -425,7 +447,10 @@ The issue's acceptance criteria are indexed in the manifest as follows.
 | 5. Exact provenance, reproduction, limits and disposition | `provenance`, `resourceLimits`, `evidence.resources`, provenance/resource gates and `evidence.decisionReport` |
 
 Validate with a Draft 2020-12 validator with date-time and UUID format checking
-enabled. Artifact references use pack IDs, SHA-256 and byte lengths. Verify the
+enabled. Use the registered physical module identifier `ZwoAsi` for non-template
+manifests. An `accepted` readout needs an explicit level code space, with
+`StoredContainer` for left-shifted and full-range-scaled values. Artifact
+references use pack IDs, SHA-256 and byte lengths. Verify the
 actual bytes, identity joins, authorization and seal ordering, capture ID and
 partition disjointness, sector support, ordered bounds, measured values against
 floors and limits, and transition readbacks independently of schema validity.
@@ -435,6 +460,21 @@ Descriptive gate reports, including failure and recovery evidence, are pinned
 by hash. A valid template or structurally valid outcome cannot establish that
 the referenced physical evidence exists.
 
-The remaining #1107 milestone starts at operator authorization and requires
-measured capture, independent scoring, real-rig application evidence, and the
-issue's Deep/Tier M local, review and `development/v1` integration gates.
+## Activate the physical campaign
+
+The full CameraAgent campaign window requires operator authorization and
+delivery of both software prerequisites under #1107 / #1166.
+
+1. Run the offline/reference campaign with available authorized physical
+   evidence. Record `provisional` while the application gate is blocked by
+   missing or inconclusive evidence and no declared gate has failed.
+2. Deliver the supported non-opaque physical readout and register the physical
+   `IOpticalAlignmentQualification` implementation in CameraAgent before
+   reserving the campaign window. The authority must qualify the exact active
+   rig revision and fit identity before the operator can accept the fit as a draft.
+3. In the authorized window, collect the required measured captures, complete the
+   independent scoring and exercise CameraAgent's review, rejection, activation
+   and rollback path for AC4. Retain the receipts and selection readbacks.
+4. Publish `accepted` for the pinned profile after all declared gates pass,
+   including AC4, and the issue's Deep/Tier M local, review and
+   `development/v1` integration gates are satisfied.

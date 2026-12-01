@@ -59,7 +59,7 @@
           "evidence": { "type": "object" },
           "profile": {
             "properties": {
-              "moduleType": { "not": { "pattern": "^([Vv][Ii][Rr][Tt][Uu][Aa][Ll][Ss][Kk][Yy]|synthetic-template)$" } }
+              "moduleType": { "const": "ZwoAsi" }
             }
           },
           "provenance": {
@@ -87,13 +87,16 @@
               "readout": {
                 "properties": {
                   "storedCodeTransform": { "enum": ["IdentityV1", "RightAlignedV1", "LeftShiftedV1", "FullRangeScaledV1"] },
+                  "levelCodeSpace": { "type": "string" },
                   "containerDepthBits": { "const": 16 },
                   "pixelFormat": { "enum": ["Mono16", "BayerRggb16"] },
                   "packing": { "const": "ByteAligned" },
                   "byteOrder": { "const": "LittleEndian" },
                   "width": { "minimum": 16, "maximum": 65536 },
                   "height": { "minimum": 16, "maximum": 65536 }
-                }
+                },
+                "if": { "properties": { "storedCodeTransform": { "enum": ["LeftShiftedV1", "FullRangeScaledV1"] } } },
+                "then": { "properties": { "levelCodeSpace": { "const": "StoredContainer" } } }
               },
               "exposureSeconds": { "properties": { "maximum": { "maximum": 1 } } }
             }
@@ -162,7 +165,15 @@
                 "patternProperties": { "^.+$": { "properties": { "status": { "enum": ["passed", "blocked"] } } } },
                 "not": { "patternProperties": { "^.+$": { "$ref": "#/$defs/passedGate" } } }
               },
-              "distortion": { "properties": { "decision": { "not": { "const": "higher_terms_required" } } } }
+              "distortion": { "properties": { "decision": { "not": { "const": "higher_terms_required" } } } },
+              "operator": {
+                "properties": {
+                  "noAutomaticWriteBack": { "properties": { "verified": { "const": true } } },
+                  "rejection": { "properties": { "priorRetained": { "const": true } } },
+                  "activation": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/verifiedTransition" }] },
+                  "rollback": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/verifiedTransition" }] }
+                }
+              }
             }
           }
         }
