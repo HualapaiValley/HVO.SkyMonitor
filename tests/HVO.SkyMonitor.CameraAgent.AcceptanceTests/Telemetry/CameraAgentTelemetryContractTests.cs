@@ -290,23 +290,39 @@ public sealed class CameraAgentTelemetryContractTests
         var tracer = host.Services.GetRequiredService<TracerProvider>();
         using var source = new ActivitySource("HVO.SkyMonitor.CameraAgent.RawIngress");
         var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        using (var warmup = source.StartActivity("outage-warmup", ActivityKind.Internal, parent))
+            Assert.IsTrue(warmup?.Recorded);
+        provider.ForceFlush(5_000);
+        tracer.ForceFlush(5_000);
+        await receiver.WaitForWarmExportsAsync().ConfigureAwait(false);
+
+        // Include delivery of both requests in the budget and leave one second before the exporter timeout.
+        var budget = TimeSpan.FromSeconds(4);
+        using var deadline = new CancellationTokenSource();
+        long stallStarted;
         using (var seed = source.StartActivity("outage-seed", ActivityKind.Internal, parent))
+        {
             Assert.IsTrue(seed?.Recorded);
-        var priorAcknowledged = receiver.Acknowledged;
-        receiver.Stall();
+            stallStarted = Stopwatch.GetTimestamp();
+            receiver.Stall();
+            deadline.CancelAfter(budget);
+        }
         var export = Task.Run(() => provider.ForceFlush(7_000));
         var traceExport = Task.Run(() => tracer.ForceFlush(7_000));
+        TelemetryWorkload.FrameResult frame;
+        TimeSpan heldAfter;
+        TimeSpan publishedAfter;
         try
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            await receiver.WaitForStalledExportsAsync(deadline.Token).ConfigureAwait(false);
+            var held = await receiver.WaitForStalledExportsAsync(deadline.Token).ConfigureAwait(false);
+            heldAfter = Stopwatch.GetElapsedTime(stallStarted);
             using var sampledCapture = source.StartActivity("outage-capture", ActivityKind.Internal, parent);
-            var frame = await host.CaptureAndPublishAsync(1, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
-            await host.VerifyPublishedPreviewAsync(frame.Sequence, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
-            Assert.IsFalse(export.IsCompleted, "Local work must finish before the collector releases the metrics request.");
-            // The batch trace processor can finish ForceFlush as soon as it dequeues the spans.
-            Assert.IsGreaterThan(0, receiver.PendingTraces, "The collector must still be holding the trace HTTP request.");
-            Assert.AreEqual(priorAcknowledged, receiver.Acknowledged);
+            frame = await host.CaptureAndPublishAsync(1, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+            publishedAfter = Stopwatch.GetElapsedTime(stallStarted);
+            Assert.IsLessThan(budget, publishedAfter, "The durable lane must acknowledge local publication within the stall budget.");
+            // A batch trace flush can finish when it dequeues spans. Check the two HTTP requests themselves.
+            Assert.IsTrue(held.All(token => !token.IsCancellationRequested), "Both held OTLP requests must still be connected.");
+            Assert.IsFalse(export.IsCompleted, "The metrics flush must still be waiting for the collector.");
         }
         finally
         {
@@ -319,6 +335,8 @@ public sealed class CameraAgentTelemetryContractTests
         provider.ForceFlush(5_000);
         tracer.ForceFlush(5_000);
         await receiver.WaitForRecoveredExportsAsync().ConfigureAwait(false);
-        Assert.IsGreaterThanOrEqualTo(2, receiver.Unavailable);
+        await host.VerifyPublishedPreviewAsync(frame.Sequence, default).ConfigureAwait(false);
+        TestContext.WriteLine(FormattableString.Invariant(
+            $"OTLP stall to durable publication: {publishedAfter.TotalMilliseconds:F1} ms (both requests held at {heldAfter.TotalMilliseconds:F1} ms, budget {budget.TotalMilliseconds:F0} ms)."));
     }
 }

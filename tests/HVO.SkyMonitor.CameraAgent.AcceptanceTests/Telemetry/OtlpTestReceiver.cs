@@ -9,16 +9,11 @@ namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests.Telemetry;
 /// <summary>Receives real protobuf requests on an OS-assigned loopback port.</summary>
 internal sealed class OtlpTestReceiver : IAsyncDisposable
 {
-    private readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource traceEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource metricsRecovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource tracesRecovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ExportSignal metrics = new();
+    private readonly ExportSignal traces = new();
     private readonly WebApplication server;
 
-    private int acknowledged;
-    private int pendingTraces;
-    private int unavailable;
     private volatile bool stall;
 
     internal OtlpTestReceiver()
@@ -32,14 +27,16 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
 
     internal string Endpoint => server.Urls.Single();
 
-    internal int Acknowledged => Volatile.Read(ref acknowledged);
-    internal int PendingTraces => Volatile.Read(ref pendingTraces);
-    internal int Unavailable => Volatile.Read(ref unavailable);
     internal Task StartAsync() => server.StartAsync();
     internal Task StopAsync() => server.StopAsync();
     internal void Stall() => stall = true;
-    internal Task WaitForStalledExportsAsync(CancellationToken token) => Task.WhenAll(entered.Task, traceEntered.Task).WaitAsync(token);
-    internal Task WaitForRecoveredExportsAsync() => Task.WhenAll(metricsRecovered.Task, tracesRecovered.Task).WaitAsync(TimeSpan.FromSeconds(5));
+    internal Task WaitForWarmExportsAsync()
+        => Task.WhenAll(metrics.Warmed.Task, traces.Warmed.Task).WaitAsync(TimeSpan.FromSeconds(5));
+    internal Task<CancellationToken[]> WaitForStalledExportsAsync(CancellationToken token)
+        => Task.WhenAll(metrics.Held.Task, traces.Held.Task).WaitAsync(token);
+    internal Task WaitForRecoveredExportsAsync()
+        => Task.WhenAll(metrics.Rejected.Task, traces.Rejected.Task, metrics.Recovered.Task, traces.Recovered.Task)
+            .WaitAsync(TimeSpan.FromSeconds(5));
     internal void Recover() => release.TrySetResult();
 
     private async Task ReceiveAsync(HttpContext context, string signal)
@@ -50,40 +47,39 @@ internal sealed class OtlpTestReceiver : IAsyncDisposable
             return;
         }
         await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted).ConfigureAwait(false);
+        var export = signal switch { "metrics" => metrics, "traces" => traces, _ => null };
         if (stall && !release.Task.IsCompleted)
         {
-            if (signal == "metrics") entered.TrySetResult();
-            if (signal == "traces")
-            {
-                Interlocked.Increment(ref pendingTraces);
-                traceEntered.TrySetResult();
-            }
-            try
-            {
-                await release.Task.WaitAsync(context.RequestAborted).ConfigureAwait(false);
-                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                Interlocked.Increment(ref unavailable);
-            }
-            finally
-            {
-                if (signal == "traces") Interlocked.Decrement(ref pendingTraces);
-            }
+            var firstHeld = export?.Held.TrySetResult(context.RequestAborted) == true;
+            await release.Task.WaitAsync(context.RequestAborted).ConfigureAwait(false);
+            context.RequestAborted.ThrowIfCancellationRequested();
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            await context.Response.CompleteAsync().ConfigureAwait(false);
+            if (firstHeld) export!.Rejected.TrySetResult();
             return;
-        }
-        if (signal == "metrics") Interlocked.Increment(ref acknowledged);
-        if (release.Task.IsCompleted)
-        {
-            if (signal == "metrics") metricsRecovered.TrySetResult();
-            if (signal == "traces") tracesRecovered.TrySetResult();
         }
         // An empty protobuf message is a successful Export*ServiceResponse.
         context.Response.ContentType = "application/x-protobuf";
         context.Response.ContentLength = 0;
+        if (export is not null)
+        {
+            var acknowledged = release.Task.IsCompleted ? export.Recovered : export.Warmed;
+            await context.Response.CompleteAsync().ConfigureAwait(false);
+            acknowledged.TrySetResult();
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
         Recover();
         await server.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private sealed class ExportSignal
+    {
+        internal readonly TaskCompletionSource Warmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<CancellationToken> Held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Recovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

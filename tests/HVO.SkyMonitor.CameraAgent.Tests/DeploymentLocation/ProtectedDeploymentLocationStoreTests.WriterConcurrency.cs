@@ -38,6 +38,48 @@ public sealed partial class ProtectedDeploymentLocationStoreTests
     }
 
     [TestMethod]
+    public async Task DisposeDrainsScrubBetweenLedgerBarrierHoldsBeforeReopeningRoot()
+    {
+        var seed = CreateSeed(35, -113, 0, "America/Phoenix");
+        using var store = CreateStore();
+        var active = await store.InitializeAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        _ = await WriteSummaryCaptureAsync(active).ConfigureAwait(false);
+        using var resume = new ManualResetEventSlim();
+        var committingProofs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(10);
+        store.BeforeRetainedProofCommitForTest = _ =>
+        {
+            // The advisory cache commits after the scan releases its ledger barrier and before the scrub reacquires the store gate.
+            committingProofs.SetResult();
+            Assert.IsTrue(resume.Wait(timeout), "The test must release the scrub after starting shutdown.");
+        };
+        var scrub = Task.Run(() => store.FullVerifyAsync(seed, CancellationToken.None).AsTask());
+        Task? shutdown = null;
+        try
+        {
+            await committingProofs.Task.WaitAsync(timeout).ConfigureAwait(false);
+            var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shutdown = Task.Run(() =>
+            {
+                disposing.SetResult();
+                store.Dispose();
+            });
+            await disposing.Task.WaitAsync(timeout).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<TimeoutException>(() => shutdown.WaitAsync(TimeSpan.FromMilliseconds(250)),
+                "Shutdown must drain the active scrub even while it holds neither gate.").ConfigureAwait(false);
+        }
+        finally
+        {
+            resume.Set();
+            await ((Task)scrub).WaitAsync(timeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (shutdown is not null) await shutdown.WaitAsync(timeout).ConfigureAwait(false);
+        }
+        await Assert.ThrowsAsync<OperationCanceledException>(() => scrub.WaitAsync(timeout)).ConfigureAwait(false);
+        using var restarted = CreateStore();
+        Assert.AreEqual(active, await restarted.FullVerifyAsync(seed, CancellationToken.None).ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task DisposeDrainsRegisteredWriterBeforeClosingLedgerAndPublishingCleanCheckpoint()
     {
         var seed = CreateSeed(35, -113, 0, "America/Phoenix");
