@@ -1,0 +1,215 @@
+{
+  "schemaVersion": "1.0.0",
+  "issueNumber": 158,
+  "executionMode": "synthetic-example",
+  "disclaimer": "Synthetic schema validation fixture only. This is not a live physical environmental adapter qualification run.",
+  "runId": "synthetic-158",
+  "startedAtUtc": "2026-01-01T00:00:00Z",
+  "completedAtUtc": "2026-01-02T00:00:00Z",
+  "build": {
+    "commitSha": "232f13e6c6f69529e2f94f509550da4166db2395",
+    "cameraAgentVersion": "0.0.0-synthetic"
+  },
+  "adapterProfiles": {
+    "weatherStation": {
+      "status": "pass",
+      "provenance": "Measured",
+      "acquisitionModesTested": [
+        "Periodic",
+        "OnDemand"
+      ],
+      "latency": {
+        "sampleCount": 1440,
+        "p95Milliseconds": 110,
+        "maximumMilliseconds": 280,
+        "budgetMilliseconds": 500
+      },
+      "freshness": {
+        "staleAfterSeconds": 300,
+        "validForSeconds": 900,
+        "maximumFreshSampleAgeSeconds": 75,
+        "clockUncertaintyMilliseconds": 30,
+        "boundaryCasesPassed": true
+      },
+      "backoff": {
+        "minimumRetrySpacingSeconds": 60,
+        "shortestRetrySpacingSeconds": 60.05,
+        "retrySpacingPassed": true
+      },
+      "artifact": {
+        "path": "profiles/weather-station.json",
+        "role": "weather-station",
+        "sha256": "21ff5b40cf817a5a9ee74021c6ab1e7f30c14783ca8f187b188ef2aa57104877"
+      }
+    },
+    "skyTemperatureSensor": {
+      "status": "pass",
+      "provenance": "Measured",
+      "acquisitionModesTested": [
+        "Periodic"
+      ],
+      "latency": {
+        "sampleCount": 720,
+        "p95Milliseconds": 90,
+        "maximumMilliseconds": 165,
+        "budgetMilliseconds": 500
+      },
+      "freshness": {
+        "staleAfterSeconds": 300,
+        "validForSeconds": 900,
+        "maximumFreshSampleAgeSeconds": 64,
+        "clockUncertaintyMilliseconds": 25,
+        "boundaryCasesPassed": true
+      },
+      "backoff": {
+        "minimumRetrySpacingSeconds": 120,
+        "shortestRetrySpacingSeconds": 120.11,
+        "retrySpacingPassed": true
+      },
+      "derivedCloudProvenance": "Derived",
+      "artifact": {
+        "path": "profiles/sky-temperature-sensor.json",
+        "role": "sky-temperature-sensor",
+        "sha256": "1700d9098cbbc8efab1aa63b48b78c6ac5d806cfe485e4890003f5879f0e4ba3"
+      }
+    },
+    "sqmMeter": {
+      "status": "pass",
+      "provenance": "Measured",
+      "acquisitionModesTested": [
+        "BeforeCapture",
+        "AfterCapture"
+      ],
+      "latency": {
+        "sampleCount": 120,
+        "p95Milliseconds": 180,
+        "maximumMilliseconds": 215,
+        "budgetMilliseconds": 250
+      },
+      "freshness": {
+        "staleAfterSeconds": 45,
+        "validForSeconds": 120,
+        "maximumFreshSampleAgeSeconds": 2.8,
+        "clockUncertaintyMilliseconds": 10,
+        "boundaryCasesPassed": true
+      },
+      "backoff": {
+        "minimumRetrySpacingSeconds": 0,
+        "shortestRetrySpacingSeconds": 0,
+        "retrySpacingPassed": true
+      },
+      "captureControl": {
+        "optionalMissingCaptureContinued": true,
+        "requiredPermitPrecededExposure": true,
+        "requiredUnavailableInhibitedCapture": true,
+        "cadenceBudgetMet": true,
+        "gateDecisionBudgetMilliseconds": 250,
+        "maximumGateDecisionMilliseconds": 243
+      },
+      "artifact": {
+        "path": "profiles/sqm-meter.json",
+        "role": "sqm-meter",
+        "sha256": "ad78d38d07a0a5044a0f9d397b069dc56cbd65005d77914b12b1b82401e0a0f1"
+      }
+    },
+    "onlineProvider": {
+      "status": "pass",
+      "provenance": "Imported",
+      "acquisitionModesTested": [
+        "Periodic"
+      ],
+      "latency": {
+        "sampleCount": 288,
+        "p95Milliseconds": 360,
+        "maximumMilliseconds": 790,
+        "budgetMilliseconds": 5000
+      },
+      "freshness": {
+        "staleAfterSeconds": 5400,
+        "validForSeconds": 7200,
+        "maximumFreshSampleAgeSeconds": 3600,
+        "clockUncertaintyMilliseconds": 55,
+        "boundaryCasesPassed": true
+      },
+      "backoff": {
+        "minimumRetrySpacingSeconds": 300,
+        "shortestRetrySpacingSeconds": 300.21,
+        "retrySpacingPassed": true
+      },
+      "cache": {
+        "wireRequestCount": 273,
+        "etagRevalidationPassed": true,
+        "ifModifiedSinceRevalidationPassed": true,
+        "notModifiedPreservedSampleTime": true,
+        "staleCacheRejected": true,
+        "coldRestartVerified": true,
+        "retryAfterPassed": true
+      },
+      "artifact": {
+        "path": "profiles/online-provider.json",
+        "role": "online-provider",
+        "sha256": "165ddebb4a77408559b92e206ce8ca654f16680cc52871222043924d3d495b00"
+      }
+    }
+  },
+  "phases": {
+    "phaseA": {
+      "status": "pass",
+      "artifact": {
+        "path": "phases/phase-a-contract.json",
+        "role": "phase-a",
+        "sha256": "62b764737a98f7a57fd8df1168d064135383320abf58e6724aed06b2cc8cdb4e"
+      }
+    },
+    "phaseB": {
+      "status": "pass",
+      "artifact": {
+        "path": "phases/phase-b-cadence.json",
+        "role": "phase-b",
+        "sha256": "772be45f5b40d27aa068116861e429df761b24151176e71ccd6a4bfd6d23b953"
+      }
+    },
+    "phaseC": {
+      "status": "pass",
+      "artifact": {
+        "path": "phases/phase-c-recovery.json",
+        "role": "phase-c",
+        "sha256": "4f4f40170e6279e269c37f5f28e9bc92c1134808c104cc0f31a6e835bc5d2fb1"
+      }
+    },
+    "phaseD": {
+      "status": "pass",
+      "artifact": {
+        "path": "phases/phase-d-image-lineage.json",
+        "role": "phase-d",
+        "sha256": "c87a7a08590af9288772a989b76efab9b097d362aea3d120469d44cef7e8bbba"
+      }
+    }
+  },
+  "safetyInvariants": {
+    "fabricatedFallbackValuesDetected": false,
+    "crossSourceOverwriteDetected": false,
+    "secretLeakageDetected": false,
+    "atomicJournalCorruptionCount": 0,
+    "perExposureProviderCallViolationCount": 0
+  },
+  "artifacts": [
+    {
+      "path": "run/configuration.json",
+      "role": "run-configuration",
+      "sha256": "a3bfa5a6cf0a87001473c978dfcee042fab86a91b4d84809b3e86948ae6c087d"
+    },
+    {
+      "path": "run/runtime-signals.jsonl",
+      "role": "runtime-signals",
+      "sha256": "a27dfc0e5701ff3eeacb93abc203e26c709915d70f45ab68d2e5394c5fe26e59"
+    },
+    {
+      "path": "run/redaction-report.json",
+      "role": "redaction-report",
+      "sha256": "68fd746d5aab91ddc215dce3290d4ad9b96044cc1d953ba819f5ce0a8da75555"
+    }
+  ],
+  "verdict": "blocked",
+  "verdictReason": "All section results, measurements and artifact digests are illustrative. Physical devices and live providers require separate qualification."
+}
