@@ -5,8 +5,9 @@
 Standalone CameraAgent owns admission, native-source custody, canonical decode
 and derivative retrieval. All new decode and codec work for this design
 belongs to future RM-007. The Silo layout and release lifecycle belong to
-#1964. Certification, package lifecycle and bounded extension execution belong
-to #140. [#141](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/141) ·
+#1964. Certification, package lifecycle and bounded extension execution for
+third-party installable formats belong to #140.
+[#141](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/141) ·
 [#1964](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964) ·
 [#140](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/140) ·
 [Future roadmap](../roadmap.md#future)
@@ -14,17 +15,22 @@ to #140. [#141](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/141) ·
 ## Native custody and canonical decode
 
 ```text
-immutable camera-native source -> certified versioned decoder -> canonical linear processing frame
+immutable camera-native source
+  -> versioned built-in or #140-certified decoder
+  -> canonical linear processing frame
 ```
 
 The source and the frame are distinct immutable artifacts. CameraAgent assigns
 the capture and source identities and durably admits the exact bytes before
 requesting decode. The admission boundary follows `RawCaptureIngress`, which
-commits the journal after the durable payload and sidecar. CR3, NEF, ARW, DNG and
-other proprietary containers are format candidates. Support is qualified per
-camera, container revision and sensor mode.
-Choose exactly one certified decoder for a validated container and image
-selection. Treat filename extensions and declared media types as hints.
+commits the journal after the durable payload and sidecar. Format candidates
+include vendor-proprietary camera-raw formats such as CR3, NEF and ARW and openly
+specified formats such as DNG. Support is qualified per camera, container
+revision and sensor mode. Choose exactly one built-in or #140-certified decoder
+for a validated container and image selection. Treat filename extensions and
+declared media types as hints.
+[2026-09-16 #141 scope](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/141#issuecomment-5704103685) ·
+[2026-10-20 #141 scope](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/141#issuecomment-6298539902) ·
 [Acquisition and raw evidence](../project-plan.md#33-acquisition-and-raw-evidence) ·
 [Raw ingress](../../src/HVO.SkyMonitor.CameraAgent.Common/RawIngress/RawCaptureIngress.cs) ·
 [Silo admission boundary](cameraagent-silo-cutover.md#51-durable-admission-boundary)
@@ -32,16 +38,19 @@ selection. Treat filename extensions and declared media types as hints.
 | Record | Required immutable facts |
 | --- | --- |
 | Native source | Instance, rig, module/source, capture, sequence and artifact identity. Original extension, reported media type and validated media type. Native format, version and relevant camera/container variant, with an explicit unknown or ambiguous classification when identification fails. Exact byte length and SHA-256 of the complete camera payload. Capture-time camera make, model, firmware and sensor mode when reported, acquisition times and exposure, gain, offset, temperature and readout metadata. Preserve the original embedded metadata in the payload and distinguish reported facts from parser observations. Record unavailable facts as unknown. |
-| Decode request and outcome | Ordered input artifact revisions and digests, with the native source first. Pin the selected image or plane, decoder ID, version and package SHA-256 from #140, options schema, canonical effective options and their SHA-256, and ordered algorithm IDs and versions. Record attempt status, stable reason, and the output artifact revision, descriptor hash, byte length and SHA-256 on success. Each result references the exact native artifact and any separately pinned interpretation inputs. |
+| Decode request and outcome | Ordered input artifact revisions and digests, with the native source first. Pin the selected image or plane, decoder ID and version, options schema, canonical effective options and their SHA-256, and ordered algorithm IDs and versions. Also pin the built-in decoder's implementation version and host release build digest or the third-party installable decoder's #140 package SHA-256. Record attempt status, stable reason, and the output artifact revision, descriptor hash, byte length and SHA-256 on success. Each result references the exact native artifact and any separately pinned interpretation inputs. |
 
 Materialize option defaults before hashing canonical JSON. Sort object keys,
 preserve array order and reject duplicate keys or invalid options. Freeze the
 request before execution. A retry of the same request converges on the same
 logical result or reports a conflict. A different source revision, plane,
-decoder, algorithm or effective option set gets a distinct identity. CameraAgent
-retains the version and digest of the certified package and its dependencies
-for historical work subject to #140 activation and revocation policy. If the
-pinned package cannot run, report its unavailability. [Recipe identity](../contracts/processing-recipes-v1.md#identity) ·
+decoder, algorithm or effective option set gets a distinct identity.
+CameraAgent retains the pinned built-in release build and its identity or the
+#140-certified package and its pinned dependencies for historical work.
+Built-in decoders ship directly with the host release. The #140 activation and
+revocation policy governs third-party installable decoders. Report an explicit
+unavailability outcome if the pinned decoder cannot run.
+[Recipe identity](../contracts/processing-recipes-v1.md#identity) ·
 [Canonical JSON](../../src/HVO.SkyMonitor.AgentCore/CaptureContractJson.cs) ·
 [#140 certification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/140)
 
@@ -89,13 +98,14 @@ from it. Preserve that distinction when evaluating new native formats.
 ## Quarantine, isolation and retry
 
 Fail closed on unknown, ambiguous, corrupt or unsupported containers, invalid
-layouts and unavailable or unapproved decoders. Give operators stable,
-versioned reason codes that distinguish these cases from transient storage or
-capacity failure. Record the attempt and quarantine disposition against the
-exact source revision. Keep the admitted native bytes and their metadata
-retrievable as protected evidence. Quarantine suppresses derivative publication
-and automatic retry for terminal input errors. Requalification under a newly
-approved decoder is an explicit request against the same immutable source.
+layouts, unavailable pinned decoders and decoders outside the approved built-in
+or #140-certified set. Give operators stable, versioned reason codes that
+distinguish these cases from transient storage or capacity failure. Record the
+attempt and quarantine disposition against the exact source revision. Keep the
+admitted native bytes and their metadata retrievable as protected evidence.
+Quarantine suppresses derivative publication and automatic retry for terminal
+input errors. Requalification with a newly supported built-in or newly approved
+#140-certified decoder is an explicit request against the same immutable source.
 
 Decode is optional work after durable admission, with its own bounded queue,
 concurrency, input/output size, memory, scratch, CPU and time budgets. Only
@@ -132,10 +142,10 @@ Keep source and output retention independently configurable by role, recipe and
 format. Active decode and reprocessing hold their required inputs. Archive and
 expiry use Silo policy and verified surviving copies. Quarantine alone conveys
 no deletion authority. Track whether a retained derivative can be reopened and
-whether its inputs and certified package still allow recomputation. Serve only
-authorized content from an eligible exact locator with bounded streaming, range
-support and checksum verification. Expose the full artifact digest for partial
-reads. [Silo dependency closure](cameraagent-silo-cutover.md#6-dependency-closure-availability-and-reopen) ·
+whether its inputs and pinned built-in or #140-certified decoder still allow
+recomputation. Serve only authorized content from an eligible exact locator with
+bounded streaming, range support and checksum verification. Expose the full
+artifact digest for partial reads. [Silo dependency closure](cameraagent-silo-cutover.md#6-dependency-closure-availability-and-reopen) ·
 [Silo retention](cameraagent-silo-cutover.md#7-holds-writer-generations-retention-and-recovery) ·
 [Artifact retrieval](../../src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentArtifactEndpoints.cs)
 
@@ -157,13 +167,15 @@ copies bulk Silo data. [Install contract §6](../hvo-install-contract.md#6-upgra
 - Use full-resolution licensed DSLR and proprietary fixtures from the chosen
   camera and mode matrix. Compare original, admitted and retrieved length and
   SHA-256. Independently verify sample codes, layout, CFA, levels, readout
-  geometry and complete ordered lineage for each qualified decode.
-- Replay the same source revision with the same package and effective options
-  across restart and package update. Compare output bytes and descriptor
-  identity on the qualified environment. Exercise package loss and revocation,
-  ambiguous selection, malformed and unsupported input, size limits, cancellation,
-  worker crashes and interruption before and after publication. Verify the
-  native evidence is still retrievable and no partial derivative becomes visible.
+  geometry, mapped capture metadata (timing, exposure, gain, offset, temperature,
+  camera identity), and complete ordered lineage for each qualified decode.
+- Replay the same source revision with the same pinned built-in release build or
+  #140 package and effective options across restart and decoder updates. Compare
+  output bytes and descriptor identity in the qualified environment. Exercise
+  an unavailable pinned build, package loss and #140 revocation, ambiguous
+  selection, malformed and unsupported input, size limits, cancellation, worker
+  crashes and interruption before and after publication. Verify the native
+  evidence is still retrievable and no partial derivative becomes visible.
 - Under concurrent live capture, measure memory and RSS, bytes read and written,
   scratch and retained storage, CPU, latency, throughput and backlog. Prove
   decoder load stays within its configured budgets and other lanes keep their

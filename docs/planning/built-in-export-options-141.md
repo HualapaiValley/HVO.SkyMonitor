@@ -49,12 +49,14 @@ identity. Capture location comes from captured provenance when available.
 Descriptive site and observer names come from the export-time profile.
 Include WCS only for a retained measured mapping matching source artifact ID,
 payload SHA-256 and descriptor SHA-256, and whose geometry is representable.
-`CelestialWcs` can represent TAN for perspective optics and ZPN for representable
-equidistant cubic distortion. Absent or unrepresentable solutions yield no WCS.
-A fisheye mapping requires a matching nonlinear projection.
+`CelestialWcs` represents undistorted perspective optics with `TAN` and
+undistorted equidistant, equisolid, orthographic or stereographic fisheye optics
+with `ARC`, `ZEA`, `SIN` or `STG`, respectively. An equidistant fisheye with a
+nonzero cubic radial distortion term within ±0.5 uses `ZPN`. Any other radial
+distortion, or an absent, mismatched or invalid solve, yields no WCS.
 [Scientific metadata](../../src/HVO.SkyMonitor.Imaging/Scientific/ScientificExportMetadata.cs) ·
 [Source and solve verification](../../src/HVO.SkyMonitor.CameraAgent.Common/Gallery/CameraAgentScientificExports.cs) ·
-[WCS projection](../../src/HVO.SkyMonitor.Astronomy/Astrometry/CelestialWcs.cs)
+[WCS projection](../../src/HVO.SkyMonitor.Astronomy/Astrometry/CelestialWcs.cs#L8-L31)
 
 Gallery offers explicit unavailable reasons, including missing, quarantined,
 unverified, unsupported, oversize, expired and non-raw selections. The host
@@ -65,6 +67,19 @@ byte ranges and checksum ETags. [Gallery download menu](../../src/HVO.SkyMonitor
 [Export staging](../../src/HVO.SkyMonitor.CameraAgent.Common/Gallery/CameraAgentScientificExports.cs) ·
 [Gallery authorization](../../src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentGalleryEndpoints.cs) ·
 [Scientific downloads](../../src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentScientificExportEndpoints.cs)
+
+### Nightly still products
+
+CameraAgent publishes keograms, star trails and daily summaries as immutable
+Silo products with a full-fidelity payload cataloged as `.bin`, a JPEG
+rendition and JSON provenance. The still-product API serves JPEG renditions
+and JSON provenance through authenticated GET and HEAD with SHA-256 checksums,
+strong ETags and byte ranges. CameraAgent verifies the full-fidelity payload's
+checksum when reopening it for processing. Future exports of these
+multi-exposure products must pin contributing integration and how it was counted.
+[Nightly product storage](../../src/HVO.SkyMonitor.CameraAgent.Common/NightlyProducts/SqliteNightlyProductStore.cs) ·
+[Still product endpoints](../../src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentStillProductEndpoints.cs#L45-L90) ·
+[Future encoder provenance](#future-versioned-output-encoders)
 
 ### Time-lapse and animation
 
