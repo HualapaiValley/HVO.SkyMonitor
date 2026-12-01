@@ -15,8 +15,8 @@ SkiaSharp or persistence adapters. #529 supplies numerical prediction.
 
 CameraAgent.Common owns its operational refresh read model and #528's concrete
 reader, job, automation, persistence and health adapters. Processing composes
-prediction and measurement products. Imaging retains its algorithms and
-line/label payloads.
+prediction and measurement products and their presentation. Imaging retains
+its algorithms and line/label payloads.
 
 Batch A publishes canonical shared types/interfaces and fixtures once. Batch B
 implements their adapters; any schema amendment is proposed to A, reviewed,
@@ -222,10 +222,16 @@ release bundle carries the same credit in its manifest and accompanying
 notice. Retained GP JSON can display expanded attribution while its original
 manifest and bytes stay immutable. [Attribution and permitted use](../planning/orbital-data-decision-527.md#attribution-and-permitted-use)
 
-Space-Track is an optional future supplement for each site operator's own
-account, with at most one poll per hour at a randomized minute. Shared HVO
-credentials and redistribution are prohibited. The shipped host refresh
-accepts CelesTrak GP only. [Optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)
+Space-Track is a strictly optional future supplement using each site operator's
+own account, with at most one poll per hour at a randomized minute. Shared HVO
+logins are prohibited.
+
+As a conservative application of the Space-Track User Agreement, HVO prohibits
+redistribution and keeps direct downloads, normalized data, derived outputs and
+backups at the account holder's site. Client enablement requires qualified
+dataset selection and explicit approval of terms, precedence and redistribution.
+The shipped host refresh accepts CelesTrak GP only.
+[Optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)
 
 CameraAgent.Common owns a separate operational DTO for #528/#1392. It includes
 observed UTC/revision, enabled state, current manifest identity, last attempt,

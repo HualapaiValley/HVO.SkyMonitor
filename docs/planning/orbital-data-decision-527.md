@@ -8,8 +8,9 @@ CameraAgent runs configured refresh locally and reads its own validated snapshot
 Roy approved the bounded software checkpoint on 2026-10-19 (PR #1403). PR #1408
 delivered its executable contracts. The 2026-10-20 triage (#527 comment
 `6298543068`) retained source scale, wider coverage and qualification research.
-On 2026-11-26 Roy moved the proposed primary source, refresh, attribution and
-optional Space-Track policy to **Approved** (#527 comment `7185255149`).
+On 2026-11-26 Roy approved the primary source, refresh and attribution policies,
+along with the account and polling conditions for optional Space-Track use
+(#527 comment `7185255149`).
 PRs #2221 and #2226 recorded that approval and aligned the operations guidance.
 [Shared orbital contract](../contracts/orbital-elements-v1.md)
 · [Refresh runbook](../runbooks/orbital-elements-refresh.md)
@@ -27,7 +28,7 @@ unresolved qualification has no approver or approval date.
 | CelesTrak refresh | Approved | Roy | 2026-11-26 | Reaffirms the October opt-in and last-known-good rules. Make at most one fetch per two-hour update window, stop and report non-200 responses, and wait at least 15 minutes after any HTTP `5xx` as well as observing the two-hour floor and operator resume. [Durable refresh policy](#durable-acquisition-state-and-retention) |
 | GP attribution | Approved | Roy | 2026-11-26 | Credit US Space Force / Space-Track and CelesTrak in-app and in any approved bundled CelesTrak GP snapshot. [Attribution and permitted use](#attribution-and-permitted-use) |
 | CelesTrak GP local use and redistribution | Approved | Roy | 2026-10-19 | Local calculation, cache and replay are permitted. Release bundles require a separate terms approval for the exact data. [Attribution and permitted use](#attribution-and-permitted-use) |
-| Space-Track supplement | Approved | Roy | 2026-11-26 | Optional per-site use under the operator's own account, at most one poll per hour at a randomized minute. Shared HVO logins and redistribution are prohibited under the v1 policy. [Optional Space-Track policy](#optional-space-track) |
+| Space-Track supplement | Approved | Roy | 2026-11-26 | Strictly optional per-site use under the operator's own account, at most one poll per hour at a randomized minute. Shared HVO logins are prohibited. [Optional Space-Track policy](#optional-space-track) |
 | Production propagator and license | Approved | Roy | 2026-10-19 | Qualify the pinned two-file aholinch C# SGP4 core under the Unlicense, with HVO maintenance and #529 reference qualification. [Exact software notices](#propagator-and-exact-software-notices) |
 | Numerical model | Approved | Roy | 2026-10-19 | WGS72 and AFSPC mode `a` for SGP4, WGS84 geodetic coordinates for the observer. [Observer and time assumptions](#time-selection-and-uncertainty-policy) |
 | Time, EOP, and refraction | Approved | Roy | 2026-10-19 | Bind UTC epochs, UT1 Earth rotation and EOP inputs. Use unrefracted geometry and limit declared approximations to diagnostics. [Time policy](#time-selection-and-uncertainty-policy) |
@@ -38,7 +39,7 @@ unresolved qualification has no approver or approval date.
 | Additional population coverage | Unresolved | — | — | Inactive payload, rocket body, debris and analyst coverage require completeness, terms and access evidence before any expansion. [V1 coverage boundary](#source-terms-and-coverage-evidence) |
 | Live CSV change rate and volume | Unresolved | — | — | The retained historical acquisition, CSV fixture and synthetic refresh sequence bound the planning estimate. Observed live CSV volumes and record changes across update windows remain open on #527. [Change and volume evidence](#csv-change-volume-and-storage) |
 | Multi-update measurement | Proposed | — | — | Compare consecutive snapshots from an existing authorized schedule and report aggregate changes and sizes. [Measurement and closure](#remaining-research-and-qualification) |
-| Supplemental integration | Unresolved | — | — | Space-Track dataset eligibility and precedence and SupGP terms, validity and precedence need separate decisions before either can enter selection. [Source and access evidence](#source-terms-and-coverage-evidence) |
+| Supplemental integration | Unresolved | — | — | Qualify Space-Track dataset eligibility and obtain explicit approval of terms, precedence and redistribution before enabling a client. SupGP terms, validity and precedence need separate decisions before selection. [Source and access evidence](#source-terms-and-coverage-evidence) |
 | Physical and integrated qualification | Unresolved | — | — | Record age and maneuvers, solar/shadow, real images and target-machine cadence and resources retain their issue-specific evidence gates. [Qualification owners](#remaining-research-and-qualification) |
 
 ## Source, terms and coverage evidence
@@ -105,8 +106,9 @@ defines the manifest fields.
 
 Approved CelesTrak use covers local calculation, caching and retained evidence.
 Keep feed payloads, derived snapshots, quarantine and store backups in
-owner-controlled local storage. PR #2139's bundled ISS conformance fixture already
-carries the required credit in its source descriptor and accompanying README.
+owner-controlled local storage. PR #2139's ISS CSV conformance fixture for the
+test project carries the required credit in its source descriptor and
+accompanying README.
 The reference pack also credits its six retained research records.
 [ISS fixture manifest](../../tests/fixtures/orbital/csv-omm-v1/manifest.json)
 · [ISS fixture notice](../../tests/fixtures/orbital/csv-omm-v1/README.md)
@@ -123,9 +125,10 @@ locally. Shared HVO logins are prohibited. Poll at most once per hour, choosing 
 randomized minute away from the top and bottom of the hour. Space-Track's User
 Agreement requires individual credentials and prior express approval to transfer
 data or analysis. Its Data Requests guidance describes a standing approval for
-specified basic SSA data conditioned on citation. HVO's v1 policy prohibits
-redistribution of direct Space-Track data and keeps downloads, normalized data,
-derived outputs and backups at the account holder's site.
+specified basic SSA data conditioned on citation. As a conservative application
+of the Space-Track User Agreement, HVO keeps direct downloads, normalized data,
+derived outputs and backups at the account holder's site and prohibits their
+redistribution.
 
 Space-Track references reviewed on 2026-12-01 include API Use Guidelines
 (`www.space-track.org/documentation#/api`), User Agreement
@@ -134,9 +137,9 @@ Space-Track references reviewed on 2026-12-01 include API Use Guidelines
 
 Direct Space-Track GP shares upstream lineage with CelesTrak GP. Record
 `US Space Force / Space-Track` and the actual Space-Track dataset for direct data.
-Qualify dataset access and terms and obtain explicit selection, precedence and
-integration approval before enabling a client. The installed refresh accepts
-only CelesTrak GP. [Installed provider and credential boundary](../runbooks/orbital-elements-refresh.md#credentials)
+Qualify dataset access and obtain explicit integration approval covering dataset
+selection, terms, precedence and redistribution before enabling a client.
+The installed refresh accepts only CelesTrak GP. [Installed provider and credential boundary](../runbooks/orbital-elements-refresh.md#credentials)
 
 ### Retained scale sample (one acquisition, not a time series)
 
@@ -169,7 +172,7 @@ records change. [Fetch client](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbit
 
 | Evidence | Change or volume it establishes |
 | --- | --- |
-| Retained October active-group acquisition | The pinned reference pack carries six selected facts from the original 16,754-record JSON body. [Acquisition provenance](../validation/orbital-reference-v1/manifest.json) |
+| Retained October active-group acquisition | The pinned reference pack carries six selected records from the original 16,754-record JSON body. [Acquisition provenance](../validation/orbital-reference-v1/manifest.json) |
 | Frozen ISS CSV/OMM fixture, PR #2139 | One historical record transcribed offline, 377 raw CSV bytes, 1,295 normalized bytes and a 1,589-byte manifest. Its timestamp identifies the original JSON retrieval. [CSV fixture and hashes](../../tests/fixtures/orbital/csv-omm-v1/manifest.json) |
 | Full-size synthetic CSV refresh sequence, #528 | Three in-process fetches two hours apart exercise first publication, identical content (0 of 16,754 rows changed), then a one-row change (about 0.006%) and retention. [Synthetic generator](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Orbital/OrbitalPerformanceWorkload.cs) · [Refresh workload](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Orbital/OrbitalElementsRefreshPerformanceTests.cs) |
 
@@ -355,7 +358,7 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
 | PR #1951, #1927 named passes, and PR #2246, #1839 exposure binding | Ordinary VirtualSky captures exercise a predicted pass with zero synthetic transmission, selection against the actual shutter interval, and missing or contradictory timing. The shipped-step regression verifies exact descriptor shutter bounds in time resolution, retained input and the resulting track, including a midpoint sample. [Named-pass evidence](../validation/virtualsky-named-pass-1927.md#reproduce-the-short-sequence) · [Capture-step binding regression](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/CaptureSatelliteBindingTests.cs) |
 | PRs #2139 and #2151, retained CSV capture and live refresh | Capture and replay bind exact CSV/OMM snapshot, record and source identities. The archived fixture can be replayed after restart and rig/site replacement. Exact legacy GP JSON reads survive the live CSV transition. [CSV fixture replay](../../tests/fixtures/orbital/csv-omm-v1/README.md) · [CSV refresh integration](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Orbital/OrbitalCsvRefreshIntegrationTests.cs) |
 | PR #2218, #530 causal association | A local measured candidate can receive append-only reasoned association evidence against the exact retained prediction. Frozen controls cover wrong-time crossings, confusers and incomplete inputs. [Frozen criteria](../contracts/causal-satellite-association-v1.md#frozen-qualification-criteria) |
-| PRs #2260, #2261 and #2262, #1395 cadence slices | The deterministic harness fixes per-exposure and centered deadlines. The Linux x64 installed stock Silo W1 and W2 satellite arms each missed all five scored deadlines. The bounded Linux x64 W1 local contention arm recorded 0/7 misses, and its W0 overload arm recorded 7/7 with detector recovery. [Harness](../validation/satellite-cadence-1395.md#qualification-boundary) · [Installed Silo](../validation/satellite-cadence-1395-installed.md#observed-linux-x64-docker-run) · [Contention and overload](../validation/satellite-cadence-1395-contention.md#measured-x64-results) |
+| PRs #2260, #2261 and #2262, #1395 cadence slices | The deterministic harness fixes per-exposure and centered deadlines. The Linux x64 installed stock Silo W1 and W2 satellite arms each missed all five scored deadlines. The bounded Linux x64 W1 local contention arm recorded 0/7 misses, and its W0 overload arm recorded 7/7 with detector recovery. [Harness](../validation/satellite-cadence-1395.md#timing-and-evidence) · [Installed Silo](../validation/satellite-cadence-1395-installed.md#observed-linux-x64-docker-run) · [Contention and overload](../validation/satellite-cadence-1395-contention.md#measured-x64-results) |
 
 ### Remaining research and qualification
 
@@ -367,6 +370,11 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
   content coding where captured, including the sample count and range. Keep
   provider payloads local and apply the aggregate measurements to the site
   and fleet budgets. [CSV change, volume and storage](#csv-change-volume-and-storage)
+- **#527 coverage and supplemental integration.** Complete the coverage, terms
+  and access evidence for inactive payloads, rocket bodies, debris and analyst
+  records. Qualify Space-Track datasets and resolve terms, precedence and
+  redistribution. Resolve SupGP terms, validity and precedence separately.
+  [Source, terms and coverage evidence](#source-terms-and-coverage-evidence)
 - **#529 physical uncertainty and illumination.** The signed epoch envelope
   governs eligibility. Angular and timing error versus record age, population
   and maneuvers remain unqualified. The current producer emits
@@ -397,7 +405,7 @@ fixtures. The exploratory 640-square, 20-second virtual images in #527 comment
   · [Component resource evidence](../validation/orbital-prediction-v1/component-resources.md)
   · [ReadyToRun trial](../runbooks/releases.md#cameraagent-readytorun-trial)
 
-The standalone v1 policy is finalized. Keep #527 open until measured CSV
-change rates and volumes across update windows are recorded. Wider feeds
-remain deferred under the stated access and approval rules. Scientific and
-hardware claims remain with the owners above.
+The standalone v1 policy is finalized. Keep #527 open until live CSV change
+rates and volumes across update windows are recorded and the **Additional
+population coverage** and **Supplemental integration** ledger decisions are
+resolved. Scientific and hardware claims remain with the owners above.
