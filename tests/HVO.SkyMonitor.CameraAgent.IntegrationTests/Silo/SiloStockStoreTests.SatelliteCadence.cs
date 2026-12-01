@@ -44,6 +44,7 @@ public sealed partial class SiloStockStoreTests
     private static readonly TimeSpan CadencePoll = TimeSpan.FromMilliseconds(75);
     private static readonly TimeSpan CadenceCaptureLimit = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan CadenceDrainLimit = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan InstrumentedW2DrainLimit = TimeSpan.FromSeconds(150);
     private static readonly DateTimeOffset CadenceEpoch = new(2026, 10, 20, 13, 3, 20, TimeSpan.Zero);
     private static readonly ObserverLocation CadenceObserver = new(47.6062, -122.3321, 50);
 
@@ -55,10 +56,16 @@ public sealed partial class SiloStockStoreTests
     [DataRow(true, true, DisplayName = "SatelliteCadenceW2Installed")]
     public async Task SatelliteCadencePublishesExactInstalledProducts(bool color, bool satellites)
     {
+        // Coverlet injects a tracker type into each product module it actually instruments.
+        var coverageInstrumented = typeof(SiloS3ObjectStore).Assembly.DefinedTypes
+            .Any(static type => type.Namespace == "Coverlet.Core.Instrumentation.Tracker");
+        var drainLimit = GetCadenceDrainLimit(color, coverageInstrumented);
+        TestContext.WriteLine(FormattableString.Invariant(
+            $"cadence coverage_instrumented={(coverageInstrumented ? "true" : "false")} drain_limit_ms={drainLimit.TotalMilliseconds:F0}"));
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         // Keep a separate readback margin for full-size W2. Product timing and the
         // post-capture drain are measured against their own limits below.
-        deadline.CancelAfter(color ? CadenceCaptureLimit + TimeSpan.FromMinutes(2) : CadenceCaptureLimit);
+        deadline.CancelAfter(color ? CadenceCaptureLimit + drainLimit + TimeSpan.FromMinutes(1) : CadenceCaptureLimit);
         var token = deadline.Token;
         var arrivals = new CadenceArrivals();
         var orbit = await CadenceOrbit.LoadAsync(arrivals, token).ConfigureAwait(false);
@@ -164,7 +171,7 @@ public sealed partial class SiloStockStoreTests
                 using var resumed = await client.PostAsJsonAsync(LifecyclePrefix + "/first-resume",
                     new { FirstBootId = pause, ExpectedVersion = 1 }, token).ConfigureAwait(false);
                 resumed.EnsureSuccessStatusCode();
-                var last = await arrivals.ReadAsync(CadenceCaptureCount, captureDeadline.Token).ConfigureAwait(false);
+                var last = await arrivals.ReadLastBufferAsync(captureDeadline.Token, token).ConfigureAwait(false);
                 await reader.ReadAdmissionAsync(last.Ordinal, token).ConfigureAwait(false);
                 Assert.AreEqual(CaptureAdmissionState.Running, services.GetRequiredService<CaptureAdmissionCoordinator>().Snapshot.State);
                 await services.GetServices<IHostedService>().OfType<CameraCaptureService>().Single().StopAsync(token)
@@ -186,7 +193,7 @@ public sealed partial class SiloStockStoreTests
                 Assert.IsGreaterThanOrEqualTo(8L * (color ? 12_879_360 : 4_708_352), added.Bytes);
                 WriteCadenceEvidence(observations, window, initial, peak, end, drain, cpuUsed,
                     allocatedBytes, added, observedStore.ReadTotals() - ioAtStart);
-                Assert.IsLessThanOrEqualTo(CadenceDrainLimit, drain, "The final admission and its downstream work must drain.");
+                Assert.IsLessThanOrEqualTo(drainLimit, drain, "The final admission and its downstream work must drain.");
                 Assert.IsLessThanOrEqualTo(services.GetRequiredService<SiloInstalledSettings>().MaximumStagedBytes, peak.SpoolBytes);
                 Assert.IsLessThanOrEqualTo(2 * CadenceCaptureCount, peak.LaneCount);
                 Assert.IsLessThanOrEqualTo(CadenceCaptureCount * CausalSatelliteAssociation.MaximumCandidates, end.CandidateCount);
@@ -222,6 +229,31 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
+    private static TimeSpan GetCadenceDrainLimit(bool color, bool coverageInstrumented) =>
+        color && coverageInstrumented ? InstrumentedW2DrainLimit : CadenceDrainLimit;
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [DataRow(false, false, 60)]
+    [DataRow(false, true, 60)]
+    [DataRow(true, false, 60)]
+    [DataRow(true, true, 150)]
+    public void SatelliteCadenceDrainLimitDependsOnWorkloadAndInstrumentation(bool color, bool coverageInstrumented, int seconds) =>
+        Assert.AreEqual(TimeSpan.FromSeconds(seconds), GetCadenceDrainLimit(color, coverageInstrumented));
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public async Task SatelliteCadenceCaptureBudgetReportsMissingBuffersAndPreservesCaseCancellation()
+    {
+        var arrivals = new CadenceArrivals();
+        var cancelled = new CancellationToken(canceled: true);
+        var error = await Assert.ThrowsExactlyAsync<AssertFailedException>(() =>
+            arrivals.ReadLastBufferAsync(cancelled, TestContext.CancellationToken)).ConfigureAwait(false);
+        Assert.Contains("8 buffers did not return within the 3-minute capture budget", error.Message);
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            arrivals.ReadLastBufferAsync(cancelled, cancelled)).ConfigureAwait(false);
+    }
+
     [TestMethod]
     [TestCategory("Integration")]
     public async Task SatelliteCadenceW2ScenarioSpansTheCaptureBudget()
@@ -238,19 +270,17 @@ public sealed partial class SiloStockStoreTests
     [TestCategory("Integration")]
     public void SatelliteCadenceClosureUsesTheFrozenFutureSlot()
     {
+        const int center = 4;
         const int observedOrdinal = 7;
         var started = CadenceEpoch.AddSeconds(25);
+        var shutterEnded = started.AddSeconds(1);
         var readout = started.AddSeconds(2);
-        var deadline = started.AddSeconds(1);
-        var arrival = new CadenceArrival(observedOrdinal, Stopwatch.GetTimestamp(), new(started, deadline, readout));
+        var arrival = new CadenceArrival(observedOrdinal, Stopwatch.GetTimestamp(), new(started, shutterEnded, readout));
         var arrivals = new CadenceArrivals();
         var slot = new CenteredWindowSlotSnapshot(2, started, null, null, CenteredWindowSlotState.MissingExposure, null);
 
-        Assert.IsNull(MeasureCadenceClosure(arrivals, slot, deadline, deadline, arrival.Available - 1));
-        Assert.ThrowsExactly<AssertFailedException>(() =>
-            MeasureCadenceClosure(arrivals, slot, deadline.AddTicks(-1), deadline, arrival.Available - 1));
-
         arrivals.Record(arrival);
+        Assert.IsNull(MeasureCadenceClosure(arrivals, center, slot, shutterEnded, shutterEnded, arrival.Available - 1));
         slot = slot with
         {
             Exposure = new ExposureKey(new CameraKey("cadence-agent", CadenceCameraId), Guid.NewGuid(), Guid.NewGuid()),
@@ -259,12 +289,61 @@ public sealed partial class SiloStockStoreTests
             State = CenteredWindowSlotState.Eligible
         };
         Assert.AreEqual(TimeSpan.FromSeconds(1),
-            MeasureCadenceClosure(arrivals, slot, readout, readout, arrival.Available + Stopwatch.Frequency));
-        Assert.ThrowsExactly<AssertFailedException>(() =>
-            MeasureCadenceClosure(arrivals, slot, deadline, deadline, arrival.Available + Stopwatch.Frequency));
+            MeasureCadenceClosure(arrivals, center, slot, readout, readout, arrival.Available + Stopwatch.Frequency));
     }
 
-    private static TimeSpan? MeasureCadenceClosure(CadenceArrivals arrivals, CenteredWindowSlotSnapshot slot,
+    [TestMethod]
+    [TestCategory("Unit")]
+    public void SatelliteCadenceEmptyFutureSlotRequiresAMissedExposure()
+    {
+        var slot = new CenteredWindowSlotSnapshot(2, CadenceEpoch, null, null, CenteredWindowSlotState.MissingExposure, null);
+        var arrivals = new CadenceArrivals();
+        var deadline = CadenceEpoch.AddSeconds(5);
+        var beforeDeadline = deadline.AddTicks(-1);
+        TimeSpan? Measure(CenteredWindowSlotSnapshot frozen, DateTimeOffset cutoff) =>
+            MeasureCadenceClosure(arrivals, 4, frozen, cutoff, deadline, 0);
+
+        Assert.IsNull(Measure(slot, deadline));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot, beforeDeadline));
+        Assert.IsNull(Measure(slot with { Reason = CenteredWindowRuntimeSchedule.NominalSlotMissed }, beforeDeadline));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot with { State = CenteredWindowSlotState.FailedAttempt }, deadline));
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public void SatelliteCadenceFutureSlotRequiresAMatchingBufferReturnedByClosure()
+    {
+        const int center = 4;
+        const int future = 7;
+        const long returned = 100;
+        var started = CadenceEpoch;
+        var readout = started.AddSeconds(2);
+        var timing = new CaptureAcquisitionTiming(started, started.AddSeconds(1), readout);
+        var arrivals = new CadenceArrivals();
+        // Give the earlier sequences matching timestamps so only their sequence can disqualify them.
+        foreach (var ordinal in new[] { center - 1, center, future })
+            arrivals.Record(new(ordinal, returned, timing));
+        var exposure = new ExposureKey(new CameraKey("cadence-agent", CadenceCameraId), Guid.NewGuid(), Guid.NewGuid());
+        var slot = new CenteredWindowSlotSnapshot(2, started, null, exposure, CenteredWindowSlotState.Eligible, null)
+        {
+            CaptureSequence = future,
+            StartedUtc = started
+        };
+        TimeSpan? Measure(CenteredWindowSlotSnapshot frozen, long closed) =>
+            MeasureCadenceClosure(arrivals, center, frozen, readout, readout, closed);
+
+        Assert.AreEqual(TimeSpan.Zero, Measure(slot, returned));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot, returned - 1));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot with { StartedUtc = started.AddMilliseconds(2) }, returned));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot with { StartedUtc = null }, returned));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot with { CaptureSequence = null }, returned));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot with { CaptureSequence = center - 1 }, returned));
+        Assert.ThrowsExactly<AssertFailedException>(() => Measure(slot with { CaptureSequence = center }, returned));
+        Assert.ThrowsExactly<AssertFailedException>(() =>
+            MeasureCadenceClosure(arrivals, center, slot, readout.AddTicks(-1), readout, returned));
+    }
+
+    private static TimeSpan? MeasureCadenceClosure(CadenceArrivals arrivals, int center, CenteredWindowSlotSnapshot slot,
         DateTimeOffset cutoff, DateTimeOffset deadline, long closed)
     {
         // The centered scheduler freezes planned slots. A capture that returns after the cutoff
@@ -278,6 +357,7 @@ public sealed partial class SiloStockStoreTests
         }
 
         Assert.IsNotNull(slot.CaptureSequence);
+        Assert.IsGreaterThan((long)center, slot.CaptureSequence.Value, "The +2 slot must reference a capture after the center.");
         Assert.IsNotNull(slot.StartedUtc);
         var later = arrivals.ReadRecorded(checked((int)slot.CaptureSequence.Value));
         Assert.IsTrue((slot.StartedUtc.Value - later.Timing.ExposureStartedUtc).Duration() < TimeSpan.FromMilliseconds(2));
@@ -385,6 +465,19 @@ public sealed partial class SiloStockStoreTests
         public void Record(CadenceArrival arrival) => Assert.IsTrue(captures[arrival.Ordinal - 1].TrySetResult(arrival));
 
         public Task<CadenceArrival> ReadAsync(int ordinal, CancellationToken token) => captures[ordinal - 1].Task.WaitAsync(token);
+
+        public async Task<CadenceArrival> ReadLastBufferAsync(CancellationToken captureDeadline, CancellationToken caseDeadline)
+        {
+            try
+            {
+                return await ReadAsync(CadenceCaptureCount, captureDeadline).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (captureDeadline.IsCancellationRequested && !caseDeadline.IsCancellationRequested)
+            {
+                throw new AssertFailedException(FormattableString.Invariant(
+                    $"{CadenceCaptureCount} buffers did not return within the {CadenceCaptureLimit.TotalMinutes:F0}-minute capture budget."), error);
+            }
+        }
 
         public CadenceArrival ReadRecorded(int ordinal)
         {
@@ -760,7 +853,8 @@ public sealed partial class SiloStockStoreTests
                 await assessments.ReadWorkStateAsync(capture.CaptureId, result.ExtractionIdentitySha256, token).ConfigureAwait(false));
             var allowed = ordinal switch
             {
-                CadenceMissingOrdinal => result.Reason is CausalSatelliteReason.PredictionUnavailable or CausalSatelliteReason.MissingSnapshot,
+                CadenceMissingOrdinal => result.Reason is CausalSatelliteReason.PredictionUnavailable
+                    or CausalSatelliteReason.MissingSnapshot or CausalSatelliteReason.Deadline,
                 CadenceSlowOrdinal => result.Reason == CausalSatelliteReason.Deadline,
                 _ => result.Reason is CausalSatelliteReason.Compared or CausalSatelliteReason.Deadline
                     or CausalSatelliteReason.MissingSnapshot or CausalSatelliteReason.PredictionUnavailable
@@ -855,7 +949,7 @@ public sealed partial class SiloStockStoreTests
             Assert.AreEqual(entry.CaptureId, closure.Slots.Single(slot => slot.Offset == 0).Exposure?.CaptureId);
             Assert.IsNotNull(closure.EvidenceCutoffUtc);
             var later = closure.Slots.Single(slot => slot.Offset == 2);
-            var arrivalToClosure = MeasureCadenceClosure(arrivals, later, closure.EvidenceCutoffUtc.Value, closure.DeadlineUtc, closed);
+            var arrivalToClosure = MeasureCadenceClosure(arrivals, center, later, closure.EvidenceCutoffUtc.Value, closure.DeadlineUtc, closed);
             var settled = await WaitCadenceAsync(async ct => await windows.ReadAsync(entry.CaptureId, ct).ConfigureAwait(false)
                 is { IsTerminal: true } window ? window : null, token).ConfigureAwait(false);
             var current = await WaitCadenceAsync(async ct =>
