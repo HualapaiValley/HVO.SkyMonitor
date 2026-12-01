@@ -51,7 +51,19 @@
       },
       "else": {
         "required": ["disclaimer"],
-        "properties": { "isSyntheticExample": { "const": true } }
+        "properties": {
+          "isSyntheticExample": { "const": true },
+          "verdict": {
+            "properties": {
+              "mandatoryGates": {
+                "properties": {
+                  "ac7": { "not": { "const": "pass" } },
+                  "ac8": { "not": { "const": "pass" } }
+                }
+              }
+            }
+          }
+        }
       }
     },
     {
@@ -67,6 +79,7 @@
       "then": {
         "properties": {
           "executionMode": { "const": "live-canary" },
+          "frozenSnapshot": { "properties": { "dayInterpretation": { "const": "sunrise" } } },
           "verdict": {
             "required": ["reviewerSignOff"],
             "properties": {
@@ -101,7 +114,7 @@
     "utc": {
       "type": "string",
       "format": "date-time",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?(?:Z|\\+00:00)$"
     },
     "guid": {
       "type": "string",
@@ -174,9 +187,15 @@
         "observingDate": { "$ref": "#/$defs/date" },
         "timeZoneId": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+.-]+)*$" },
         "timeZoneFallback": { "type": "boolean" },
-        "dayInterpretation": { "enum": ["sunrise-window", "legacy-noon"] },
+        "dayInterpretation": { "enum": ["sunrise", "legacy-noon"] },
         "calendarVersion": { "enum": ["hvo-sunrise-reporting-period-v1", "hvo-noon-observing-day-v1"] },
-        "sourcePeriodIdentitySha256": { "$ref": "#/$defs/sha256" },
+        "sourcePeriodIdentitySha256": {
+          "description": "The CameraAgent API's sunrise period IdentitySha256 copied verbatim, preserving hex case.",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
         "windowStartUtc": { "$ref": "#/$defs/utc" },
         "windowEndUtc": { "$ref": "#/$defs/utc" },
         "frozenAtUtc": { "$ref": "#/$defs/utc" },
@@ -215,7 +234,7 @@
           "else": { "properties": { "automationRunsAbsent": false } }
         }
       ],
-      "if": { "properties": { "dayInterpretation": { "const": "sunrise-window" } } },
+      "if": { "properties": { "dayInterpretation": { "const": "sunrise" } } },
       "then": {
         "required": ["sourcePeriodIdentitySha256"],
         "properties": {
@@ -364,7 +383,7 @@
       "additionalProperties": false,
       "required": [
         "status", "heroFactsRatio", "headingMaxDeltaPx", "timelineAlignment", "cardSpacing",
-        "minInteractiveTargetPx", "horizontalOverflowPx", "measurements", "comparisons"
+        "minInteractiveTargetPx", "timelineMarkerFallback", "horizontalOverflowPx", "measurements", "comparisons"
       ],
       "properties": {
         "status": { "enum": ["pass", "fail"] },
@@ -372,7 +391,11 @@
         "headingMaxDeltaPx": { "$ref": "#/$defs/distance" },
         "timelineAlignment": { "$ref": "#/$defs/timelineAlignment" },
         "cardSpacing": { "$ref": "#/$defs/cardSpacing" },
-        "minInteractiveTargetPx": { "$ref": "#/$defs/targetSize" },
+        "minInteractiveTargetPx": {
+          "$ref": "#/$defs/targetSize",
+          "description": "Minimum hit width and height of all enabled primary and equivalent controls across tested states. Exclude glyph-sized .timeline-marker links only with measured sizes and verified equivalents in timelineMarkerFallback."
+        },
+        "timelineMarkerFallback": { "$ref": "#/$defs/timelineMarkerFallback" },
         "horizontalOverflowPx": { "$ref": "#/$defs/distance" },
         "measurements": { "$ref": "#/$defs/jsonArtifact" },
         "comparisons": { "$ref": "#/$defs/comparisons" }
@@ -386,7 +409,14 @@
             "properties": { "axisMaxDeltaPx": { "maximum": 2 }, "bandMaxDeltaPx": { "maximum": 2 }, "inaccurateIntervalCount": { "const": 0 } }
           },
           "cardSpacing": { "properties": { "primarySlotCount": { "const": 3 }, "maxDeltaPx": { "maximum": 4 } } },
-          "minInteractiveTargetPx": { "properties": { "width": { "minimum": 44 }, "height": { "minimum": 44 } } }
+          "minInteractiveTargetPx": { "$ref": "#/$defs/minimumHitTarget" },
+          "timelineMarkerFallback": {
+            "if": {
+              "required": ["markerMinPx"],
+              "properties": { "markerMinPx": { "not": { "$ref": "#/$defs/minimumHitTarget" } } }
+            },
+            "then": { "required": ["candidateListMinPx"] }
+          }
         }
       }
     },
@@ -427,6 +457,29 @@
       "additionalProperties": false,
       "required": ["width", "height"],
       "properties": { "width": { "$ref": "#/$defs/distance" }, "height": { "$ref": "#/$defs/distance" } }
+    },
+    "minimumHitTarget": {
+      "$ref": "#/$defs/targetSize",
+      "properties": { "width": { "minimum": 44 }, "height": { "minimum": 44 } }
+    },
+    "timelineMarkerFallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["markersRendered"],
+      "properties": {
+        "markersRendered": { "type": "boolean", "description": "Whether any .timeline-marker rendered across the tested states at this viewport." },
+        "markerMinPx": {
+          "$ref": "#/$defs/targetSize",
+          "description": "Smallest measured .timeline-marker width and height across tested states."
+        },
+        "candidateListMinPx": {
+          "$ref": "#/$defs/minimumHitTarget",
+          "description": "Smallest verified pointer-hit width and height of the equivalent .candidate-list a links for all excluded markers. The measurements artifact verifies each link's candidate identity and keyboard access."
+        }
+      },
+      "if": { "properties": { "markersRendered": { "const": true } } },
+      "then": { "required": ["markerMinPx"] },
+      "else": { "properties": { "markerMinPx": false, "candidateListMinPx": false } }
     },
     "comparisons": {
       "type": "object",
@@ -687,6 +740,12 @@
           "then": {
             "properties": {
               "stateMatrix": { "properties": { "availableEvents": { "$ref": "#/$defs/passed" } } },
+              "geometryChecks": {
+                "properties": {
+                  "desktop": { "$ref": "#/$defs/hasTimelineMarkers" },
+                  "mobile": { "$ref": "#/$defs/hasTimelineMarkers" }
+                }
+              },
               "interactionChecks": {
                 "properties": { "viewEvents": { "$ref": "#/$defs/passed" }, "eventDetail": { "$ref": "#/$defs/passed" } }
               }
@@ -702,6 +761,11 @@
           }
         }
       ]
+    },
+    "hasTimelineMarkers": {
+      "properties": {
+        "timelineMarkerFallback": { "properties": { "markersRendered": { "const": true } } }
+      }
     },
     "passingGeometry": {
       "required": ["desktop", "mobile", "breakpoints850_650_430", "mobileStackOrderVerified"],

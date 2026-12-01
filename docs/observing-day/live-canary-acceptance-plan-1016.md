@@ -62,7 +62,7 @@ checklist when that slice lands. [#1054][layout-pr] · [#1733][timeline-pr] ·
 | Timeline | `ObservingDayTimeline.Percent`, `CaptureSegments` and `HourTicks` use the elapsed half-open window. The `CoverageBin` is one minute and the painted capture band has a two-pixel visibility floor. `.timeline-track--unavailable` holds the unsupported quality lanes. The existing list/markers use `CreatedUtc` and report truncated history. `BuildSchedule` expands the active revision and marks a revision created after the day. [Timeline markup][timeline] · [timeline logic][timeline-code] · [timeline CSS][timeline-css] · [day service][day-service] | Select by observed interval before paging, clip cross-boundary observations, label creation-time fallback, and show only measured quality intervals. [AC1–AC6 follow-up][slice-delta] |
 | Products | `Cards`, `.product-slots` and `.product-slot` can show star trail, keogram and Daily Summary stills on the sunrise interpretation. `TimeLapseDayProducts` exists and can occupy a separate job-list slot. `NightlyProductSummary` already carries `SourceCount`, `FirstObservationUtc`, `LastObservationUtc` and `CreatedUtc`. The Day's `ProductFacts` reports composition/admitted counts and span. A configured sample is separately labeled. [Page markup][page] · [page logic][page-code] · [time-lapse component][video] · [nightly contracts][nightly] | Three primary slots for star trail, keogram and time-lapse, with Daily Summary below. Verify retained source count/span/creation time, scoped browse and exact identity. Verify that a newer job leaves the last published video available. [AC1–AC6 follow-up][slice-delta] |
 | Lower panels | `.day-columns` contains `.day-events` and `.day-automations`. `GetCoreAsync` reads candidates and filters `LocalAutomationRun.ScheduledForUtc` to the period. The page lists candidate workflow facts and `DefinitionId`. `CameraAgentTransientOperatorDetail` already exposes independent source, centered, assessment and final records. `LocalAutomationDefinition.Name`, `LocalAutomationRevision.RevisionSha256` and `LocalAutomationRun.RunKey` are durable sources for names and runs. [Page markup][page] · [day service][day-service] · [transient contracts][transients] · [automation contracts][automation] | Independent event preview/media/classification/confidence/observed duration/centered/review availability. Run names from the frozen occurrence or matching definition revision, with ID fallback and bounded-history disclosure. [AC1–AC6 handoff][slice] |
-| Failure and access | `LoadAsync` cancels the previous load, clears `_view`, resets the viewer and rejects superseded results. It serves the `Try again` button. The page CSS stacks the heading, hero and lower panels at 850px, the product grid at 650px and facts at 430px. Timeline CSS suppresses alternate ticks at 650px. `LargeImageViewer` traps keyboard focus and restores the trigger. [Page logic][page-code] · [page CSS][page-css] · [timeline CSS][timeline-css] · [viewer JS][viewer] | Same-date `Try again` and exact-image retry with focus restoration. Measure every enabled control, including glyph-sized candidate markers, and verify no stale day appears during navigation or failure. [AC1–AC6 handoff][slice] |
+| Failure and access | `LoadAsync` cancels the previous load, clears `_view`, resets the viewer and rejects superseded results. It serves the `Try again` button. The page CSS stacks the heading, hero and lower panels at 850px, the product grid at 650px and facts at 430px. Timeline CSS suppresses alternate ticks at 650px. `LargeImageViewer` traps keyboard focus and restores the trigger. [Page logic][page-code] · [page CSS][page-css] · [timeline CSS][timeline-css] · [viewer JS][viewer] | Same-date `Try again` and exact-image retry with focus restoration. Measure enabled controls, verify equivalent list links for glyph-sized timeline markers, and verify no stale day appears during navigation or failure. [AC1–AC6 handoff][slice] |
 
 ## AC7 · Freeze the real day and capture all three views
 
@@ -70,13 +70,17 @@ checklist when that slice lands. [#1054][layout-pr] · [#1733][timeline-pr] ·
 
 1. From the authenticated `/archive/calendar`, choose an ended real canary date
    with retained captures and a published representative. Use the **starting
-   sunrise** report date for the primary comparison. Write its exact `yyyy-MM-dd`
-   and resolved site IANA zone into `frozenSnapshot`. Read the resolved period
+   sunrise** report date for the primary comparison. Record `dayInterpretation`
+   as `sunrise` in `frozenSnapshot`, along with the exact `yyyy-MM-dd` and
+   resolved site IANA zone. An accepted live-canary manifest requires this
+   primary interpretation. Read the resolved period
    with `GET /api/v1/operations/gallery/calendar?from=DATE&to=DATE&calendar=hvo-sunrise-reporting-period-v1`,
    substituting the same selected date for both `DATE` values. Copy `StartUtc`
-   and `EndUtc` to `windowStartUtc` and `windowEndUtc` as RFC 3339 UTC instants.
-   Record the two local boundaries and offsets, the
-   sunrise period identity SHA-256 and the site/rules revision in the receipt.
+   and `EndUtc` to `windowStartUtc` and `windowEndUtc` as RFC 3339 UTC instants
+   ending in `Z` or `+00:00`. Copy the sunrise period's API `IdentitySha256`
+   verbatim into `sourcePeriodIdentitySha256`, preserving its hex case. Record
+   that identity, both local boundaries and offsets, and the site/rules
+   revision in the receipt.
    Use `[StartUtc, EndUtc)` with actual elapsed duration, including DST. For the
    explicit legacy-noon check, use `?calendar=hvo-noon-observing-day-v1` and
    resolve two consecutive local noons. Record it as a separate state/interaction
@@ -214,7 +218,22 @@ deployed build receipt. [Prototype CSS][prototype-css] · [page CSS][page-css]
 | Axis and bands | `.day-timeline-panel .night-timeline`, `.timeline-band`, `.timeline-hours`, `.timeline-key` → `.timeline-tracks`, `.timeline-track`, `.timeline-bar`, `.timeline-marker`, `.timeline-hours`, `.timeline-key` | Track edges and axis anchors share a horizontal origin/end within 2 CSS px. Compute expected band endpoints and marker centers independently as `track.left + track.width * clamp((instant - start) / (end - start), 0, 1)` using frozen UTC facts. Compare physical coordinates and also inspect inline percentages for the 2px capture visibility floor. Maximum axis/band error ≤2 CSS px and zero filled gaps, out-of-range marks or retimed observations. Use actual local labels/offsets. Compare alignment and the visual key to the reference with illustrative band lengths and prototype clock hours masked in a derived overlay. |
 | Card grid | `.daily-product-grid > .daily-product-card` → `.product-slots > .product-slot` | Compare leading/trailing edges relative to the grid and adjacent column/row gaps (`next.left − prior.right` or `next.top − prior.bottom`). Three primary slots. The largest edge or gap delta versus reference is ≤4 CSS px. The separately labeled Daily Summary and job history do not enter the three-slot count. |
 | Mobile stack | `.day-hero`, `.day-timeline-panel`, `.daily-product-grid`, `.day-detail-grid` → `.day-hero`, `.night-timeline`, `.product-slots`, `.day-columns` | At 390 × 844 verify DOM, visual and tab order. Heading/actions → image → facts → timeline/key → the three product slots → any separate summary/history → events → automations. Keep the event panel before automations. Compare `max(root.scrollWidth, body.scrollWidth) − root.clientWidth` (floor at zero). Zero horizontal overflow and no clipped off-screen control or panel pass. |
-| Hit targets and focus | Day controls, `.archive-subnav`, and open viewers | Measure actual pointer-hit width and height in CSS px for every enabled rendered control, including links, retry buttons and marker links. Use `getClientRects()` for wrapped controls so the bounding box excludes empty space. Scroll each into view and confirm `elementFromPoint` at its center and just inside its edges hits the control or its descendant. Both dimensions must be ≥44 with no interception. Record the known glyph-sized marker and its equivalent 44px list action separately. A smaller enabled control fails the size gate. |
+| Hit targets and focus | Day controls, `.archive-subnav`, and open viewers | Measure actual pointer-hit width and height in CSS px for every enabled control, including links, retry buttons and candidate list links. Use `getClientRects()` for wrapped controls. Scroll each into view and use `elementFromPoint` at the center and just inside the edges to check for interception. Every control included in `minInteractiveTargetPx` must provide a clear hit area of at least 44 × 44 CSS px. Apply the timeline marker rule below. |
+
+Include every enabled primary and equivalent control in `minInteractiveTargetPx`.
+The inspected stylesheet sets `.timeline-marker` to `1.1rem`. A glyph-sized
+marker may be excluded only if a verified `.candidate-list a` link reaches
+the same candidate and return route, is reachable by keyboard, and provides a
+clear hit area of at least 44 × 44 CSS px.
+In each viewport's `timelineMarkerFallback`, set `markersRendered` to `true`
+if any markers rendered. Record the smallest measured marker width and height
+as `markerMinPx` and, if applying the exemption, the smallest verified
+equivalent link width and height as `candidateListMinPx`. Keep the per-marker
+measurements, candidate IDs, link destinations and access checks in the
+measurement JSON. Include full-size markers and any markers without a verified
+equivalent in the minimum. An undersized marker without a verified equivalent
+fails the size check. Set `markersRendered` to `false` only when no markers
+rendered across the tested states. [Timeline CSS][timeline-css]
 
 At 851/850/849, 651/650/649 and 431/430/429 CSS px, hold height at 900 and
 record `matchMedia` plus computed columns/alignment just above, at and below
@@ -265,9 +284,10 @@ the checked canary range has no eligible retained item. Include a hashed
 inventory with its range, cutoff, query and result. If an item exists, exercise
 it on its own real date. Mark an unobserved mandatory state `blocked` and
 retain the exact missing condition. Repeat the hit-target, clipping and mobile
-overflow/order checks for these states and open viewers. Report the smallest
-hit width, smallest hit height and largest overflow across tested states at each
-size in `geometryChecks`. Preserve partial packets while evidence is pending.
+overflow/order checks for these states and open viewers. At each size, report
+the smallest included hit width and height, the timeline marker evidence and the
+largest overflow across all tested states in `geometryChecks`. Preserve
+partial packets while evidence is pending.
 
 ### Interaction recording
 
@@ -318,28 +338,91 @@ control through owner review and the issue's evidence retention period. Record
 the retention owner and location in the approved attachment record.
 
 Hash the final redacted bytes of every PNG, JSON and trace with SHA-256. Include
-each artifact's file and digest in the manifest, using `additionalArtifacts`
-for files without typed slots. Use a unique path for each distinct file. After
-the manifest is final, add it and every artifact to `SHA256SUMS` (excluding the
-checksum list itself). From the packet root, verify `sha256sum -c SHA256SUMS`
-and compare those results with each manifest digest. After preflight and freeze,
-initialize a live manifest with `pending` verdict and `not-run` case statuses.
+each artifact's file and lowercase digest from `sha256sum` in the manifest.
+Use `additionalArtifacts` for files without typed slots and a unique path for
+each distinct file. After the manifest is final, add it and every artifact to
+`SHA256SUMS` (excluding the checksum list itself). From the packet root, verify
+`sha256sum -c SHA256SUMS` and compare the results with each manifest digest.
+After preflight and freeze, initialize a live manifest with `pending` verdict
+and `not-run` case statuses.
 Fill `captures` and `geometryChecks` as evidence becomes available. Mark AC7
 `pass` before AC8 so the measurements are bound to the complete comparison.
-Validate with Draft 2020-12 and the date/time format checkers available in
-`jsonschema[format]`. Set `SCHEMA_FILE` to the schema's location and run this
-from the packet root.
+Use Python 3.11 or later with `jsonschema` installed. The `-P` option keeps
+the packet root off Python's default import path. The validator checks JSON
+syntax, duplicate keys, finite numbers and date/time formats. Set `SCHEMA_FILE`
+to the schema's location and run this from the packet root.
 
 ```bash
-python3 - "$SCHEMA_FILE" manifest.json <<'PY'
+python3 -P - "$SCHEMA_FILE" manifest.json <<'PY'
 import json
+import math
+import re
 import sys
+from datetime import date, datetime
 from pathlib import Path
+
 from jsonschema import Draft202012Validator, FormatChecker
 
-schema, manifest = (json.loads(Path(path).read_text()) for path in sys.argv[1:])
+
+def reject_constant(value):
+    raise ValueError(f"Non-finite JSON number {value}")
+
+
+def parse_finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        reject_constant(value)
+    return number
+
+
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def read_json(path):
+    with Path(path).open(encoding="utf-8") as handle:
+        return json.load(
+            handle,
+            parse_constant=reject_constant,
+            parse_float=parse_finite_float,
+            object_pairs_hook=reject_duplicate_keys,
+        )
+
+
+formats = FormatChecker()
+
+
+@formats.checks("date", raises=ValueError)
+def check_date(value):
+    return not isinstance(value, str) or date.fromisoformat(value).isoformat() == value
+
+
+@formats.checks("date-time", raises=ValueError)
+def check_utc(value):
+    if not isinstance(value, str):
+        return True
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+        r"(?:\.[0-9]{1,9})?(?:Z|\+00:00)",
+        value,
+    )
+    if match is None:
+        return False
+    # Check whole seconds after validating fractional precision and the UTC suffix.
+    datetime.fromisoformat(match.group(1))
+    return True
+
+
+if formats.conforms("2026-02-30T00:00:00Z", "date-time"):
+    raise RuntimeError("The date-time format checker accepted an impossible date")
+
+schema, manifest = (read_json(path) for path in sys.argv[1:])
 Draft202012Validator.check_schema(schema)
-formats = FormatChecker(formats=("date", "date-time"))
 Draft202012Validator(schema, format_checker=formats).validate(manifest)
 PY
 ```
@@ -357,8 +440,12 @@ values across entries or authenticate a reviewer.
 - [ ] **AC8** · Verify the passing geometry and breakpoint probes, real state
   evidence and interaction recordings. Require 0 cross-day image substitutions,
   0 fabricated cloud, usable or confirmed-meteor claims, and 0 horizontal
-  overflow at 390 × 844. All measured hit targets must meet 44 × 44 CSS px.
-  Keep missing or failing mandatory evidence blocked or failed.
+  overflow at 390 × 844. Verify the 44 × 44 CSS px minimum for primary and
+  equivalent hit targets and check the timeline marker measurements. If the
+  packet uses the equivalent-control exemption, the owner explicitly approves
+  it in the review record or requires enlarging and retesting
+  `.timeline-marker` before #1016 closes. Keep missing or failing mandatory
+  evidence blocked or failed.
 - [ ] **AC9** · The designated owner/reviewer approves the verified evidence
   and records their identity, UTC decision time and hashes of the reviewed
   content. The authorized owner attaches that content or its durable access
@@ -402,7 +489,7 @@ values across entries or authenticate a reviewer.
 [automation-api]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent/Endpoints/CameraAgentAutomationOperationsEndpoints.cs#L19
 [automations-page]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent/Components/Pages/AutomationsPage.razor#L1
 [transients]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent.Common/Transients/CameraAgentTransientOperatorContracts.cs
-[nightly]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent.Common/NightlyProducts/NightlyProductContracts.cs#L127
+[nightly]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent.Common/NightlyProducts/NightlyProductContracts.cs
 [nightly-links]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent/Services/CameraAgentNightlyProductUiService.cs#L215
 [video-contract]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent.Common/TimeLapses/CameraAgentTimeLapseContracts.cs#L60
 [video-links]: https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d3b50bacf0f06f890b4454466cc2a85bf34a9d05/src/HVO.SkyMonitor.CameraAgent/Services/TimeLapseLinks.cs#L3
