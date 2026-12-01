@@ -12,11 +12,15 @@ filing and linking the implementation issues, and explicit roadmap promotion.
 
 - Use the November 27, 2026 fresh-install Silo baseline. Qualify with generated
   fixtures and history admitted on the supported layout. Reuse the delivered V1
-  contracts and identities. Current-version upgrade, reinstall, migration and
-  rollback acceptance was superseded by the clean-start decision.
+  contracts and identities. The clean-start decision superseded upgrade,
+  reinstall, migration and rollback acceptance for pre-baseline installations.
   [#1964 release decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964#release-scope-decisions-nov-27-2026) ·
   [Silo clean-start contract](cameraagent-silo-cutover.md#2-clean-start-and-release-boundary) ·
   [Architecture §4.6](../projects/fireball-detection-v2-architecture.md#46-v1-contract-reuse-on-the-fresh-silo-baseline)
+
+  From 0.10.0-beta.1 onward, V2 schema changes add forward migrations from the
+  baseline and qualify upgrade, reinstall and rollback with populated new-layout
+  state ([install contract §6](../hvo-install-contract.md#6-upgrade-and-rollback)).
 - The built-in raw and RTSP paths, delivered scientific writers, and first-party
   CPU ONNX path can proceed with their listed inputs. Installable detectors,
   third-party models, GPU/NPU execution-provider plugins and external AI
@@ -26,13 +30,13 @@ filing and linking the implementation issues, and explicit roadmap promotion.
   [#141](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/141) ·
   [Architecture §1.2](../projects/fireball-detection-v2-architecture.md#12-conditional-seams-140-and-141)
 - The satellite issues retain their separate bounded activation under #1391.
-  The #527 source/model/policy checkpoint feeds #1402 contracts and fixtures.
-  After that checkpoint and #1402 delivery or a coordinated stack, #528
-  acquisition and #529 frozen-fixture propagation can proceed in parallel.
-  #529 needs #528 for live integration. #530 needs real snapshot and track
-  inputs and applicable measured-geometry acceptance (#523, #526, #1187).
-  V2 uses synthetic satellite confusers for qualification, so these issues
-  add no start gate to the core V2 drafts.
+  The #527 source/model/policy checkpoint fed the #1402 contracts and
+  fixtures. #1402, #528, #523 and #1187 were delivered and closed as completed.
+  #529, #530 and #1395 remain open. #529 uses #1402 fixtures for offline
+  propagation and #528 acquisition for live integration. #530 needs real
+  snapshot and track inputs and applicable measured-geometry acceptance
+  (#523, #526, #1187). The core V2 drafts can start independently of these
+  issues and use synthetic satellite confusers for qualification.
   [#1391](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391) ·
   [Bounded satellite activation](../roadmap.md#bounded-satellite-and-sky-context-activation--2026-10-19)
 
@@ -63,8 +67,8 @@ and provider, and event promotion and product contracts in architecture §4.
   in memory with unknown `optionsSha256` and the original recipe identity.
 - **Evidence** includes byte and hash comparisons against V1 goldens, V2
   canonical fixtures, rejection cases for unknown schema/locator/producer
-  and invalid timing or domain combinations, and a fresh-Silo still-frame
-  regression with stream mode off.
+  and invalid timing or domain combinations. Prove the V1 still-frame path is
+  unchanged on a fresh Silo install.
 
 ### V2-2 — VirtualSky Stream Fixture Generator & Harness
 
@@ -96,7 +100,8 @@ track linking.
 ### V2-4 — CameraAgent Volatile Ring Buffer & Event Promotion Coordinator
 
 Build the bounded RAM ring and optional NVMe spill, trigger pinning, incremental
-staging, and Silo segment/final event publication.
+staging, and Silo segment/final event publication. Add stream session,
+promotion and segment-publication tables alongside still-frame state.
 
 - **Dependencies** include the #1964 Silo contract and delivered durable
   admission/publication through #1968. Integrate V2-1 contracts, V2-3 trigger
@@ -116,6 +121,13 @@ staging, and Silo segment/final event publication.
   closed and protected with its segments, and unknown-ownership segments stay
   protected. Include state transitions, exact member hashes and P3/P4 visibility
   probes. [Architecture §6.2](../projects/fireball-detection-v2-architecture.md#62-silo-storage-cumulative-spool-ceiling-and-retention-alignment)
+
+  On a fresh Silo install with stream mode `Off`, admit and reopen V1
+  still-frame evidence and verify that the new stream tables stay empty.
+  Upgrade a populated baseline Silo install and prove existing V1 still-frame
+  rows reopen without backfill. With populated new-layout state, qualify
+  reinstall and verify rollback to the previous image on the same state
+  contract.
 
 ### V2-5 — Raw Stream Acquisition Adapter
 
@@ -212,15 +224,17 @@ detection, bench hardware behavior, and any separately authorized sky campaign.
   storage I/O, CPU and available accelerator utilization, power and temperature.
   Record hardware/software versions, commands, digests, trials and verdicts.
 
-## Roy's #143 closeout checklist
+## Closure conditions
 
-- [ ] Record approval of the Part 1 research, license review, architecture
-  decisions, and the scope and dependencies of these ten drafts on #143.
-- [ ] Authorize filing, then create and link the ten V2 issues from #143.
-  Record each V2 ID's GitHub issue number, its confirmed dependencies, and
-  the HIGH review and evidence gates. Keep the existing satellite trackers
-  under their activation record.
-- [ ] Record the `RM-008` promotion disposition on #143 and in the roadmap.
-  If deferred, record the remaining gate and keep #143 in research.
-- [ ] Verify the recorded approval, linked issues, and explicit promotion
-  before closing #143. Track runtime delivery and qualification on the V2 issues.
+The authoritative live status tracker for this handoff is
+[#143](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/143).
+
+- #143 records Roy's approval of the Part 1 research, license review,
+  architecture decisions, and the scope and dependencies of the ten drafts.
+- #143 records filing authorization and links the ten V2 implementation issues.
+  Each V2 ID has a GitHub issue number, confirmed dependencies, and HIGH review
+  and evidence gates. The satellite issues stay under their activation record.
+- #143 and the roadmap record the `RM-008` promotion disposition. If deferred,
+  #143 stays in research with the remaining gate recorded.
+- #143 closes after approval, issue linkage and explicit promotion are
+  recorded. The V2 issues track runtime delivery and qualification.
