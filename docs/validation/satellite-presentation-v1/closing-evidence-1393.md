@@ -1,6 +1,6 @@
 # Satellite presentation acceptance for #1393
 
-This is the software and virtual-camera closure record for the selected-site pass planner and capture overlays. Slice 2 starts at `90b8136163a5ea0b80aeb75af94a949cc95dfed1`. The pass-list directions and twilight in AC 1 also require Slice 1 at `b64ef2d0bdc89165bae1fd5e981fc42cb096a427`. The parent can be assessed for closure after both slices land. [Original issue and discussion](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1393) · [Slice 1](https://github.com/HualapaiValley/HVO.SkyMonitor/commit/b64ef2d0bdc89165bae1fd5e981fc42cb096a427)
+This is the software and virtual-camera closure record for the selected-site pass planner and capture overlays. Slice 1 supplied the pass-list directions and twilight for AC 1. Slice 2 started at `90b8136163a5ea0b80aeb75af94a949cc95dfed1` and closed #1393 when it merged into `development/v1`. Item 15 of #2237 records the subsequent diagnostic, fullscreen and browser-test refinements. [Original issue and discussion](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1393) · [Slice 1][slice1] · [Slice 2][slice2] · [Item 15][item15]
 
 ## Requirements and evidence
 
@@ -26,8 +26,9 @@ This is the software and virtual-camera closure record for the selected-site pas
 | [Per-contributor centered publication (#1963)][centered] | `e62a2da7be4ab38ada7f75af7e59aa6c7b21b5ef` |
 | [Source status, label options and horizon profile (#2144)][source] | `5955859c17f583d63af94a8e5e7dd7952bd374bb` |
 | [Independent planning controls and lunar context (#2150)][ux] | `126e4c3bd9e614c5e318c94f30e95c2527a20228` |
+| [Predicted-track layers and evidence (#2259)][slice2] | `935ba8b6d712ff81ff620ed2191958160d6a6d18` |
 
-The capture regressions cover both retained revision formats, shutter verification, layer readiness and cloud provenance. The rendering tests exercise the same SVG writer used by Current Sky. [SQLite publication tests](../../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/SqliteCaptureProcessingSchemaTests.SatellitePresentation.cs) · [Current Sky tests](../../../tests/HVO.SkyMonitor.CameraAgent.Tests/Components/CurrentSkyPageTests.SatellitePresentation.cs) · [Label layout tests](../../../tests/HVO.SkyMonitor.Processing.Tests/OrbitalTrackPresentationTests.cs) · [Browser acceptance](../../../tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/CameraAgentBrowserAcceptanceTests.SatellitePresentation.cs)
+The capture regressions cover both retained revision formats, shutter verification, layer readiness and cloud provenance. The real producer tests read the published revision back from SQLite to verify its status or rejection reason. The rendering tests exercise the same SVG writer used by Current Sky. [SQLite publication tests](../../../tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/SqliteCaptureProcessingSchemaTests.SatellitePresentation.cs) · [Producer tests](../../../tests/HVO.SkyMonitor.CameraAgent.Tests/Gallery/CameraAgentCenteredViewTests.SatellitePresentation.cs) · [Current Sky tests](../../../tests/HVO.SkyMonitor.CameraAgent.Tests/Components/CurrentSkyPageTests.SatellitePresentation.cs) · [Label layout tests](../../../tests/HVO.SkyMonitor.Processing.Tests/OrbitalTrackPresentationTests.cs) · [Browser acceptance](../../../tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/CameraAgentBrowserAcceptanceTests.SatellitePresentation.cs)
 
 ## Reproduce the browser evidence
 
@@ -63,6 +64,8 @@ Four of the five PNGs matched byte-for-byte across two successful Chromium runs.
 
 ## Focused verification
 
+The initial Slice 2 candidate at `282f1ff35cc798c484420ea3a00cb43689b9143a` produced these results.
+
 | Gate | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |
 | CameraAgent Unit, capture binding, Current Sky, planner and pass arcs | 161 | 0 | 0 |
@@ -73,6 +76,10 @@ Four of the five PNGs matched byte-for-byte across two successful Chromium runs.
 | Connection-pool cleanup contracts across 14 assemblies | 56 | 0 | 0 |
 
 All 356 results had a distinct TRX test ID and a matching definition. The Unit selectors used an invalid Docker endpoint. Release and Debug builds used SDK 10.0.402 and produced zero warnings and errors.
+
+The merged Slice 2 head at `f9c45a1aeea5c0608de0e270b630ae0e74093c68` added real-producer coverage for exact UTC shutter evidence, a one-tick shutter difference and a non-UTC status. Its Seattle browser case retries the assertion for the refreshed UTC timezone and timestamp. That head passed all three Chromium cases and ten consecutive Seattle repeats. [Slice 2 correction](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1393#issuecomment-7297896486) · [Merged PR][slice2]
+
+Item 15 exercises distinct producer reasons and Current Sky messages for a missing committed raw manifest, a mismatched raw descriptor, a foreign camera or run, an unreadable named shutter, a non-UTC interval and a genuine shutter mismatch. The producer also verifies idempotent replay of an archived rejection. The HVO browser case now waits for its refreshed planner and checks the local offset, timezone and UTC timestamp. The archived capture case opens the fullscreen disclosure and checks the interval, colors and placement below its control. [Item 15][item15]
 
 Three deliberate mutations each failed the expected test. Routing the prediction checkbox to the measured group failed the live DOM binding assertion. Comparing only the millisecond of shutter close admitted an interval one tick too long. Preferring the rounded raw descriptor over a recorded VirtualSky shutter also failed. The original code passed all three checks after restoration.
 
@@ -103,3 +110,5 @@ Each software gate targets `development/v1`. The browser covers geometric projec
 [centered]: https://github.com/HualapaiValley/HVO.SkyMonitor/pull/1963
 [engine]: https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2139
 [slice1]: https://github.com/HualapaiValley/HVO.SkyMonitor/commit/b64ef2d0bdc89165bae1fd5e981fc42cb096a427
+[slice2]: https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2259
+[item15]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2237#issuecomment-7299430691

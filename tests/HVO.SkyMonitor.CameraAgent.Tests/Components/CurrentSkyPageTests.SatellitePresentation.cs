@@ -99,6 +99,32 @@ public sealed partial class CurrentSkyPageTests
     }
 
     [TestMethod]
+    [DataRow("centered.satellite-raw-manifest-unavailable", "no committed raw manifest for this exposure")]
+    [DataRow("centered.satellite-raw-manifest-mismatch", "retained raw manifest differs from the contributor’s capture")]
+    [DataRow("centered.satellite-camera-run-mismatch", "retained shutter belongs to another camera or run")]
+    [DataRow("centered.satellite-named-shutter-unavailable", "observed shutter unavailable for this named virtual exposure")]
+    [DataRow("centered.satellite-interval-not-utc", "prediction interval uses a non-UTC offset")]
+    [DataRow("centered.satellite-exposure-mismatch", "prediction interval differs from the retained shutter interval")]
+    public void SatellitePresentationExplainsWhyTheContributorOverlayIsIncompatible(string reason, string message)
+    {
+        using var context = new BunitContext();
+        var (service, clock) = ConfigurePolling(context);
+        var reference = CenteredExposure(103, OperatorUiTestData.Now.AddSeconds(-30));
+        var other = CenteredExposure(105, OperatorUiTestData.Now.AddSeconds(-10));
+        var compatibility = new PresentationCompatibilityDescriptor(640, 480, new string('B', 64), new string('C', 64));
+        var rejected = new CenteredViewLayer(new(OrbitalTrackPresentation.CenteredLayerKind, CenteredViewLayerScope.Contributor,
+            other.Capture.CaptureId), 1, EvidencePin("rejected"), OperatorUiTestData.Now, CenteredViewReadiness.Incompatible, reason, null);
+        var view = CenteredStack(reference, [reference, other], 3, [rejected], compatibility);
+        service.CenteredCurrentSkyHandler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentCurrentSkyView>.Success(
+            CenteredSkyView(view, other, CenteredViewLiveState.Ready, clock.GetUtcNow())));
+
+        var cut = context.Render<CurrentSkyPage>();
+        var row = cut.WaitForElement(".centered-layer-controls [data-layer-kind=predicted-satellites][data-layer-readiness=Incompatible]");
+        Assert.AreEqual($"Incompatible · {message}", row.QuerySelector("small")!.TextContent);
+        Assert.IsTrue(row.QuerySelector("input")!.HasAttribute("disabled"));
+    }
+
+    [TestMethod]
     [DataRow("Available")]
     [DataRow("Unavailable")]
     [DataRow("Malformed")]

@@ -31,6 +31,12 @@ internal sealed class CenteredViewLayerProducer(
     ICenteredWindowRegistrationSource? registration = null) : ICenteredViewLayerProducer
 {
     private const string GeometryVersion = "centered-view-layer-mapping-v1";
+    internal const string SatelliteExposureMismatchReason = "centered.satellite-exposure-mismatch";
+    private const string SatelliteRawManifestUnavailableReason = "centered.satellite-raw-manifest-unavailable";
+    private const string SatelliteRawManifestMismatchReason = "centered.satellite-raw-manifest-mismatch";
+    private const string SatelliteCameraRunMismatchReason = "centered.satellite-camera-run-mismatch";
+    private const string SatelliteNamedShutterUnavailableReason = "centered.satellite-named-shutter-unavailable";
+    private const string SatelliteIntervalNotUtcReason = "centered.satellite-interval-not-utc";
 
     public async ValueTask<CenteredView?> PublishAsync(string baseId, CenteredViewLayerScope scope,
         ExposureProductLookup source, CenteredViewLayerStyle style, DateTimeOffset observedUtc,
@@ -115,9 +121,9 @@ internal sealed class CenteredViewLayerProducer(
         {
             if (contributor is null)
                 throw new InvalidDataException("A satellite segment requires a contributing exposure.");
-            if (!MatchesSatelliteShutter(sourceExposure, satellite.Exposure, evidence.SatelliteManifest))
+            if (GetSatelliteShutterRejection(sourceExposure, satellite.Exposure, evidence.SatelliteManifest) is { } rejection)
                 return await views.PublishLayerAsync(viewBase.BaseId, new(key, evidence.Lookup.Revision!.Value, evidence.Pin,
-                    observedUtc, CenteredViewReadiness.Incompatible, "centered.satellite-exposure-mismatch", null), token).ConfigureAwait(false);
+                    observedUtc, CenteredViewReadiness.Incompatible, rejection, null), token).ConfigureAwait(false);
             reason ??= satellite.Reason;
             partial |= satellite.Status == "Partial";
             if (!satellite.Renderable)
@@ -298,21 +304,35 @@ internal sealed class CenteredViewLayerProducer(
             .ConfigureAwait(false);
     }
 
-    internal static bool MatchesSatelliteShutter(CenteredViewExposure source, OrbitalUtcInterval interval, ArtifactManifestV2? manifest)
+    internal static bool IsSpecificSatelliteShutterRejection(string? reason) => reason is
+        SatelliteRawManifestUnavailableReason or SatelliteRawManifestMismatchReason or SatelliteCameraRunMismatchReason or
+        SatelliteNamedShutterUnavailableReason or SatelliteIntervalNotUtcReason;
+
+    internal static string? GetSatelliteShutterRejection(CenteredViewExposure source, OrbitalUtcInterval interval, ArtifactManifestV2? manifest)
     {
-        if (interval.StartUtc.Offset != TimeSpan.Zero || interval.EndUtc.Offset != TimeSpan.Zero ||
-            manifest is null || CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor) !=
+        if (interval.StartUtc.Offset != TimeSpan.Zero || interval.EndUtc.Offset != TimeSpan.Zero)
+            return SatelliteIntervalNotUtcReason;
+        if (manifest is null)
+            return SatelliteRawManifestUnavailableReason;
+        if (CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor) !=
             CaptureContractJson.ComputeDescriptorSha256(source.Input.Raw))
-            return false;
+            return SatelliteRawManifestMismatchReason;
         if (manifest.CenteredExposure is { Source: var admission } &&
             (admission.Camera != source.Input.Key.Camera || admission.RunId != source.Input.Key.RunId))
-            return false;
+            return SatelliteCameraRunMismatchReason;
+
+        var start = source.ExposureStartedUtc;
+        var end = source.ExposureEndedUtc;
         // A named virtual exposure can record more precise times than the raw descriptor.
-        // Once an observed shutter is declared, both of its exact endpoints are authoritative.
-        if (manifest.Scene?.VirtualExposure?.TimeMapping is VirtualExposureTimeMapping.ShutterUtc or VirtualExposureTimeMapping.FixedCelestialAndShutterUtc)
-            return VirtualSkyNamedPass.ReadObservedShutter(manifest.Scene, source.Input.Raw) is { } shutter &&
-                shutter.ScenarioStartUtc == interval.StartUtc && shutter.ScenarioEndUtc == interval.EndUtc;
-        return interval.StartUtc == source.ExposureStartedUtc && interval.EndUtc == source.ExposureEndedUtc;
+        if (manifest.Scene?.VirtualExposure?.TimeMapping is VirtualExposureTimeMapping.ShutterUtc or
+            VirtualExposureTimeMapping.FixedCelestialAndShutterUtc)
+        {
+            if (VirtualSkyNamedPass.ReadObservedShutter(manifest.Scene, source.Input.Raw) is not { } shutter)
+                return SatelliteNamedShutterUnavailableReason;
+            start = shutter.ScenarioStartUtc;
+            end = shutter.ScenarioEndUtc;
+        }
+        return interval.StartUtc == start && interval.EndUtc == end ? null : SatelliteExposureMismatchReason;
     }
 
     private async ValueTask<SourceLayer> ReadEvidenceAsync(ExposureProductLookup source, CenteredViewLayerStyle style, CancellationToken token)

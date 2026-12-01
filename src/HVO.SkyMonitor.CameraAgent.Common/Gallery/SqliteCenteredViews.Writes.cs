@@ -81,6 +81,16 @@ internal sealed partial class SqliteCenteredViews
         {
             if (existing.EvidenceOrder > layer.EvidenceOrder || availabilityObservation || Serialize(existing) == Serialize(layer))
                 return previous;
+            // Replaying the same rejected satellite evidence keeps its archived reason and revision.
+            if (existing is
+                {
+                    Key.Kind: OrbitalTrackPresentation.CenteredLayerKind,
+                    Readiness: CenteredViewReadiness.Incompatible,
+                    Reason: CenteredViewLayerProducer.SatelliteExposureMismatchReason
+                } &&
+                CenteredViewLayerProducer.IsSpecificSatelliteShutterRejection(layer.Reason) &&
+                Serialize(existing) == Serialize(layer with { Reason = existing.Reason }))
+                return previous;
             // The feed can observe expired or missing bytes at the original product order.
             // If the same product is recovered, retain the old view and append its restored presentation.
             // A pre-status revision can acquire the verified facts for the very same evidence.

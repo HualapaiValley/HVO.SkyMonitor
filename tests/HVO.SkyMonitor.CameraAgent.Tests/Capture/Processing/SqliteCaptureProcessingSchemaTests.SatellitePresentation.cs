@@ -101,36 +101,36 @@ public sealed partial class SqliteCaptureProcessingSchemaTests
         var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, raw, "frames/raw.bin") { Scene = scene };
         var interval = new OrbitalUtcInterval(start, shutter.ScenarioEndUtc);
         var descriptorInterval = new OrbitalUtcInterval(source.ExposureStartedUtc, source.ExposureEndedUtc);
-        Assert.IsTrue(CenteredViewLayerProducer.MatchesSatelliteShutter(source, descriptorInterval, manifest with { Scene = null }));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, descriptorInterval, null));
+        Assert.IsNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, descriptorInterval, manifest with { Scene = null }));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, descriptorInterval, null));
         var key = source.Input.Key;
         var attempt = new ExposureAttemptKey(key.Camera, key.RunId, 1, Guid.NewGuid());
         var bound = manifest with
         {
             CenteredExposure = new(attempt, attempt with { Ordinal = 2, AttemptId = Guid.NewGuid() }, new string('F', 64))
         };
-        Assert.IsTrue(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval, bound));
+        Assert.IsNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval, bound));
         var otherRun = source with { Input = source.Input with { Key = key with { RunId = Guid.NewGuid() } } };
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(otherRun, interval, bound));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(otherRun, interval, bound));
         var otherCamera = source with { Input = source.Input with { Key = key with { Camera = key.Camera with { CameraId = "other" } } } };
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(otherCamera, interval, bound));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, descriptorInterval, manifest));
-        Assert.IsTrue(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval, manifest));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(otherCamera, interval, bound));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, descriptorInterval, manifest));
+        Assert.IsNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval, manifest));
         var nonUtcOffset = TimeSpan.FromHours(1);
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { StartUtc = start.ToOffset(nonUtcOffset) }, manifest));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { EndUtc = interval.EndUtc.ToOffset(nonUtcOffset) }, manifest));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { StartUtc = start.AddTicks(-1) }, manifest));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval with { EndUtc = interval.EndUtc.AddTicks(1) }, manifest));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, new(start.AddMinutes(-3), start.AddMinutes(2)), manifest));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval, manifest with
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval with { StartUtc = start.ToOffset(nonUtcOffset) }, manifest));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval with { EndUtc = interval.EndUtc.ToOffset(nonUtcOffset) }, manifest));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval with { StartUtc = start.AddTicks(-1) }, manifest));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval with { EndUtc = interval.EndUtc.AddTicks(1) }, manifest));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, new(start.AddMinutes(-3), start.AddMinutes(2)), manifest));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval, manifest with
         {
             Descriptor = raw with
             {
                 Artifact = raw.Artifact with { ArtifactId = Guid.NewGuid() }
             }
         }));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval, manifest with { Scene = null }));
-        Assert.IsFalse(CenteredViewLayerProducer.MatchesSatelliteShutter(source, interval, manifest with
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval, manifest with { Scene = null }));
+        Assert.IsNotNull(CenteredViewLayerProducer.GetSatelliteShutterRejection(source, interval, manifest with
         {
             Scene = scene with { TransientScenario = scenario with { IntegrationEndUtc = interval.EndUtc.AddTicks(1) } }
         }));

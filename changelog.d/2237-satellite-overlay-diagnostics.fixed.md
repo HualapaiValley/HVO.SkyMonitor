@@ -1,0 +1,1 @@
+- Current Sky explains why a retained satellite overlay is unavailable and places its prediction evidence below the matching control in fullscreen. (#2237)
