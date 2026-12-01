@@ -191,7 +191,9 @@
                         <article class="product-slot @(sample is null ? "product-slot--pending" : "product-slot--sample")" data-product-kind="time-lapse" aria-label="Night time-lapse">
                             @if (video is not null)
                             {
-                                <a class="product-slot__media" href="@ArchiveCalendarPage.WithDayReturn(TimeLapseLinks.Detail(video.ProductId), view.Day.Day)" aria-label="Open the recorded daily time-lapse"><i class="bi bi-play-circle" aria-hidden="true"></i>Open video</a>
+                                <a class="product-slot__media" href="@ArchiveCalendarPage.WithDayReturn(TimeLapseLinks.Detail(video.ProductId), view.Day.Day)" aria-label="Open the recorded daily time-lapse">
+                                    <span class="product-slot__play"><i class="bi bi-play-circle" aria-hidden="true"></i>Open video</span>
+                                </a>
                             }
                             else if (sample is not null && dailyJob is null)
                             {
@@ -232,14 +234,16 @@
                             </div>
                         </article>
                     </div>
-                    <details class="daily-products__additional">
-                        <summary>Daily summary and time-lapse jobs</summary>
+                    <div class="daily-products__summary">
                         @StillTile(cards.Single(card => card.Kind == NightlyProductKind.DailySummary))
-                        @if (videos is { Jobs.Count: > 0 })
-                        {
+                    </div>
+                    @if (videos is { Jobs.Count: > 0 })
+                    {
+                        <details class="daily-products__additional">
+                            <summary>Time-lapse jobs</summary>
                             <TimeLapseDayProducts Day="@videos" DayReturn="@ArchiveCalendarPage.DayUrl(view.Day.Day)" Enabled="@_nightly.TimeLapseGenerationEnabled" />
-                        }
-                    </details>
+                        </details>
+                    }
                     var viewed = _viewerKind is { } viewedKind ? cards.Find(card => card.Kind == viewedKind) : null;
                     var viewedId = viewed?.Product?.ProductId;
                     <LargeImageViewer Open="@ViewerOpen(viewed, sample)" OpenChanged="ViewerOpenChanged" Eyebrow="@(viewed is null ? "Sample, not from this night" : "Nightly product")" Title="@ViewerTitle(viewed)" CloseLabel="Close the product viewer" Source="@ViewerSource(viewed)" Alt="@(viewed is null ? "" : $"Nightly {NightlyProductLinks.KindNoun(viewed.Kind)} of {DayTitle}")" TriggerId="@ViewerTriggerId" OnImageError="() => MarkViewedPreviewFailed(viewedId)">

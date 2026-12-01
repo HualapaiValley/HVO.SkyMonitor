@@ -38,7 +38,7 @@
         @foreach (var usableLane in new[] { true, false })
         {
             var measured = usableLane
-                ? QualitySamples.Where(sample => sample.Usable.HasValue || sample.Cloud is { Status: "Quantified", CoverageMillionths: not null })
+                ? QualitySamples.Where(HasQualityMeasurement)
                 : QualitySamples.Where(sample => sample.Cloud is { Status: "Quantified", CoverageMillionths: not null });
             var samples = measured.Where(sample => usableLane
                 ? sample.Usable == true || sample.Cloud?.CoverageMillionths == 0
@@ -71,7 +71,7 @@
             }
         </div>
     </div>
-    <div class="timeline-key"><span><i class="timeline-key__schedule"></i>Active schedule definition</span><span><i class="timeline-key__captures"></i>Exposure starts (@CoverageBinLabel bins)</span><span><i class="timeline-key__event"></i>Observation / fallback record time</span><span class="timeline-key__unavailable">@(QualitySamples.Count == 0 ? "Cloud/usable intervals: unavailable" : "Quality marks are individual exposure samples")</span></div>
+    <div class="timeline-key"><span><i class="timeline-key__schedule"></i>Active schedule definition</span><span><i class="timeline-key__captures"></i>Exposure starts (@CoverageBinLabel bins)</span><span><i class="timeline-key__event"></i>Observation / fallback record time</span><span class="timeline-key__unavailable">@(QualitySamples.Any(HasQualityMeasurement) ? "Quality marks are individual exposure samples" : "Cloud/usable intervals: unavailable")</span></div>
     <p class="night-timeline__note">Blank capture intervals are gaps in retained exposure starts, not evidence of cloud or unusable sky. The @CoverageBinLabel bins are a coverage estimate, not exposure duration. Candidate markers use the first observation, clipped at the day boundary. Record times are not verified observation times.</p>
     @if (DayCandidates.Any())
     {

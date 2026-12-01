@@ -63,20 +63,116 @@ are 369.20px wide and appear in one column before events and automations.
 | AC1 · Navigation | Direct and ranged capture/event links carry the selected date and calendar back to the day. The product library filters the exact report date. | `ArchivePagesTests`, `ObservedRangeSelectsFinalBoundsAcrossCreationDaysBeforePagingAndBindsItsCursor`, and the authenticated capture round trip in `ObservingDayEvidenceIntegrationTests`. |
 | AC2 · Night facts | Committed captures retain their exposure instants when duration is missing. The sum discloses its denominator. Usability means usable for source detection in a retained exposure measurement. Cloud reports the latest available assessment and its time. Event and review counts name the number of distinct events with final evidence. | `ObservingDayGalleryFactsTests` checks legacy/malformed durations, zero, and the next period boundary. `ObservingDayFidelityTests` exercises mixed quality, incomplete integration and independent review availability. |
 | AC3 · Timeline | Selection precedes pagination. A final event's observation bounds take precedence, then the candidate's center source, then creation time. Intervals crossing a boundary appear on both affected days. The marker clips to the visible period. Usability and cloud marks show only measured exposures. | SQLite `ObservedRange*` cases cover cross-day creation, overlap, sub-millisecond boundaries, paging and cursor provenance. Component tests verify positions, missing lanes, clipped sparse capture bins, DST and record-time labels. |
-| AC4 · Products | The primary grid has star trail, keogram and time-lapse slots. Each displays retained source count, observation span and creation time or an explicit unavailable state. The daily summary and job history remain accessible below it. Available videos and hourly segments belong to the selected source-period identity. | `ThreePrimarySlotsCarryLineageAndDayFilteredBrowseWithSeparateSummary`, `ArchivePagesTests`, daily-summary viewer and time-lapse state tests cover lineage, partial/missing records, viewer links, retry and alternate periods. |
+| AC4 · Products | The primary grid has star trail, keogram and time-lapse slots. Each displays retained source count, observation span and creation time or an explicit unavailable state. The Daily Summary tile is visible directly below the grid. Time-lapse job history has its own disclosure when jobs exist. Available videos and hourly segments belong to the selected source-period identity. | `ThreePrimarySlotsCarryLineageAndDayFilteredBrowseWithSeparateSummary`, `ArchivePagesTests`, daily-summary viewer and time-lapse state tests cover lineage, partial/missing records, viewer links, retry and alternate periods. |
 | AC5 · Events and automation | Source preview, detector classification and confidence, observed duration, centered status, and final review records have independent availability. Automation names come from the frozen occurrence or a matching definition revision, with the definition ID as fallback. | `CandidateMediaAssessmentFinalReviewAndCenteredEvidenceCanArriveSeparately` and `AutomationRowsPreferFrozenNamesThenMatchingRevisionsAndFinallyTheId` exercise independent sources, absent receipts, and renamed definitions. |
-| AC6 · Recovery and access | The page retries a failed day read at the same date and interpretation. A failed representative image retries that exact capture, with keyboard focus returned to its link. The long list provides a full-size alternative to overlapping timeline glyphs. | `SameDayRetryRecoversAndFailedPreviewRetriesExactlyTheOriginalCapture`, the existing stale-navigation tests, and `ObservingDayTimelineBrowserTests` cover the recovery, focus targets and responsive navigation. |
+| AC6 · Recovery and access | The page retries a failed day read at the same date and interpretation. A failed representative image retries that exact capture, and requests keyboard focus on its link. The long list provides a full-size alternative to overlapping timeline glyphs. | The bUnit retry test verifies same-day recovery, the exact preview URL and both focus calls. The stale-navigation tests exercise cancellation. Playwright verifies marker hit targets, keyboard focus styling and navigation to the candidate list on desktop and phone. |
 
-The gallery test reads a quantified cloud assessment from its retained Silo
-artifact and verifies that it appears only on the capture's observing day.
+The gallery tests read an actual processed exposure measurement and a quantified
+cloud assessment from retained Silo artifacts. At 32 completed cloud outputs
+the day reports complete quality history. At 33 it reports partial history and
+returns precisely the newest 32. A strict day-service test checks the observation
+range, the total across pages and an evidence request for each returned candidate.
+The events navigation test follows the rendered link for both calendars and
+checks the receiving page's time basis and UTC bounds down to the last tick.
 The automation store test renames a definition, reopens SQLite and checks the
 original name on both sides of the half-open day boundary. A queued generation
 request keeps the last published daily video and its lineage available.
+
+Six control cases passed in a mutation check. The tests then detected all
+eight independent changes. Three switched the day query to creation time,
+substituted page length for the total or skipped event evidence. The gallery
+cases caught a missing truncation flag and inverted usability. The timeline
+case caught a dropped cross-day marker. Both calendars detected the wrong
+time basis in the events link and a receiving page that ignored that basis.
 
 The SQL quality read checks the newest 32 completed outputs of each measurement
 type per day and discloses truncation. Cloud coverage and exposure usability
 are independent. A zero-cloud sample does not establish conditions between
 exposures. A local classifier score does not establish human review.
+
+## Observation range query
+
+The clean-start raw journal stores nullable first and last observation ticks on
+each candidate. SQLite maintains both in the transaction that inserts or changes
+a candidate, its receipt or its center-source evidence. Each bound prefers the
+final receipt, then the normalized center source, then the center in a legacy
+candidate payload. A missing start uses creation time and keeps the record-time
+label. The installer fingerprint and fresh-journal checks cover the new schema.
+An on-disk journal with the parent fingerprint requires a fresh install under
+the existing raw-ingress schema contract.
+
+One index seeks starts in the requested window and the preceding 24 hours.
+A second index covers intervals longer than 24 hours that started before that
+seek. Both branches apply exact tick bounds before counting and pagination.
+
+The benchmark uses each revision's compiled journal DDL and query factory.
+It inserts one deterministic candidate per hour in an in-memory database.
+Reserved, payload-only, normalized center-source and finalized records occur
+equally often. Each read must return the same 24 ordered IDs and exact total for
+the middle day. The table gives median warm-cache command time over 21 reads
+after three warm-ups, on Linux x64 with SQLite 3.53.3 and .NET SDK 10.0.402.
+It measures the SQL read including result consumption and identity checks.
+
+| Lifetime candidates | Parent `f25f4c85b` | delta1 |
+| ---: | ---: | ---: |
+| 1,000 | 2.2631 ms | 0.0900 ms |
+| 5,000 | 11.1022 ms | 0.0800 ms |
+| 20,000 | 37.0723 ms | 0.0894 ms |
+
+At 20,000 candidates, seeding the same mix in one transaction took 8.95 µs
+per candidate on the parent and 77.97 µs with the index. The database grew
+from 15,654,912 to 17,932,288 bytes. These costs include maintaining the
+two index trees and deriving the observation bounds when evidence changes.
+The fixture uses synthetic payloads and measures in-memory SQLite.
+
+All three sizes produced these exact `EXPLAIN QUERY PLAN` details.
+
+**Parent**
+
+```text
+CO-ROUTINE matches
+CO-ROUTINE (subquery-7)
+MATERIALIZE bounds
+SCAN transient_candidates
+SEARCH s USING INDEX sqlite_autoindex_transient_candidate_sources_2 (candidate_id=? AND evidence_id=?) LEFT-JOIN
+CORRELATED SCALAR SUBQUERY 2
+SCAN src VIRTUAL TABLE INDEX 3:
+CORRELATED SCALAR SUBQUERY 3
+SCAN src VIRTUAL TABLE INDEX 3:
+SCAN bounds
+SCAN (subquery-7)
+SCAN b
+SEARCH j USING INDEX sqlite_autoindex_transient_candidates_1 (candidate_id=?)
+SEARCH w USING INDEX sqlite_autoindex_transient_worker_candidates_1 (candidate_id=?) LEFT-JOIN
+USE TEMP B-TREE FOR ORDER BY
+```
+
+**delta1**
+
+```text
+CO-ROUTINE matches
+CO-ROUTINE (subquery-5)
+CO-ROUTINE hits
+COMPOUND QUERY
+LEFT-MOST SUBQUERY
+SEARCH transient_candidates USING INDEX ix_transient_observation_position (<expr>>? AND <expr><?)
+UNION ALL
+SEARCH transient_candidates USING INDEX ix_transient_observation_long_end (last_observed_utc_ticks>?)
+SCAN hits
+SCAN (subquery-5)
+SCAN b
+SEARCH j USING INDEX sqlite_autoindex_transient_candidates_1 (candidate_id=?)
+SEARCH w USING INDEX sqlite_autoindex_transient_worker_candidates_1 (candidate_id=?) LEFT-JOIN
+USE TEMP B-TREE FOR ORDER BY
+```
+
+To reproduce, build the Release CameraAgent test project at each revision.
+From the candidate, run the following command once per Release binary directory.
+The harness checks the selected IDs, total and indexed range plan. [Benchmark source](evidence/issue-1016/observation-query.cs)
+
+```bash
+dotnet run --file docs/validation/evidence/issue-1016/observation-query.cs -- "$release_binary_directory"
+```
 
 ## Required real-state evidence packet
 
@@ -111,16 +207,17 @@ records counts, timings, candidate SHA and merge base.
 
 ## Browser execution and qualification limitation (review O1)
 
-`ObservingDayTimelineBrowserTests` in CameraAgent.AcceptanceTests is tagged
-Integration. Run it explicitly with the Integration category and class filter,
-after provisioning the pinned Playwright Chromium headless shell. The owner
-ledger records executed/passed/skipped counters, browser version and artifacts.
-The real-host navigation cases use a disposable Kestrel host and synthetic day
-read model, with real app/base, authentication, router, CSS and Blazor. They
-exercise JavaScript-enabled fragment navigation and native no-JavaScript
-navigation at 1440x900 and 390x844; they are not retained real-day production
-acceptance. Focus transfer, viewport visibility/scroll, and Tab continuation are
-not asserted.
+The three Playwright classes run against pinned Chromium in CameraAgent.AcceptanceTests.
+`ObservingDayTimelineBrowserTests` uses synthetic candidates to check marker hit
+targets and keyboard focus styling. Its authenticated host cases check the
+qualified candidate-list link at 1440×900 and 390×844, including native
+fragment navigation with JavaScript disabled. `DailySummaryCalendarBrowserTests`
+follows the actual calendar link to the visible Daily Summary and verifies the
+published preview. `DailySummaryCalendarPreviewEvidenceTests` exercises the
+calendar preview's failure-evidence reporting. On Linux, all 5 timeline, 4
+calendar and 18 preview-evidence browser cases passed, along with the 3
+`ObservingDayEvidenceIntegrationTests` cases. The production comparison still
+requires the same frozen canary night.
 
 The development-v1 protected profile executes Unit, so it does not execute these
 browser cases. The full `ci.yml` Integration and CameraAgent Component selections

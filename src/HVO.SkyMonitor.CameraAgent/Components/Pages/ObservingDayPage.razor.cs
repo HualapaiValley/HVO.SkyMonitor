@@ -7,6 +7,7 @@ using HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
+using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
@@ -512,7 +513,7 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
     private async Task RetryPreviewAsync(Guid id)
     {
         _failedRepresentativePreviews.Remove(id);
-        await _representativeLink.FocusAsync();
+        await TryFocusAsync(_representativeLink);
     }
 
     private async Task RetryDayAsync()
@@ -520,7 +521,19 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
         var date = Date;
         var version = CalendarVersion;
         await LoadAsync();
-        if (_view is not null && Date == date && CalendarVersion == version) await _heading.FocusAsync();
+        if (_view is not null && Date == date && CalendarVersion == version)
+        {
+            await TryFocusAsync(_heading);
+        }
+    }
+
+    private static async Task TryFocusAsync(ElementReference target)
+    {
+        try { await target.FocusAsync(); }
+        catch (Exception exception) when (exception is JSDisconnectedException or JSException or InvalidOperationException)
+        {
+            // The element or its circuit can disappear while the retry is completing.
+        }
     }
 
     private async Task LoadAsync()

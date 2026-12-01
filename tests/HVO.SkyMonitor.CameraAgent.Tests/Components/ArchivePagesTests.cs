@@ -36,7 +36,11 @@ public sealed class ArchivePagesTests
     public void ObservingDay_CalendarReturnAndInvalidDateKeepTheSelectedInterpretation(string version)
     {
         using var context = new BunitContext();
-        Configure(context);
+        var captures = Configure(context);
+        var events = new RecordingTransientUiService();
+        context.Services.AddSingleton<ICameraAgentTransientUiService>(events);
+        context.Services.AddSingleton<ICameraAgentEventEvidenceUiService>(new CameraAgentEventEvidenceUiService(
+            events, captures, new ProcessingExecutionPagesTests.GraphUiService(), captures));
         var calendar = version == ObservingDayCalendar.LegacyNoonVersion ? Phoenix :
             ObservingDayCalendar.ForDeployment(DeploymentLocationSnapshot.Create("fixture", 1, "Fixture site", null,
                 DateTimeOffset.UnixEpoch, null, 35.347, -113.878, 850, "America/Phoenix"));
@@ -44,7 +48,7 @@ public sealed class ArchivePagesTests
         context.Services.AddSingleton<ICameraAgentObservingDayUiService>(new TestObservingDayUiService
         {
             Handler = (_, _) => ValueTask.FromResult(OperatorUiResult<CameraAgentObservingDayView>.Success(new(
-                new CameraAgentGalleryCalendarDay(day, 0, 0, null, null), [], TimeSpan.Zero, null, [], false, [], null, null, null)))
+                new CameraAgentGalleryCalendarDay(day, 0, 1, null, null), [], TimeSpan.Zero, null, [], true, [], null, null, null)))
         });
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         navigation.NavigateTo("/archive/day/2026-10-12?calendar=" + version);
@@ -54,6 +58,19 @@ public sealed class ArchivePagesTests
             Assert.IsNotNull(cut.Find(".day-facts"));
             Assert.AreEqual("/archive/calendar?month=2026-10&calendar=" + version,
                 cut.Find(".day-actions a[href^='/archive/calendar']").GetAttribute("href"));
+        });
+        var eventsUrl = cut.Find(".day-actions a[href^='/transients']").GetAttribute("href");
+        Assert.IsNotNull(eventsUrl);
+        StringAssert.Contains(eventsUrl, "&time=observation", StringComparison.Ordinal);
+        navigation.NavigateTo(eventsUrl);
+        var list = context.Render<TransientPage>();
+        list.WaitForAssertion(() =>
+        {
+            Assert.IsNotNull(events.LastQuery);
+            Assert.IsTrue(events.LastQuery.UseObservationTime);
+            Assert.AreEqual(day.StartUtc, events.LastQuery.FromUtc);
+            Assert.AreEqual(day.EndUtc.AddTicks(-1), events.LastQuery.ToUtc);
+            StringAssert.Contains(list.Find(".range-state").TextContent, "Candidate observation range", StringComparison.Ordinal);
         });
         navigation.NavigateTo("/archive/day/yesterday?calendar=" + version);
         var invalid = context.Render<ObservingDayPage>(parameters => parameters.Add(page => page.DateText, "yesterday"));

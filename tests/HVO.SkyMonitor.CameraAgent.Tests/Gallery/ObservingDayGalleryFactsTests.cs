@@ -19,22 +19,7 @@ public sealed class ObservingDayGalleryFactsTests
     public async Task DayReadsQuantifiedCloudFromItsExactRetainedArtifact()
     {
         using var fixture = await CameraAgentArtifactServiceTests.ArtifactFixture.CreateAsync().ConfigureAwait(false);
-        var raw = (await fixture.AddRawAsync().ConfigureAwait(false)).Manifest;
-        var input = raw.Descriptor.Artifact;
-        var recipe = ProcessingIdentity.CreateRecipeIdentity(input.Recipe).IdentitySha256;
-        var assessment = new CloudAssessmentV1(CloudAssessmentV1.CurrentSchemaVersion, CloudAssessmentStatus.Quantified,
-            CloudAssessmentQuality.Degraded, [CloudAssessmentReasonCodes.EnvironmentMissing], 0, 900_000,
-            new(1, 1, 850_000, 1, 0, 4, 0), [new(0, 0, 0, 0, 2, 2, 4, 4, 0, 1_000_000, false)], null,
-            new(input.ArtifactId, FrameArtifactRole.Raw, input.Variant, recipe),
-            new(Guid.NewGuid(), FrameArtifactRole.Calibrated, "clear", recipe),
-            new(0, ushort.MaxValue, ushort.MaxValue, "calibration", "mask", "sensor", "processing"),
-            new(CloudAssessmentEnvironmentV1.CurrentSchemaVersion, CaptureSolarRegime.Night,
-                EnvironmentalObservationMatchStatus.Missing, null, null, false), recipe, [new("cloud", "v1")]);
-        var payload = CloudAssessmentJson.Serialize(assessment);
-        await fixture.AddOutputAsync(raw, FrameArtifactRole.Metadata, mediaType: "application/json",
-            width: payload.Length, height: 1, payload: payload, recipeName: BuiltInProcessingRecipes.CloudAssessment)
-            .ConfigureAwait(false);
-
+        var raw = await AddCloudSampleAsync(fixture, 900_000).ConfigureAwait(false);
         var archive = (ICameraAgentArchive)fixture.Gallery;
         var exposure = raw.Descriptor.Timing.ExposureStartedUtc;
         var day = archive.ObservingDays.SelectVersion(ObservingDayCalendar.LegacyNoonVersion).Resolve(exposure);
@@ -49,6 +34,53 @@ public sealed class ObservingDayGalleryFactsTests
         var next = await archive.GetObservingDayAsync(day.Date.AddDays(1), day.CalendarVersion, CancellationToken.None).ConfigureAwait(false);
         Assert.IsNotNull(next);
         Assert.IsEmpty(next.QualitySamples);
+    }
+
+    [TestMethod]
+    public async Task ThirtyThirdMeasuredCaptureTruncatesQualityHistoryToTheNewestThirtyTwo()
+    {
+        using var fixture = await CameraAgentArtifactServiceTests.ArtifactFixture.CreateAsync().ConfigureAwait(false);
+        var archive = (ICameraAgentArchive)fixture.Gallery;
+        var first = await AddCloudSampleAsync(fixture, 900_000).ConfigureAwait(false);
+        var day = archive.ObservingDays.SelectVersion(ObservingDayCalendar.LegacyNoonVersion)
+            .Resolve(first.Descriptor.Timing.ExposureStartedUtc);
+        for (var index = 1; index < 32; index++)
+        {
+            await AddCloudSampleAsync(fixture, 900_000 + index).ConfigureAwait(false);
+        }
+        var full = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(full);
+        Assert.HasCount(32, full.QualitySamples);
+        Assert.IsFalse(full.QualitySamplesTruncated);
+
+        await AddCloudSampleAsync(fixture, 900_032).ConfigureAwait(false);
+        var partial = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(partial);
+        Assert.AreEqual(33L, partial.Day.CaptureCount);
+        Assert.IsTrue(partial.QualitySamplesTruncated);
+        CollectionAssert.AreEqual(Enumerable.Range(900_001, 32).Reverse().ToArray(),
+            partial.QualitySamples.Select(sample => sample.Cloud!.ConfidenceMillionths!.Value).ToArray());
+    }
+
+    private static async Task<ArtifactManifestV2> AddCloudSampleAsync(CameraAgentArtifactServiceTests.ArtifactFixture fixture, int confidence)
+    {
+        var raw = (await fixture.AddRawAsync().ConfigureAwait(false)).Manifest;
+        var input = raw.Descriptor.Artifact;
+        var recipe = ProcessingIdentity.CreateRecipeIdentity(input.Recipe).IdentitySha256;
+        var assessment = new CloudAssessmentV1(CloudAssessmentV1.CurrentSchemaVersion, CloudAssessmentStatus.Quantified,
+            CloudAssessmentQuality.Degraded, [CloudAssessmentReasonCodes.EnvironmentMissing], 0, confidence,
+            new(1, 1, 850_000, 1, 0, 4, 0), [new(0, 0, 0, 0, 2, 2, 4, 4, 0, 1_000_000, false)], null,
+            new(input.ArtifactId, FrameArtifactRole.Raw, input.Variant, recipe),
+            new(Guid.NewGuid(), FrameArtifactRole.Calibrated, "clear", recipe),
+            new(0, ushort.MaxValue, ushort.MaxValue, "calibration", "mask", "sensor", "processing"),
+            new(CloudAssessmentEnvironmentV1.CurrentSchemaVersion, CaptureSolarRegime.Night,
+                EnvironmentalObservationMatchStatus.Missing, null, null, false), recipe, [new("cloud", "v1")]);
+        var payload = CloudAssessmentJson.Serialize(assessment);
+        await fixture.AddOutputAsync(raw, FrameArtifactRole.Metadata, mediaType: "application/json",
+            width: payload.Length, height: 1, payload: payload, recipeName: BuiltInProcessingRecipes.CloudAssessment)
+            .ConfigureAwait(false);
+
+        return raw;
     }
 
     [TestMethod]

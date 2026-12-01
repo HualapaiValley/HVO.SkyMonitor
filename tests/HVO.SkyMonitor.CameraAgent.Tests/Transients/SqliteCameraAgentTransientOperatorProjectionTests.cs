@@ -817,7 +817,7 @@ public sealed partial class SqliteCameraAgentTransientOperatorProjectionTests
 
         internal SqliteCameraAgentTransientOperatorProjection Projection { get; }
 
-        internal static async Task<Fixture> CreateAsync()
+        internal static async Task<Fixture> CreateAsync(bool observationIndex = false)
         {
             var root = Directory.CreateTempSubdirectory("hvo-transient-operator-").FullName;
             Directory.CreateDirectory(Path.Combine(root, "journal"));
@@ -837,6 +837,8 @@ public sealed partial class SqliteCameraAgentTransientOperatorProjectionTests
                     submission_payload BLOB,
                     acknowledgement_payload_sha256 TEXT,
                     acknowledgement_payload BLOB,
+                    first_observed_utc_ticks INTEGER,
+                    last_observed_utc_ticks INTEGER,
                     created_unix_ms INTEGER NOT NULL,
                     updated_unix_ms INTEGER NOT NULL
                 );
@@ -850,6 +852,14 @@ public sealed partial class SqliteCameraAgentTransientOperatorProjectionTests
                     assessment_execution_json BLOB
                 );
                 """).ConfigureAwait(false);
+            if (observationIndex)
+            {
+                await fixture.ExecuteAsync("""
+                    CREATE TABLE transient_candidate_sources (
+                        candidate_id TEXT, evidence_id TEXT, observation_started_utc_ticks INTEGER,
+                        observation_ended_utc_ticks INTEGER, PRIMARY KEY(candidate_id, evidence_id));
+                    """ + TransientObservationIndex.SchemaSql).ConfigureAwait(false);
+            }
             return fixture;
         }
 

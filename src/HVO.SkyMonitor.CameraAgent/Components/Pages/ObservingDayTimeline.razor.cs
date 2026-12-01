@@ -17,6 +17,8 @@ public sealed partial class ObservingDayTimeline : ComponentBase
     [Parameter] public IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)>? ScheduleWindows { get; set; }
     [Parameter] public IReadOnlyList<CameraAgentTransientOperatorCandidate> Candidates { get; set; } = [];
     [Parameter] public IReadOnlyList<ObservingDayQualitySample> QualitySamples { get; set; } = [];
+    private static bool HasQualityMeasurement(ObservingDayQualitySample sample)
+        => sample.Usable.HasValue || sample.Cloud is { Status: "Quantified", CoverageMillionths: not null };
     private IEnumerable<CameraAgentTransientOperatorCandidate> DayCandidates => Candidates.Where(candidate => candidate.Intersects(Day.StartUtc, Day.EndUtc));
     private string MarkerLabel(CameraAgentTransientOperatorCandidate candidate)
         => (candidate.ObservationStartedUtc.HasValue ? "Candidate observed " : "Candidate recorded ") + LocalTime(candidate.TimelineUtc);

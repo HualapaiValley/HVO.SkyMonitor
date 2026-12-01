@@ -73,7 +73,8 @@ public sealed class ObservingDayFidelityTests
         {
             Day = new(Day, 3, 0, at, at.AddHours(2)),
             ExposureInstantsUtc = [at, at.AddHours(1), at.AddHours(2)],
-            KnownDurationCount = 2, TotalIntegration = TimeSpan.FromSeconds(15),
+            KnownDurationCount = 2,
+            TotalIntegration = TimeSpan.FromSeconds(15),
             QualitySamples = [new(at, true), new(at.AddHours(1), false),
                 new(at.AddHours(2), Cloud: new("Available", "Quantified", "Good", 275000, 600000, [], false, null, null, null))],
             QualitySamplesTruncated = true
@@ -90,14 +91,51 @@ public sealed class ObservingDayFidelityTests
     }
 
     [TestMethod]
+    public void CandidateCrossingTheStartHasOneMarkerClippedToTheDayBoundary()
+    {
+        var crossing = new CameraAgentTransientOperatorCandidate(Guid.NewGuid(), Guid.NewGuid(), "Complete",
+            "Validated", "finalized", Day.EndUtc.AddHours(1), Day.EndUtc.AddHours(1), "Available", "Absent", "Absent", "Available")
+        {
+            ObservationStartedUtc = Day.StartUtc.AddTicks(-1),
+            ObservationEndedUtc = Day.StartUtc.AddTicks(1)
+        };
+        var endsAtStart = crossing with { CandidateId = Guid.NewGuid(), ObservationEndedUtc = Day.StartUtc };
+        var startsAtEnd = crossing with { CandidateId = Guid.NewGuid(), ObservationStartedUtc = Day.EndUtc, ObservationEndedUtc = Day.EndUtc };
+        using var context = Context(EmptyDay() with { Candidates = [endsAtStart, crossing, startsAtEnd] }, out _);
+        var marker = Render(context).FindAll(".timeline-marker").Single();
+        Assert.AreEqual("left: 0%", marker.GetAttribute("style"));
+        StringAssert.StartsWith(marker.GetAttribute("href"), $"/transients/{crossing.CandidateId:D}?", StringComparison.Ordinal);
+        StringAssert.StartsWith(marker.TextContent, "Candidate observed", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void UnquantifiedCloudAloneLeavesBothLanesAndTheirLegendUnavailable()
+    {
+        using var context = Context(EmptyDay() with
+        {
+            QualitySamples = [new(Day.StartUtc, Cloud: new("Available", "Indeterminate", null, null, null, [], false, null, null, null))]
+        }, out _);
+        var cut = Render(context);
+        Assert.HasCount(2, cut.FindAll(".timeline-track--unavailable"));
+        Assert.IsEmpty(cut.FindAll(".quality-sample"));
+        StringAssert.Contains(cut.Find(".timeline-key").TextContent, "Cloud/usable intervals: unavailable", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public void CandidateMediaAssessmentFinalReviewAndCenteredEvidenceCanArriveSeparately()
     {
         var at = Day.StartUtc + Day.Duration / 4;
         var candidate = new CameraAgentTransientOperatorCandidate(Guid.NewGuid(), Guid.NewGuid(), "Complete", "Validated",
             "finalized", Day.EndUtc.AddDays(1), Day.EndUtc.AddDays(1), "Available", "Absent", "Available", "Available")
         { ObservationStartedUtc = at, ObservationEndedUtc = at.AddSeconds(2.14) };
-        var second = candidate with { CandidateId = Guid.NewGuid(), EventId = Guid.NewGuid(), ObservationStartedUtc = null,
-            ObservationEndedUtc = null, CreatedUtc = at.AddHours(2) };
+        var second = candidate with
+        {
+            CandidateId = Guid.NewGuid(),
+            EventId = Guid.NewGuid(),
+            ObservationStartedUtc = null,
+            ObservationEndedUtc = null,
+            CreatedUtc = at.AddHours(2)
+        };
         var final = new CameraAgentTransientFinalEvidence("Available", "Validated", FirstObservedUtc: at,
             LastObservedUtc: at.AddSeconds(2.14), ReviewCount: 1, LatestReviewDisposition: "Confirmed");
         var detail = new CameraAgentTransientOperatorDetail(candidate, new("Available", at, null, 0, null, null, []),
@@ -111,12 +149,18 @@ public sealed class ObservingDayFidelityTests
                 raw.ArtifactId, PreviewUrl: new Uri("/exact-frame", UriKind.Relative))])), null);
         var view = EmptyDay() with
         {
-            Day = new(Day, 0, 2, null, null), Candidates = [candidate, second],
+            Day = new(Day, 0, 2, null, null),
+            Candidates = [candidate, second],
             EventEvidence = new Dictionary<Guid, CameraAgentEventEvidenceView>
             {
                 [candidate.CandidateId] = new(detail, []),
-                [second.CandidateId] = new(detail with { Candidate = second, AssessmentEvidence = new("Absent"),
-                    FinalEvidence = new("Pending"), CenteredEvidence = new("Available", true) }, [frame])
+                [second.CandidateId] = new(detail with
+                {
+                    Candidate = second,
+                    AssessmentEvidence = new("Absent"),
+                    FinalEvidence = new("Pending"),
+                    CenteredEvidence = new("Available", true)
+                }, [frame])
             }
         };
         using var context = Context(view, out _);
@@ -151,7 +195,8 @@ public sealed class ObservingDayFidelityTests
         StringAssert.Contains(facts, "Observation span" + ObservingDayPage.LocalSpan(product.FirstObservationUtc, product.LastObservationUtc, Day.TimeZoneId), StringComparison.Ordinal);
         StringAssert.Contains(facts, "Created" + TimeZoneInfo.ConvertTimeBySystemTimeZoneId(product.CreatedUtc, Day.TimeZoneId)
             .ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), StringComparison.Ordinal);
-        Assert.IsNotNull(cut.Find("details [data-product-kind='daily summary']"));
+        var summary = cut.Find(".product-slots + .daily-products__summary [data-product-kind='daily summary']");
+        Assert.IsNull(summary.Closest("details"));
         var url = new Uri(new Uri("https://example.test"), cut.Find(".daily-products header a").GetAttribute("href"));
         var query = QueryHelpers.ParseQuery(url.Query);
         Assert.AreEqual(Day.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), query["day"].ToString());
@@ -174,13 +219,27 @@ public sealed class ObservingDayFidelityTests
         var hour = new CameraAgentTimeLapseProduct(Guid.NewGuid(), sha, Guid.NewGuid(), Day.Date, window.ReportingPeriod.IdentitySha256,
             window.IdentitySha256, timeline.StartUtc, timeline.EndUtc, false, sha, timeline, [], [],
             new Dictionary<string, int>(), encoding, timeline.EndUtc);
-        var daily = hour with { ProductId = Guid.NewGuid(), JobId = Guid.NewGuid(), IsDaily = true, EndUtc = window.EndUtc,
-            Timeline = null, CreatedUtc = window.EndUtc.AddMinutes(5), SegmentProductIds = [hour.ProductId], HasGaps = true };
+        var daily = hour with
+        {
+            ProductId = Guid.NewGuid(),
+            JobId = Guid.NewGuid(),
+            IsDaily = true,
+            EndUtc = window.EndUtc,
+            Timeline = null,
+            CreatedUtc = window.EndUtc.AddMinutes(5),
+            SegmentProductIds = [hour.ProductId],
+            HasGaps = true
+        };
         var job = new CameraAgentTimeLapseJob(daily.JobId, occurrence, window, null,
             new TimeLapseOptions().Freeze(NightlyProductFixture.Configuration()), CameraAgentTimeLapseState.Produced,
             daily.CreatedUtc, null, daily.ProductId);
-        var nextJob = job with { JobId = Guid.NewGuid(), State = CameraAgentTimeLapseState.Queued,
-            UpdatedUtc = daily.CreatedUtc.AddMinutes(2), ProductId = null };
+        var nextJob = job with
+        {
+            JobId = Guid.NewGuid(),
+            State = CameraAgentTimeLapseState.Queued,
+            UpdatedUtc = daily.CreatedUtc.AddMinutes(2),
+            ProductId = null
+        };
         using var context = Context(EmptyDay(), out _);
         context.Services.GetRequiredService<TestNightlyProductUiService>().DayHandler = date =>
             OperatorUiResult<CameraAgentNightlyDayView>.Success(new(new(date, [], []), null)
@@ -201,8 +260,12 @@ public sealed class ObservingDayFidelityTests
     [TestMethod]
     public void MissingDurationsAndUnmeasuredSkyNeverBecomeAZeroMeasurement()
     {
-        var view = EmptyDay() with { Day = new(Day, 1, 0, Day.StartUtc, Day.StartUtc),
-            ExposureInstantsUtc = [Day.StartUtc], KnownDurationCount = 0 };
+        var view = EmptyDay() with
+        {
+            Day = new(Day, 1, 0, Day.StartUtc, Day.StartUtc),
+            ExposureInstantsUtc = [Day.StartUtc],
+            KnownDurationCount = 0
+        };
         using var context = Context(view, out _);
         var cut = Render(context);
         var facts = cut.Find(".day-facts").TextContent;
@@ -223,8 +286,12 @@ public sealed class ObservingDayFidelityTests
             "operator", null, null, null, null, [new(1, run.RevisionSha256, def, false, Day.StartUtc, "operator", null)]);
         var state = LocalAutomationOperatorState.Empty with { Definitions = [current] };
         var runs = new[] { run with { Occurrence = occurrence }, run with { Sequence = 2 }, run with { Sequence = 3, RevisionSha256 = "lost" } };
-        var view = EmptyDay() with { AutomationRuns = runs, AutomationNames = runs.ToDictionary(r => r.Sequence,
-            r => CameraAgentObservingDayUiService.HistoricalName(r, state)) };
+        var view = EmptyDay() with
+        {
+            AutomationRuns = runs,
+            AutomationNames = runs.ToDictionary(r => r.Sequence,
+            r => CameraAgentObservingDayUiService.HistoricalName(r, state))
+        };
         using var context = Context(view, out _);
         var cut = Render(context);
         CollectionAssert.AreEqual(new[] { def.Name, def.Name, def.DefinitionId },
@@ -246,8 +313,12 @@ public sealed class ObservingDayFidelityTests
             await fixture.Store.RecordTerminalRunAsync(entry, scheduled.ToString("O", CultureInfo.InvariantCulture),
                 scheduled, LocalAutomationRunOutcome.Skipped, "Recorded outcome", null, token).ConfigureAwait(false);
         }
-        var renamed = await fixture.Store.SaveAsync(request with { Name = "Later name", ExpectedVersion = entry.Version,
-            IdempotencyKey = Guid.NewGuid().ToString("N") }, token).ConfigureAwait(false);
+        var renamed = await fixture.Store.SaveAsync(request with
+        {
+            Name = "Later name",
+            ExpectedVersion = entry.Version,
+            IdempotencyKey = Guid.NewGuid().ToString("N")
+        }, token).ConfigureAwait(false);
         Assert.AreEqual(LocalAutomationCommandStatus.Applied, renamed.Status);
         await fixture.RestartAsync().ConfigureAwait(false);
 

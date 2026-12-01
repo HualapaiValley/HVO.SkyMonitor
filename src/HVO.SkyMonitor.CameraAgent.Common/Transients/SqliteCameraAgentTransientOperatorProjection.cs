@@ -53,9 +53,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         await _rawIngress.InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         var hasRuntime = await RuntimeTableExistsAsync(connection, cancellationToken).ConfigureAwait(false);
-        var hasSources = query.UseObservationTime &&
-            await TableExistsAsync(connection, "transient_candidate_sources", cancellationToken).ConfigureAwait(false);
-        using var command = CreateSummaryCommand(connection, cursor, from, to, pageSize, hasRuntime, query.UseObservationTime, hasSources);
+        using var command = CreateSummaryCommand(connection, cursor, from, to, pageSize, hasRuntime, query.UseObservationTime);
         long? total = query.UseObservationTime ? 0 : null;
         var rows = new List<SummaryRow>(pageSize + 1);
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
@@ -693,7 +691,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         long? from,
         long? to,
         int pageSize,
-        bool hasRuntime, bool observed, bool hasSources)
+        bool hasRuntime, bool observed)
     {
         var command = connection.CreateCommand();
         var runtimeColumns = hasRuntime
@@ -706,53 +704,34 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         // center source locates the candidate; surrounding context frames are not event duration.
         // Preserve tick precision at sunrise and for two observations within the same millisecond.
         var cte = string.Empty;
-        var journal = "transient_candidates";
+        var journal = "transient_candidates j";
         var position = "j.created_unix_ms";
         var bounds = string.Empty;
         if (observed)
         {
-            connection.CreateFunction("utc_ticks", (string? stamp) => DateTimeOffset.TryParse(stamp,
-                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal,
-                out var time) ? time.UtcTicks : (long?)null, isDeterministic: true);
-            var centerJoin = hasSources ? """
-                LEFT JOIN transient_candidate_sources s ON s.candidate_id = c.candidate_id
-                    AND s.evidence_id = replace(json_extract(c.candidate_json, '$.centerEvidenceId'), '-', '')
-                """ : string.Empty;
-            var centerStart = hasSources ? "s.observation_started_utc_ticks" : "NULL";
-            var centerEnd = hasSources ? "s.observation_ended_utc_ticks" : "NULL";
-            var payloadCenter = """
-                FROM json_each(c.candidate_json, '$.contextSources') src
-                WHERE CASE WHEN src.type = 'object' THEN json_extract(src.value, '$.evidenceId') END
-                    = json_extract(c.candidate_json, '$.centerEvidenceId')
-                LIMIT 1
-                """;
+            // A range seek covers all starts in the window and up to one day before it.
+            // Longer intervals starting before that seek have their own sparse end index.
+            var start = TransientObservationIndex.Position;
             cte = $"""
-                WITH documents AS (
-                    SELECT candidate_id, created_unix_ms,
-                        CASE WHEN json_valid(CAST(candidate_payload AS TEXT)) THEN CAST(candidate_payload AS TEXT) END AS candidate_json,
-                        CASE WHEN json_valid(CAST(finalization_payload AS TEXT)) THEN CAST(finalization_payload AS TEXT) END AS final_json
+                WITH hits AS (
+                    SELECT candidate_id, first_observed_utc_ticks, last_observed_utc_ticks, {start} AS position
                     FROM transient_candidates
-                ), bounds AS MATERIALIZED (
-                    SELECT c.candidate_id,
-                        coalesce(utc_ticks(json_extract(c.final_json, '$.event.firstObservedUtc')), {centerStart},
-                            (SELECT utc_ticks(json_extract(src.value, '$.observationStartedUtc')) {payloadCenter})) AS first_tick,
-                        coalesce(utc_ticks(json_extract(c.final_json, '$.event.lastObservedUtc')), {centerEnd},
-                            (SELECT utc_ticks(json_extract(src.value, '$.observationEndedUtc')) {payloadCenter})) AS last_tick,
-                        c.created_unix_ms * {TimeSpan.TicksPerMillisecond} + {DateTimeOffset.UnixEpoch.UtcTicks} AS created_tick
-                    FROM documents c {centerJoin}
+                    WHERE {start} BETWEEN $lookback AND $to
+                        AND ({start} >= $from OR (first_observed_utc_ticks IS NOT NULL AND last_observed_utc_ticks > $from))
+                    UNION ALL
+                    SELECT candidate_id, first_observed_utc_ticks, last_observed_utc_ticks, first_observed_utc_ticks
+                    FROM transient_candidates
+                    WHERE {TransientObservationIndex.LongInterval}
+                        AND last_observed_utc_ticks > $from AND first_observed_utc_ticks < $lookback
                 ), matches AS (
-                    SELECT *, coalesce(first_tick, created_tick) AS position, count(*) OVER () AS total
-                    FROM bounds
-                    WHERE (coalesce(first_tick, created_tick) >= $from OR (first_tick IS NOT NULL AND last_tick > $from))
-                      AND coalesce(first_tick, created_tick) <= $to
+                    SELECT *, count(*) OVER () AS total FROM hits
                 )
                 """;
-            journal = "matches b JOIN transient_candidates";
+            journal = "matches b JOIN transient_candidates j ON j.candidate_id = b.candidate_id";
             position = "b.position";
-            bounds = ", b.first_tick, b.last_tick, b.total";
+            bounds = ", b.first_observed_utc_ticks, b.last_observed_utc_ticks, b.total";
         }
         var predicates = new List<string>(3);
-        if (observed) predicates.Add("b.candidate_id = j.candidate_id");
         if (cursor is not null)
         {
             predicates.Add($"({position} < $cursor_created OR ({position} = $cursor_created AND j.candidate_id < $cursor_candidate))");
@@ -774,7 +753,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
                    j.candidate_payload IS NOT NULL,
                    j.finalization_payload IS NOT NULL,
                    {runtimeColumns}{bounds}
-            FROM {journal} j
+            FROM {journal}
             {runtimeJoin}
             {cursorPredicate}
             ORDER BY {position} DESC, j.candidate_id DESC
@@ -787,7 +766,9 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection : ICa
         }
         if (observed)
         {
-            command.Parameters.AddWithValue("$from", from.GetValueOrDefault(DateTimeOffset.MinValue.UtcTicks));
+            var lower = from.GetValueOrDefault(DateTimeOffset.MinValue.UtcTicks);
+            command.Parameters.AddWithValue("$lookback", Math.Max(0, lower - TimeSpan.TicksPerDay));
+            command.Parameters.AddWithValue("$from", lower);
             command.Parameters.AddWithValue("$to", to.GetValueOrDefault(DateTimeOffset.MaxValue.UtcTicks));
         }
         else
