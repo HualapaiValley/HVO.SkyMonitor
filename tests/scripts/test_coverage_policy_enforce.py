@@ -74,7 +74,7 @@ read(baseline, lambda path: json.loads(path.read_text(encoding="utf-8")))
 for report in reports:
     document = read(report, ET.parse)
     if validate_reports:
-        src = Path(baseline).resolve().parents[2] / "src"
+        src = Path(os.path.abspath(baseline)).parents[2] / "src"
         roots = {src, *(src / package.attrib["name"] for package in document.findall("./packages/package"))}
         if any(Path(source.text) not in roots for source in document.findall("./sources/source")):
             print(f"Fixture parser rejected {report}: invalid coverage source roots", file=sys.stderr)
@@ -97,7 +97,7 @@ def baseline_for(*sources):
 
 class ScriptFixture(unittest.TestCase):
     def setUp(self):
-        self.scratch = Path(tempfile.mkdtemp(prefix="coverage-contract-"))
+        self.scratch = Path(tempfile.mkdtemp(prefix="coverage-contract-")).resolve()
         self.addCleanup(shutil.rmtree, self.scratch)
         self.repo = self.scratch / "fixture repo"
         (self.repo / COVERAGE).mkdir(parents=True)
@@ -495,7 +495,9 @@ class EnforceTests(ScriptFixture):
         self.assert_invalid_raw_report(b"")
 
     def test_foreign_xml_raw_report_is_rejected_before_dotnet(self):
-        self.assert_invalid_raw_report(b"<foo/>")
+        for content in (b"<foo/>", b"<foo><packages/></foo>"):
+            with self.subTest(content=content):
+                self.assert_invalid_raw_report(content)
 
     def test_binary_raw_report_is_rejected_before_dotnet(self):
         self.assert_invalid_raw_report(b"\xa3\x00\xc7\xe1\x04\xff")
@@ -515,7 +517,10 @@ class EnforceTests(ScriptFixture):
                 self.assert_invalid_raw_report(f"<coverage>{children}</coverage>".encode("utf-8"))
 
     def test_duplicate_raw_report_paths_are_rejected_before_dotnet(self):
-        for path in (self.raw, f"./{self.raw}"):
+        alias = "raw alias.xml"
+        (self.caller / alias).symlink_to(self.raw)
+        (self.caller / "sub").mkdir()
+        for path in (self.raw, f"./{self.raw}", alias, f"sub/../{self.raw}", str(self.caller / self.raw)):
             with self.subTest(path=path):
                 self.assert_result(self.enforce(self.raw, path), 2, f"Duplicate report path: {path}")
                 self.assertEqual(self.calls(), [])
@@ -558,7 +563,10 @@ class EnforceTests(ScriptFixture):
 
     def test_v1_raw_merge_still_rejects_source_roots_outside_src(self):
         mixed = self.write_coverlet_report("mixed roots.xml", include_tools=True)
-        self.assert_result(self.enforce("--development-v1", self.raw, mixed), 7, "invalid coverage source roots")
+        self.assert_result(
+            self.enforce("--development-v1", self.raw, mixed), 7,
+            f"Fixture parser rejected {mixed}: invalid coverage source roots",
+        )
         self.assertEqual(self.calls(), [self.gate_call("--validate-reports", self.baseline, self.raw, mixed)])
 
     def test_raw_receipts_must_match_every_path_and_count_exactly(self):
