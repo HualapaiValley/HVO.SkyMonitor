@@ -40,6 +40,14 @@ evidence and reported clock. Explicit local replay can supply a newer retained
 prediction or measured solution and append a separately identified assessment.
 The capture's original result and corrections remain available.
 
+#530 uses the millisecond-rounded command/status capture window for exact
+exposure comparison. An orbital prediction whose camera-supplied timing differs
+from that window by sub-millisecond ticks returns `ExposureNotCovered`, even
+when both prediction bounds fall within the observed window. Association fails
+closed and withholds satellite matches until a #530 follow-up aligns it with
+`CaptureTimingProvenance`.
+[Capture timing contract](capture-orbital-prediction-v1.md)
+
 The shared comparison maps the measured detector polyline to the raw pixel grid
 using its validated transform. It projects retained topocentric samples through
 the accepted capture-specific astrometry. It compares bidirectional path

@@ -74,11 +74,11 @@ public sealed class CaptureOrbitalPredictionInput
             geometry.Readout == descriptor.Layout.Readout &&
             geometry.ImageTransform.OutputWidthPixels == descriptor.Layout.Width &&
             geometry.ImageTransform.OutputHeightPixels == descriptor.Layout.Height, "capture-configured-geometry");
-        var matchesExposure = virtualShutter is null
-            ? timing.Exposure.StartUtc == descriptor.Timing.ExposureStartedUtc && timing.Exposure.EndUtc == descriptor.Timing.ExposureEndedUtc
-            : virtualShutter.MatchesObservedShutter(descriptor) &&
-                timing.Exposure.StartUtc == virtualShutter.ScenarioStartUtc && timing.Exposure.EndUtc == virtualShutter.ScenarioEndUtc;
-        Require(matchesExposure &&
+        Require(virtualShutter is null || virtualShutter.MatchesObservedShutter(descriptor), "capture-exposure-or-reported-timing");
+        var boundTiming = BindTiming(descriptor, virtualShutter);
+        // Older plans may carry diagnostic timing labels or omit reported readout. Keep them replayable.
+        Require(descriptor.Timing.Provenance is not null ? timing == boundTiming :
+            timing.Exposure == boundTiming.Exposure &&
             (timing.ReadoutCompletedUtc is null || timing.ReadoutCompletedUtc == descriptor.Timing.ReadoutCompletedUtc) &&
             timing.ExposureBasis != OrbitalTimingBasis.Actual && timing.ReadoutBasis != OrbitalTimingBasis.Actual,
             "capture-exposure-or-reported-timing");
@@ -129,6 +129,44 @@ public sealed class CaptureOrbitalPredictionInput
         var frozen = CaptureOrbitalPredictionJson.Deserialize<CaptureOrbitalPredictionPlanV1>(canonicalPlan);
         Plan = Freeze(frozen);
         IdentitySha256 = ProcessingIdentity.ComputePayloadSha256(canonicalPlan);
+    }
+
+    /// <summary>Resolves prediction timing from raw capture evidence and an optional verified virtual shutter.</summary>
+    internal static OrbitalTimingFacts BindTiming(ReconstructionDescriptor descriptor, VirtualExposureProvenance? virtualShutter)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        var reported = descriptor.Timing;
+        var provenance = reported.Provenance;
+        // The virtual shutter is the logical interval that rendered these pixels.
+        var sensorExposure = virtualShutter is null ? provenance?.Exposure : null;
+        var exposure = new OrbitalUtcInterval(
+            virtualShutter?.ScenarioStartUtc ?? sensorExposure?.StartedUtc ?? reported.ExposureStartedUtc,
+            virtualShutter?.ScenarioEndUtc ?? sensorExposure?.EndedUtc ?? reported.ExposureEndedUtc);
+        var readout = provenance?.Readout;
+        var completion = readout is null ? reported.ReadoutCompletedUtc : readout.CompletedUtc;
+        // A coarsely reported readout in the shutter-close bucket cannot establish exact ordering.
+        if (completion < exposure.EndUtc) completion = null;
+        var clock = provenance?.Clock is { } evidence
+            ? new AstrometricClockFacts(evidence.Source, evidence.Synchronization switch
+            {
+                CaptureClockSynchronization.NotSupplied => AstrometricClockSynchronization.NotSupplied,
+                CaptureClockSynchronization.Unsynchronized => AstrometricClockSynchronization.Unsynchronized,
+                CaptureClockSynchronization.Synchronized => AstrometricClockSynchronization.Synchronized,
+                _ => AstrometricClockSynchronization.Unknown
+            }, evidence.MaximumErrorSeconds, evidence.EstimatedErrorSeconds)
+            : AstrometricClockFacts.NotSupplied;
+        return new(exposure, Basis(sensorExposure?.Basis), completion,
+            completion is null ? OrbitalTimingBasis.Unknown : Basis(readout?.Basis),
+            provenance?.EvidenceReference ?? (virtualShutter is null
+                ? "capture-descriptor-command-status-observations-v1" : "virtual-sky-named-shutter-utc-ticks-v1"), clock);
+
+        static OrbitalTimingBasis Basis(CaptureSensorTimingBasis? basis) => basis switch
+        {
+            CaptureSensorTimingBasis.Actual => OrbitalTimingBasis.Actual,
+            CaptureSensorTimingBasis.Estimated => OrbitalTimingBasis.Estimated,
+            CaptureSensorTimingBasis.Unknown => OrbitalTimingBasis.Unknown,
+            _ => OrbitalTimingBasis.Reported
+        };
     }
 
     private static CaptureOrbitalPredictionPlanV1 Freeze(CaptureOrbitalPredictionPlanV1 plan) => plan with
