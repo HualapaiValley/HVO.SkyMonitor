@@ -105,7 +105,6 @@
               "results": {
                 "properties": {
                   "arrivalToPublicationP95Seconds": { "maximum": 5 },
-                  "withheldTimeCaptureCount": { "minimum": 1 },
                   "fabricatedTrackOnMissingTimeCount": { "const": 0 },
                   "drawableOverlayOnMissingTimeCount": { "const": 0 },
                   "withheldRawReopened": { "const": true },
@@ -215,6 +214,19 @@
                 "properties": {
                   "unqualifiedProfiles": { "contains": { "const": "w2" } },
                   "results": { "properties": { "w2": false } }
+                }
+              }
+            },
+            {
+              "if": { "properties": { "verdict": { "not": { "const": "fail" } } } },
+              "then": {
+                "properties": {
+                  "results": {
+                    "properties": {
+                      "w1": { "$ref": "#/$defs/workloadWithoutDegradedInputMisses" },
+                      "w2": { "$ref": "#/$defs/workloadWithoutDegradedInputMisses" }
+                    }
+                  }
                 }
               }
             }
@@ -346,6 +358,34 @@
         "properties": {
           "phases": {
             "properties": { "configuredCadence": { "required": ["results"] } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "phases": {
+            "properties": {
+              "propagationTiming": {
+                "required": ["results"],
+                "properties": {
+                  "results": {
+                    "required": ["withheldTimeCaptureCount"],
+                    "properties": { "withheldTimeCaptureCount": { "minimum": 1 } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "phases": {
+            "properties": {
+              "configuredCadence": { "properties": { "verdict": { "const": "fail" } } }
+            }
           }
         }
       }
@@ -536,12 +576,7 @@
       "additionalProperties": false,
       "required": [
         "arrivalToPublicationP95Seconds",
-        "withheldTimeReason",
         "withheldTimeCaptureCount",
-        "fabricatedTrackOnMissingTimeCount",
-        "drawableOverlayOnMissingTimeCount",
-        "withheldRawReopened",
-        "recoveryExactCaptureObserved",
         "trackReplayByteIdentical"
       ],
       "properties": {
@@ -557,12 +592,34 @@
             "TimeNotOriginallyAvailable"
           ]
         },
-        "withheldTimeCaptureCount": { "$ref": "#/$defs/count" },
+        "withheldTimeCaptureCount": {
+          "$ref": "#/$defs/count",
+          "description": "Scored enabled-arm captures from the deliberate time-input control with a withheld required prediction."
+        },
         "fabricatedTrackOnMissingTimeCount": { "$ref": "#/$defs/count" },
         "drawableOverlayOnMissingTimeCount": { "$ref": "#/$defs/count" },
         "withheldRawReopened": { "type": "boolean" },
         "recoveryExactCaptureObserved": { "type": "boolean" },
         "trackReplayByteIdentical": { "type": "boolean" }
+      },
+      "if": { "properties": { "withheldTimeCaptureCount": { "minimum": 1 } } },
+      "then": {
+        "required": [
+          "withheldTimeReason",
+          "fabricatedTrackOnMissingTimeCount",
+          "drawableOverlayOnMissingTimeCount",
+          "withheldRawReopened",
+          "recoveryExactCaptureObserved"
+        ]
+      },
+      "else": {
+        "properties": {
+          "withheldTimeReason": false,
+          "fabricatedTrackOnMissingTimeCount": false,
+          "drawableOverlayOnMissingTimeCount": false,
+          "withheldRawReopened": false,
+          "recoveryExactCaptureObserved": false
+        }
       }
     },
     "transientResults": {
@@ -714,6 +771,7 @@
         "arrivalToPublicationP95Seconds",
         "arrivalToPublicationMaxSeconds",
         "deadlineMissCount",
+        "degradedInputIncompleteCount",
         "cadenceViolationCount",
         "silentDegradationCount",
         "scoredCenteredWindowCount",
@@ -740,7 +798,14 @@
         "arrivalToPublicationP50Seconds": { "$ref": "#/$defs/nonnegative" },
         "arrivalToPublicationP95Seconds": { "$ref": "#/$defs/nonnegative" },
         "arrivalToPublicationMaxSeconds": { "$ref": "#/$defs/nonnegative" },
-        "deadlineMissCount": { "$ref": "#/$defs/count" },
+        "deadlineMissCount": {
+          "$ref": "#/$defs/count",
+          "description": "Scored captures without a complete required causal result before the earlier of the next actual buffer or five seconds."
+        },
+        "degradedInputIncompleteCount": {
+          "$ref": "#/$defs/count",
+          "description": "Subset of deadlineMissCount with deliberately degraded inputs and an incomplete required causal result, including on-time incomplete statuses."
+        },
         "cadenceViolationCount": { "$ref": "#/$defs/count" },
         "silentDegradationCount": { "$ref": "#/$defs/count" },
         "scoredCenteredWindowCount": { "$ref": "#/$defs/count" },
@@ -757,6 +822,23 @@
         "minAvailableRamBytes": { "$ref": "#/$defs/count" },
         "minFreeDiskBytes": { "$ref": "#/$defs/count" },
         "pendingWorkAtDrain": { "$ref": "#/$defs/count" }
+      },
+      "if": { "properties": { "degradedInputIncompleteCount": { "minimum": 1 } } },
+      "then": {
+        "properties": {
+          "scoredCaptureCount": { "minimum": 1 },
+          "deadlineMissCount": { "minimum": 1 }
+        }
+      }
+    },
+    "workloadWithoutDegradedInputMisses": {
+      "properties": {
+        "baseline": {
+          "properties": { "degradedInputIncompleteCount": { "const": 0 } }
+        },
+        "enabled": {
+          "properties": { "degradedInputIncompleteCount": { "const": 0 } }
+        }
       }
     },
     "passingCadenceWorkload": {

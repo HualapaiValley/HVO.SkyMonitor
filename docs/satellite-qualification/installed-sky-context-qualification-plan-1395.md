@@ -11,7 +11,7 @@ installed measurements. [Workstream #1391](https://github.com/HualapaiValley/HVO
 The reference checkout is `origin/development/v1` at
 `550c8e59e2c6478b87f9c699f51e0a704f06cbe3`. Verify the following closeouts in
 the source commit identified by the deployed release attestation. For each
-staged item, record the accepted merge SHA or superseding merged change, the
+item, record the accepted merge SHA or superseding merged change, the
 software validation receipt and its relationship to that deployed commit in
 `artifacts.softwareCloseout`.
 
@@ -20,7 +20,7 @@ software validation receipt and its relationship to that deployed commit in
 | #527 | Finalized policy ledger and v1 contracts, with #528 local acquisition and validated snapshot reads. | Use the merged decision and the approved active-group refresh. [Decision ledger](../planning/orbital-data-decision-527.md#decision-ledger) · [Orbital contract](../contracts/orbital-elements-v1.md) |
 | #529 | Bounded orbital engine and CameraAgent's retained capture-track and layer products. | Verify the timing-provenance, legacy replay and population qualification slice, including the timing compatibility of the #530 consumer. [#529](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529) |
 | #530 | Causal extraction and association, durable review and held-out software evaluation. The merged host consumes a supplied retrospective packet. | Verify Slice 4 production of retrospective packets from selected local evidence and the interrupted-publication retry. [Review runbook](../runbooks/causal-satellite-review.md#record-or-revisit-a-decision) · [#530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530) |
-| #526 | Exposure-source measurement and one-to-one catalog association, with retained measured and expected presentation. | Verify the staged mask-disposition, native-raster accuracy and archive/replay byte-identity closeout. At the reference checkout, `no-measured-source` exists in the shared vocabulary. The three-way exposure association assertion comes from the staged closeout. [#526](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/526) |
+| #526 (closed 2026-12-02) | Exposure-source measurement and one-to-one catalog association, with retained measured and expected presentation. The shared vocabulary already includes `no-measured-source`. | Verify the deployed release includes the merged #2283 closeout or its successor for three-way mask disposition, native-raster accuracy and archive/replay byte identity. [#526 closure](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/526#issuecomment-7341967597) · [#2283](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2283) |
 | #1395 | Causal and centered cadence measurement contracts, Silo integration and contention fixtures from Slices 1–3. | Verify Slice 4's population/confuser evidence and the W2 coverage/integration correction. Keep the W2 frozen-slot and drain assertions and all reported late/incomplete results in the record. [#1395](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) |
 
 The installed-Silo reference fixture used VirtualSky, eight buffers per arm and
@@ -42,14 +42,15 @@ each rig and window used for the intended claim.
 | #1975 fresh Silo canary | `siloCanaryReceipt` binds the approved release and SHA256SUMS/provenance to the fresh instance, sole capture owner, versioned stock store, retained first admission, restart/recovery, independent backup read and real-night capture IDs. Verify authenticated readiness and exact raw reopen on the new layout. Keep initial destructive expiry held until cleared by the canary owner. [#1975](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1975) · [Canary sequence](../runbooks/cameraagent-silo-canary-cutover.md#disposable-host-and-authorized-site-sequence) |
 
 Use the authorized observing window and the canary's approved recovery plan.
-If a receipt, staged dependency or physical observation is missing, record
-the gap and preserve what was collected. Use `blocked` for missing evidence
-and `fail` for an observed acceptance violation. A failed phase makes the run
-`fail` even if other evidence is missing. Preserve failed artifacts and the
+If a receipt, required software closeout or physical observation is missing,
+record the gap and preserve what was collected. Use `blocked` for missing
+evidence and `fail` for an observed acceptance violation. A failed phase makes
+the run `fail` even if other evidence is missing. Preserve failed artifacts and the
 capture owner's ability to recover the new installation. Conduct deliberate
 fault drills in a separately authorized window or isolated installed test
-instance with its own raw evidence and a single camera writer. Record both
-cohorts, and count unplanned misses in the scored window.
+instance with its own raw evidence and a single camera writer. Place
+deliberately degraded-input exposures in scored slots of the applicable
+qualification arm. Apply the same five-second gate in the fault window.
 
 ## Set up the recorder and freeze the workload
 
@@ -69,6 +70,9 @@ cohorts, and count unplanned misses in the scored window.
    and/or W2 profiles and bind each to its physical receipts. Record active
    calibration/clock/horizon and cloud-mask evidence, catalog/time inputs, the
    declared object population and the query, detector and renderer bounds.
+   Freeze the degraded-input scenarios and their scored slots in the
+   applicable arms, including any separately authorized drills. Cover stale
+   or missing data, poor clock or geometry and clipped tracks.
    Predeclare the held-out selection, truth sources, thresholds and
    denominators before viewing scored results. [#1395 workload and acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
    · [Canonical workloads](../planning/performance-validation.md#2-canonical-workloads)
@@ -170,7 +174,7 @@ minimum attempt gap between each pair of successive successful fetches.
 [Refresh job](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/OrbitalElementsRefreshJob.cs)
 · [Orbital telemetry](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/OrbitalElementsTelemetry.cs)
 
-## Phase 2 — Propagation, timing provenance and five-second gate (#529 and #1395)
+## Phase 2 — Propagation and timing provenance (#529 and #1395)
 
 1. For each scored exposure record capture/descriptor/raw identity, actual
    reported or measured shutter start/end, midpoint derived from that interval,
@@ -196,21 +200,29 @@ minimum attempt gap between each pair of successive successful fetches.
    clipping/discontinuities. Repeat from the retained input packet and verify
    track and product bytes. Store node, queue and rendering measurements.
    A Phase 2 pass requires Phase 5's full arrival-to-publication results for
-   every declared profile, regardless of the run verdict. [Capture time binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureSatelliteTracksProcessingStep.cs)
+   every declared profile, regardless of the run verdict. Phase 5 determines
+   whether the declared workload met the five-second gate. [Capture time binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureSatelliteTracksProcessingStep.cs)
    · [Recipe](../../src/HVO.SkyMonitor.Processing/CaptureOrbitalPredictionRecipe.cs)
    · [Numerical engine](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalPredictionEngine.cs)
-3. In the separate fault window, withhold a covering time pair for a new real
-   exposure. Use the supported disabled time-source configuration if needed
-   and preserve its raw version. Confirm `Unavailable`, zero tracks and zero
-   drawable segments in both capture and centered presentations. Record the
-   observed `withheldTimeReason` from the eligible CameraAgent codes
+3. Exercise the declared time-input fault scenarios in the enabled arm's
+   scored slots. When testing the loss of a covering time pair, use the
+   supported disabled time-source configuration if needed and preserve the
+   exact raw version. If the required prediction is withheld, confirm
+   `Unavailable`, zero tracks and zero drawable segments in both capture and
+   centered presentations. Report these captures in `withheldTimeCaptureCount`
+   and in the enabled arm's `degradedInputIncompleteCount` and
+   `deadlineMissCount`. Record zero for `withheldTimeCaptureCount` if no scored
+   exposure had its required prediction withheld in this control. Include the
+   reason and the readback/recovery fields when the count is positive. Record
+   `withheldTimeReason` using an eligible CameraAgent code
    `TimeInputsUnavailable:Disabled`, `TimeInputsUnavailable:OverrideIncomplete`,
    `TimeInputsUnavailable:OverrideInvalid`, `TimeInputsUnavailable:BundledInvalid`,
    `TimeCoverageUnavailable`, `PinnedTimeInputsUnavailable` or
    `TimeNotOriginallyAvailable`. Reopen raw and verify the missing contributor
    cannot borrow another contributor's layer. Restore verified inputs and verify
    a new exact capture recovers. The retained original status must survive
-   reopen. [Product reasons](../../src/HVO.SkyMonitor.Processing/CaptureSatelliteProducts.cs)
+   reopen. A correct fault response still fails the cadence gate if the
+   required product is incomplete. [Product reasons](../../src/HVO.SkyMonitor.Processing/CaptureSatelliteProducts.cs)
    · [Installed withheld-time checks](../../tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/Silo/SiloStockStoreTests.SatelliteCadence.cs)
 4. Include near-zenith and horizon/sensor-clipped passes, ISS and crowded
    constellation alternatives. `CaptureSatelliteTracksOptions` requires an
@@ -302,7 +314,7 @@ minimum attempt gap between each pair of successive successful fetches.
    control where the released profile qualifies that product. [Exposure measurement](../../src/HVO.SkyMonitor.Processing/ExposureMeasurement.cs)
    · [Exposure association products](../../src/HVO.SkyMonitor.Processing/ExposureAssociationProducts.cs)
    · [Host binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/ExposureStellarAssociationCaptureProcessingStep.cs)
-2. With the staged mask closeout included in the release, verify a candidate
+2. With the merged #526 mask closeout included in the release, verify a candidate
    covered by a qualified cloud mask reports `cloud-masked`, a projected
    object below the applicable rig horizon obstruction reports
    `horizon-obstructed`, and a clear/aperture-eligible prediction with no
@@ -350,9 +362,10 @@ capture blocks with ordinary storage and background load. Phase 5 passes
 when every declared profile meets the gates in both arms. Include one
 workload summary per declared profile in `results`. If an arm summary is
 unavailable, retain its partial traces in the evidence and explain the gap
-in the phase note. For Pi 5 ARM64 or a W6 claim use separately observed
-native hardware and the declared workload. Record any separately authorized
-coverage with the exact rig.
+in the phase note. An incomplete result from deliberately degraded input
+makes the cadence phase and run `fail`, even if some summaries are unavailable.
+For Pi 5 ARM64 or a W6 claim use separately observed native hardware and the
+declared workload. Record any separately authorized coverage with the exact rig.
 [Performance workloads](../planning/performance-validation.md#2-canonical-workloads)
 
 | Profile | Native bin-1 raw | Start schedule |
@@ -385,9 +398,16 @@ coverage with the exact rig.
    and complete required local products. For the enabled profile include the
    prediction, causal detector outcome and any required current-exposure
    assessment and rendered overlay. A verified zero-candidate detector result
-   can be complete. A partial result or an explicit unavailable/deadline
-   outcome inside the scored window is a miss when the required product is
-   incomplete. Reopen and checksum the exact current artifacts. Include hash,
+   can be complete. An incomplete, missing or late required result is a
+   deadline miss. Incomplete results from deliberately degraded input count
+   against the five-second qualification even when the incomplete status
+   was published on time. Keep every deliberately degraded-input exposure
+   in `scoredCaptureCount` for its arm, including in separately authorized
+   fault windows. Count each incomplete result once in `deadlineMissCount`
+   and in its `degradedInputIncompleteCount` subset. A passing arm requires
+   both counts to be zero. [Roy's #1395 ruling](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7341962493)
+
+   Reopen and checksum the exact current artifacts. Include hash,
    admission, queue wait, preparation, compute, render, commit and local
    readback. Retain the last negative and first positive poll and score
    conservatively using the upper latency bound. Reject a deadline-straddling
@@ -395,9 +415,10 @@ coverage with the exact rig.
    arrival cutoff. Require zero misses and `T_complete < min(T_next_buffer,
    T_buffer + 5 s)`. Report per-arm nearest-rank p50, p95 and maximum on
    complete observations with explicit counts for all missing/incomplete
-   observations. The manifest's Phase 2 p95 is the highest enabled-arm p95
-   among declared profiles. Its ceiling is `<= 5.0 s`. A result at the exact
-   per-frame cutoff is late.
+   observations. Retain non-complete status readback times in the trace.
+   The manifest's Phase 2 p95 is the highest enabled-arm p95 among declared
+   profiles. Its ceiling is `<= 5.0 s`. A result at the exact per-frame
+   cutoff is late.
    [Causal timing](../validation/satellite-cadence-1395.md#timing-and-evidence)
    · [Installed scoring](../validation/satellite-cadence-1395-installed.md#measurements)
 3. Follow the committed centered closure for each declared reference across
@@ -445,7 +466,9 @@ coverage with the exact rig.
    remain readable and pending work resumes or expires within its original
    bound. Reopen one exact raw and centered revision after restart. Run a
    healthy successor control and record its fresh identity and publication
-   time. Record the capture owner's recovery signoff in the cadence artifact.
+   time. Include deliberately degraded-input exposures from these drills
+   in the scored totals. Record the capture owner's recovery signoff in the
+   cadence artifact.
 
 The capture-control meter reports
 `camera_agent.capture_control.segment.duration` and
@@ -482,9 +505,11 @@ replacing exact Silo versions.
   expected and observed outcomes, thresholds and reproduction commands. In
   `configuredCadence` include the per-capture and per-window monotonic traces,
   object-version receipts, resource series, scheduled/observed dispositions and
-  the per-arm summaries from which the manifest was calculated. Retain
-  monotonic ticks, frequency and clock domain for elapsed times alongside
-  UTC lineage. Compare ticks only within the same host and uninterrupted
+  the per-arm summaries from which the manifest was calculated. Record the
+  degraded input, required-product completeness, cutoff and miss disposition
+  for each affected capture. Retain monotonic ticks, frequency and clock
+  domain for elapsed times alongside UTC lineage. Compare ticks only within
+  the same host and uninterrupted
   clock domain. The sum of the sequential arm durations must fit within
   the run window.
 - Match all phase results to the collected artifacts. Record both a phase
@@ -668,7 +693,7 @@ def verify_cadence(cadence, profiles, passing, run_seconds):
             scored = int(arm["scoredCaptureCount"])
             require(arm["exactRawReopenCount"] <= completed <= scheduled,
                     f"Inconsistent capture totals for {label}")
-            require(arm["deadlineMissCount"] <= scored <= completed,
+            require(arm["degradedInputIncompleteCount"] <= arm["deadlineMissCount"] <= scored <= completed,
                     f"Inconsistent scored counts for {label}")
             require(arm["scoredCenteredWindowCount"] <= completed,
                     f"Scored centered windows exceed completed captures for {label}")
@@ -760,6 +785,13 @@ def verify_semantics(manifest):
     require(not propagation_passes or cadence_results, "Passing Phase 2 requires Phase 5 cadence results")
     if cadence_results:
         worst_p95 = verify_cadence(cadence_results, profiles, cadence["verdict"] == "pass", run_seconds)
+        if "results" in propagation:
+            withheld_count = propagation["results"]["withheldTimeCaptureCount"]
+            enabled_degraded_count = sum(
+                cadence_results[profile]["enabled"]["degradedInputIncompleteCount"] for profile in profiles
+            )
+            require(withheld_count <= enabled_degraded_count,
+                    "Withheld-time captures must be included in enabled-arm degraded-input incomplete counts")
         if propagation_passes:
             require(propagation["results"]["arrivalToPublicationP95Seconds"] == worst_p95,
                     "The Phase 2 p95 must equal the highest declared enabled-arm p95")
