@@ -238,6 +238,70 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
         }
 
         [TestMethod]
+        [DataRow(0)]
+        [DataRow(1)]
+        public void RetrospectivePacketUsesRetainedVirtualShutterWhenOriginalPlanWasWithheld(int shutterOffsetTicks)
+        {
+            using var scenario = new CausalReviewScenario();
+            var fixture = new CaptureSatelliteFixture();
+            var observed = fixture.Descriptor.Timing;
+            var observedStart = DateTimeOffset.FromUnixTimeMilliseconds(observed.ExposureStartedUtc.ToUnixTimeMilliseconds());
+            var duration = fixture.Descriptor.Controls.EffectiveExposure;
+            var observedEnd = observedStart + duration;
+            // Competing camera exposure evidence makes skipping the virtual-shutter binding fail plan validation.
+            var provenance = new CaptureTimingProvenance("shutter-sensor-v1",
+                new(CaptureSensorTimingBasis.Actual, observedStart.AddTicks(2), observedEnd),
+                new(CaptureSensorTimingBasis.Actual, observed.ReadoutCompletedUtc),
+                new("camera-clock", CaptureClockSynchronization.Synchronized, .001));
+            var descriptor = fixture.Descriptor with
+            {
+                Timing = observed with { ExposureStartedUtc = observedStart, ExposureEndedUtc = observedEnd, Provenance = provenance }
+            };
+            var start = observedStart.AddTicks(shutterOffsetTicks);
+            var shutter = VirtualExposureProvenance.Create(observed.RequestedStartUtc, start, start, duration,
+                VirtualExposureTimeMapping.ShutterUtc);
+            var original = fixture.Input.Plan;
+            var options = new CaptureSatelliteTracksOptions
+            {
+                CatalogNumbers = original.Objects.Select(o => o.CatalogNumber).ToArray(),
+                Bounds = original.Bounds
+            };
+            var (carrier, originalPlan) = CaptureSatelliteProducts.ReadInputHeader(CaptureSatelliteProducts.SerializeInput(fixture.Evidence with
+            {
+                Descriptor = descriptor,
+                Plan = null,
+                SnapshotManifest = null,
+                SnapshotRecords = null,
+                UnavailableReason = nameof(CaptureSatelliteReason.SnapshotNotOriginallyAvailable),
+                RequestOptions = JsonSerializer.SerializeToElement(options),
+                VirtualShutter = shutter
+            }));
+            Assert.IsNull(originalPlan);
+            var cutoff = observed.DurableIngressUtc;
+            var late = cutoff.AddHours(2);
+            var snapshot = OrbitalSnapshot.Create(fixture.Snapshot.Records, [fixture.Snapshot.Manifest.Sources.Single() with { RetrievedUtc = late }],
+                fixture.Snapshot.Manifest.Coverage);
+            var assessment = scenario.Assessment with { Capture = CausalSatelliteCaptureV1.FromDescriptor(descriptor) };
+            var solutionSha256 = new string('B', 64);
+            if (shutterOffsetTicks != 0)
+            {
+                var error = Assert.ThrowsExactly<CausalReviewException>(() => RetrospectiveSatellitePacketProducer.BuildInput(
+                    carrier, originalPlan, snapshot, assessment, solutionSha256, cutoff, late));
+                Assert.AreEqual(CausalReviewFailure.Unavailable, error.Failure);
+                Assert.AreEqual("The prediction timing window differs from the capture's millisecond-rounded exposure window.", error.Message);
+                return;
+            }
+
+            var selected = RetrospectiveSatellitePacketProducer.BuildInput(carrier, originalPlan, snapshot, assessment, solutionSha256, cutoff, late);
+            var restored = CaptureSatelliteProducts.Restore(selected, OrbitalSnapshotReadResult.Available(snapshot));
+            Assert.AreEqual(shutter, restored.Plan.VirtualShutter);
+            Assert.AreEqual(new OrbitalTimingFacts(assessment.Capture.Exposure, OrbitalTimingBasis.Reported,
+                observed.ReadoutCompletedUtc, OrbitalTimingBasis.Actual, provenance.EvidenceReference,
+                new("camera-clock", AstrometricClockSynchronization.Synchronized, .001, null)), restored.Plan.Timing);
+            Assert.IsNotNull(Assert.ContainsSingle(restored.Plan.Selections).SelectedRecord);
+        }
+
+        [TestMethod]
         [DataRow("stale")]
         [DataRow("missing-object")]
         [DataRow("future")]
@@ -265,6 +329,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
                 carrier, failure == "withheld-geometry" ? null : original, snapshot, scenario.Assessment with { Capture = capture },
                 new string('B', 64), original.Availability.OriginalCutoffUtc, failure == "future" ? late.AddMinutes(-1) : late));
             Assert.AreEqual(CausalReviewFailure.Unavailable, exception.Failure);
+            if (failure is "stale" or "missing-object")
+                Assert.AreEqual("The selected snapshot lacks fresh eligible records for the capture's population and shutter.", exception.Message);
         }
 
         [TestMethod]

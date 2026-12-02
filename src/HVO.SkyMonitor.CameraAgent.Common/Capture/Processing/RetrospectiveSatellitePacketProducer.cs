@@ -116,7 +116,9 @@ internal sealed class RetrospectiveSatellitePacketProducer(SqliteCaptureProcessi
                 timing, carrier.VirtualShutter, time, options, availability, exact,
                 CaptureSatelliteTracksOptions.CreateSelectionPolicy(options.AllowStaleDiagnostics));
         }
-        if (plan.Plan.Timing.Exposure != exposure || plan.Plan.Selections.Any(s => s.SelectedRecord is not { } record ||
+        if (plan.Plan.Timing.Exposure != exposure)
+            throw CausalReviewException.Unavailable("The prediction timing window differs from the capture's millisecond-rounded exposure window.");
+        if (plan.Plan.Selections.Any(s => s.SelectedRecord is not { } record ||
             !s.Candidates.Any(c => c.RecordSha256 == record.RecordSha256 && c.Freshness == OrbitalElementFreshness.Fresh)))
             throw CausalReviewException.Unavailable("The selected snapshot lacks fresh eligible records for the capture's population and shutter.");
         return carrier with { Plan = plan.SerializePlan(), SnapshotManifest = snapshot.SerializeManifest(), SnapshotRecords = null, UnavailableReason = null };

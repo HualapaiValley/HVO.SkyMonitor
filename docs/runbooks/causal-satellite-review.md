@@ -22,6 +22,8 @@ In **Orbital match evidence**, open the assessment for the measured event and ex
 
 CameraAgent reopens the original raw pixels, detector receipt, ordered event observations, rig, object selection and orbital time inputs. It pins the selected local snapshot, selects fresh records for the original shutter, and runs the capture prediction recipe. The original orbital cutoff is raw admission. The retrospective cutoff is the latest recorded availability of the selected snapshot sources, orbital time data and accepted fit. The assessment records the input and result hashes, selected records and tracks, residuals and uncertainty. A missing snapshot at capture time can be revisited when the original prediction settings, site, geometry and time inputs were retained.
 
+Captures with sub-millisecond camera or VirtualSky shutter timing that differs from the millisecond-rounded capture window remain **Unavailable** for reassessment until sub-millisecond alignment is supported. This timing requirement applies to every snapshot.
+
 The new assessment opens with its own decision history. Open the original or any earlier revision to inspect its evidence and decisions. Repeating the same selection returns its existing assessment. To reuse an already produced packet, choose **Existing retrospective packet** and enter its input, prediction result and accepted solution hashes. Missing or stale elements, an incomplete prediction, or unverifiable capture or fit evidence leave the earlier assessments available. Review reads local evidence and never triggers a provider refresh.
 
 ## Operations API
