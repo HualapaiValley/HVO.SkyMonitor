@@ -172,12 +172,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "dotnet_thread_pool_queue_length_total{job=\"cameraagent\"}",
+          "expr": "dotnet_thread_pool_queue_length{job=\"cameraagent\"}",
           "legendFormat": "Queued {{instance}}"
         },
         {
           "refId": "B",
-          "expr": "dotnet_thread_pool_thread_count_total{job=\"cameraagent\"}",
+          "expr": "dotnet_thread_pool_thread_count{job=\"cameraagent\"}",
           "legendFormat": "Workers {{instance}}"
         },
         {
