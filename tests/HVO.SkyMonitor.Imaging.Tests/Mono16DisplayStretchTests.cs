@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics.Tracing;
 using HVO.SkyMonitor.Imaging;
@@ -70,6 +71,11 @@ public sealed class Mono16DisplayStretchTests
         var pixels = Pack(samples, width, stride);
         var original = pixels.ToArray();
         var options = new Mono16DisplayStretchOptions(blackPercentile, whitePercentile, strength);
+
+        // Seed the calling thread's 64 KiB pool slot so both clamped regions start with stale bytes.
+        var staleTransfer = ArrayPool<byte>.Shared.Rent(ushort.MaxValue + 1);
+        staleTransfer.AsSpan().Fill(0xAA);
+        ArrayPool<byte>.Shared.Return(staleTransfer);
 
         var actual = Mono16DisplayStretch.Apply(width, height, pixels, stride, options);
 
