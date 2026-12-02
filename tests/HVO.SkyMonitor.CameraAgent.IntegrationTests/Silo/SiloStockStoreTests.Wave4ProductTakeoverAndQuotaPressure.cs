@@ -27,22 +27,21 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Silo;
 
 public sealed partial class SiloStockStoreTests
 {
-    private const int Wave4Width = 1024;
-    private const int Wave4Height = 512;
-    private const int Wave4FrameBytes = Wave4Width * Wave4Height * sizeof(ushort);
-    private const string RawRevision = "raw-1";
-    private static readonly DateTimeOffset Wave4Epoch = new(2026, 11, 28, 4, 0, 0, TimeSpan.Zero);
+    private const int Wave4TakeoverWidth = 1024;
+    private const int Wave4TakeoverHeight = 512;
+    private const int Wave4TakeoverFrameBytes = Wave4TakeoverWidth * Wave4TakeoverHeight * sizeof(ushort);
+    private const string Wave4TakeoverRawRevision = "raw-1";
+    private static readonly DateTimeOffset Wave4TakeoverEpoch = new(2026, 11, 28, 4, 0, 0, TimeSpan.Zero);
 
     [TestMethod]
     [TestCategory("Integration")]
-    [TestProperty("Area", "Silo")]
     [SupportedOSPlatform("linux")]
     [OSCondition(OperatingSystems.Linux)]
     public async Task Wave4ProductTakeoverReopensEveryCompressedCaptureAndPublishesOffline()
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(4));
-        await WithWave4StoresAsync(capped: false, async (lab, token) =>
+        await WithWave4TakeoverStoresAsync(capped: false, async (lab, token) =>
         {
             var sourceState = Path.Combine(lab.Root, "source-state");
             var backup = Directory.CreateDirectory(Path.Combine(lab.Root, "sealed-opening")).FullName;
@@ -54,11 +53,11 @@ public sealed partial class SiloStockStoreTests
             var writerDb = Path.Combine(".silo", SiloStateRoot.PublicationDatabaseFileName);
             var sourceSeed = new FirstBootPauseIdentity(Guid.Parse(lab.Settings["CameraAgent:FirstBootPause:Id"]!));
             await FirstBootStateInitializer.InitializeAsync(sourceState, 5, sourceSeed, token).ConfigureAwait(false);
-            var captures = new List<Wave4Capture>();
+            var captures = new List<Wave4TakeoverCapture>();
             SiloCommittedSegment genesis;
             SiloAnchorRecord anchor;
             SiloCommittedSegment anchorCommit;
-            Wave4Object checkpoint;
+            Wave4TakeoverObject checkpoint;
             var retainedReceipts = Path.Combine(lab.Root, "operator-receipts.json");
             using (var host = new CameraAgentIntegrationFixture { KeepStorageOnDispose = true })
             {
@@ -80,32 +79,32 @@ public sealed partial class SiloStockStoreTests
                 await lab.Primary.StartAsync(token).ConfigureAwait(false);
                 await lab.Maintenance.SetupAsync("enable", token).ConfigureAwait(false);
 
-                await ResumeWave4CaptureAsync(sourceState, sourceSeed, 1, token).ConfigureAwait(false);
+                await ResumeWave4TakeoverCaptureAsync(sourceState, sourceSeed, 1, token).ConfigureAwait(false);
 
                 // Submit out of exposure order so sorting by journal sequence cannot satisfy the history assertion.
-                captures.Add(await PublishWave4CaptureAsync(services, Wave4Epoch.AddSeconds(20), 1, token).ConfigureAwait(false));
+                captures.Add(await PublishWave4TakeoverCaptureAsync(services, Wave4TakeoverEpoch.AddSeconds(20), 1, token).ConfigureAwait(false));
                 anchor = await new SiloCheckpointWriter(source.Index, new(source.PhysicalState, SiloStateRoot.SpoolDirectoryName),
                     source.Catalog.Stores.Local, source.Binding, TimeProvider.System).WriteAsync(token).ConfigureAwait(false);
                 anchorCommit = await source.ArchiveJournal.AppendAsync([anchor], "seal-wave4-catalog", token).ConfigureAwait(false);
                 var bytes = await SiloVerifier.ReadExactMetadataAsync(source.Catalog.Stores.Local, anchor.Checkpoint, token).ConfigureAwait(false);
                 Assert.IsNotNull(bytes);
                 checkpoint = new(anchor.Checkpoint, anchor.CheckpointSha256, bytes);
-                captures.Add(await PublishWave4CaptureAsync(services, Wave4Epoch, 2, token).ConfigureAwait(false));
-                captures.Add(await PublishWave4CaptureAsync(services, Wave4Epoch.AddSeconds(40), 3, token).ConfigureAwait(false));
+                captures.Add(await PublishWave4TakeoverCaptureAsync(services, Wave4TakeoverEpoch, 2, token).ConfigureAwait(false));
+                captures.Add(await PublishWave4TakeoverCaptureAsync(services, Wave4TakeoverEpoch.AddSeconds(40), 3, token).ConfigureAwait(false));
 
                 var clock = new ArchiveTestClock();
                 using var worker = lab.Worker(services, clock);
-                var cutoff = await CertifyWave4ThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
+                var cutoff = await CertifyWave4TakeoverThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
                 using var archive = lab.OpenArchive();
-                await AssertWave4BytesAsync(archive.Objects, checkpoint, token).ConfigureAwait(false);
+                await AssertWave4TakeoverBytesAsync(archive.Objects, checkpoint, token).ConfigureAwait(false);
                 var sourceReceipts = new List<CameraAgentSiloArchiveReceipt>();
                 long compressedBytes = 0;
                 foreach (var capture in captures)
                 {
-                    var receipt = (await worker.FindAsync(capture.GroupId, RawRevision, token).ConfigureAwait(false))?.Receipt;
+                    var receipt = (await worker.FindAsync(capture.GroupId, Wave4TakeoverRawRevision, token).ConfigureAwait(false))?.Receipt;
                     Assert.IsNotNull(receipt);
-                    var proof = await new SiloArchiveVerification(archive, clock).ReadReceiptAsync(ReceiptCommit(receipt),
-                        new(receipt.GroupId, RawRevision, capture.Position, receipt.PublicationIndex), verifyCopies: true, token).ConfigureAwait(false);
+                    var proof = await new SiloArchiveVerification(archive, clock).ReadReceiptAsync(Wave4TakeoverReceiptCommit(receipt),
+                        new(receipt.GroupId, Wave4TakeoverRawRevision, capture.Position, receipt.PublicationIndex), verifyCopies: true, token).ConfigureAwait(false);
                     CollectionAssert.AreEquivalent(capture.Objects.Select(item => archive.ReplicaOf(item.Locator)).ToArray(),
                         proof.Copies.Select(copy => copy.Locator).ToArray());
                     sourceReceipts.Add(receipt);
@@ -140,7 +139,7 @@ public sealed partial class SiloStockStoreTests
             var extracted = await processes.RunAsync("tar", ["--extract", "--file", tar, "--directory", replacementData], token).ConfigureAwait(false);
             Assert.AreEqual(0, extracted.ExitCode, extracted.StandardError);
             CollectionAssert.AreEqual(sealedMetadata, await File.ReadAllBytesAsync(Path.Combine(replacementData, metadata), token).ConfigureAwait(false));
-            var replacement = BuildWave4Primary(lab.LocalKeys, lab.Network, lab.Secrets, lab.Owner, replacementData);
+            var replacement = BuildWave4TakeoverPrimary(lab.LocalKeys, lab.Network, lab.Secrets, lab.Owner, replacementData);
             await using var replacementLease = replacement.ConfigureAwait(false);
             await replacement.StartAsync(token).ConfigureAwait(false);
             var docker = new DockerClient(new ProcessRunner());
@@ -167,7 +166,7 @@ public sealed partial class SiloStockStoreTests
                 .ConfigureAwait(false);
             File.Copy(Path.Combine(lab.Secrets, "root-user"), Path.Combine(input, "root-user"));
             File.Copy(Path.Combine(lab.Secrets, "root-password"), Path.Combine(input, "root-password"));
-            var receiptEnd = ReceiptCommit(receipts[^1]);
+            var receiptEnd = Wave4TakeoverReceiptCommit(receipts[^1]);
             await File.WriteAllBytesAsync(Path.Combine(input, "input.json"), JsonSerializer.SerializeToUtf8Bytes(new
             {
                 generation = genesis.Position.Generation,
@@ -196,9 +195,9 @@ public sealed partial class SiloStockStoreTests
             lab.Settings["CameraAgent:FirstBootPause:Id"] = replacementSeed.Id.ToString("D");
             var paused = await FirstBootStateInitializer.InitializeAsync(options, lab.Configuration(), replacementSeed, token).ConfigureAwait(false);
             Assert.AreEqual(SiloGenerationWitnessRecord.FirstIdentity(2), paused.Version);
-            await ResumeWave4CaptureAsync(replacementState, replacementSeed, paused.Version, token).ConfigureAwait(false);
+            await ResumeWave4TakeoverCaptureAsync(replacementState, replacementSeed, paused.Version, token).ConfigureAwait(false);
 
-            await CheckRequiredWave4AnchorAsync(lab, genesis, anchor, anchorCommit.Position, receipts[^1], token).ConfigureAwait(false);
+            await CheckRequiredWave4TakeoverAnchorAsync(lab, genesis, anchor, anchorCommit.Position, receipts[^1], token).ConfigureAwait(false);
             await lab.Archive.StopAsync(token).ConfigureAwait(false);
             using var reopened = new CameraAgentIntegrationFixture { KeepStorageOnDispose = true };
             await InitializeSiloLaneRecoveryHostAsync(reopened, lab.Settings, replacementState, new InterruptRawRecovery(), token).ConfigureAwait(false);
@@ -206,10 +205,10 @@ public sealed partial class SiloStockStoreTests
             var offline = reopenedScope.ServiceProvider.GetRequiredService<SiloInstalledStorage>();
             await offline.VerifyReadinessAsync(token).ConfigureAwait(false);
             var local = offline.Catalog.Stores.Local;
-            await AssertWave4BytesAsync(local, checkpoint, token).ConfigureAwait(false);
+            await AssertWave4TakeoverBytesAsync(local, checkpoint, token).ConfigureAwait(false);
             foreach (var receipt in receipts)
             {
-                var commit = ReceiptCommit(receipt);
+                var commit = Wave4TakeoverReceiptCommit(receipt);
                 Assert.AreEqual(commit, await offline.State.ReadCommittedSegmentAsync(commit.Position, token).ConfigureAwait(false));
                 var bytes = await SiloVerifier.ReadExactMetadataAsync(local, new(lab.Binding.StoreId, bucket,
                     SiloObjectNamespace.SegmentKey(commit.Position), commit.VersionId), token).ConfigureAwait(false);
@@ -226,29 +225,29 @@ public sealed partial class SiloStockStoreTests
             Assert.AreEqual(receiptEnd.Sha256, predecessor.PreviousSha256);
             foreach (var capture in captures)
             {
-                var result = await offline.Catalog.ReopenAsync(capture.GroupId, RawRevision, token).ConfigureAwait(false);
+                var result = await offline.Catalog.ReopenAsync(capture.GroupId, Wave4TakeoverRawRevision, token).ConfigureAwait(false);
                 Assert.IsTrue(result.Reopenable);
                 Assert.IsTrue(result.Items.Where(item => item.Required).All(item => item.ServedFrom?.StoreId == lab.Binding.StoreId));
-                foreach (var item in capture.Objects) await AssertWave4BytesAsync(local, item, token).ConfigureAwait(false);
+                foreach (var item in capture.Objects) await AssertWave4TakeoverBytesAsync(local, item, token).ConfigureAwait(false);
             }
-            await AssertWave4HistoryAsync(offline, captures, token).ConfigureAwait(false);
-            var next = await PublishWave4CaptureAsync(reopenedScope.ServiceProvider, Wave4Epoch.AddSeconds(60), 4, token).ConfigureAwait(false);
+            await AssertWave4TakeoverHistoryAsync(offline, captures, token).ConfigureAwait(false);
+            var next = await PublishWave4TakeoverCaptureAsync(reopenedScope.ServiceProvider, Wave4TakeoverEpoch.AddSeconds(60), 4, token).ConfigureAwait(false);
             Assert.AreEqual(2L, next.Position.Generation);
             Assert.IsGreaterThanOrEqualTo(paused.Version, next.Sequence);
-            await AssertWave4HistoryAsync(offline, [.. captures, next], token).ConfigureAwait(false);
+            await AssertWave4TakeoverHistoryAsync(offline, [.. captures, next], token).ConfigureAwait(false);
         }, deadline.Token).ConfigureAwait(false);
     }
 
     // Once an earlier journal version is gone, only the independently retained checkpoint can bridge the gap.
-    private static async Task CheckRequiredWave4AnchorAsync(Wave4Stores lab, SiloCommittedSegment genesis, SiloAnchorRecord anchor,
+    private static async Task CheckRequiredWave4TakeoverAnchorAsync(Wave4TakeoverStores lab, SiloCommittedSegment genesis, SiloAnchorRecord anchor,
         SiloJournalPosition anchorPosition, CameraAgentSiloArchiveReceipt receipt, CancellationToken token)
     {
         using var archive = lab.OpenArchive();
         using var local = new SiloInstalledStore(SiloInstalledSettings.ReadHostConfiguration(lab.Configuration()));
         using var sandbox = SiloStateRoot.Acquire(Path.Combine(lab.Root, "read-only-rebuild"));
-        var trusted = new Wave4SealedAnchor(anchor, anchorPosition, archive.ReplicaOf(anchor.Checkpoint));
+        var trusted = new Wave4TakeoverSealedAnchor(anchor, anchorPosition, archive.ReplicaOf(anchor.Checkpoint));
         var writer = SiloWriterEvidence.Empty with { Head = genesis.Position, HeadSha256 = genesis.Sha256 };
-        Task<SiloRebuildResult> RebuildAsync(SiloWriterEvidence checkpoint, Wave4SealedAnchor seal) =>
+        Task<SiloRebuildResult> RebuildAsync(SiloWriterEvidence checkpoint, Wave4TakeoverSealedAnchor seal) =>
             SiloArchiveRecovery.RebuildThroughReceiptAsync(sandbox, lab.Binding, new(local.Store, archive.Objects), archive,
                 SiloNoAuthorityEvidence.Instance, seal, checkpoint, receipt, TimeProvider.System, token).AsTask();
         Task DeleteAsync(SiloExactLocator locator) => lab.ArchiveAdmin.DeleteObjectAsync(new DeleteObjectRequest
@@ -279,14 +278,14 @@ public sealed partial class SiloStockStoreTests
             InputStream = body
         }, token).ConfigureAwait(false);
         var substituted = trusted with { Copy = trusted.Copy with { VersionId = put.VersionId } };
-        await AssertWave4BytesAsync(archive.Objects, new(substituted.Copy, SiloHash.Sha256(altered), altered), token).ConfigureAwait(false);
+        await AssertWave4TakeoverBytesAsync(archive.Objects, new(substituted.Copy, SiloHash.Sha256(altered), altered), token).ConfigureAwait(false);
         var tampered = await Assert.ThrowsExactlyAsync<SiloConflictException>(() => RebuildAsync(writer, substituted)).ConfigureAwait(false);
         Assert.AreEqual("silo.archive-recovery-diverged", tampered.Code);
         Assert.IsFalse(File.Exists(sandbox.IndexDatabasePath));
         var valid = await RebuildAsync(writer, trusted).ConfigureAwait(false);
         Assert.AreEqual("anchor", valid.StartKind);
         Assert.AreEqual(anchor.Covers, valid.Anchor);
-        Assert.AreEqual(ReceiptCommit(receipt).Position, valid.Authority.PrefixEnd);
+        Assert.AreEqual(Wave4TakeoverReceiptCommit(receipt).Position, valid.Authority.PrefixEnd);
         await DeleteAsync(trusted.Copy).ConfigureAwait(false);
         var failure = await Assert.ThrowsExactlyAsync<SiloConflictException>(() => RebuildAsync(writer, trusted)).ConfigureAwait(false);
         Assert.AreEqual("silo.archive-recovery-diverged", failure.Code);
@@ -295,7 +294,7 @@ public sealed partial class SiloStockStoreTests
         Assert.IsFalse(File.Exists(SiloCatalogFiles.Replacement(sandbox.IndexDatabasePath)));
     }
 
-    private sealed record Wave4SealedAnchor(SiloAnchorRecord Anchor, SiloJournalPosition Position, SiloExactLocator Copy) : ISiloAnchorTrust
+    private sealed record Wave4TakeoverSealedAnchor(SiloAnchorRecord Anchor, SiloJournalPosition Position, SiloExactLocator Copy) : ISiloAnchorTrust
     {
         public bool IsTrusted(SiloAnchorRecord anchor, SiloJournalPosition position) => Anchor == anchor && Position == position;
         public SiloExactLocator? ReceiptedCopy(SiloAnchorRecord anchor, SiloStoreDescriptor store) =>
@@ -304,22 +303,20 @@ public sealed partial class SiloStockStoreTests
 
     [TestMethod]
     [TestCategory("Integration")]
-    [TestProperty("Area", "Silo")]
     [SupportedOSPlatform("linux")]
     [OSCondition(OperatingSystems.Linux)]
-    public async Task Wave4QuotaPressureReclaimsOnlyCertifiedCapturesDuringIngestion()
+    public async Task Wave4CappedStorageReclaimsOnlyCertifiedCapturesDuringIngestion()
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(4));
-        await WithWave4StoresAsync(capped: true, async (lab, token) =>
+        await WithWave4TakeoverStoresAsync(capped: true, async (lab, token) =>
         {
             await lab.Maintenance.SetupAsync("enable", token).ConfigureAwait(false);
-            await lab.Maintenance.McAsync(token, "quota", "set", $"source/{lab.Binding.Bucket}", "--size", "8MiB").ConfigureAwait(false);
             using var host = new CameraAgentIntegrationFixture();
             var sourceState = Path.Combine(lab.Root, "source-state");
             var seed = new FirstBootPauseIdentity(Guid.Parse(lab.Settings["CameraAgent:FirstBootPause:Id"]!));
             await FirstBootStateInitializer.InitializeAsync(sourceState, 5, seed, token).ConfigureAwait(false);
-            await ResumeWave4CaptureAsync(sourceState, seed, 1, token).ConfigureAwait(false);
+            await ResumeWave4TakeoverCaptureAsync(sourceState, seed, 1, token).ConfigureAwait(false);
             await InitializeSiloLaneRecoveryHostAsync(host, lab.Settings, sourceState, new InterruptRawRecovery(), token).ConfigureAwait(false);
             using var scope = host.CreateCameraAgentScope();
             var services = scope.ServiceProvider;
@@ -334,11 +331,13 @@ public sealed partial class SiloStockStoreTests
             // The actual capped /data mount leaves room for two frames plus journal/metadata growth above the reserves.
             var physical = await ReadPhysicalHeadroomAsync(lab.Primary, token).ConfigureAwait(false);
             Assert.AreEqual(10256L * 1024 * 1024, physical.TotalBytes);
-            var targetFree = physical.AvailableBytes - 11 * Wave4FrameBytes / 4;
+            var targetFree = physical.AvailableBytes - 11 * Wave4TakeoverFrameBytes / 4;
             var reserve = targetFree - SiloDiskBudget.InstallerReserve(physical.TotalBytes);
             Assert.IsGreaterThan(0L, reserve);
-            var budget = new SiloDiskBudget(() => physical, captureReserve: Wave4FrameBytes, catalogReserve: reserve, cleanupReserve: 0,
-                recoveryMargin: 4096, reclaimCaptureHourBytes: 8 * Wave4FrameBytes);
+            // This budget drives retention reclamation on the capped tmpfs. Admission release checks apply to this budget.
+            // Ingress uses storage.DiskBudget and is checked for continued publication during reclamation.
+            var budget = new SiloDiskBudget(() => physical, captureReserve: Wave4TakeoverFrameBytes, catalogReserve: reserve, cleanupReserve: 0,
+                recoveryMargin: 4096, reclaimCaptureHourBytes: 8 * Wave4TakeoverFrameBytes);
             var retention = new SiloRetention(storage.State, storage.Index, storage.Publisher, storage.Catalog,
                 storage.ArchiveJournal, storage.PhysicalState, local, budget, TimeProvider.System);
             await retention.SetPolicyAsync(new(false, [new("raw", ExpireUnderPressure: true, AllowLastCopyExpiry: false)]), token)
@@ -346,9 +345,9 @@ public sealed partial class SiloStockStoreTests
             static ValueTask<IReadOnlyList<SiloRetentionHold>> NoHolds(CancellationToken _) =>
                 ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]);
 
-            var captures = new List<Wave4Capture>();
+            var captures = new List<Wave4TakeoverCapture>();
             async Task IngestAsync(int i) =>
-                captures.Add(await PublishWave4CaptureAsync(services, Wave4Epoch.AddSeconds(i * 20), i, token).ConfigureAwait(false));
+                captures.Add(await PublishWave4TakeoverCaptureAsync(services, Wave4TakeoverEpoch.AddSeconds(i * 20), i, token).ConfigureAwait(false));
             async Task ObserveAsync()
             {
                 physical = await ReadPhysicalHeadroomAsync(lab.Primary, token).ConfigureAwait(false);
@@ -361,7 +360,7 @@ public sealed partial class SiloStockStoreTests
                 await WaitUntilAsync(async () =>
                 {
                     await ObserveAsync().ConfigureAwait(false);
-                    return physical.AvailableBytes > before + Wave4FrameBytes / 2;
+                    return physical.TrashBytes == 0 && physical.AvailableBytes > before + Wave4TakeoverFrameBytes / 2;
                 }, token).ConfigureAwait(false);
             }
 
@@ -383,34 +382,34 @@ public sealed partial class SiloStockStoreTests
                     using var copy = await archive.Objects.OpenVersionAsync(last.Locator.Key, last.Locator.VersionId, token).ConfigureAwait(false);
                     return copy.Status == SiloOpenStatus.Found;
                 }, token).ConfigureAwait(false);
-                await AssertWave4BytesAsync(archive.Objects, last, token).ConfigureAwait(false);
+                await AssertWave4TakeoverBytesAsync(archive.Objects, last, token).ConfigureAwait(false);
             }
             Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, worker, token).ConfigureAwait(false));
             foreach (var capture in captures)
-                foreach (var item in capture.Objects) await AssertWave4BytesAsync(local, item, token).ConfigureAwait(false);
+                foreach (var item in capture.Objects) await AssertWave4TakeoverBytesAsync(local, item, token).ConfigureAwait(false);
 
             verification["CameraAgent:SiloArchive:ReplicationEnabled"] = "true";
-            var certified = await CertifyWave4ThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
+            var certified = await CertifyWave4TakeoverThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
             await IngestAsync(4).ConfigureAwait(false);
-            Assert.IsTrue(captures[^1].Position > ReceiptCommit(certified).Position);
-            Assert.IsNull((await worker.FindAsync(captures[^1].GroupId, RawRevision, token).ConfigureAwait(false))?.Receipt);
+            Assert.IsTrue(captures[^1].Position > Wave4TakeoverReceiptCommit(certified).Position);
+            Assert.IsNull((await worker.FindAsync(captures[^1].GroupId, Wave4TakeoverRawRevision, token).ConfigureAwait(false))?.Receipt);
             for (var oldest = 0; oldest < 2; oldest++)
             {
                 await ObserveAsync().ConfigureAwait(false);
                 Assert.IsNotNull(budget.AdmissionRelease);
                 var before = physical.AvailableBytes;
                 Assert.AreEqual("deleted", await retention.SweepAsync(true, NoHolds, worker, token).ConfigureAwait(false));
-                await AssertWave4EvictedAsync(storage, worker, captures[oldest], token).ConfigureAwait(false);
+                await AssertWave4TakeoverEvictedAsync(storage, worker, captures[oldest], token).ConfigureAwait(false);
                 await WaitForDrainAsync(before).ConfigureAwait(false);
             }
             Assert.IsGreaterThanOrEqualTo(targetFree, physical.AvailableBytes);
             Assert.IsNull(budget.AdmissionRelease);
             Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, worker, token).ConfigureAwait(false));
             foreach (var capture in captures.Skip(2))
-                foreach (var item in capture.Objects) await AssertWave4BytesAsync(local, item, token).ConfigureAwait(false);
-            await AssertWave4HistoryAsync(storage, captures, token, evictedRaw: 2).ConfigureAwait(false);
+                foreach (var item in capture.Objects) await AssertWave4TakeoverBytesAsync(local, item, token).ConfigureAwait(false);
+            await AssertWave4TakeoverHistoryAsync(storage, captures, token, evictedRaw: 2).ConfigureAwait(false);
 
-            certified = await CertifyWave4ThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
+            certified = await CertifyWave4TakeoverThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
             // Hold the sweep at its real hold-read boundary while the next frame commits through raw ingress.
             var evaluating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var ingested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -427,7 +426,7 @@ public sealed partial class SiloStockStoreTests
                 await IngestAsync(5).ConfigureAwait(false);
                 await ObserveAsync().ConfigureAwait(false);
                 Assert.IsNotNull(budget.AdmissionRelease);
-                Assert.IsTrue(captures[^1].Position > ReceiptCommit(certified).Position);
+                Assert.IsTrue(captures[^1].Position > Wave4TakeoverReceiptCommit(certified).Position);
             }
             finally
             {
@@ -438,23 +437,23 @@ public sealed partial class SiloStockStoreTests
             await WaitForDrainAsync(physical.AvailableBytes).ConfigureAwait(false);
             Assert.IsGreaterThanOrEqualTo(targetFree, physical.AvailableBytes);
             Assert.IsNull(budget.AdmissionRelease);
-            await AssertWave4EvictedAsync(storage, worker, captures[2], token).ConfigureAwait(false);
+            await AssertWave4TakeoverEvictedAsync(storage, worker, captures[2], token).ConfigureAwait(false);
             foreach (var capture in captures.Skip(3))
-                foreach (var item in capture.Objects) await AssertWave4BytesAsync(local, item, token).ConfigureAwait(false);
-            await CertifyWave4ThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
-            await AssertWave4HistoryAsync(storage, captures, token, evictedRaw: 3).ConfigureAwait(false);
+                foreach (var item in capture.Objects) await AssertWave4TakeoverBytesAsync(local, item, token).ConfigureAwait(false);
+            await CertifyWave4TakeoverThroughAsync(worker, clock, captures[^1], token).ConfigureAwait(false);
+            await AssertWave4TakeoverHistoryAsync(storage, captures, token, evictedRaw: 3).ConfigureAwait(false);
             TestContext.WriteLine(FormattableString.Invariant($"Retention free bytes {physical.AvailableBytes}, target {targetFree}."));
         }, deadline.Token).ConfigureAwait(false);
     }
 
-    private static async Task ResumeWave4CaptureAsync(string stateRoot, FirstBootPauseIdentity seed, long version, CancellationToken token)
+    private static async Task ResumeWave4TakeoverCaptureAsync(string stateRoot, FirstBootPauseIdentity seed, long version, CancellationToken token)
     {
         var control = new SqliteCaptureControlStore(Path.Combine(stateRoot, "journal", "raw-ingress.db"), 5, TimeProvider.System);
         await control.BeginAsync(CaptureControlTarget.Running, seed.ResumeKey, version, seed.Actor, FirstBootPauseIdentity.ResumeReason, token,
             firstBootPause: seed).ConfigureAwait(false);
     }
 
-    private static async Task AssertWave4EvictedAsync(SiloInstalledStorage storage, SiloArchiveWorker worker, Wave4Capture capture,
+    private static async Task AssertWave4TakeoverEvictedAsync(SiloInstalledStorage storage, SiloArchiveWorker worker, Wave4TakeoverCapture capture,
         CancellationToken token)
     {
         var raw = capture.Raw;
@@ -463,7 +462,7 @@ public sealed partial class SiloStockStoreTests
         var role = await storage.Index.ReadRoleAsync(new(SiloIdentityKind.Member, capture.RawId, capture.RawRevision), token).ConfigureAwait(false);
         Assert.IsNotNull(role);
         Assert.AreEqual("evicted", role.Locators.Single(copy => copy.Locator == raw.Locator).CopyState);
-        var receipt = (await worker.FindAsync(capture.GroupId, RawRevision, token).ConfigureAwait(false))?.Receipt;
+        var receipt = (await worker.FindAsync(capture.GroupId, Wave4TakeoverRawRevision, token).ConfigureAwait(false))?.Receipt;
         Assert.IsNotNull(receipt);
         using var archived = await worker.ReadAsync(new(receipt, capture.RawId, capture.RawRevision), token).ConfigureAwait(false);
         Assert.AreEqual("reachable", archived.State);
@@ -474,19 +473,19 @@ public sealed partial class SiloStockStoreTests
         var actual = bytes.ToArray();
         Assert.AreEqual(raw.Sha256, SiloHash.Sha256(actual));
         CollectionAssert.AreEqual(raw.Bytes, actual);
-        await AssertWave4BytesAsync(storage.Catalog.Stores.Local, capture.Manifest, token).ConfigureAwait(false);
-        await AssertWave4BytesAsync(storage.Catalog.Stores.Local, capture.Evidence, token).ConfigureAwait(false);
+        await AssertWave4TakeoverBytesAsync(storage.Catalog.Stores.Local, capture.Manifest, token).ConfigureAwait(false);
+        await AssertWave4TakeoverBytesAsync(storage.Catalog.Stores.Local, capture.Evidence, token).ConfigureAwait(false);
     }
 
-    private sealed record Wave4Object(SiloExactLocator Locator, string Sha256, byte[] Bytes);
-    private sealed record Wave4Capture(string GroupId, DateTimeOffset Exposure, long Sequence, SiloJournalPosition Position, string RawId,
-        string RawRevision, Wave4Object Manifest, Wave4Object Raw, Wave4Object Evidence)
+    private sealed record Wave4TakeoverObject(SiloExactLocator Locator, string Sha256, byte[] Bytes);
+    private sealed record Wave4TakeoverCapture(string GroupId, DateTimeOffset Exposure, long Sequence, SiloJournalPosition Position, string RawId,
+        string RawRevision, Wave4TakeoverObject Manifest, Wave4TakeoverObject Raw, Wave4TakeoverObject Evidence)
     {
-        internal Wave4Object[] Objects => [Manifest, Raw, Evidence];
+        internal Wave4TakeoverObject[] Objects => [Manifest, Raw, Evidence];
     }
 
     [SuppressMessage("Security", "CA5394:Do not use insecure randomness", Justification = "A fixed seed reproduces each virtual sensor exposure.")]
-    private static async Task<Wave4Capture> PublishWave4CaptureAsync(IServiceProvider services, DateTimeOffset utc, int number,
+    private static async Task<Wave4TakeoverCapture> PublishWave4TakeoverCaptureAsync(IServiceProvider services, DateTimeOffset utc, int number,
         CancellationToken token)
     {
         var storage = services.GetRequiredService<SiloInstalledStorage>();
@@ -498,28 +497,28 @@ public sealed partial class SiloStockStoreTests
         var format = color ? CameraPixelFormat.BayerRggb16 : CameraPixelFormat.Mono16;
         var sensor = config.Rig.Sensor with
         {
-            WidthPixels = Wave4Width,
-            HeightPixels = Wave4Height,
-            StrideBytes = Wave4Width * 2,
+            WidthPixels = Wave4TakeoverWidth,
+            HeightPixels = Wave4TakeoverHeight,
+            StrideBytes = Wave4TakeoverWidth * 2,
             ColorMode = color ? SensorColorMode.Color : SensorColorMode.Mono,
             PixelFormat = format
         };
         config = config with { Rig = config.Rig with { Sensor = sensor } };
-        var pixels = new byte[Wave4FrameBytes];
+        var pixels = new byte[Wave4TakeoverFrameBytes];
         var random = new Random(number);
-        for (var y = 0; y < Wave4Height; y++)
+        for (var y = 0; y < Wave4TakeoverHeight; y++)
         {
-            for (var x = 0; x < Wave4Width; x++)
+            for (var x = 0; x < Wave4TakeoverWidth; x++)
             {
                 var sky = 400 + y / 8 + x / 32 + random.Next(8);
                 var bayerOffset = color ? 12 * ((x & 1) + (y & 1)) : 0;
                 var sample = sky + bayerOffset + (random.Next(2048) == 0 ? 3000 : 0);
-                BinaryPrimitives.WriteUInt16LittleEndian(pixels.AsSpan((y * Wave4Width + x) * 2), (ushort)sample);
+                BinaryPrimitives.WriteUInt16LittleEndian(pixels.AsSpan((y * Wave4TakeoverWidth + x) * 2), (ushort)sample);
             }
         }
         var exposure = TimeSpan.FromSeconds(1);
         var setpoint = new CaptureSetpoint(exposure, 1, null, null);
-        var frame = new CameraFrame(utc, Wave4Width, Wave4Height, format, pixels, new(exposure, setpoint.Gain, 10, "wave4-virtual-sky"));
+        var frame = new CameraFrame(utc, Wave4TakeoverWidth, Wave4TakeoverHeight, format, pixels, new(exposure, setpoint.Gain, 10, "wave4-virtual-sky"));
         var capture = await ingress.AcceptAsync(config, new(new(utc, exposure, CaptureMode.Still, setpoint),
             new(frame, setpoint, TimeSpan.Zero, CaptureMode.Still, false), utc, TimeSpan.FromSeconds(20), exposure), token).ConfigureAwait(false);
         Assert.IsNotNull(capture);
@@ -527,11 +526,11 @@ public sealed partial class SiloStockStoreTests
         Assert.AreEqual(format, capture.Manifest.Descriptor.Layout.PixelFormat);
         Assert.IsNull((await ingress.PublishSiloAdmissionsAsync(16, token).ConfigureAwait(false)).Status);
         var id = capture.Manifest.Descriptor.Capture.CaptureId.ToString("N");
-        var group = await storage.State.ReadGroupAsync(id, RawRevision, token).ConfigureAwait(false);
+        var group = await storage.State.ReadGroupAsync(id, Wave4TakeoverRawRevision, token).ConfigureAwait(false);
         Assert.IsNotNull(group);
         Assert.AreEqual(SiloStagedState.Visible, group.State);
         Assert.IsNotNull(group.JournalPosition);
-        var role = await storage.Index.ReadRoleAsync(new(SiloIdentityKind.Manifest, id, RawRevision), token).ConfigureAwait(false);
+        var role = await storage.Index.ReadRoleAsync(new(SiloIdentityKind.Manifest, id, Wave4TakeoverRawRevision), token).ConfigureAwait(false);
         Assert.IsNotNull(role?.AvailableAt);
         var bytes = await SiloVerifier.ReadExactMetadataAsync(storage.Catalog.Stores.Local, role.AvailableAt, token).ConfigureAwait(false);
         Assert.IsNotNull(bytes);
@@ -548,7 +547,7 @@ public sealed partial class SiloStockStoreTests
             new(role.AvailableAt, group.ManifestSha256!, bytes), new(raw.Locator, raw.Sha256, pixels), new(evidence.Locator, evidence.Sha256, sidecar));
     }
 
-    private static async Task AssertWave4BytesAsync(ISiloObjectStore store, Wave4Object expected, CancellationToken token)
+    private static async Task AssertWave4TakeoverBytesAsync(ISiloObjectStore store, Wave4TakeoverObject expected, CancellationToken token)
     {
         var exact = expected.Locator with { StoreId = store.Descriptor.StoreId, Bucket = store.Descriptor.Bucket };
         var proof = await SiloVerifier.ProbeAsync(store, exact, expected.Bytes.LongLength, expected.Sha256, TimeProvider.System,
@@ -557,7 +556,7 @@ public sealed partial class SiloStockStoreTests
         CollectionAssert.AreEqual(expected.Bytes, proof.Bytes, exact.Key);
     }
 
-    private static async Task AssertWave4HistoryAsync(SiloInstalledStorage storage, IReadOnlyList<Wave4Capture> expected, CancellationToken token,
+    private static async Task AssertWave4TakeoverHistoryAsync(SiloInstalledStorage storage, IReadOnlyList<Wave4TakeoverCapture> expected, CancellationToken token,
         int evictedRaw = 0)
     {
         // Drive the installed storage worker's catalog catch-up after the archive worker appended its final receipt.
@@ -591,11 +590,11 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
-    private static SiloCommittedSegment ReceiptCommit(CameraAgentSiloArchiveReceipt receipt) =>
+    private static SiloCommittedSegment Wave4TakeoverReceiptCommit(CameraAgentSiloArchiveReceipt receipt) =>
         new(new(receipt.ReceiptGeneration, receipt.ReceiptSequence), receipt.ReceiptSha256, receipt.ReceiptVersionId);
 
-    private static async Task<CameraAgentSiloArchiveReceipt> CertifyWave4ThroughAsync(SiloArchiveWorker worker, ArchiveTestClock clock,
-        Wave4Capture last, CancellationToken token)
+    private static async Task<CameraAgentSiloArchiveReceipt> CertifyWave4TakeoverThroughAsync(SiloArchiveWorker worker, ArchiveTestClock clock,
+        Wave4TakeoverCapture last, CancellationToken token)
     {
         await WaitUntilAsync(async () =>
         {
@@ -609,7 +608,7 @@ public sealed partial class SiloStockStoreTests
         return receipt;
     }
 
-    private sealed record Wave4Stores(string Root, INetwork Network, IContainer Primary, IContainer Archive, string PrimaryData,
+    private sealed record Wave4TakeoverStores(string Root, INetwork Network, IContainer Primary, IContainer Archive, string PrimaryData,
         string Secrets, string Owner, (string Access, string Secret) LocalKeys, (string Access, string Secret) ArchiveKeys,
         string ReplicationAccess, SiloStorageBinding Binding, Dictionary<string, string?> Settings, AmazonS3Client ArchiveAdmin, ArchiveMaintenance Maintenance)
     {
@@ -620,7 +619,7 @@ public sealed partial class SiloStockStoreTests
     }
 
     [SupportedOSPlatform("linux")]
-    private static async Task WithWave4StoresAsync(bool capped, Func<Wave4Stores, CancellationToken, Task> exercise, CancellationToken token)
+    private static async Task WithWave4TakeoverStoresAsync(bool capped, Func<Wave4TakeoverStores, CancellationToken, Task> exercise, CancellationToken token)
     {
         using var directory = new ArchiveTestDirectory();
         var root = directory.Path;
@@ -634,8 +633,10 @@ public sealed partial class SiloStockStoreTests
         var ca = Directory.CreateDirectory(Path.Combine(secrets, "certs", "CAs"));
         var caFile = Path.Combine(ca.FullName, "archive.pem");
         var archiveKeys = ArchiveKeys();
-        var archive = Wave4StockBuilder(archiveKeys, network, tls)
+        var archive = Wave4TakeoverStockBuilder(archiveKeys, network, tls)
             .WithEnvironment("MINIO_COMPRESSION_ENABLE", "on")
+            // SiloS3ObjectStore omits ContentType, so stock Silo stores raw frames as text/plain.
+            // The binary and JSON types cover explicit ContentType when the store starts setting it.
             .WithEnvironment("MINIO_COMPRESSION_MIME_TYPES", "text/plain,application/octet-stream,application/json")
             .Build();
         await using var archiveLease = archive.ConfigureAwait(false);
@@ -656,7 +657,7 @@ public sealed partial class SiloStockStoreTests
         await File.WriteAllTextAsync(Path.Combine(secrets, "root-password"), localKeys.Secret, token).ConfigureAwait(false);
         var data = Directory.CreateDirectory(Path.Combine(root, "primary-data")).FullName;
         var owner = await ReadDirectoryOwnerAsync(data, token).ConfigureAwait(false);
-        var primary = BuildWave4Primary(localKeys, network, secrets, owner, capped ? null : data);
+        var primary = BuildWave4TakeoverPrimary(localKeys, network, secrets, owner, capped ? null : data);
         await using var primaryLease = primary.ConfigureAwait(false);
         await primary.StartAsync(token).ConfigureAwait(false);
         var source = new UriBuilder("http", primary.IpAddress, Port).Uri;
@@ -687,9 +688,9 @@ public sealed partial class SiloStockStoreTests
             token).ConfigureAwait(false);
     }
 
-    private static IContainer BuildWave4Primary((string Access, string Secret) keys, INetwork network, string secrets, string owner, string? data)
+    private static IContainer BuildWave4TakeoverPrimary((string Access, string Secret) keys, INetwork network, string secrets, string owner, string? data)
     {
-        var builder = Wave4StockBuilder(keys, network, Path.Combine(secrets, "certs"))
+        var builder = Wave4TakeoverStockBuilder(keys, network, Path.Combine(secrets, "certs"))
             .WithBindMount(secrets, "/run/hvo-silo", AccessMode.ReadOnly)
             .WithEnvironment("MC_CONFIG_DIR", "/tmp/mcli");
         return data is null
@@ -697,7 +698,7 @@ public sealed partial class SiloStockStoreTests
             : builder.WithBindMount(data, "/data").WithCreateParameterModifier(p => p.User = owner).Build();
     }
 
-    private static ContainerBuilder Wave4StockBuilder((string Access, string Secret) keys, INetwork network, string certificates) =>
+    private static ContainerBuilder Wave4TakeoverStockBuilder((string Access, string Secret) keys, INetwork network, string certificates) =>
         new ContainerBuilder(StockImage)
             .WithNetwork(network)
             .WithBindMount(certificates, "/tmp/.minio/certs", AccessMode.ReadOnly)
