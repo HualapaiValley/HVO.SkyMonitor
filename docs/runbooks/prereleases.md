@@ -129,7 +129,7 @@ These settings are the owner's; the workflow cannot change them:
 - **The `skymonitor-cameraagent` package's visibility.** A new GHCR package is private, so a host must sign in to
   `ghcr.io` before it can pull by digest. The offline archives need no sign-in.
 
-<!-- Preserve the fragment used by older installer runbook links. -->
+<!-- The numeric entities encode the digits in the former heading fragment so older installer links still resolve. -->
 <a name="installing-a-pre-release-on-skymonitor&#48;&#49;"></a>
 
 ## Installing a pre-release
@@ -199,8 +199,13 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    ./hvo-sky-install-linux-arm64 cameraagent upgrade --instance-id <uuid> --release "$release"
    ```
 
-   Or let the release's `install.sh` check the host first, verify the installer and the catalog again, and add
-   `--release "$release" --no-download` and `--catalog-bundle` itself ([install.sh](deployment-installer.md#installsh)).
+   The release's OCI archive supplies the CameraAgent image. For a fresh install with `--no-download`, preload the
+   pinned Silo image on the target Docker daemon or pass `--silo-image-archive` with a staged archive for that
+   architecture. See [staging the Silo image](cameraagent-silo-runtime.md#install).
+
+   The release's [`install.sh --from`](deployment-installer.md#installsh) checks the host, verifies the installer and
+   catalog again, and supplies `--release`, `--no-download` and `--catalog-bundle`. Stage the pinned Silo image before a
+   fresh install with this bootstrap, or pass `--silo-image-archive` with the install arguments.
    It takes the release only from a folder that you alone can change, so take the group's and others' write access
    away first (a umask of `002` leaves the downloaded files group-writable):
 

@@ -51,8 +51,14 @@ internal static class SqliteSchemaBaseline
             var recoveryPaths = new[] { path + "-wal", path + "-journal" };
             var recovery = recoveryPaths.Select(GetFileState).ToArray();
             var immutable = recovery.All(file => !file.Exists) && !File.Exists(path + "-shm");
-            var dataSource = new Uri(Path.GetFullPath(path)).AbsoluteUri + "?immutable=1";
-            if (!immutable)
+            string dataSource;
+            if (immutable)
+            {
+                var fullPath = Path.GetFullPath(path).Replace(Path.DirectorySeparatorChar, '/');
+                var escapedPath = string.Join('/', fullPath.Split('/').Select(Uri.EscapeDataString));
+                dataSource = $"file:{escapedPath}?immutable=1";
+            }
+            else
             {
                 scratch = Directory.CreateTempSubdirectory("hvo-sqlite-inspect-");
                 dataSource = Path.Combine(scratch.FullName, Path.GetFileName(path));

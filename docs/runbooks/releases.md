@@ -222,12 +222,13 @@ Only the owner pushes `v*` tags; everything after the tag is the workflow's, unt
    integration prereleases leave pending fragments available for the final release.
 3. **Promote** the commit to `main`, the release branch, following
    [Before every promotion](#before-every-promotion) before marking its promotion pull request ready.
-4. **Tag** a commit on `main` with an annotated tag, and push only that tag:
+4. **Tag** the promoted commit on `main` with an annotated tag and push only that tag. For the `0.10.0` final
+   release, substitute the promoted commit SHA for `COMMIT` in this example.
 
    ```bash
    git fetch origin main
-   git tag -a v0.9.0 <commit> -m 'SkyMonitor 0.9.0'
-   git push origin v0.9.0
+   git tag -a v0.10.0 COMMIT -m 'SkyMonitor 0.10.0'
+   git push origin v0.10.0
    ```
 
 5. **Follow the Release run** in Actions. Once both install tests are green, review the draft release: its files, its
@@ -279,8 +280,8 @@ release that should be latest.
   `release:push-image` never moves a tag to another image. Cut the next beta, release candidate or patch version.
 - **Install and Upgrade, or Publish:** the draft exists and is unpublished. Retry a transient failure, such as the
   arm64 runner being offline, with **Re-run failed jobs**, which reuses the same files and draft. Otherwise delete the
-  draft, keeping its tag (`gh release delete v0.9.0 --repo HualapaiValley/HVO.SkyMonitor --yes`), and cut the next
-  version.
+  failed draft, keeping its tag. Substitute that draft's tag for `TAG` in
+  `gh release delete TAG --repo HualapaiValley/HVO.SkyMonitor --yes`, then cut the next version.
 - **Latest Image:** the release is published. **Re-run failed jobs** moves `latest` again; it checks the release is
   still the newest final release first.
 - **Cancelled while waiting for `release-promotion`:** GitHub keeps only one job waiting in a concurrency group, so a
@@ -317,8 +318,11 @@ The workflow changes no repository or environment setting; these are the owner's
 
 ## Checking a release
 
+Set `version` to the downloaded release's tag with the leading `v` removed. Include any `-beta.N` or `-rc.N` suffix
+so the attestation check uses the exact tag that built the assets.
+
 ```bash
-version=0.9.0
+version=0.10.0
 sha256sum --check --strict --ignore-missing SHA256SUMS
 gh attestation verify hvo-sky-install-linux-arm64 --repo HualapaiValley/HVO.SkyMonitor \
   --cert-identity "https://github.com/HualapaiValley/HVO.SkyMonitor/.github/workflows/release.yml@refs/tags/v$version" \

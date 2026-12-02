@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 using Microsoft.Extensions.Options;
@@ -47,6 +48,18 @@ public sealed class CustomScriptTaskAdapterTests
         Assert.AreNotEqual(original, script.Target);
         Assert.IsLessThanOrEqualTo(LocalAutomationContract.MaximumTargetLength, script.Target.Length);
         Assert.IsFalse(script.Target.Contains(script.Content, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(Architecture.X64, "hvo-custom-script-linux-x64-v4", "99D27FA332F0DA784BEDF6E69706C366D04A53B90DCE7031D92E7181190A3574")]
+    [DataRow(Architecture.Arm64, "hvo-custom-script-linux-arm64-v1", "3354B7EE7ED731A8A43F361D4820F68124A218E336991B68E272EF28AF780E72")]
+    public void RegistrationPinsTheNativePolicyAndPreservesThePublishedTarget(Architecture architecture, string identity, string digest)
+    {
+        var policy = CustomScriptSyscallPolicy.ForArchitecture(architecture)!;
+        var script = Script();
+        Assert.AreEqual(identity, policy.Identity);
+        Assert.AreEqual("operator-test." + digest, script.TargetFor(policy));
+        if (RuntimeInformation.ProcessArchitecture == architecture) Assert.AreEqual(script.TargetFor(policy), script.Target);
     }
 
     [TestMethod]
@@ -203,8 +216,10 @@ public sealed class CustomScriptTaskAdapterTests
     internal static LocalAutomationDefinition Definition(string target) => new("script-task", "Operator script", true,
         LocalAutomationTaskKind.CustomScript, target, LocalAutomationTriggerKind.Periodic, 60, DateTimeOffset.UnixEpoch);
 
-    internal static LocalAutomationOccurrence Occurrence(CustomScriptRegistration script) =>
-        LocalAutomationOccurrence.Create(new(Definition(script.Target), 1,
-            LocalAutomationContract.ComputeRevisionSha256(Definition(script.Target)), null, null),
+    internal static LocalAutomationOccurrence Occurrence(CustomScriptRegistration script) => Occurrence(script.Target);
+
+    internal static LocalAutomationOccurrence Occurrence(string target) =>
+        LocalAutomationOccurrence.Create(new(Definition(target), 1,
+            LocalAutomationContract.ComputeRevisionSha256(Definition(target)), null, null),
             "script-test-occurrence", DateTimeOffset.UnixEpoch);
 }

@@ -1,0 +1,1 @@
+- A critically low State drive triggers a critical disk notification even when Silo is also under pressure. The terminal omits fixed retention days for policy-managed Silo storage, and the web storage page explains automatic reconciliation. The installer and first-boot commands reject retired storage settings earlier. (#2155)

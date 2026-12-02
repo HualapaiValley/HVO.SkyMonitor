@@ -372,7 +372,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
 
     internal void NotifyLiveWorkChanged() => _replayWakeup.Signal();
 
-    public async ValueTask<ProcessingGraphRevisionState> CreateRevisionAsync(
+    public ValueTask<ProcessingGraphRevisionState> CreateRevisionAsync(
         string name,
         string revision,
         CapturePipelineConfig pipeline,
@@ -380,6 +380,11 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         string actor,
         string? reason,
         CancellationToken cancellationToken)
+        => CreateRevisionFromSourceAsync(name, revision, pipeline, null, idempotencyKey, actor, reason, cancellationToken);
+
+    public async ValueTask<ProcessingGraphRevisionState> CreateRevisionFromSourceAsync(
+        string name, string revision, CapturePipelineConfig pipeline, ProcessingGraphNodeVersions? sourceVersions,
+        string idempotencyKey, string actor, string? reason, CancellationToken cancellationToken)
     {
         ValidateRevisionName(name, nameof(name));
         ValidateRevisionName(revision, nameof(revision));
@@ -388,7 +393,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
             ?? throw new InvalidOperationException(
                 "A camera configuration must be initialized before named processing graph revisions can be created.");
         return await CreateRevisionAsync(
-            baseConfiguration, name, revision, pipeline, idempotencyKey, actor, reason, cancellationToken)
+            baseConfiguration, name, revision, pipeline, idempotencyKey, actor, reason, cancellationToken, sourceVersions)
             .ConfigureAwait(false);
     }
 
@@ -451,7 +456,8 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         string idempotencyKey,
         string actor,
         string? reason,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProcessingGraphNodeVersions? sourceVersions = null)
     {
         ValidateRevisionName(name, nameof(name));
         ValidateRevisionName(revision, nameof(revision));
@@ -460,6 +466,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         var authored = IProcessingGraphOperations.PrepareAuthoredDraft(profile with { Pipeline = pipeline });
         EnsureMeasurementProfile(authored.Pipeline, profile);
         var snapshot = CreateRevisionSnapshot(authored, name, revision, _timeProvider.GetUtcNow());
+        sourceVersions?.EnsureRetainedProducers(snapshot.ReadNodeVersions());
         return await _store.InsertNamedRevisionAsync(snapshot, idempotencyKey, actor, reason, cancellationToken,
             candidate => CaptureStoragePolicy.EnsureMatchesProfile(candidate.Pipeline,
                 (_currentCaptureProfile?.Invoke() ?? profile).Pipeline)).ConfigureAwait(false);
@@ -645,15 +652,28 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     public async ValueTask<CapturePipelineConfig?> ReadRevisionPipelineAsync(
         string revisionId,
         CancellationToken cancellationToken)
+        => (await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false))?.Pipeline;
+
+    private async ValueTask<ProcessingGraphRevisionSnapshot?> FindRevisionAsync(string revisionId, CancellationToken cancellationToken)
     {
         try
         {
-            return (await _store.ReadRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false)).Pipeline;
+            return await _store.ReadRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false);
         }
         catch (KeyNotFoundException)
         {
             return null;
         }
+    }
+
+    public async ValueTask<ProcessingGraphRevisionSource?> ReadRevisionSourceAsync(string revisionId, CancellationToken cancellationToken)
+    {
+        var snapshot = await FindRevisionAsync(revisionId, cancellationToken).ConfigureAwait(false);
+        if (snapshot is null) return null;
+        var versions = snapshot.ReadNodeVersions();
+        if (snapshot.Pipeline.Steps.Any(step => versions.Find(step) is null))
+            throw new InvalidDataException("A stored pipeline node has no corresponding producer in its canonical definition.");
+        return new(snapshot.State, snapshot.Pipeline, versions);
     }
 
     /// <summary>

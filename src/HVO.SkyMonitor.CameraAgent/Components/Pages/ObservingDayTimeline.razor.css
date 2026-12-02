@@ -40,3 +40,7 @@ a:focus-visible { outline: 3px solid #58a6ff; outline-offset: 2px; }
     .timeline-hours span { font-size: .53rem; }
     .timeline-hours span:nth-child(even) { display: none; }
 }
+
+.quality-sample { position: absolute; inset-block: 0; width: 2px; }
+.quality-sample--usable { background: #3fb950; }
+.quality-sample--cloud { background: #d29922; }

@@ -147,7 +147,11 @@ public sealed record CaptureProcessingPlanPreview(
     string DesiredSha256,
     string EffectiveSha256,
     IReadOnlyList<CaptureProcessingPlanNode> DesiredNodes,
-    IReadOnlyList<CaptureProcessingPlanNode> EffectiveNodes);
+    IReadOnlyList<CaptureProcessingPlanNode> EffectiveNodes)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ProcessingGraphNodeVersions? NodeVersions { get; init; }
+}
 
 public sealed class CaptureProcessingGraph
 {

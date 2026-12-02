@@ -40,6 +40,8 @@ public sealed partial class NightlyProductDetailPage : ComponentBase, IAsyncDisp
     [Inject] internal ICameraAgentNightlyProductUiService NightlyProducts { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
     [Inject] internal TimeProvider Clock { get; set; } = default!;
+    [Parameter, SupplyParameterFromQuery(Name = "returnUrl")] public string? DayReturn { get; set; }
+
     [Parameter] public Guid ProductId { get; set; }
 
     private NightlyProductDetail? Detail => _presentation?.Detail;
@@ -62,9 +64,9 @@ public sealed partial class NightlyProductDetailPage : ComponentBase, IAsyncDisp
         _ => "Still product"
     };
 
-    private string DayUrl => Detail is { } detail
+    private string DayUrl => ArchiveCalendarPage.SelectedDayReturn(DayReturn) ?? (Detail is { } detail
         ? ArchiveCalendarPage.DayUrl(detail.Summary.ObservingDate) + "?calendar=" + Uri.EscapeDataString(SunriseReportingPeriod.CurrentVersion)
-        : "/archive/calendar?calendar=" + Uri.EscapeDataString(SunriseReportingPeriod.CurrentVersion);
+        : "/archive/calendar?calendar=" + Uri.EscapeDataString(SunriseReportingPeriod.CurrentVersion));
 
     /// <summary>What part of the night a product covers, from its scope and the retained window kind.</summary>
     internal static string Scope(NightlyProductDetail detail) => (detail.Summary.Scope, detail.Occurrence.SourceWindow?.Policy.Kind) switch

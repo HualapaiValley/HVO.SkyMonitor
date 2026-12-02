@@ -1,6 +1,6 @@
 # CameraAgent stock Silo runtime
 
-This runbook covers the stock Silo runtime that a Silo-layout CameraAgent instance installs with (#1966). The
+This runbook covers the stock Silo runtime required by new standalone CameraAgent installations (#1966). The
 [CameraAgent Silo storage and cutover contract](../planning/cameraagent-silo-cutover.md) defines the layout. The
 installer provisions, binds and verifies the store and holds capture paused until it is authorized. CameraAgent
 checks the installed bucket marker and writer fence before using the scoped credential.
@@ -14,9 +14,9 @@ this runtime for qualification and disposable installs until then.
   and Docker daemon, amd64 or ARM64 (Raspberry Pi 5 class).
 - The Silo data root is `<product-root>/cameraagents/<instance>/silo`, beside the CameraAgent state root `state/`. It
   must be on local ext4. NFS, overlay and other filesystems are refused before anything is created.
-- Silo listens only on the instance's Compose network `silo` (`hvo-skymonitor-<instance>_silo`), which is
-  `internal: true` and labelled with the instance. Of the containers, only this instance's CameraAgent reaches it, at
-  `http://hvo-silo:9000`. It publishes no host port and its console is off.
+- Silo listens on the instance's Compose network `silo` (`hvo-skymonitor-<instance>_silo`), which is
+  `internal: true` and labelled with the instance. The instance's CameraAgent connects at `http://hvo-silo:9000`.
+  Silo publishes no host port and its console is off.
 - **Trusted host.** Processes on the host itself can still reach the instance's bridge address, which needs no
   published port. The instance boundary is between containers and against published ports, not against the host's own
   users and processes.
@@ -28,7 +28,7 @@ this runtime for qualification and disposable installs until then.
 | Item | Value |
 | --- | --- |
 | Image | `docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329` (multi-platform index) |
-| Release | `RELEASE.2026-11-12T00-00-00Z`, source revision `44e848fedf8cec3d8c0da4b1aa8422390a2b7a8b` |
+| Release | [RELEASE.2026-11-12T00-00-00Z source](https://github.com/pgsty/silo/tree/RELEASE.2026-11-12T00-00-00Z), revision `44e848fedf8cec3d8c0da4b1aa8422390a2b7a8b` |
 | linux/amd64 | manifest `sha256:6f48a60830eb101e19f955124914554d73c4a4721396d3d13d61634e1396eadf`, config `sha256:f8cec3d6c63585d664c035acecfacb92dc974ab70c1f57a528d5baa3c224e082` |
 | linux/arm64 | manifest `sha256:dad2a4bc279f9095d9835398dda266abd4f2f7486d0cb66a071951f1e4a6791d`, config `sha256:66e09caa8c3e0e834de2202d9a4c45a9a0608f63ab2061a8f3953ae23fc135e7` |
 | License | AGPL-3.0-or-later (`org.opencontainers.image.licenses`); text, NOTICE and CREDITS in the image at `/licenses` |
@@ -36,9 +36,8 @@ this runtime for qualification and disposable installs until then.
 - **One pin.** The installer and the release tool share one pin, so they cannot name different images. Changing it is a
   new installer release, which first qualifies the new image with `scripts/qualify:silo-runtime`.
 - **Release record.** `release.json` names the image under `images.silo`: repository, tag, index digest, reference,
-  each platform's manifest and config digests, source revision, licence, source URL and `"supplier": "upstream"`. An
-  installer released before #1966 reads only its own image keys and ignores this one. A Silo-layout install refuses,
-  before changing anything, a release that names no Silo image (it predates the layout) or names any other.
+  each platform's manifest and config digests, source revision, licence, source URL and `"supplier": "upstream"`.
+  Installation from a release requires the exact Silo record pinned by this installer.
 - **Accepted image.** The image must be this daemon's own platform child of the pin. Docker's classic store names it by
   its config digest, which fixes the platform. The containerd store names a loaded single-platform image by its
   platform manifest digest, and a pulled one by the pinned index. Only `docker image inspect --platform linux/<arch>`
@@ -50,22 +49,21 @@ this runtime for qualification and disposable installs until then.
   Every verification therefore checks the manifest the container actually runs (its `ImageManifestDescriptor`, under
   the containerd store) or its config ID (classic store). Any representation of the same pin passes, so a same-pin
   replacement verifies. A foreign child does not.
-- **Distribution.** HVO does not ship the Silo image. The release names Docker Hub as its supplier, and an online
-  install pulls the unmodified upstream image by digest. The image carries AGPL-3.0-or-later Silo and Red Hat UBI
-  content with its licence, notice and credits. Corresponding source is at
-  <https://github.com/pgsty/silo/tree/RELEASE.2026-11-12T00-00-00Z>. Attaching the image to a release would make HVO a
-  distributor of that object code, with the obligation to offer its corresponding source and to pass on the UBI terms;
-  this route avoids that. The CameraAgent service talks to Silo over S3, so it is not a derivative of Silo.
+- **Distribution.** The HVO release carries the image metadata. Docker Hub supplies the unmodified upstream Silo
+  image by digest. The image carries AGPL-3.0-or-later Silo and Red Hat UBI content with its licence, notice and
+  credits. Attaching the image to a release would make HVO a distributor of that object code and require it to offer
+  the corresponding source and pass on the UBI terms, obligations HVO avoids by having Docker Hub supply the image.
+  The CameraAgent service communicates with Silo over S3, so CameraAgent remains a separate work for licensing purposes.
 
 ### Who provisions and verifies the image
 
 | Situation | Who provides the image | Who verifies it, and how |
 | --- | --- | --- |
-| Clean install, online | The installer pulls the pinned index digest for the daemon's platform. | The installer: accepted image ID, OS, architecture and labels, before any configuration names it. |
-| Clean install, offline | The operator stages a `docker save` archive (below). | The installer verifies the archive before `docker load`, then the loaded image as online. |
-| Resume of an interrupted install | Already present from the first run, or loaded again from the same staged archive. | The installer, as for a clean install, and the container shape again before bootstrap. |
-| Re-run of a completed install | Nothing is pulled or loaded. | The installer verifies the running container's image ID, store, binding and listeners, and changes nothing. |
-| `silo-verify` | Nothing is pulled or loaded. | The running container's image ID must be one the pin accepts. |
+| Clean install, online | The installer reuses a matching local image or pulls the pinned index digest for the daemon's platform. | The installer checks the image ID, OS, architecture and labels before naming it in configuration. |
+| Clean install, offline | The operator makes the pinned image available on the daemon or stages a `docker save` archive. | The installer verifies any staged archive before loading it and checks the resolved local image. |
+| Resume of an interrupted install | The installer reuses the pinned image if present. It can resolve the image again with the original install inputs. | The installer repeats the image and container shape checks before bootstrap. |
+| Re-run of a completed install | Uses the running Silo image. | The installer checks the image, network, store, binding, listeners, headroom and configured archive. |
+| `silo-verify` | Uses the running Silo image. | The installer verifies the running platform child against the pin. |
 | Stock image replacement | The operator, from the same pin. | The operator's replacement check (below) and `silo-verify`. |
 | Uninstall and purge | The image stays in Docker. | Nothing to verify. Remove it with `docker image rm` when no instance uses it. |
 
@@ -76,27 +74,32 @@ hvo-sky-install cameraagent install --friendly-name "North Camera" \
   --catalog-bundle /path/to/catalog.bundle --release /path/to/release   # or --image-ref for an image-only install
 ```
 
-Silo is the default for the command line, answers files, and the interactive wizard. The wizard
-keeps an explicit `--silo-image-archive` or the full group of optional Silo archive arguments in
-the answers it checks and saves. Supply these options when starting the wizard.
+New installations require Silo through the command line, answers files, and the interactive wizard. Omit the layout
+or use `--storage-layout silo` on the command line and `Silo` for `storageLayout` in an answers file. The installer
+refuses the retired `filesystem` layout. The wizard keeps `--silo-image-archive` and the optional archive settings
+in the answers it checks and saves. Supply these options when starting the wizard.
 
-Before anything is created, the installer refuses an install when any of the following holds:
-- the instance already exists in the other layout, or is an installed Silo-layout instance given any other input (an
-  install re-run with the same inputs verifies it, and an interrupted install resumes; see below);
-- it uses `--replay-profile local-runner`;
-- the data root exists or is not on local ext4;
-- the data root's filesystem lacks headroom;
-- the release names no Silo image or another one;
-- a staged archive is not the pinned image for this architecture;
-- `--no-download` is given and the image is absent;
-- the optional archive cannot be verified;
-- the CameraAgent image does not declare `io.hvo.skymonitor.first-boot-contract=cameraagent-first-boot-pause-v1`.
+Before anything is created, the installer refuses an install in any of the following cases.
 
-A release image is imported before the label check, so that check precedes anything the install claims. An image that
-is not local yet is checked as soon as the image phase has it.
+- The selected instance already has a retained filesystem-layout installation. Use a fresh instance for Silo.
+- A completed Silo installation is given changed installation inputs. A re-run with matching inputs verifies the
+  existing runtime. An interrupted install requires matching inputs to resume.
+- The request selects `--replay-profile local-runner`. Silo uses `in-process` replay.
+- A fresh install's Silo data root already exists or would be on a filesystem other than local ext4.
+- The Silo data-root filesystem lacks the required headroom.
+- The supplied release lacks the exact Silo image record or a staged Silo image archive fails verification for the
+  daemon's architecture.
+- `--no-download` is set and the daemon lacks the pinned Silo image and the operator has supplied no staged Silo
+  image archive.
+- The optional archive store fails its admission probe.
 
-- **Online:** the installer pulls the pinned image by index digest for the daemon's platform.
-- **Offline:** on a connected host that uses Docker's containerd image store (the default for new Docker Engine 29
+The CameraAgent image must declare `io.hvo.skymonitor.first-boot-contract=cameraagent-first-boot-pause-v1`.
+The installer checks a local or newly imported release image before claiming the instance. It checks an image
+that only becomes available during the image phase before writing the service configuration or starting CameraAgent.
+
+- **Online.** The installer reuses a matching local image, loads a verified staged archive if one is supplied, or
+  pulls the pinned image by index digest for the daemon's platform.
+- **Offline.** On a connected host that uses Docker's containerd image store (the default for new Docker Engine 29
   installs; `docker info` shows `driver-type io.containerd.snapshotter.v1`), save the pinned reference for the target's
   platform:
 
@@ -123,10 +126,10 @@ is not local yet is checked as soon as the image phase has it.
   (`/proc/<pid>/fd/<n>`), so Docker loads exactly the verified bytes even if the staged path is replaced or rewritten
   in the meantime. `TMPDIR` needs free space for one archive (about 60 MB). Nothing remains after the install or a
   crash.
-- **Headroom (G2):** the data-root filesystem must keep free the larger of 10 GiB and 5 % of its size. 10 GiB holds the
-  contract's proposed two-hour spool bound (9.08 GB, section 10.3) beside the store. Install, `first-resume` and
-  `silo-verify` treat less as not ready. The measured spool and reclaim budgets and the pressure pause belong to #1970
-  and #1973.
+- **Headroom (G2).** The data-root filesystem must keep free the larger of 10 GiB and 5% of its size. 10 GiB holds
+  the contract's proposed two-hour spool bound (9.08 GB, section 10.3) beside the store. The installer requires this
+  reserve for installation and first resume. `silo-verify` reports lower headroom as `not-ready`. The
+  [local retention settings](#local-tier-retention) describe the separate reclaim budget.
 
 Before CameraAgent first starts, the installer does the following, in order:
 
@@ -144,13 +147,13 @@ Before CameraAgent first starts, the installer does the following, in order:
    capture journal, whose schema transaction writes the installer's first-boot pause. The installer then reads the
    database itself and proves the pause is durable.
 
-The installer then starts CameraAgent and completes owner bootstrap. It verifies the store, binding, listeners,
+The installer then starts CameraAgent and completes owner bootstrap. It verifies the store, binding, listeners, network,
 headroom and optional archive again, and confirms that CameraAgent reports the first-boot pause still in force.
 
 ### Resume and re-run
 
-- **Resume.** An interrupted install resumes with `--resume` and exactly the same inputs, including the same
-  `--silo-image-archive` and archive options. A fresh bootstrap first proves, read-only, that the store holds no
+- **Resume.** Resume an interrupted install with `--resume`, the original instance ID and the same installation
+  inputs, including `--silo-image-archive` and archive options. A fresh bootstrap first proves that the store holds no
   bucket and no access key. Only then does it write an owner-only, durable bootstrap intent naming the instance,
   store, bucket and data root. A store that was not empty therefore never becomes adoptable. It writes one durable
   record of the writer credential before either CameraAgent setting file, and reuses the exact marker and fence bytes.
@@ -170,10 +173,10 @@ headroom and optional archive again, and confirms that CameraAgent reports the f
   - If the run stopped between the two setting files, resume writes them again from the record.
   - An intent for another instance or data root, a setting file without a record or differing from it, or a store
     holding anything else is refused before the store is touched.
-- **Re-run of a completed install.** With the same inputs, the installer verifies the instance as `silo-verify` does:
-  container, store, binding, listeners, headroom and archive. It reports every item unchanged and changes nothing.
-  With any other input, it refuses and names `silo-verify` as the supported check. A Silo-layout instance is never
-  reconfigured or converted in place. Image upgrades use the same state contract.
+- **Re-run of a completed install.** Matching installation inputs cause a read-only check of the containers, store,
+  binding, listeners, network, headroom and configured archive. The installer reports unchanged plan items after verification.
+  A request with changed installation inputs is refused. The [verification command](#verify-readiness-health-and-capacity)
+  also reports first-boot pause status. Use `cameraagent upgrade` for compatible CameraAgent image changes.
 
 ## Optional archive configuration
 
@@ -185,8 +188,7 @@ CameraAgent verification are explicit maintenance steps after the source bucket 
   --silo-archive-ca-file /path/to/archive-ca.pem --silo-archive-credential-file /path/to/archive-credential
 ```
 
-- The four options go together and need `--storage-layout silo`. The endpoint is `https://` with a host and optional
-  port only. Plain HTTP is refused, and there is no lab exception.
+- Supply all four options together. Use an HTTPS origin with a host and optional port.
 - The server's certificate must be valid now, name the endpoint's host, allow TLS server authentication, and chain to
   the given PEM authority alone. System trust, proxies and redirects are not used.
 - The credential file is owner-only (mode 0600 or 0400) and holds the access key ID and the secret on two lines.
@@ -376,8 +378,8 @@ For incident recovery, leave capture paused or fenced while you check writer
 binding, exact local history and surviving backup evidence. Use `silo-verify`
 and the instance recovery procedure for the installed release. A selected
 restore populates a bounded cache for inspection and reuse. Instance recovery
-requires the verified backup, generation witnesses and recovery cutoffs
-described in the [cutover contract](../planning/cameraagent-silo-cutover.md#75-recovery).
+requires a verified backup and generation witnesses. The
+[cutover recovery contract](../planning/cameraagent-silo-cutover.md#75-recovery) defines the recovery cutoffs.
 The archive cutoff here measures replication verification. Read admission,
 authority and complete-publication cutoffs from recovery evidence when available
 in the installed release (#1972). After recovery, verify local publication and
@@ -741,21 +743,21 @@ Never disable the old key before step 6 shows the new key ready.
 - **Device allocation.** The installer maps no camera device. Map the real camera into the candidate only after the
   former owner's container is removed and no process holds the device (`fuser`/`lsof` on the device node). Keep that
   mapping the only one until the handoff ends. Run the first resume only after that.
-- `first-resume` refuses, and capture stays paused, until the installation is recorded complete: its journal says
-  completed and names the same installation as the instance's manifest and result. It takes the installer's locks
-  first and holds them until CameraAgent has recorded the resume, so it never runs beside an install of the instance.
+- `first-resume` requires a completed journal for the installation named by the instance's manifest and result.
+  It holds the installer locks through verification and the resume to prevent a concurrent install of the instance.
   An interrupted install is finished by running the same install again.
-- `first-resume` verifies the store, binding, listeners and data root first. It then resumes only if the pause is still
-  in force, and reports the resulting capture state and version.
+- `first-resume` verifies the store, binding, listeners, network and data root. It lifts the first-boot pause only while
+  that pause is still in force and reports the resulting capture state and version. A previously accepted first resume
+  reports `already-resumed` after verification.
 
 ## Verify, readiness, health and capacity
 
 - `hvo-sky-install cameraagent silo-verify --instance-id <id> [--json]` changes nothing except a throwaway probe
   container (below). It first correlates the instance's manifest and result. A result of another instance or another
   endpoint is refused before the lifecycle token is read or anything is called. It then checks:
-  - the container shape, and that the data root is this Silo's alone: every mount of every other container, running
-    or not, must be proved apart from it, by the rules the stock-image replacement below states. Every listed
-    container must be inspected, and only Docker's own answer that one is gone counts as its absence;
+  - the container shape and listeners, and that the data root is this Silo's alone: every mount of every other
+    container, running or not, must be proved apart from it, by the rules the stock-image replacement below states.
+    Every listed container must be inspected, and only Docker's own answer that one is gone counts as its absence;
   - that the container runs this daemon's own platform child of the pin;
   - that the private network is the instance's, internal, labelled, and holds only this Silo, under its alias
     `hvo-silo`, and this instance's running CameraAgent;
@@ -786,7 +788,8 @@ Never disable the old key before step 6 shows the new key ready.
   capabilities, is labelled `io.hvo.skymonitor.component=SiloProbe`, and is sent no credential. A wrong endpoint,
   bucket, store, fence, writer key, network member, image, settings mount or data root, or a stopped, unhealthy or
   stale CameraAgent, is refused (exit 3) with a fixed message.
-- **Readiness** (G2) is reported as `readiness` and decides the exit code:
+- **Readiness** (G2) is reported as `readiness` and decides the exit code. The `first-resume` column describes a
+  request to lift an active first-boot pause.
 
   | Readiness | When | `silo-verify` | `first-resume` |
   | --- | --- | --- | --- |
@@ -799,14 +802,14 @@ Never disable the old key before step 6 shows the new key ready.
 
   `--json` also reports `headroom` (`availableBytes`, `totalBytes`, `requiredBytes`, `state`), `archive` (`state`,
   `reason`, `certificateMatchesInstall`), `writerAccessKeyId`, `writerRotated` (the fence has changed since install)
-  and `fenceVersionId`.
+  and `fenceVersionId`. The `firstBootPauseInForce` and `firstResumeAccepted` fields report the pause and resume state.
 - **Health** uses Silo's `/minio/health/live` in Compose. CameraAgent's `/alive`
   reports process liveness. Its `/health` dependency checks report local Silo
   publication readiness, disk pressure and capture admission. The optional
   archive check can be degraded independently of local publication. A healthy
   process does not imply that capture can continue under disk pressure.
-- **Capacity** uses the installer headroom reserve and the CameraAgent staging limits below. Silo purges
-  `.minio.sys/tmp/.trash` on Silo restart (contract 7.4). Reclaim budgets and policy are tracked in #1970 and #1973.
+- **Capacity.** CameraAgent checks physical headroom and its staging limits before admitting capture. Silo purges
+  `.minio.sys/tmp/.trash` on restart (contract 7.4).
 
 ## Durability setting
 
@@ -864,24 +867,25 @@ The sync-on sample used four PUTs and twelve GETs per group. The group path adds
 catalog transactions, and independent payload and manifest verification around group commit. Direct sync-on loopback
 I/O sustained enough throughput to exceed committed ingest. The higher sync-on committed rate in this single pair is
 inconclusive given the host-wide effects of `sync(2)`, the nonmatching topology and the separate #1964 import path.
-The 312 Mb/s comparison remains open for installed workload qualification. [#1964 baseline](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964)
+Comparison with the [#1964 Pi baseline](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1964) remains open for installed workload qualification.
 
 ## Silo lifecycle operations
 
 - Use `status` to inspect a Silo instance, `cameraagent silo-verify` to verify it, and
   `cameraagent first-resume` to lift the first-boot pause after verification.
-- `cameraagent upgrade` changes the CameraAgent image within the
-  [baseline state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
+- `cameraagent upgrade` changes the CameraAgent image. The
+  [baseline state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline) governs compatibility.
   `cameraagent rollback` starts the retained compatible image on the live state.
-- `cameraagent uninstall` pauses capture, then `compose down` removes both containers and both networks. It keeps the
-  state root, the Silo data root and the Docker image. Use `cameraagent reinstall` to start the preserved instance.
-- `cameraagent purge` deletes the whole instance root, including the Silo data root, after exact instance confirmation.
+- `cameraagent uninstall` pauses and drains a running CameraAgent, then removes both containers and networks with
+  `compose down`. It keeps the state root, Silo data root and Docker images. Use `cameraagent reinstall` to start the
+  preserved instance.
+- After a completed uninstall, `cameraagent purge` requires `--confirm-instance-id` to match `--instance-id` before
+  deleting the instance root, including the Silo data root.
 - `catalog select` and `catalog rollback` manage the instance's catalog selection.
 - Run `cameraagent lifecycle-worker` for Drain and scheduled Restart. Use `cameraagent recover-owner`
   as the recorded runtime account to recover the local owner on an installed instance.
-- Use `cameraagent backup` for a sealed cold backup. The `0.10.0-beta.1` baseline supports the same-contract
-  image and lifecycle operations above, backup intake, and the local-only replacement procedure below. Activation
-  requires evidence of the previous writer's retirement.
+- Use `cameraagent backup` for a sealed cold backup. Recovery activation requires verified writer retirement or the
+  archive-backed proof required for confirmed primary loss.
 
 ### Seal a backup and retain its receipt
 
@@ -892,15 +896,15 @@ Run as the installed instance's runtime user on the verified local daemon. The a
 hvo-sky-install cameraagent backup --instance-id "$ID" --product-root "$P"
 ```
 
-The command pauses admission, drains work, and stops CameraAgent and its replay runner. It stops stock Silo
+The command pauses admission, drains work, and stops CameraAgent. It stops stock Silo
 and proves process exit and data-root exclusivity to drain any accepted mutations. It then restarts Silo alone
 on the same volume, inventories version IDs and delete markers, and reads each listed live version by exact ID
 to record its SHA-256. It stops Silo again and backs up the state and cold volume at that cutoff. Capture stays
 paused for the full census and copy. The backup includes configuration, credentials,
 protected keys, pending work, catalog selection, the admission ledger and the exact Silo journal head. It
 includes all exact versions present on the primary. Archive-only payloads remain in their separate custody.
-The source instance resumes only after its normal readiness and Silo binding verify. An interrupted operation
-is settled with `backup --resume` or, before publication, abandoned with `backup --abort`.
+The installer checks runtime readiness and the Silo binding before lifting the backup operation's pause. Settle an
+interrupted operation with `backup --resume` or abandon it before publication with `backup --abort`.
 
 Copy the committed `.tar.gz` and companion `.tar.gz.json` off the primary into owner-only storage. Retain the
 reported receipt SHA-256 through a separately controlled channel. Both backup files are sensitive because
@@ -911,8 +915,9 @@ admissions must be accounted for separately using surviving State or verified ar
 ### Verify and stage a sealed backup after loss
 
 Place the backup pair in the selected host's owner-only product backup vault. Use the receipt digest retained
-at sealing, and independently confirm the target host and its local daemon ID. Staging binds the cut to that
-daemon and publishes a fresh offline directory under `operations/recovery/<backup-operation-id>`.
+at sealing, and independently confirm the target host and its local daemon ID. Pass the archive filename in the
+vault as `--backup`. Staging binds the recovery point to that daemon and publishes a fresh offline directory under
+`operations/recovery/<backup-operation-id>`.
 
 ```bash
 hvo-sky-install cameraagent silo-verify-backup --instance-id "$ID" --product-root "$P" \
@@ -1312,8 +1317,8 @@ When the runtime/volume pair cannot be established, keep both processes stopped 
 intake on empty staging storage.
 
 **Replica pairing.** The optional archive (#1969) runs a separately qualified Silo on another host over authenticated
-TLS. See [Provision one-way replication](#provision-one-way-replication) and
-[Archive retention and expiry](#archive-retention-and-expiry) for setup and custody operations.
+TLS. [One-way replication](#provision-one-way-replication) configures the replica pairing.
+[Archive retention and expiry](#archive-retention-and-expiry) covers custody operations.
 [Archive-enabled takeover](#take-over-an-archive-enabled-instance) describes the live generation witnesses.
 
 ## Qualification
@@ -1511,11 +1516,14 @@ the actual cut time in UTC and controls the physical test equipment separately.
 
 Select `admission`, `staging`, `object-write`, or `group-commit`. Use the
 requested boundary in the witness's `boundaries` array and the timestamp of
-the sample to coordinate the cut. The boundary is an observed interval
-sample. Retain the independently recorded cut time and the equipment
-evidence for the exact injected boundary. A normal timeout, signal, or
-command failure cleans up the disposable run. An abrupt power interruption
-leaves the runtime and installer state on disk for verification.
+the sample to coordinate the cut. Synchronize the test host and the
+independent cut recorder to UTC. The latest checkpoint must show the requested
+boundary and fall within the two seconds ending at the cut. This allows one second
+beyond the checkpoint heartbeat for delivery and clock skew. Retain the
+independently recorded cut time and equipment evidence for the exact injected
+boundary. A normal timeout, signal, or command failure cleans up the
+disposable run. An abrupt power interruption leaves the runtime and
+installer state on disk for verification.
 
 After power restoration and reboot, give the verifier the same run root
 and release, the retained witness, and the independently observed UTC cut
@@ -1531,11 +1539,13 @@ time.
 Verification requires a changed boot ID and the original CameraAgent and
 Silo image identities. It reopens witnessed admissions, exact commit segments,
 manifests and required payload versions, then checks sampled interrupted
-groups for complete visibility or continued closure. The witness reports the
-admission and publication boundaries it observed. A capture which finishes
-between the last external witness write and the cut has no external
-acknowledgment. Verification failures retain the isolated runtime for
-investigation and retry. Successful verification cleans up the runtime.
+groups for complete visibility or continued closure. Checkpoints, admission
+commits and timestamped publication observations after the reported cut fail
+verification. The witness reports the admission and publication boundaries it
+observed. A capture which finishes between the last external witness write and
+the cut has no external acknowledgment. Verification failures retain the
+isolated runtime for investigation and retry. Successful verification cleans
+up the runtime.
 
 ### Read the results
 

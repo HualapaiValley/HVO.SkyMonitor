@@ -39,6 +39,8 @@ public sealed partial class CurrentSkyPageTests
     [TestMethod]
     [DataRow("ProcessingFailed", "Processing could not create a displayable image")]
     [DataRow("ArtifactUnavailable", "Preview unavailable")]
+    [DataRow("ArtifactInvalid", "The produced artifact failed validation")]
+    [DataRow("PreviewBoundsExceeded", "The preview exceeds safe display limits")]
     public void ArchiveCardPrioritizesUnexpectedFailuresOverPolicyExpiry(string reason, string title)
     {
         using var context = new BunitContext();
@@ -53,7 +55,9 @@ public sealed partial class CurrentSkyPageTests
             .Add(component => component.Presentation, new CameraAgentCapturePresentation(null, stages))
             .Add(component => component.DetailUrl, new Uri("/gallery/capture", UriKind.Relative)));
 
-        StringAssert.Contains(card.Find(".capture-image-placeholder").TextContent, title, StringComparison.Ordinal);
+        Assert.AreEqual(title, card.Find(".capture-image-placeholder b").TextContent);
+        Assert.AreEqual($"Open capture {card.Instance.Capture.CaptureSequence} detail. {title}.",
+            card.Find("a.capture-image").GetAttribute("aria-label"));
     }
 
     [TestMethod]

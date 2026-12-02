@@ -101,6 +101,50 @@ public sealed partial class SiloRetentionTests
     }
 
     [TestMethod]
+    public void ReclaimAddPreservesTheNewChargeWhenRecoveryObservesAReplacementRoot()
+    {
+        var observed = SiloHarness.Start;
+        var before = Healthy with { TrashBytes = 16384, ReclaimRoot = new(8, 1, 20, TracksTrash: true) };
+        var afterDelete = before with { TrashBytes = 12288 };
+        var latest = before with
+        {
+            AvailableBytes = before.AvailableBytes + SiloDiskBudget.GiB,
+            TrashBytes = null,
+            ReclaimRoot = new(8, 2, 20, TracksTrash: true)
+        };
+        var prior = new SiloReclaimLedger([new("prior", new("prior-allocation", 4096))], before, observed.AddMinutes(-1));
+        var attempt = new SiloRetentionAttempt("next", new("local", "bucket", "key", "version"), [], [], before,
+            ObservedUtc: observed, Allocation: new("next-allocation", 8192), AfterDelete: afterDelete);
+
+        var result = SiloReclaimLedger.Add(prior, attempt, latest, observed.AddMinutes(1));
+
+        Assert.IsNotNull(result);
+        Assert.AreEqual(new SiloReclaimEntry(attempt.Id, attempt.Allocation), Assert.ContainsSingle(result.Entries));
+        Assert.AreEqual(latest, result.Floor);
+        Assert.AreEqual(0L, result.PartialDrainBytes);
+    }
+
+    [TestMethod]
+    public void ReclaimAddDiscardsAnAfterDeleteSampleFromDifferentCounters()
+    {
+        var observed = SiloHarness.Start;
+        var before = Healthy with { TrashBytes = 16384, ReclaimRoot = new(8, 1, 20, TracksTrash: true) };
+        var afterDelete = before with { TrashBytes = 0, TotalBytes = before.TotalBytes + SiloDiskBudget.GiB };
+        var prior = new SiloReclaimLedger([new("prior", new("prior-allocation", 4096))], before, observed.AddMinutes(-1));
+        var attempt = new SiloRetentionAttempt("next", new("local", "bucket", "key", "version"), [], [], before,
+            ObservedUtc: observed, Allocation: new("next-allocation", 8192), AfterDelete: afterDelete);
+
+        var result = SiloReclaimLedger.Add(prior, attempt, before, observed.AddMinutes(1));
+
+        Assert.IsNotNull(result);
+        SiloReclaimEntry[] expected = [prior.Entries.Single(), new(attempt.Id, attempt.Allocation)];
+        CollectionAssert.AreEqual(expected, result.Entries.ToArray());
+        Assert.AreEqual(before, result.Floor);
+        Assert.AreEqual(prior.LastProgressUtc, result.LastProgressUtc);
+        Assert.AreEqual(0L, result.PartialDrainBytes);
+    }
+
+    [TestMethod]
     [DataRow(8192, 0)]
     [DataRow(7680, 0)]
     [DataRow(4097, 1)]

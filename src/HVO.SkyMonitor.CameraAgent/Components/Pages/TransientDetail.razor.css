@@ -69,8 +69,6 @@
 .archive-panel h2 { margin: 0; font-size: .85rem; }
 .archive-panel p { margin: .35rem 0 .65rem; color: var(--muted); font-size: .65rem; line-height: 1.45; }
 .archive-panel header > span { flex-shrink: 0; color: var(--muted); font-size: .65rem; }
-.satellite-assessment { margin-top: .75rem; }
-.satellite-assessment > header > div > p { max-width: 48rem; }
 .event-review-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(18rem, .6fr); gap: .65rem; margin-top: .75rem; }
 .event-review-actions { display: flex; gap: .45rem; flex-wrap: wrap; margin-top: .65rem; }
 .evidence-list { margin: 0; padding: 0; list-style: none; }

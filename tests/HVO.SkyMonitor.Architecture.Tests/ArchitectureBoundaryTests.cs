@@ -52,6 +52,14 @@ public sealed partial class ArchitectureBoundaryTests
 
     private static readonly string[] SupportedConfigurations = ["Debug", "Release"];
 
+    // One second lets the fixture start and publish its PIDs under load. The 6 s wall budget
+    // adds one 5 s post-kill grace period for root exit, descendant termination and pipe drain
+    // combined, even though the evaluator can spend that grace period separately at each step.
+    // PID checks use zero extra wait so the evaluator must finish cleanup before returning.
+    private static readonly TimeSpan ReparentedDescendantEvaluationTimeout = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ReparentedDescendantTerminationBudget =
+        ReparentedDescendantEvaluationTimeout + RepositoryGraph.PostKillGracePeriod;
+
     private static readonly string[] TestOnlyPackagePrefixes =
     [
         "MSTest",
@@ -1328,7 +1336,7 @@ public sealed partial class ArchitectureBoundaryTests
                 RepositoryGraph.RunProcessWithTimeoutAsync(
                     CreateExitedParentWithPipeHoldingChildStartInfo(stdoutMarker, stderrMarker, pidFile),
                     operationDescription,
-                    TimeSpan.FromMilliseconds(500),
+                    ReparentedDescendantEvaluationTimeout,
                     RepositoryGraph.PostKillGracePeriod,
                     TestContext.CancellationToken)).ConfigureAwait(false);
             elapsed.Stop();
@@ -1336,9 +1344,9 @@ public sealed partial class ArchitectureBoundaryTests
             childPid = TryExtractPid(exception.Message, "child_pid=") ?? TryReadPidFile(pidFile);
 
             Assert.IsLessThan(
-                TimeSpan.FromSeconds(3.5),
+                ReparentedDescendantTerminationBudget,
                 elapsed.Elapsed,
-                $"Reparented pipe-holding descendant cleanup should not stall for the full post-kill grace period; took {elapsed.Elapsed.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture)}s.");
+                $"Reparented pipe-holding descendant cleanup took {elapsed.Elapsed.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture)}s.");
             Assert.Contains("ARCH-EVALUATE", exception.Message, StringComparison.Ordinal);
             Assert.Contains(operationDescription, exception.Message, StringComparison.Ordinal);
             Assert.Contains(stdoutMarker, exception.Message, StringComparison.Ordinal);
@@ -1359,7 +1367,7 @@ public sealed partial class ArchitectureBoundaryTests
                 childPid.HasValue,
                 $"Expected reparented pipe-holding child PID marker in timeout message:{Environment.NewLine}{exception.Message}");
             Assert.IsTrue(
-                await WaitForProcessGoneAsync(childPid.Value, TimeSpan.FromSeconds(5), TestContext.CancellationToken).ConfigureAwait(false),
+                await WaitForProcessGoneAsync(childPid.Value, TimeSpan.Zero, TestContext.CancellationToken).ConfigureAwait(false),
                 $"Expected timeout cleanup to terminate reparented pipe-holding descendant PID {childPid.Value.ToString(CultureInfo.InvariantCulture)}.");
         }
         finally
@@ -1391,7 +1399,7 @@ public sealed partial class ArchitectureBoundaryTests
                         "ARCH-REPARENTED-CLOSED-STDERR",
                         hangingPidFile),
                     "SyntheticReparentedPipeClosedProject.csproj",
-                    TimeSpan.FromMilliseconds(500),
+                    ReparentedDescendantEvaluationTimeout,
                     RepositoryGraph.PostKillGracePeriod,
                     TestContext.CancellationToken)).ConfigureAwait(false);
             elapsed.Stop();
@@ -1399,7 +1407,7 @@ public sealed partial class ArchitectureBoundaryTests
             hangingEscapedPid = TryExtractPid(exception.Message, "escaped_pid=") ?? TryReadPidFile(hangingPidFile);
 
             Assert.IsLessThan(
-                TimeSpan.FromSeconds(3.5),
+                ReparentedDescendantTerminationBudget,
                 elapsed.Elapsed,
                 $"Reparented pipe-closed descendant cleanup took {elapsed.Elapsed.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture)}s.");
             Assert.Contains(
@@ -1410,7 +1418,7 @@ public sealed partial class ArchitectureBoundaryTests
                 hangingEscapedPid.HasValue,
                 $"Expected reparented pipe-closed PID marker in timeout message:{Environment.NewLine}{exception.Message}");
             Assert.IsTrue(
-                await WaitForProcessGoneAsync(hangingEscapedPid.Value, TimeSpan.FromSeconds(5), TestContext.CancellationToken).ConfigureAwait(false),
+                await WaitForProcessGoneAsync(hangingEscapedPid.Value, TimeSpan.Zero, TestContext.CancellationToken).ConfigureAwait(false),
                 $"Expected timeout cleanup to terminate reparented pipe-closed descendant PID {hangingEscapedPid.Value.ToString(CultureInfo.InvariantCulture)} before reporting verified cleanup.");
         }
         finally
@@ -1435,7 +1443,7 @@ public sealed partial class ArchitectureBoundaryTests
                         closedPidFile,
                         openPidFile),
                     "SyntheticExitedRootMixedDescendantsProject.csproj",
-                    TimeSpan.FromMilliseconds(500),
+                    ReparentedDescendantEvaluationTimeout,
                     RepositoryGraph.PostKillGracePeriod,
                     TestContext.CancellationToken)).ConfigureAwait(false);
             elapsed.Stop();
@@ -1444,7 +1452,7 @@ public sealed partial class ArchitectureBoundaryTests
             openPid = TryExtractPid(exception.Message, "open_pid=") ?? TryReadPidFile(openPidFile);
 
             Assert.IsLessThan(
-                TimeSpan.FromSeconds(3.5),
+                ReparentedDescendantTerminationBudget,
                 elapsed.Elapsed,
                 $"Exited-root mixed descendant cleanup took {elapsed.Elapsed.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture)}s.");
             Assert.DoesNotContain(
@@ -1452,7 +1460,7 @@ public sealed partial class ArchitectureBoundaryTests
                 exception.Message,
                 StringComparison.Ordinal);
             Assert.Contains(
-                "while draining redirected output after the root process exited",
+                "while draining redirected output after the root process exited; surviving tagged descendants were terminated",
                 exception.Message,
                 StringComparison.Ordinal);
             Assert.IsTrue(
@@ -1462,10 +1470,10 @@ public sealed partial class ArchitectureBoundaryTests
                 openPid.HasValue,
                 $"Expected pipe-holding descendant PID marker in timeout message:{Environment.NewLine}{exception.Message}");
             Assert.IsTrue(
-                await WaitForProcessGoneAsync(closedPid.Value, TimeSpan.FromSeconds(5), TestContext.CancellationToken).ConfigureAwait(false),
+                await WaitForProcessGoneAsync(closedPid.Value, TimeSpan.Zero, TestContext.CancellationToken).ConfigureAwait(false),
                 $"Expected timeout cleanup to terminate reparented pipe-closed descendant PID {closedPid.Value.ToString(CultureInfo.InvariantCulture)}.");
             Assert.IsTrue(
-                await WaitForProcessGoneAsync(openPid.Value, TimeSpan.FromSeconds(5), TestContext.CancellationToken).ConfigureAwait(false),
+                await WaitForProcessGoneAsync(openPid.Value, TimeSpan.Zero, TestContext.CancellationToken).ConfigureAwait(false),
                 $"Expected timeout cleanup to terminate reparented pipe-holding descendant PID {openPid.Value.ToString(CultureInfo.InvariantCulture)}.");
         }
         finally

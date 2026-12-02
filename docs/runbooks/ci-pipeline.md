@@ -87,11 +87,12 @@ line/branch was hit; repeated hit counts add no evidence and make hot Unit loops
 more expensive. All other collector settings, including canonical test-assembly,
 TestSupport, migration, build-output and attribute exclusions remain intact.
 This avoids instrumenting host assemblies whose coverage is not measured by this
-profile. The generated settings are retained with the raw reports. The merge
-requires one GUID-directory report from each CameraAgent shard and one per other
-selected project in `tests/unit-test-projects.json`. The full run supplies 16
-reports and the path-filtered run supplies 15. The merge excludes TRX attachment
-copies and searches only the fresh run root.
+profile. The generated settings are retained with the raw reports.
+`tests/unit-test-projects.json` lists 14 Unit projects. Four CameraAgent shard
+reports replace that project's single report, so the full run supplies 17
+reports. The path-filtered run omits `Deployment.Cli.Tests` and supplies 16.
+The merge reads only GUID-directory originals in the fresh run root and
+excludes TRX attachment copies.
 Every input is parsed and checked before ReportGenerator runs: that tool can log
 a malformed input, omit it and still exit zero. Raw records must occupy the
 canonical `coverage/packages/package/classes/class` tree, with one class/method
@@ -125,12 +126,11 @@ and per-line branch structure must match in every contributing report. Removing
 a line, rewriting a measured branch line as `branch=false`, shrinking its branch
 total, deleting a condition or omitting its branch marker fails even when both
 representations, TRX copies and declared counts are changed consistently.
-Genuinely branchless lines and collector-omitted points remain valid according to the reviewed inventory. This
-covers generated/overlapping lines that PDB checks cannot require universally:
-genuine `ProcessingRecipeExecutor.cs:44` is absent from the pinned emitted set,
-while measured line52 is required. The final evaluator independently compares
-its actual per-file line set and summed branch total at each line against the same pin, after ReportGenerator
-normalization/grouping. Missing lines, added padding and branch loss/additions
+The reviewed inventory permits genuinely branchless lines and collector-omitted
+points, including generated or overlapping lines that PDB checks cannot require
+universally. The final evaluator independently compares its actual per-file
+line set and per-line branch totals against the same pin after ReportGenerator
+normalization and grouping. Missing lines, added padding and branch loss/additions
 fail even if raw records passed validation. The pin defines the evaluated
 denominator; runtime input cannot enlarge or shrink it. Hit/covered values remain
 collector assertions, and no file floor or percentage changes.
@@ -269,7 +269,7 @@ took about 48–51 seconds, including about 38 seconds of regression self-tests
 on every applicable event. These supersede the older 20.3-second stage sample.
 The self-tests now reuse their already compiled private fixture helper for fault
 cases, while still executing the wrapper, validation and pinned merger; the
-positive build path and real 21-project coverage run remain uncached. Candidate
+positive build path and full Unit coverage merge remain uncached. Candidate
 handoff evidence records current timings. Separate host samples are not a
 controlled incremental comparison and establish no coverage speedup. Observe
 hosted timing and memory alongside the existing workload budget.
@@ -310,6 +310,8 @@ This is an operational sample across different commits and runners. Use the
 `development-v1-<run-id>-<attempt>` artifact's `manifest.json` and `timing/*.time`
 to identify the stage and exit status when a later run reaches the existing
 deadline. Keep coverage regressions required for every full workload.
+See the [December 1 workload observation](ci-runner-capacity.md#hosted-workload-observation-2026-12-01-utc)
+for timings with four CameraAgent shards.
 
 ## Development v1 documentation fast path
 
@@ -433,7 +435,7 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 | --- | --- |
 | **Change Classification** | Fail-closed selection of the full matrix for pushes and behavior-affecting pull requests or reduced mode for explicitly allowlisted documentation/developer-environment pull requests. |
 | **Catalog Contracts** | Full-mode hosted build and smoke validation of the exact HYG 4.4 production catalog contracts, retained as a one-day workflow artifact, followed by the offline HYG 4.4 reproducibility regression on the input that build fetched and verified (see [Catalog Reproducibility](#catalog-reproducibility)). Skipped in classified reduced mode. |
-| **Catalog Reproducibility** | Full-mode hosted rebuild of the three catalog test fixtures and of the approved HYG 4.4 and OpenNGC catalogs from their pinned, verified inputs, under both SQLite `secure_delete` connection defaults. Runs when the classifier's `catalog_recipe` output selects it; otherwise its planned `skipped` result is required. |
+| **Catalog Reproducibility** | Full-mode hosted rebuild of the two catalog test fixtures and of the approved HYG 4.4 and OpenNGC catalogs from their pinned, verified inputs, under both SQLite `secure_delete` connection defaults. Runs when the classifier's `catalog_recipe` output selects it. Other plans require a `skipped` result. |
 | **Quality** | The full-history [secret scan](#secret-scan), workflow lint, syntax and documentation audits, the Unit-selection completeness control, lightweight environment/classification contracts, and Compose validation run in every selected Quality job. Full mode also enforces formatting, package vulnerability and deprecation policy, and pinned .NET tools. The 45-minute qualification job budget covers formatting, the control contracts, and the package audit. |
 | **Deployment Contracts** | The installer qualification checks and Silo qualifier containment fixture run whenever the classifier selects deployment. The classifier also selects the exhaustive catalog and disposable offline installer suites for affected paths. Pushes, merge groups and manual full qualification run both suites. |
 | **Build** | Warning-clean solution Debug and Release builds plus complete, disjoint behavioral category discovery. The discovery audit checks Unit project membership against `tests/unit-test-projects.json` across the solution, including for component plans. Skipped only in classified reduced mode. |
@@ -557,9 +559,8 @@ Two limits apply when reading the line:
 
 ### Runtime
 
-Catalog Contracts keeps its 10-minute
-timeout. Catalog Reproducibility has a 20-minute timeout. Neither job has run on a hosted runner yet; record its
-duration from the first full-qualification run and adjust only if that run needs it.
+Catalog Contracts has a 10-minute timeout. Catalog Reproducibility has a
+20-minute timeout.
 
 ## Secret Scan
 
@@ -1094,21 +1095,22 @@ flock --close /tmp/hvo-heavy-gate.lock python3 scripts/ci/pi5_performance.py \
 python3 -B scripts/ci/test_pi5_performance.py
 ```
 
-Phase 2 plans to shard `CameraAgent.Tests` into two or three jobs on
-`hvo-skymonitor-build` after Phase 1 merges and the third runner in that
-pool returns to service.
+The separate Phase 2 plan would distribute `CameraAgent.Tests` across two or
+three Build and Unit jobs on `hvo-skymonitor-build` after Phase 1 merges and the
+third runner in that pool returns to service.
 
 ## Active test selection
 
 Development v1 and the manually dispatched CI v2 baseline select
 `TestCategory=Unit&TestCategory!=Performance` across the solution and disable Docker.
-Every active Unit-bearing assembly contributes one Development v1 coverage
-report. The full qualification workflow selects the active Unit and Integration
-projects by path and merges the configured canonical coverage reports.
+Development v1 collects [one coverage report per CameraAgent shard and per other
+selected Unit project](#development-v1-per-file-coverage). The full qualification
+workflow selects the active Unit and Integration projects by path and merges the
+configured canonical coverage reports.
 
-Architecture & Publish checks the project graph and publishes CameraAgent,
-both runners, and the installer. Deployment Contracts covers standalone
-CameraAgent and Silo.
+Architecture & Publish checks the project graph, publishes CameraAgent, and
+publishes ReplayRunner and the installer for Linux x64 and ARM64. Deployment
+Contracts covers standalone CameraAgent and Silo.
 
 ## Local Validation
 

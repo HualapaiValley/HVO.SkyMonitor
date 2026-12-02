@@ -33,6 +33,12 @@ public sealed record CenteredViewExposure(
     [JsonIgnore] public DateTimeOffset ExposureStartedUtc => Input.Raw.Timing.ExposureStartedUtc;
     [JsonIgnore] public DateTimeOffset ExposureEndedUtc => Input.Raw.Timing.ExposureEndedUtc;
 
+    internal bool MatchesRecordedMilliseconds(OrbitalUtcInterval interval) =>
+        interval.StartUtc.Offset == TimeSpan.Zero && interval.EndUtc.Offset == TimeSpan.Zero &&
+        interval.EndUtc >= interval.StartUtc &&
+        interval.StartUtc.ToUnixTimeMilliseconds() == ExposureStartedUtc.ToUnixTimeMilliseconds() &&
+        interval.EndUtc.ToUnixTimeMilliseconds() == ExposureEndedUtc.ToUnixTimeMilliseconds();
+
     internal CenteredViewArtifact RawArtifact() => new(Input.Raw.Artifact.ArtifactId,
         CaptureContractJson.ComputeDescriptorSha256(Input.Raw), Input.Raw.Artifact.ChecksumSha256);
 }
@@ -111,7 +117,11 @@ public sealed record CenteredViewLayer(
     DateTimeOffset? ObservedUtc,
     CenteredViewReadiness Readiness,
     string? Reason,
-    PresentationLayerV1? Drawable);
+    PresentationLayerV1? Drawable)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CaptureSatelliteStatusV1? Satellite { get; init; }
+}
 
 public sealed record CenteredViewRevision(
     string RevisionId,

@@ -41,7 +41,7 @@ public static class ExposureMeasurementConsumers
     internal static ExposureAssociationEvidenceV1 AssociateValidated(
         ProcessingArtifact retained, ExposureMeasurementInputV1 expected, ExposureSourcesV1 sources,
         ProjectedSceneV1 prediction, MeasuredStellarAssociationSettingsV1 settings,
-        StellarLabelPolicySettingsV1 labelPolicy, CancellationToken cancellationToken)
+        StellarLabelPolicySettingsV1 labelPolicy, CancellationToken cancellationToken, MeasuredAssociationMasks? masks = null)
     {
         var raw = expected.Raw;
 
@@ -51,7 +51,7 @@ public static class ExposureMeasurementConsumers
             retained.RecipeDescriptor!.Options.GetProperty("parameters"));
         var conservativeOmittedOccupancy = measurementPolicy == ExposureFocusSamplingPolicy.EligibleFirstWithOccupancy;
         var entries = MeasuredStellarAssociator.Associate(prediction, sources.Detections, sources.Exclusions,
-            completed, settings, labelPolicy, cancellationToken, conservativeOmittedOccupancy);
+            completed, settings, labelPolicy, cancellationToken, conservativeOmittedOccupancy, masks);
         return new(ExposureAssociationEvidenceV1.CurrentSchemaVersion, raw.CaptureId, retained.ArtifactId,
             retained.ContentIdentitySha256!, prediction.SceneIdentitySha256, entries);
     }

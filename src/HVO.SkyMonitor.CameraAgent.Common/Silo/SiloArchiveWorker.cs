@@ -92,13 +92,14 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
 
             ArgumentNullException.ThrowIfNull(index);
             using var archive = SiloArchiveStore.Create(settings, marker, clock);
-            await archive.VerifyAsync(stoppingToken).ConfigureAwait(false);
             var (verifiedPrefix, verifiedSha) = await index.ReadPrefixAsync(stoppingToken).ConfigureAwait(false);
             var writerHead = (await source.State.ReadHeadAsync(stoppingToken).ConfigureAwait(false)).Position;
             if (verifiedPrefix != default && (writerHead is null || verifiedPrefix > writerHead ||
                 await source.State.CommittedSha256Async(verifiedPrefix, stoppingToken).ConfigureAwait(false) != verifiedSha))
                 throw new SiloArchiveException("failed", "archive-prefix-outside-writer-history");
+            // The local backlog remains observable even when the archive cannot answer the next request.
             await index.DiscoverAsync(source.Index, DiscoverLimit, stoppingToken).ConfigureAwait(false);
+            await archive.VerifyAsync(stoppingToken).ConfigureAwait(false);
             var verification = new SiloArchiveVerification(archive, clock);
             var due = await index.ReadDueAsync(clock.GetUtcNow(), VerifyLimit, stoppingToken).ConfigureAwait(false);
             foreach (var work in due)
@@ -112,6 +113,7 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         }
         catch (SiloArchiveException exception)
         {
+            stoppingToken.ThrowIfCancellationRequested();
             (state, reason) = (exception.State, exception.Reason);
         }
         catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException &&
@@ -266,7 +268,8 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
                         (state, reason) = ("pending", "archive-receipt-refresh-pending");
                 }
             }
-            catch (SiloArchiveException exception)
+            // A lost archive connection blocks the cycle. Leave this publication due for the next reachable pass.
+            catch (SiloArchiveException exception) when (exception.Reason != SiloArchiveStore.UnreachableReason)
             {
                 (state, reason) = (exception.State, exception.Reason);
                 if (state == "pending" && work.Attempts >= 5)
@@ -533,17 +536,18 @@ internal sealed partial class SiloArchiveWorker(IConfiguration configuration, IS
         }
         catch (SiloArchiveException exception)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             return new(exception.Reason == "archive-copy-policy-expired" ? "policy-expired" :
                 exception.State == "pending" ? "missing" : exception.State);
+        }
+        catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception) || exception is UnauthorizedAccessException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new("blocked");
         }
         catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException or JsonException)
         {
             return new("failed");
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException ||
-            exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-        {
-            return new("blocked");
         }
         finally
         {

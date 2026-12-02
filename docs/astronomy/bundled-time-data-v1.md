@@ -253,11 +253,15 @@ releases. It is off by default.
   (`coversNow`; false means planning from now fails), the switch and whether the daily
   automation exists, the last attempt with its outcome (`never`, `in-progress`,
   `interrupted`, `adopted`, `unchanged`, `not-newer` or `failed`), reason and next
-  permitted attempt, and the last adoption.
+  permitted attempt, and the last adoption. If the refresh record cannot be
+  read, the status reports `unreadable` in `refresh.outcome`.
 - **State contract.** `.time-data/` holds plain files outside the image's
   state-contract label and the installer's upgrade checkpoint. The
   [sealed instance backup](../runbooks/product-instance-layout.md#backup-unit)
-  includes these files with the rest of `state/`. With no override, a damaged
-  or unknown pointer is reported as invalid managed data and leaves the
-  verified bundled pair eligible. The `time-data-refresh` definition requires
+  includes these files with the rest of `state/`. With planning enabled and no
+  override, an unreadable or malformed `current.json` leaves the verified bundled
+  pair eligible. The status response has `managedPair: null` and the setup panel
+  shows **No refreshed pair has been adopted**. When the pointer is valid but the
+  adopted pair fails verification, status retains the adoption details with
+  `managedPair.state` set to `invalid`. The `time-data-refresh` definition requires
   a release that supports the `TimeDataRefresh` automation task.

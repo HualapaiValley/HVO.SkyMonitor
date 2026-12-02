@@ -6,9 +6,9 @@ revision and open its **Cloud assessment** panel. The direct link
 from the active graph. Opening the link never adds or enables a node. If no
 assessment node exists, the editor explains its image dependency.
 
-Processing's shared catalog describes registered alias `CloudAssessment` at exact
-step version `comparative-tiled-transmission-v1`. Both hosts resolve that contract.
-The existing shared recipe is `cloud-assessment`, semantic version `1.0.0`,
+The shared Processing catalog describes CameraAgent's registered alias
+`CloudAssessment` at exact step version `comparative-tiled-transmission-v1`.
+The shared recipe is `cloud-assessment`, semantic version `1.0.0`,
 implementation `comparative-tiled-transmission-v1`. There is no new recipe,
 producer version, profile activation or settings store.
 
@@ -31,9 +31,9 @@ restored to absent defaults create no revision and materialize no option members
 Unknown and out-of-scope JSON, source formatting, retained graph identities and
 old product reconstruction stay intact.
 
-`ClearReferenceManifestPath` remains opaque retained provisioning. This panel
-does not display or edit its path, discover references or replace their identity.
-CameraAgent loads the configured storage-relative manifest using the [reference compatibility and evidence contract](../contracts/cloud-assessment-v1.md).
+Configure `clearReferenceManifestPath` in the graph JSON. CameraAgent resolves
+the configured name to retained Silo evidence. See the
+[clear-reference provisioning runbook](cameraagent-cloud-profile.md#clear-reference-provisioning).
 Matching linear Mono16/RGGB16 layouts, levels, integration/setpoints and capture
 compatibility identities are still required. Missing, unavailable or incompatible
 references produce explicit insufficient evidence and null coverage, never a
