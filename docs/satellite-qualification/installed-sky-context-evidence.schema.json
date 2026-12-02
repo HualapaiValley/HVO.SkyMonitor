@@ -320,16 +320,32 @@
     },
     {
       "if": {
-        "properties": { "verdict": { "const": "fail" } }
+        "properties": {
+          "phases": {
+            "$comment": "The phase keys are defined separately, so this applies to every phase.",
+            "additionalProperties": {
+              "properties": { "verdict": { "not": { "const": "fail" } } }
+            }
+          }
+        }
+      },
+      "then": { "properties": { "verdict": { "not": { "const": "fail" } } } },
+      "else": { "properties": { "verdict": { "const": "fail" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "phases": {
+            "properties": {
+              "propagationTiming": { "$ref": "#/$defs/passingPhase" }
+            }
+          }
+        }
       },
       "then": {
         "properties": {
           "phases": {
-            "not": {
-              "additionalProperties": {
-                "properties": { "verdict": { "enum": ["pass", "blocked"] } }
-              }
-            }
+            "properties": { "configuredCadence": { "required": ["results"] } }
           }
         }
       }
@@ -646,6 +662,7 @@
           "required": [
             "minimumMeasuredCaptures",
             "minimumWindowSeconds",
+            "maxStartIntervalSeconds",
             "maxDrainSeconds",
             "maxSpoolBytes",
             "maxRssGrowthBytes",
@@ -658,6 +675,10 @@
           "properties": {
             "minimumMeasuredCaptures": { "type": "integer", "minimum": 30 },
             "minimumWindowSeconds": { "$ref": "#/$defs/positiveNumber" },
+            "maxStartIntervalSeconds": {
+              "$comment": "The inline validator checks the lower limit against targetIntervalSeconds.",
+              "$ref": "#/$defs/positiveNumber"
+            },
             "maxDrainSeconds": {
               "type": "number",
               "exclusiveMinimum": 0,
@@ -741,6 +762,7 @@
     "passingCadenceWorkload": {
       "properties": {
         "targetIntervalSeconds": { "const": 5 },
+        "budgets": { "properties": { "maxStartIntervalSeconds": { "minimum": 5 } } },
         "baseline": { "$ref": "#/$defs/passingCadenceArm" },
         "enabled": { "$ref": "#/$defs/passingEnabledCadenceArm" }
       }

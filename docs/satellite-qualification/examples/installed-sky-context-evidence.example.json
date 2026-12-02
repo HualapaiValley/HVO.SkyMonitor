@@ -95,6 +95,7 @@
           "budgets": {
             "minimumMeasuredCaptures": 30,
             "minimumWindowSeconds": 3600,
+            "maxStartIntervalSeconds": 5.5,
             "maxDrainSeconds": 60,
             "maxSpoolBytes": 2147483648,
             "maxRssGrowthBytes": 1610612736,
@@ -168,6 +169,7 @@
           "budgets": {
             "minimumMeasuredCaptures": 30,
             "minimumWindowSeconds": 3600,
+            "maxStartIntervalSeconds": 5.5,
             "maxDrainSeconds": 60,
             "maxSpoolBytes": 2147483648,
             "maxRssGrowthBytes": 1610612736,
@@ -239,7 +241,7 @@
     "additionalFiles": [
       {
         "path": "installed-sky-context-evidence.schema.json",
-        "sha256": "db4deeac9ec8108a141a96b97447db224536e9f68b0a0664367354ff6d3bc089"
+        "sha256": "99e47c857ad978930b25cca5617444b58a2ccdf58de5e932c1339720759ca2e9"
       }
     ]
   }

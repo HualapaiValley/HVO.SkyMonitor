@@ -42,10 +42,11 @@ each rig and window used for the intended claim.
 | #1975 fresh Silo canary | `siloCanaryReceipt` binds the approved release and SHA256SUMS/provenance to the fresh instance, sole capture owner, versioned stock store, retained first admission, restart/recovery, independent backup read and real-night capture IDs. Verify authenticated readiness and exact raw reopen on the new layout. Keep initial destructive expiry held until cleared by the canary owner. [#1975](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1975) · [Canary sequence](../runbooks/cameraagent-silo-canary-cutover.md#disposable-host-and-authorized-site-sequence) |
 
 Use the authorized observing window and the canary's approved recovery plan.
-If a receipt, staged dependency or physical observation is missing, record a
-`blocked` result with the missing evidence and preserve what was collected.
-Use `fail` for an observed acceptance violation. Preserve failed artifacts and
-the capture owner's ability to recover the new installation. Conduct deliberate
+If a receipt, staged dependency or physical observation is missing, record
+the gap and preserve what was collected. Use `blocked` for missing evidence
+and `fail` for an observed acceptance violation. A failed phase makes the run
+`fail` even if other evidence is missing. Preserve failed artifacts and the
+capture owner's ability to recover the new installation. Conduct deliberate
 fault drills in a separately authorized window or isolated installed test
 instance with its own raw evidence and a single camera writer. Record both
 cohorts, and count unplanned misses in the scored window.
@@ -62,6 +63,7 @@ cohorts, and count unplanned misses in the scored window.
 2. Seal `workloadPlan` before collecting scored exposures. Freeze the resolved
    graphs and config digests for baseline and enabled arms, physical rig and
    readout, actual exposure and gain, the five-second minimum start interval,
+   the per-profile maximum start interval (`budgets.maxStartIntervalSeconds`),
    arrival-jitter tolerance, warm-up, measured duration/count, initial backlog,
    sample intervals, fault durations and resource stop limits. Declare the W1
    and/or W2 profiles and bind each to its physical receipts. Record active
@@ -192,9 +194,9 @@ minimum attempt gap between each pair of successive successful fetches.
    `OrbitalPredictionEngine.PredictExposureAsync`. Check ordered topocentric
    samples, their readout transforms and separate drawable segments across
    clipping/discontinuities. Repeat from the retained input packet and verify
-   track and product bytes. Store node, queue and rendering measurements and
-   use Phase 5's full arrival-to-publication calculation for the 5.0 s p95
-   ceiling. [Capture time binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureSatelliteTracksProcessingStep.cs)
+   track and product bytes. Store node, queue and rendering measurements.
+   A Phase 2 pass requires Phase 5's full arrival-to-publication results for
+   every declared profile, regardless of the run verdict. [Capture time binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureSatelliteTracksProcessingStep.cs)
    · [Recipe](../../src/HVO.SkyMonitor.Processing/CaptureOrbitalPredictionRecipe.cs)
    · [Numerical engine](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalPredictionEngine.cs)
 3. In the separate fault window, withhold a covering time pair for a new real
@@ -365,9 +367,15 @@ coverage with the exact rig.
    centered reference. Apply the longer sustained window frozen in the
    workload. Record `observedSeconds` as monotonic elapsed time for that
    arm's capture block, including the counted warm-up and successor captures.
-   Record the drain separately. In a passing arm the scheduled and completed
-   counts both lie between `floor(observedSeconds / targetIntervalSeconds)`
-   and that value plus one, allowing for slots at both window endpoints.
+   Record the drain separately. Use a positive `budgets.maxStartIntervalSeconds`
+   at least as large as `targetIntervalSeconds`. CameraAgent schedules each
+   start from the previous actual start. In a passing arm the scheduled and
+   completed counts are equal and lie within the inclusive bounds
+   `floor(observedSeconds / budgets.maxStartIntervalSeconds)` and
+   `floor(observedSeconds / targetIntervalSeconds) + 1`.
+   Use the per-start trace to verify each actual start interval against the
+   frozen bounds and each start's jitter against the frozen tolerance. Require
+   `cadenceViolationCount == 0`.
    Record commanded and actual shutter, readout, scheduling jitter,
    completed-buffer gaps, throughput, and every expected, completed and
    reopened capture. Reconcile scheduled minus completed as dropped captures.
@@ -485,7 +493,8 @@ replacing exact Silo versions.
   before summary measurements could be made, omit `results` and explain the
   gap in that phase's `note`. A passing run requires five passing phases,
   `live-sky-canary`, bare metal, `software` and the full artifact set for
-  the declared profiles. A failed run requires at least one failed phase.
+  the declared profiles. The run verdict is `fail` exactly when at least one
+  phase fails.
   Summarize missing evidence or the failed gate in the run's `note` for a
   blocked or failed run.
   The authorized operator and independent evidence reviewer record their
@@ -646,6 +655,8 @@ def verify_cadence(cadence, profiles, passing, run_seconds):
         require(baseline_config != enabled_config, f"Baseline and enabled configurations must differ for {profile}")
         target_interval = Fraction(workload["targetIntervalSeconds"])
         budgets = workload["budgets"]
+        max_start_interval = Fraction(budgets["maxStartIntervalSeconds"])
+        require(max_start_interval >= target_interval, f"Maximum start interval is below the target for {profile}")
         for name in ("baseline", "enabled"):
             arm = workload[name]
             label = f"{profile} {name}"
@@ -668,8 +679,11 @@ def verify_cadence(cadence, profiles, passing, run_seconds):
             if not passing:
                 continue
             require(arm["exactRawReopenCount"] == completed, f"Missing exact raw readback for {label}")
-            slots = observed_seconds // target_interval
-            require(slots <= scheduled <= slots + 1, f"Capture count disagrees with the target cadence for {label}")
+            minimum_starts = observed_seconds // max_start_interval
+            maximum_starts = observed_seconds // target_interval + 1
+            require(minimum_starts <= scheduled <= maximum_starts,
+                    f"Capture count disagrees with the target cadence for {label}: "
+                    f"expected {minimum_starts} to {maximum_starts}, got {scheduled}")
             require(scored >= budgets["minimumMeasuredCaptures"] and completed >= scored + 3
                     and observed_seconds >= budgets["minimumWindowSeconds"],
                     f"Missing scored exposure, warm-up, successor or soak coverage for {label}")
@@ -719,6 +733,9 @@ def verify_measured_association(association, profiles, artifacts):
 
 def verify_semantics(manifest):
     phases = manifest["phases"]
+    has_failed_phase = any(phase["verdict"] == "fail" for phase in phases.values())
+    require((manifest["verdict"] == "fail") == has_failed_phase,
+            "The run verdict must be fail exactly when a phase fails")
     start = instant_ns(manifest["window"]["startedUtc"])
     end = instant_ns(manifest["window"]["endedUtc"])
     require(start <= end, "The run window ends before it starts")
@@ -738,9 +755,12 @@ def verify_semantics(manifest):
     cadence = phases["configuredCadence"]
     profiles = cadence["declaredProfiles"]
     propagation = phases["propagationTiming"]
-    if "results" in cadence:
-        worst_p95 = verify_cadence(cadence["results"], profiles, cadence["verdict"] == "pass", run_seconds)
-        if propagation["verdict"] == "pass":
+    cadence_results = cadence.get("results")
+    propagation_passes = propagation["verdict"] == "pass"
+    require(not propagation_passes or cadence_results, "Passing Phase 2 requires Phase 5 cadence results")
+    if cadence_results:
+        worst_p95 = verify_cadence(cadence_results, profiles, cadence["verdict"] == "pass", run_seconds)
+        if propagation_passes:
             require(propagation["results"]["arrivalToPublicationP95Seconds"] == worst_p95,
                     "The Phase 2 p95 must equal the highest declared enabled-arm p95")
 
