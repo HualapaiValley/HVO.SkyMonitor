@@ -24,6 +24,20 @@
     "FFmpeg": { "status": "blocked", "reason": "Awaiting the Pi CPU encode and ffprobe canary." },
     "ZwoSdk": { "status": "not-applicable", "reason": "The planned CPU workload uses immutable frames." }
   },
+  "nativeCpuCandidates": [
+    {
+      "id": "example-native-kernel",
+      "selected": false,
+      "result": { "status": "blocked", "reason": "Awaiting the native CPU correctness canary." }
+    }
+  ],
+  "fixedFunctionAccelerators": [
+    {
+      "id": "example-codec",
+      "kind": "codec",
+      "result": { "status": "blocked", "reason": "Awaiting a fixed-function encode canary." }
+    }
+  ],
   "optionalGpuBackends": [
     {
       "backend": "pi-gpu",

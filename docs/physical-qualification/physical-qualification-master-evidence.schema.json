@@ -20,6 +20,8 @@
     "piEdge1171": { "$ref": "#/$defs/piCampaign" },
     "cloud1004": { "$ref": "#/$defs/cloudCampaign" },
     "arm64NativeAbiMatrix": { "$ref": "#/$defs/abiMatrix" },
+    "nativeCpuCandidates": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/nativeCpuCandidate" } },
+    "fixedFunctionAccelerators": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/fixedFunctionAccelerator" } },
     "optionalGpuBackends": {
       "type": "array",
       "maxItems": 3,
@@ -74,9 +76,46 @@
         "properties": {
           "astrometry1107": { "not": { "$ref": "#/$defs/passingCampaign" } },
           "piEdge1171": { "not": { "$ref": "#/$defs/passingCampaign" } },
-          "cloud1004": { "not": { "$ref": "#/$defs/passingCampaign" } }
+          "cloud1004": { "not": { "$ref": "#/$defs/passingCampaign" } },
+          "arm64NativeAbiMatrix": {
+            "properties": {
+              "SkiaSharp": { "not": { "$ref": "#/$defs/passingAbi" } },
+              "SQLite": { "not": { "$ref": "#/$defs/passingAbi" } },
+              "FFmpeg": { "not": { "$ref": "#/$defs/passingAbi" } },
+              "ZwoSdk": { "not": { "$ref": "#/$defs/passingAbi" } }
+            }
+          },
+          "nativeCpuCandidates": {
+            "items": {
+              "properties": {
+                "selected": { "const": false },
+                "result": { "not": { "$ref": "#/$defs/passingAbi" } }
+              }
+            }
+          },
+          "fixedFunctionAccelerators": {
+            "items": { "properties": { "result": { "not": { "$ref": "#/$defs/passingAbi" } } } }
+          },
+          "optionalGpuBackends": {
+            "items": { "properties": { "status": { "not": { "enum": ["qualified", "no-benefit"] } } } }
+          },
+          "selectedQualifiedGpuBackends": { "maxItems": 0 }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "arm64NativeAbiMatrix": {
+            "anyOf": [
+              { "properties": { "SkiaSharp": { "$ref": "#/$defs/failingAbi" } } },
+              { "properties": { "SQLite": { "$ref": "#/$defs/failingAbi" } } },
+              { "properties": { "FFmpeg": { "$ref": "#/$defs/failingAbi" } } }
+            ]
+          }
+        }
+      },
+      "then": { "properties": { "piEdge1171": { "$ref": "#/$defs/failingCampaign" } } }
     },
     {
       "if": { "properties": { "piEdge1171": { "$ref": "#/$defs/passingCampaign" } } },
@@ -88,6 +127,15 @@
               "SQLite": { "$ref": "#/$defs/passingAbi" },
               "FFmpeg": { "$ref": "#/$defs/passingAbi" }
             }
+          },
+          "nativeCpuCandidates": {
+            "items": {
+              "if": { "properties": { "selected": { "const": true } } },
+              "then": { "properties": { "result": { "$ref": "#/$defs/passingAbi" } } }
+            }
+          },
+          "optionalGpuBackends": {
+            "contains": { "properties": { "backend": { "const": "pi-gpu" } } }
           }
         }
       }
@@ -131,6 +179,7 @@
     "passingCampaign": { "properties": { "verdict": { "const": "pass" } } },
     "failingCampaign": { "properties": { "verdict": { "const": "fail" } } },
     "passingAbi": { "properties": { "status": { "const": "pass" } } },
+    "failingAbi": { "properties": { "status": { "const": "fail" } } },
     "artifactPath": {
       "type": "string",
       "pattern": "^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*(?![\\s\\S])"
@@ -296,6 +345,27 @@
       "then": { "required": ["loadedVersion", "binarySha256", "evidencePath"] },
       "else": { "required": ["reason"] }
     },
+    "capabilityId": { "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(?![\\s\\S])" },
+    "nativeCpuCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "selected", "result"],
+      "properties": {
+        "id": { "$ref": "#/$defs/capabilityId" },
+        "selected": { "type": "boolean" },
+        "result": { "$ref": "#/$defs/abiEntry" }
+      }
+    },
+    "fixedFunctionAccelerator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "result"],
+      "properties": {
+        "id": { "$ref": "#/$defs/capabilityId" },
+        "kind": { "enum": ["codec", "isp"] },
+        "result": { "$ref": "#/$defs/abiEntry" }
+      }
+    },
     "gpuBackend": { "enum": ["pi-gpu", "intel-gpu", "nvidia-gpu"] },
     "qualifiedGpu": { "properties": { "status": { "const": "qualified" } } },
     "executionIdentity": {
@@ -338,36 +408,33 @@
         },
         "candidateExecutionIdentity": {
           "$ref": "#/$defs/executionIdentity",
+          "description": "The protocol validator checks candidate execution and product IDs for uniqueness across backends and disjointness from CPU fallback IDs.",
           "properties": { "backend": { "$ref": "#/$defs/gpuBackend" } }
         },
         "cpuBaselineComparison": { "$ref": "#/$defs/gpuComparison" }
       },
       "allOf": [
         {
-          "if": { "properties": { "status": { "enum": ["unrun", "deferred"] } } },
-          "then": { "properties": { "testsStatus": { "const": "unrun" } } }
-        },
-        {
-          "if": { "properties": { "status": { "enum": ["unavailable", "unsupported", "failed"] } } },
-          "then": { "properties": { "testsStatus": { "enum": ["fail", "unrun"] } } }
-        },
-        {
           "if": { "properties": { "status": { "enum": ["qualified", "no-benefit"] } } },
           "then": {
-            "required": ["candidateExecutionIdentity", "cpuBaselineComparison"],
             "properties": {
               "testsStatus": { "const": "pass" },
               "cpuBaselineComparison": { "properties": { "gpuValue": { "type": "number" } } }
             }
+          },
+          "else": {
+            "if": { "properties": { "status": { "const": "failed" } } },
+            "then": {
+              "required": ["candidateExecutionIdentity"],
+              "properties": { "testsStatus": { "enum": ["fail", "unrun"] } }
+            },
+            "else": { "properties": { "testsStatus": { "const": "unrun" } } }
           }
         },
         {
-          "if": { "properties": { "status": { "const": "failed" } } },
-          "then": { "required": ["cpuBaselineComparison"] }
-        },
-        {
-          "if": { "properties": { "testsStatus": { "const": "fail" } } },
-          "then": { "required": ["candidateExecutionIdentity"] }
+          "if": { "properties": { "testsStatus": { "const": "unrun" } } },
+          "then": { "not": { "required": ["cpuBaselineComparison"] } },
+          "else": { "required": ["candidateExecutionIdentity", "cpuBaselineComparison"] }
         }
       ]
     }

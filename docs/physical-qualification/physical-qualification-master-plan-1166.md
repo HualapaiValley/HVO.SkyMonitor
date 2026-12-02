@@ -76,15 +76,28 @@ source and license, and record struct layout, size/alignment, and stride where a
 
 | Manifest entry | CPU gate | Required on-target check |
 | --- | --- | --- |
-| `SkiaSharp` | Required | Load the resolved ARM64 native asset and pass JPEG/PNG encode/decode and presentation canaries. |
-| `SQLite` | Required | Identify `e_sqlite3` and SQLitePCLRaw resolution. Read a real catalog and exercise applicable WAL/persistence in test state. |
-| `FFmpeg` | Required | Pin `ffmpeg`/`ffprobe` and transitive dependencies, then run a bounded CPU encode, probe, and output check for the supported codecs. |
-| `ZwoSdk` | Optional | Record `not-applicable` when unselected. When selected, verify the vendor ARM64 loader, exports, version/hash, and `libusb`. Actual discovery, capture, and USB behavior belong to #288/#1107. |
-| Native CPU candidates or optional compute | Per candidate | Probe the exact selected library, driver, and device and exercise numerical correctness and unavailable paths. Report fixed-function codec/ISP and GPU compute capabilities independently. |
+| `arm64NativeAbiMatrix.SkiaSharp` | Required | Load the resolved ARM64 native asset and pass JPEG/PNG encode/decode and presentation canaries. |
+| `arm64NativeAbiMatrix.SQLite` | Required | Identify `e_sqlite3` and SQLitePCLRaw resolution. Read a real catalog and exercise applicable WAL/persistence in test state. |
+| `arm64NativeAbiMatrix.FFmpeg` | Required | Pin `ffmpeg`/`ffprobe` and transitive dependencies, then run a bounded CPU encode, probe, and output check for the supported codecs. |
+| `arm64NativeAbiMatrix.ZwoSdk` | Optional | Record `not-applicable` when unselected. When selected, verify the vendor ARM64 loader, exports, version/hash, and `libusb`. Actual discovery, capture, and USB behavior belong to #288/#1107. |
+| `nativeCpuCandidates` | Required when selected | Probe the resolved native library and record its ABI canary, numerical correctness, unavailable path, and comparable end-to-end results for the declared profile. |
+| `fixedFunctionAccelerators` | Optional | Probe the codec or ISP facility and record the device, resolved library or executable, driver, and working canary output. |
+| `optionalGpuBackends` | Optional compute | Record the backend capability, tests, and CPU baseline according to the GPU procedure below. |
 
-Use `pass`, `fail`, or `blocked` for the three required rows. A Pi pass requires all
-three to pass before performance qualification. Record optional ZWO failure or blockage
-on its own row while evaluating the camera-free CPU path independently.
+Use `pass`, `fail`, or `blocked` for the three required ABI rows. A Pi pass requires all
+three to pass before performance qualification. A `fail` in any required row forces
+both `piEdge1171.verdict` and the campaign aggregate `verdict` to `fail`. Record optional
+ZWO failure or blockage on its own row while evaluating the camera-free CPU path.
+
+Give each native CPU candidate and fixed-function accelerator a stable `id` unique within
+its array. Start IDs with a letter, digit, `_`, or `-` and use only ASCII letters, digits,
+`_`, `-`, and `.`. Each entry has a `result` with the same fields as the optional ZWO row.
+For `result.status: pass`, record `loadedVersion`, `binarySha256`, and an inventoried
+`evidencePath` for the qualification report. Give every other result a `reason`.
+On a Pi pass, each native candidate marked `selected: true` must have a passing result.
+A managed CPU-only run can omit the two arrays or leave them empty. Report fixed-function
+results with `kind: codec` or `kind: isp`. They have their own dispositions independently
+of CPU and GPU qualification.
 [ARM64 CI runbook](../runbooks/cameraagent-arm64-ci.md) · [ZWO SDK provenance](../runbooks/zwo-asi-sdk.md) · [Encoder contract](../runbooks/time-lapse-generation.md)
 
 ## Optional GPU acceleration
@@ -101,19 +114,24 @@ Scope results to the measured device, profile, and workload. [Operator clarifica
 A GPU entry is `qualified` only with passing tests and a positive end-to-end gain that
 meets the predeclared threshold. Record `no-benefit` when the tests pass and that gain
 is absent. Record `unavailable`, `unsupported`, `deferred`, or `unrun` for the applicable
-untested or unsuitable path. Record an unsuccessful candidate as `failed`. Every
-unexecuted GPU test is `unrun`. Each of these dispositions affects only that backend.
-CPU and virtual gates use their own evidence. `selectedQualifiedGpuBackends` includes
-only backends qualified for the measured profile.
+untested or unsuitable path. Record an unsuccessful candidate as `failed`. Set
+`testsStatus` to `unrun` when the GPU tests did not execute, including a candidate that
+failed before testing. Use `testsStatus: fail` only with `status: failed`. Use
+`testsStatus: pass` for `qualified` and `no-benefit`. A passing Pi campaign includes an
+explicit `pi-gpu` record even on a CPU-only run. All GPU dispositions affect only their
+backend. CPU and virtual gates use their own evidence. `selectedQualifiedGpuBackends`
+includes only backends qualified for the measured profile.
 
-Record a `cpuBaselineComparison` for `qualified`, `no-benefit`, and `failed`. Set
-`gpuValue` to `null` when the failure prevented a comparable measurement. Bind
-`workloadSha256` to the inventoried workload manifest. Fix the metric, its gain threshold,
-and resource/correctness budgets in advance. Greater throughput and lower values for the
-other metrics count as improvement. Record the explicit CPU fallback execution and
-product identity, using reserved CPU identities for unrun paths and actual CPU identities
-for retries. Preserve a separate candidate identity and its original result. CPU
-execution and product IDs must differ from GPU IDs even on retry.
+Include `cpuBaselineComparison` when the GPU tests ran and omit it when `testsStatus`
+is `unrun`. Set `gpuValue` to `null` when a test failure prevented a comparable
+measurement. Bind `workloadSha256` to the inventoried workload manifest. Set the metric,
+its gain threshold, and the resource and correctness budgets in advance. Greater throughput
+and lower values for the other metrics count as improvement. Record the explicit CPU
+fallback execution and product identity. Use reserved CPU identities for unrun paths and
+actual CPU identities for retries. Record `candidateExecutionIdentity` and the original
+disposition whenever GPU tests ran or a candidate failed before testing. Candidate execution
+and product IDs must each be unique across GPU records and differ from every CPU fallback
+ID of the same kind, including on retry.
 
 ## Portfolio boundaries and sign-off
 
@@ -135,8 +153,11 @@ complete their software and virtual gates independently of physical qualificatio
 - `pass` requires all three campaigns passing, live physical evidence, and both people
   signing the reviewed evidence bundle at or after the latest campaign completion.
   `fail` applies whenever any core campaign fails. Otherwise a blocked core campaign
-  gives `blocked`. A synthetic example cannot pass a campaign. Document gaps and next
-  actions on the corresponding issue when reporting a real campaign.
+  gives `blocked`. In `synthetic-example` mode, campaign, ABI, native CPU, and
+  fixed-function results may only record non-passing dispositions. GPU entries also
+  exclude `qualified` and `no-benefit`. Leave `selectedQualifiedGpuBackends` empty
+  and set `selected: false` on every native CPU entry.
+  Document gaps and next actions on the corresponding issue when reporting a real campaign.
 
 ## Validate the evidence bundle
 
@@ -145,8 +166,8 @@ root with a POSIX host and Python 3.11+ with `jsonschema>=4.0` in the active env
 The command defaults to the checked-in blocked example. For live evidence set
 `HVO_QUAL_BUNDLE_ROOT` to the real bundle directory and, if needed, set `HVO_QUAL_MANIFEST`
 to the manifest filename at the root, default `manifest.json`. With no root set,
-`HVO_QUAL_MANIFEST` can override the example path. Use physical paths such as
-`/private/tmp` on macOS so every component can be opened without following symlinks.
+`HVO_QUAL_MANIFEST` can override the example path. Use relative paths from the working
+directory or absolute paths with symlinks resolved.
 
 Stop bundle writers before validating and sign the reviewed bytes. List every file in
 `artifacts` except the manifest itself. Use `/`-separated relative paths with ASCII
@@ -181,10 +202,11 @@ except ImportError as error:
 
 CAMPAIGNS = ("astrometry1107", "piEdge1171", "cloud1004")
 CPU_LIBRARIES = ("SkiaSharp", "SQLite", "FFmpeg")
+GPU_PASS_STATUSES = ("qualified", "no-benefit")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 TIMESTAMP = re.compile(
-    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
     r"(?:\.([0-9]{1,9}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 FORMAT_CHECKER = FormatChecker()
@@ -346,16 +368,35 @@ def check_rollup(manifest):
 
 def check_gpu(manifest, artifacts):
     entries = manifest["optionalGpuBackends"]
+    selected = manifest["selectedQualifiedGpuBackends"]
+    if manifest["evidenceMode"] == "synthetic-example":
+        require(not selected, "a synthetic example cannot select a qualified GPU backend")
+        require(all(entry["status"] not in GPU_PASS_STATUSES for entry in entries),
+                "a synthetic example cannot claim passing GPU tests")
+    if manifest["piEdge1171"]["verdict"] == "pass":
+        require(any(entry["backend"] == "pi-gpu" for entry in entries),
+                "Pi pass requires an explicit pi-gpu record")
     qualified = {entry["backend"] for entry in entries if entry["status"] == "qualified"}
-    require(set(manifest["selectedQualifiedGpuBackends"]) <= qualified,
-            "only qualified GPU backends can be selected")
+    require(set(selected) <= qualified, "only qualified GPU backends can be selected")
     candidates = [entry["candidateExecutionIdentity"] for entry in entries
                   if "candidateExecutionIdentity" in entry]
+    for key in ("executionId", "productId"):
+        require(len({identity[key] for identity in candidates}) == len(candidates),
+                f"GPU candidate {key} values must be distinct")
     artifact_hashes = {record["sha256"] for record in artifacts.values()}
     for entry in entries:
         backend = entry["backend"]
+        status = entry["status"]
+        tests = entry["testsStatus"]
         fallback = entry["fallbackExecutionIdentity"]
         candidate = entry.get("candidateExecutionIdentity")
+        if status in GPU_PASS_STATUSES:
+            require(tests == "pass", f"{backend}: {status} requires passing GPU tests")
+        elif tests != "unrun":
+            require(status == "failed" and tests == "fail",
+                    f"{backend}: status {status!r} is incompatible with testsStatus {tests!r}")
+        if status == "failed" or tests != "unrun":
+            require(candidate is not None, f"{backend}: missing candidate execution identity")
         require(fallback["backend"] == "cpu", f"{backend}: fallback must use CPU identity")
         require(candidate is None or candidate["backend"] == backend,
                 f"{backend}: candidate execution backend mismatch")
@@ -363,19 +404,22 @@ def check_gpu(manifest, artifacts):
             require(fallback["executionId"] != identity["executionId"]
                     and fallback["productId"] != identity["productId"],
                     f"{backend}: CPU fallback reuses a GPU execution or product identity")
-        comparison = entry.get("cpuBaselineComparison")
-        if comparison is None:
+        if tests == "unrun":
+            require("cpuBaselineComparison" not in entry,
+                    f"{backend}: unrun GPU tests cannot have a CPU baseline comparison")
             continue
+        comparison = entry.get("cpuBaselineComparison")
+        require(comparison is not None, f"{backend}: GPU tests require a CPU baseline comparison")
         require(comparison["cpuHost"] == comparison["gpuHost"], f"{backend}: CPU and GPU must use the same host")
         require(comparison["workloadSha256"] in artifact_hashes, f"{backend}: workload manifest is unlisted")
         require(comparison["evidencePath"] in artifacts, f"{backend}: comparison report is unlisted")
-        if entry["status"] in ("qualified", "no-benefit"):
+        if status in GPU_PASS_STATUSES:
             cpu = Fraction(str(comparison["cpuValue"]))
             gpu = Fraction(str(comparison["gpuValue"]))
             gain = gpu - cpu if comparison["metric"] == "throughput-frames-per-second" else cpu - gpu
             threshold = Fraction(str(comparison["minimumGainPercent"]))
             has_benefit = gain > 0 and gain * 100 >= cpu * threshold
-            require(has_benefit == (entry["status"] == "qualified"),
+            require(has_benefit == (status == "qualified"),
                     f"{backend}: status disagrees with the measured end-to-end gain")
 
 
@@ -393,12 +437,28 @@ def check_manifest(manifest, validator):
         for role, path in campaign.get("evidence", {}).items():
             require(path in artifacts, f"{key}: unlisted evidence for {role}")
     matrix = manifest["arm64NativeAbiMatrix"]
+    required_statuses = {matrix[key]["status"] for key in CPU_LIBRARIES}
+    native = manifest.get("nativeCpuCandidates", [])
+    fixed_function = manifest.get("fixedFunctionAccelerators", [])
     pi = manifest["piEdge1171"]
+    require("fail" not in required_statuses or pi["verdict"] == "fail",
+            "a required ABI failure requires a Pi campaign failure")
     if pi["verdict"] == "pass":
         require(pi["buildHost"] != pi["targetHost"], "Pi artifact must come from a separate development host")
-        require(all(matrix[key]["status"] == "pass" for key in CPU_LIBRARIES),
+        require(required_statuses == {"pass"},
                 "Pi pass requires passing SkiaSharp, SQLite and FFmpeg")
-    for name, row in matrix.items():
+        require(all(not entry["selected"] or entry["result"]["status"] == "pass" for entry in native),
+                "Pi pass requires passing results for selected native CPU candidates")
+    rows = list(matrix.items())
+    for field, entries in (("nativeCpuCandidates", native), ("fixedFunctionAccelerators", fixed_function)):
+        require(len({entry["id"] for entry in entries}) == len(entries), f"{field}: duplicate id")
+        rows.extend((f"{field}/{entry['id']}", entry["result"]) for entry in entries)
+    if manifest["evidenceMode"] == "synthetic-example":
+        require(all(row["status"] != "pass" for _, row in rows),
+                "a synthetic example cannot claim a passing capability result")
+        require(not any(entry["selected"] for entry in native),
+                "a synthetic example cannot select a native CPU candidate")
+    for name, row in rows:
         if "evidencePath" in row:
             require(row["evidencePath"] in artifacts, f"{name}: unlisted ABI evidence")
     check_gpu(manifest, artifacts)
