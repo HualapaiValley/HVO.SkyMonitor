@@ -2,4 +2,12 @@
 set -euo pipefail
 
 scripts="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-exec env -u PYTHONPATH python3 -P -B "$scripts/lib/wave4_adoption_report.py" "$@"
+for python in python3 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  if command -v "$python" >/dev/null 2>&1 &&
+    "$python" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+    exec "$python" -I -B -X utf8 "$scripts/lib/wave4_adoption_report.py" "$@"
+  fi
+done
+
+echo 'Wave 4 adoption reporting requires Python 3.11 or newer on PATH.' >&2
+exit 1

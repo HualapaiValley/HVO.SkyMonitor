@@ -3,13 +3,16 @@
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from decimal import Decimal
+import hashlib
 from importlib.util import find_spec
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -67,9 +70,17 @@ class AdoptionReportTests(unittest.TestCase):
     def report(self, **kwargs):
         return adoption.build_report(self.manifest, **kwargs)
 
-    def run_cli(self, *args, status=0, shell=False):
+    def permissive_schema(self):
+        schema = self.temp / "schema.json"
+        self.save_json(schema, {"$schema": "https://json-schema.org/draft/2020-12/schema"})
+        return schema
+
+    def bundle_files(self):
+        return {path.relative_to(self.bundle): path.read_bytes() for path in self.bundle.rglob("*") if path.is_file()}
+
+    def run_cli(self, *args, status=0, shell=False, env=None):
         if shell:
-            result = subprocess.run([CLI, *map(str, args)], cwd=ROOT, capture_output=True, text=True)
+            result = subprocess.run([CLI, *map(str, args)], cwd=ROOT, capture_output=True, encoding="utf-8", env=env)
             code, out, err = result.returncode, result.stdout, result.stderr
         else:
             with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
@@ -122,7 +133,30 @@ class AdoptionReportTests(unittest.TestCase):
 
         self.save_json(self.baseline, {"budgets": list(reversed(budgets))})
         self.save_json(self.cases, list(reversed(cases)))
-        self.assertEqual(adoption.render_json(self.report(**args)), adoption.render_json(report))
+        reordered = self.report(**args)
+        for key in ("baseline", "openCases"):
+            self.assertNotEqual(reordered["inputDigests"].pop(key), report["inputDigests"].pop(key))
+        self.assertEqual(adoption.render_json(reordered), adoption.render_json(report))
+
+    def test_both_formats_record_exact_input_digests_and_accept_a_canonical_copy(self):
+        schema = self.temp / "schema.json"
+        schema.write_bytes(verifier.DEFAULT_SCHEMA.read_bytes())
+        self.save_json(self.baseline, {"budgets": [self.budget("populated", P95, 5)]})
+        self.save_json(self.cases, [])
+        out, err = self.run_cli(self.manifest, "--schema", schema, "--baseline", self.baseline, "--open-cases",
+                                self.cases, "--format", "both", "--fail-on-blocked")
+        self.assertEqual(err, "")
+        markdown, document = out.split("\n{\n", 1)
+        report = json.loads("{\n" + document)
+        self.assertEqual(report["adoptionDecision"], READY)
+        self.assertIs(report["usesCanonicalSchema"], True)
+        self.assertIn("**Uses canonical schema** Yes", markdown)
+        for key, label, path in (("manifest", "Manifest", self.manifest), ("schema", "Schema", schema),
+                                 ("baseline", "Baseline", self.baseline), ("openCases", "Open cases", self.cases)):
+            with self.subTest(input=key):
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.assertEqual(report["inputDigests"][key], digest)
+                self.assertIn(f"| {label} | {digest} |", markdown)
 
     def test_location_forms_accept_complete_live_bundle(self):
         for location in (("--manifest", self.manifest), ("--bundle-dir", self.bundle), (self.manifest,), (self.bundle,)):
@@ -150,6 +184,79 @@ class AdoptionReportTests(unittest.TestCase):
                 self.assertTrue(report["verification"]["valid"])
                 self.assertEqual(report["adoptionDecision"], "blocked")
                 self.assertIn(f"canary track verdict is {verdict}.", report["blockingReasons"])
+
+    def test_permissive_schema_cannot_clear_cutover_review(self):
+        schema = self.permissive_schema()
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        del bundle["schemaVersion"]
+        bundle["tracks"]["populated"]["results"]["platforms"].clear()
+        bundle["tracks"]["powerLoss"]["results"]["faultWindows"].clear()
+        self.save_manifest(bundle)
+        for args, status in (((), 0), (("--fail-on-blocked",), 2)):
+            with self.subTest(status=status):
+                out, err = self.run_cli(self.manifest, "--schema", schema, "--format", "both", *args, status=status)
+                self.assertEqual(err, "")
+                markdown, document = out.split("\n{\n", 1)
+                report = json.loads("{\n" + document)
+                self.assertTrue(report["verification"]["valid"])
+                self.assertIs(report["usesCanonicalSchema"], False)
+                self.assertEqual(report["adoptionDecision"], "blocked")
+                self.assertIn("Non-canonical schema override", report["blockingReasons"])
+                self.assertIn("**Uses canonical schema** No", markdown)
+                self.assertIn(hashlib.sha256(schema.read_bytes()).hexdigest(), markdown)
+
+    def test_failing_extra_track_blocks_a_verified_run(self):
+        schema = self.permissive_schema()
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"), verdict="fail")
+        bundle["tracks"]["supplemental"] = {"verdict": "fail", "note": "Supplemental observations failed."}
+        self.save_manifest(bundle)
+        out, _ = self.run_cli(self.manifest, "--schema", schema, "--json", "--fail-on-blocked", status=2)
+        report = json.loads(out)
+        self.assertTrue(report["verification"]["valid"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["adoptionDecision"], "blocked")
+        statuses = {gate["gate"]: gate["status"] for gate in report["decisionGates"]}
+        self.assertEqual([statuses[track] for track in TRACKS], ["pass"] * 3)
+        self.assertEqual(statuses["verdict"], "blocked")
+
+    def test_decision_two_requires_nonblank_canonical_release_fields(self):
+        schema = self.permissive_schema()
+        for field in ("tag", "stateContract", "stockSiloIndexDigest", "sourceCommit"):
+            for invalid in (None, " ", "mismatched"):
+                with self.subTest(field=field, invalid=invalid):
+                    bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+                    if invalid is None:
+                        del bundle["release"][field]
+                    else:
+                        bundle["release"][field] = invalid
+                    self.save_manifest(bundle)
+                    report = self.report(schema=schema)
+                    self.assertTrue(report["verification"]["valid"])
+                    self.assertEqual(report["adoptionDecision"], "blocked")
+                    decision = next(gate for gate in report["decisionGates"] if gate["gate"] == "decision2")
+                    self.assertEqual(decision["status"], "blocked")
+
+    def test_readiness_requires_every_platform_and_fault_window_to_pass(self):
+        schema = self.permissive_schema()
+        for track, group, row_names, field, failed in (
+            ("populated", "platforms", ("linux/amd64", "linux/arm64"), "cleanInstallsVerified", False),
+            ("powerLoss", "faultWindows", ("admission", "staging", "object-write", "group-commit"), "verdict", "fail"),
+        ):
+            for name in row_names:
+                for missing in (True, False):
+                    with self.subTest(track=track, name=name, missing=missing):
+                        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+                        results = bundle["tracks"][track]["results"][group]
+                        if missing:
+                            del results[name]
+                        else:
+                            results[name][field] = failed
+                        self.save_manifest(bundle)
+                        report = self.report(schema=schema)
+                        self.assertTrue(report["verification"]["valid"])
+                        self.assertEqual(report["adoptionDecision"], "blocked")
+                        gate = next(gate for gate in report["decisionGates"] if gate["gate"] == track)
+                        self.assertEqual(gate["status"], "blocked")
 
     def test_track_passes_cannot_replace_decision_approval_records(self):
         alternate = deepcopy(SCHEMA)
@@ -262,6 +369,65 @@ class AdoptionReportTests(unittest.TestCase):
                 self.assertTrue(report["inputErrors"])
                 self.assertEqual(report["adoptionDecision"], "blocked")
 
+    def test_open_case_fields_reject_invisible_format_and_separator_characters(self):
+        case = self.case("#1", "held")
+        for field, char in (("id", "\u200b"), ("id", "\u202e"), ("title", "\ufeff"),
+                            ("owner", "\u2028"), ("rationale", "\u2029"), ("classification", "\u2066")):
+            with self.subTest(field=field, char=char):
+                self.save_json(self.cases, [{**case, field: case[field] + char}])
+                out, _ = self.run_cli(self.manifest, "--open-cases", self.cases, "--json", status=1)
+                report = json.loads(out)
+                error, = report["inputErrors"]
+                self.assertIn(f"Open cases[0].{field}", error)
+                self.assertIn("without control, format, or separator characters", error)
+                self.assertEqual(report["adoptionDecision"], "blocked")
+
+    def test_omitted_optional_inputs_are_distinct_from_an_empty_cases_file(self):
+        report = self.report()
+        self.assertIs(report["baselineProvided"], False)
+        self.assertIs(report["openCasesProvided"], False)
+        self.assertIsNone(report["inputDigests"]["baseline"])
+        self.assertIsNone(report["inputDigests"]["openCases"])
+        markdown = adoption.render_markdown(report)
+        self.assertIn("## Budget comparisons\n\nNot provided.", markdown)
+        self.assertIn("## Open pipeline cases\n\nNot provided.", markdown)
+
+        self.save_json(self.cases, [])
+        out, _ = self.run_cli(self.manifest, "--open-cases", self.cases, "--format", "both")
+        markdown, document = out.split("\n{\n", 1)
+        report = json.loads("{\n" + document)
+        self.assertIs(report["baselineProvided"], False)
+        self.assertIs(report["openCasesProvided"], True)
+        self.assertEqual(report["openCases"], [])
+        self.assertIn("## Open pipeline cases\n\nNo open cases listed.", markdown)
+
+    def test_optional_input_directories_report_the_path(self):
+        for flag in ("--baseline", "--open-cases"):
+            with self.subTest(flag=flag):
+                out, _ = self.run_cli(self.manifest, flag, self.temp, "--json", status=1)
+                error, = json.loads(out)["inputErrors"]
+                self.assertIn(repr(str(self.temp)), error)
+
+    def test_unreadable_positional_path_exits_one_without_traceback(self):
+        with patch.object(Path, "is_dir", side_effect=PermissionError(13, "Permission denied", self.manifest)):
+            out, err = self.run_cli(self.manifest, status=1)
+        self.assertEqual(out, "")
+        self.assertIn(str(self.manifest), err)
+        self.assertIn("Permission denied", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_markdown_agrees_with_singular_and_plural_artifact_counts(self):
+        out, _ = self.run_cli(self.manifest)
+        self.assertIn(", 1 artifact).", out)
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        extra = self.bundle / "extra.txt"
+        extra.write_bytes(b"more evidence\n")
+        extra.chmod(0o600)
+        bundle["artifacts"].append({"path": extra.name, "sha256": hashlib.sha256(extra.read_bytes()).hexdigest()})
+        self.save_manifest(bundle)
+        out, _ = self.run_cli(self.manifest)
+        self.assertIn(", 2 artifacts).", out)
+
     def test_invalid_digest_is_reported_in_both_formats_and_exits_one(self):
         self.receipt.write_bytes(b"changed evidence\n")
         md, js = self.temp / "report.md", self.temp / "report.json"
@@ -273,6 +439,8 @@ class AdoptionReportTests(unittest.TestCase):
         self.assertFalse(report["verification"]["valid"])
         self.assertIn("SHA-256 mismatch", report["verification"]["errors"][0])
         self.assertEqual(report["adoptionDecision"], "blocked")
+        self.assertEqual(report["inputDigests"]["manifest"], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        self.assertIn(report["inputDigests"]["manifest"], md.read_text(encoding="utf-8"))
 
     def test_verifier_rejects_missing_artifacts_and_invalid_recovery_timing(self):
         self.receipt.unlink()
@@ -313,6 +481,68 @@ class AdoptionReportTests(unittest.TestCase):
         self.assertIn("bundle changed during verification", report["verification"]["errors"][0])
         self.assertEqual(report["adoptionDecision"], "blocked")
 
+    def test_manifest_digest_detects_changed_bytes_with_identical_stamps(self):
+        original_verify, original_stamp = verifier.verify_bundle, verifier._stamp
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        self.save_manifest(bundle)
+
+        def verify_then_change(*args, **kwargs):
+            result = original_verify(*args, **kwargs)
+            bundle["release"]["sourceCommit"] = "2" * 40
+            self.save_manifest(bundle)
+            return result
+
+        with (patch.object(verifier, "verify_bundle", side_effect=verify_then_change),
+              patch.object(verifier, "_stamp", side_effect=lambda info: original_stamp(info)[:-2])):
+            report = self.report()
+        self.assertFalse(report["verification"]["valid"])
+        self.assertIn("bundle changed during verification", report["verification"]["errors"][0])
+        self.assertEqual(report["adoptionDecision"], "blocked")
+
+    def test_unrelated_sibling_creation_during_verification_preserves_readiness(self):
+        sibling = self.bundle.parent / "unrelated.txt"
+        original = verifier._verify_artifacts
+
+        def verify_with_sibling_creation(*args, **kwargs):
+            sibling.write_bytes(b"unrelated\n")
+            return original(*args, **kwargs)
+
+        with patch.object(verifier, "_verify_artifacts", side_effect=verify_with_sibling_creation):
+            report = self.report()
+        self.assertTrue(sibling.is_file())
+        self.assertTrue(report["verification"]["valid"])
+        self.assertEqual(report["adoptionDecision"], READY)
+
+    def test_bundle_directory_change_after_verification_fails_closed(self):
+        original = verifier.verify_bundle
+
+        def verify_then_change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            (self.bundle / "unlisted.txt").touch()
+            return result
+
+        with patch.object(verifier, "verify_bundle", side_effect=verify_then_change):
+            report = self.report()
+        self.assertFalse(report["verification"]["valid"])
+        self.assertIn("bundle changed during verification", report["verification"]["errors"][0])
+        self.assertEqual(report["adoptionDecision"], "blocked")
+
+    def test_schema_change_during_verification_fails_closed(self):
+        schema = self.temp / "schema.json"
+        schema.write_bytes(verifier.DEFAULT_SCHEMA.read_bytes())
+        original = verifier.verify_bundle
+
+        def verify_then_change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.permissive_schema()
+            return result
+
+        with patch.object(verifier, "verify_bundle", side_effect=verify_then_change):
+            report = self.report(schema=schema)
+        self.assertFalse(report["verification"]["valid"])
+        self.assertIn("schema changed during verification", report["verification"]["errors"][0])
+        self.assertEqual(report["adoptionDecision"], "blocked")
+
     def test_output_options_publish_private_files_and_replace_atomically(self):
         md, js = self.temp / "report.md", self.temp / "report.json"
         js.write_text("old report", encoding="utf-8")
@@ -351,6 +581,66 @@ class AdoptionReportTests(unittest.TestCase):
                 self.assertEqual(list(directory.iterdir()), [])
                 self.assertEqual(list(self.temp.glob(".wave4-report-*")), [])
 
+    def test_new_outputs_inside_bundle_are_rejected_even_after_failed_verification(self):
+        for valid in (True, False):
+            if not valid:
+                self.receipt.write_bytes(b"invalid evidence\n")
+            original = self.bundle_files()
+            for directory in (self.bundle, self.receipt.parent):
+                for flag in ("--output-md", "--output-json"):
+                    with self.subTest(valid=valid, directory=directory, flag=flag):
+                        _, err = self.run_cli(self.manifest, flag, directory / "report.md", status=1)
+                        self.assertIn("is inside the Wave 4 evidence bundle", err)
+                        self.assertEqual("SHA-256 mismatch" in err, not valid)
+                        self.assertEqual(self.bundle_files(), original)
+
+    def test_case_variant_output_paths_preserve_bundle_evidence_and_inventory(self):
+        alias = self.bundle.with_name("BUNDLE")
+        if not alias.is_dir():
+            self.skipTest("requires a case-insensitive filesystem")
+        self.assertTrue(alias.samefile(self.bundle))
+        original = self.bundle_files()
+        for output in (alias / RECEIPT, alias / "report.md"):
+            with self.subTest(output=output):
+                _, err = self.run_cli(self.manifest, "--output-md", output, status=1)
+                self.assertIn("is inside the Wave 4 evidence bundle", err)
+                self.assertEqual(self.bundle_files(), original)
+
+    def test_bundle_output_protection_survives_manifest_aliases_and_missing_file(self):
+        directory = self.temp / "x"
+        directory.mkdir()
+        directory_link = self.temp / "bundle-link"
+        directory_link.symlink_to(self.bundle, target_is_directory=True)
+        manifest_link = directory / "manifest-link.json"
+        manifest_link.symlink_to(self.manifest)
+        original = self.bundle_files()
+        outside = self.temp / "report.md"
+        for manifest in (directory / ".." / "bundle" / self.manifest.name, directory_link / self.manifest.name,
+                         manifest_link, self.bundle / "missing-manifest.json"):
+            for output in (self.receipt, self.receipt.parent / "report.json"):
+                with self.subTest(manifest=manifest, output=output):
+                    _, err = self.run_cli("--manifest", manifest, "--output-md", outside, "--output-json",
+                                          output, status=1)
+                    self.assertIn("is inside the Wave 4 evidence bundle", err)
+                    self.assertEqual(self.bundle_files(), original)
+                    self.assertFalse(outside.exists())
+
+    def test_casefolded_output_collision_is_rejected_before_staging(self):
+        markdown, report_json = self.temp / "report.md", self.temp / "REPORT.MD"
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    markdown.write_bytes(b"keep\n")
+                with patch.object(adoption, "_stage_output") as stage:
+                    _, err = self.run_cli(self.manifest, "--output-md", markdown, "--output-json", report_json,
+                                          status=1)
+                stage.assert_not_called()
+                self.assertIn("Markdown and JSON must use distinct output files", err)
+                self.assertEqual(sorted(path.name for path in self.temp.iterdir()),
+                                 ["bundle", "report.md"] if present else ["bundle"])
+                if present:
+                    self.assertEqual(markdown.read_bytes(), b"keep\n")
+
     def test_publish_failure_keeps_original_and_cleans_staging(self):
         output = self.temp / "report.json"
         output.write_text("keep", encoding="utf-8")
@@ -373,6 +663,18 @@ class AdoptionReportTests(unittest.TestCase):
     def test_invalid_arguments_exit_one(self):
         _, err = self.run_cli("--manifest", self.manifest, "--bundle-dir", self.bundle, status=1, shell=True)
         self.assertIn("not allowed with argument", err)
+
+    def test_report_wrapper_isolates_python_environment_and_uses_utf8(self):
+        user_base = self.temp / "userbase"
+        site = Path(sysconfig.get_path("purelib", scheme=sysconfig.get_preferred_scheme("user"),
+                                      vars={"userbase": str(user_base)}))
+        site.mkdir(parents=True)
+        (site / "usercustomize.py").write_text("raise RuntimeError('unexpected user site import')\n", encoding="utf-8")
+        self.save_json(self.cases, [{**self.case("#1", "held"), "title": "Prêt à réviser"}])
+        env = {**os.environ, "PYTHONUSERBASE": str(user_base), "PYTHONIOENCODING": "ascii", "PYTHONPATH": str(site)}
+        out, err = self.run_cli(self.manifest, "--open-cases", self.cases, "--fail-on-blocked", shell=True, env=env)
+        self.assertEqual(err, "")
+        self.assertIn("Prêt à réviser", out)
 
 
 if __name__ == "__main__":

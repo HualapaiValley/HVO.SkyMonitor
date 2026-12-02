@@ -3,7 +3,9 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 from decimal import Context, Decimal, MAX_EMAX, MIN_EMIN
+import hashlib
 import html
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -11,9 +13,10 @@ import re
 import secrets
 import stat
 import sys
+import unicodedata
 
 if __name__ == "__main__":
-    # The shell wrapper uses Python safe-path mode.
+    # The shell wrapper uses Python isolated mode.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wave4_silo_evidence_verifier as verifier
 
@@ -22,6 +25,8 @@ _TRACKS = ("populated", "powerLoss", "canary")
 _CASE_CLASSES = ("blocking", "deferred-post-cutover", "held")
 _CASE_FIELDS = ("id", "title", "classification", "owner", "rationale")
 _GATE_LABELS = {
+    "schema": "Wave 4 evidence schema",
+    "verdict": "Bundle verdict",
     "decision1": "Decision 1 — disposable targets and power-cut",
     "decision2": "Decision 2 — exact-release assets",
     "populated": "Track 1 #1974 — populated qualification",
@@ -32,6 +37,8 @@ _GATE_LABELS = {
 }
 _REVIEW_DECISION = "ready-for-cutover-review"
 _REVIEW_NOTICE = "Human sign-off is required for cutover."
+# Update with the committed qualification schema when its contract changes.
+_CANONICAL_SCHEMA_SHA256 = "eb4421657be7e197a737edeed276795a7ab95972d20cee43f06e917a313f5ea2"
 
 
 class InputError(ValueError):
@@ -84,15 +91,49 @@ _METRIC_COMPARATORS = _metric_comparators()
 
 def _path_stamps(path):
     try:
-        return tuple(verifier._stamp(item.lstat()) for item in (path, *path.parents))
+        manifest = verifier._stamp(path.lstat())
+        root = verifier._stamp(path.parent.lstat())
+        # Changes to sibling entries may update ancestor metadata.
+        ancestors = tuple((info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+                          for info in (parent.lstat() for parent in path.parents[1:]))
+        return manifest, root, ancestors
     except OSError:
         # Let the verifier diagnose an inaccessible or missing manifest.
         return None
 
 
-def _verify_and_read(manifest, schema, require_jsonschema):
+def _read_file(path, label, error_type):
+    def nonblocking_open(name, flags):
+        return os.open(name, flags | os.O_NONBLOCK)
+
+    try:
+        with open(path, "rb", opener=nonblocking_open) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise error_type(f"{label} {str(path)!r} must be a regular JSON file.")
+            return source.read()
+    except OSError as error:
+        raise error_type(f"Could not read {label} {str(path)!r} ({error.strerror or error}).") from error
+
+
+def _canonical_contract(schema_rules, schema_digest):
+    if schema_digest != _CANONICAL_SCHEMA_SHA256:
+        data = _read_file(verifier.DEFAULT_SCHEMA, "Canonical schema", verifier.ConfigurationError)
+        if hashlib.sha256(data).hexdigest() != _CANONICAL_SCHEMA_SHA256:
+            raise verifier.ConfigurationError("The bundled Wave 4 schema does not match the committed SHA-256.")
+        schema_rules = verifier._load_json(BytesIO(data), "Canonical schema", verifier.ConfigurationError)
+    return verifier._StdlibValidator(schema_rules)
+
+
+def _verify_and_read(manifest, schema, require_jsonschema, input_digests):
     manifest = Path(manifest).absolute()
     before = _path_stamps(manifest)
+    try:
+        input_digests["manifest"] = hashlib.sha256(_read_file(manifest, "Manifest", verifier.BundleError)).hexdigest()
+    except verifier.BundleError:
+        # The verifier diagnoses the inaccessible manifest.
+        pass
+    schema_bytes = _read_file(schema, "Schema", verifier.ConfigurationError)
+    input_digests["schema"] = hashlib.sha256(schema_bytes).hexdigest()
     verified = verifier.verify_bundle(manifest, schema, require_jsonschema=require_jsonschema)
 
     # The verifier returns a summary. Bind the report's read to the same file and
@@ -107,32 +148,39 @@ def _verify_and_read(manifest, schema, require_jsonschema):
                 manifest.name,
             )
             with verifier._open_bundle_file(root, manifest.name, info, manifest.name) as source:
-                bundle = verifier._load_json(source, "verified manifest", verifier.BundleError)
-        verifier._unchanged(_path_stamps(manifest) == before, manifest.name)
+                manifest_bytes = source.read()
+        verifier._unchanged(
+            _path_stamps(manifest) == before
+            and hashlib.sha256(manifest_bytes).hexdigest() == input_digests["manifest"],
+            manifest.name,
+        )
     except OSError as error:
         raise verifier.BundleError(f"Could not read the verified manifest ({error})") from error
+    bundle = verifier._load_json(BytesIO(manifest_bytes), "verified manifest", verifier.BundleError)
     if not isinstance(bundle.get("release"), dict):
         raise verifier.ConfigurationError("The Wave 4 schema must enforce the release object.")
-    return verified, bundle
+
+    if _read_file(schema, "Schema", verifier.ConfigurationError) != schema_bytes:
+        raise verifier.ConfigurationError("The Wave 4 schema changed during verification.")
+    # Bind the report to the captured rules even if the verifier opened a
+    # different file at the same path during its verification.
+    rules = verifier._load_json(BytesIO(schema_bytes), f"Schema {schema}", verifier.ConfigurationError)
+    verifier._validate_schema(bundle, rules, require_jsonschema)
+    return verified, bundle, _canonical_contract(rules, input_digests["schema"])
 
 
-def _read_input(path, label):
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as source:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise InputError(f"{label} must be a regular JSON file.")
-            return verifier._load_json(source, label, InputError)
-    except OSError as error:
-        raise InputError(f"Could not open {label} ({error})") from error
+def _read_input(path, label, input_digests, key):
+    data = _read_file(path, label, InputError)
+    input_digests[key] = hashlib.sha256(data).hexdigest()
+    return verifier._load_json(BytesIO(data), label, InputError)
 
 
 def _nonnegative_number(value):
     return (type(value) is int or isinstance(value, Decimal) and value.is_finite()) and value >= 0
 
 
-def _read_baseline(path):
-    document = _read_input(path, "Baseline")
+def _read_baseline(path, input_digests):
+    document = _read_input(path, "Baseline", input_digests, "baseline")
     if not isinstance(document, dict) or set(document) != {"budgets"}:
         raise InputError("Baseline must be an object containing only budgets.")
     rows = document["budgets"]
@@ -164,8 +212,8 @@ def _nonblank_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _read_open_cases(path):
-    rows = _read_input(path, "Open cases")
+def _read_open_cases(path, input_digests):
+    rows = _read_input(path, "Open cases", input_digests, "openCases")
     if not isinstance(rows, list):
         raise InputError("Open cases must be an array.")
     cases = {}
@@ -174,8 +222,9 @@ def _read_open_cases(path):
         if not isinstance(row, dict) or row.keys() != set(_CASE_FIELDS):
             raise InputError(f"{label} requires exactly id, title, classification, owner, and rationale.")
         for name, value in row.items():
-            if not _nonblank_text(value) or _UNSAFE_TEXT.search(value):
-                raise InputError(f"{label}.{name} must be non-empty text without control characters.")
+            if (not _nonblank_text(value) or _UNSAFE_TEXT.search(value)
+                    or any(unicodedata.category(char) in {"Cf", "Zl", "Zp"} for char in value)):
+                raise InputError(f"{label}.{name} must be non-empty text without control, format, or separator characters.")
         if row["classification"] not in _CASE_CLASSES:
             raise InputError(f"{label}.classification must be one of {', '.join(_CASE_CLASSES)}.")
         case = {name: row[name].strip() for name in _CASE_FIELDS}
@@ -219,7 +268,7 @@ def _gate(name, status, detail):
     return {"gate": name, "label": _GATE_LABELS[name], "status": status, "detail": detail}
 
 
-def _evidence_gates(verified, bundle):
+def _evidence_gates(verified, bundle, canonical):
     if verified is None:
         return [_gate(name, "not-evaluated", "Verified evidence is required.")
                 for name in ("decision1", "decision2", *_TRACKS)]
@@ -237,8 +286,10 @@ def _evidence_gates(verified, bundle):
     )
     release_verified = (
         live and release.get("checksumsVerified") is True and release.get("provenanceVerified") is True
+        and canonical._matches(release, canonical.definitions["release"], ("release",))
         and all(_nonblank_text(release.get(field)) for field in (
-            "sourceCommit", "cameraAgentImageDigest", "checksumsSha256", "ownerReleaseCutRef", "verificationEvidence",
+            "tag", "stateContract", "stockSiloIndexDigest", "sourceCommit", "cameraAgentImageDigest",
+            "checksumsSha256", "ownerReleaseCutRef", "verificationEvidence",
         ))
     )
     if not live:
@@ -246,16 +297,34 @@ def _evidence_gates(verified, bundle):
     elif release_verified:
         release_detail = "The live evidence records release authorization, checked assets, and provenance."
     else:
-        release_detail = "The live evidence must record release authorization, checked assets, and provenance."
+        release_detail = "Decision 2 requires the exact release contract, release authorization, checked assets, and provenance."
 
-    return [
+    gates = [
         _gate("decision1", "pass" if target_approvals else "blocked",
               "Passing populated and power-loss results record the target and power-cut approvals."
               if target_approvals else "Decision 1 requires passing live results with target and power-cut approvals."),
         _gate("decision2", "pass" if release_verified else "blocked", release_detail),
-        *(_gate(name, "pass" if verdict == "pass" else "blocked", f"{name} track verdict is {verdict}.")
-          for name, verdict in verdicts.items()),
     ]
+    coverage = {
+        "populated": (populated, "platforms", "populatedPass", "linux/amd64 and linux/arm64 platforms"),
+        "powerLoss": (
+            power_loss, "faultWindows", "powerLossPass", "admission, staging, object-write, and group-commit windows",
+        ),
+    }
+    for name, verdict in verdicts.items():
+        passed = verdict == "pass"
+        detail = f"{name} track verdict is {verdict}."
+        if passed and name in coverage:
+            results, key, definition, required = coverage[name]
+            rule = canonical.definitions[definition]["properties"][key]
+            observed = results.get(key)
+            passed = isinstance(observed, dict) and canonical._matches(observed, rule, ("tracks", name, "results", key))
+            if not passed:
+                detail = f"{name} requires passing results for {required}."
+        gates.append(_gate(name, "pass" if passed else "blocked", detail))
+    if verified.verdict != "pass":
+        gates.append(_gate("verdict", "blocked", f"Run verdict is {verified.verdict}. A passing run is required."))
+    return gates
 
 
 def build_report(
@@ -268,13 +337,17 @@ def build_report(
 ):
     """Return a report dictionary. Check verification.valid and inputErrors before using its decision."""
     verification_errors = []
-    verified, bundle = None, {}
+    input_digests = dict.fromkeys(("manifest", "schema", "baseline", "openCases"))
+    verified, bundle, canonical = None, {}, None
     try:
-        verified, bundle = _verify_and_read(manifest, schema, require_jsonschema)
+        verified, bundle, canonical = _verify_and_read(manifest, schema, require_jsonschema, input_digests)
     except (verifier.BundleError, verifier.ConfigurationError) as error:
         verification_errors.append(str(error))
 
-    gates = _evidence_gates(verified, bundle)
+    uses_canonical_schema = input_digests["schema"] == _CANONICAL_SCHEMA_SHA256
+    gates = _evidence_gates(verified, bundle, canonical)
+    if input_digests["schema"] is not None and not uses_canonical_schema:
+        gates.append(_gate("schema", "blocked", "Non-canonical schema override"))
     reasons = ["Evidence verification failed."] if verification_errors else []
     reasons.extend(gate["detail"] for gate in gates if gate["status"] == "blocked")
     input_errors, comparisons, cases = [], [], []
@@ -283,7 +356,7 @@ def build_report(
         gates.append(_gate("baseline", "not-provided", "No baseline file was supplied."))
     else:
         try:
-            budgets = _read_baseline(baseline)
+            budgets = _read_baseline(baseline, input_digests)
         except InputError as error:
             input_errors.append(str(error))
             reasons.append("Baseline input is invalid.")
@@ -302,7 +375,7 @@ def build_report(
         gates.append(_gate("openCases", "not-provided", "No open pipeline cases file was supplied."))
     else:
         try:
-            cases = _read_open_cases(open_cases)
+            cases = _read_open_cases(open_cases, input_digests)
         except InputError as error:
             input_errors.append(str(error))
             reasons.append("Open pipeline cases input is invalid.")
@@ -317,6 +390,10 @@ def build_report(
     return {
         "adoptionDecision": "blocked" if reasons else _REVIEW_DECISION,
         "reviewNotice": _REVIEW_NOTICE,
+        "inputDigests": input_digests,
+        "usesCanonicalSchema": uses_canonical_schema,
+        "baselineProvided": baseline is not None,
+        "openCasesProvided": open_cases is not None,
         "verification": {
             "valid": verified is not None,
             "schemaBackend": verified.schema_backend if verified else None,
@@ -380,8 +457,10 @@ def render_markdown(report):
     ]
     verification = report["verification"]
     if verification["valid"]:
+        count = verification["artifactCount"]
+        artifacts = "artifact" if count == 1 else "artifacts"
         lines += [
-            "", f"Verified evidence ({verification['schemaBackend']}, {verification['artifactCount']} artifacts).",
+            "", f"Verified evidence ({verification['schemaBackend']}, {count} {artifacts}).",
             "",
             *_table(
                 ("Execution mode", "Run verdict", "Release", "Source commit", "Recorded at"),
@@ -389,6 +468,13 @@ def render_markdown(report):
                   report["sourceCommit"], report["recordedAt"])],
             ),
         ]
+    digests = report["inputDigests"]
+    canonical = "Yes" if report["usesCanonicalSchema"] else "No"
+    lines += ["", "## Input provenance", "", f"**Uses canonical schema** {canonical}", "", *_table(
+        ("Input", "SHA-256"),
+        [("Manifest", digests["manifest"]), ("Schema", digests["schema"]),
+         ("Baseline", digests["baseline"]), ("Open cases", digests["openCases"])],
+    )]
     for heading, items in (
         ("Verification errors", verification["errors"]),
         ("Input errors", report["inputErrors"]),
@@ -401,7 +487,9 @@ def render_markdown(report):
         ((row["label"], row["status"], row["detail"]) for row in report["decisionGates"]),
     )]
     lines += ["", "## Budget comparisons", ""]
-    if report["budgetComparisons"]:
+    if not report["baselineProvided"]:
+        lines.append("Not provided.")
+    elif report["budgetComparisons"]:
         lines += _table(
             ("Track", "Metric", "Observed", "Comparator", "Limit", "Margin", "Baseline", "Baseline delta", "Status"),
             ((row["track"], row["metric"], row["observed"], row["comparator"], row["limit"], row["margin"],
@@ -410,7 +498,9 @@ def render_markdown(report):
     else:
         lines.append("No budget comparisons available.")
     lines += ["", "## Open pipeline cases", ""]
-    if report["openCases"]:
+    if not report["openCasesProvided"]:
+        lines.append("Not provided.")
+    elif report["openCases"]:
         lines += _table(("ID", "Title", "Classification", "Owner", "Rationale"),
                         ((row[name] for name in _CASE_FIELDS) for row in report["openCases"]))
     else:
@@ -428,6 +518,45 @@ def _output_stamp(directory, name):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise InputError(f"Report output {name!r} must be a regular file with one link.")
     return verifier._stamp(info)
+
+
+def _bundle_root_ids(manifest):
+    manifest = Path(manifest).absolute()
+    roots = {manifest.parent}
+    if manifest.is_symlink():
+        try:
+            roots.add(manifest.resolve().parent)
+        except RuntimeError as error:
+            raise InputError(f"Could not resolve the bundle root ({error}).") from error
+    identities = set()
+    for root in roots:
+        try:
+            info = root.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        identities.add((info.st_dev, info.st_ino))
+    return identities
+
+
+def _inside_bundle(directory, bundle_roots):
+    if not bundle_roots:
+        return False
+    ancestor = os.dup(directory)
+    try:
+        info = os.fstat(ancestor)
+        identity = (info.st_dev, info.st_ino)
+        while identity not in bundle_roots:
+            parent = os.open("..", verifier._ANCESTOR_DIRECTORY_FLAGS, dir_fd=ancestor)
+            os.close(ancestor)
+            ancestor = parent
+            info = os.fstat(ancestor)
+            parent_identity = (info.st_dev, info.st_ino)
+            if identity == parent_identity:
+                return False
+            identity = parent_identity
+        return True
+    finally:
+        os.close(ancestor)
 
 
 @contextmanager
@@ -452,7 +581,7 @@ def _stage_output(directory, content):
 def _write_outputs(outputs, manifest, other_inputs):
     if not outputs:
         return
-    bundle_root = Path(manifest).absolute().parent
+    bundle_roots = _bundle_root_ids(manifest)
     sources = {Path(source).absolute() for source in (manifest, *other_inputs) if source is not None}
     source_ids = set()
     for source in sources:
@@ -462,8 +591,8 @@ def _write_outputs(outputs, manifest, other_inputs):
             continue
         source_ids.add((info.st_dev, info.st_ino))
 
-    # Stage every file before publishing either format. Directory-relative calls
-    # keep writes confined to the parents opened without following symlinks.
+    # Validate both destinations before staging any files. Directory-relative
+    # calls keep writes confined to the parents opened without following links.
     with ExitStack() as stack:
         pending, destinations = [], set()
         for path, content in outputs:
@@ -471,19 +600,22 @@ def _write_outputs(outputs, manifest, other_inputs):
             if path.anchor != "/" or ".." in path.parts or not path.name or "\0" in os.fspath(path):
                 raise InputError(f"Report output must name a file on a path without traversal ({str(path)!r}).")
             directory = stack.enter_context(verifier._open_bundle_root(path.parent))
+            if _inside_bundle(directory, bundle_roots):
+                raise InputError(f"Report output {str(path)!r} is inside the Wave 4 evidence bundle.")
             parent = os.fstat(directory)
-            destination = (parent.st_dev, parent.st_ino, path.name)
+            destination = (parent.st_dev, parent.st_ino, path.name.casefold())
             if destination in destinations:
                 raise InputError("Markdown and JSON must use distinct output files.")
             destinations.add(destination)
             original = _output_stamp(directory, path.name)
-            if path in sources or (original is not None and
-                                   (original[:2] in source_ids or path.is_relative_to(bundle_root))):
+            if path in sources or (original is not None and original[:2] in source_ids):
                 raise InputError("A report output would replace an input file.")
-            temporary = stack.enter_context(_stage_output(directory, content))
-            pending.append((directory, path.name, original, temporary))
+            pending.append((directory, path.name, original, content))
 
-        for directory, name, original, temporary in pending:
+        staged = [(directory, name, original, stack.enter_context(_stage_output(directory, content)))
+                  for directory, name, original, content in pending]
+
+        for directory, name, original, temporary in staged:
             if _output_stamp(directory, name) != original:
                 raise InputError(f"Report output {name!r} changed while staging the report.")
             os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
@@ -510,8 +642,8 @@ Open cases JSON
 Output paths select formats when --format and --json are omitted. Selected
 formats without a path go to stdout (Markdown first if both). Output paths
 must be free of symbolic links. Each output file is replaced atomically with
-mode 0600. Keep report files and optional inputs outside the bundle to
-preserve its inventory.
+mode 0600. Report files must be outside the bundle. Keep optional inputs
+outside the bundle to preserve its inventory.
 
 Exit codes
   0  Valid bundle and report generated. With --fail-on-blocked, review-ready.
@@ -535,7 +667,8 @@ def main(argv=None):
     location.add_argument("path", type=Path, nargs="?", help="manifest or bundle directory")
     location.add_argument("--manifest", type=Path, help="bundle manifest (default: committed example)")
     location.add_argument("--bundle-dir", type=Path, help="bundle directory containing manifest.json")
-    parser.add_argument("--schema", type=Path, default=verifier.DEFAULT_SCHEMA, help="trusted Wave 4 schema")
+    parser.add_argument("--schema", type=Path, default=verifier.DEFAULT_SCHEMA,
+                        help="Wave 4 schema (review readiness requires the committed schema bytes)")
     parser.add_argument("--require-jsonschema", action="store_true", help="require a working jsonschema >= 4.2")
     parser.add_argument("--baseline", type=Path, help="baseline and budget JSON file")
     parser.add_argument("--open-cases", type=Path, help="open pipeline cases JSON file")
@@ -560,8 +693,14 @@ def main(argv=None):
     manifest = args.manifest or args.path or verifier.DEFAULT_MANIFEST
     if args.bundle_dir is not None:
         manifest = args.bundle_dir / "manifest.json"
-    elif args.path is not None and args.path.is_dir():
-        manifest = args.path / "manifest.json"
+    elif args.path is not None:
+        try:
+            if args.path.is_dir():
+                manifest = args.path / "manifest.json"
+        except OSError as error:
+            print(f"Could not access Wave 4 evidence path {str(args.path)!r} ({error.strerror or error}).",
+                  file=sys.stderr)
+            return 1
 
     report = build_report(manifest, schema=args.schema, baseline=args.baseline,
                           open_cases=args.open_cases, require_jsonschema=args.require_jsonschema)
