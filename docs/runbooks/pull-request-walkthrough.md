@@ -86,9 +86,9 @@ gh pr create --draft --base development/v1 --title '<sentence>' --body '<see tem
 
 The body follows `.github/PULL_REQUEST_TEMPLATE/development-v1.md`: the issue,
 what changed and why, exclusions, local validation with numbers, the review
-level and the lens the reviewer should apply. Drafts run hosted Preflight only;
-the self-hosted Build and Unit job waits until the PR is ready, so review
-happens before the expensive check, not after.
+level and the lens the reviewer should apply. Drafts run hosted Wave 4 Contracts
+and Preflight only. The self-hosted Build and Unit job waits until the PR is
+ready, so review happens before the expensive check.
 
 ## 5. Review
 
