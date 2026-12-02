@@ -84,12 +84,18 @@ def instance_id(group):
 
 def timestamp(record, name):
     value = field(record, name)
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
+        r"(?:\.([0-9]{1,9}))?(?:[Zz]|[+-]00:00)", value,
+    )
+    require(match is not None, f"invalid {name} timestamp")
+    day, clock, fraction = match.groups()
+    # Preserve datetime's microsecond precision for closeout comparisons.
+    microseconds = (fraction or "").ljust(6, "0")[:6]
     try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.datetime.fromisoformat(f"{day}T{clock}.{microseconds}+00:00")
     except ValueError as error:
         raise QualificationError(f"invalid {name} timestamp") from error
-    require(parsed.utcoffset() == dt.timedelta(), f"{name} must be UTC")
-    return parsed
 
 
 def physical_path(record, name, *, allow_root=False):
@@ -251,9 +257,8 @@ def check_recovery_pause(pause, resumed_from_version):
     journal = field(pause, "journal", dict)
     matches(journal, state="paused")
     version = count(journal, "version", 1)
-    # The accepted resume advanced the held version once to Running. A pause
-    # receipt from that or an earlier version cannot establish recovery.
-    require(version > resumed_from_version + 1, "recovery pause must follow the accepted first resume")
+    # The held version advances to Running, then PauseRequested, then Paused.
+    require(version > resumed_from_version + 2, "recovery pause must follow the accepted first resume")
     matches(field(journal, "latestCommand", dict), **identity, status="completed",
             result_state="paused", changed=1, result_version=version)
     matches(field(pause, "captureControl", dict), state="Paused", isInitialized=True, version=version)
@@ -263,8 +268,7 @@ def check_recovery_pause(pause, resumed_from_version):
         pending = field(pause, "pendingJournal", dict)
         matches(pending, state="pause_requested")
         pending_version = count(pending, "version", 1)
-        require(pending_version > resumed_from_version + 1 and pending_version + 1 == version,
-                "pending pause version did not advance once after resume")
+        require(pending_version + 1 == version, "completed pause must advance the pending version once")
         matches(field(pending, "latestCommand", dict), **identity, status="pending")
 
 
@@ -333,6 +337,8 @@ def check_step(step, row, sheet, history):
         require(fresh["captureId"] != retained["captureId"], "a newly settled exposure is required")
         matches(row, currentSkyCaptureId=fresh["captureId"])
         gallery = field(row, "historyCaptureIds", list)
+        require(all(isinstance(value, str) and value for value in gallery),
+                "historyCaptureIds must contain nonempty strings")
         require(all(capture["captureId"] in gallery for capture in (retained, fresh)),
                 "new history must contain both verified captures")
         same_version(field(row, "recentRead", dict), fresh, sheet)
@@ -450,6 +456,11 @@ def rehearse(sheet, output, mode, run=None):
                 summary["pending"] = step
                 save_record(output / SUMMARY, record_bytes(summary))
                 row = run(step, sheet, summary["observations"])
+                # Direct callers can return values the CLI JSON parser already rejects.
+                try:
+                    encode(row)
+                except (TypeError, ValueError) as error:
+                    raise QualificationError(f"{step}: observation is not valid JSON: {error}") from error
                 try:
                     check_step(step, row, sheet, summary["observations"])
                 except QualificationError:
