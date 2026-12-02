@@ -23,10 +23,10 @@ import time
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-from cameraagent_silo_evidence import (BUDGETS, CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, STATE, VERSION,
+from cameraagent_silo_evidence import (CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, STATE, VERSION,
                                       Ledger, Witness, admissions, aggregate_reports, export_populated, fixture,
                                       in_flight, normalize_admission_sha256,
-                                      percentile, publications, read_sql, report, verify_publication)
+                                      percentile, publications, read_sql, report, restore_concurrency, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
@@ -533,13 +533,6 @@ def measure_capture_window(agent, cadence, resources, name, action):
     end = unix_ms()
     resources.sample(name, force=True)
     return result, capture_metrics(agent, cadence, start, end, include_edges=True)
-
-
-def restore_concurrency(window):
-    if not window["admissionsObserved"] or not window["publicationsObserved"]:
-        return "insufficient-overlap"
-    return "pass" if all(window[name] <= BUDGETS[name][1] for name in (
-        "admissionMisses", "publicationP95Seconds", "publicationP99Seconds")) else "outside-budget"
 
 
 def local_restores(agent, cadence, count, first, resources, evidence, after_page, *, smoke):
@@ -1819,12 +1812,16 @@ def main(argv):
     os.umask(0o077)
     if argv[:1] in (["aggregate"], ["export-populated"]):
         exporting = argv[0] == "export-populated"
+        if exporting:
+            description = "Export a Wave 4 populated-track manifest and hashed native reports."
+            epilog = ("Supply native report.json files for one attested release. The Wave 4 export writes a blocked or "
+                      "failed manifest. The Wave 4 plan describes the evidence and approval records needed to complete the bundle.")
+        else:
+            description = "Combine retained evidence for one attested release."
+            epilog = ("Use the same report.json format for independently measured cases. Include the matching release "
+                      "source, native architecture, observations, scenarios and references to the retained evidence.")
         parser = argparse.ArgumentParser(prog="qualify:cameraagent-silo " + argv[0],
-                                         description="Export a Wave 4 populated-track manifest and hashed native reports."
-                                         if exporting else "Combine retained evidence for one attested release.",
-                                         epilog="Supply native report.json files, including independently measured cases. "
-                                                "The Wave 4 export writes a blocked or failed manifest. The Wave 4 plan "
-                                                "describes the evidence and approval records needed to complete the bundle.")
+                                         description=description, epilog=epilog)
         parser.add_argument("--output", required=True, help="fresh evidence directory under an owner-only parent")
         parser.add_argument("reports", nargs="+", help="absolute paths to owner-only native release report.json files")
         args = parser.parse_args(argv[1:])
@@ -1838,6 +1835,7 @@ def main(argv):
         return 0
     args = arguments(argv)
     runner = Commands(args.max_seconds)
+    tooling_commit = runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip() if args.phase == "campaign" else None
     fresh = args.phase != "verify"
     root = check_root(args.root, runner, fresh=fresh)
     if args.pressure:
@@ -1880,7 +1878,7 @@ def main(argv):
     keep = args.phase == "verify"
     try:
         signal.setitimer(signal.ITIMER_REAL, max(0.001, runner.deadline - time.monotonic()))
-        source = {"commit": runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip()} if args.smoke else {}
+        source = {"commit": tooling_commit} if args.smoke else {}
         metrics, scenarios = {}, {}
         evidence.write({"kind": "platform", "architecture": arch, "filesystem": "ext4", "mode": args.phase})
         if args.phase == "campaign":
@@ -1918,7 +1916,7 @@ def main(argv):
                 arm(agent, state, root, args, time.monotonic(), silo)
             else:
                 source["referenceFixture"] = reference
-                source["toolingCommit"] = runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip()
+                source["toolingCommit"] = tooling_commit
                 resources = ResourceSamples(agent, evidence)
                 metrics, scenarios, first = measure_trial(
                     agent, docker, container, started, evidence, 8 if args.pressure else 30240, 20, resources,
@@ -1939,8 +1937,8 @@ def main(argv):
                     metrics.update(rates, archiveRestoreWindow=window)
                     metrics["admissionMisses"] += window["admissionMisses"] + metrics["archiveCatchUpWindow"]["admissionMisses"]
                     evidence.write({"kind": "restore-concurrency", "source": "archive", **window})
-                    if scenarios["concurrent-restores"] == "pass":
-                        scenarios["concurrent-restores"] = restore_concurrency(window)
+                    scenarios["concurrent-restores"] = restore_concurrency(
+                        metrics["restoreWindow"], window, *rates["archiveRestoreWindows"].values(), metrics["archiveCatchUpWindow"])
                     scenarios.pop("clean-local", None)
                     scenarios.update({"clean-archive": "pass", "degraded-cold-boot": "pass"})
                     if args.same_route_tcp:

@@ -1552,8 +1552,21 @@ up the runtime.
 Retain `events.jsonl`, `fixture.jsonl` when present, `report.json` and
 `report.md`. The reports record §10.3 limits, measured observations and the
 epic's comparison baseline. Missing observations stay open. Combine the
-exact-release reports for both architectures, the centered acceptance
-evidence, archive and pressure cases, independent replacement-host evidence
-and Atlas's fault records before making a site decision. Record open
-pipeline reconciliation cases. The product owner gives the explicit site
-go-ahead and operations executes production work.
+exact-release reports for both architectures with
+`./scripts/qualify:cameraagent-silo aggregate`. Use `aggregate --help` for the
+report format for independently measured cases.
+
+To stage Wave 4 Track 1 evidence offline, run
+`./scripts/qualify:cameraagent-silo export-populated --output "$BUNDLE" "$AMD64_REPORT" "$ARM64_REPORT"`
+with the native `report.json` files for the same attested release. Supply
+absolute paths to owner-only files and a fresh output path under an owner-only
+directory. Include additional native reports as needed. The export writes
+`manifest.json` and copies the reports with SHA-256 hashes. Its verdict is
+`blocked` with the missing proofs or `fail` with the measured failures.
+Complete the evidence and approval records in the
+[Wave 4 qualification plan](../silo-qualification/wave4-silo-qualification-plan-1964.md).
+
+Review the centered acceptance evidence, archive and pressure cases,
+independent replacement-host evidence and Atlas's fault records before making
+a site decision. Record open pipeline reconciliation cases. The product owner
+gives the explicit site go-ahead and operations executes production work.

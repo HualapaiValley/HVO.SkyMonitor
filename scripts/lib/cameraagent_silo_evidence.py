@@ -73,6 +73,12 @@ POPULATED_PROFILES = {
     ("Mono16", "clean-archive"): "monoArchive",
     ("BayerRggb16", "clean-archive"): "bayerArchive",
 }
+POPULATED_PROOFS = (
+    "cleanInstallsVerified", "fixtureRolesAndDependenciesVerified", "archiveDegradedLocalServiceVerified",
+    "concurrentRestoreAndCatchUpVerified", "selectionExceedsCache", "stablePaginationAndRestartVerified",
+    "pressureStatesAndPinsVerified", "oneWriterAndSemanticReadinessVerified", "independentReplacementVerified",
+    "exactVersionsAndChecksumsVerified", "compressionAndBaselineCompared",
+)
 PRESSURE_CASES = ("pressure-disabled", "pressure-unreachable", "pressure-full")
 RESTORE_WINDOWS = ("hour", "day", "week")
 SAFE_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
@@ -361,6 +367,8 @@ def least_favorable(observations, budgets):
 
 def populated_budget_rows(observations):
     metrics = dict(observations)
+    for name in ("archiveCatchUpSeconds", "archiveCatchUpSecondsUpperBound"):
+        require(type(metrics.get(name)) is not bool, f"invalid budget observation for {name}")
     catch_up = metrics.get("archiveCatchUpSecondsUpperBound")
     if catch_up is not None:
         require(metrics.get("archiveCatchUpSeconds", catch_up) == catch_up, "conflicting archive catch-up observations")
@@ -409,6 +417,8 @@ def observed_installation(source, arch):
     require(isinstance(installation, dict) and installation.get("stateContract") == STATE and
             installation.get("filesystem") == "ext4" and installation.get("silo") == expected_silo,
             "reported Silo runtime does not match the release platform and sync setting")
+    if "siloReadOnlyRoot" in installation:
+        require(installation["siloReadOnlyRoot"] is True, "reported Silo root filesystem is not read-only")
     rid = "linux-x64" if arch == "amd64" else "linux-arm64"
     installer = installation.get("installerSha256")
     assets = source.get("assetsSha256", {})
@@ -425,18 +435,27 @@ def observed_installation(source, arch):
     return result
 
 
-def observed_restore_overlap(metrics, archive):
-    def captured(row):
-        return all(type(row.get(name)) is int and row[name] > 0 for name in ("admissionsObserved", "publicationsObserved"))
+def restore_concurrency(window, *additional_windows):
+    windows = (window, *window.get("byWindow", {}).values(), *additional_windows)
+    budget_names = ("admissionMisses", "publicationP95Seconds", "publicationP99Seconds")
+    if any(row[name] > BUDGETS[name][1] for row in windows for name in budget_names if row.get(name) is not None):
+        return "outside-budget"
+    if any(type(row.get(name)) is not int or row[name] <= 0 for row in windows
+           for name in ("admissionsObserved", "publicationsObserved")):
+        return "insufficient-overlap"
+    return "pass"
 
+
+def observed_restore_overlap(metrics, archive):
     local = metrics.get("restoreWindow", {}).get("byWindow", {})
-    if not all(captured(local.get(window, {})) for window in RESTORE_WINDOWS):
-        return False
-    if not archive:
-        return True
-    remote = metrics.get("archiveRestoreWindows", {})
-    return (all(captured(remote.get(window, {})) for window in RESTORE_WINDOWS) and
-            captured(metrics.get("archiveCatchUpWindow", {})) and metrics.get("archiveBacklogRemaining") == 0)
+    windows = [local.get(window, {}) for window in RESTORE_WINDOWS]
+    if archive:
+        if type(metrics.get("archiveBacklogRemaining")) is not int or metrics["archiveBacklogRemaining"] != 0:
+            return False
+        remote = metrics.get("archiveRestoreWindows", {})
+        windows.extend(remote.get(window, {}) for window in RESTORE_WINDOWS)
+        windows.append(metrics.get("archiveCatchUpWindow", {}))
+    return restore_concurrency(*windows) == "pass"
 
 
 def populated_platform(arch, runs):
@@ -452,7 +471,12 @@ def populated_platform(arch, runs):
             failures.add("NVMe")
 
     measured = [run["observations"] for run in runs]
-    budget_rows = [row for metrics in measured for row in populated_budget_rows(metrics)]
+    budget_rows = []
+    for metrics in measured:
+        count = metrics.get("committedCaptures")
+        if count is not None:
+            require(type(count) is int and count >= 0, "invalid committedCaptures observation")
+        budget_rows.extend(populated_budget_rows(metrics))
     failures.update(populated_budget_failures(budget_rows))
     result["budgets"] = least_favorable(budget_rows, POPULATED_BUDGETS)
     failures.update(populated_budget_failures([result["budgets"]]))
@@ -467,7 +491,7 @@ def populated_platform(arch, runs):
                     not isinstance(reference.get("sha256"), str) or not HASH.fullmatch(reference["sha256"])):
                 continue
             count = observations.get("committedCaptures")
-            if type(count) is int and count >= 0:
+            if count is not None:
                 captures[field] = min(captures.get(field, count), count)
                 if count >= WEEK and observed_restore_overlap(observations, scenario == "clean-archive"):
                     overlap.add(field)
@@ -499,6 +523,30 @@ def populated_platform(arch, runs):
     return result, failures
 
 
+def missing_populated_evidence(platforms):
+    for arch in CHILDREN:
+        platform = "linux/" + arch
+        if platform not in platforms:
+            yield f"{platform} is missing a native populated report."
+            continue
+        row = platforms[platform]
+        missing = []
+        if "filesystem" not in row:
+            missing.append("installation evidence")
+        if arch == "arm64" and "nvme" not in row:
+            missing.append("NVMe evidence")
+        profiles = POPULATED_PROFILES.values()
+        missing_profiles = [profile for profile in profiles if profile not in row.get("capturesPerCamera", {})]
+        if missing_profiles:
+            missing.append("committed-capture counts for " + ", ".join(missing_profiles))
+        missing.extend(proof for proof in POPULATED_PROOFS if proof not in row)
+        missing_budgets = sorted(POPULATED_BUDGETS.keys() - row["budgets"].keys())
+        if missing_budgets:
+            missing.append("budget observations for " + ", ".join(missing_budgets))
+        if missing:
+            yield f"{platform} is missing " + ", ".join(missing) + "."
+
+
 def export_populated(output, paths):
     """Stage measured Track 1 evidence for completion with separately accepted records."""
     inputs = list(native_reports(paths))
@@ -517,9 +565,12 @@ def export_populated(output, paths):
         files.append(({"path": name, "sha256": sha256}, data))
 
     verdict = "fail" if failures else "blocked"
-    note = ("Measured failures include " + ", ".join(failures) + ".") if failures else (
-        "Complete the remaining Track 1 cases and attach accepted release verification, target authorization, "
-        "group-commit power-loss evidence, and adoption decision records.")
+    if failures:
+        note = "Measured failures include " + ", ".join(failures) + "."
+    else:
+        note = " ".join((*missing_populated_evidence(platforms),
+                         "Attach accepted release verification, target authorization, group-commit power-loss evidence, "
+                         "and adoption decision records."))
     artifacts = [artifact for artifact, _ in files]
     manifest = {
         "schemaVersion": 1, "executionMode": "live", "verdict": verdict,
