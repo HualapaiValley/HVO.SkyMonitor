@@ -717,13 +717,37 @@ public static class AstrometricUncertaintyEstimator
 
     internal static AstrometricPoseCovarianceComponent Component(double[] covariance, AstrometricConditionalEstimate estimate)
     {
-        // Project onto the retained camera frame so even a nearly singular contribution can be reproduced from the evidence.
+        var z = CameraBasis.FromHorizontal(new(estimate.BoresightAltitudeDegrees, estimate.BoresightAzimuthDegrees)).Normalize();
+        // Crossing with the least aligned coordinate axis keeps the perpendicular basis well conditioned at the poles.
+        var axis = Math.Abs(z.East) <= Math.Abs(z.North) && Math.Abs(z.East) <= Math.Abs(z.Up)
+            ? new EnuVector(1, 0, 0)
+            : Math.Abs(z.North) <= Math.Abs(z.Up) ? new EnuVector(0, 1, 0) : new EnuVector(0, 0, 1);
+        var x = EnuVector.Cross(z, axis).Normalize();
+        var y = EnuVector.Cross(z, x);
+        return ProjectComponent(covariance, x, y, z, estimate.FocalScale);
+    }
+
+    internal static AstrometricPoseCovarianceComponent LegacyV1Component(double[] covariance, AstrometricConditionalEstimate estimate)
+    {
         var rotation = AstrometricRotation.FromPose(new(estimate.BoresightAltitudeDegrees, estimate.BoresightAzimuthDegrees, estimate.RollDegrees));
-        double Along(EnuVector v) { var sum = 0d; for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) sum += Axis(v, i) * covariance[i * 4 + j] * Axis(v, j); return sum; }
+        return ProjectComponent(covariance, rotation.X, rotation.Y, rotation.Z, estimate.FocalScale);
+    }
+
+    private static AstrometricPoseCovarianceComponent ProjectComponent(double[] covariance, EnuVector x, EnuVector y, EnuVector z, double focalScale)
+    {
+        double Along(EnuVector v)
+        {
+            var sum = 0d;
+            for (var i = 0; i < 3; i++)
+                for (var j = 0; j < 3; j++)
+                    sum += Axis(v, i) * covariance[i * 4 + j] * Axis(v, j);
+            return sum;
+        }
+
         var degrees = 180 / Math.PI;
         // Boresight displacement |w x Z| has mean square equal to the rotation variance about the two perpendicular camera axes.
-        return new(Available, Available, Array.AsReadOnly((double[])covariance.Clone()), Math.Sqrt(Math.Max(0, Along(rotation.X) + Along(rotation.Y))) * degrees,
-            Math.Sqrt(Math.Max(0, Along(rotation.Z))) * degrees, estimate.FocalScale * Math.Sqrt(Math.Max(0, covariance[15])));
+        return new(Available, Available, Array.AsReadOnly((double[])covariance.Clone()), Math.Sqrt(Math.Max(0, Along(x) + Along(y))) * degrees,
+            Math.Sqrt(Math.Max(0, Along(z))) * degrees, focalScale * Math.Sqrt(Math.Max(0, covariance[15])));
     }
 
     private static double Axis(EnuVector v, int i) => i switch { 0 => v.East, 1 => v.North, _ => v.Up };

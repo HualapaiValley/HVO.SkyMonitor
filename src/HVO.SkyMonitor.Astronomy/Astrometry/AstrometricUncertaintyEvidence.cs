@@ -181,11 +181,21 @@ public static class AstrometricUncertaintyEvidence
             throw new ArgumentException("Covariance must be positive semidefinite.", nameof(component));
         if (estimate is { } e)
         {
-            var expected = AstrometricUncertaintyEstimator.Component(c.ToArray(), e);
-            if (!Close(component.BoresightStandardErrorDegrees!.Value, expected.BoresightStandardErrorDegrees!.Value) ||
-                !Close(component.RollStandardErrorDegrees!.Value, expected.RollStandardErrorDegrees!.Value) ||
-                !Close(component.FocalScaleStandardError!.Value, expected.FocalScaleStandardError!.Value))
-                throw new ArgumentException("Standard errors differ from the pose covariance.", nameof(component));
+            bool Matches(AstrometricPoseCovarianceComponent expected) =>
+                Close(component.BoresightStandardErrorDegrees!.Value, expected.BoresightStandardErrorDegrees!.Value) &&
+                Close(component.RollStandardErrorDegrees!.Value, expected.RollStandardErrorDegrees!.Value) &&
+                Close(component.FocalScaleStandardError!.Value, expected.FocalScaleStandardError!.Value);
+
+            var matrix = c.ToArray();
+            if (Matches(AstrometricUncertaintyEstimator.Component(matrix, e)))
+                return;
+
+            // Preserve stored v1 summaries through 89.999 degrees from the horizon and at the exact poles.
+            if (Math.Abs(e.BoresightAltitudeDegrees) is <= 89.999 or 90 &&
+                Matches(AstrometricUncertaintyEstimator.LegacyV1Component(matrix, e)))
+                return;
+
+            throw new ArgumentException("Standard errors differ from the pose covariance.", nameof(component));
         }
     }
 

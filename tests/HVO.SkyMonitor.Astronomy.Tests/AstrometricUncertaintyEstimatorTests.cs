@@ -387,8 +387,16 @@ public sealed class AstrometricUncertaintyEstimatorTests
     [TestMethod]
     [DataRow(90d, 0d)]
     [DataRow(90d, 73d)]
+    [DataRow(89.9999999d, 73d)]
+    [DataRow(89.9999994d, 0d)]
+    [DataRow(89.99999d, 73d)]
+    [DataRow(89.9999d, 73d)]
+    [DataRow(89.999d, 73d)]
     [DataRow(89.99d, -112d)]
     [DataRow(35d, 73d)]
+    [DataRow(-89.999d, 73d)]
+    [DataRow(-89.99999d, 73d)]
+    [DataRow(-90d, 73d)]
     public void RetainedErrorsMatchTheBoresightAndRejectSmallRehashedMismatches(double altitude, double roll)
     {
         var f = Accepted.Value;
@@ -425,6 +433,58 @@ public sealed class AstrometricUncertaintyEstimatorTests
             var exception = Assert.Throws<ArgumentException>(() => Validate(altered));
             Assert.AreEqual("component", exception.ParamName);
         }
+    }
+
+    [TestMethod]
+    public void RetainedErrorsDoNotLeakRollVarianceIntoBoresight()
+    {
+        const double altitude = 89.9999994d;
+        const double rollVariance = 1e-8;
+        const double pointingVariance = 1e-22;
+        var (up, east) = Math.SinCos(double.DegreesToRadians(altitude));
+        // Diagonal variances in the boresight frame, expressed in the east/north/up frame.
+        var eastUp = (rollVariance - pointingVariance) * east * up;
+        double[] covariance =
+        [
+            pointingVariance * up * up + rollVariance * east * east, 0, eastUp, 0,
+            0, pointingVariance, 0, 0,
+            eastUp, 0, pointingVariance * east * east + rollVariance * up * up, 0,
+            0, 0, 0, pointingVariance
+        ];
+        var f = Accepted.Value;
+        var value = Estimate(f, Covariances(f, Sigma));
+        var estimate = value.Estimate! with { BoresightAltitudeDegrees = altitude, BoresightAzimuthDegrees = 90, RollDegrees = 0 };
+        var boresightError = double.RadiansToDegrees(Math.Sqrt(2 * pointingVariance));
+        var rollError = double.RadiansToDegrees(Math.Sqrt(rollVariance));
+        var component = AstrometricUncertaintyEstimator.Component(covariance, estimate);
+        Assert.AreEqual(boresightError, component.BoresightStandardErrorDegrees!.Value, 1e-12 * boresightError);
+        Assert.AreEqual(rollError, component.RollStandardErrorDegrees!.Value, 1e-12 * rollError);
+
+        var retained = value with
+        {
+            Estimate = estimate,
+            ConditionalFit = component with { BoresightStandardErrorDegrees = boresightError, RollStandardErrorDegrees = rollError },
+            IdentitySha256 = string.Empty
+        };
+        AstrometricUncertaintyEvidence.Validate(retained with { IdentitySha256 = AstrometricIdentity.Hash(retained) }, f.Result.Assessment);
+    }
+
+    [TestMethod]
+    // Standard errors retained by the v1 projection on 1ace8d4b1.
+    [DataRow(89.999d, 0.000810228120129349, 0.005729585950438708)]
+    [DataRow(-89.999d, 0.000810341257222142, 0.005729569950438709)]
+    [DataRow(90d, 0.0008102846845413953, 0.005729577951308232)]
+    [DataRow(-90d, 0.0008102846845413957, 0.005729577951308232)]
+    public void RetainedV1ErrorsRemainValid(double altitude, double boresightError, double rollError)
+    {
+        var f = Accepted.Value;
+        var value = Estimate(f, Covariances(f, Sigma));
+        var estimate = value.Estimate! with { BoresightAltitudeDegrees = altitude, BoresightAzimuthDegrees = 90, RollDegrees = 73 };
+        double[] covariance = [1e-10, 0, 8e-10, 0, 0, 1e-10, 0, 0, 8e-10, 0, 1e-8, 0, 0, 0, 0, 1e-10];
+        var component = new AstrometricPoseCovarianceComponent("available", "available", covariance,
+            boresightError, rollError, estimate.FocalScale * 1e-5);
+        var retained = value with { Estimate = estimate, ConditionalFit = component, IdentitySha256 = string.Empty };
+        AstrometricUncertaintyEvidence.Validate(retained with { IdentitySha256 = AstrometricIdentity.Hash(retained) }, f.Result.Assessment);
     }
 
     [TestMethod]
