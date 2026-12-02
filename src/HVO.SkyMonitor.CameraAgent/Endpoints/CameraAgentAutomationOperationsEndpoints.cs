@@ -117,7 +117,7 @@ internal static class CameraAgentAutomationOperationsEndpoints
         catch (Exception exception)
         {
             loggerFactory.CreateLogger(typeof(CameraAgentAutomationOperationsEndpoints))
-                .LogWarning(exception, "CameraAgent local automation read failed.");
+                .LogWarning("CameraAgent local automation read failed ({FailureType}).", exception.GetType().Name);
             return Results.Problem(
                 statusCode: StatusCodes.Status503ServiceUnavailable,
                 title: "Local automation state is unavailable.");

@@ -1,0 +1,1 @@
+- Configure how many OpenNGC contours the Projected Scene query retains for expected positions and which contour level it prefers. The Deep-sky outlines presentation setting controls drawing. (#1386)

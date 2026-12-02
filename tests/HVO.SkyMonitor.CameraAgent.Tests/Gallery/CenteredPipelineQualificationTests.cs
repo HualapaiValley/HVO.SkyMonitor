@@ -201,6 +201,44 @@ public sealed class CenteredPipelineQualificationTests
     }
 
     [TestMethod]
+    public async Task ObservingDayReadsUsabilityFromTheProcessedExposureMeasurement()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("day-usable");
+        var token = CancellationToken.None;
+        try
+        {
+            var clock = new QualificationClock { UtcNow = BaseUtc };
+            using var provider = CreateProvider(root, clock);
+            var layout = CreateLayout(CameraPixelFormat.Mono16, 0, 0);
+            var active = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(provider, CreateProfile(root, "day-usable", layout))
+                .ConfigureAwait(false);
+            var schedule = await ReadScheduleAsync(provider, token).ConfigureAwait(false);
+            var receipt = await AdmitSyntheticExposureAsync(provider.GetRequiredService<RawCaptureIngress>(), clock, active,
+                schedule, BaseUtc, layout, RenderSyntheticFrame(CameraPixelFormat.Mono16, 0, 0, 0, 0, FieldStars, includeClippedPatch: false),
+                "day-usable", token).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+            var archive = provider.GetRequiredService<ICameraAgentArchive>();
+            var exposure = receipt.Manifest.Descriptor.Timing.ExposureStartedUtc;
+            var day = archive.ObservingDays.SelectVersion(ObservingDayCalendar.LegacyNoonVersion).Resolve(exposure);
+            var before = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, token).ConfigureAwait(false);
+            Assert.IsNotNull(before);
+            Assert.IsEmpty(before.QualitySamples);
+
+            await ProcessStandardLaneAsync(provider, active, token).ConfigureAwait(false);
+            var measured = await archive.GetObservingDayAsync(day.Date, day.CalendarVersion, token).ConfigureAwait(false);
+            Assert.IsNotNull(measured);
+            var sample = measured.QualitySamples.Single(value => value.Usable.HasValue);
+            Assert.AreEqual(exposure.ToUnixTimeMilliseconds(), sample.ExposureUtc.ToUnixTimeMilliseconds());
+            Assert.IsTrue(sample.Usable);
+            Assert.IsFalse(measured.QualitySamplesTruncated);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     [DataRow("mono16-full", CameraPixelFormat.Mono16, 0, 0)]
     [DataRow("bayer-rggb16-full", CameraPixelFormat.BayerRggb16, 0, 0)]
     [DataRow("bayer-rggb16-odd-origin-bggr", CameraPixelFormat.BayerRggb16, 1, 1)]

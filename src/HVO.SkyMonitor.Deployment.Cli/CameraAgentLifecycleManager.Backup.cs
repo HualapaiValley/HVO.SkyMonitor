@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -27,14 +28,38 @@ internal sealed partial class CameraAgentLifecycleManager
     /// <summary>How long the recovery after a failed or cancelled backup may take to put the instance back.</summary>
     private static readonly TimeSpan BackupRecoveryTimeout = TimeSpan.FromMinutes(4);
 
-    /// <summary>The host whose free space a backup or restore measures. Tests replace it; production leaves it.</summary>
-    internal static IHostEnvironment BackupHost { get; set; } = LinuxHostEnvironment.Instance;
+    private static readonly AsyncLocal<IHostEnvironment?> BackupHostOverride = new();
+    private static readonly AsyncLocal<Action<string>?> BackupStepCompletedOverride = new();
+    private static readonly Action<string> DefaultBackupStepCompleted = static _ => { };
+
+    /// <summary>The host whose free space a backup or restore measures. Defaults to the Linux host.</summary>
+    /// <remarks>
+    /// The <see cref="AsyncLocal{T}"/> override flows into child tasks through <see cref="ExecutionContext"/>.
+    /// Concurrent sibling flows can set independent overrides. Awaiting an async helper preserves the caller's
+    /// override even when the helper sets its own. Tests should restore the default in a <c>finally</c> block.
+    /// </remarks>
+    [AllowNull]
+    internal static IHostEnvironment BackupHost
+    {
+        get => BackupHostOverride.Value ?? LinuxHostEnvironment.Instance;
+        set => BackupHostOverride.Value = ReferenceEquals(value, LinuxHostEnvironment.Instance) ? null : value;
+    }
 
     /// <summary>
     /// Runs at each durable step of a backup or restore that no journal record marks. Crash-injection tests capture what
-    /// a power loss at that moment would leave behind; production leaves it empty.
+    /// a power loss at that moment would leave behind. The default callback does nothing.
     /// </summary>
-    internal static Action<string> BackupStepCompleted { get; set; } = static _ => { };
+    /// <remarks>
+    /// The <see cref="AsyncLocal{T}"/> override flows into child tasks through <see cref="ExecutionContext"/>.
+    /// Concurrent sibling flows can set independent overrides. Awaiting an async helper preserves the caller's
+    /// override even when the helper sets its own. Tests should restore the default in a <c>finally</c> block.
+    /// </remarks>
+    [AllowNull]
+    internal static Action<string> BackupStepCompleted
+    {
+        get => BackupStepCompletedOverride.Value ?? DefaultBackupStepCompleted;
+        set => BackupStepCompletedOverride.Value = ReferenceEquals(value, DefaultBackupStepCompleted) ? null : value;
+    }
 
     /// <summary>
     /// What a backup decides before anything changes, for the command and its plan alike: that the backup folder can hold

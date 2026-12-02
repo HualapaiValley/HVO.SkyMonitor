@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
@@ -30,6 +31,12 @@ public static class ExposureAssociationProducts
         string variant,
         MeasuredStellarAssociationRecipeOptions? options = null,
         CancellationToken cancellationToken = default)
+        => Associate(raw, retained, expected, sceneArtifact, variant, options, null, null, cancellationToken);
+
+    internal static ProcessingOutcome Associate(
+        ProcessingArtifact raw, ProcessingArtifact retained, ExposureMeasurementInputV1 expected, ProcessingArtifact sceneArtifact,
+        string variant, MeasuredStellarAssociationRecipeOptions? options, ProcessingArtifact? cloudAssessment,
+        HorizonObstructionSceneEligibility? horizon, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(raw);
         ArgumentNullException.ThrowIfNull(retained);
@@ -53,8 +60,9 @@ public static class ExposureAssociationProducts
 
         var settings = options?.Association ?? new();
         var policy = options?.LabelPolicy ?? new();
+        var masks = MeasuredAssociationMasks.Create(raw, scene, cloudAssessment, horizon);
         var association = ExposureMeasurementConsumers.AssociateValidated(retained, expected, measured, scene,
-            settings, policy, cancellationToken);
+            settings, policy, cancellationToken, masks);
         var method = measured.LocalBayerPattern is { } bayer
             ? $"{LinearBayerReconstruction.AlgorithmVersion}:{bayer.ToString().ToUpperInvariant()}:rec709-luminance"
             : MeasuredStellarAssociationRecipe.MonoReconstruction;
@@ -62,13 +70,15 @@ public static class ExposureAssociationProducts
             scene, new(ExposureMeasurementRecipe.StellarAlgorithmVersion(measurementPolicy), measured.SettingsSha256!, method,
                 StellarMeasurementStatus.Completed, null, null, measured.CandidateCount!.Value,
                 measured.Detections.Count, measured.Exclusions.Count),
-            settings, policy, association.Entries);
+            settings, policy, association.Entries, masks?.Evidence);
         var identity = ProcessingIdentity.CreateRecipeIdentity(Definition, ProcessingRecipeSupport.Normalize(
             new AssociationBinding(raw.ArtifactId, retained.ArtifactId, retained.ContentIdentitySha256!,
-                sceneArtifact.ArtifactId, association.SceneIdentitySha256, settings, policy)));
+                sceneArtifact.ArtifactId, association.SceneIdentitySha256, settings, policy, masks?.Evidence)));
+        var algorithms = masks is null ? Algorithms :
+            [.. Algorithms, new("measured-association-mask-reasons", masks.Evidence.AlgorithmVersion)];
         var payload = MeasuredStellarAssociationJson.Serialize(evidence);
         return ProcessingOutcome.Produced(ProcessingRecipeSupport.CreateProduct(FrameArtifactRole.Metadata, variant,
-            StructuredProcessingProductContracts.MeasuredStellarAssociationsMediaType, null, payload, identity, Algorithms,
+            StructuredProcessingProductContracts.MeasuredStellarAssociationsMediaType, null, payload, identity, algorithms,
             [raw, retained, sceneArtifact], raw.Integration, raw.Compatibility, ProcessingProductKind.Metadata,
             MeasuredStellarAssociationsV1.CurrentSchemaVersion, evidence.AssociationIdentitySha256));
     }
@@ -177,6 +187,7 @@ public static class ExposureAssociationProducts
               evidence.Scene.EffectiveUtc != scene.EffectiveUtc)) ||
             !ExposureMeasurementProducts.Same(evidence.Measurement.SettingsIdentitySha256, measurement.Sources.SettingsSha256) ||
             evidence.Method.Settings != binding.Settings || evidence.Method.LabelPolicy != binding.LabelPolicy ||
+            evidence.Method.Masks != binding.Masks ||
             evidence.Measurement.DetectionCount != measurement.Sources.Detections.Count ||
             evidence.Associations.Any(member => !MeasuredStellarAssociator.MatchesDetection(member, measurement.Sources.Detections)) ||
             evidence.PointSourcePlanets?.Associations.Any(member => !MeasuredStellarAssociator.MatchesDetection(member, measurement.Sources.Detections)) == true ||
@@ -186,5 +197,6 @@ public static class ExposureAssociationProducts
 
     private sealed record AssociationBinding(Guid RawArtifactId, Guid MeasurementArtifactId, string MeasurementIdentitySha256,
         Guid PredictionArtifactId, string SceneIdentitySha256, MeasuredStellarAssociationSettingsV1 Settings,
-        StellarLabelPolicySettingsV1 LabelPolicy);
+        StellarLabelPolicySettingsV1 LabelPolicy,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MeasuredAssociationMaskEvidenceV1? Masks = null);
 }

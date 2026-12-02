@@ -54,8 +54,39 @@ frame-available-to-publication acceptance remain #1395.
 - [Record-pinned complete sky pass arcs](../../astronomy/orbital-pass-arc-qualification-v1.md)
 - [Independent dense calibration/held-out checks](sampling-reference.md)
 - [Canonical camera reproduction, source context and labeled samples](virtual-camera.md)
-- [Bounded full-population component resource baseline](component-resources.md)
+- [Repository CSV/OMM component qualification and retained full-population baseline](component-resources.md)
 - [Actual query work-counter definitions](../../astronomy/orbital-work-accounting-v1.md)
+
+## Maneuver and Earth-shadow disposition
+
+The approved selection policy checks signed epoch age at both ends of the
+exposure. An element set that crosses 48 hours during a capture is stale.
+The default policy withholds it,
+and explicit stale diagnostics retain its age and freshness in the track.
+When a fresh record supersedes a stale fit, one selected record governs the
+whole interval. `OrbitalManeuverAndShadowTests` uses deliberately divergent
+pre- and post-maneuver element sets to verify these outcomes and the difference
+between propagated states. The case is synthetic. Physical orbit error remains
+unknown for both fits. Empirical maneuver accuracy remains in #527 research.
+[#527 selection policy](../../planning/orbital-data-decision-527.md#time-selection-and-uncertainty-policy)
+
+The recorded v1 disposition keeps illumination `Unknown` pending qualified
+solar and shadow inputs. The reference test checks samples before, during and
+after the retained synthetic fade. It also checks that v1 rejects an unsupported
+solar model and illumination claims without a model. Physical Earth-shadow
+transition times and optical visibility remain unqualified.
+[#529 disposition](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529#issuecomment-6298543561)
+· [Virtual-camera fade](virtual-camera.md)
+
+## Capture timing coverage
+
+Raw admission retains optional qualified evidence and applies the observation
+fallback for earlier captures. CameraAgent tests trace all four exposure and
+readout bases and all clock synchronization states through live prediction and
+retained-graph replay after restart. Replay checks exact prediction bytes and
+the retained input, status and layer checksums. Raw command/status observations
+continue to identify the source artifact.
+[Capture binding contract](../../contracts/capture-orbital-prediction-v1.md)
 
 The public producer is `OrbitalPredictionEngine`, constructed with already
 materialized `OrbitalTimeData`. `OrbitalPredictionModel.Create` binds the actual

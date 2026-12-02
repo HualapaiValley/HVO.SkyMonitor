@@ -207,12 +207,13 @@ and predicted Earth-orientation coverage and the leap-second expiry.
   and `leap-seconds.list` from IERS over HTTPS, checks the published SHA-512 and the
   leap file's `#h`, parses the pair and adopts it atomically under
   `state/raw/.time-data/`. At most one attempt starts per 24 hours, including Run
-  now and restarts. A failed run keeps the current pair and shows its reason code;
-  that is not expiry. The adopted pair is used only when it covers the planned time
-  and its planning coverage ends later than the bundled pair's; a newer release
-  wins a tie. A pair downloaded after USNO's daily update (about 17:11 UTC) cannot
-  evaluate the rest of that UTC day, so the pair it replaced stays in use until
-  00:00 UTC. See
+  now and restarts. A failed run keeps the current pair and shows its reason code.
+  Among verified pairs that cover the whole requested interval, CameraAgent
+  selects the one with the latest planning coverage end. For equal end times,
+  it prefers the bundled pair, then the adopted pair, then its retained predecessor.
+  A verified predecessor can cover the rest of the UTC day when a pair downloaded
+  after USNO's daily update (about 17:11 UTC) starts coverage at 00:00 UTC the
+  following day. See
   [Managed refresh](../astronomy/bundled-time-data-v1.md#managed-refresh) for the
   endpoints, bounds and terms.
 - **Expiry.** A pair ages. Planning is supported until the earlier of the last

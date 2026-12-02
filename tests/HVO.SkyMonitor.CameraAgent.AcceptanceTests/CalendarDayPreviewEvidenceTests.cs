@@ -26,7 +26,7 @@ public sealed class CalendarDayPreviewEvidenceTests
 
     [TestMethod]
     public void DayReachedOnlyDuringSettleWithImageIsTestSynchronization() =>
-        AssertCategories(Observation(onDayAtFailure: false, onDayAfterSettle: true, visibleAfterSettle: 2_400), Category.TestSynchronization);
+        AssertCategories(Observation(onDayAtFailure: false, onDayAfterSettle: true, readyAfterSettle: 2_400), Category.TestSynchronization);
 
     [TestMethod]
     public void ImageVisibleAtFailureIsTestSynchronization() =>
@@ -89,6 +89,53 @@ public sealed class CalendarDayPreviewEvidenceTests
                 requests: [new(10, "failed", PreviewRoute, null, null, "net::ERR_ABORTED"), new(90, "response", PreviewRoute, status, contentType, null)],
                 imageVisibleAtFailure: true),
             Category.TestSynchronization);
+
+    [TestMethod]
+    public void PreviewRequestHistoryKeepsTheLatestEventsAtCapacity()
+    {
+        var requests = new CalendarDayPreviewRequestLog();
+        var capacity = CalendarDayPreviewRequestLog.Capacity;
+        for (var index = 0; index < capacity + 3; index++)
+        {
+            requests.Record(new(index, "requested", PreviewRoute, null, null, null));
+        }
+        requests.Record(new(capacity + 3, "failed", PreviewRoute, null, null, "net::ERR_FAILED"));
+
+        var retained = requests.SnapshotRequests();
+        Assert.HasCount(capacity, retained);
+        Assert.AreEqual(4L, retained[0].AtMilliseconds);
+        Assert.AreEqual("failed", retained[^1].Outcome);
+        Assert.AreEqual("net::ERR_FAILED", retained[^1].Failure);
+    }
+
+    [TestMethod]
+    public void PendingRoutesStayCappedAndCompletionFreesASlot()
+    {
+        var requests = new CalendarDayPreviewRequestLog();
+        var capacity = CalendarDayPreviewRequestLog.Capacity;
+        var first = new object();
+        var excess = new object();
+        var initial = new CalendarDayPreviewRequest(0, "requested", PreviewRoute, null, null, null);
+        var next = initial with { Route = PreviewRoute + "?[other-query]" };
+        requests.Record(initial, first);
+        for (var index = 1; index < capacity; index++)
+        {
+            requests.Record(initial, new object());
+        }
+        requests.Record(next, excess);
+        var pending = requests.SnapshotPendingRoutes();
+        Assert.HasCount(capacity, pending);
+        Assert.IsTrue(pending.All(static route => route == PreviewRoute));
+        requests.Complete(excess);
+        CollectionAssert.AreEqual(pending, requests.SnapshotPendingRoutes());
+
+        requests.Complete(first);
+        Assert.HasCount(capacity - 1, requests.SnapshotPendingRoutes());
+        requests.Record(next, excess);
+        pending = requests.SnapshotPendingRoutes();
+        Assert.HasCount(capacity, pending);
+        Assert.Contains(next.Route, pending);
+    }
 
     [TestMethod]
     public void TileFailureMarkerIsUnavailableProductImage() =>
@@ -339,7 +386,11 @@ public sealed class CalendarDayPreviewEvidenceTests
     }
 
     [TestMethod]
-    public void ReportJsonCarriesRequiredFieldsWithoutCredentials()
+    [DataRow("preview image", 2400L, "visible", "visible after 2400 ms")]
+    [DataRow("preview image", null, "visible", "not visible within 10000 ms")]
+    [DataRow(DailySummaryCalendarScenario.PreviewLoadStep, 2400L, "loaded", "loaded after 2400 ms")]
+    [DataRow(DailySummaryCalendarScenario.PreviewLoadStep, null, "loaded", "not loaded within 10000 ms")]
+    public void ReportJsonCarriesRequiredFieldsWithoutCredentials(string failedStep, long? readyAfterSettle, string condition, string settledSummary)
     {
         const string day = "2026-10-01";
         const string dayPath = "/archive/day/2026-10-01";
@@ -350,7 +401,7 @@ public sealed class CalendarDayPreviewEvidenceTests
             "https://FOREIGN_1916.invalid/CIRCUIT_1916", ExpectedProduct, AppBaseAddress, failure: "Cookie: COOKIE_1916");
         var response = CalendarDayPreviewEvidence.SanitizePreviewRequest(40, "response", previewUrl, ExpectedProduct, AppBaseAddress,
             503, "text/plain; authorization=Bearer AUTH_1916");
-        var observation = Observation(failedMarker: true, requests: [pending, failed, response],
+        var observation = Observation(failedMarker: true, requests: [pending, failed, response], readyAfterSettle: readyAfterSettle,
             signals: ["script-error:" + CalendarDayPreviewEvidence.ErrorName("TypeError: token=SCRIPT_1916")]);
         var categories = CalendarDayPreviewClassifier.Classify(observation);
         using var cell = JsonDocument.Parse("""
@@ -364,7 +415,7 @@ public sealed class CalendarDayPreviewEvidenceTests
             new PageImageState(false, false, false, 0, 0, null, null, null, 0, 0, false), false, false, false, [], [], markup, []);
         var lastRoute = CalendarEvidenceVocabulary.RouteShape(dayPath + "?circuit=CIRCUIT_1916", ExpectedProduct, AppBaseAddress);
         var report = new CalendarDayPreviewReport(
-            "Class", "Method", "1440x900-partial", day, dayPath, PreviewRoute, "preview image", "System.TimeoutException", 30_000,
+            "Class", "Method", "1440x900-partial", day, dayPath, PreviewRoute, failedStep, "System.TimeoutException", 30_000,
             categories, observation, "true", calendarUrl, calendarCell, lastRoute, lastRoute,
             0, 30_000, 10_000, snapshot, snapshot, [new("console:resource-load-failed", 1)],
             [new(250, LogLevel.Error, "HVO.SkyMonitor.CameraAgent", 1, "System.Exception", null)],
@@ -373,11 +424,13 @@ public sealed class CalendarDayPreviewEvidenceTests
         var json = report.ToJson();
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
-        Assert.AreEqual(CalendarDayPreviewEvidence.Schema, root.GetProperty("schema").GetString());
+        Assert.AreEqual("hvo-calendar-day-preview-failure-v3", root.GetProperty("schema").GetString());
         Assert.AreEqual(day, root.GetProperty("selectedDay").GetString());
         Assert.AreEqual(PreviewRoute, root.GetProperty("previewRoute").GetString());
-        Assert.AreEqual(30_000, root.GetProperty("failure").GetProperty("timeoutMs").GetInt32());
-        Assert.IsFalse(root.GetProperty("failure").TryGetProperty("messageLines", out _));
+        var failure = root.GetProperty("failure");
+        Assert.AreEqual(failedStep, failure.GetProperty("step").GetString());
+        Assert.AreEqual(30_000, failure.GetProperty("timeoutMs").GetInt32());
+        Assert.IsFalse(failure.TryGetProperty("messageLines", out _));
         Assert.AreEqual("UnavailableProductImage", root.GetProperty("categories")[0].GetString());
         Assert.AreEqual("script-error:TypeError", root.GetProperty("pageErrorSignals")[0].GetString());
         var navigation = root.GetProperty("navigation");
@@ -394,6 +447,11 @@ public sealed class CalendarDayPreviewEvidenceTests
         Assert.AreEqual(PreviewRoute + "?[other-query]", requests[2].GetProperty("route").GetString());
         Assert.AreEqual("text/plain", requests[2].GetProperty("contentType").GetString());
         Assert.IsTrue(preview.GetProperty("tileFailureMarker").GetBoolean());
+        var timingKey = condition == "loaded" ? "imageLoadedAfterSettleMs" : "imageVisibleAfterSettleMs";
+        var unusedKey = condition == "loaded" ? "imageVisibleAfterSettleMs" : "imageLoadedAfterSettleMs";
+        Assert.IsFalse(preview.TryGetProperty(unusedKey, out _));
+        var timingRecorded = preview.TryGetProperty(timingKey, out var timing);
+        Assert.AreEqual(readyAfterSettle, timingRecorded ? timing.GetInt64() : (long?)null);
         Assert.AreEqual("<article></article>", root.GetProperty("atFailure").GetProperty("markup").GetProperty("dayTile").GetString());
         Assert.AreEqual(JsonValueKind.Null, root.GetProperty("atFailure").GetProperty("markup").GetProperty("calendarCell").ValueKind);
         Assert.AreEqual(1, root.GetProperty("consoleLabels").GetProperty("console:resource-load-failed").GetInt32());
@@ -402,6 +460,7 @@ public sealed class CalendarDayPreviewEvidenceTests
         StringAssert.Contains(summary, "categories=UnavailableProductImage,PageError", StringComparison.Ordinal);
         StringAssert.Contains(summary, "day=" + day, StringComparison.Ordinal);
         StringAssert.Contains(summary, "pendingAtFailure=" + PreviewRoute, StringComparison.Ordinal);
+        StringAssert.Contains(summary, "image@settle=" + settledSummary, StringComparison.Ordinal);
         foreach (var secret in new[] { "OWNER_1916", "PASSWORD_1916", "SESSION_1916", "FRAGMENT_1916", "FOREIGN_1916", "CIRCUIT_1916", "COOKIE_1916", "AUTH_1916", "SCRIPT_1916" })
         {
             Assert.DoesNotContain(secret, json + summary, StringComparison.Ordinal, "credential and session values must be omitted");
@@ -1165,9 +1224,9 @@ public sealed class CalendarDayPreviewEvidenceTests
         CalendarDayPreviewProbe? probe = null,
         IReadOnlyList<string>? signals = null,
         bool imageVisibleAtFailure = false,
-        long? visibleAfterSettle = null,
+        long? readyAfterSettle = null,
         bool dayLoadingAfterSettle = false,
         bool assertionMismatch = false) =>
         new(onDayAtFailure, onDayAfterSettle, failedMarker, requests ?? [], probe ?? AvailableProbe, signals ?? [],
-            imageVisibleAtFailure, visibleAfterSettle, dayLoadingAfterSettle, assertionMismatch);
+            imageVisibleAtFailure, readyAfterSettle, dayLoadingAfterSettle, assertionMismatch);
 }

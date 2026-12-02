@@ -10,7 +10,7 @@ internal static class RawIngressBaselineSchema
 {
     internal const int Version = 1;
     internal const int ApplicationId = 0x48565249; // HVRI
-    internal const string Fingerprint = "feb4ed1f705a458d3915c14d460ab9ff00e51fbe9888e499d2adfad57d74745f";
+    internal const string Fingerprint = "4f50759d6fd1ed93b5ba498a669456a903f1276d4244f78d2dfe4e5efc32d526";
     private const string SiloAdmissionTable = "silo_raw_admissions";
     private const string SiloAdmissionDefinition = """
         CREATE TABLE silo_raw_admissions (

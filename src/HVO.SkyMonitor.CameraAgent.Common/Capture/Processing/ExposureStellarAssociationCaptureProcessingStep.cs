@@ -20,14 +20,25 @@ internal sealed class ExposureStellarAssociationCaptureProcessingStep(
     public override IReadOnlySet<FrameArtifactRole> AcceptedInputRoles { get; } =
         new HashSet<FrameArtifactRole> { FrameArtifactRole.Raw, FrameArtifactRole.Metadata };
 
-    public override IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements =>
-    [
-        .. base.DependencyRequirements,
-        new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
-            new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.ExposureMeasurement },
-            new HashSet<string>(StringComparer.Ordinal) { ExposureMeasurementProducts.SchemaVersion },
-            ExposureMeasurementProducts.Variant)
-    ];
+    public override IReadOnlyList<CaptureProcessingDependencyRequirement> DependencyRequirements
+    {
+        get
+        {
+            IReadOnlyList<CaptureProcessingDependencyRequirement> dependencies =
+            [
+                .. base.DependencyRequirements,
+                new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
+                    new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.ExposureMeasurement },
+                    new HashSet<string>(StringComparer.Ordinal) { ExposureMeasurementProducts.SchemaVersion },
+                    ExposureMeasurementProducts.Variant)
+            ];
+            return Options.UseQualifiedMaskEvidence
+                ? [.. dependencies, new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
+                    new HashSet<string>(StringComparer.Ordinal) { BuiltInProcessingRecipes.CloudAssessment },
+                    new HashSet<string>(StringComparer.Ordinal) { CloudAssessmentV1.CurrentSchemaVersion }, Required: false)]
+                : dependencies;
+        }
+    }
 
     public override async ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
     {
@@ -55,9 +66,23 @@ internal sealed class ExposureStellarAssociationCaptureProcessingStep(
             context.AddProcessingOutcome(ProcessingOutcome.TerminalFailure("association.independent-prediction-producer-mismatch"));
             return;
         }
+        var cloud = Options.UseQualifiedMaskEvidence
+            ? dependencies.SingleOrDefault(item =>
+                item is { SchemaVersion: CloudAssessmentV1.CurrentSchemaVersion, Recipe.Descriptor.Name: BuiltInProcessingRecipes.CloudAssessment })
+            : null;
+        var cloudArtifact = cloud is null ? null : CameraAgentRecipeExecutionAdapter.CreateArtifact(context, cloud);
+        HorizonObstructionSceneEligibility? horizon = null;
+        var rig = context.Config.Rig;
+        if (Options.UseQualifiedMaskEvidence && rig.HorizonObstruction is { } profile && descriptor.Location is { } location &&
+            ProjectedSceneJson.Parse(predicted.Payload).Scene is { } prediction)
+        {
+            horizon = new(new HorizonObstructionEvaluator(profile, rig, prediction.Observer, location), rig, prediction);
+        }
         var outcome = ExposureAssociationProducts.Associate(raw, retained, measurement.Input, predicted, OutputVariant,
-            new(Options.Association, Options.LabelPolicy), cancellationToken);
-        context.RecordConsumedArtifacts([context.Artifacts.Raw], [product, scene]);
+            new(Options.Association, Options.LabelPolicy), cloudArtifact, horizon, cancellationToken);
+        context.RecordConsumedArtifacts([context.Artifacts.Raw], cloud is null ? [product, scene] : [product, scene, cloud]);
+        if (horizon is { IsQualified: true })
+            context.RecordCanonicalInput("horizon-eligibility", HorizonObstructionProducts.SchemaVersion, horizon.IdentitySha256);
         context.RecordExecutionRoute(ProcessingNodeExecutionRoute.InProcess);
         context.RecordExecutionOutcome(outcome);
         context.AddProcessingOutcome(outcome);

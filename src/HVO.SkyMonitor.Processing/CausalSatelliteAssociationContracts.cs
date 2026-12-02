@@ -81,7 +81,8 @@ public static class CausalSatelliteAssociationJson
             value.Capture is { } capture && capture.CaptureId != Guid.Empty && capture.RawArtifactId != Guid.Empty &&
             Sha(capture.DescriptorSha256) && Sha(capture.RawSha256) && OptionalSha(capture.ReadoutSha256) && Sha(capture.MeasuredLayoutSha256) &&
             capture.Width > 0 && capture.Height > 0 && Sha(value.ExtractionIdentitySha256) &&
-            value.AlgorithmVersion == CausalSatelliteAssociation.AlgorithmVersion && value.ThresholdVersion == CausalSatelliteAssociation.ThresholdVersion &&
+            value.AlgorithmVersion == CausalSatelliteAssociation.AlgorithmVersion &&
+            (value.ThresholdVersion is CausalSatelliteAssociation.ThresholdVersion or CausalSatelliteAssociation.PreviousThresholdVersion) &&
             value.Prediction is { } pin && OptionalSha(pin.EvidenceSha256) && OptionalSha(pin.PredictionSha256) && OptionalSha(pin.SnapshotId) &&
             (value.Astrometry is null || Sha(value.Astrometry.SolutionSha256) && Sha(value.Astrometry.AssessmentSha256) &&
                 Sha(value.Astrometry.CalibrationSha256) && OptionalSha(value.Astrometry.UncertaintySha256)) &&

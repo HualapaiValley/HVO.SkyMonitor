@@ -20,8 +20,20 @@ against the 1,080 s workload budget and 22-minute hard job timeout. Refs #1747.
 
 Workflow rollback restores only Build and Unit's prior selector,
 `[self-hosted, linux, x64, hvo-skymonitor]`. Atlas holds `ROLLBACK.md` for the
-runner-side rollback. The dated inventory and measurements below describe the
-earlier pool.
+runner-side rollback. The numbered sections below describe the earlier pool.
+
+### Hosted workload observation (2026-12-01 UTC)
+
+Both successful merge groups ran all four `CameraAgent.Tests` shards on the
+`hvo-skymonitor-build` pool with .NET runtime `10.0.15` and merged 17 coverage
+reports. Actions step timestamps measure workload from `Record workload start`
+through the end of coverage, including checkout and SDK setup. Headroom is the
+1,080 s deadline minus that elapsed time.
+
+| Merge group | Workload interval (UTC) | Workload | Unit (step 8) | Coverage (step 9) | Headroom | Build and Unit job |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| #2272 (`29713d1d0`) | 16:07:03–16:19:43 | 760 s | 616 s | 36 s | 320 s | [142784501627](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/46686245986/job/142784501627) |
+| #2273 (`6c5a723c7`) | 16:51:31–17:06:18 | 887 s | 691 s | 54 s | 193 s | [142816832516](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/46695127852/job/142816832516) |
 
 ## 1. Inventory (2026-10-15)
 

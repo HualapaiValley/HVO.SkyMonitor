@@ -28,6 +28,20 @@ namespace HVO.SkyMonitor.Common.Observability;
 /// </summary>
 public static class SkyMonitorObservabilityExtensions
 {
+    private static readonly string[] ApplicationMeters =
+    [
+        "HVO.SkyMonitor.Authentication",
+        "HVO.SkyMonitor.CameraAgent.Capture",
+        "HVO.SkyMonitor.CameraAgent.CaptureControl",
+        "HVO.SkyMonitor.CameraAgent.RawIngress",
+        "HVO.SkyMonitor.CameraAgent.CaptureLanes",
+        "HVO.SkyMonitor.CameraAgent.DeploymentLocation",
+        "HVO.SkyMonitor.CameraAgent.ProcessingGraph",
+        "HVO.SkyMonitor.CameraAgent.ReplayRunner",
+        "HVO.SkyMonitor.CameraAgent.Transients",
+        "HVO.SkyMonitor.CameraAgent.CausalSatellite",
+        "HVO.SkyMonitor.CameraAgent.Calibration"
+    ];
     private const string HealthEndpointPath = "/health";
     private const string AlivenessEndpointPath = "/alive";
     private static readonly HashSet<string> CatalogHealthDataKeys = new(StringComparer.Ordinal)
@@ -135,16 +149,7 @@ public static class SkyMonitorObservabilityExtensions
             options.EnableMetricsExport = false;
             options.EnableLogExport = false;
             options.EnableStandardMeters = true;
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.Authentication");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.Capture");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.CaptureControl");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.RawIngress");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.CaptureLanes");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.DeploymentLocation");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.ProcessingGraph");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.ReplayRunner");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.Transients");
-            options.AdditionalMeterNames.Add("HVO.SkyMonitor.CameraAgent.Calibration");
+            foreach (var meter in ApplicationMeters) options.AdditionalMeterNames.Add(meter);
             options.AdditionalActivitySources.Add("HVO.SkyMonitor.CameraAgent.RawIngress");
             options.AdditionalActivitySources.Add("HVO.SkyMonitor.CameraAgent.CaptureControl");
             options.AdditionalActivitySources.Add("HVO.SkyMonitor.CameraAgent.CaptureLanes");
@@ -155,27 +160,36 @@ public static class SkyMonitorObservabilityExtensions
             options.AdditionalActivitySources.Add(builder.Environment.ApplicationName);
         });
 
+        var telemetry = builder.Services.AddOpenTelemetry()
+            .WithMetrics(metrics => metrics.AddMeter(ApplicationMeters).AddBoundedMetricViews())
+            .WithTracing(tracing => tracing.SetSampler(CreateProductionSampler()));
         if (HasOtlpEndpointConfigured(builder.Configuration))
         {
-            builder.Services.AddOpenTelemetry()
-                .WithTracing(tracing => tracing.AddOtlpExporter())
+            telemetry
+                .WithTracing(tracing => tracing.AddOtlpExporter(exporter =>
+                {
+                    exporter.ExportProcessorType = ExportProcessorType.Batch;
+                    exporter.TimeoutMilliseconds = BoundedExportTimeout(exporter.TimeoutMilliseconds);
+                    var batch = exporter.BatchExportProcessorOptions;
+                    batch.ExporterTimeoutMilliseconds = BoundedExportTimeout(batch.ExporterTimeoutMilliseconds);
+                    batch.MaxQueueSize = Math.Min(batch.MaxQueueSize, 2048);
+                    batch.MaxExportBatchSize = Math.Min(batch.MaxExportBatchSize, Math.Min(batch.MaxQueueSize, 512));
+                }))
                 .WithMetrics(metrics => metrics
-                    .AddMeter("HVO.SkyMonitor.Authentication")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.Capture")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.CaptureControl")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.RawIngress")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.CaptureLanes")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.DeploymentLocation")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.ProcessingGraph")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.ReplayRunner")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.Transients")
-                    .AddMeter("HVO.CameraAgent.CausalSatellite")
-                    .AddMeter("HVO.SkyMonitor.CameraAgent.Calibration")
-                    .AddOtlpExporter());
+                    .AddOtlpExporter((exporter, reader) =>
+                    {
+                        exporter.TimeoutMilliseconds = BoundedExportTimeout(exporter.TimeoutMilliseconds);
+                        var periodic = reader.PeriodicExportingMetricReaderOptions;
+                        periodic.ExportIntervalMilliseconds = Math.Clamp(periodic.ExportIntervalMilliseconds ?? 30_000, 15_000, 30_000);
+                        periodic.ExportTimeoutMilliseconds = BoundedExportTimeout(periodic.ExportTimeoutMilliseconds);
+                    }));
         }
 
         return builder;
     }
+
+    private static int BoundedExportTimeout(int? configured) =>
+        configured is > 0 and <= 5000 ? configured.Value : 5000;
 
     /// <summary>
     /// Adds the default SkyMonitor liveness health check and returns the builder for further customization.
@@ -264,6 +278,24 @@ public static class SkyMonitorObservabilityExtensions
     private static bool HasOtlpEndpointConfigured(IConfiguration configuration)
     {
         return !string.IsNullOrWhiteSpace(configuration["OTEL_EXPORTER_OTLP_ENDPOINT"]);
+    }
+
+    /// <summary>Applies the shared scrape and export policy once, including when host and profile registrations compose.</summary>
+    public static MeterProviderBuilder AddBoundedMetricViews(this MeterProviderBuilder metrics) =>
+        metrics.ConfigureServices(services =>
+        {
+            if (services.Any(service => service.ServiceType == typeof(SkyMonitorMetricViews))) return;
+            services.AddSingleton<SkyMonitorMetricViews>();
+            services.ConfigureOpenTelemetryMeterProvider((provider, builder) =>
+                provider.GetRequiredService<SkyMonitorMetricViews>().Configure(builder));
+        });
+
+    /// <summary>Samples one percent of new roots and inherits trusted in-process decisions.</summary>
+    public static Sampler CreateProductionSampler()
+    {
+        var off = new AlwaysOffSampler();
+        return new ParentBasedSampler(new TraceIdRatioBasedSampler(0.01),
+            remoteParentSampled: off, remoteParentNotSampled: off);
     }
 
     internal static string? ResolveServiceVersion(string? configuredServiceVersion, string? buildServiceVersion)

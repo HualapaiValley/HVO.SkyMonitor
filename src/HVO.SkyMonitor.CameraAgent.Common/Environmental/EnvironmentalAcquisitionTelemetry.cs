@@ -96,7 +96,12 @@ public sealed class EnvironmentalAcquisitionTelemetry : IDisposable
         LocalEnvironmentalObservationSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        var tags = new TagList { { "schema", schema }, { "outcome", outcome } };
+        var tags = new TagList
+        {
+            { "schema", EnvironmentalObservationSchemaVersions.IsSupported(schema) ? schema : "other" },
+            { "outcome", outcome is nameof(LocalEnvironmentalObservationCommitDisposition.Committed) or
+                nameof(LocalEnvironmentalObservationCommitDisposition.Duplicate) ? outcome : "other" }
+        };
         _commits.Add(1, tags);
         _commitDuration.Record(duration.TotalMilliseconds, tags);
         _payloadSize.Record(payloadBytes, tags);

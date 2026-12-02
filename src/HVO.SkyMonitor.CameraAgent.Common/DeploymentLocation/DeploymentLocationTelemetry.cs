@@ -27,8 +27,8 @@ public sealed class DeploymentLocationTelemetry : IDisposable
     {
         var tags = new TagList
         {
-            { "operation", operation },
-            { "outcome", outcome }
+            { "operation", operation is "initialize" or "load" or "change" or "manual" ? operation : "other" },
+            { "outcome", outcome is "applied" or "existing" or "replayed" or "unchanged" or "conflict" or "invalid" or "failed" ? outcome : "other" }
         };
         _operations.Add(1, tags);
         _duration.Record(duration.TotalMilliseconds, tags);

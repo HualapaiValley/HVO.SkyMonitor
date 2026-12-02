@@ -26,7 +26,7 @@ expiry when all rules authorize it.
 For a due, unheld version with any reference that has only the local copy,
 the planner selects `Expire` when all applicable rules authorize last-copy
 expiry. Role rules express this through `allowLastCopyExpiry`. If authorization
-is missing, the planner retains the version with reason
+is missing, the planner retains the version and reports the dry-run decision
 `last-copy-policy-or-survivor-required`.
 
 For new removal attempts, the sweep visits confirmed abandoned versions first,

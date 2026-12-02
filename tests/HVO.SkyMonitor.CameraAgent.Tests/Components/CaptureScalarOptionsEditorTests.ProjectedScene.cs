@@ -40,7 +40,7 @@ public sealed partial class CaptureScalarOptionsEditorTests
         var cut = context.Render<ProcessingGraphEditorPage>();
         var panel = cut.Find("#projected-scene[aria-label='Projected scene query']");
         const string measuredKey = "assessMeasuredDeepSky";
-        Assert.HasCount(14, panel.QuerySelectorAll("input"));
+        Assert.HasCount(16, panel.QuerySelectorAll("input"));
         foreach (var field in new[] { "maximumMagnitude", "maximumResults", "includeConstellationEndpointStars", measuredKey })
         {
             var id = "node-options-0-" + field;

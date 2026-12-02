@@ -23,13 +23,25 @@ internal static partial class CameraAgentStateSnapshot
 {
     public const int SchemaVersion = 2;
     private const string ManifestFileName = "manifest.json";
+    private static readonly AsyncLocal<Action<string>?> StepCompletedOverride = new();
+    private static readonly Action<string> DefaultStepCompleted = static _ => { };
 
     /// <summary>
     /// Runs at each durable step inside a snapshot or restore, named <c>snapshot:&lt;store&gt;</c>,
     /// <c>restore-sidecars-removed:&lt;store&gt;</c> or <c>restore:&lt;store&gt;</c>. Crash-injection tests capture what a power
-    /// loss at that moment would leave behind; production leaves it empty.
+    /// loss at that moment would leave behind. The default callback does nothing.
     /// </summary>
-    internal static Action<string> StepCompleted { get; set; } = static _ => { };
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// Capture the previous value and restore it in a <c>finally</c> block.
+    /// Assigning <see langword="null"/> or the default restores the default.
+    /// </remarks>
+    [AllowNull]
+    internal static Action<string> StepCompleted
+    {
+        get => StepCompletedOverride.Value ?? DefaultStepCompleted;
+        set => StepCompletedOverride.Value = ReferenceEquals(value, DefaultStepCompleted) ? null : value;
+    }
 
     public static string SnapshotRoot(InstallationPaths paths, Guid operationId, Guid snapshotId)
         => Path.Combine(paths.OperationsRoot, "lifecycle", operationId.ToString("D"), "state-snapshots", snapshotId.ToString("D"));

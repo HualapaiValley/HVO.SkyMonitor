@@ -1,0 +1,1 @@
+- CameraAgent now reports the count, size, and age of pending captures while the Silo archive is unreachable. Archive downloads return HTTP 503 when the connection times out. (#1974)

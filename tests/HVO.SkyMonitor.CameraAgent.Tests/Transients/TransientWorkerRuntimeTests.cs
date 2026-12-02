@@ -546,12 +546,14 @@ public sealed partial class TransientWorkerRuntimeTests
     }
 
     [TestMethod]
-    public async Task Edge_CandidateLimitCompletesFrameWithoutQuarantiningRequiredLane()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Edge_CandidateLimitCompletesFrameWithoutQuarantineAndReportsOnlyWaitingCaptures(bool required)
     {
         var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-candidate-limit", Guid.NewGuid().ToString("N"));
         try
         {
-            using var provider = CreateProvider(root);
+            using var provider = CreateProvider(root, required: required);
             var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
             var cameraConfiguration = CreateConfiguration(width: 192, height: 192);
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(cameraConfiguration);
@@ -559,6 +561,7 @@ public sealed partial class TransientWorkerRuntimeTests
             var stagedBacklog = (await provider.GetRequiredService<ICaptureLaneStore>()
                 .ReadBacklogsAsync(CancellationToken.None).ConfigureAwait(false))
                 .Single(static lane => lane.Lane == "transient");
+            Assert.AreEqual(required, stagedBacklog.Required);
             CollectionAssert.AreEqual(
                 new long[] { 5, 6, 7 },
                 stagedBacklog.PendingCaptures!.Select(static capture => capture.CaptureSequence).ToArray());
@@ -572,8 +575,9 @@ public sealed partial class TransientWorkerRuntimeTests
                 .Single(static lane => lane.Lane == "transient");
             var pendingCaptures = transientBacklog.PendingCaptures
                 ?? throw new AssertFailedException("Transient pending capture identities are required.");
+            long[] waiting = required ? [6, 7] : [];
             CollectionAssert.AreEqual(
-                new long[] { 6, 7 },
+                waiting,
                 pendingCaptures.Select(static capture => capture.CaptureSequence).ToArray());
             Assert.IsTrue(pendingCaptures.All(static capture =>
                 capture.AgentId == "transient-runtime-agent"));
@@ -581,9 +585,9 @@ public sealed partial class TransientWorkerRuntimeTests
             var operations = await provider.GetRequiredService<CameraAgentOperationsSummaryProvider>()
                 .GetAsync(CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(0L, operations.RawIngress.Value.PendingCount);
-            Assert.AreEqual(2L, operations.CaptureLanes.Value.PendingCount);
+            Assert.AreEqual(waiting.LongLength, operations.CaptureLanes.Value.PendingCount);
             CollectionAssert.AreEqual(
-                new long[] { 6, 7 },
+                waiting,
                 operations.CaptureLanes.Value.Lanes.Single(static lane => lane.Name == "transient")
                     .PendingCaptures.Select(static capture => capture.CaptureSequence).ToArray());
 
@@ -2375,12 +2379,13 @@ public sealed partial class TransientWorkerRuntimeTests
         ITransientCandidateFaultInjector? candidateFaultInjector = null,
         TimeProvider? timeProvider = null,
         TransientOperatingMode mode = TransientOperatingMode.Edge,
-        bool exposureIntegratedStarMask = false, bool causalSatellites = false)
+        bool exposureIntegratedStarMask = false, bool causalSatellites = false, bool required = false)
     {
         var values = new Dictionary<string, string?>
         {
             ["CameraAgent:RawIngressRoot"] = root,
             ["CameraAgent:TransientDetection:Mode"] = mode.ToString(),
+            ["CameraAgent:TransientDetection:Required"] = required.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:ExposureIntegratedStarMask"] = exposureIntegratedStarMask.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:CausalSatelliteAssociationEnabled"] = causalSatellites.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TransientDetection:WorkerPollIntervalMilliseconds"] = "100"

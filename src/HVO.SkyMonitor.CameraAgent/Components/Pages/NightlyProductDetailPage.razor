@@ -17,7 +17,7 @@
     else if (_presentation is null)
     {
         <PageStateNotice Kind="@(_notFound ? PageStateNotice.PageStateKind.Info : PageStateNotice.PageStateKind.Error)" Title="Nightly product unavailable" Message="@(_errorMessage ?? "The requested nightly product was not found.")">
-            <a class="btn btn-outline-light" href="@DayUrl">Return to the calendar</a>
+            <a class="btn btn-outline-light" href="@DayUrl">@(ArchiveCalendarPage.SelectedDayReturn(DayReturn) is null ? "Return to the calendar" : "Back to observing day")</a>
             @if (!_notFound) { <button type="button" class="btn btn-outline-light" @onclick="LoadAsync">Try again</button> }
         </PageStateNotice>
     }

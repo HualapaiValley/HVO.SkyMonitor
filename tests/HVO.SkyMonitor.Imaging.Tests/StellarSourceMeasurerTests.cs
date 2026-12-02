@@ -9,6 +9,7 @@ namespace HVO.SkyMonitor.Imaging.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "StellarMeasurement")]
 public sealed class StellarSourceMeasurerTests
 {
     public TestContext TestContext { get; set; } = null!;
@@ -652,7 +653,6 @@ public sealed class StellarSourceMeasurerTests
     }
 
     [TestMethod]
-    [TestProperty("Area", "StellarMeasurement")]
     [DataRow("empty", 0, 4096, "f72f623ee098f4ceabcd83674838c61400957a61059a892de9384114d70056cd")]
     [DataRow("empty", 2, 4096, "788c5c4f49b66887bcd50b9dc1fcf1c4913f53aa4175a008aca79985cd336a01")]
     [DataRow("clear", 0, 4096, "f72f623ee098f4ceabcd83674838c61400957a61059a892de9384114d70056cd")]
@@ -709,7 +709,6 @@ public sealed class StellarSourceMeasurerTests
     }
 
     [TestMethod]
-    [TestProperty("Area", "StellarMeasurement")]
     [DataRow("current", "30351e54576ca696a75555865944e8585751089c9c9f0ae4281111d0d5fb9044")]
     [DataRow("reserved", "eeb3bc35fb6fbd16586d7cef7023bf56015b187cf8e1ef4d90068e263694f187")]
     [DataRow("legacy", "8ccc9f3bcda6d095a6011b681a63ab2da638af34c6fa84422dda83d5c38c94be")]
@@ -751,7 +750,6 @@ public sealed class StellarSourceMeasurerTests
     }
 
     [TestMethod]
-    [TestProperty("Area", "StellarMeasurement")]
     [DataRow(true, 16, StellarNoiseEstimator.AdjacentDifferences, "9b0100bd91a141b4e22d13067f933f0d5bf55fb75e90c9ee71f8f60560a24cdc")]
     [DataRow(false, 16, StellarNoiseEstimator.AdjacentDifferences, "44cbd1935b3df0a8ec4d183e287574553de42f661ff3333c4559c6f2f1ba06ef")]
     [DataRow(false, 16, StellarNoiseEstimator.ClippedSpread, "441e9c7900b28e879488f203c8819807f7e22b3fbbcd5ee5f988d850c61b99d7")]
@@ -781,7 +779,6 @@ public sealed class StellarSourceMeasurerTests
     }
 
     [TestMethod]
-    [TestProperty("Area", "StellarMeasurement")]
     [DataRow(false)]
     [DataRow(true)]
     public void CanceledMeasurement_ReportsCallerTokenAndAllowsRetry(bool legacy)

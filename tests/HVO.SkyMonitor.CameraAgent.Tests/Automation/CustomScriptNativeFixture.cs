@@ -19,6 +19,9 @@ internal static class CustomScriptNativeFixture
             };
             info.Environment.Clear();
             info.Environment["PATH"] = "/usr/bin:/bin";
+            // AArch64 RELRO pads this tiny test DSO to a 64 KiB boundary. Keep the native segment
+            // alignment, but omit that padding so the encoded constructor fits a registered script.
+            if (preload) info.ArgumentList.Add("-Wl,-z,norelro");
             foreach (var argument in new[] { "-nostdlib", "-Os", "-fno-stack-protector", "-Wl,--build-id=none,-z,noseparate-code",
                 preload ? "-shared" : "-static", "-fPIC", preload ? "-DPRELOAD" : "-DPROBE",
                 Path.Combine(AppContext.BaseDirectory, "Fixtures", "scripts", "sandbox-native-probe.c"), "-o", output })

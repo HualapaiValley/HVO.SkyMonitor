@@ -140,7 +140,8 @@ internal sealed class MeasuredStellarAssociationRecipe : IProcessingRecipe
     internal static MeasuredStellarAssociationsV1 CreateEvidence(
         ProcessingArtifact source, FrameLayoutDescriptor layout, Guid captureId, string descriptorIdentity,
         ProjectedSceneV1 scene, MeasuredStellarMeasurementV1 measurement, MeasuredStellarAssociationSettingsV1 settings,
-        StellarLabelPolicySettingsV1 policy, MeasuredStellarAssociationEntries entries)
+        StellarLabelPolicySettingsV1 policy, MeasuredStellarAssociationEntries entries,
+        MeasuredAssociationMaskEvidenceV1? masks = null)
         => new(
             MeasuredStellarAssociationsV1.CurrentSchemaVersion,
             new MeasuredStellarAssociationSourceV1(captureId, source.ArtifactId, descriptorIdentity.ToUpperInvariant(),
@@ -153,7 +154,7 @@ internal sealed class MeasuredStellarAssociationRecipe : IProcessingRecipe
                 scene.EffectiveUtc),
             measurement,
             new MeasuredStellarAssociationMethodV1(MeasuredStellarAssociator.AlgorithmVersion, settings,
-                StellarLabelPolicy.Version, policy),
+                StellarLabelPolicy.Version, policy, masks),
             entries.Associations,
             entries.UnmatchedPredictions,
             entries.UnassociatedDetections,

@@ -247,14 +247,16 @@ public sealed class OperatorNotificationMonitorServiceTests
     }
 
     [TestMethod]
-    public async Task DiskPressure_EmitsSanitizedStorageAliasAndNeverLeaksFilesystemPathAsync()
+    [DataRow(40, OperatorNotificationSeverity.Critical)]
+    [DataRow(50, OperatorNotificationSeverity.Warning)]
+    public async Task DiskPressure_EmitsSeverityAndSanitizedStorageAliasAsync(int availableBytes, OperatorNotificationSeverity expectedSeverity)
     {
         var clock = new MonitorClock(new DateTimeOffset(2026, 11, 26, 10, 0, 0, TimeSpan.Zero));
         var publisher = new RecordingPublisher();
         var storage = new StoragePressureState();
         var rawRoot = Path.Combine(Path.GetTempPath(), "hvo-secret-raw-path-" + Guid.NewGuid().ToString("N"));
         var extraRoot = Path.Combine(Path.GetTempPath(), "hvo-secret-extra-path-" + Guid.NewGuid().ToString("N"));
-        storage.Set(new StoragePressureSnapshot(rawRoot, new StorageCapacity(1000, 40), IsUnderPressure: true, EffectiveRetentionDays: 1, clock.GetUtcNow()));
+        storage.Set(new StoragePressureSnapshot(rawRoot, new StorageCapacity(1000, availableBytes), IsUnderPressure: true, EffectiveRetentionDays: 1, clock.GetUtcNow()));
         storage.Set(new StoragePressureSnapshot(extraRoot, new StorageCapacity(0, 0), IsUnderPressure: false, EffectiveRetentionDays: 7, clock.GetUtcNow(), ProbeFailure: "IOException"));
 
         var options = EnabledOptions(captureStallMinutes: 60, heartbeatTime: "23:59");
@@ -269,8 +271,8 @@ public sealed class OperatorNotificationMonitorServiceTests
 
         var diskEvents = publisher.Events.Where(static e => e.Kind == OperatorNotificationEventKind.DiskPressure).ToArray();
         Assert.HasCount(2, diskEvents);
-        Assert.IsTrue(diskEvents.Any(static e => e.DedupeKey == "disk_pressure:raw-ingress"));
-        Assert.IsTrue(diskEvents.Any(static e => e.DedupeKey == "disk_pressure:storage-volume"));
+        Assert.AreEqual(expectedSeverity, diskEvents.Single(static e => e.DedupeKey == "disk_pressure:raw-ingress").Severity);
+        Assert.AreEqual(OperatorNotificationSeverity.Critical, diskEvents.Single(static e => e.DedupeKey == "disk_pressure:storage-volume").Severity);
         foreach (var ev in diskEvents)
         {
             Assert.DoesNotContain(rawRoot, ev.Summary, StringComparison.OrdinalIgnoreCase);

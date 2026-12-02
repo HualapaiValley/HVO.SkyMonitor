@@ -261,7 +261,7 @@ public sealed class ObservingDayDailySummaryViewerTests
         {
             Assert.DoesNotContain(wrong, viewer.Text, StringComparison.Ordinal);
         }
-        Assert.AreEqual(NightlyProductLinks.Detail(summary.ProductId),
+        Assert.AreEqual(ArchiveCalendarPage.WithDayReturn(NightlyProductLinks.Detail(summary.ProductId), NightlyProductFixture.Calendar.Resolve(NightlyDayFixture.Date)),
             cut.Find("[data-viewer-kind='daily summary'] .product-viewer__actions a").GetAttribute("href"));
 
         cut.Find(".large-viewer__close").Click();
