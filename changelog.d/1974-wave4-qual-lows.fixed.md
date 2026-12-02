@@ -1,0 +1,1 @@
+- CameraAgent Silo qualification checks every restore and archive catch-up window, rejects malformed evidence, and lists the proofs still needed in blocked Wave 4 exports. (#1974)
