@@ -205,6 +205,46 @@ class AdoptionReportTests(unittest.TestCase):
                 self.assertIn("**Uses canonical schema** No", markdown)
                 self.assertIn(hashlib.sha256(schema.read_bytes()).hexdigest(), markdown)
 
+    def test_permissive_schema_blocks_deep_release_and_track_values(self):
+        schema = self.permissive_schema()
+        nested = None
+        for _ in range(2 * sys.getrecursionlimit() // 3):
+            nested = {"value": nested}
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+        bundle["release"]["tag"] = nested
+        bundle["release"]["sourceCommit"] = nested
+        bundle["tracks"]["powerLoss"]["results"]["faultWindows"]["admission"]["verdict"] = nested
+        self.save_manifest(bundle)
+
+        out, err = self.run_cli(self.manifest, "--schema", schema, "--format", "both", "--fail-on-blocked", status=2)
+        self.assertEqual(err, "")
+        markdown, document = out.split("\n{\n", 1)
+        report = json.loads("{\n" + document)
+        self.assertIn("**Adoption decision** blocked", markdown)
+        self.assertTrue(report["verification"]["valid"])
+        self.assertEqual(report["adoptionDecision"], "blocked")
+        self.assertIsNone(report["releaseTag"])
+        self.assertIsNone(report["sourceCommit"])
+        statuses = {gate["gate"]: gate["status"] for gate in report["decisionGates"]}
+        self.assertEqual(statuses["decision2"], "blocked")
+        self.assertEqual(statuses["powerLoss"], "blocked")
+        self.assertEqual(statuses["populated"], "pass")
+        self.assertEqual(statuses["canary"], "pass")
+
+    def test_permissive_schema_rejects_nontext_execution_mode(self):
+        schema = self.permissive_schema()
+        bundle = evidence(dict.fromkeys(TRACKS, "pass"), execution_mode={"mode": "live"})
+        self.save_manifest(bundle)
+
+        out, err = self.run_cli(self.manifest, "--schema", schema, "--format", "both", status=1)
+        self.assertEqual(err, "")
+        markdown, document = out.split("\n{\n", 1)
+        report = json.loads("{\n" + document)
+        self.assertIn("**Adoption decision** blocked", markdown)
+        self.assertFalse(report["verification"]["valid"])
+        self.assertIn("executionMode", report["verification"]["errors"][0])
+        self.assertIsNone(report["executionMode"])
+
     def test_failing_extra_track_blocks_a_verified_run(self):
         schema = self.permissive_schema()
         bundle = evidence(dict.fromkeys(TRACKS, "pass"), verdict="fail")
@@ -257,6 +297,25 @@ class AdoptionReportTests(unittest.TestCase):
                         self.assertEqual(report["adoptionDecision"], "blocked")
                         gate = next(gate for gate in report["decisionGates"] if gate["gate"] == track)
                         self.assertEqual(gate["status"], "blocked")
+
+    def test_passing_canary_requires_canonical_results(self):
+        schema = self.permissive_schema()
+        for group in ("rehearsal", "site"):
+            with self.subTest(group=group):
+                bundle = evidence(dict.fromkeys(TRACKS, "pass"))
+                bundle["tracks"]["canary"]["results"][group]["peakWriters"] = 2
+                self.save_manifest(bundle)
+
+                out, err = self.run_cli(self.manifest, "--schema", schema, "--format", "both",
+                                        "--fail-on-blocked", status=2)
+                self.assertEqual(err, "")
+                markdown, document = out.split("\n{\n", 1)
+                report = json.loads("{\n" + document)
+                self.assertTrue(report["verification"]["valid"])
+                gate = next(gate for gate in report["decisionGates"] if gate["gate"] == "canary")
+                self.assertEqual(gate["status"], "blocked")
+                self.assertIn(gate["detail"], report["blockingReasons"])
+                self.assertIn(f"| Track 3 #1975 — canary | blocked | {gate['detail']} |", markdown)
 
     def test_track_passes_cannot_replace_decision_approval_records(self):
         alternate = deepcopy(SCHEMA)
@@ -345,15 +404,28 @@ class AdoptionReportTests(unittest.TestCase):
                 self.assertEqual(report["adoptionDecision"], "blocked")
 
     def test_blocking_case_blocks_and_markdown_escapes_case_text(self):
-        held = {**self.case("#11", "held"), "title": "Review | <tag> [link]"}
-        cases = [held, self.case("#12", "deferred-post-cutover"), self.case("#10", "blocking")]
+        cases = [
+            {"id": "#11", "title": "Review | <tag> [link]", "classification": "held",
+             "owner": "Hana", "rationale": "Wait for follow-up."},
+            {"id": "#12", "title": "Catalog cleanup", "classification": "deferred-post-cutover",
+             "owner": "Luis", "rationale": "Schedule after cutover."},
+            {"id": "#10", "title": "Recovery rehearsal", "classification": "blocking",
+             "owner": "Priya", "rationale": "Verify recovery before cutover."},
+        ]
         self.save_json(self.cases, cases)
         markdown, _ = self.run_cli(self.manifest, "--open-cases", self.cases, "--fail-on-blocked", status=2)
         report = self.report(open_cases=self.cases)
         self.assertEqual(report["adoptionDecision"], "blocked")
         self.assertEqual([row["id"] for row in report["openCases"]], ["#10", "#12", "#11"])
         self.assertEqual(report["blockingReasons"], ["Open case #10 is blocking."])
-        self.assertIn("Review &#124; &lt;tag&gt; &#91;link&#93;", markdown)
+        table = markdown.split("## Open pipeline cases\n\n", 1)[1]
+        self.assertEqual(table.splitlines(), [
+            "| ID | Title | Classification | Owner | Rationale |",
+            "| --- | --- | --- | --- | --- |",
+            "| #10 | Recovery rehearsal | blocking | Priya | Verify recovery before cutover. |",
+            "| #12 | Catalog cleanup | deferred-post-cutover | Luis | Schedule after cutover. |",
+            "| #11 | Review &#124; &lt;tag&gt; &#91;link&#93; | held | Hana | Wait for follow-up. |",
+        ])
 
     def test_invalid_open_cases_are_input_errors(self):
         case = self.case("#10", "held")
@@ -379,7 +451,21 @@ class AdoptionReportTests(unittest.TestCase):
                 report = json.loads(out)
                 error, = report["inputErrors"]
                 self.assertIn(f"Open cases[0].{field}", error)
-                self.assertIn("without control, format, or separator characters", error)
+                self.assertIn("must be non-empty text", error)
+                self.assertEqual(report["adoptionDecision"], "blocked")
+
+    def test_open_case_ids_reject_invisible_private_use_and_unassigned_characters(self):
+        case = self.case("#10", "held")
+        for char in (
+            "\u034f", "\ufe00", "\ufe0f", "\U000e0100", "\U000e01ef", "\u180b", "\u180f", "\u17b4",
+            "\u17b5", "\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\ue000", "\u0378",
+        ):
+            with self.subTest(code_point=f"U+{ord(char):04X}"):
+                self.save_json(self.cases, [case, {**case, "id": case["id"] + char}])
+                out, _ = self.run_cli(self.manifest, "--open-cases", self.cases, "--json", status=1)
+                report = json.loads(out)
+                error, = report["inputErrors"]
+                self.assertIn("Open cases[1].id must be non-empty text", error)
                 self.assertEqual(report["adoptionDecision"], "blocked")
 
     def test_omitted_optional_inputs_are_distinct_from_an_empty_cases_file(self):
@@ -640,6 +726,14 @@ class AdoptionReportTests(unittest.TestCase):
                                  ["bundle", "report.md"] if present else ["bundle"])
                 if present:
                     self.assertEqual(markdown.read_bytes(), b"keep\n")
+
+    def test_unicode_normalized_output_collision_is_rejected_before_staging(self):
+        markdown, report_json = self.temp / "b\u00fcndle.md", self.temp / "bu\u0308ndle.md"
+        with patch.object(adoption, "_stage_output") as stage:
+            _, err = self.run_cli(self.manifest, "--output-md", markdown, "--output-json", report_json, status=1)
+        stage.assert_not_called()
+        self.assertIn("Markdown and JSON must use distinct output files", err)
+        self.assertEqual(list(self.temp.iterdir()), [self.bundle])
 
     def test_publish_failure_keeps_original_and_cleans_staging(self):
         output = self.temp / "report.json"

@@ -159,6 +159,8 @@ def _verify_and_read(manifest, schema, require_jsonschema, input_digests):
     bundle = verifier._load_json(BytesIO(manifest_bytes), "verified manifest", verifier.BundleError)
     if not isinstance(bundle.get("release"), dict):
         raise verifier.ConfigurationError("The Wave 4 schema must enforce the release object.")
+    if not isinstance(verified.execution_mode, str):
+        raise verifier.ConfigurationError("The Wave 4 schema must enforce a string executionMode.")
 
     if _read_file(schema, "Schema", verifier.ConfigurationError) != schema_bytes:
         raise verifier.ConfigurationError("The Wave 4 schema changed during verification.")
@@ -206,6 +208,10 @@ def _read_baseline(path, input_digests):
 
 
 _UNSAFE_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_INVISIBLE_CASE_TEXT = re.compile(
+    r"[\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180f\u2800\u3164"
+    r"\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
 
 
 def _nonblank_text(value):
@@ -222,9 +228,12 @@ def _read_open_cases(path, input_digests):
         if not isinstance(row, dict) or row.keys() != set(_CASE_FIELDS):
             raise InputError(f"{label} requires exactly id, title, classification, owner, and rationale.")
         for name, value in row.items():
-            if (not _nonblank_text(value) or _UNSAFE_TEXT.search(value)
-                    or any(unicodedata.category(char) in {"Cf", "Zl", "Zp"} for char in value)):
-                raise InputError(f"{label}.{name} must be non-empty text without control, format, or separator characters.")
+            if (not _nonblank_text(value) or _UNSAFE_TEXT.search(value) or _INVISIBLE_CASE_TEXT.search(value)
+                    or any(unicodedata.category(char) in {"Cf", "Cn", "Co", "Zl", "Zp"} for char in value)):
+                raise InputError(
+                    f"{label}.{name} must be non-empty text without invisible, control, format, private-use, "
+                    "or unassigned characters and without line or paragraph separators."
+                )
         if row["classification"] not in _CASE_CLASSES:
             raise InputError(f"{label}.classification must be one of {', '.join(_CASE_CLASSES)}.")
         case = {name: row[name].strip() for name in _CASE_FIELDS}
@@ -268,6 +277,13 @@ def _gate(name, status, detail):
     return {"gate": name, "label": _GATE_LABELS[name], "status": status, "detail": detail}
 
 
+def _matches_canonical(canonical, value, rule, path):
+    try:
+        return canonical._matches(value, rule, path)
+    except (verifier.BundleError, RecursionError):
+        return False
+
+
 def _evidence_gates(verified, bundle, canonical):
     if verified is None:
         return [_gate(name, "not-evaluated", "Verified evidence is required.")
@@ -286,7 +302,7 @@ def _evidence_gates(verified, bundle, canonical):
     )
     release_verified = (
         live and release.get("checksumsVerified") is True and release.get("provenanceVerified") is True
-        and canonical._matches(release, canonical.definitions["release"], ("release",))
+        and _matches_canonical(canonical, release, canonical.definitions["release"], ("release",))
         and all(_nonblank_text(release.get(field)) for field in (
             "tag", "stateContract", "stockSiloIndexDigest", "sourceCommit", "cameraAgentImageDigest",
             "checksumsSha256", "ownerReleaseCutRef", "verificationEvidence",
@@ -306,19 +322,25 @@ def _evidence_gates(verified, bundle, canonical):
         _gate("decision2", "pass" if release_verified else "blocked", release_detail),
     ]
     coverage = {
-        "populated": (populated, "platforms", "populatedPass", "linux/amd64 and linux/arm64 platforms"),
+        "populated": ("populatedPass", "platforms", "linux/amd64 and linux/arm64 platforms"),
         "powerLoss": (
-            power_loss, "faultWindows", "powerLossPass", "admission, staging, object-write, and group-commit windows",
+            "powerLossPass", "faultWindows", "admission, staging, object-write, and group-commit windows",
         ),
+        "canary": ("canaryPass", None, "the disposable rehearsal and site canary with required approval records"),
     }
     for name, verdict in verdicts.items():
         passed = verdict == "pass"
         detail = f"{name} track verdict is {verdict}."
-        if passed and name in coverage:
-            results, key, definition, required = coverage[name]
-            rule = canonical.definitions[definition]["properties"][key]
-            observed = results.get(key)
-            passed = isinstance(observed, dict) and canonical._matches(observed, rule, ("tracks", name, "results", key))
+        if passed:
+            definition, key, required = coverage[name]
+            rule = canonical.definitions[definition]
+            observed = tracks[name].get("results", {})
+            path = ("tracks", name, "results")
+            if key is not None:
+                rule = rule["properties"][key]
+                observed = observed.get(key)
+                path += (key,)
+            passed = isinstance(observed, dict) and _matches_canonical(canonical, observed, rule, path)
             if not passed:
                 detail = f"{name} requires passing results for {required}."
         gates.append(_gate(name, "pass" if passed else "blocked", detail))
@@ -387,6 +409,7 @@ def build_report(
                                f"{len(blocking)} of {len(cases)} supplied cases are blocking."))
 
     release = bundle.get("release", {})
+    release_tag, source_commit = release.get("tag"), release.get("sourceCommit")
     return {
         "adoptionDecision": "blocked" if reasons else _REVIEW_DECISION,
         "reviewNotice": _REVIEW_NOTICE,
@@ -402,8 +425,8 @@ def build_report(
         },
         "executionMode": verified.execution_mode if verified else None,
         "verdict": verified.verdict if verified else None,
-        "releaseTag": release.get("tag"),
-        "sourceCommit": release.get("sourceCommit"),
+        "releaseTag": release_tag if isinstance(release_tag, str) else None,
+        "sourceCommit": source_commit if isinstance(source_commit, str) else None,
         "recordedAt": bundle.get("recordedAt"),
         "blockingReasons": reasons,
         "inputErrors": input_errors,
@@ -502,7 +525,7 @@ def render_markdown(report):
         lines.append("Not provided.")
     elif report["openCases"]:
         lines += _table(("ID", "Title", "Classification", "Owner", "Rationale"),
-                        ((row[name] for name in _CASE_FIELDS) for row in report["openCases"]))
+                        (tuple(row[name] for name in _CASE_FIELDS) for row in report["openCases"]))
     else:
         lines.append("No open cases listed.")
     return "\n".join(lines) + "\n"
@@ -603,7 +626,8 @@ def _write_outputs(outputs, manifest, other_inputs):
             if _inside_bundle(directory, bundle_roots):
                 raise InputError(f"Report output {str(path)!r} is inside the Wave 4 evidence bundle.")
             parent = os.fstat(directory)
-            destination = (parent.st_dev, parent.st_ino, path.name.casefold())
+            folded_name = unicodedata.normalize("NFD", unicodedata.normalize("NFD", path.name).casefold())
+            destination = (parent.st_dev, parent.st_ino, folded_name)
             if destination in destinations:
                 raise InputError("Markdown and JSON must use distinct output files.")
             destinations.add(destination)
