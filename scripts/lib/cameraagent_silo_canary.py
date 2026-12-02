@@ -150,7 +150,7 @@ def disjoint(left, right, label):
         require(not (ids[key] & other_ids[key]), f"{label}: {key} overlap")
 
 
-def validate_sheet(sheet):
+def validate_sheet(sheet, *, for_rehearsal=False):
     matches(sheet, release=RELEASE, startHistory="empty", initialExpiryHeld=True)
     for name in ("hostId", "daemonId", "site", "camera", "rig", "endpoint", "authPrincipal",
                  "owner", "store", "bucket", "retentionPolicy"):
@@ -161,7 +161,10 @@ def validate_sheet(sheet):
     require(re.fullmatch(r"[0-9a-f]{40}", field(proof, "commit")), "invalid release commit")
     for key in ("checksumsSha256", "cameraAgentSha256", "siloSha256"):
         digest_field(proof, key)
-    count(sheet, "interruptionSeconds", 1)
+    if for_rehearsal:
+        positive_seconds(sheet, "interruptionSeconds")
+    else:
+        count(sheet, "interruptionSeconds", 1)
     count(sheet, "minFreeBytes", 1)
     catalogs = field(sheet, "catalogs", list)
     require(catalogs, "pinned catalogs required")
@@ -438,8 +441,10 @@ def rehearse(sheet, output, mode, run=None):
     output.mkdir(mode=0o700)
     summary = {"format": 1, "mode": mode, "status": "incomplete", "steps": [], "observations": {}}
     try:
-        summary["sheetSha256"] = validate_sheet(sheet)
-        require(sheet["interruptionSeconds"] <= 1800, "rehearsal interruption limit exceeds 1800 seconds")
+        summary["sheetSha256"] = validate_sheet(sheet, for_rehearsal=True)
+        interruption = sheet["interruptionSeconds"]
+        require(interruption <= 1800, "rehearsal interruption limit exceeds 1800 seconds")
+        require(interruption == int(interruption), "interruptionSeconds must be a positive integer")
         if "observationMinimumSeconds" in sheet:
             positive_seconds(sheet, "observationMinimumSeconds")
         hyg_catalogs = {"hyg-v44-production", "hyg-v44-openngc-production"}
