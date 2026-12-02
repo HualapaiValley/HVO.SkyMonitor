@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PYTHONPATH="$repo/scripts/lib" exec python3 -B "$repo/tests/scripts/test_wave4_release_verifier.py" "$@"

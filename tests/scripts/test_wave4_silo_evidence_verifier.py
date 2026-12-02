@@ -1,16 +1,18 @@
 """Exercise the Wave 4 verifier with private, temporary evidence bundles."""
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 
@@ -242,6 +244,14 @@ class VerifierTests(unittest.TestCase):
             with self.subTest(backend=backend), context, self.assertRaisesRegex(error, message):
                 verifier.verify_bundle(manifest or self.manifest, schema)
 
+    def assert_cli_error(self, code, message, *args):
+        with redirect_stdout(StringIO()) as output:
+            status = verifier.main(["--json", *map(str, args)])
+        self.assertEqual(status, code, output.getvalue())
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["valid"])
+        self.assertRegex(result["error"], message)
+
     def assert_mutations(self, bundle, mutations, prefix=()):
         for suffix, value, message in mutations:
             path = (*prefix, *suffix)
@@ -297,6 +307,18 @@ class VerifierTests(unittest.TestCase):
         self.save(evidence({"powerLoss": "pass"}, "pass", "synthetic-example"))
         self.assert_invalid("powerLoss|synthetic-example")
 
+    def test_synthetic_example_cannot_pass_with_a_custom_schema(self):
+        schema = deepcopy(SCHEMA)
+        schema["allOf"] = [rule for rule in schema["allOf"] if "executionMode" not in rule["if"]["properties"]]
+        schema_path = self.temp / "custom.json"
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        self.save(evidence({"powerLoss": "pass"}, execution_mode="synthetic-example"))
+
+        for backend, context in self.backends():
+            with self.subTest(backend=backend), context:
+                self.assert_cli_error(1, "synthetic-example cannot pass", "--manifest", self.manifest,
+                                      "--schema", schema_path)
+
     def test_track_needs_results_or_a_nonblank_note(self):
         bundle = evidence({"populated": "blocked"}, "blocked")
         self.assert_mutations(bundle, [
@@ -342,6 +364,14 @@ class VerifierTests(unittest.TestCase):
             (("monoLocal",), 30240.5, "monoLocal"),
             (("monoLocal",), True, "monoLocal"),
         ], ("tracks", "populated", "results", "platforms", "linux/amd64", "capturesPerCamera"))
+
+    def test_numeric_budget_fields_reject_booleans(self):
+        bundle = evidence({"populated": "pass"})
+        self.assert_mutations(bundle, [
+            ((field,), value, f"{field}.*{kind}")
+            for field, kind in (("publicationP95Seconds", "number"), ("spoolBacklogP99", "integer"))
+            for value in (True, False)
+        ], ("tracks", "populated", "results", "platforms", "linux/amd64", "budgets"))
 
     def test_decimal_precision_cannot_hide_budget_or_recovery_violations(self):
         populated = evidence({"populated": "pass"})
@@ -403,6 +433,11 @@ class VerifierTests(unittest.TestCase):
             (("physicalCutWitnessed",), False, "physicalCutWitnessed"),
             (("sha256Mismatches",), 1, "sha256Mismatches"),
         ], ("tracks", "powerLoss", "results", "faultWindows", "group-commit"))
+
+    def test_elapsed_from_cut_seconds_rejects_zero(self):
+        bundle = evidence({"powerLoss": "pass"})
+        window = ("tracks", "powerLoss", "results", "faultWindows", "group-commit")
+        self.assert_mutations(bundle, [(("elapsedFromCutSeconds",), 0, "elapsedFromCutSeconds")], window)
 
     def test_power_loss_cut_method_detail_required_for_all_verdicts(self):
         for verdict in ("pass", "blocked", "fail"):
@@ -538,6 +573,34 @@ class VerifierTests(unittest.TestCase):
         os.link(self.manifest, self.temp / "manifest-hardlink.json")
         self.assert_invalid("regular file without links")
 
+    def test_bundle_under_search_only_parent(self):
+        self.save(evidence({"canary": "pass"}))
+        search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+        directory = os.O_DIRECTORY | os.O_NOFOLLOW
+        if search != os.O_RDONLY:
+            self.temp.chmod(0o111)
+        try:
+            with patch.object(os, "open", wraps=os.open) as opened:
+                with verifier._open_bundle_root(self.root) as root_fd:
+                    self.assertIn(self.manifest.name, os.listdir(root_fd))
+            self.assertEqual(
+                [entry.args[:2] for entry in opened.call_args_list],
+                [(part, directory | search) for part in self.root.parts[:-1]]
+                + [(self.root.name, directory | os.O_RDONLY)],
+            )
+            self.assert_valid("pass")
+        finally:
+            self.temp.chmod(0o700)
+
+    def test_descriptor_walk_rejects_symlink_ancestors_and_root(self):
+        parent_alias = self.temp / "parent-alias"
+        parent_alias.symlink_to(self.temp, target_is_directory=True)
+        root_alias = self.temp / "root-alias"
+        root_alias.symlink_to(self.root, target_is_directory=True)
+        for root in (parent_alias / self.root.name, root_alias):
+            with self.subTest(root=root), self.assertRaises(OSError):
+                self.enterContext(verifier._open_bundle_root(root))
+
     def test_evidence_rejects_linked_files_and_directories(self):
         self.save(evidence({"canary": "pass"}))
         outside = self.temp / "outside"
@@ -654,6 +717,30 @@ class VerifierTests(unittest.TestCase):
         schema_path.write_text('{"$ref": "#/$defs/missing"}', encoding="utf-8")
         self.assert_invalid("missing|Unresolvable", schema=schema_path, error=verifier.ConfigurationError)
 
+    def test_deep_manifest_nesting_is_an_evidence_error(self):
+        bundle = evidence({"canary": "blocked"}, "blocked")
+        bundle["artifacts"][0]["path"] = None
+        template = json.dumps(bundle)
+        for shape, nested_path in (
+            ("arrays", "[" * 990 + "0" + "]" * 990),
+            ("objects", '{"nested":' * 550 + "0" + "}" * 550),
+        ):
+            source = template.replace('"path": null', f'"path": {nested_path}', 1)
+            self.manifest.write_text(source, encoding="utf-8")
+            self.manifest.chmod(0o600)
+            for backend, context in self.backends():
+                with self.subTest(shape=shape, backend=backend), context:
+                    self.assert_cli_error(1, r"manifest.*(?:nesting|recursion)|artifacts\[0\]\.path",
+                                          "--manifest", self.manifest)
+
+    def test_recursive_trusted_schema_is_a_configuration_error(self):
+        schema_path = self.temp / "recursive.json"
+        ref = {"$ref": "#/$defs/loop"}
+        schema_path.write_text(json.dumps({"$defs": {"loop": ref}, **ref}), encoding="utf-8")
+        for backend, context in self.backends():
+            with self.subTest(backend=backend), context:
+                self.assert_cli_error(2, r"schema.*(?:nesting|recursion)", "--schema", schema_path)
+
     def test_stdlib_fails_closed_for_schema_keywords_it_cannot_evaluate(self):
         schema = deepcopy(SCHEMA)
         schema["unevaluatedProperties"] = False
@@ -666,8 +753,46 @@ class VerifierTests(unittest.TestCase):
 
     def test_require_jsonschema_fails_closed_when_import_is_disabled(self):
         with patch.dict(sys.modules, {"jsonschema": None}):
-            with self.assertRaisesRegex(verifier.ConfigurationError, "jsonschema >= 4.0 is required"):
+            with self.assertRaisesRegex(verifier.ConfigurationError, r"jsonschema >= 4\.2 is required"):
                 verifier.verify_bundle(require_jsonschema=True)
+
+    def test_present_but_broken_jsonschema_import_does_not_fall_back(self):
+        original_import = __import__
+
+        def broken_import(name, *args, **kwargs):
+            if name == "jsonschema":
+                raise error
+            return original_import(name, *args, **kwargs)
+
+        for error in (
+            ModuleNotFoundError("missing jsonschema dependency", name="referencing"),
+            RuntimeError("jsonschema initialization failed"),
+        ):
+            with self.subTest(error=error), patch("builtins.__import__", side_effect=broken_import):
+                message = f"working jsonschema.*{error}"
+                with self.assertRaisesRegex(verifier.ConfigurationError, message):
+                    verifier.verify_bundle()
+                self.assert_cli_error(2, message)
+
+    def test_unique_items_self_test_rejects_broken_jsonschema(self):
+        validator = Mock()
+        modules = {
+            "jsonschema": SimpleNamespace(Draft202012Validator=validator, FormatChecker=Mock()),
+            "jsonschema.exceptions": SimpleNamespace(SchemaError=LookupError, ValidationError=AssertionError),
+        }
+        message = r"uniqueItems.*jsonschema >= 4\.2"
+        with patch.dict(sys.modules, modules), patch.object(verifier, "_checked_formats", return_value=None):
+            for valid_arrays in (
+                {("a", "b"), ("a", "b", "a")},
+                {("a", "b"), ("b", "a", "b")},
+                set(),
+            ):
+                validator.return_value.is_valid.side_effect = lambda value, arrays=valid_arrays: tuple(value) in arrays
+                for args in ((), ("--require-jsonschema",)):
+                    with self.subTest(valid_arrays=valid_arrays, require_jsonschema=bool(args)):
+                        with self.assertRaisesRegex(verifier.ConfigurationError, message):
+                            verifier.verify_bundle(require_jsonschema=bool(args))
+                        self.assert_cli_error(2, message, *args)
 
     @unittest.skipIf(jsonschema is None, "jsonschema is optional")
     def test_require_jsonschema_uses_a_working_draft_validator(self):

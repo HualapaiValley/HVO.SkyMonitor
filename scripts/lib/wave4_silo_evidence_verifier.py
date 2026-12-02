@@ -23,6 +23,9 @@ _DRAFT = "https://json-schema.org/draft/2020-12/schema"
 _NANOSECOND = 1_000_000_000
 _SECOND_FRACTION = Decimal("0.000000001")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+_ANCESTOR_DIRECTORY_FLAGS = os.O_NOFOLLOW | os.O_DIRECTORY | getattr(
+    os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)
+)
 _TIMESTAMP = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
     r"(?:\.([0-9]{1,9}))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -144,6 +147,15 @@ def _json_key(value):
     return value
 
 
+@contextmanager
+def _guard_manifest_nesting(path):
+    """Report recursion while processing manifest values as an evidence error."""
+    try:
+        yield
+    except RecursionError as error:
+        raise BundleError(f"manifest at {_location(path)}: validation exceeded the nesting limit") from error
+
+
 _JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
 
 
@@ -184,7 +196,7 @@ class _StdlibValidator:
     @staticmethod
     def _unsupported(path, message):
         raise ConfigurationError(
-            f"schema at {_location(path)}: {message} in stdlib mode. Install jsonschema >= 4.0 for this schema."
+            f"schema at {_location(path)}: {message} in stdlib mode. Install jsonschema >= 4.2 for this schema."
         )
 
     def _check_schema(self, schema, path):
@@ -260,10 +272,13 @@ class _StdlibValidator:
             self._validate(value, self.definitions[name], path)
         if "type" in schema and not _is_type(value, schema["type"]):
             raise _SchemaViolation(path, f"expected {schema['type']}")
-        if "const" in schema and _json_key(value) != _json_key(schema["const"]):
-            raise _SchemaViolation(path, f"expected {schema['const']!r}")
-        if "enum" in schema and _json_key(value) not in map(_json_key, schema["enum"]):
-            raise _SchemaViolation(path, f"expected one of {schema['enum']!r}")
+        if "const" in schema or "enum" in schema:
+            with _guard_manifest_nesting(path):
+                key = _json_key(value)
+            if "const" in schema and key != _json_key(schema["const"]):
+                raise _SchemaViolation(path, f"expected {schema['const']!r}")
+            if "enum" in schema and key not in map(_json_key, schema["enum"]):
+                raise _SchemaViolation(path, f"expected one of {schema['enum']!r}")
         for rule in schema.get("allOf", ()):
             self._validate(value, rule, path)
         if "anyOf" in schema and not any(self._matches(value, rule, path) for rule in schema["anyOf"]):
@@ -321,8 +336,11 @@ class _StdlibValidator:
     def _array(self, value, schema, path):
         if len(value) < schema.get("minItems", 0):
             raise _SchemaViolation(path, f"expected at least {schema['minItems']} items")
-        if schema.get("uniqueItems") and len(set(map(_json_key, value))) != len(value):
-            raise _SchemaViolation(path, "array items must be unique")
+        if schema.get("uniqueItems"):
+            with _guard_manifest_nesting(path):
+                unique = len(set(map(_json_key, value))) == len(value)
+            if not unique:
+                raise _SchemaViolation(path, "array items must be unique")
         prefix = schema.get("prefixItems", ())
         items = schema.get("items", True)
         for index, item in enumerate(value):
@@ -336,16 +354,22 @@ def _validate_schema(bundle, schema, require_jsonschema):
     try:
         from jsonschema import Draft202012Validator, FormatChecker
         from jsonschema.exceptions import SchemaError, ValidationError
-    except ImportError as error:
+    except Exception as error:
         absent = isinstance(error, ModuleNotFoundError) and error.name == "jsonschema"
         if require_jsonschema or not absent:
-            raise ConfigurationError(f"a working jsonschema >= 4.0 is required: {error}") from error
+            raise ConfigurationError(f"a working jsonschema >= 4.2 is required: {error}") from error
         _StdlibValidator(schema).validate(bundle)
         return "stdlib"
 
     try:
         Draft202012Validator.check_schema(schema)
         formats = _checked_formats(Draft202012Validator, FormatChecker)
+        probe = Draft202012Validator({"type": "array", "uniqueItems": True})
+        # Older jsonschema releases checked only the first sorted pair for duplicates.
+        duplicates = (["a", "b", "a"], ["b", "a", "b"])
+        rejects_duplicates = all(probe.is_valid(items) is False for items in duplicates)
+        if not rejects_duplicates or probe.is_valid(["a", "b"]) is not True:
+            raise ConfigurationError("jsonschema uniqueItems self-test failed. Install jsonschema >= 4.2.")
         Draft202012Validator(schema, format_checker=formats).validate(bundle)
     except SchemaError as error:
         raise ConfigurationError(f"invalid schema at {_location(error.absolute_path)}: {error.message}") from error
@@ -489,10 +513,12 @@ def _regular_file(info, label):
 
 @contextmanager
 def _open_bundle_root(root):
-    directory_fd = os.open(root.anchor, _DIRECTORY_FLAGS)
+    parts = root.parts[1:]
+    directory_fd = os.open(root.anchor, _ANCESTOR_DIRECTORY_FLAGS if parts else _DIRECTORY_FLAGS)
     try:
-        for name in root.parts[1:]:
-            child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=directory_fd)
+        for index, name in enumerate(parts, 1):
+            flags = _DIRECTORY_FLAGS if index == len(parts) else _ANCESTOR_DIRECTORY_FLAGS
+            child_fd = os.open(name, flags, dir_fd=directory_fd)
             os.close(directory_fd)
             directory_fd = child_fd
         yield directory_fd
@@ -635,7 +661,7 @@ def main(argv=None):
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA, help="trusted Wave 4 schema (default: committed schema)")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="bundle manifest (default: committed example)")
     parser.add_argument("--json", action="store_true", help="emit the verification result as JSON")
-    parser.add_argument("--require-jsonschema", action="store_true", help="require a working jsonschema >= 4.0 installation")
+    parser.add_argument("--require-jsonschema", action="store_true", help="require a working jsonschema >= 4.2 installation")
     args = parser.parse_args(argv)
 
     try:
