@@ -323,7 +323,8 @@ sample count, maximum and the raw timings as well.
 Use the manifest's `decision` object as the decision record. Set `outcome`,
 `rationale`, `approver`, `approvedAtUtc` and `evidenceReviewRef`. The evidence
 reference identifies the reviewed cohort, incident dispositions, native artifact
-digests, measured budgets, maintenance costs and recovery proof.
+digests, measured budgets, maintenance costs and recovery proof. For promotion,
+record approval at or after the final scheduled slot in the window.
 
 | Outcome | Record and follow-through |
 | --- | --- |
@@ -346,19 +347,27 @@ before those fields could be verified, routing faults and missing slots.
 Correlate incidents to a run and attempt where they exist. Use null for
 unavailable measurements or an unobserved check, and zero or false only when
 supported by evidence. A quota row requires complete measurements and passed
-checks. Archive interrupted windows separately from the active cohort.
+checks. The campaign hazard flags must include every hazard observed in the run
+rows, and `leakedContainerCount` must cover the largest observed per-run leak
+count when any run leaked containers. Window evidence can show additional
+hazards, including in slots with no run row. Archive interrupted windows
+separately from the active cohort.
 
-Install Python's `jsonschema`. From the repository root, set `MANIFEST` to
-the ledger or linked fixture path and run the command below. The validator
-checks UTC calendar dates with the Python standard library and rejects
-non-JSON numeric constants and duplicate object keys. It also recomputes the
-quota and timing totals. Verify GitHub provenance against the primary
-evidence before signing.
+Use Python 3.11 or later with `jsonschema` installed. From the repository root,
+set `MANIFEST` to the ledger or linked fixture path and run the command below.
+The `-P` safe-path flag keeps Python from adding the working directory to its
+default import path, preventing local `hashlib.py` or `jsonschema.py` files
+from shadowing imports while keeping virtual environment packages available.
+The validator checks UTC calendar dates and rejects non-finite floats,
+non-JSON numeric constants and duplicate object keys. It also checks the quota,
+timing, hazard rollups, promotion streak and approval time. Verify GitHub
+provenance against the primary evidence before signing.
 
 ```bash
-python3 - docs/arm64-campaign/advisory-campaign-evidence.schema.json "$MANIFEST" <<'PY'
+python3 -P - docs/arm64-campaign/advisory-campaign-evidence.schema.json "$MANIFEST" <<'PY'
 from datetime import datetime, timedelta
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -366,6 +375,12 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 def reject_constant(token):
     raise ValueError(f"invalid JSON numeric constant: {token}")
+
+def finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token}")
+    return value
 
 def unique_object(pairs):
     result = {}
@@ -398,7 +413,8 @@ def check_utc(value):
 require("date-time" in checker.checkers, "date-time format checker unavailable")
 schema, evidence = (
     json.loads(Path(path).read_text(encoding="utf-8"),
-               parse_constant=reject_constant, object_pairs_hook=unique_object)
+               parse_float=finite_float, parse_constant=reject_constant,
+               object_pairs_hook=unique_object)
     for path in sys.argv[1:]
 )
 Draft202012Validator.check_schema(schema)
@@ -416,6 +432,20 @@ for run in runs:
     require((completed - started).total_seconds() == run["durationSeconds"],
             "native duration differs from timestamps")
 
+for summary_key, run_key in (
+    ("thermalThrottlingDetected", "throttled"),
+    ("storageCorruptionDetected", "storageCorruptionDetected"),
+    ("x64JobLeakageDetected", "x64JobLeakageDetected"),
+):
+    if any(run[run_key] is True for run in runs):
+        require(evidence[summary_key] is True,
+                f"{summary_key} omits a hazard observed in a run")
+max_leaks = max((run["leakedContainers"] or 0 for run in runs), default=0)
+if max_leaks:
+    reported_leaks = evidence["leakedContainerCount"]
+    require(reported_leaks is not None and reported_leaks >= max_leaks,
+            "leakedContainerCount is below the largest observed run count")
+
 qualified = [run for run in runs if run["countsTowardQuota"]]
 require(len(qualified) == len({run["runId"] for run in qualified}),
         "duplicate qualifying run ID")
@@ -429,20 +459,28 @@ for run in qualified:
 starts = sorted(utc(run["startedAtUtc"]) for run in qualified)
 span = (starts[-1] - starts[0]).total_seconds() / 3600 if starts else 0
 require(abs(span - evidence["campaignSpanHours"]) < 1e-9, "reported span differs")
+window = evidence["window"]
+if window is not None:
+    first, last = (utc(window[key]) for key in ("firstSlotUtc", "lastSlotUtc"))
+    require(first <= last, "window.firstSlotUtc is later than window.lastSlotUtc")
+
 if evidence["campaignStatus"] == "decision-ready":
     require(span >= 336, "qualifying starts span fewer than 336 hours")
-    window = evidence["window"]
-    first, last = (utc(window[key]) for key in ("firstSlotUtc", "lastSlotUtc"))
-    require(first <= last and all(
+    require(all(
         dt.hour == 6 and dt.minute == 30 and dt.second == dt.microsecond == 0
         for dt in (first, last)), "invalid scheduled window")
     expected = {first + timedelta(days=day) for day in range((last - first).days + 1)}
     missed = [utc(row["scheduledSlotUtc"]) for row in evidence["incidents"]]
     require(len(set(missed)) == len(missed) and slots.isdisjoint(missed) and
             slots.union(missed) == expected, "scheduled slot ledger is incomplete")
-    require(not any(run["leakedContainers"] for run in runs),
-            "a run recorded a leaked container")
-print("Manifest structure, quota, and timing checks passed")
+    decision = evidence["decision"]
+    if decision["outcome"] == "promote-bounded-subset-required":
+        trailing = {last - timedelta(days=day) for day in range(5)}
+        require(trailing.issubset(slots),
+                "promotion requires qualifying runs in the last five scheduled slots")
+        require(utc(decision["approvedAtUtc"]) >= last,
+                "promotion approval precedes the last scheduled slot")
+print("Manifest structure, quota, timing, hazard, and decision checks passed")
 PY
 ```
 
