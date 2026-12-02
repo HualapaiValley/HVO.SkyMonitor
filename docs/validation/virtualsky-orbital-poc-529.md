@@ -50,10 +50,13 @@ linear Bayer cell averages and independently derived rig masks, then
 extracts with `EdgeV1` against the causal N−2/N−1 background. Camera frame
 scene metadata and simulator configuration stay on the capture side. The
 tests verify raw source lineage and check that the detector receipt contains
-none of the satellite names, catalog IDs, record or package identities, or
-optical and expected-track fields. After extraction, every candidate matches
-a different predicted path within four raw pixels at both endpoints, in
-either order.
+none of the satellite names or canonical snapshot names, catalog IDs, record
+or package identities, or optical and expected-track fields. The name checks
+ignore case. After extraction, every candidate matches a different predicted
+path within four raw pixels at both endpoints, in either order. Vanguard's
+predicted trail spans only 4.66 raw pixels, so a point near the midpoint could
+meet the endpoint tolerance. The measured endpoints must also be distinct and
+their axis must have an absolute cosine of at least 0.9 with the predicted axis.
 
 Each scenario runs twice with fresh camera instances and independent output
 directories below a private test temp directory (mode `0700` on Unix).
@@ -73,8 +76,8 @@ SHA-256 `sha256` for each payload.
 
 The test reads back every file, recomputes the hashes, decodes each PNG, and
 checks the expected prediction and measurement colors. It compares both
-runs byte for byte, including the manifest and private truth sidecar, and
-deletes the temp tree in teardown.
+runs byte for byte, including the manifest and private truth sidecar. Teardown
+deletes the temp tree by default.
 
 ## Run the AC #5 checks
 
@@ -90,6 +93,15 @@ three object cases, explicit synthetic light curves, and post-extraction path
 matching. `OrbitalPoc529_EmptyAndOpticallyDarkPassesProduceNoCandidate`
 exercises both negative controls. Both tests check the detector boundary and
 artifact hashes and print each scenario's manifest digest.
+`OrbitalPoc529_NamedPassRejectsUnrecognizedCalibrationIdentity` verifies that
+an otherwise valid named-pass package is rejected when its calibration identity
+matches neither the canonical calibration hash nor the rig optics hash.
+
+To retain the generated images and manifests, set
+`HVO_VIRTUALSKY_ORBITAL_POC_EVIDENCE` to a fresh output directory when running
+the command above. Each scenario keeps both runs. For example, the ISS outputs
+are under `iss/a/evidence` and `iss/b/evidence`, and the controls are under
+`controls/no-pass` and `controls/invisible`.
 
 This POC qualifies frozen virtual sensor and detector behavior. On-sky
 detectability requires physical observations. Measured orbital association

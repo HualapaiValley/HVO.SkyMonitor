@@ -21,6 +21,8 @@ public sealed partial class VirtualSkyCameraModuleTests
     private static readonly string[] OrbitalPocControlFiles = ["raw-1.raw", "raw-2.raw", "raw-3.raw", "raw.png", "detection.json"];
     private static readonly string[] OrbitalPocPrivateFields =
         ["namedPassPrediction", "skyTracks", "magnitudeDelta", "lightCurve", "expectedPixelTrack"];
+    private static readonly string[] OrbitalPocSnapshotNames =
+        ["ISS (ZARYA)", "STARLINK-30123", "STARLINK-35015", "VANGUARD 1"];
     private static readonly JsonSerializerOptions OrbitalPocJson = new(JsonSerializerDefaults.Web)
     {
         Converters = { new JsonStringEnumConverter() }
@@ -31,18 +33,20 @@ public sealed partial class VirtualSkyCameraModuleTests
     [DataRow("constellation", 2)]
     [DataRow("inactive", 1)]
     public Task OrbitalPoc529_FrozenPassReproducesSensorMeasurementsAndFiles(string name, int candidates)
-        => WithOrbitalPocDirectoryAsync(root => VerifyOrbitalPocAsync(root, GetOrbitalPocCase(name),
+        => WithOrbitalPocDirectoryAsync(name, root => VerifyOrbitalPocAsync(root, GetOrbitalPocCase(name),
             candidates, TestContext.CancellationToken));
 
     [TestMethod]
     public Task OrbitalPoc529_EmptyAndOpticallyDarkPassesProduceNoCandidate()
-        => WithOrbitalPocDirectoryAsync(async root =>
+        => WithOrbitalPocDirectoryAsync("controls", async root =>
         {
             var token = TestContext.CancellationToken;
             var iss = GetOrbitalPocCase("iss");
-            var noPass = await VerifyOrbitalPocAsync(root, iss with { Name = "no-pass", Objects = [] }, 0, token)
+            var noPass = await VerifyOrbitalPocAsync(Path.Combine(root, "no-pass"),
+                iss with { Name = "no-pass", Objects = [] }, 0, token)
                 .ConfigureAwait(false);
-            var invisible = await VerifyOrbitalPocAsync(root, iss with { Name = "invisible", Transmission = 0 }, 0, token)
+            var invisible = await VerifyOrbitalPocAsync(Path.Combine(root, "invisible"),
+                iss with { Name = "invisible", Transmission = 0 }, 0, token)
                 .ConfigureAwait(false);
             foreach (var file in OrbitalPocControlFiles)
             {
@@ -54,6 +58,48 @@ public sealed partial class VirtualSkyCameraModuleTests
                 await File.ReadAllBytesAsync(Path.Combine(noPass, "predicted.png"), token).ConfigureAwait(false),
                 await File.ReadAllBytesAsync(Path.Combine(invisible, "predicted.png"), token).ConfigureAwait(false));
         });
+
+    [TestMethod]
+    public async Task OrbitalPoc529_NamedPassRejectsUnrecognizedCalibrationIdentity()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var token = TestContext.CancellationToken;
+            var prepared = PrepareOrbitalPoc(root.FullName, GetOrbitalPocCase("iss"));
+            var config = prepared.Config;
+            var options = config.Module.Options!.Value.Deserialize<VirtualSkyCameraModuleOptions>(OrbitalPocJson)!;
+            var reference = options.NamedOrbitalPass;
+            Assert.IsNotNull(reference);
+            _ = VirtualSkyNamedPass.Prepare(reference, config, options, null, token);
+
+            var track = Assert.ContainsSingle(prepared.Orbits).Track;
+            var unrecognizedHash = new string('A', 64);
+            Assert.AreNotEqual(track.Geometry.CalibrationIdentitySha256, unrecognizedHash);
+            Assert.AreNotEqual(CaptureContractJson.ComputeCanonicalJsonSha256(config.Rig.Optics), unrecognizedHash);
+            var alteredTrack = OrbitalPredictionJson.CreateTrack(track with
+            {
+                Geometry = track.Geometry with { CalibrationIdentitySha256 = unrecognizedHash }
+            });
+            var trackBytes = OrbitalPredictionJson.SerializeTrack(alteredTrack);
+            var package = JsonNode.Parse(await File.ReadAllBytesAsync(reference.PackagePath, token).ConfigureAwait(false))!;
+            var trackPin = package["objects"]![0]!["tracks"]![0]!["track"]!;
+            var trackPath = Path.Combine(Path.GetDirectoryName(reference.PackagePath)!, trackPin["path"]!.GetValue<string>());
+            await File.WriteAllBytesAsync(trackPath, trackBytes, token).ConfigureAwait(false);
+            trackPin["sha256"] = ProcessingIdentity.ComputePayloadSha256(trackBytes);
+            var packageBytes = JsonSerializer.SerializeToUtf8Bytes(package, OrbitalPocJson);
+            await File.WriteAllBytesAsync(reference.PackagePath, packageBytes, token).ConfigureAwait(false);
+
+            var alteredReference = reference with { PackageSha256 = ProcessingIdentity.ComputePayloadSha256(packageBytes) };
+            var error = Assert.ThrowsExactly<InvalidDataException>(() =>
+                VirtualSkyNamedPass.Prepare(alteredReference, config, options, null, token));
+            StringAssert.Contains(error.Message, "does not match the configured observer, rig, projection or readout", StringComparison.Ordinal);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
 
     private static OrbitalPocCase GetOrbitalPocCase(string name) => name switch
     {
@@ -71,26 +117,38 @@ public sealed partial class VirtualSkyCameraModuleTests
         _ => throw new ArgumentOutOfRangeException(nameof(name))
     };
 
-    private static async Task WithOrbitalPocDirectoryAsync(Func<string, Task> run)
+    private static async Task WithOrbitalPocDirectoryAsync(string caseName, Func<string, Task> run)
     {
-        var root = Directory.CreateTempSubdirectory();
+        const UnixFileMode privateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var export = Environment.GetEnvironmentVariable("HVO_VIRTUALSKY_ORBITAL_POC_EVIDENCE");
+        var exportPath = string.IsNullOrWhiteSpace(export) ? null : Path.Combine(Path.GetFullPath(export), caseName);
+        DirectoryInfo root;
+        if (exportPath is null)
+        {
+            root = Directory.CreateTempSubdirectory();
+        }
+        else
+        {
+            Assert.IsFalse(Directory.Exists(exportPath), "Use an empty evidence directory for each orbital POC run.");
+            root = OperatingSystem.IsWindows() ? Directory.CreateDirectory(exportPath) : Directory.CreateDirectory(exportPath, privateMode);
+        }
         try
         {
             if (!OperatingSystem.IsWindows())
-                Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
-                    File.GetUnixFileMode(root.FullName));
+                Assert.AreEqual(privateMode, File.GetUnixFileMode(root.FullName));
             await run(root.FullName).ConfigureAwait(false);
         }
         finally
         {
-            root.Delete(recursive: true);
+            if (exportPath is null)
+                root.Delete(recursive: true);
         }
     }
 
     private async Task<string> VerifyOrbitalPocAsync(string root, OrbitalPocCase scenario, int candidates, CancellationToken token)
     {
-        var first = await RunOrbitalPocAsync(Path.Combine(root, scenario.Name, "a"), scenario, candidates, token).ConfigureAwait(false);
-        var repeat = await RunOrbitalPocAsync(Path.Combine(root, scenario.Name, "b"), scenario, candidates, token).ConfigureAwait(false);
+        var first = await RunOrbitalPocAsync(Path.Combine(root, "a"), scenario, candidates, token).ConfigureAwait(false);
+        var repeat = await RunOrbitalPocAsync(Path.Combine(root, "b"), scenario, candidates, token).ConfigureAwait(false);
         foreach (var file in Directory.GetFiles(first))
         {
             CollectionAssert.AreEqual(await File.ReadAllBytesAsync(file, token).ConfigureAwait(false),
@@ -116,13 +174,15 @@ public sealed partial class VirtualSkyCameraModuleTests
         var measuredJson = Encoding.UTF8.GetString(receipt);
         foreach (var orbit in orbits)
         {
-            Assert.DoesNotContain(orbit.Object.Name, measuredJson, StringComparison.Ordinal);
+            Assert.DoesNotContain(orbit.Object.Name, measuredJson, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain($"\"{orbit.Object.CatalogNumber}\"", measuredJson, StringComparison.Ordinal);
             Assert.DoesNotContain(orbit.Track.Lineage.RecordSha256, measuredJson, StringComparison.Ordinal);
             Assert.DoesNotContain(orbit.Track.ProductSha256, measuredJson, StringComparison.Ordinal);
         }
         if (packageSha256 is not null)
             Assert.DoesNotContain(packageSha256, measuredJson, StringComparison.Ordinal);
+        foreach (var name in OrbitalPocSnapshotNames)
+            Assert.DoesNotContain(name, measuredJson, StringComparison.OrdinalIgnoreCase);
         foreach (var marker in OrbitalPocPrivateFields)
             Assert.DoesNotContain(marker, measuredJson, StringComparison.OrdinalIgnoreCase);
 
@@ -134,6 +194,8 @@ public sealed partial class VirtualSkyCameraModuleTests
             foreach (var path in predicted)
             {
                 var match = Assert.ContainsSingle(unmatched.Where(candidate => OrbitalPocEndpointError(path, candidate) <= 4));
+                if (scenario.Snapshot == "inactive")
+                    AssertOrbitalPocShortTrailDirection(path, match);
                 unmatched.Remove(match);
             }
         }
@@ -411,6 +473,20 @@ public sealed partial class VirtualSkyCameraModuleTests
         static double Distance(PixelPoint a, PixelPoint b) => double.Hypot(a.X - b.X, a.Y - b.Y);
         return Math.Min(Math.Max(Distance(expected[0], measured[0]), Distance(expected[^1], measured[^1])),
             Math.Max(Distance(expected[0], measured[^1]), Distance(expected[^1], measured[0])));
+    }
+
+    private static void AssertOrbitalPocShortTrailDirection(PixelPoint[] expected, PixelPoint[] measured)
+    {
+        var measuredX = measured[^1].X - measured[0].X;
+        var measuredY = measured[^1].Y - measured[0].Y;
+        var measuredLength = double.Hypot(measuredX, measuredY);
+        Assert.IsGreaterThan(0d, measuredLength, "Vanguard's measured trail must have distinct endpoints.");
+
+        var expectedX = expected[^1].X - expected[0].X;
+        var expectedY = expected[^1].Y - expected[0].Y;
+        var expectedLength = double.Hypot(expectedX, expectedY);
+        var alignment = Math.Abs((measuredX * expectedX + measuredY * expectedY) / (measuredLength * expectedLength));
+        Assert.IsGreaterThanOrEqualTo(.9, alignment, "Vanguard's measured trail must align with the predicted axis.");
     }
 
     private static string WriteOrbitalPocEvidence(string output, OrbitalPocRawFrame[] frames, byte[] receipt, byte[] truth,
