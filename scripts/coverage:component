@@ -5,7 +5,7 @@ set -euo pipefail
 # closed slot list, so a lane can neither borrow an unselected lane's report nor
 # silently lose one of its own.
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
   cat >&2 <<'USAGE'
@@ -61,6 +61,7 @@ component_assembly_filter() {
 
 case "${1:-}" in
   --list-components)
+    [[ "$#" -eq 1 ]] || usage
     printf '%s\n' shared cameraagent delivery
     exit 0
     ;;
@@ -80,14 +81,27 @@ component="$1"
 slot_list="$(component_slots "$component")"
 mapfile -t slots <<< "$slot_list"
 reports=()
+shopt -s nullglob
 for slot in "${slots[@]}"; do
-  mapfile -t matches < <(compgen -G "$slot/*/coverage.cobertura.xml" || true)
+  matches=("$slot"/*/coverage.cobertura.xml)
   if [[ "${#matches[@]}" -ne 1 ]]; then
     printf 'Expected one %s coverage report for %s, found %s\n' \
       "$component" "$slot" "${#matches[@]}" >&2
     exit 1
   fi
-  reports+=("${matches[0]}")
+  report="${matches[0]}"
+  # ReportGenerator splits the report list on semicolons and commas and expands globs.
+  case "$report" in
+    *[[:space:]]* | *[\;,?*\[\]{}]*)
+      printf 'Coverage report path contains whitespace or ReportGenerator metacharacters: %q\n' "$report" >&2
+      exit 1
+      ;;
+  esac
+  if [[ ! -f "$report" || -L "$report" || "$(realpath -e --relative-to=. -- "$report")" != "$report" ]]; then
+    printf 'Coverage report must be a regular file without symlinks: %q\n' "$report" >&2
+    exit 1
+  fi
+  reports+=("$report")
 done
 
 report_filters=()
@@ -97,7 +111,7 @@ assembly_filter="$(component_assembly_filter "$component")"
 printf 'Enforcing %s component coverage across %s expected reports.\n' "$component" "${#reports[@]}"
 target_dir="coverage-report/$component"
 dotnet reportgenerator \
-  "-reports:$(IFS=';'; echo "${reports[*]}")" \
+  "-reports:$(IFS=';'; printf '%s' "${reports[*]}")" \
   "-targetdir:$target_dir" \
   -reporttypes:"Html;TextSummary;MarkdownSummaryGithub;Cobertura" \
   "${report_filters[@]}"
