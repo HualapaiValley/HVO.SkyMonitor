@@ -106,6 +106,23 @@ public sealed class OrbitalManeuverAndShadowTests
         }
 
         var request = query.Request;
+        var fullWindow = new OrbitalUtcInterval(start.AddMinutes(-10), end.AddMinutes(10));
+        var search = new OrbitalPassQuery(new(request.Use, snapshot, request.SelectionPolicy, fullWindow, request.Objects,
+            request.Observer, request.Model, request.Bounds), 0);
+        var passes = await engine.FindPassesAsync(search, TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, passes.Status);
+        var pass = Assert.ContainsSingle(passes.Products);
+        Assert.AreEqual(OrbitalPassBoundary.ResolvedCrossing, pass.StartBoundary);
+        Assert.AreEqual(OrbitalPassBoundary.ResolvedCrossing, pass.EndBoundary);
+        var arcs = await engine.PredictPassArcAsync(new(search, pass, OrbitalPassArcContractTests.ExampleBounds),
+            TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, arcs.Status);
+        var arc = Assert.ContainsSingle(arcs.Products);
+        Assert.IsTrue(arc.Samples.Any(s => s.Utc < fadeStarts));
+        Assert.IsTrue(arc.Samples.Any(s => s.Utc >= fadeStarts && s.Utc <= fadeEnds));
+        Assert.IsTrue(arc.Samples.Any(s => s.Utc > fadeEnds));
+        Assert.IsTrue(arc.Samples.All(s => s.Illumination == OrbitalIllumination.Unknown));
+
         var unsupported = new OrbitalPredictionRequest(request.Use, request.Snapshot, request.SelectionPolicy, request.Interval,
             request.Objects, request.Observer, request.Model with { SolarShadowModelSha256 = new('A', 64) }, request.Bounds);
         var rejected = await engine.PredictExposureAsync(new(unsupported, query.Geometry, query.Timing),
@@ -115,6 +132,13 @@ public sealed class OrbitalManeuverAndShadowTests
         Assert.AreEqual("unsupported-propagator-or-solar-model", Assert.ContainsSingle(rejected.Failures).Detail);
         Assert.IsEmpty(rejected.Products);
         Assert.AreEqual(0, rejected.PropagationEvaluations);
+
+        var rejectedPass = await engine.FindPassesAsync(new(unsupported, 0), TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalExecutionStatus.Unavailable, rejectedPass.Status);
+        Assert.AreEqual(OrbitalPredictionReason.PropagationFailure, rejectedPass.Reason);
+        Assert.AreEqual("unsupported-propagator-or-solar-model", Assert.ContainsSingle(rejectedPass.Failures).Detail);
+        Assert.IsEmpty(rejectedPass.Products);
+        Assert.AreEqual(0, rejectedPass.PropagationEvaluations);
     }
 
     private static OrbitalExposureTrackV1 ReadIssTrack(string filename) => OrbitalPredictionJson.ParseTrack(

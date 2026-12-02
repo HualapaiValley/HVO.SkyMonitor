@@ -102,13 +102,20 @@ public sealed class CameraAgentSatellitePlanner(
         var context = await ReadContextAsync(interval, cancellationToken).ConfigureAwait(false);
         if (context.Observer.CanonicalSha256 != request.ExpectedObserverSha256 || context.Rig.RigProfileHashSha256 != request.ExpectedRigSha256)
             throw ContextChanged();
-        var matches = snapshot.ObjectIdentities.Where(identity => Matches(snapshot, identity, filter)).ToArray();
-        if (matches.Length == 0)
+        var matchingObjects = 0;
+        var selected = new List<OrbitalObjectIdentity>(MaximumObjects);
+        foreach (var objectIdentity in snapshot.ObjectIdentities)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!Matches(snapshot, objectIdentity, filter, cancellationToken)) continue;
+            matchingObjects++;
+            if (selected.Count < MaximumObjects) selected.Add(objectIdentity);
+        }
+        if (matchingObjects == 0)
             throw new PlanningUnavailable(CameraAgentSatellitePlanningOutcome.NoMatches,
                 "No matching objects in this snapshot (matching 0; selected 0). This does not establish global absence.");
-        var selected = matches.Take(MaximumObjects).ToArray();
         var policy = new OrbitalSelectionPolicy([new(CelesTrakGpSource.DatasetKey, 0)], settings.AllowStaleDiagnostics);
-        ValidateSelectedEpochs(time, interval, snapshot, selected, policy);
+        ValidateSelectedEpochs(time, interval, snapshot, selected, policy, cancellationToken);
         var query = new OrbitalPassQuery(new(OrbitalPredictionUse.Diagnostic, snapshot, policy, interval, selected,
             new(context.Observer.LatitudeDegrees, context.Observer.LongitudeDegrees, context.Observer.ElevationMeters),
             model, SearchBounds), request.MinimumElevationDegrees);
@@ -118,15 +125,9 @@ public sealed class CameraAgentSatellitePlanner(
             Version = "cameraagent-satellite-planning-v1",
             Settings = settingsIdentity,
             Context = contextIdentity,
-            Snapshot = snapshot.Manifest.ManifestSha256,
-            Policy = policy.IdentitySha256,
-            Model = model,
-            Interval = interval,
+            Search = query.ComputeIdentitySha256(),
             Filter = filter.Identity,
-            Objects = query.Request.Objects,
-            Bounds = SearchBounds,
-            Arc = ArcBounds,
-            request.MinimumElevationDegrees
+            Arc = ArcBounds
         });
         var retainedBytes = snapshot.Manifest.Sources.Sum(static source => source.RawLengthBytes) +
             snapshot.Manifest.NormalizedPayloadLengthBytes + snapshot.SerializeManifest().Length +
@@ -159,7 +160,7 @@ public sealed class CameraAgentSatellitePlanner(
         // A later identical request must never resurrect an expired handle or overwrite another result prefix.
         var identity = Hash(new { QuerySha256 = queryIdentity, CreatedUtc = now, SessionNonce = Guid.NewGuid() });
         var view = new CameraAgentSatellitePassSearchView(identity, now, now.Add(SessionLifetime), context, prediction,
-            rows, matches.Length, selected.Length,
+            rows, matchingObjects, selected.Count,
             snapshot.Manifest.Sources.Count == 0 ? null : snapshot.Manifest.Sources.Max(static source => source.RetrievedUtc))
         {
             SnapshotProfileVersion = snapshot.Manifest.ProfileVersion
@@ -170,9 +171,9 @@ public sealed class CameraAgentSatellitePlanner(
         while (sessions.Count >= MaximumSessions || sessions.Sum(static session => session.RetainedBytes) + retainedBytes > MaximumRetainedBytes)
             sessions.RemoveAt(0);
         sessions.Add(new(view, cached?.Query ?? query, engines, settingsIdentity, contextIdentity, queryIdentity, retainedBytes));
-        var truncation = matches.Length > selected.Length ? " Object selection was truncated deterministically." : "";
+        var truncation = matchingObjects > selected.Count ? " Object selection was truncated deterministically." : "";
         return new(CameraAgentSatellitePlanningOutcome.Ready,
-            $"Matching objects: {matches.Length}; selected: {selected.Length}.{truncation} {Limitations}", view);
+            $"Matching objects: {matchingObjects}; selected: {selected.Count}.{truncation} {Limitations}", view);
     }
 
     private async Task<CameraAgentSatellitePlanningResponse<CameraAgentSatellitePassArcView>> ArcCoreAsync(
@@ -317,13 +318,16 @@ public sealed class CameraAgentSatellitePlanner(
     }
 
     private static void ValidateSelectedEpochs(OrbitalTimeData time, OrbitalUtcInterval interval,
-        OrbitalSnapshot snapshot, OrbitalObjectIdentity[] objects, OrbitalSelectionPolicy policy)
+        OrbitalSnapshot snapshot, List<OrbitalObjectIdentity> objects, OrbitalSelectionPolicy policy, CancellationToken cancellationToken)
     {
         try
         {
             foreach (var identity in objects)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (OrbitalRecordSelector.Select(snapshot, identity, interval, policy).SelectedRecord is { } record)
                     time.ValidatePropagationInterval(record.EpochUtc, interval);
+            }
         }
         catch (ArgumentException)
         {
@@ -347,9 +351,16 @@ public sealed class CameraAgentSatellitePlanner(
         return new(text.ToUpperInvariant(), null, text);
     }
 
-    private static bool Matches(OrbitalSnapshot snapshot, OrbitalObjectIdentity identity, Filter filter)
-        => filter.CatalogNumbers is { } ids ? ids.Contains(identity.CatalogNumber, StringComparer.Ordinal) :
-            snapshot.RecordsFor(identity).Any(record => record.ObjectName?.Contains(filter.Name!, StringComparison.OrdinalIgnoreCase) == true);
+    private static bool Matches(OrbitalSnapshot snapshot, OrbitalObjectIdentity identity, Filter filter, CancellationToken cancellationToken)
+    {
+        if (filter.CatalogNumbers is { } ids) return ids.Contains(identity.CatalogNumber, StringComparer.Ordinal);
+        foreach (var record in snapshot.RecordsFor(identity))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (record.ObjectName?.Contains(filter.Name!, StringComparison.OrdinalIgnoreCase) == true) return true;
+        }
+        return false;
+    }
 
     private void ExpireSessions() => sessions.RemoveAll(session => timeProvider.GetUtcNow() >= session.View.ExpiresUtc);
     private static string Hash<T>(T value) => Convert.ToHexString(SHA256.HashData(OrbitalContract.SerializeCanonical(value)));

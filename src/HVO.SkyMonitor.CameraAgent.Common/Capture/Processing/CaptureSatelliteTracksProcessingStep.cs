@@ -142,22 +142,7 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
     {
         var timing = CaptureOrbitalPredictionInput.BindTiming(descriptor, virtualShutter);
         var exposure = timing.Exposure;
-        DeploymentLocationSnapshot? location = null;
-        if (descriptor.Location is { } provenance)
-        {
-            if (context.Config.DeploymentLocation is { } configured && configured.ToProvenance() == provenance &&
-                configured.IsEffectiveAt(exposure.StartUtc)) location = configured;
-            else
-            {
-                try { location = locationStore?.Resolve(provenance, exposure.StartUtc); }
-                catch (Exception exception) when (exception is InvalidOperationException or InvalidDataException)
-                {
-                    // Retain the missing capture-time identity; a current location is never a substitute.
-                }
-            }
-        }
-        ObserverLocation? observer = location is null ? null :
-            new(location.LatitudeDegrees, location.LongitudeDegrees, location.ElevationMeters);
+        var observer = ResolveObserver(descriptor.Location, exposure.StartUtc, context.Config.DeploymentLocation, locationStore);
         // Both seams are already warmed by startup/refresh. Any cold materialization happens on this durable lane.
         var selectionPolicy = CaptureSatelliteTracksOptions.CreateSelectionPolicy(Options.AllowStaleDiagnostics);
         var pin = named?.Inputs ?? Options.PinnedInputs;
@@ -187,17 +172,8 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
             reason ??= nameof(CaptureSatelliteReason.TimeCoverageUnavailable);
         if ((exposure.EndUtc - exposure.StartUtc).TotalSeconds > Options.Bounds.MaximumWindowSeconds)
             reason ??= nameof(CaptureSatelliteReason.ExposureWindowBudget);
-        if (descriptor.Layout.Readout is { } actual)
-        {
-            var sensor = context.Config.Rig.Sensor;
-            var expected = context.Config.Rig.Readout is { } configuredReadout
-                ? SensorReadoutResolver.Resolve(sensor, configuredReadout).Geometry
-                : new FrameReadoutDescriptor(sensor.WidthPixels, sensor.HeightPixels, 0, 0, sensor.WidthPixels,
-                    sensor.HeightPixels, 1, 1, FrameBinningAlgorithm.IdentityV1,
-                    descriptor.Layout.CfaPattern == ColorFilterArrayPattern.Rggb ? 0 : null,
-                    descriptor.Layout.CfaPattern == ColorFilterArrayPattern.Rggb ? 0 : null);
-            if (actual != expected) reason ??= nameof(CaptureSatelliteReason.CaptureReadoutProfileMismatch);
-        }
+        if (descriptor.Layout.Readout is { } actual && actual != ConfiguredReadout(context.Config.Rig, descriptor.Layout.CfaPattern))
+            reason ??= nameof(CaptureSatelliteReason.CaptureReadoutProfileMismatch);
         byte[]? manifest = null;
         if (snapshot.Snapshot is { } resolved)
         {
@@ -238,14 +214,31 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         };
     }
 
+    internal static ObserverLocation? ResolveObserver(CaptureLocationProvenance? provenance, DateTimeOffset exposureStart,
+        DeploymentLocationSnapshot? configured, IDeploymentLocationStore? store)
+    {
+        if (provenance is null) return null;
+        var location = configured;
+        if (location?.ToProvenance() != provenance || !location.IsEffectiveAt(exposureStart))
+        {
+            try { location = store?.Resolve(provenance, exposureStart); }
+            catch (Exception exception) when (exception is InvalidOperationException or InvalidDataException)
+            {
+                // A later deployment cannot supply the observer for this capture.
+                return null;
+            }
+        }
+        return location is null ? null : new ObserverLocation(location.LatitudeDegrees, location.LongitudeDegrees, location.ElevationMeters);
+    }
+
     internal static CaptureOrbitalPredictionInput CreatePlan(ReconstructionDescriptor descriptor, CameraRigConfig rig,
         ObserverLocation observer, OrbitalTimingFacts timing, VirtualExposureProvenance? virtualShutter, OrbitalTimeData time,
         CaptureSatelliteTracksOptions options, CaptureOrbitalAvailabilityV1 availability, OrbitalSnapshotReadResult snapshot,
         OrbitalSelectionPolicy selectionPolicy)
     {
-        var readout = descriptor.Layout.Readout!;
-        var projection = RigProjectionContextFactory.Create(rig);
-        var geometry = new OrbitalGeometryFacts(OrbitalGeometryBasis.ConfiguredRig, descriptor.Profiles.Rig.Sha256,
+        var readout = ConfiguredReadout(rig, descriptor.Layout.CfaPattern);
+        var projection = RigProjectionContextFactory.CreateReadoutView(RigProjectionContextFactory.CreateNative(rig), readout);
+        var geometry = new OrbitalGeometryFacts(OrbitalGeometryBasis.ConfiguredRig, CameraRigProfileIdentity.ComputeSha256(rig),
             CaptureContractJson.ComputeCanonicalJsonSha256(readout), readout,
             CaptureContractJson.ComputeCanonicalJsonSha256(rig.Optics), null, null,
             OrbitalProjectionCoordinates.ReadoutView, projection,
@@ -254,6 +247,15 @@ internal sealed class CaptureSatelliteTracksProcessingStep(
         return new(descriptor, observer, geometry, timing, model, options.Bounds, availability, snapshot, selectionPolicy,
             options.CatalogNumbers.Select(static n => new OrbitalObjectIdentity("norad", n)),
             rig.HorizonObstruction is null ? null : rig, virtualShutter);
+    }
+
+    private static FrameReadoutDescriptor ConfiguredReadout(CameraRigConfig rig, ColorFilterArrayPattern cfa)
+    {
+        if (rig.Readout is { } readout) return SensorReadoutResolver.Resolve(rig.Sensor, readout).Geometry;
+        var sensor = rig.Sensor;
+        int? cfaOrigin = cfa == ColorFilterArrayPattern.Rggb ? 0 : null;
+        return new(sensor.WidthPixels, sensor.HeightPixels, 0, 0, sensor.WidthPixels, sensor.HeightPixels,
+            1, 1, FrameBinningAlgorithm.IdentityV1, cfaOrigin, cfaOrigin);
     }
 
     private bool MatchesNamedPass(VirtualSkyNamedPass.NamedPassPredictionLineage named, OrbitalSelectionPolicy selection)
