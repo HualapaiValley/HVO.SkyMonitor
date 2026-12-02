@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
+if [[ $# -ne 2 || -z $1 || -z $2 || $1 == -* || $2 == -* ]]; then
   echo "Usage: ./scripts/issue-246:validate-baseline <baseline-five-trial-summary.json> <baseline-five-trial-manifest.json>" >&2
   exit 2
 fi
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# The repository defaults to Linux apphosts. This SDK-only tool runs on the caller's .NET runtime.
+export UseAppHost=false
 exec dotnet run \
   --project "$script_dir/issue-246-baseline/HVO.SkyMonitor.Issue246BaselineValidator.csproj" \
   --configuration Release \
-  -- "$@"
+  -- "$1" "$2"
