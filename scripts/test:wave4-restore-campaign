@@ -525,6 +525,48 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(report["verifiedRemoteBytes"], len(REMOTE))
         self.assertEqual(report["cacheReuseBytes"], len(CACHED))
 
+    def test_shared_version_refill_is_credited_when_the_retried_page_completes(self):
+        def share_cached_raw(entries):
+            raw, _ = self.share_raw(entries)
+            raw["reused"] = True
+
+        self.fixture.entries_edit = share_cached_raw
+        options = replace(self.options, max_batch_retries=1)
+        for recovers in (True, False):
+            with self.subTest(recovers=recovers):
+                self.output = self.root / ("recovered" if recovers else "exhausted")
+                self.fixture.restarted = False
+                attempts = 0
+
+                def refill_then_truncate(request, result):
+                    nonlocal attempts
+                    if not request["request"]["cursor"]["afterGroup"]:
+                        return
+                    attempts += 1
+                    if attempts == 1:
+                        result["objects"][-1]["reused"] = False
+                    if attempts == 1 or not recovers:
+                        self.fixture.file_truncations = 1
+
+                self.fixture.batch_edit = refill_then_truncate
+                if recovers:
+                    report = self.qualify(options=options)
+                    self.assertEqual(report["verdict"], "passed")
+                    expected_credit = [(0, 0), (len(REMOTE), len(CACHED))]
+                    self.assertEqual(report["totalRestoredBytes"], len(REMOTE) + len(CACHED) + len(LOCAL))
+                else:
+                    report = self.assert_failure(r"batch retry limit reached \(interrupted stream\)", options=options)
+                    expected_credit = [(0, len(REMOTE))]
+                    self.assertEqual(report["totalRestoredBytes"], len(REMOTE))
+
+                window = report["windows"]["hour"]
+                self.assertEqual(attempts, 2)
+                self.assertEqual(window["retryAudit"][-1],
+                                 {"route": "file", "batch": 2, "retry": 1, "reason": "interrupted stream"})
+                self.assertEqual([(batch["verifiedRemoteBytes"], batch["cacheReuseBytes"]) for batch in window["batches"]],
+                                 expected_credit)
+                self.assertEqual(report["verifiedRemoteBytes"], len(REMOTE) if recovers else 0)
+
     def test_shared_input_metadata_drift_is_fatal(self):
         self.fixture.entries_edit = self.share_raw
         mutations = {
@@ -683,6 +725,24 @@ class CampaignTests(unittest.TestCase):
         page = report["windows"]["hour"]["batches"][0]
         self.assertNotEqual(page["plannedAvailabilitySha256"], page["availabilitySha256"])
 
+    def test_incomplete_batch_cache_in_use_retries_same_request(self):
+        def cache_in_use_once(_, result):
+            self.fixture.batch_edit = None
+            result.update(state="incomplete", next=None)
+            result["objects"][0].update(state="cache-in-use", version=None, reused=False)
+
+        self.fixture.batch_edit = cache_in_use_once
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["interruptedBatchRetries"], 1)
+        window = report["windows"]["hour"]
+        self.assertEqual(window["retryAudit"][-1],
+                         {"route": "batch", "batch": 1, "retry": 2, "reason": "cache-in-use"})
+        interrupted, blocked, retried, _ = [request for route, request, _ in self.fixture.requests if route == "batch"]
+        self.assertEqual(interrupted, blocked)
+        self.assertEqual(blocked, retried)
+        self.assertEqual(len(window["batches"]), 2)
+
     def test_availability_changes_are_audited_without_allowing_version_drift(self):
         def change(_, result):
             self.fixture.availability_epoch += 1
@@ -810,22 +870,10 @@ class CampaignTests(unittest.TestCase):
             self.fixture.pin_release.set()
             return LEASE_WITNESS
 
-        setsockopt = socket.socket.setsockopt
-        buffers = []
-
-        def record_buffer(sock, level, option, value):
-            result = setsockopt(sock, level, option, value)
-            if (level, option) == (socket.SOL_SOCKET, socket.SO_RCVBUF):
-                buffers.append(value)
-            return result
-
-        with patch.object(socket.socket, "setsockopt", record_buffer):
-            report = self.qualify(lease_hook=witness)
+        report = self.qualify(lease_hook=witness)
         self.assertEqual(report["verdict"], "passed")
         self.assertEqual((report["leasePinAudit"]["inputRevision"], report["leasePinAudit"]["inputRole"]), ("r1", "raw"))
         self.assertTrue(report["leasePinAudit"]["verified"])
-        self.assertEqual(buffers[0], 16 * 1024)
-        self.assertEqual(len(buffers), 2)
 
     def test_pin_minimum_fails_without_falling_back_to_smaller_members(self):
         report = self.qualify(options=replace(self.options, pin_min_bytes=len(REMOTE) + 1),
@@ -983,6 +1031,16 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(report["stablePaginationAndRestartVerified"])
         self.assert_manifest("fail")
 
+    def test_restart_refuses_a_changed_writer_that_is_not_ready(self):
+        def not_ready(audit):
+            return {**self.restart(audit), "ready": False}
+
+        report = self.assert_failure("writer restart and readiness were not witnessed", restart_hook=not_ready)
+        self.assertFalse(report["stablePaginationAndRestartVerified"])
+        self.assertFalse(report["restartCheckpointAudit"]["verified"])
+        self.assertEqual(len(list(self.output.glob("restore-checkpoint-*.json"))), 1)
+        self.assertFalse(any(route == "batch" and restarted for route, _, restarted in self.fixture.requests))
+
     def test_expected_items_from_the_plan_alone_cannot_pass(self):
         report = self.qualify(expected=None)
         self.assertEqual(report["verdict"], "failed")
@@ -1042,6 +1100,28 @@ class CampaignTests(unittest.TestCase):
         self.assertTrue(report["selectionExceedsCache"])
         self.assertEqual(report["windows"]["hour"]["memberRoles"], ["raw"])
         self.assertEqual(report["reasons"], ["no oversized restore selection exercised mixed member roles"])
+
+    def test_evidence_sidecar_does_not_count_as_a_second_payload_role(self):
+        def raw_with_sidecar(entries):
+            entries[1][1][0]["inputs"][0]["role"] = "raw-evidence"
+
+        self.fixture.entries_edit = raw_with_sidecar
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "failed")
+        self.assertTrue(report["selectionExceedsCache"])
+        self.assertEqual(report["windows"]["hour"]["memberRoles"], ["raw", "raw-evidence"])
+        self.assertEqual(report["reasons"], ["no oversized restore selection exercised mixed member roles"])
+
+        def mixed_with_sidecar(entries):
+            raw_with_sidecar(entries)
+            entries[1][1][1]["inputs"][0].update(kind="member", role="preview")
+
+        self.output = self.root / "mixed-payloads"
+        self.fixture.restarted = False
+        self.fixture.entries_edit = mixed_with_sidecar
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["windows"]["hour"]["memberRoles"], ["preview", "raw", "raw-evidence"])
 
     def test_numeric_options_reject_booleans(self):
         for name in ("page_size", "restart_after_batch", "max_batch_retries", "retry_delay_seconds", "timeout_seconds",
@@ -1204,6 +1284,7 @@ class CampaignTests(unittest.TestCase):
         self.assertIn("unrecognized arguments: --pin-min", result.stderr)
 
     def test_cli_exit_status_permissions_and_private_output(self):
+        # Drive a large pinned transfer over loopback with the CLI's real clock.
         self.fixture.archive_payload = b"R" * (48 * 1024 * 1024)
         size = len(self.fixture.archive_payload)
         self.fixture.restart_marker = self.root / "writer-restarted"
@@ -1236,7 +1317,10 @@ class CampaignTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "passed")
             self.assertNotIn(SECRET, result.stdout + result.stderr)
             self.assertEqual(stat.S_IMODE((self.output / EVIDENCE).stat().st_mode), 0o600)
-            self.assertEqual(self.record()["verifiedRemoteBytes"], size)
+            report = self.record()
+            self.assertEqual(report["verifiedRemoteBytes"], size)
+            self.assertTrue(report["leasePinAcrossExpiryVerified"])
+            self.assertEqual(report["leasePinAudit"]["inputBytes"], size)
             self.assertTrue(self.fixture.restart_marker.is_file())
             self.assert_manifest("blocked")
             self.output = self.root / "no-restart"

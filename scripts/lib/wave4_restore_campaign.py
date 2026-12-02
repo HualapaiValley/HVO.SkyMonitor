@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import secrets
 import shlex
-import socket
 import ssl
 import stat
 import subprocess
@@ -38,7 +37,6 @@ MIN_MBPS = Decimal("655")
 MIN_TCP_FRACTION = Decimal("0.7")
 DEFAULT_PIN_MIN_BYTES = 4 * 1024 * 1024
 DEFAULT_LEASE_EXPIRY_TIMEOUT_SECONDS = 600
-PIN_RECEIVE_BUFFER_BYTES = 16 * 1024
 MAX_JSON = 32 * 1024 * 1024
 MAX_EXPECTED_ITEMS_JSON = 256 * 1024 * 1024
 LONG_MAX = (1 << 63) - 1
@@ -244,29 +242,20 @@ class RestoreApi:
                 self.protect_metadata(part)
 
     @contextmanager
-    def response(self, method, path, payload=None, *, pin=False):
+    def response(self, method, path, payload=None):
         connection = (http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout, context=self.tls)
                       if self.https else http.client.HTTPConnection(self.host, self.port, timeout=self.timeout))
         connection.set_debuglevel(0)
         try:
-            receive_buffer = None
-            if pin:
-                connection.connect()
-                sock = connection.sock
-                # Limit receive-ahead while the witness waits, then restore the buffer for the rest of the stream.
-                with suppress(OSError):
-                    original = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, PIN_RECEIVE_BUFFER_BYTES)
-                    receive_buffer = sock, original
             connection.request(method, path, None if payload is None else encode(payload), self.headers)
             with connection.getresponse() as response:
-                yield response, receive_buffer
+                yield response
         finally:
             connection.close()
 
     def cache_ceiling(self):
         try:
-            with self.response("GET", SILO + "status") as (response, _):
+            with self.response("GET", SILO + "status") as response:
                 if response.status in (404, 405, 501):
                     return None
                 require(response.status == 200, f"Silo status refused (HTTP {response.status})")
@@ -281,9 +270,9 @@ class RestoreApi:
             raise QualificationError("could not verify Silo status") from None
 
     @contextmanager
-    def post(self, route, payload, *, pin=False):
+    def post(self, route, payload):
         try:
-            with self.response("POST", RESTORE + route, payload, pin=pin) as (response, receive_buffer):
+            with self.response("POST", RESTORE + route, payload) as response:
                 if 300 <= response.status < 400:
                     raise QualificationError(f"restore {route} refused an HTTP redirect")
                 if response.status == 503 and route != "file":
@@ -307,7 +296,7 @@ class RestoreApi:
                         if state == "integrity-failed":
                             raise QualificationError(f"restore {route} integrity-failed (HTTP 409)")
                 require(response.status == 200, f"restore {route} refused (HTTP {response.status})")
-                yield response, receive_buffer
+                yield response
         except (ssl.SSLError, http.client.InvalidURL):
             raise QualificationError(f"restore {route} could not establish a verified connection") from None
         except (OSError, http.client.HTTPException):
@@ -324,7 +313,7 @@ class RestoreApi:
         return decode(content)
 
     def json(self, route, payload):
-        with self.post(route, payload) as (response, _):
+        with self.post(route, payload) as response:
             return self.read_json(response, route)
 
     @staticmethod
@@ -337,7 +326,7 @@ class RestoreApi:
             raise RetryableRestore("file", "interrupted stream") from None
 
     def verify_file(self, item, length, on_open):
-        with self.post("file", {"input": item, "bytes": length}, pin=on_open is not None) as (response, receive_buffer):
+        with self.post("file", {"input": item, "bytes": length}) as response:
             sums = [value for name, value in response.getheaders() if name.lower() == "x-hvo-content-sha256"]
             require(sums == [item["sha256"]], "restore file X-HVO-Content-Sha256 mismatch")
             declared = response.headers.get_all("Content-Length")
@@ -346,6 +335,7 @@ class RestoreApi:
             digest = hashlib.sha256()
             received = 0
             if on_open is not None:
+                # Start the witness after the server begins streaming the file.
                 first = self.read_file_chunk(response, 1)
                 if not first and not response.chunked:
                     raise RetryableRestore("file", "interrupted stream")
@@ -353,10 +343,6 @@ class RestoreApi:
                 digest.update(first)
                 received = len(first)
                 on_open()
-                if receive_buffer is not None:
-                    sock, original = receive_buffer
-                    with suppress(OSError):
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, original)
             while True:
                 chunk = self.read_file_chunk(response, 256 * 1024)
                 if not chunk:
@@ -960,7 +946,9 @@ class Campaign:
                     reasons.append("lease expiry with an active restore pin was not verified")
             if not exceeds:
                 reasons.append("no verified selection exceeded the configured cache size")
-            elif not any(window["selectionExceedsCache"] and len(window["memberRoles"]) > 1 for window in windows.values()):
+            elif not any(window["selectionExceedsCache"]
+                         and sum(not role.endswith("-evidence") for role in window["memberRoles"]) >= 2
+                         for window in windows.values()):
                 reasons.append("no oversized restore selection exercised mixed member roles")
             if len(configured) > 1:
                 reasons.append("configured cache size changed across restore windows")
