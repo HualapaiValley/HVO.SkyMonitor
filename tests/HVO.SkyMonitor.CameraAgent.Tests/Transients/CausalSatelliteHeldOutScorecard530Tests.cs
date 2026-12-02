@@ -16,12 +16,12 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 [DoNotParallelize]
 public sealed class CausalSatelliteHeldOutScorecard530Tests
 {
-    private const string CohortId = "530-s8-heldout-v1";
-    private const string FrozenSha256 = "0CDDDB25B2A81FB251FD1163D339B2E8DFDF786CA483E666B22DDD0241A4214A";
+    private const string CohortId = "530-s8-heldout-v2";
+    private const string FrozenSha256 = "28DB917836669F174B59567B9614EA82C117AD9C3A4D50602BCF266576078668";
     private const string Dataset = "fixture:orbital";
     private const string Agent = "linear-camera";
     private const int Size = 512;
-    private static readonly DateTimeOffset Start = new(2026, 10, 23, 3, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset Start = new(2026, 10, 24, 3, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan Exposure = TimeSpan.FromSeconds(1);
     private static readonly ObserverLocation Observer = new(0, 0, 0);
     private static readonly AstrometricClockFacts Clock = new("capture-clock", AstrometricClockSynchronization.Synchronized, .002, null);
@@ -29,7 +29,7 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
         new(Agent, Size, Size, 2, SensorColorMode.Mono, CameraPixelFormat.Mono16),
         new("EquidistantFisheye", 0, 180, 0, LensKind.Fisheye, Size / 2, Size / 2, 232,
             FocalLengthXPixels: 144, CalibrationVersion: Agent),
-        new(90, 0, 17), new(Exposure, Exposure, Exposure, 1, 1),
+        new(72, 243, 17), new(Exposure, Exposure, Exposure, 1, 1),
         Readout: new(new(0, 0, Size, Size), 1, 1, FrameBinningAlgorithm.IdentityV1, CameraPixelFormat.Mono16,
             16, 16, FrameSamplePacking.ByteAligned, FrameStoredCodeTransform.IdentityV1, FrameLevelCodeSpace.StoredContainer,
             0, ushort.MaxValue));
@@ -57,10 +57,10 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
     private static Case[] CreateCohort()
     {
         const string iss = "25544", starlinkA = "56838", starlinkB = "65283", vanguard = "5";
-        var bright = new Sensor(530801, 216, 236, 1, 0, 37, 3200);
-        var nominal = new Sensor(530802, 228, 248, 1, 0, 39, 1050);
-        var faint = new Sensor(530803, 225, 244, 1, 0, 37, 112);
-        var parallel = new Sensor(530804, 222, 258, 1, 0, 39, 1050);
+        var bright = new Sensor(531801, 216, 236, 1, 0, 37, 3200);
+        var nominal = new Sensor(531802, 228, 248, 1, 0, 39, 1050);
+        var faint = new Sensor(531803, 225, 244, 1, 0, 37, 112);
+        var parallel = new Sensor(531804, 222, 258, 1, 0, 39, 1050);
         var issBright = new PathSpec(iss, 216.5, 236.5, 252.5, 236.5);
         var issNominal = new PathSpec(iss, 228.5, 248.5, 266.5, 248.5);
         var issFaint = new PathSpec(iss, 225.5, 245.15, 261.5, 245.15);
@@ -83,15 +83,15 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
                 new(Scenario.Starlink, Brightness.Nominal, starlinkB, Disposition.LikelySatellite, Reason.Compared, 1)),
             new("06-starlink-ambiguous", parallel, ambiguousPair,
                 new(Scenario.Starlink, Brightness.Nominal, starlinkB, Disposition.Ambiguous, Reason.CompetingTracks, 2)),
-            new("07-vanguard", new(530805, 237, 273, 1, 0, 37, 1080), new(Coverage.Complete, new PathSpec(vanguard, 237.5, 273.5, 273.5, 273.5)),
+            new("07-vanguard", new(531805, 237, 273, 1, 0, 37, 1080), new(Coverage.Complete, new PathSpec(vanguard, 237.5, 273.5, 273.5, 273.5)),
                 new(Scenario.Inactive, Brightness.Nominal, vanguard, Disposition.LikelySatellite, Reason.Compared, 1)),
-            new("08-vanguard-near-miss", new(530806, 228, 250, 1, 0, 37, 112), new(Coverage.Complete, new PathSpec(vanguard, 228.5, 252.15, 264.5, 252.15)),
+            new("08-vanguard-near-miss", new(531806, 228, 250, 1, 0, 37, 112), new(Coverage.Complete, new PathSpec(vanguard, 228.5, 252.15, 264.5, 252.15)),
                 new(Scenario.Inactive, Brightness.FaintBoundary, vanguard, Disposition.Unidentified, Reason.NoPlausibleTrack)),
-            new("09-collinear-meteor", new(530807, 239, 225, 1, 0, 14, 1100), new(Coverage.Complete, new PathSpec(vanguard, 230.5, 225.5, 262.5, 225.5)), meteor),
-            new("10-crossing-meteor", new(530808, 244, 222, 0, 1, 37, 3300), new(Coverage.Complete, new PathSpec(iss, 225.5, 240.5, 263.5, 240.5)),
+            new("09-collinear-meteor", new(531807, 239, 225, 1, 0, 14, 1100), new(Coverage.Complete, new PathSpec(vanguard, 230.5, 225.5, 262.5, 225.5)), meteor),
+            new("10-crossing-meteor", new(531808, 244, 222, 0, 1, 37, 3300), new(Coverage.Complete, new PathSpec(iss, 225.5, 240.5, 263.5, 240.5)),
                 meteor with { Brightness = Brightness.Bright }),
-            new("11-wrong-shutter-meteor", new(530809, 212, 267, 1, 0, 37, 1400), new(Coverage.Complete, new PathSpec(iss, 248.5, 267.5, 284.5, 267.5)), meteor),
-            new("12-aircraft-pulses", new(530810, 237, 286, 1, 0, 39, 3600, Pattern.Pulse), new(Coverage.Complete, new PathSpec(starlinkA, 237.5, 278.5, 275.5, 278.5)),
+            new("11-wrong-shutter-meteor", new(531809, 212, 267, 1, 0, 37, 1400), new(Coverage.Complete, new PathSpec(iss, 248.5, 267.5, 284.5, 267.5)), meteor),
+            new("12-aircraft-pulses", new(531810, 237, 286, 1, 0, 39, 3600, Pattern.Pulse), new(Coverage.Complete, new PathSpec(starlinkA, 237.5, 278.5, 275.5, 278.5)),
                 new(Scenario.Aircraft, Brightness.Bright, null, Disposition.Unidentified, Reason.NoPlausibleTrack)),
             new("13-quiet-sky", nominal with { Pattern = Pattern.Sky, Signal = 0 }, new(Coverage.Complete, issNominal), control),
             new("14-shutter-dark", nominal with { Pattern = Pattern.Dark, Signal = 0 }, new(Coverage.WeakGeometry, issNominal), control),
@@ -251,7 +251,7 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
                 new(BuiltInProcessingRecipes.MeasuredStellarAssociationsInputName, ProcessingAuxiliaryInputKind.Artifact,
                     ProcessingInputSelector.RecipeResult(measured.Role, measured.Variant, measured.RecipeIdentitySha256), ArtifactId: measured.ArtifactId)]);
         var outcome = await executor.ExecuteAsync(request, token).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status, outcome.ReasonCode);
+        Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status, $"{outcome.ReasonCode} {outcome.Field}, raw {capture.RawSha256}");
         var solution = MeasuredAstrometryJson.Parse(Assert.ContainsSingle(outcome.Products).Payload);
         var calibration = new AstrometricCalibration(Projection, Rig.Optics.CalibrationVersion, capture.MeasuredLayoutSha256);
         return (solution, solution.Assessment.HasMeasuredMapping ? MeasuredAstrometryJson.ReconstructMapping(solution, calibration, associations) : null);
@@ -341,19 +341,27 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
         var fingerprint = Fingerprint(cases, measurements.Select(m => m.Input.Extraction.OrderedSources
             .Select(s => s.Source.Locator.Artifact.ChecksumSha256).ToArray()));
         Assert.AreEqual(FrozenSha256, fingerprint);
+        // A scoring run requires usable measured inputs for every declared qualified row.
+        var fits = new List<(MeasuredAstrometrySolutionV1 Solution, AstrometricMapping? Mapping)>();
+        foreach (var (row, measurement) in cases.Zip(measurements))
+        {
+            var weak = row.Forecast.Coverage == Coverage.WeakGeometry;
+            var fit = await FitAsync(field, measurement.Target, weak, token).ConfigureAwait(false);
+            Assert.AreEqual(!weak, fit.Solution.Uncertainty?.IsAvailable == true, row.Id);
+            fits.Add(fit);
+        }
         var root = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Nominal");
         var eop = await File.ReadAllBytesAsync(Path.Combine(root, "predicted-2026.finals2000A"), token).ConfigureAwait(false);
         var leapSeconds = await File.ReadAllBytesAsync(Path.Combine(root, "leap-seconds.list"), token).ConfigureAwait(false);
         var time = OrbitalTimeData.FromFinals2000A(eop, leapSeconds);
         var results = new List<Result>();
-        foreach (var (row, measurement) in cases.Zip(measurements))
+        foreach (var (row, measurement, fit) in cases.Zip(measurements, fits))
         {
             var prediction = ReadForecast(measurement.Target.Descriptor, row.Forecast, time);
-            var (solution, mapping) = await FitAsync(field, measurement.Target, row.Forecast.Coverage == Coverage.WeakGeometry, token).ConfigureAwait(false);
+            var (solution, mapping) = fit;
             var assessment = CausalSatelliteAssociation.Assess(measurement.Input, prediction, solution, mapping, token);
             Assert.AreEqual(prediction.Pin, assessment.Prediction, row.Id);
             Assert.AreEqual(solution.SolutionIdentitySha256, assessment.Astrometry?.SolutionSha256, row.Id);
-            Assert.AreEqual(row.Forecast.Coverage != Coverage.WeakGeometry, solution.Uncertainty?.IsAvailable == true, row.Id);
             results.Add(Score(row, measurement.Input, prediction.Product?.Tracks ?? [], solution.UncertaintyReasonCode, assessment));
             if (row.Id == "02-iss-nominal")
             {
