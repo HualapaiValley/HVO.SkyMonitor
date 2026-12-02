@@ -541,23 +541,28 @@ the complete executed scope, including separately held work.
 ### Validate a bundle
 
 Run `./scripts/verify:wave4-silo-evidence --manifest /path/to/manifest.json`
-from the repository root with Python 3.11 or later. The CLI enforces exact
-decimal arithmetic and owner-only permissions for live bundles. It validates
-with `jsonschema >= 4.2` or uses its built-in standard-library fallback when
-the package is absent. Use `--require-jsonschema` to require the package
-and `--json` for machine-readable output. Run the CLI without arguments to
-check the committed example.
+from the repository root with Python 3.11 or later. Both the CLI and the inline
+reference validate the manifest against the schema and use exact decimal
+arithmetic. When using `jsonschema`, both self-test `date-time` and `uniqueItems`
+validation. Only the CLI enforces owner-only permissions for live bundles and
+checks bundle quiescence during verification.
+
+The CLI validates with `jsonschema >= 4.2` or uses its built-in standard-library
+fallback when the package is absent. Use `--require-jsonschema` to require the
+package and `--json` for machine-readable output. Run the CLI without arguments
+to check the committed example.
 
 Run the self-contained reference below with `jsonschema >= 4.2` in a trusted
-Python environment. Releases 4.0.0 through 4.1.2 can miss non-adjacent duplicates
-when applying `uniqueItems`. `-P` enables Python’s safe-path mode for stdin and
-keeps the current directory off the implicit import path. The command also
-clears `PYTHONPATH`. `SCHEMA` and `MANIFEST` default to the committed schema and
-example. Set them to the trusted schema path and the selected manifest when
+Python environment. Releases 4.0.0 through 4.1.2 check only the first pair
+when they sort an array for `uniqueItems`, so they can miss duplicates such as
+`["a", "b", "b"]` and `["b", "a", "b"]`. `-P` enables Python’s safe-path mode for
+stdin and keeps the current directory off the implicit import path. The command
+also clears `PYTHONPATH`. `SCHEMA` and `MANIFEST` default to the committed schema
+and example. Set them to the trusted schema path and the selected manifest when
 checking a live bundle. Use RFC 3339 UTC timestamps with a `T` or `t` separator,
 a `Z` or `z` suffix, hours `00`–`23`, minutes and seconds `00`–`59`, and up to
 nine fractional digits. The reference checks calendar dates with the standard
-library and self-tests `date-time` and `uniqueItems` validation.
+library.
 
 ```bash
 SCHEMA=${SCHEMA:-docs/silo-qualification/wave4-silo-qualification-evidence.schema.json}

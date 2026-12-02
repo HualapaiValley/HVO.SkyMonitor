@@ -51,6 +51,7 @@ def supports_inline_validator():
 def run_command(command, *, source=None, manifest=None):
     env = os.environ.copy()
     env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', os.defpath)}"
+    env.pop("PYTHONPATH", None)
     env.pop("SCHEMA", None)
     env.pop("MANIFEST", None)
     if manifest is not None:
@@ -112,10 +113,12 @@ def bundle_cases(workspace):
     )
     yield "recovery precision", bundle_path(workspace, "recovery", recovery, artifacts), "recordedAt precedes"
 
+    evidence_path = ("tracks", "populated", "results", "evidence")
     fault_windows = ("tracks", "powerLoss", "results", "faultWindows")
     first_boot = live["tracks"]["powerLoss"]["results"]["faultWindows"]["admission"]["bootIdBefore"]
     for name, path, value, rejection in (
-        ("duplicate-evidence", ("tracks", "populated", "results", "evidence"), ["a.json", "b.json", "a.json"], "unique"),
+        ("duplicate-evidence", evidence_path, ["a.json", "b.json", "a.json"], "unique"),
+        ("duplicate-evidence-second-pair", evidence_path, ["b.json", "a.json", "b.json"], "unique"),
         ("invalid-date", ("recordedAt",), "2026-02-30T00:00:00Z", "date-time"),
         ("synthetic-pass", ("executionMode",), "synthetic-example", r"\btracks\b"),
         ("same-boot", (*fault_windows, "admission", "bootIdAfter"), first_boot, "bootIdAfter must differ"),
@@ -158,6 +161,9 @@ class PlanVerifierParityTests(unittest.TestCase):
         section, shell, python = extract_validator()
         self.assertIn("./scripts/verify:wave4-silo-evidence", section)
         self.assertIn("jsonschema >= 4.2", section)
+        for flag in ("--manifest", "--require-jsonschema", "--json"):
+            self.assertRegex(section, rf"(?:\s|`){flag}(?=\s|`)")
+
         compile(python, f"{PLAN} (Validate a bundle)", "exec")
         syntax = run_command(["bash", "-n"], source=shell)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
@@ -184,6 +190,28 @@ class PlanVerifierParityTests(unittest.TestCase):
                 else:
                     self.assertTrue(inline.stderr.startswith("invalid evidence bundle"), inline.stderr)
                     self.assertRegex(inline.stderr, rejection)
+
+    def test_inline_unique_items_self_test_rejects_sorted_first_pair_bug(self):
+        if not supports_inline_validator():
+            self.skipTest("optional jsonschema >= 4.2 not installed")
+        from jsonschema import Draft202012Validator
+
+        _, _, python = extract_validator()
+        schema = PLAN.with_name("wave4-silo-qualification-evidence.schema.json")
+        manifest = PLAN.parent / "examples" / "wave4-silo-qualification-evidence.example.json"
+
+        def sorted_first_pair_is_unique(items):
+            ordered = sorted(items)
+            return len(ordered) < 2 or ordered[0] != ordered[1]
+
+        # Find the keyword implementation on both older and newer jsonschema releases.
+        keyword_module = Draft202012Validator.VALIDATORS["uniqueItems"].__module__
+        with (
+            patch(f"{keyword_module}.uniq", sorted_first_pair_is_unique),
+            patch.object(sys, "argv", [str(PLAN), str(schema), str(manifest)]),
+            self.assertRaisesRegex(SystemExit, "uniqueItems self-test failed"),
+        ):
+            exec(compile(python, f"{PLAN} (Validate a bundle)", "exec"), {})
 
 
 if __name__ == "__main__":
