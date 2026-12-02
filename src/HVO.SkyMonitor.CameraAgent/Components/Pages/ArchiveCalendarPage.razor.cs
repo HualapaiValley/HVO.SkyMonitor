@@ -283,6 +283,34 @@ public sealed partial class ArchiveCalendarPage : ComponentBase, IAsyncDisposabl
 
     internal static string DayUrl(DateOnly date) => FormattableString.Invariant($"/archive/day/{date:yyyy-MM-dd}");
 
+    internal static string DayUrl(ObservingDay day)
+        => DayUrl(day.Date) + "?calendar=" + Uri.EscapeDataString(day.CalendarVersion);
+
+    internal static string WithDayReturn(string destination, ObservingDay day)
+        => Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString(destination, "returnUrl", DayUrl(day));
+
+    internal static string? SelectedDayReturn(string? value)
+    {
+        const string prefix = "/archive/day/";
+        if (value is null || !value.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        var parts = value[prefix.Length..].Split("?calendar=", StringSplitOptions.None);
+        return parts.Length == 2 && parts[1] is ObservingDayCalendar.LegacyNoonVersion or SunriseReportingPeriod.CurrentVersion &&
+            DateOnly.TryParseExact(parts[0], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) &&
+            day >= ObservingDayPage.MinimumDate && day <= ObservingDayPage.MaximumDate ? value : null;
+    }
+
+    internal static ObservingDay? ResolveDayReturn(string? value, ObservingDayCalendar calendar)
+    {
+        if (SelectedDayReturn(value) is not { } url) return null;
+        var split = url.IndexOf("?calendar=", StringComparison.Ordinal);
+        var date = DateOnly.ParseExact(url["/archive/day/".Length..split], "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        try { return calendar.SelectVersion(url[(split + "?calendar=".Length)..]).Resolve(date); }
+        catch (ReportingPeriodUnavailableException) { return null; }
+    }
+
+    internal static string ObservedCandidatesUrl(ObservingDay day) => WithDayReturn(FormattableString.Invariant(
+        $"/transients?from={day.StartUtc.UtcDateTime:yyyy-MM-ddTHH:mm:ss.fffffff}&to={day.EndUtc.AddTicks(-1).UtcDateTime:yyyy-MM-ddTHH:mm:ss.fffffff}&time=observation"), day);
+
     // Day links hand the night's UTC boundaries to the filter-backed pages so
     // the same evidence is selected there; the archive's inclusive upper bound
     // excludes the next night's first millisecond.

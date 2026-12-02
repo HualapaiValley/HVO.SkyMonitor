@@ -255,6 +255,9 @@ internal sealed partial class SqliteRawCaptureJournal(
                 'ix_capture_lane_work_backlog', 'ix_capture_lane_work_raw', 'ix_capture_lane_work_ordered',
                 'transient_event_identities', 'transient_candidates', 'transient_candidate_sources',
                 'ix_transient_candidates_backlog', 'ix_transient_candidates_operator',
+                'transient_observation_bounds', 'ix_transient_observation_position', 'ix_transient_observation_long_end',
+                'tr_observation_candidate_insert', 'tr_observation_candidate_update', 'tr_observation_source_insert',
+                'tr_observation_source_update', 'tr_observation_source_delete',
                 'ix_transient_candidate_sources_raw',
                  'transient_runtime_policy', 'transient_capture_work', 'transient_candidate_conflicts',
                  'transient_runtime_operations', 'ix_transient_runtime_operations_target',
@@ -280,7 +283,7 @@ internal sealed partial class SqliteRawCaptureJournal(
                    'tr_named_equipment_revisions_no_delete', 'tr_named_rig_revisions_immutable',
                    'tr_named_rig_revisions_no_delete');
             """, cancellationToken).ConfigureAwait(false);
-        if (schemaObjectCount != 75)
+        if (schemaObjectCount != 83)
         {
             throw new InvalidDataException("Raw ingress SQLite schema is incomplete or drifted; fresh install required.");
         }
@@ -2427,7 +2430,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     private const string TransientEventIdentityColumns =
         "event_id,agent_id,created_unix_ms";
     private const string TransientCandidateColumns =
-        "candidate_id,event_id,agent_id,mode,required,reservation_identity_sha256,state,phase,candidate_payload,candidate_payload_sha256,finalization_payload,finalization_receipt_identity_sha256,submission_payload,submission_identity_sha256,acknowledgement_payload,acknowledgement_payload_sha256,source_hold_released,quarantine_reason,timeout_unix_ms,created_unix_ms,updated_unix_ms,candidate_state";
+        "candidate_id,event_id,agent_id,mode,required,reservation_identity_sha256,state,phase,candidate_payload,candidate_payload_sha256,finalization_payload,finalization_receipt_identity_sha256,submission_payload,submission_identity_sha256,acknowledgement_payload,acknowledgement_payload_sha256,source_hold_released,quarantine_reason,timeout_unix_ms,created_unix_ms,updated_unix_ms,candidate_state,first_observed_utc_ticks,last_observed_utc_ticks";
     private const string TransientCandidateSourceColumns =
         "candidate_id,source_ordinal,evidence_id,raw_capture_row_id,source_schema,locator_schema,locator_kind,artifact_id,artifact_role,artifact_variant,recipe_identity_sha256,checksum_sha256,observation_started_utc_ticks,observation_ended_utc_ticks,timing_quality,timing_source,timing_version";
     private const string TransientRuntimePolicyColumns =
@@ -3056,7 +3059,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             ON transient_runtime_operations(raw_capture_row_id, operation_id DESC);
         """;
 
-    private const string TransientSchemaSql = """
+    private static readonly string TransientSchemaSql = """
         CREATE TABLE IF NOT EXISTS transient_runtime_policy (
             policy_key INTEGER PRIMARY KEY CHECK (policy_key = 1),
             mode TEXT NOT NULL CHECK (mode IN ('off', 'edge', 'central', 'hybrid')),
@@ -3092,6 +3095,8 @@ internal sealed partial class SqliteRawCaptureJournal(
             created_unix_ms INTEGER NOT NULL,
             updated_unix_ms INTEGER NOT NULL,
             candidate_state TEXT CHECK (candidate_state IS NULL OR candidate_state IN ('PendingContext', 'Provisional', 'Complete', 'Rejected')),
+            first_observed_utc_ticks INTEGER,
+            last_observed_utc_ticks INTEGER,
             FOREIGN KEY (event_id) REFERENCES transient_event_identities(event_id)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS transient_candidate_sources (
@@ -3149,7 +3154,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             ON transient_candidate_conflicts(observed_unix_ms, conflict_id);
         CREATE INDEX IF NOT EXISTS ix_transient_candidate_conflicts_candidate
             ON transient_candidate_conflicts(candidate_id, conflict_id);
-        """;
+        """ + "\n" + TransientObservationIndex.SchemaSql;
 
     private const string InsertCaptureSql = """
         INSERT INTO raw_captures(
