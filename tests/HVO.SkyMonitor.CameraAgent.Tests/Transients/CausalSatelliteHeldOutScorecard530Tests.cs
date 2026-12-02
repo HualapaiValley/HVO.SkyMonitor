@@ -397,6 +397,10 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
         foreach (var coverage in Enum.GetValues<Coverage>())
             strata.Add(Summarize($"Coverage/{coverage}", results.Where(r => r.Specification.Forecast.Coverage == coverage)));
 
+        var combinations = results.GroupBy(r => (r.Specification.Truth.Scenario, r.Specification.Truth.Brightness, r.Specification.Forecast.Coverage));
+        foreach (var group in combinations)
+            strata.Add(Summarize($"Joint/{group.Key.Scenario}/{group.Key.Brightness}/{group.Key.Coverage}", group));
+
         var bytes = OrbitalContract.SerializeCanonical(new { CohortId, Fingerprint = fingerprint, Cases = results, Strata = strata });
         var path = Path.Combine(TestContext.TestRunDirectory!, CohortId + "-scorecard.json");
         await File.WriteAllBytesAsync(path, bytes, token).ConfigureAwait(false);
@@ -559,5 +563,20 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
         | Coverage/Missing | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
         | Coverage/Clipped | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
         | Coverage/WeakGeometry | 2 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/1 [0.0000, 0.7935] | 0/0 — |
+        | Joint/ISS/Bright/Complete | 1 | 1/1 [0.2065, 1.0000] | 1/1 [0.2065, 1.0000] | 0/0 — | 0/0 — |
+        | Joint/ISS/Nominal/Complete | 1 | 1/1 [0.2065, 1.0000] | 1/1 [0.2065, 1.0000] | 0/0 — | 0/0 — |
+        | Joint/ISS/FaintBoundary/Complete | 2 | 1/2 [0.0945, 0.9055] | 1/2 [0.0945, 0.9055] | 0/0 — | 0/0 — |
+        | Joint/Starlink/Nominal/Complete | 2 | 2/2 [0.3424, 1.0000] | 1/2 [0.0945, 0.9055] | 0/0 — | 0/0 — |
+        | Joint/Inactive/Nominal/Complete | 1 | 1/1 [0.2065, 1.0000] | 1/1 [0.2065, 1.0000] | 0/0 — | 0/0 — |
+        | Joint/Inactive/FaintBoundary/Complete | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+        | Joint/Meteor/Nominal/Complete | 2 | 2/2 [0.3424, 1.0000] | 0/0 — | 0/2 [0.0000, 0.6576] | 0/2 [0.0000, 0.6576] |
+        | Joint/Meteor/Bright/Complete | 1 | 1/1 [0.2065, 1.0000] | 0/0 — | 0/1 [0.0000, 0.7935] | 0/1 [0.0000, 0.7935] |
+        | Joint/Aircraft/Bright/Complete | 1 | 1/1 [0.2065, 1.0000] | 0/0 — | 0/1 [0.0000, 0.7935] | 0/0 — |
+        | Joint/Control/NoStreak/Complete | 3 | 0/0 — | 0/0 — | 0/3 [0.0000, 0.5615] | 0/0 — |
+        | Joint/Control/NoStreak/WeakGeometry | 1 | 0/0 — | 0/0 — | 0/1 [0.0000, 0.7935] | 0/0 — |
+        | Joint/Degraded/Nominal/Stale | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+        | Joint/Degraded/Nominal/Missing | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+        | Joint/Degraded/Bright/Clipped | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+        | Joint/Degraded/FaintBoundary/WeakGeometry | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
         """;
 }

@@ -26,7 +26,7 @@ Each rate has one opportunity per eligible row. The four acceptance gates apply 
 | False-match rate | Rows with any plausible satellite alternative on any detected candidate | All meteor, aircraft-like and control rows, including empty extractions | 0/8 |
 | Meteor-misclassification rate | Rows with any measured candidate classified LikelySatellite | All injected meteors, regardless of extraction success | 0/3 |
 
-For each marginal scenario, brightness and coverage stratum, report the eligible count and two-sided 95% Wilson score interval. With p = k/n and z = 1.959963984540054, the endpoints are (p + z²/(2n) ± z √(p(1−p)/n + z²/(4n²))) / (1 + z²/n). Use the exact endpoint 0 for k = 0 and 1 for k = n. For n = 0, report 0/0 and an undefined interval. Display endpoints as proportions to four decimal places. The intervals describe this designed set of trials. Shared captures and the selected difficulty mix limit inference to field prevalence or physical sensitivity.
+For each marginal stratum and populated combination of scenario, brightness and coverage, report the eligible count and two-sided 95% Wilson score interval. With p = k/n and z = 1.959963984540054, the endpoints are (p + z²/(2n) ± z √(p(1−p)/n + z²/(4n²))) / (1 + z²/n). Use the exact endpoint 0 for k = 0 and 1 for k = n. For n = 0, report 0/0 and an undefined interval. Display endpoints as proportions to four decimal places. The intervals describe this designed set of trials. Shared captures and the selected difficulty mix limit inference to field prevalence or physical sensitivity.
 
 The bright stratum uses peak injected streak signal of at least 3000 ADU. The nominal stratum spans 200 through 2999 ADU. Faint-boundary spans 1 through 199 ADU. Controls have no optical streak brightness and form their own stratum. A persistent hot pixel is a sensor artifact. Coverage is declared from the supplied snapshot, track and astrometric support. The private source key and scorecard categories stay with the evaluator. The association receives catalog IDs from retained predicted-track evidence.
 
@@ -55,6 +55,28 @@ All 20 rows met their frozen case expectations and every cell below matched the 
 | Coverage/Missing | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
 | Coverage/Clipped | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
 | Coverage/WeakGeometry | 2 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/1 [0.0000, 0.7935] | 0/0 — |
+
+### Joint strata
+
+Each row below is one populated intersection. Together they account for all 20 trials. The other 125 of the 140 possible intersections have zero trials, so all four metrics there are 0/0 with undefined intervals.
+
+| Scenario / brightness / coverage | Rows | Detection recall | Match recall | False-match rate | Meteor misclassification |
+| --- | ---: | --- | --- | --- | --- |
+| Joint/ISS/Bright/Complete | 1 | 1/1 [0.2065, 1.0000] | 1/1 [0.2065, 1.0000] | 0/0 — | 0/0 — |
+| Joint/ISS/Nominal/Complete | 1 | 1/1 [0.2065, 1.0000] | 1/1 [0.2065, 1.0000] | 0/0 — | 0/0 — |
+| Joint/ISS/FaintBoundary/Complete | 2 | 1/2 [0.0945, 0.9055] | 1/2 [0.0945, 0.9055] | 0/0 — | 0/0 — |
+| Joint/Starlink/Nominal/Complete | 2 | 2/2 [0.3424, 1.0000] | 1/2 [0.0945, 0.9055] | 0/0 — | 0/0 — |
+| Joint/Inactive/Nominal/Complete | 1 | 1/1 [0.2065, 1.0000] | 1/1 [0.2065, 1.0000] | 0/0 — | 0/0 — |
+| Joint/Inactive/FaintBoundary/Complete | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+| Joint/Meteor/Nominal/Complete | 2 | 2/2 [0.3424, 1.0000] | 0/0 — | 0/2 [0.0000, 0.6576] | 0/2 [0.0000, 0.6576] |
+| Joint/Meteor/Bright/Complete | 1 | 1/1 [0.2065, 1.0000] | 0/0 — | 0/1 [0.0000, 0.7935] | 0/1 [0.0000, 0.7935] |
+| Joint/Aircraft/Bright/Complete | 1 | 1/1 [0.2065, 1.0000] | 0/0 — | 0/1 [0.0000, 0.7935] | 0/0 — |
+| Joint/Control/NoStreak/Complete | 3 | 0/0 — | 0/0 — | 0/3 [0.0000, 0.5615] | 0/0 — |
+| Joint/Control/NoStreak/WeakGeometry | 1 | 0/0 — | 0/0 — | 0/1 [0.0000, 0.7935] | 0/0 — |
+| Joint/Degraded/Nominal/Stale | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+| Joint/Degraded/Nominal/Missing | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+| Joint/Degraded/Bright/Clipped | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
+| Joint/Degraded/FaintBoundary/WeakGeometry | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
 
 ## Per-case evidence
 
@@ -99,6 +121,6 @@ flock --close /tmp/hvo-heavy-gate.lock dotnet test \
 python3 -c 'import os, shutil; shutil.rmtree(os.environ["TMPDIR"])'
 ```
 
-The TRX attachment `530-s8-heldout-v2-scorecard.json` contains the full-precision Wilson endpoints and all 20 case records. Each record retains its sensor settings, private expectation, raw source hashes and capture IDs, extraction receipt, measured geometry and signal features, full sampled prediction tracks, astrometry and forecast pins, and the assessment with every ranked alternative and component residual. Its SHA-256 on this host was `931755D05BC2150371E409C2ED83604293B5DE96C1910B35A898ACE626625D57`.
+The TRX attachment `530-s8-heldout-v2-scorecard.json` contains the full-precision Wilson endpoints and all 20 case records. Each record retains its sensor settings, private expectation, raw source hashes and capture IDs, extraction receipt, measured geometry and signal features, full sampled prediction tracks, astrometry and forecast pins, and the assessment with every ranked alternative and component residual. Its SHA-256 on this host was `1A7087A13240FEA06F72F85FC862001C370E97C82385015D0E53A6CA21FB5B49`.
 
 [Executable cohort and scorer](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/CausalSatelliteHeldOutScorecard530Tests.cs) · [Earlier raw-scene qualification](causal-satellite-association-530.md) · [Issue #530, operator refinement AC 1 and 5](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530)
