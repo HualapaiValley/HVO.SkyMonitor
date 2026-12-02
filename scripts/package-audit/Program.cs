@@ -1,6 +1,8 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 if (args.Length != 3)
 {
@@ -8,16 +10,27 @@ if (args.Length != 3)
     return 2;
 }
 
-var vulnerabilities = ReadFindings(args[0], "vulnerabilities");
-var deprecated = ReadFindings(args[1], "deprecationReasons");
-var allowlist = JsonSerializer.Deserialize<AllowlistEntry[]>(File.ReadAllText(args[2]), AuditJson.Options)
-    ?? throw new InvalidDataException($"Package allowlist '{args[2]}' is invalid.");
+Finding[] vulnerabilities;
+Finding[] deprecated;
+AllowlistEntry[] allowlist;
+try
+{
+    vulnerabilities = ReadInput(args[0], json => ReadFindings(json, "vulnerabilities"));
+    deprecated = ReadInput(args[1], json => ReadFindings(json, "deprecationReasons"));
+    allowlist = ReadInput(args[2], ReadAllowlist);
+}
+catch (InvalidDataException exception)
+{
+    Console.Error.WriteLine($"Package audit failed: {exception.Message}");
+    return 2;
+}
+
 var failures = new List<string>();
+var today = DateOnly.FromDateTime(DateTime.UtcNow);
 
 foreach (var finding in vulnerabilities)
 {
-    failures.Add(
-        $"vulnerable {finding.DependencyType} package {finding.Id} {finding.Version} in {finding.Project}: {string.Join(", ", finding.Details)}");
+    failures.Add($"vulnerable {Describe(finding)}: {string.Join(", ", finding.Details)}");
 }
 
 foreach (var entry in allowlist)
@@ -27,7 +40,7 @@ foreach (var entry in allowlist)
     {
         failures.Add($"allowlist entry {entry.Id} {entry.Version} has invalid expiry '{entry.ExpiresOn}'");
     }
-    else if (expiry < DateOnly.FromDateTime(DateTime.UtcNow))
+    else if (expiry < today)
     {
         failures.Add($"allowlist entry {entry.Id} {entry.Version} expired on {entry.ExpiresOn}");
     }
@@ -40,11 +53,15 @@ foreach (var entry in allowlist)
 
 foreach (var finding in deprecated)
 {
-    var entry = allowlist.SingleOrDefault(item => item.Matches(finding));
-    if (entry is null)
+    var matches = allowlist.Count(item => item.Matches(finding));
+    if (matches == 0)
     {
-        failures.Add(
-            $"deprecated {finding.DependencyType} package {finding.Id} {finding.Version} in {finding.Project}: {string.Join(", ", finding.Details)}");
+        var alternative = finding.AlternativePackage is null ? "" : $"; alternative: {finding.AlternativePackage}";
+        failures.Add($"deprecated {Describe(finding)}: {string.Join(", ", finding.Details)}{alternative}");
+    }
+    else if (matches > 1)
+    {
+        failures.Add($"duplicate allowlist entries for deprecated {Describe(finding)}");
     }
 }
 
@@ -75,21 +92,82 @@ Console.WriteLine(
     $"Package audit passed: no vulnerabilities; {deprecated.Length} exact deprecated package occurrences reviewed.");
 return 0;
 
-static Finding[] ReadFindings(string path, string detailProperty)
+static T ReadInput<T>(string path, Func<string, T> parse)
 {
-    using var document = JsonDocument.Parse(File.ReadAllText(path));
-    var findings = new List<Finding>();
-    foreach (var project in document.RootElement.GetProperty("projects").EnumerateArray())
+    try
     {
-        var projectPath = NormalizeProjectPath(project.GetProperty("path").GetString() ?? "unknown project");
-        if (!project.TryGetProperty("frameworks", out var frameworks))
+        var json = File.ReadAllText(path, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true, throwOnInvalidBytes: true));
+        return parse(json);
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException)
+    {
+        throw new InvalidDataException($"'{path}': {exception.Message}", exception);
+    }
+}
+
+static AllowlistEntry[] ReadAllowlist(string json)
+{
+    var entries = JsonSerializer.Deserialize<AllowlistEntry[]>(json, AuditJson.Options)
+        ?? throw new JsonException("Allowlist must be a JSON array.");
+    for (var index = 0; index < entries.Length; index++)
+    {
+        var context = $"allowlist entry {index + 1}";
+        var entry = entries[index] ?? throw new JsonException($"{context} must be an object.");
+        RequireText(entry.Id, $"{context}.id");
+        RequireText(entry.Version, $"{context}.version");
+        RequireText(entry.Framework, $"{context}.framework");
+        if (entry.DependencyType is not ("TopLevel" or "Transitive"))
         {
-            continue;
+            throw new JsonException($"{context}.dependencyType must be TopLevel or Transitive.");
         }
 
-        foreach (var framework in frameworks.EnumerateArray())
+        if (entry.Projects.Length == 0 || entry.Projects.Any(string.IsNullOrWhiteSpace))
         {
-            var frameworkName = framework.GetProperty("framework").GetString() ?? "unknown framework";
+            throw new JsonException($"{context}.projects must contain non-empty project paths.");
+        }
+
+        if (entry.Projects.Distinct(StringComparer.Ordinal).Count() != entry.Projects.Length)
+        {
+            throw new JsonException($"{context}.projects contains duplicate project paths.");
+        }
+
+        if (entry.DeprecationReasons.Length == 0 || entry.DeprecationReasons.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new JsonException($"{context}.deprecationReasons must contain non-empty reasons.");
+        }
+    }
+
+    return entries;
+}
+
+static Finding[] ReadFindings(string json, string detailProperty)
+{
+    using var document = JsonDocument.Parse(json, new JsonDocumentOptions { AllowDuplicateProperties = false });
+    var root = document.RootElement;
+    var outputVersion = ReadProperty(root, "version");
+    if (outputVersion.ValueKind != JsonValueKind.Undefined &&
+        (outputVersion.ValueKind != JsonValueKind.Number || !outputVersion.TryGetInt32(out var version) || version != 1))
+    {
+        throw new JsonException("Unsupported NuGet package list report version. Expected version 1.");
+    }
+    CheckProperties(root, "package list report", "version", "parameters", "problems", "sources", "projects");
+
+    // NuGet can return success with a warning when an audit source has no vulnerability data.
+    foreach (var problem in ReadArray(root, "problems", optional: true))
+    {
+        throw new JsonException($"NuGet reported {ReadString(problem, "level")}: {ReadString(problem, "text")}");
+    }
+
+    var findings = new List<Finding>();
+    foreach (var project in ReadArray(root, "projects"))
+    {
+        var projectPath = NormalizeProjectPath(ReadString(project, "path"));
+        CheckProperties(project, "project", "path", "frameworks");
+        // NuGet omits empty framework and package sections in filtered reports.
+        foreach (var framework in ReadArray(project, "frameworks", optional: true))
+        {
+            var frameworkName = ReadString(framework, "framework");
+            CheckProperties(framework, "framework", "framework", "topLevelPackages", "transitivePackages");
             AddPackages(framework, frameworkName, "topLevelPackages", "TopLevel", projectPath, detailProperty, findings);
             AddPackages(framework, frameworkName, "transitivePackages", "Transitive", projectPath, detailProperty, findings);
         }
@@ -107,57 +185,84 @@ static void AddPackages(
     string detailProperty,
     List<Finding> findings)
 {
-    if (!framework.TryGetProperty(property, out var packages))
+    foreach (var package in ReadArray(framework, property, optional: true))
     {
-        return;
-    }
-
-    foreach (var package in packages.EnumerateArray())
-    {
-        if (!package.TryGetProperty(detailProperty, out var details))
+        var id = ReadString(package, "id");
+        var version = ReadString(package, "resolvedVersion");
+        var details = ReadArray(package, detailProperty)
+            .Select(item => detailProperty == "vulnerabilities"
+                ? $"{ReadString(item, "severity")} ({ReadString(item, "advisoryurl")})"
+                : ReadText(item, detailProperty))
+            .Order(StringComparer.Ordinal).ToArray();
+        if (details.Length == 0)
         {
-            continue;
+            throw new JsonException($"'{detailProperty}' must contain at least one item for {id} {version}.");
         }
 
-        var values = details.ValueKind == JsonValueKind.Array
-            ? details.EnumerateArray().Select(static item => item.ValueKind == JsonValueKind.String
-                ? item.GetString()!
-                : item.ToString()).Order(StringComparer.Ordinal).ToArray()
-            : [details.ToString()];
-        findings.Add(new Finding(
-            package.GetProperty("id").GetString()!,
-            package.GetProperty("resolvedVersion").GetString()!,
-            project,
-            frameworkName,
-            dependencyType,
-            ReadAlternative(package),
-            values));
+        var alternative = ReadProperty(package, "alternativePackage");
+        var replacement = alternative.ValueKind == JsonValueKind.Undefined
+            ? null
+            : $"{ReadString(alternative, "id")}|{ReadString(alternative, "versionRange")}";
+        findings.Add(new Finding(id, version, project, frameworkName, dependencyType, replacement, details));
     }
 }
 
-static string? ReadAlternative(JsonElement package)
+static JsonElement ReadProperty(JsonElement element, string name)
 {
-    if (!package.TryGetProperty("alternativePackage", out var alternative))
+    if (element.ValueKind != JsonValueKind.Object)
     {
-        return null;
+        throw new JsonException($"Expected a JSON object containing '{name}'.");
     }
 
-    return $"{alternative.GetProperty("id").GetString()}|{alternative.GetProperty("versionRange").GetString()}";
+    return element.TryGetProperty(name, out var property) ? property : default;
 }
+
+static void CheckProperties(JsonElement element, string context, params ReadOnlySpan<string> allowed)
+{
+    foreach (var property in element.EnumerateObject())
+    {
+        if (!allowed.Contains(property.Name))
+        {
+            throw new JsonException($"Unexpected property '{property.Name}' in {context}.");
+        }
+    }
+}
+
+static IEnumerable<JsonElement> ReadArray(JsonElement element, string name, bool optional = false)
+{
+    var property = ReadProperty(element, name);
+    if (optional && property.ValueKind == JsonValueKind.Undefined)
+    {
+        return [];
+    }
+
+    return property.ValueKind == JsonValueKind.Array
+        ? property.EnumerateArray()
+        : throw new JsonException($"'{name}' must be a JSON array.");
+}
+
+static string ReadString(JsonElement element, string name) => ReadText(ReadProperty(element, name), name);
+
+static string ReadText(JsonElement element, string name)
+    => RequireText(element.ValueKind == JsonValueKind.String ? element.GetString() : null, name);
+
+static string RequireText(string? value, string name)
+    => !string.IsNullOrWhiteSpace(value) ? value : throw new JsonException($"'{name}' must be a non-empty string.");
+
+static string Describe(Finding finding)
+    => $"{finding.DependencyType} package {finding.Id} {finding.Version} in {finding.Project} ({finding.Framework})";
 
 static string NormalizeProjectPath(string path)
 {
     var normalized = path.Replace('\\', '/');
-    foreach (var marker in new[] { "/src/", "/tests/" })
+    if (normalized.StartsWith("src/", StringComparison.Ordinal) || normalized.StartsWith("tests/", StringComparison.Ordinal))
     {
-        var index = normalized.LastIndexOf(marker, StringComparison.Ordinal);
-        if (index >= 0)
-        {
-            return normalized[(index + 1)..];
-        }
+        return normalized;
     }
 
-    return normalized;
+    var index = Math.Max(normalized.LastIndexOf("/src/", StringComparison.Ordinal),
+        normalized.LastIndexOf("/tests/", StringComparison.Ordinal));
+    return index >= 0 ? normalized[(index + 1)..] : normalized;
 }
 
 sealed record Finding(
@@ -177,9 +282,9 @@ sealed record AllowlistEntry(
     string DependencyType,
     string[] Projects,
     string[] DeprecationReasons,
-    string? AlternativePackage,
     string ExpiresOn,
-    string Reason)
+    string Reason,
+    string? AlternativePackage = null)
 {
     public bool Matches(Finding finding)
         => string.Equals(Id, finding.Id, StringComparison.OrdinalIgnoreCase) &&
@@ -193,5 +298,12 @@ sealed record AllowlistEntry(
 
 static class AuditJson
 {
-    internal static JsonSerializerOptions Options { get; } = new() { PropertyNameCaseInsensitive = true };
+    internal static JsonSerializerOptions Options { get; } = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        AllowDuplicateProperties = false,
+        RespectNullableAnnotations = true,
+        RespectRequiredConstructorParameters = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
 }

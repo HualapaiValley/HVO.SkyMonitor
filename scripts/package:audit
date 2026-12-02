@@ -1,19 +1,61 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if (($# > 1)); then
+  printf 'Usage: %s [output-directory]\n' "${0##*/}" >&2
+  exit 2
+fi
+
+script_path="$(realpath -e -- "${BASH_SOURCE[0]}")"
+repo_root="$(dirname -- "$(dirname -- "$script_path")")"
 output_dir="${1:-$repo_root/TestResults/package-audit}"
-mkdir -p "$output_dir"
+if [[ "$output_dir" != /* ]]; then
+  output_dir="$PWD/$output_dir"
+fi
+mkdir -p -- "$output_dir"
+cd -- "$repo_root"
 
-dotnet package list --project "$repo_root/HVO.SkyMonitor.v9.slnx" \
-  --vulnerable --include-transitive --format json --output-version 1 --no-restore \
-  > "$output_dir/vulnerable.json"
-dotnet package list --project "$repo_root/HVO.SkyMonitor.v9.slnx" \
-  --deprecated --include-transitive --format json --output-version 1 --no-restore \
-  > "$output_dir/deprecated.json"
+# Give each audit its own complete pair, even when the output directory is shared.
+reports="$(mktemp -d -- "$output_dir/.package-audit.XXXXXXXX")"
+cleanup() {
+  rm -f -- "$reports/vulnerable.json" "$reports/deprecated.json" "$reports/audit.stdout"
+  rmdir -- "$reports"
+}
+trap cleanup EXIT
 
+generate_report() {
+  local report="$1" status
+  dotnet package list --project "$repo_root/HVO.SkyMonitor.v9.slnx" \
+    "--$report" --include-transitive --format json --output-version 1 --no-restore \
+    > "$reports/$report.json" || {
+    status=$?
+    printf 'Package audit could not generate the %s report (exit %d).\n' "$report" "$status" >&2
+    return "$status"
+  }
+}
+generate_report vulnerable
+generate_report deprecated
+
+audit_status=0
 dotnet run --project "$repo_root/scripts/package-audit/HVO.SkyMonitor.PackageAudit.csproj" \
   --configuration Release -- \
-  "$output_dir/vulnerable.json" \
-  "$output_dir/deprecated.json" \
-  "$repo_root/scripts/package-audit/allowlist.json"
+  "$reports/vulnerable.json" \
+  "$reports/deprecated.json" \
+  "$repo_root/scripts/package-audit/allowlist.json" > "$reports/audit.stdout" || audit_status=$?
+
+# Keep both completed reports for diagnostics, including on a policy failure.
+# Serialize publication and replace destination links without following them.
+(
+  flock --exclusive 9
+  for report in vulnerable.json deprecated.json; do
+    if [[ -d "$output_dir/$report" && ! -L "$output_dir/$report" ]]; then
+      printf 'Package audit report destination is a directory: %s\n' "$output_dir/$report" >&2
+      exit 1
+    fi
+  done
+  mv -fT -- "$reports/vulnerable.json" "$output_dir/vulnerable.json"
+  mv -fT -- "$reports/deprecated.json" "$output_dir/deprecated.json"
+) 9<"$output_dir"
+
+cat -- "$reports/audit.stdout"
+exit "$audit_status"
