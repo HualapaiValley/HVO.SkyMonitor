@@ -60,7 +60,7 @@ def record(**details):
 
 class HelperFixture(unittest.TestCase):
     def setUp(self):
-        scratch = Path(tempfile.mkdtemp())
+        scratch = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, scratch)
         self.checkout = scratch / "checkout with spaces"
         self.script = Path("scripts") / self.helper
@@ -404,7 +404,7 @@ class UserSecretTests(HelperFixture):
     def assert_no_secret_artifacts(self, result):
         self.assertNotIn("fixture-canary-672", result.stdout + result.stderr)
         self.assertEqual([], list(self.secret_tmp.iterdir()))
-        for command in ("dotnet", "jq"):
+        for command in ("dotnet", "jq", "mktemp"):
             for call in self.calls(command):
                 self.assertNotIn("fixture-canary-672", json.dumps(call["args"]))
 
@@ -432,10 +432,19 @@ class UserSecretTests(HelperFixture):
         self.assert_no_secret_artifacts(result)
 
     def test_trace_and_auto_export_do_not_expose_secret(self):
+        mktemp = self.bin / "mktemp"
+        real_mktemp = str(mktemp.resolve())
+        mktemp.unlink()
+        self.shim(mktemp, f"""\
+            record(exported=[name for name in ('secret_value', 'secret_json') if name in os.environ])
+            os.execv({real_mktemp!r}, ['mktemp', *args])
+            """)
         env = {"BASH_XTRACEFD": "1", "secret_value": "previous-value", "secret_json": "previous-json"}
         result = self.invoke(*self.flags, prefix=("bash", "-ax"), env=env, stdin=self.value + "\n")
         self.assert_no_secret_artifacts(result)
         self.assert_status(result, 0)
+        mktemp_call, = self.calls("mktemp")
+        self.assertEqual([], mktemp_call["exported"])
         dotnet, = self.calls("dotnet")
         self.assertEqual([], dotnet["exported"])
 
@@ -483,7 +492,17 @@ class UserSecretTests(HelperFixture):
 
     def test_signals_clean_up_after_the_secret_file_exists(self):
         # The jq shim signals only this invocation, after observing the private file.
-        prefix = ("bash", "-c", 'export HVO_TEST_SCRIPT_PID=$$; exec "$@"', "fixture")
+        prefix = ("python3", "-c", dedent("""\
+            import os
+            import signal
+            import sys
+
+            # Bash cannot trap signals that were ignored when it started.
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(signum, signal.SIG_DFL)
+            os.environ['HVO_TEST_SCRIPT_PID'] = str(os.getpid())
+            os.execv(sys.argv[1], sys.argv[1:])
+            """))
         for index, signum in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), start=1):
             with self.subTest(signal=signum.name):
                 result = self.invoke(*self.flags, stdin=self.value + "\n", prefix=prefix,
