@@ -307,7 +307,7 @@ public sealed class CaptureSatelliteBindingTests
             var journal = provider.GetRequiredService<CausalSatelliteJournal>();
             var saved = await journal.AppendAssessmentAsync(assessment, token).ConfigureAwait(false);
             var evidence = new CausalTimingReviewEvidence(input, provider.GetRequiredService<ICausalReviewEvidence>(),
-                retained.Solution, retained.Mapping);
+                new(retained.Solution, retained.Mapping, clock.GetUtcNow()));
             var review = new CausalSatelliteReviewService(evidence, journal, provider.GetRequiredService<ICausalSatelliteReassessment>(),
                 CausalReviewScenario.OptionsFor(true), clock);
             var detail = await review.DetailAsync(candidate.CandidateId, saved.Id, token).ConfigureAwait(false);
@@ -559,7 +559,7 @@ public sealed class CaptureSatelliteBindingTests
     }
 
     private sealed class CausalTimingReviewEvidence(CausalSatelliteExtractionV1 input, ICausalReviewEvidence retained,
-        MeasuredAstrometrySolutionV1 solution, AstrometricMapping mapping) : ICausalReviewEvidence
+        CausalReviewFit fit) : ICausalReviewEvidence
     {
         private readonly CausalReviewTestEvidence binding = new(input);
 
@@ -569,14 +569,16 @@ public sealed class CaptureSatelliteBindingTests
             string evidenceSha256, string predictionSha256, CancellationToken token) =>
             retained.ReadPredictionAsync(capture, evidenceSha256, predictionSha256, token);
 
-        public ValueTask<CameraAgentRetainedAstrometry> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256,
-            CancellationToken token)
+        public ValueTask<CausalSatellitePredictionEvidence> ProducePredictionAsync(CausalSatelliteAssessmentV1 assessment,
+            string snapshotSha256, CausalReviewFit selectedFit, CancellationToken token) =>
+            retained.ProducePredictionAsync(assessment, snapshotSha256, selectedFit, token);
+
+        public ValueTask<CausalReviewFit> ReadFitAsync(CausalSatelliteCaptureV1 capture, string solutionSha256, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             Assert.AreEqual(input.Capture, capture);
-            Assert.AreEqual(solution.SolutionIdentitySha256, solutionSha256);
-            return ValueTask.FromResult(new CameraAgentRetainedAstrometry(capture.CaptureId, "Available", "fixture", Solution: solution)
-            { Mapping = mapping });
+            Assert.AreEqual(fit.Solution.SolutionIdentitySha256, solutionSha256);
+            return ValueTask.FromResult(fit);
         }
     }
 }

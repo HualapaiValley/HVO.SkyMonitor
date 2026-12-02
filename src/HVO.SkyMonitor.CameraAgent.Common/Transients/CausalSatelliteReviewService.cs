@@ -26,7 +26,7 @@ public sealed record CausalReviewDetail(CausalReviewSummary Summary, CausalSatel
 }
 public sealed record CausalReviewDecision(Guid CorrectionId, string Decision, string Reason, string? TrackSha256 = null,
     Guid? SupersedesCorrectionId = null);
-public sealed record CausalReviewReassessment(string EvidenceSha256, string PredictionSha256, string SolutionSha256);
+public sealed record CausalReviewReassessment(string? EvidenceSha256, string? PredictionSha256, string SolutionSha256, string? SnapshotSha256 = null);
 public sealed record CausalReviewRevision(string AssessmentSha256);
 
 public enum CausalReviewFailure { Invalid, NotFound, Conflict, Unavailable, Disabled }
@@ -185,16 +185,20 @@ internal sealed class CausalSatelliteReviewService(ICausalReviewEvidence evidenc
         CancellationToken token) => ReadAsync(async () =>
         {
             RequireEnabled();
-            if (!Sha(selection.EvidenceSha256) || !Sha(selection.PredictionSha256) || !Sha(selection.SolutionSha256))
-                throw Invalid("Select exact prediction input, result and accepted solution SHA-256 identities.");
+            if (!Sha(selection.SolutionSha256) || (selection.SnapshotSha256 is null
+                ? !Sha(selection.EvidenceSha256) || !Sha(selection.PredictionSha256)
+                : !Sha(selection.SnapshotSha256) || selection.EvidenceSha256 is not null || selection.PredictionSha256 is not null))
+                throw Invalid("Select an accepted solution and either a snapshot or a retained prediction packet and result.");
             var (binding, assessment, _) = await FindAsync(candidateId, assessmentSha256, token).ConfigureAwait(false);
             if (binding.Detector is null || !MatchesRecordedAllocations(binding, assessment))
                 throw CausalReviewException.Unavailable("The exact detector input or ordered observation allocations cannot be reopened.");
-            var prediction = await evidence.ReadPredictionAsync(binding.Capture, selection.EvidenceSha256, selection.PredictionSha256, token).ConfigureAwait(false);
+            var fit = await evidence.ReadFitAsync(binding.Capture, selection.SolutionSha256, token).ConfigureAwait(false);
+            var prediction = selection.SnapshotSha256 is { } snapshot
+                ? await evidence.ProducePredictionAsync(assessment, snapshot, fit, token).ConfigureAwait(false)
+                : await evidence.ReadPredictionAsync(binding.Capture, selection.EvidenceSha256!, selection.PredictionSha256!, token).ConfigureAwait(false);
             if (prediction.Product is null || prediction.Pin.Availability is not { Mode: CaptureOrbitalAssessmentMode.RetrospectiveReassessment } availability ||
                 assessment.Prediction.Availability is { } prior && availability.OriginalCutoffUtc != prior.OriginalCutoffUtc)
                 throw CausalReviewException.Unavailable("The selected packet does not establish retrospective availability for this capture.");
-            var fit = await evidence.ReadFitAsync(binding.Capture, selection.SolutionSha256, token).ConfigureAwait(false);
             var input = new CausalSatelliteExtractionV1(binding.Capture, binding.Receipt, binding.Detector, binding.OrderedObservationIds);
             try
             {

@@ -568,6 +568,7 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.RawIngressRoot));
         services.AddSingleton<ICausalSatelliteAssessmentJournal>(provider => provider.GetRequiredService<CausalSatelliteJournal>());
         services.AddSingleton<ICausalSatelliteInputReader, RetainedCausalSatelliteInputReader>();
+        services.AddSingleton<RetrospectiveSatellitePacketProducer>();
         services.AddSingleton<ICausalReviewEvidence, CausalSatelliteReviewEvidence>();
         services.AddSingleton<ICausalSatelliteReviewService, CausalSatelliteReviewService>();
         services.AddSingleton<CausalSatelliteCoordinator>();

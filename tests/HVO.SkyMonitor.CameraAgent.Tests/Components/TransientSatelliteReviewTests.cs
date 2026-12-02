@@ -146,7 +146,9 @@ public sealed class TransientSatelliteReviewTests
     }
 
     [TestMethod]
-    public async Task ReassessmentOpensTheSelectedRevisionAndLabelsBothAvailabilityPins()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ReassessmentOpensTheSelectedRevisionAndLabelsBothAvailabilityPins(bool usePacket)
     {
         using var scenario = new CausalReviewScenario();
         var id = scenario.Candidate.CandidateId;
@@ -161,7 +163,9 @@ public sealed class TransientSatelliteReviewTests
             Summary = detail.Summary with { Availability = later, AssessmentSha256 = new string('0', 64) },
             Prediction = detail.Prediction with { Availability = later }
         };
-        var selection = new CausalReviewReassessment(new string('1', 64), new string('2', 64), detail.Astrometry!.SolutionSha256);
+        var selection = usePacket
+            ? new CausalReviewReassessment(new string('1', 64), new string('2', 64), detail.Astrometry!.SolutionSha256)
+            : new(null, null, detail.Astrometry!.SolutionSha256, new string('4', 64));
         var mock = new Mock<ICausalSatelliteReviewService>(MockBehavior.Strict);
         mock.SetupSequence(s => s.HistoryAsync(id, null, null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CausalReviewPage<CausalReviewSummary>("Available", null, [detail.Summary], null, true))
@@ -174,8 +178,14 @@ public sealed class TransientSatelliteReviewTests
         using var context = new BunitContext();
         ConfigureReview(context, mock.Object);
         var cut = context.Render<TransientSatelliteReview>(p => p.Add(c => c.CandidateId, id));
-        await cut.FindAll("details input")[0].InputAsync(new ChangeEventArgs { Value = selection.EvidenceSha256 }).ConfigureAwait(false);
-        await cut.FindAll("details input")[1].InputAsync(new ChangeEventArgs { Value = selection.PredictionSha256 }).ConfigureAwait(false);
+        if (usePacket)
+        {
+            await cut.Find("details select").ChangeAsync(new ChangeEventArgs { Value = "Packet" }).ConfigureAwait(false);
+            await cut.FindAll("details input")[0].InputAsync(new ChangeEventArgs { Value = selection.EvidenceSha256 }).ConfigureAwait(false);
+            await cut.FindAll("details input")[1].InputAsync(new ChangeEventArgs { Value = selection.PredictionSha256 }).ConfigureAwait(false);
+        }
+        else
+            await cut.FindAll("details input")[0].InputAsync(new ChangeEventArgs { Value = selection.SnapshotSha256 }).ConfigureAwait(false);
         await cut.Find("details button").ClickAsync(new MouseEventArgs()).ConfigureAwait(false);
         cut.WaitForAssertion(() =>
         {
