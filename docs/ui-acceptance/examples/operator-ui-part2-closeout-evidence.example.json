@@ -23,16 +23,28 @@
     },
     "site-time-zone": {
       "verdict": "blocked",
-      "note": "No site clock, fallback or DST evidence collected."
+      "note": "Await read-only America/Phoenix observations and exact-source isolated harness results for missing or invalid zones and the America/New_York DST fixture.",
+      "results": { "checks": { "siteZoneAcrossPages": false, "labeledUtcFallback": false, "dstFoldAndGap": false } }
     },
     "observing-day-live": {
       "verdict": "blocked",
-      "note": "Await an accepted fresh-install canary and a real observing night.",
+      "note": "Await the fresh-install receipt with release 0.10.0-beta.1 and a real observing night.",
       "results": { "checks": { "frozenNewHistory": false } }
     },
     "focus-manual-sessions": {
       "verdict": "blocked",
-      "note": "No authorized focus session or saved measurement captured."
+      "note": "Await an exact-release isolated camera or simulator session, or separately authorized maintenance outside the frozen observing window.",
+      "results": { "checks": { "authorizedOwnerAndExclusion": false } }
+    },
+    "operations-overview": {
+      "verdict": "blocked",
+      "note": "Await a real-data desktop and phone comparison for Operations Overview or its signed operator disposition.",
+      "results": { "checks": { "prototypeFidelityWithRealData": false } }
+    },
+    "archive-calendar": {
+      "verdict": "blocked",
+      "note": "Await a real-data desktop and phone comparison for Archive Calendar or its signed operator disposition.",
+      "results": { "checks": { "prototypeFidelityWithRealData": false } }
     }
   },
   "artifacts": []
