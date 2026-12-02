@@ -1,0 +1,1 @@
+- CameraAgent shows which captures informed a live satellite match and reports gaps or unavailable satellite work. Centered refinement keeps its own evidence. (#530)
