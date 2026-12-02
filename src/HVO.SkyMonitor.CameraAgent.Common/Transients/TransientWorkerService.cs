@@ -107,6 +107,23 @@ internal sealed class TransientWorkerService(
         using var activity = TransientWorkerTelemetry.ActivitySource.StartActivity("transient.causal");
         try
         {
+            IReadOnlyList<TransientRuntimeCandidate>? allocations = null;
+            if (frame.SatelliteAdmissionPending)
+            {
+                allocations = await store.ReadAllocationsAsync(frame.RawCaptureRowId, cancellationToken).ConfigureAwait(false);
+                if (allocations.Count > 0 && allocations[0].CausalExtraction is { } frozen)
+                {
+                    // The receipt already measured the entire batch. A restart must not apply today's masks to it.
+                    var target = await store.LoadWindowAsync(frame.AgentId, frame.CaptureSequence, [0], cancellationToken).ConfigureAwait(false);
+                    if (!target.TryGetValue(0, out var current) ||
+                        TransientDetectorRuntime.RestoreInput(current.Manifest.Descriptor, current.Source, frozen) is not { } input)
+                        throw new InvalidDataException("Retained causal receipt does not bind the target detector input.");
+                    var completed = await PersistCausalBatchAsync(frame, current.Manifest.Descriptor, input, frozen, allocations, cancellationToken)
+                        .ConfigureAwait(false);
+                    Record("causal", completed ? "candidate" : "admission-pending", started, activity);
+                    return true;
+                }
+            }
             var loaded = await store.LoadWindowAsync(
                 frame.AgentId, frame.CaptureSequence, [-2, -1, 0], cancellationToken).ConfigureAwait(false);
             if (!loaded.ContainsKey(0))
@@ -115,9 +132,12 @@ internal sealed class TransientWorkerService(
             }
             if (loaded.Count != 3)
             {
+                var available = loaded.ContainsKey(-2) ? "N-2,N" : loaded.ContainsKey(-1) ? "N-1,N" : "N";
+                var startup = frame.CaptureSequence == 1 || frame.CaptureSequence == 2 && loaded.ContainsKey(-1);
                 await CompleteFrameAsync(
-                    frame, "causal-context-pending", causalSucceeded: false, cancellationToken).ConfigureAwait(false);
-                Record("causal", "pending-context", started, activity);
+                    frame, startup ? "causal-context-pending" : TransientTemporalBackgroundReasonCodes.SequenceGap,
+                    causalSucceeded: false, cancellationToken, available).ConfigureAwait(false);
+                Record("causal", startup ? "pending-context" : "sequence-gap", started, activity);
                 return true;
             }
             failureStage = "input";
@@ -135,13 +155,13 @@ internal sealed class TransientWorkerService(
                     frame,
                     background.ReasonCode ?? "causal-background-failed",
                     causalSucceeded: false,
-                    cancellationToken)
+                    cancellationToken, "N-2,N-1,N")
                     .ConfigureAwait(false);
                 Record("causal", background.Status.ToString(), started, activity);
                 return true;
             }
             failureStage = "probe";
-            var probeSlots = CreateProbeSlots(32);
+            var probeSlots = CreateProbeSlots();
             var probe = TransientDetectorRuntime.Extract(
                 frame.AgentId,
                 timeProvider.GetUtcNow(),
@@ -177,7 +197,7 @@ internal sealed class TransientWorkerService(
                 throw new TransientWorkerExecutionException(probe.ReasonCode ?? "causal-extraction-failed", retryable: false);
             }
             failureStage = "allocation";
-            var allocations = await store.ReadAllocationsAsync(frame.RawCaptureRowId, cancellationToken).ConfigureAwait(false);
+            allocations ??= await store.ReadAllocationsAsync(frame.RawCaptureRowId, cancellationToken).ConfigureAwait(false);
             if (allocations.Count == 0)
             {
                 allocations = await AllocateCandidatesAsync(frame, probe.Candidates, cancellationToken).ConfigureAwait(false);
@@ -186,7 +206,7 @@ internal sealed class TransientWorkerService(
             {
                 throw new TransientWorkerExecutionException("transient-runtime.allocation-count-conflict", retryable: false);
             }
-            var slots = CreateProbeSlots(32);
+            var slots = CreateProbeSlots();
             for (var index = 0; index < allocations.Count; index++)
             {
                 slots[index] = new TransientCandidateIdentitySlot(
@@ -207,39 +227,10 @@ internal sealed class TransientWorkerService(
             {
                 throw new TransientWorkerExecutionException("transient-runtime.canonical-causal-conflict", retryable: false);
             }
-            var reservationSources = sources.OrderBy(static pair => pair.Key)
-                .Select(static pair => pair.Value.Input.Descriptor.Source).ToArray();
-            for (var index = 0; index < allocations.Count; index++)
-            {
-                var allocation = allocations[index];
-                failureStage = "reservation";
-                await candidateJournal.ReserveAsync(new TransientCandidateReservation(
-                    allocation.CandidateId,
-                    allocation.EventId,
-                    frame.AgentId,
-                    reservationSources), cancellationToken).ConfigureAwait(false);
-                failureStage = "extraction-persist";
-                await store.PersistCausalExtractionAsync(
-                    allocation.CandidateId, canonical.Descriptor, cancellationToken).ConfigureAwait(false);
-                failureStage = "candidate-persist";
-                await candidateJournal.PersistCandidateAsync(
-                    allocation.CandidateId,
-                    allocation.EventId,
-                    canonical.Candidates[index],
-                    cancellationToken).ConfigureAwait(false);
-                faultInjector.Inject(TransientRuntimeFaultPoint.AfterCandidateJournalCommit);
-            }
-            if (causalSatellites is { IsEnabled: true })
-            {
-                await causalSatellites.AdmitAsync(new(
-                    CausalSatelliteCaptureV1.FromDescriptor(loaded[0].Manifest.Descriptor), canonical.Descriptor,
-                    sources[0].Input.Descriptor, allocations.Select(static allocation => allocation.ObservationId).ToArray()),
-                    cancellationToken).ConfigureAwait(false);
-            }
-            await CompleteFrameAsync(
-                frame, "causal-candidate-persisted", causalSucceeded: true, cancellationToken).ConfigureAwait(false);
-            wakeup.Signal();
-            Record("causal", "candidate", started, activity);
+            failureStage = "candidate-persist";
+            var persisted = await PersistCausalBatchAsync(frame, loaded[0].Manifest.Descriptor, sources[0].Input.Descriptor,
+                canonical.Descriptor, allocations, cancellationToken).ConfigureAwait(false);
+            Record("causal", persisted ? "candidate" : "admission-pending", started, activity);
             return true;
         }
         catch (SqliteException exception) when (IsIntegrityFailure(exception))
@@ -276,6 +267,52 @@ internal sealed class TransientWorkerService(
         }
     }
 
+    private async ValueTask<bool> PersistCausalBatchAsync(TransientRuntimeFrame frame, ReconstructionDescriptor raw,
+        TransientDetectorInputDescriptorV1 detectorInput, TransientCandidateExtractionDescriptorV1 extraction,
+        IReadOnlyList<TransientRuntimeCandidate> allocations, CancellationToken cancellationToken)
+    {
+        if (extraction.Background.Kind != TransientTemporalBackgroundKind.CausalProvisional || extraction.CenteredContextConverged ||
+            extraction.Candidates.Count != allocations.Count)
+            throw new InvalidDataException("Retained causal extraction does not match the allocated batch.");
+        var sources = extraction.OrderedSources.Select(static item => item.Source).ToArray();
+        for (var index = 0; index < allocations.Count; index++)
+        {
+            var slot = allocations[index];
+            var candidate = extraction.Candidates[index];
+            if (slot.SlotOrdinal != index || slot.CandidateId != candidate.CandidateId || slot.EventId != candidate.EventId)
+                throw new InvalidDataException("Causal candidate does not match its allocated slot.");
+            await candidateJournal.ReserveAsync(new(slot.CandidateId, slot.EventId, frame.AgentId, sources), cancellationToken)
+                .ConfigureAwait(false);
+            await store.PersistCausalExtractionAsync(slot.CandidateId, extraction, cancellationToken).ConfigureAwait(false);
+            await candidateJournal.PersistCandidateAsync(slot.CandidateId, slot.EventId, candidate, cancellationToken).ConfigureAwait(false);
+            faultInjector.Inject(TransientRuntimeFaultPoint.AfterCandidateJournalCommit);
+        }
+
+        var reason = "causal-candidate-persisted";
+        if (causalSatellites is { IsEnabled: true })
+        {
+            var deadline = allocations[0].AllocatedUtc + CausalSatelliteCoordinator.WorkLifetime;
+            var admitted = await causalSatellites.AdmitAsync(new(CausalSatelliteCaptureV1.FromDescriptor(raw), extraction,
+                detectorInput, allocations.Select(static slot => slot.ObservationId).ToArray()), cancellationToken, deadline)
+                .ConfigureAwait(false);
+            if (!admitted)
+            {
+                var now = timeProvider.GetUtcNow();
+                if (now < deadline)
+                {
+                    var retry = now.AddMilliseconds(_options.WorkerPollIntervalMilliseconds);
+                    await store.MarkRetryAsync(frame.RawCaptureRowId, SqliteTransientRuntimeStore.SatelliteAdmissionPending,
+                        frame.AttemptCount + 1, retry < deadline ? retry : deadline, cancellationToken).ConfigureAwait(false);
+                    return false;
+                }
+                reason = SqliteTransientRuntimeStore.SatelliteAdmissionUnavailable;
+            }
+        }
+        await CompleteFrameAsync(frame, reason, causalSucceeded: true, cancellationToken).ConfigureAwait(false);
+        wakeup.Signal();
+        return true;
+    }
+
     internal static bool IsBoundedSceneLimit(TransientCandidateExtractionOutcome outcome)
         => outcome.Status == TransientCandidateExtractionStatus.LimitExceeded &&
            (string.Equals(
@@ -287,12 +324,12 @@ internal sealed class TransientWorkerService(
     internal async ValueTask<bool> ProcessCandidateAsync(CancellationToken cancellationToken)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var allocations = await store.ReadPendingCandidatesAsync(cancellationToken).ConfigureAwait(false);
-        var allocation = allocations.FirstOrDefault(static value => value.CausalExtraction is not null);
-        if (allocation is null)
+        var ready = await store.ReadPendingCandidatesAsync(cancellationToken, maximumCount: 1).ConfigureAwait(false);
+        if (ready.Count == 0)
         {
             return false;
         }
+        var allocation = ready[0];
         try
         {
             var entry = await candidateJournal.ReadAsync(allocation.CandidateId, cancellationToken).ConfigureAwait(false);
@@ -302,9 +339,10 @@ internal sealed class TransientWorkerService(
             }
             var frame = await store.ReadFrameAsync(allocation.TargetRawCaptureRowId, cancellationToken).ConfigureAwait(false);
             var deadlineExpired = timeProvider.GetUtcNow() >= entry.TimeoutUtc;
-            var causalWindowComplete = await store.IsCausalWindowCompleteAsync(
+            var retainedCentered = allocation.ObservationExtraction is { CenteredContextConverged: true };
+            var causalWindowComplete = !retainedCentered && await store.IsCausalWindowCompleteAsync(
                 frame.AgentId, frame.CaptureSequence, cancellationToken).ConfigureAwait(false);
-            if (!causalWindowComplete && !deadlineExpired)
+            if (!retainedCentered && !causalWindowComplete && !deadlineExpired)
             {
                 return false;
             }
@@ -314,8 +352,8 @@ internal sealed class TransientWorkerService(
                 : new Dictionary<int, TransientLoadedFrame>();
             var started = Stopwatch.GetTimestamp();
             using var activity = TransientWorkerTelemetry.ActivitySource.StartActivity("transient.centered");
-            TransientCandidateExtractionDescriptorV1 observationExtraction = allocation.CausalExtraction!;
-            var forcedState = deadlineExpired ? TransientEventState.NeedsReview : (TransientEventState?)null;
+            var observationExtraction = retainedCentered ? allocation.ObservationExtraction! : allocation.CausalExtraction!;
+            var forcedState = deadlineExpired && !retainedCentered ? TransientEventState.NeedsReview : (TransientEventState?)null;
             if (causalWindowComplete && loaded.Count == 5)
             {
                 var sources = await CreateDetectorSourcesAsync(loaded, cancellationToken).ConfigureAwait(false);
@@ -333,12 +371,15 @@ internal sealed class TransientWorkerService(
                     deadlineExpired), cancellationToken);
                 if (causalMasksMatch && background.Status == TransientTemporalBackgroundStatus.Produced && background.Product is not null)
                 {
+                    // A live allocation predates N+2. A refinement cannot predate its last exposure.
+                    var lastExposureEnd = sources[2].Input.Descriptor.Source.ObservationEndedUtc;
+                    var centeredUtc = lastExposureEnd > allocation.AllocatedUtc ? lastExposureEnd : allocation.AllocatedUtc;
                     var probe = TransientDetectorRuntime.Extract(
                         frame.AgentId,
-                        allocation.AllocatedUtc,
+                        centeredUtc,
                         background.Product,
                         sources,
-                        CreateProbeSlots(32),
+                        CreateProbeSlots(),
                         centered: true,
                         cancellationToken);
                     if (probe.Status == TransientCandidateExtractionStatus.NoCandidate)
@@ -353,13 +394,13 @@ internal sealed class TransientWorkerService(
                             .ToArray();
                         if (matches.Length == 1)
                         {
-                            var slots = CreateProbeSlots(32);
+                            var slots = CreateProbeSlots();
                             slots[matches[0].index] = new TransientCandidateIdentitySlot(
                                 allocation.CandidateId,
                                 allocation.EventId);
                             var centered = TransientDetectorRuntime.Extract(
                                 frame.AgentId,
-                                allocation.AllocatedUtc,
+                                centeredUtc,
                                 background.Product,
                                 sources,
                                 slots,
@@ -417,7 +458,7 @@ internal sealed class TransientWorkerService(
             var assessment = TransientAssessmentFactory.Create(new TransientAssessmentExecutionRequest(
                 allocation.EventId,
                 allocation.AssessmentId,
-                allocation.AllocatedUtc,
+                observationExtraction.Candidates.Single(c => c.CandidateId == allocation.CandidateId).CreatedUtc,
                 TransientAssessmentAuthority.Authoritative,
                 assessmentObservations,
                 TransientDetectorRuntime.AssessmentOptions,
@@ -556,7 +597,8 @@ internal sealed class TransientWorkerService(
                 null);
             output.Add(allocation);
         }
-        return await store.AllocateBatchAsync(frame.RawCaptureRowId, output, cancellationToken).ConfigureAwait(false);
+        return await store.AllocateBatchAsync(frame.RawCaptureRowId, output, cancellationToken,
+            requestSatelliteAdmission: causalSatellites is { IsEnabled: true }).ConfigureAwait(false);
     }
 
     internal static IReadOnlyList<TransientAssociationDecision> ResolveAssociations(
@@ -567,25 +609,31 @@ internal sealed class TransientWorkerService(
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(probes);
         ArgumentNullException.ThrowIfNull(options);
-        var matchesByProbe = probes
-            .Select(probe => previous
-                .Select((candidate, index) => (candidate, index))
-                .Where(value => AssociationMatches(value.candidate, probe, options))
-                .ToArray())
-            .ToArray();
-        var previousDegrees = Enumerable.Range(0, previous.Count)
-            .Select(previousIndex => matchesByProbe.Count(matches =>
-                matches.Any(value => value.index == previousIndex)))
-            .ToArray();
+        var limit = TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates;
+        if (previous.Count > limit || probes.Count > limit)
+            return Enumerable.Repeat(new TransientAssociationDecision(null, true), probes.Count).ToArray();
+
+        var previousDegrees = new int[previous.Count];
+        var probeDegrees = new int[probes.Count];
+        var lastMatch = new int[probes.Count];
+        for (var i = 0; i < probes.Count; i++)
+        {
+            for (var j = 0; j < previous.Count; j++)
+            {
+                if (!AssociationMatches(previous[j], probes[i], options)) continue;
+                previousDegrees[j]++;
+                probeDegrees[i]++;
+                lastMatch[i] = j;
+            }
+        }
         var output = new TransientAssociationDecision[probes.Count];
         for (var index = 0; index < probes.Count; index++)
         {
-            var matches = matchesByProbe[index];
-            var uniqueMatch = matches.Length == 1 && previousDegrees[matches[0].index] == 1;
-            var ambiguous = matches.Length > 1 || matches.Length == 1 && !uniqueMatch;
+            var matched = lastMatch[index];
+            var uniqueMatch = probeDegrees[index] == 1 && previousDegrees[matched] == 1;
             output[index] = new TransientAssociationDecision(
-                uniqueMatch ? matches[0].candidate.EventId : null,
-                ambiguous);
+                uniqueMatch ? previous[matched].EventId : null,
+                probeDegrees[index] > 0 && !uniqueMatch);
         }
         return output;
     }
@@ -594,10 +642,10 @@ internal sealed class TransientWorkerService(
         TransientRuntimeFrame frame,
         string reason,
         bool causalSucceeded,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? availableContext = null)
     {
         await store.MarkCausalCompletionAsync(
-            frame.RawCaptureRowId, reason, causalSucceeded, cancellationToken).ConfigureAwait(false);
+            frame.RawCaptureRowId, reason, causalSucceeded, cancellationToken, availableContext).ConfigureAwait(false);
         await store.RetireBeforeAsync(frame.AgentId, frame.CaptureSequence - 1, cancellationToken).ConfigureAwait(false);
     }
 
@@ -685,8 +733,8 @@ internal sealed class TransientWorkerService(
         TransientWorkerLog.Outcome(logger, stage, "storage-unavailable", reason);
     }
 
-    private static TransientCandidateIdentitySlot[] CreateProbeSlots(int count)
-        => Enumerable.Range(0, count)
+    private static TransientCandidateIdentitySlot[] CreateProbeSlots()
+        => Enumerable.Range(0, TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates)
             .Select(static _ => new TransientCandidateIdentitySlot(Guid.NewGuid(), Guid.NewGuid()))
             .ToArray();
 

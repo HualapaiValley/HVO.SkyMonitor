@@ -1,5 +1,6 @@
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
@@ -199,6 +200,18 @@ internal sealed class TransientDetectorRuntime(
             slots,
             TransientCandidateExtractionProfiles.EdgeV1,
             centered), cancellationToken);
+    }
+
+    internal static TransientDetectorInputDescriptorV1? RestoreInput(ReconstructionDescriptor raw,
+        TransientSourceEvidenceReferenceV1 source, TransientCandidateExtractionDescriptorV1 extraction)
+    {
+        var layout = raw.Layout;
+        if (layout.BlackLevel is not (>= 0 and <= ushort.MaxValue and { } black) || black != Math.Truncate(black) ||
+            layout.WhiteLevel is not (>= 0 and <= ushort.MaxValue and { } white) || white != Math.Truncate(white))
+            return null;
+        return TransientDetectorInputMetadata.Restore(source, layout, new((ushort)black, (ushort)white, (ushort)white),
+            CameraAgentRecipeExecutionAdapter.CreateCompatibility(raw), extraction.SaturationMaskChecksumSha256,
+            extraction.TargetDetectorInputIdentitySha256);
     }
 
     private static Linear16PixelMask CreateProjectionMask(

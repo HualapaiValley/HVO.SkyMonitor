@@ -23,6 +23,7 @@ public sealed record CausalReviewDetail(CausalReviewSummary Summary, CausalSatel
     IReadOnlyList<CausalSatelliteReason> TrackLimitations, CausalReviewGeometry Geometry)
 {
     public string PredictionCoordinateBasis { get; } = CausalReviewGeometry.PredictionBasis;
+    public IReadOnlyList<TransientTemporalSourceLineageV1> CausalContext { get; init; } = [];
 }
 public sealed record CausalReviewDecision(Guid CorrectionId, string Decision, string Reason, string? TrackSha256 = null,
     Guid? SupersedesCorrectionId = null);
@@ -86,11 +87,15 @@ internal sealed class CausalSatelliteReviewService(ICausalReviewEvidence evidenc
                 _ when unreadable => "Unavailable",
                 CausalSatelliteWorkState.Completed when items.Count == 0 && ids.Count <= limit && cursor is null => "Unavailable",
                 CausalSatelliteWorkState.Completed => "Available",
+                null when binding.FrameReason == SqliteTransientRuntimeStore.SatelliteAdmissionUnavailable => "Unavailable",
+                null when binding.FrameReason == SqliteTransientRuntimeStore.SatelliteAdmissionPending => "Pending",
                 null when items.Count > 0 => "Available",
                 null => "Absent",
                 _ => work.ToString()!
             };
             var reason = unreadable ? "A retained assessment could not be verified on this page." :
+                work is null && binding.FrameReason == SqliteTransientRuntimeStore.SatelliteAdmissionUnavailable
+                    ? "The satellite journal was unavailable through the live admission deadline." :
                 state == "Unavailable" ? "No completed assessment verifies this candidate's bindings." : null;
             return new(state, reason,
                 items, ids.Count > limit ? ids[limit - 1] : null, Enabled);
@@ -115,7 +120,8 @@ internal sealed class CausalSatelliteReviewService(ICausalReviewEvidence evidenc
             return new CausalReviewDetail(Summary(assessmentSha256, assessment, candidate), assessment.Capture, assessment.ExtractionIdentitySha256,
                 binding.Receipt.TargetDetectorInputIdentitySha256, binding.Receipt.Algorithms, assessment.AlgorithmVersion, assessment.ThresholdVersion,
                 assessment.Prediction, assessment.Astrometry, candidate, tracks, assessment.Reason,
-                assessment.Tracks.Select(t => t.Reason).Where(r => r != CausalSatelliteReason.Compared).Distinct().ToArray(), geometry);
+                assessment.Tracks.Select(t => t.Reason).Where(r => r != CausalSatelliteReason.Compared).Distinct().ToArray(), geometry)
+            { CausalContext = binding.Receipt.Background.Sources };
         });
 
     public ValueTask<CausalReviewPage<CausalSatelliteCorrectionV1>> CorrectionsAsync(Guid candidateId, string assessmentSha256,
