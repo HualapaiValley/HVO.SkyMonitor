@@ -159,15 +159,13 @@ handshakes. Enforce one-way replication with both delete options disabled.
 Witness CameraAgent cold startup with the configured archive unreachable, local
 capture and exact-byte local playback, and the degraded archive indication.
 After reconnect, verify archive receipts, exact dependency closure and zero
-remaining backlog while capture continues. Run the qualifier’s reverse `iperf3`
-comparison over the same archive route and record its JSON. Archive credentials,
-control directories and topology stay in private storage.
+remaining backlog while capture continues. The qualifier’s `--same-route-tcp`
+option runs `iperf3 --reverse --time 15 --json` against the archive profile’s
+endpoint host within the qualification window. Retain the qualifier’s TCP
+evidence. Archive credentials, control directories and topology stay in private
+storage.
 [Archive setup and flags](../runbooks/cameraagent-silo-runtime.md#provision-one-way-replication)
 · [Campaign control](../../scripts/lib/cameraagent_silo_qualification.py)
-
-```bash
-iperf3 --client "$ARCHIVE_HOST" --reverse --time 15 --json > "$TCP_EVIDENCE"
-```
 
 Bind the seven-day UTC reference `fixture.jsonl` (30,240 slots per camera at
 20 s) to observed admissions/publications and the fixture hash for each run.
@@ -322,10 +320,13 @@ pipeline reconciliation cases. [#1974 acceptance](https://github.com/HualapaiVal
 ## Track 2 — #2126 four physical power-loss windows
 
 Before arming, verify Decision 1 against `ownerAuthorizationRef`, the disposable
-non-production `deviceId`, exact physical `cutMethod`, named `physicalOperator`,
-and UTC authorization interval. Bind the authorized recovery time limit and
-exact installed release to the device. Software reboot, shutdown, container
-termination and simulated witnesses invalidate a physical trial. Use the
+non-production `deviceId`, `cutMethod` and `cutMethodDetail`, named
+`physicalOperator` and UTC authorization interval. Use the authorized physical
+method from `ac-cord-unplug`, `pdu-relay-cut`, `dc-supply-switch`, `ups-output-cut`,
+`breaker-trip` or `poe-port-power-cut`. Describe the exact physical actuator and
+procedure in `cutMethodDetail`. Bind the authorized recovery time limit and exact
+installed release to the device. Software reboot, shutdown, container termination
+and simulated witnesses invalidate a physical trial. Use the
 reviewed qualifier with admission digest normalization and the two-second
 latest-checkpoint rule. Record the tool SHA and fix lineage.
 [#2126 acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2126)
@@ -404,22 +405,23 @@ all configured catalog pins. [Canary runbook and identity sheet](../runbooks/cam
 Run the following on only the authorized target. The lab driver performs the
 equivalent steps and records their evidence. Quiesce, stop and disable the
 obsolete writer and all of its restart paths. Prove device release with
-`fuser -v -- "$CAMERA_DEVICE"` or `lsof -- "$CAMERA_DEVICE"`. The approved
+`fuser -v "$CAMERA_DEVICE"` or `lsof -- "$CAMERA_DEVICE"`. The approved
 host restart must change the kernel boot ID and leave zero writers and camera
-holders. The old owner stays fenced. Use the fresh install’s private answers,
-approved product root and extracted release catalog. Inspect the plan before
+holders. The old owner stays fenced. Use the fresh install’s private answers
+and extracted release catalog. Set `productRoot` in `$ANSWERS` to `$PRODUCT` or
+verify that host policy resolves to that same root. Inspect the plan before
 applying it and allocate the sole camera mapping to the held candidate.
 
 ```bash
 "$INSTALLER" cameraagent install --answers "$ANSWERS" --release "$RELEASE_DIR" \
-  --catalog-bundle "$CATALOG" --product-root "$PRODUCT" --plan
+  --catalog-bundle "$CATALOG" --plan
 ```
 
 Apply the approved plan, then check held readiness.
 
 ```bash
 "$INSTALLER" cameraagent install --answers "$ANSWERS" --release "$RELEASE_DIR" \
-  --catalog-bundle "$CATALOG" --product-root "$PRODUCT"
+  --catalog-bundle "$CATALOG"
 "$INSTALLER" status --instance-id "$NEW_ID" --product-root "$PRODUCT" --json
 "$INSTALLER" cameraagent silo-verify --instance-id "$NEW_ID" --product-root "$PRODUCT" --json
 curl --fail-with-body --silent --show-error "$BASE_URL/alive"
@@ -480,34 +482,42 @@ backup/witness originals. Inventory sanitized copies or receipt summaries with
 private record references and independently retained hashes.
 
 Declare one or more tracks (`populated`, `powerLoss`, `canary`) and use `live`
-for real exact-release evidence. The run verdict is `pass` exactly when every
-declared track passes. A `fail` run requires a failed track. Use `blocked` for
-an outstanding gate and record any observations already made. A track with no
-`results` needs a nonblank `note`. Every passing track needs complete results,
-verified release provenance and listed evidence even in a `blocked` or `fail`
-run. Synthetic runs and tracks can carry `blocked` or `fail` only.
+for real exact-release evidence. Set the run verdict to `fail` exactly when any
+declared track fails, `pass` when every declared track passes, and `blocked`
+otherwise. Record the outstanding gate and any observations for a blocked run.
+A track with no `results` needs a nonblank `note`. Every passing track needs
+complete results, verified release provenance and listed evidence even in a
+`blocked` or `fail` run. Synthetic runs and tracks can carry `blocked` or `fail`
+only.
 
 - **`populated`** records the least favorable applicable budget observations on
   each architecture. `capturesPerCamera` counts committed captures for each
-  mono/Bayer and local/archive combination. `headroomReserveBytes` is the
+  mono/Bayer and local/archive combination. Each platform’s `publicationP95Seconds`
+  must be at most its `publicationP99Seconds`. `headroomReserveBytes` is the
   smallest margin above the required reserves, and each budget fraction is the
   observed value divided by its bound (or, for restore, by same-route TCP).
   Attach per-case observations, the pipeline reconciliation list and the
   approved clean-start adoption decision. Point `publicationPowerLossEvidence`
   at the accepted `group-commit` evidence, including for a `populated`-only run.
-- **`powerLoss`** records authorizations, receipt counts, cut/checkpoint UTC,
-  boot IDs and measurements for all four windows. Count interrupted groups
-  outside the witnessed publication set and classify each as verified visible
-  complete or hidden. `elapsedFromCutSeconds` includes restoration and exact
-  verification. Attach the independent equipment/witness proof, preserved
-  identity checks and verification output.
+- **`powerLoss`** records authorizations, the physical `cutMethod` with its
+  `cutMethodDetail`, receipt counts, cut/checkpoint UTC, boot IDs and measurements
+  for all four windows. Count interrupted groups outside the witnessed publication
+  set and classify each as verified visible complete or hidden.
+  `elapsedFromCutSeconds` includes restoration and exact verification. Each cut
+  must produce a previously unseen boot ID and occur at or after the previous
+  window’s recovery completion. Set `recordedAt` at or after the last recovery
+  completion. Attach the independent equipment/witness proof, preserved identity
+  checks and verification output.
 - **`canary`** records the installed lab and live site observations, their
   approved limits, both fault outcomes and the post-observation sign-off.
   Use the driver’s stage IDs for `rehearsal`. Use `identify-site` as the first
   `site` stage and the equivalent eight subsequent IDs. Reference the
   accepted exact-release #1974 and #2126 records in `qualificationEvidence`,
-  including for a `canary`-only bundle. Attach UI/API/health and capture
-  receipts, independent backup read and observation data.
+  including for a `canary`-only bundle. A passing `canary` requires any
+  co-present `populated` and `powerLoss` tracks to pass. Use distinct references
+  for `labAuthorizationRef`, `siteAuthorizationRef` and `siteSignOffRef`.
+  Attach UI/API/health and capture receipts, independent backup read and
+  observation data.
 
 The checker verifies the manifest structure, related measurements and local
 file bytes. The accountable reviewer also verifies issuer, release provenance,
@@ -522,15 +532,17 @@ trusted Python environment. `-P` enables Python’s safe-path mode for stdin and
 keeps the current directory off the implicit import path. The command also
 clears `PYTHONPATH`. `SCHEMA` and `MANIFEST` default to the committed schema and
 example. Set them to the trusted schema path and the selected manifest when
-checking a live bundle. Use RFC 3339 UTC timestamps with a `Z` suffix, ordinary
-seconds (`00`–`59`), and zero to nine fractional digits. The checker uses the
-standard library to validate the date and fails if its format self-test fails.
+checking a live bundle. Use RFC 3339 UTC timestamps with a `Z` suffix, hours
+`00`–`23`, minutes and seconds `00`–`59`, and zero to nine fractional digits.
+The checker uses the standard library to validate the date and fails if its
+format self-test fails.
 
 ```bash
 SCHEMA=${SCHEMA:-docs/silo-qualification/wave4-silo-qualification-evidence.schema.json}
 MANIFEST=${MANIFEST:-docs/silo-qualification/examples/wave4-silo-qualification-evidence.example.json}
 env -u PYTHONPATH python3 -P - "$SCHEMA" "$MANIFEST" <<'PY'
 import datetime as dt
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -575,7 +587,7 @@ def load_json(path):
 
 NANOSECOND = 1_000_000_000
 TIMESTAMP = re.compile(
-    r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
     r"(?:\.([0-9]{1,9}))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 
@@ -603,7 +615,10 @@ def checked_formats():
 
     probe = Draft202012Validator({"type": "string", "format": "date-time"}, format_checker=formats)
     valid = ("2024-02-29T00:00:00Z", "2026-12-01T00:00:00.123456789+00:00")
-    invalid = ("2026-02-30T00:00:00Z", "2026-12-01T00:00:00.1234567890Z", "2026-12-01T00:00:00")
+    invalid = (
+        "2026-02-30T00:00:00Z", "2026-12-31T24:00:00Z", "2026-12-01T00:60:00Z", "2026-12-01T00:00:60Z",
+        "2026-12-01T00:00:00.1234567890Z", "2026-12-01T00:00:00",
+    )
     require(all(probe.is_valid(value) for value in valid)
             and not any(probe.is_valid(value) for value in invalid), "date-time format self-test failed")
     return formats
@@ -647,41 +662,61 @@ def verify_artifacts(manifest, entries, references):
     require(not expected, f"missing files: {sorted(expected)!r}")
 
 
-def verify_power_loss(results):
+def verify_power_loss(results, recorded_at):
     start = epoch_ns(results["authorizedFromUtc"])
     end = epoch_ns(results["authorizedUntilUtc"])
     require(start < end, "invalid power-cut authorization interval")
-    cuts, recovered_boots = set(), set()
-    for name, row in results["faultWindows"].items():
-        cut = epoch_ns(row["cutUtc"])
+    seen_boots = set()
+    latest_completion = start
+    windows = sorted((epoch_ns(row["cutUtc"]), name, row) for name, row in results["faultWindows"].items())
+    for cut, name, row in windows:
         gap = cut - epoch_ns(row["checkpointUtc"])
         require(start <= cut <= end and 0 <= gap <= 2 * NANOSECOND, f"{name}: cut or checkpoint outside permitted interval")
+        require(cut >= latest_completion, f"{name}: cut precedes the previous window's recovery completion")
         before, after = row["bootIdBefore"], row["bootIdAfter"]
-        require(before != after and after not in recovered_boots and cut not in cuts, f"{name}: missing distinct power cut")
-        cuts.add(cut)
-        recovered_boots.add(after)
+        seen_boots.add(before)
+        require(after not in seen_boots, f"{name}: power cut must produce a previously unseen boot ID")
+        seen_boots.add(after)
         require(row["witnessedAdmissions"] == row["verifiedAdmissions"]
                 and row["witnessedPublications"] == row["verifiedPublications"], f"{name}: missing witness confirmations")
         require(row["interruptedGroups"] == row["visibleCompleteGroups"] + row["hiddenGroups"],
                 f"{name}: interrupted groups not reconciled")
-        require(row["verificationSeconds"] <= row["elapsedFromCutSeconds"] <= results["recoveryLimitSeconds"],
+        elapsed = row["elapsedFromCutSeconds"]
+        require(row["verificationSeconds"] <= elapsed <= results["recoveryLimitSeconds"],
                 f"{name}: recovery time outside the approved limit")
+        latest_completion = cut + math.ceil(Decimal(str(elapsed)) * NANOSECOND)
+    require(epoch_ns(recorded_at) >= latest_completion, "recordedAt precedes power-loss recovery completion")
 
 
 def verify_results(bundle):
+    tracks = bundle["tracks"]
+    require((bundle["verdict"] == "fail") == any(track["verdict"] == "fail" for track in tracks.values()),
+            "run verdict must be fail exactly when a declared track fails")
     references = set()
     if "verificationEvidence" in bundle["release"]:
         references.add(bundle["release"]["verificationEvidence"])
-    for name, track in bundle["tracks"].items():
+    for name, track in tracks.items():
         results = track.get("results", {})
         references.update(results.get("evidence", []))
         if track["verdict"] != "pass":
             continue
         if name == "populated":
             references.add(results["publicationPowerLossEvidence"])
+            for platform, row in results["platforms"].items():
+                budgets = row["budgets"]
+                require(budgets["publicationP95Seconds"] <= budgets["publicationP99Seconds"],
+                        f"{platform}: publication p95 exceeds p99")
         elif name == "powerLoss":
-            verify_power_loss(results)
+            verify_power_loss(results, bundle["recordedAt"])
         elif name == "canary":
+            for prerequisite in ("populated", "powerLoss"):
+                if prerequisite in tracks:
+                    require(tracks[prerequisite]["verdict"] == "pass", f"canary: declared {prerequisite} prerequisite must pass")
+            authorization_refs = {
+                results[field].strip()
+                for field in ("labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef")
+            }
+            require(len(authorization_refs) == 3, "canary: lab authorization, site authorization and sign-off must be distinct")
             references.update(results["qualificationEvidence"].values())
             for stage in ("rehearsal", "site"):
                 row = results[stage]

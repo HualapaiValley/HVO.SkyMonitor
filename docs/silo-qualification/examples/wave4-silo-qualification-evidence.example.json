@@ -15,7 +15,11 @@
     },
     "powerLoss": {
       "verdict": "blocked",
-      "note": "Synthetic placeholder pending separate authorization of the device, physical cut method, operator and window."
+      "note": "Synthetic method example. The device, actuator, operator and window still require separate authorization.",
+      "results": {
+        "cutMethod": "pdu-relay-cut",
+        "cutMethodDetail": "PDU relay opened (no software control path)"
+      }
     },
     "canary": {
       "verdict": "blocked",

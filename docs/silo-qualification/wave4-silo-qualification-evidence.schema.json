@@ -22,6 +22,15 @@
         },
         "powerLoss": {
           "$ref": "#/$defs/track",
+          "properties": {
+            "results": {
+              "dependentRequired": { "cutMethod": ["cutMethodDetail"] },
+              "properties": {
+                "cutMethod": { "$ref": "#/$defs/physicalCutMethod" },
+                "cutMethodDetail": { "$ref": "#/$defs/text" }
+              }
+            }
+          },
           "if": { "$ref": "#/$defs/passingTrack" },
           "then": { "required": ["results"], "properties": { "results": { "$ref": "#/$defs/powerLossPass" } } }
         },
@@ -29,6 +38,13 @@
           "$ref": "#/$defs/track",
           "if": { "$ref": "#/$defs/passingTrack" },
           "then": { "required": ["results"], "properties": { "results": { "$ref": "#/$defs/canaryPass" } } }
+        }
+      },
+      "if": { "required": ["canary"], "properties": { "canary": { "$ref": "#/$defs/passingTrack" } } },
+      "then": {
+        "properties": {
+          "populated": { "$ref": "#/$defs/passingTrack" },
+          "powerLoss": { "$ref": "#/$defs/passingTrack" }
         }
       }
     },
@@ -53,18 +69,9 @@
       "else": { "properties": { "verdict": { "enum": ["fail", "blocked"] } } }
     },
     {
-      "if": { "properties": { "verdict": { "const": "fail" } } },
-      "then": {
-        "properties": {
-          "tracks": {
-            "anyOf": [
-              { "required": ["populated"], "properties": { "populated": { "$ref": "#/$defs/failedTrack" } } },
-              { "required": ["powerLoss"], "properties": { "powerLoss": { "$ref": "#/$defs/failedTrack" } } },
-              { "required": ["canary"], "properties": { "canary": { "$ref": "#/$defs/failedTrack" } } }
-            ]
-          }
-        }
-      }
+      "if": { "properties": { "tracks": { "$ref": "#/$defs/noFailedTracks" } } },
+      "then": { "properties": { "verdict": { "enum": ["pass", "blocked"] } } },
+      "else": { "properties": { "verdict": { "const": "fail" } } }
     },
     {
       "if": { "properties": { "executionMode": { "const": "synthetic-example" } } },
@@ -83,6 +90,7 @@
     "passingTrack": { "required": ["verdict"], "properties": { "verdict": { "const": "pass" } } },
     "failedTrack": { "required": ["verdict"], "properties": { "verdict": { "const": "fail" } } },
     "noPassingTracks": { "additionalProperties": { "not": { "$ref": "#/$defs/passingTrack" } } },
+    "noFailedTracks": { "additionalProperties": { "not": { "$ref": "#/$defs/failedTrack" } } },
     "track": {
       "type": "object",
       "additionalProperties": false,
@@ -97,7 +105,7 @@
       "anyOf": [{ "required": ["results"] }, { "required": ["note"] }]
     },
     "text": { "type": "string", "pattern": "\\S", "not": { "pattern": "[\\u0000-\\u001f\\u007f]" } },
-    "utc": { "type": "string", "format": "date-time", "pattern": "[Zz]$" },
+    "utc": { "type": "string", "format": "date-time", "pattern": "[Zz](?![\\s\\S])" },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])" },
     "artifactPath": {
       "type": "string",
@@ -246,24 +254,21 @@
     "positive": { "type": "number", "exclusiveMinimum": 0 },
     "count": { "type": "integer", "minimum": 0 },
     "positiveCount": { "type": "integer", "minimum": 1 },
+    "physicalCutMethod": {
+      "enum": ["ac-cord-unplug", "pdu-relay-cut", "dc-supply-switch", "ups-output-cut", "breaker-trip", "poe-port-power-cut"]
+    },
     "powerLossPass": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "ownerAuthorizationRef", "deviceId", "cutMethod", "physicalOperator", "authorizedFromUtc", "authorizedUntilUtc",
+        "ownerAuthorizationRef", "deviceId", "cutMethod", "cutMethodDetail", "physicalOperator", "authorizedFromUtc", "authorizedUntilUtc",
         "disposableNonProduction", "filesystem", "nvme", "osync", "evidence", "recoveryLimitSeconds", "faultWindows"
       ],
       "properties": {
         "ownerAuthorizationRef": { "$ref": "#/$defs/text" },
         "deviceId": { "$ref": "#/$defs/text" },
-        "cutMethod": {
-          "$ref": "#/$defs/text",
-          "not": { "anyOf": [
-            { "pattern": "[Gg][Rr][Aa][Cc][Ee][Ff][Uu][Ll]|[Rr][Ee][Bb][Oo][Oo][Tt]|[Ss][Hh][Uu][Tt][ -]?[Dd][Oo][Ww][Nn]" },
-            { "pattern": "\\b([Ss][Yy][Ss][Tt][Ee][Mm][Cc][Tt][Ll]|[Pp][Oo][Ww][Ee][Rr][Oo][Ff][Ff]|[Hh][Aa][Ll][Tt]|[Kk][Ee][Xx][Ee][Cc])\\b" },
-            { "pattern": "[Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]|[Ss][Ii][Gg][Kk][Ii][Ll][Ll]|[Ss][Ii][Mm][Uu][Ll][Aa][Tt]" }
-          ] }
-        },
+        "cutMethod": { "$ref": "#/$defs/physicalCutMethod" },
+        "cutMethodDetail": { "$ref": "#/$defs/text" },
         "physicalOperator": { "$ref": "#/$defs/text" },
         "authorizedFromUtc": { "$ref": "#/$defs/utc" },
         "authorizedUntilUtc": { "$ref": "#/$defs/utc" },
