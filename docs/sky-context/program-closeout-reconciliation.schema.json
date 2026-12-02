@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sky-context program closeout evidence (#1391)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "evidenceMode", "verdict", "auditedAtUtc", "targetBranch",
+    "targetCommitSha", "programIssue", "workPackages", "unqualifiedScopes",
+    "openBlockers", "optionalDeferredIssues", "artifacts", "signOff"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "evidenceMode": { "$ref": "#/$defs/evidenceMode" },
+    "verdict": { "enum": ["pass", "fail", "incomplete"] },
+    "auditedAtUtc": { "$ref": "#/$defs/timestamp" },
+    "targetBranch": { "const": "development/v1" },
+    "targetCommitSha": { "$ref": "#/$defs/commitSha" },
+    "programIssue": { "const": 1391 },
+    "workPackages": {
+      "type": "array",
+      "minItems": 15,
+      "maxItems": 15,
+      "items": { "$ref": "#/$defs/workPackage" },
+      "allOf": [
+        { "contains": { "properties": { "issue": { "const": 1402 } } } },
+        { "contains": { "properties": { "issue": { "const": 528 } } } },
+        { "contains": { "properties": { "issue": { "const": 523 } } } },
+        { "contains": { "properties": { "issue": { "const": 1392 } } } },
+        { "contains": { "properties": { "issue": { "const": 1393 } } } },
+        { "contains": { "properties": { "issue": { "const": 1394 } } } },
+        { "contains": { "properties": { "issue": { "const": 526 } } } },
+        { "contains": { "properties": { "issue": { "const": 527 } } } },
+        { "contains": { "properties": { "issue": { "const": 529 } } } },
+        { "contains": { "properties": { "issue": { "const": 530 } } } },
+        { "contains": { "properties": { "issue": { "const": 1395 } } } },
+        { "contains": { "properties": { "issue": { "const": 1388 } } } },
+        { "contains": { "properties": { "issue": { "const": 1107 } } } },
+        { "contains": { "properties": { "issue": { "const": 1171 } } } },
+        { "contains": { "properties": { "issue": { "const": 1396 } } } }
+      ]
+    },
+    "unqualifiedScopes": { "type": "array", "items": { "$ref": "#/$defs/scope" } },
+    "openBlockers": { "type": "array", "items": { "$ref": "#/$defs/blocker" } },
+    "optionalDeferredIssues": { "enum": [[], [1396]] },
+    "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } },
+    "signOff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operator", "owner"],
+      "properties": {
+        "operator": { "$ref": "#/$defs/pendingOrLiveSignOff" },
+        "owner": { "$ref": "#/$defs/pendingOrLiveSignOff" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "evidenceMode": { "const": "synthetic-example" } } },
+      "then": {
+        "properties": {
+          "verdict": { "enum": ["fail", "incomplete"] },
+          "signOff": { "const": { "operator": null, "owner": null } },
+          "workPackages": { "items": { "$ref": "#/$defs/syntheticWorkPackage" } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "pass" } } },
+      "then": {
+        "properties": {
+          "evidenceMode": { "const": "live-program-audit" },
+          "openBlockers": { "maxItems": 0 },
+          "signOff": { "properties": { "operator": { "type": "object" }, "owner": { "type": "object" } } },
+          "workPackages": {
+            "items": {
+              "if": { "properties": { "issue": { "not": { "const": 1396 } } } },
+              "then": { "properties": { "status": { "const": "closed-verified" } } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workPackages": {
+            "contains": { "properties": { "issue": { "const": 1396 }, "status": { "const": "optional-deferred" } } }
+          }
+        }
+      },
+      "then": { "properties": { "optionalDeferredIssues": { "const": [1396] } } },
+      "else": { "properties": { "optionalDeferredIssues": { "const": [] } } }
+    }
+  ],
+  "$defs": {
+    "evidenceMode": { "enum": ["synthetic-example", "live-program-audit"] },
+    "issue": { "enum": [1402, 528, 523, 1392, 1393, 1394, 526, 527, 529, 530, 1395, 1388, 1107, 1171, 1396] },
+    "gateName": { "enum": ["software", "live-evidence", "hardware", "owner"] },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "commitSha": { "type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$" },
+    "text": { "type": "string", "pattern": "\\S" },
+    "path": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*(?![\\s\\S])"
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "sizeBytes"],
+      "properties": {
+        "path": { "$ref": "#/$defs/path" },
+        "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+        "sizeBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evidenceMode", "identity", "signedAtUtc", "artifactPath"],
+      "properties": {
+        "evidenceMode": { "$ref": "#/$defs/evidenceMode" },
+        "identity": { "$ref": "#/$defs/text" },
+        "signedAtUtc": { "$ref": "#/$defs/timestamp" },
+        "artifactPath": { "$ref": "#/$defs/path" }
+      }
+    },
+    "pendingOrLiveSignOff": {
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/attestation", "properties": { "evidenceMode": { "const": "live-program-audit" } } }
+      ]
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "criteria", "evidence"],
+      "properties": {
+        "status": { "enum": ["pass", "fail", "pending", "deferred"] },
+        "criteria": { "$ref": "#/$defs/text" },
+        "evidence": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/path" } },
+        "completedAtUtc": { "$ref": "#/$defs/timestamp" },
+        "commitSha": { "$ref": "#/$defs/commitSha" },
+        "signOff": { "$ref": "#/$defs/attestation" }
+      },
+      "if": { "properties": { "status": { "enum": ["pass", "fail"] } } },
+      "then": {
+        "required": ["completedAtUtc", "commitSha", "signOff"],
+        "properties": { "evidence": { "minItems": 1 } }
+      },
+      "else": { "properties": { "completedAtUtc": false, "commitSha": false, "signOff": false } }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "software": { "$ref": "#/$defs/gate" },
+        "live-evidence": { "$ref": "#/$defs/gate" },
+        "hardware": { "$ref": "#/$defs/gate" },
+        "owner": { "$ref": "#/$defs/gate" }
+      }
+    },
+    "mergedPullRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "mergeCommitSha"],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1 },
+        "mergeCommitSha": { "$ref": "#/$defs/commitSha" }
+      }
+    },
+    "closure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["closedAtUtc", "commitSha", "signOff"],
+      "properties": {
+        "closedAtUtc": { "$ref": "#/$defs/timestamp" },
+        "commitSha": { "$ref": "#/$defs/commitSha" },
+        "signOff": { "$ref": "#/$defs/attestation" }
+      }
+    },
+    "workPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issue", "status", "mergedPullRequests", "gates", "closure"],
+      "properties": {
+        "issue": { "$ref": "#/$defs/issue" },
+        "status": {
+          "enum": ["closed-verified", "open-software-pending", "open-live-evidence-pending", "open-hardware-pending", "optional-deferred"]
+        },
+        "mergedPullRequests": { "type": "array", "items": { "$ref": "#/$defs/mergedPullRequest" } },
+        "gates": { "$ref": "#/$defs/gates" },
+        "closure": true
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "closed-verified" } } },
+          "then": {
+            "properties": {
+              "closure": { "$ref": "#/$defs/closure" },
+              "gates": { "patternProperties": { ".": { "properties": { "status": { "const": "pass" } } } } }
+            }
+          },
+          "else": { "properties": { "closure": { "const": null } } }
+        },
+        {
+          "if": { "properties": { "issue": { "const": 1396 } } },
+          "then": { "properties": { "status": { "enum": ["optional-deferred", "closed-verified"] } } },
+          "else": {
+            "properties": {
+              "status": { "not": { "const": "optional-deferred" } },
+              "gates": { "patternProperties": { ".": { "properties": { "status": { "not": { "const": "deferred" } } } } } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "issue": { "enum": [1402, 528, 523, 1392, 1393, 1394] } } },
+          "then": { "properties": { "gates": { "required": ["software"], "maxProperties": 1 } } }
+        },
+        {
+          "if": { "properties": { "issue": { "enum": [526, 529, 530, 1395] } } },
+          "then": { "properties": { "gates": { "required": ["software", "live-evidence", "hardware", "owner"] } } }
+        },
+        {
+          "if": { "properties": { "issue": { "enum": [527, 1388] } } },
+          "then": { "properties": { "gates": { "required": ["software", "live-evidence", "owner"], "maxProperties": 3 } } }
+        },
+        {
+          "if": { "properties": { "issue": { "enum": [1107, 1171] } } },
+          "then": { "properties": { "gates": { "required": ["hardware", "owner"], "maxProperties": 2 } } }
+        },
+        {
+          "if": { "properties": { "issue": { "const": 1396 } } },
+          "then": { "properties": { "gates": { "required": ["software", "owner"], "maxProperties": 2 } } }
+        }
+      ]
+    },
+    "syntheticWorkPackage": {
+      "properties": {
+        "closure": { "properties": { "signOff": { "$ref": "#/$defs/syntheticAttestation" } } },
+        "gates": {
+          "patternProperties": {
+            ".": { "properties": { "signOff": { "$ref": "#/$defs/syntheticAttestation" } } }
+          }
+        }
+      }
+    },
+    "syntheticAttestation": { "properties": { "evidenceMode": { "const": "synthetic-example" } } },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issue", "scope", "reason"],
+      "properties": {
+        "issue": { "$ref": "#/$defs/issue" },
+        "scope": { "$ref": "#/$defs/text" },
+        "reason": { "$ref": "#/$defs/text" }
+      }
+    },
+    "blocker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issue", "gate", "owner", "nextAction"],
+      "properties": {
+        "issue": { "$ref": "#/$defs/issue", "not": { "const": 1396 } },
+        "gate": { "$ref": "#/$defs/gateName" },
+        "owner": { "$ref": "#/$defs/text" },
+        "nextAction": { "$ref": "#/$defs/text" }
+      }
+    }
+  }
+}

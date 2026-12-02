@@ -1,0 +1,766 @@
+{
+  "schemaVersion": 1,
+  "evidenceMode": "synthetic-example",
+  "verdict": "incomplete",
+  "auditedAtUtc": "2026-12-02T01:10:04Z",
+  "targetBranch": "development/v1",
+  "targetCommitSha": "a7e0401a8a444b69f832c8e9c3c2bbc791211952",
+  "programIssue": 1391,
+  "workPackages": [
+    {
+      "issue": 1402,
+      "status": "closed-verified",
+      "mergedPullRequests": [
+        { "number": 1408, "mergeCommitSha": "37f52a9285ff60fba9869de43fc3422475bb251b" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify immutable orbital snapshot and prediction contracts and their shared conformance fixtures.",
+          "evidence": ["docs/contracts/orbital-elements-v1.md"],
+          "completedAtUtc": "2026-10-19T22:03:32Z",
+          "commitSha": "37f52a9285ff60fba9869de43fc3422475bb251b",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/contracts/orbital-elements-v1.md"
+          }
+        }
+      },
+      "closure": {
+        "closedAtUtc": "2026-10-19T22:03:32Z",
+        "commitSha": "37f52a9285ff60fba9869de43fc3422475bb251b",
+        "signOff": {
+          "evidenceMode": "synthetic-example",
+          "identity": "Repository reference example",
+          "signedAtUtc": "2026-12-02T01:10:04Z",
+          "artifactPath": "docs/contracts/orbital-elements-v1.md"
+        }
+      }
+    },
+    {
+      "issue": 528,
+      "status": "closed-verified",
+      "mergedPullRequests": [
+        { "number": 1423, "mergeCommitSha": "bf573720dc7f8810d9b489ee4f9dcf2eef4ded60" },
+        { "number": 1450, "mergeCommitSha": "e20bf848bd33280eecee85cb22279acc72b425aa" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify retained snapshots, durable refresh and recovery, bounded off-sweep execution and warm reader handoff.",
+          "evidence": ["docs/runbooks/orbital-elements-refresh.md"],
+          "completedAtUtc": "2026-10-20T20:49:52Z",
+          "commitSha": "e20bf848bd33280eecee85cb22279acc72b425aa",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/runbooks/orbital-elements-refresh.md"
+          }
+        }
+      },
+      "closure": {
+        "closedAtUtc": "2026-10-20T20:49:52Z",
+        "commitSha": "e20bf848bd33280eecee85cb22279acc72b425aa",
+        "signOff": {
+          "evidenceMode": "synthetic-example",
+          "identity": "Repository reference example",
+          "signedAtUtc": "2026-12-02T01:10:04Z",
+          "artifactPath": "docs/runbooks/orbital-elements-refresh.md"
+        }
+      }
+    },
+    {
+      "issue": 523,
+      "status": "closed-verified",
+      "mergedPullRequests": [
+        { "number": 2171, "mergeCommitSha": "1d50ae6d4f9aab56c23132633280e734d0ad2787" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify the retained measured solution, pixel–sky tools and explicit optical review within software and virtual scope.",
+          "evidence": ["docs/runbooks/measured-astrometry.md"],
+          "completedAtUtc": "2026-11-27T16:29:04Z",
+          "commitSha": "1d50ae6d4f9aab56c23132633280e734d0ad2787",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/runbooks/measured-astrometry.md"
+          }
+        }
+      },
+      "closure": {
+        "closedAtUtc": "2026-11-27T16:29:04Z",
+        "commitSha": "1d50ae6d4f9aab56c23132633280e734d0ad2787",
+        "signOff": {
+          "evidenceMode": "synthetic-example",
+          "identity": "Repository reference example",
+          "signedAtUtc": "2026-12-02T01:10:04Z",
+          "artifactPath": "docs/runbooks/measured-astrometry.md"
+        }
+      }
+    },
+    {
+      "issue": 1392,
+      "status": "closed-verified",
+      "mergedPullRequests": [
+        { "number": 1440, "mergeCommitSha": "ae4e2de2f90fcf2c3da9e58ffaf84990cd7eec5a" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify orbital status, recovery actions and the existing refresh and scheduling controls in CameraAgent.",
+          "evidence": ["docs/runbooks/orbital-elements-refresh.md"],
+          "completedAtUtc": "2026-10-20T12:17:57Z",
+          "commitSha": "ae4e2de2f90fcf2c3da9e58ffaf84990cd7eec5a",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/runbooks/orbital-elements-refresh.md"
+          }
+        }
+      },
+      "closure": {
+        "closedAtUtc": "2026-10-20T12:17:57Z",
+        "commitSha": "ae4e2de2f90fcf2c3da9e58ffaf84990cd7eec5a",
+        "signOff": {
+          "evidenceMode": "synthetic-example",
+          "identity": "Repository reference example",
+          "signedAtUtc": "2026-12-02T01:10:04Z",
+          "artifactPath": "docs/runbooks/orbital-elements-refresh.md"
+        }
+      }
+    },
+    {
+      "issue": 1393,
+      "status": "closed-verified",
+      "mergedPullRequests": [
+        { "number": 2255, "mergeCommitSha": "ffc1f9c196c9090de744d57ecc5c91c6c2734b79" },
+        { "number": 2259, "mergeCommitSha": "935ba8b6d712ff81ff620ed2191958160d6a6d18" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify selected-site passes and independently selectable exposure-bound predicted and measured layers with retained UTC provenance.",
+          "evidence": ["docs/validation/satellite-presentation-v1/closing-evidence-1393.md"],
+          "completedAtUtc": "2026-12-01T06:16:04Z",
+          "commitSha": "935ba8b6d712ff81ff620ed2191958160d6a6d18",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/validation/satellite-presentation-v1/closing-evidence-1393.md"
+          }
+        }
+      },
+      "closure": {
+        "closedAtUtc": "2026-12-01T06:16:04Z",
+        "commitSha": "935ba8b6d712ff81ff620ed2191958160d6a6d18",
+        "signOff": {
+          "evidenceMode": "synthetic-example",
+          "identity": "Repository reference example",
+          "signedAtUtc": "2026-12-02T01:10:04Z",
+          "artifactPath": "docs/validation/satellite-presentation-v1/closing-evidence-1393.md"
+        }
+      }
+    },
+    {
+      "issue": 1394,
+      "status": "closed-verified",
+      "mergedPullRequests": [
+        { "number": 1734, "mergeCommitSha": "12897952aa945805b6e9bb682d51f31e14eb8af5" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify shared horizon and mask behavior, retained geometry and fail-closed incompatible profiles in software and virtual evidence.",
+          "evidence": ["docs/validation/horizon-obstruction-1394.md"],
+          "completedAtUtc": "2026-11-09T10:09:34Z",
+          "commitSha": "12897952aa945805b6e9bb682d51f31e14eb8af5",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/validation/horizon-obstruction-1394.md"
+          }
+        }
+      },
+      "closure": {
+        "closedAtUtc": "2026-11-09T10:09:34Z",
+        "commitSha": "12897952aa945805b6e9bb682d51f31e14eb8af5",
+        "signOff": {
+          "evidenceMode": "synthetic-example",
+          "identity": "Repository reference example",
+          "signedAtUtc": "2026-12-02T01:10:04Z",
+          "artifactPath": "docs/validation/horizon-obstruction-1394.md"
+        }
+      }
+    },
+    {
+      "issue": 526,
+      "status": "open-live-evidence-pending",
+      "mergedPullRequests": [
+        { "number": 2162, "mergeCommitSha": "1974abf9198731dd82ea69845e769878c7d1e593" },
+        { "number": 2283, "mergeCommitSha": "8d8625a26c6d4cceff01d0a37a76b33727100ed9" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify native-resolution VirtualSky Mono16 and CFA matched measurements, mask reasons and byte-identical archive/replay.",
+          "evidence": ["docs/validation/issue-526-measured-association-qualification.md"],
+          "completedAtUtc": "2026-12-02T01:10:04Z",
+          "commitSha": "8d8625a26c6d4cceff01d0a37a76b33727100ed9",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/validation/issue-526-measured-association-qualification.md"
+          }
+        },
+        "live-evidence": {
+          "status": "pending",
+          "criteria": "Run an authorized installed canary with the intended graph and cadence. Check measured labels, degraded inputs, expected diagnostics and durable readback.",
+          "evidence": ["docs/validation/issue-526-measured-association-qualification.md"]
+        },
+        "hardware": {
+          "status": "pending",
+          "criteria": "Qualify the selected real rig with #1107 before claiming physical accuracy and uncertainty.",
+          "evidence": ["docs/astronomy/virtual-astrometry-qualification-v1.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Record owner acceptance of the canary and qualified profile, and the decision on activation and rollback.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 527,
+      "status": "open-live-evidence-pending",
+      "mergedPullRequests": [
+        { "number": 2151, "mergeCommitSha": "89b8346d2c82248965f409ad6500763f0082233d" },
+        { "number": 2221, "mergeCommitSha": "1ba56fd572a7c3953af58f7b0ae5ec1d3bca5a3b" },
+        { "number": 2281, "mergeCommitSha": "550c8e59e2c6478b87f9c699f51e0a704f06cbe3" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify the approved bounded CelesTrak GP CSV/OMM policy, attribution, request rules and retained v1 contract.",
+          "evidence": [
+            "docs/planning/orbital-data-decision-527.md",
+            "docs/contracts/orbital-elements-v1.md"
+          ],
+          "completedAtUtc": "2026-12-02T01:10:04Z",
+          "commitSha": "550c8e59e2c6478b87f9c699f51e0a704f06cbe3",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/planning/orbital-data-decision-527.md"
+          }
+        },
+        "live-evidence": {
+          "status": "pending",
+          "criteria": "Measure observed CSV bytes and per-object record-hash changes across consecutive authorized update windows.",
+          "evidence": ["docs/planning/orbital-data-decision-527.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Resolve inactive, rocket body, debris and analyst coverage and supplemental integration, including access, terms, precedence and redistribution.",
+          "evidence": ["docs/planning/orbital-data-decision-527.md"]
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 529,
+      "status": "open-live-evidence-pending",
+      "mergedPullRequests": [
+        { "number": 1840, "mergeCommitSha": "39ba6e61a518301e22a7323d868b27c12b264a8d" },
+        { "number": 2139, "mergeCommitSha": "dbdaaaeb32e3d343ed70d4a26adcb18fc8f7902d" },
+        { "number": 2284, "mergeCommitSha": "a7e0401a8a444b69f832c8e9c3c2bbc791211952" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify merged exposure, readout and clock provenance, legacy replay, and bounded reference-population evidence.",
+          "evidence": [
+            "docs/validation/orbital-prediction-v1/component-resources.md",
+            "docs/runbooks/capture-satellites.md"
+          ],
+          "completedAtUtc": "2026-12-02T01:10:04Z",
+          "commitSha": "a7e0401a8a444b69f832c8e9c3c2bbc791211952",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/validation/orbital-prediction-v1/component-resources.md"
+          }
+        },
+        "live-evidence": {
+          "status": "pending",
+          "criteria": "Run refreshed active-population load on the installed profile and record coverage, resource bounds and linkage to #1395 cadence.",
+          "evidence": ["docs/planning/orbital-data-decision-527.md"]
+        },
+        "hardware": {
+          "status": "pending",
+          "criteria": "Measure age and maneuver error and qualify illumination against independent reference observations for the claimed physical scope.",
+          "evidence": ["docs/planning/orbital-data-decision-527.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Accept the supported propagation envelope and document unqualified orbit error, illumination and visibility.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 530,
+      "status": "open-software-pending",
+      "mergedPullRequests": [
+        { "number": 2218, "mergeCommitSha": "3585a8d9f0ff94469d7cabe08c1e1a6ab9f3bfa1" },
+        { "number": 2253, "mergeCommitSha": "4bc73b7cdf7489070a481168a8300234a5f229ec" },
+        { "number": 2254, "mergeCommitSha": "8bb72a370e3322d1ec4f957c27766293689ce861" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pending",
+          "criteria": "Land retrospective reassessment and verify append-only revision, crash/retry, original replay and exact exposure and clock provenance with #529.",
+          "evidence": ["docs/validation/causal-satellite-association-530.md"]
+        },
+        "live-evidence": {
+          "status": "pending",
+          "criteria": "Extend held-out actual-sensor confuser evidence and report recall, false matches and meteor misclassification with counts and uncertainty.",
+          "evidence": ["docs/validation/causal-satellite-association-530.md"]
+        },
+        "hardware": {
+          "status": "pending",
+          "criteria": "Qualify calibrated real-sky streaks and confusers against independent reference evidence.",
+          "evidence": ["docs/validation/causal-satellite-association-530.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Record the supported accuracy envelope and withholding behavior for stale, incomplete and ambiguous coverage.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 1395,
+      "status": "open-live-evidence-pending",
+      "mergedPullRequests": [
+        { "number": 2260, "mergeCommitSha": "0f2d62a69913a82620312ee40e351204b3bea5d1" },
+        { "number": 2261, "mergeCommitSha": "97e87912125354aadba4107b91c131e785402f8a" },
+        { "number": 2262, "mergeCommitSha": "6dd8e84fe33dfeb09bf3ad31b4e85ceb0ef03319" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify the merged deterministic harness, installed Silo test path and bounded contention and overload instrumentation.",
+          "evidence": [
+            "docs/validation/satellite-cadence-1395.md",
+            "docs/validation/satellite-cadence-1395-installed.md",
+            "docs/validation/satellite-cadence-1395-contention.md"
+          ],
+          "completedAtUtc": "2026-12-02T01:10:04Z",
+          "commitSha": "6dd8e84fe33dfeb09bf3ad31b4e85ceb0ef03319",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/validation/satellite-cadence-1395.md"
+          }
+        },
+        "live-evidence": {
+          "status": "fail",
+          "criteria": "Publish each required causal result before the earlier of the five-second deadline and the next completed image. The installed W1 and W2 satellite arms each missed all five scored deadlines.",
+          "evidence": ["docs/validation/satellite-cadence-1395-installed.md"],
+          "completedAtUtc": "2026-11-30T06:45:00Z",
+          "commitSha": "5032473b3720698eec8a0bdb9421eeaadd2ceb8a",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/validation/satellite-cadence-1395-installed.md"
+          }
+        },
+        "hardware": {
+          "status": "pending",
+          "criteria": "Qualify the selected physical workload and native Pi 5 cadence and resources through #1171.",
+          "evidence": ["docs/validation/satellite-cadence-1395-contention.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Predeclare treatment of degraded terminal results and obtain approval for the supported profile and the #530 accuracy evidence.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 1388,
+      "status": "open-live-evidence-pending",
+      "mergedPullRequests": [
+        { "number": 1804, "mergeCommitSha": "88f00203eebd69db88fe509fde1b2bb1466befc9" },
+        { "number": 1827, "mergeCommitSha": "7a5ca350a81a62d228728cb16fa059ca9f7d1ee8" },
+        { "number": 2197, "mergeCommitSha": "ac8d924851d2fd70518e49ae163dbca61207a849" }
+      ],
+      "gates": {
+        "software": {
+          "status": "pass",
+          "criteria": "Verify independent HYG 4.4 and OpenNGC package identity, NGC/M/IC selection, installation lifecycle and expected layer controls.",
+          "evidence": ["docs/catalog/openngc-independent.md"],
+          "completedAtUtc": "2026-12-02T01:10:04Z",
+          "commitSha": "ac8d924851d2fd70518e49ae163dbca61207a849",
+          "signOff": {
+            "evidenceMode": "synthetic-example",
+            "identity": "Repository reference example",
+            "signedAtUtc": "2026-12-02T01:10:04Z",
+            "artifactPath": "docs/catalog/openngc-independent.md"
+          }
+        },
+        "live-evidence": {
+          "status": "pending",
+          "criteria": "Reconcile approved release asset digests and attribution with owner-ready installed selection, rollback, collection and retained-scene evidence.",
+          "evidence": ["docs/catalog/openngc-independent.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Record owner acceptance and closure disposition with the remaining #1824 follow-up disposition.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 1107,
+      "status": "open-hardware-pending",
+      "mergedPullRequests": [],
+      "gates": {
+        "hardware": {
+          "status": "pending",
+          "criteria": "Measure optical response, model residuals, physical uncertainty floors and stability against independent references on selected camera/lens rigs.",
+          "evidence": ["docs/astronomy/virtual-astrometry-qualification-v1.md"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Select and schedule the hardware and reference, then verify explicit acceptance, rejected-candidate retention and rollback.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 1171,
+      "status": "open-hardware-pending",
+      "mergedPullRequests": [],
+      "gates": {
+        "hardware": {
+          "status": "pending",
+          "criteria": "Run pinned ARM64 artifacts on the selected real Pi 5 with native ABI and CPU canaries, W1/W2/W6 resources, deadline, thermal and drain evidence.",
+          "evidence": ["docs/validation/issue-1170-pipeline-manifest.json"]
+        },
+        "owner": {
+          "status": "pending",
+          "criteria": "Reserve isolated Pi capacity and record the supported CPU profile and a separate disposition for any selected optional acceleration.",
+          "evidence": []
+        }
+      },
+      "closure": null
+    },
+    {
+      "issue": 1396,
+      "status": "optional-deferred",
+      "mergedPullRequests": [
+        { "number": 2164, "mergeCommitSha": "770fb1f2017e368dd2221f859768fb8126fea4dc" },
+        { "number": 2166, "mergeCommitSha": "e283a949ee1855cfb132ca332b64748f54e60256" },
+        { "number": 2167, "mergeCommitSha": "44d19e82629b9f61979140be64ea3487187af497" }
+      ],
+      "gates": {
+        "software": {
+          "status": "deferred",
+          "criteria": "Optional production slices M1/S1 follow explicit approval of their merged fixtures.",
+          "evidence": ["docs/planning/sky-layers-source-decision-1396.md"]
+        },
+        "owner": {
+          "status": "deferred",
+          "criteria": "Record explicit fixture approval separately from core program closeout.",
+          "evidence": ["docs/planning/sky-layers-source-decision-1396.md"]
+        }
+      },
+      "closure": null
+    }
+  ],
+  "unqualifiedScopes": [
+    {
+      "issue": 526,
+      "scope": "Production-default measured associations on a physical rig",
+      "reason": "VirtualSky results cover pinned simulated configurations. Installed canary, physical and owner gates are open."
+    },
+    {
+      "issue": 527,
+      "scope": "Wider population and supplemental provider adoption",
+      "reason": "Additional coverage, terms and precedence are unresolved."
+    },
+    {
+      "issue": 529,
+      "scope": "Physical orbital error, shadow and optical visibility",
+      "reason": "Numerical and geometric software evidence needs independent physical references for those claims."
+    },
+    {
+      "issue": 530,
+      "scope": "Real-sky sensitivity and confuser performance",
+      "reason": "The merged held-out cohort is synthetic."
+    },
+    {
+      "issue": 1395,
+      "scope": "Integrated five-second installed satellite cadence",
+      "reason": "Installed W1 and W2 each missed all five scored satellite deadlines."
+    },
+    {
+      "issue": 1388,
+      "scope": "Installed release-configuration acceptance",
+      "reason": "Approved bundle identity and owner-ready lifecycle evidence need reconciliation."
+    },
+    {
+      "issue": 1107,
+      "scope": "Physical optical and astrometric accuracy",
+      "reason": "The selected rigs have outstanding independent reference and rollback evidence."
+    },
+    {
+      "issue": 1171,
+      "scope": "Native Raspberry Pi 5 and optional acceleration performance",
+      "reason": "Target-device acceptance and any applicable acceleration canaries are outstanding."
+    },
+    {
+      "issue": 1396,
+      "scope": "Optional small-body and meteor-shower runtime layers",
+      "reason": "The fixture approval gates belong to the optional issue."
+    }
+  ],
+  "openBlockers": [
+    {
+      "issue": 526,
+      "gate": "live-evidence",
+      "owner": "CameraAgent canary owner",
+      "nextAction": "Retain canary logs and capture, overlay, archive and replay identities."
+    },
+    {
+      "issue": 526,
+      "gate": "hardware",
+      "owner": "Physical calibration owner (#1107)",
+      "nextAction": "Supply calibrated physical rig evidence and held-out uncertainty limits."
+    },
+    {
+      "issue": 526,
+      "gate": "owner",
+      "owner": "Roy Salisbury",
+      "nextAction": "Approve the tested profile and its adoption boundary."
+    },
+    {
+      "issue": 527,
+      "gate": "live-evidence",
+      "owner": "Orbital data owner",
+      "nextAction": "Capture redacted aggregates from an already authorized schedule and apply them to site and fleet estimates."
+    },
+    {
+      "issue": 527,
+      "gate": "owner",
+      "owner": "Roy Salisbury with the orbital data owner",
+      "nextAction": "Record remaining coverage and supplemental decisions and their evidence in the ledger."
+    },
+    {
+      "issue": 529,
+      "gate": "live-evidence",
+      "owner": "Satellite prediction and cadence owners",
+      "nextAction": "Verify representative refreshed workload and explicit partial or deadline output."
+    },
+    {
+      "issue": 529,
+      "gate": "hardware",
+      "owner": "Satellite prediction and on-sky qualification owners",
+      "nextAction": "Retain reference evidence for each declared physical claim."
+    },
+    {
+      "issue": 529,
+      "gate": "owner",
+      "owner": "Roy Salisbury with the prediction owner",
+      "nextAction": "Approve the supported prediction envelope and the Unknown states."
+    },
+    {
+      "issue": 530,
+      "gate": "software",
+      "owner": "Satellite association owner",
+      "nextAction": "Integrate the retrospective producer and verify that revisions preserve original bytes and decisions."
+    },
+    {
+      "issue": 530,
+      "gate": "live-evidence",
+      "owner": "Satellite association and cadence owners",
+      "nextAction": "Freeze and score representative actual-sensor cases on the intended product path."
+    },
+    {
+      "issue": 530,
+      "gate": "hardware",
+      "owner": "On-sky qualification owner (#1166)",
+      "nextAction": "Run the calibrated field cohort with declared reference truth and uncertainty."
+    },
+    {
+      "issue": 530,
+      "gate": "owner",
+      "owner": "Roy Salisbury with the association owner",
+      "nextAction": "Approve accuracy and withholding dispositions."
+    },
+    {
+      "issue": 1395,
+      "gate": "live-evidence",
+      "owner": "Integrated cadence owner",
+      "nextAction": "Resolve W2 and population/confuser work on target and rerun sustained installed baseline and enabled workloads with #530 accuracy."
+    },
+    {
+      "issue": 1395,
+      "gate": "hardware",
+      "owner": "Physical and Pi qualification owners",
+      "nextAction": "Supply on-target resource and causal deadline measurements for the scoped profiles."
+    },
+    {
+      "issue": 1395,
+      "gate": "owner",
+      "owner": "Roy Salisbury with the cadence owner",
+      "nextAction": "Record scoring policy and accept only the evidenced resolution, device, configuration and workload."
+    },
+    {
+      "issue": 1388,
+      "gate": "live-evidence",
+      "owner": "Catalog and installer qualification owners",
+      "nextAction": "Attach the approved release asset pair and applicable installed lifecycle evidence."
+    },
+    {
+      "issue": 1388,
+      "gate": "owner",
+      "owner": "Roy Salisbury with the catalog owner",
+      "nextAction": "Reconcile the open tracker with the accepted scope and #1824 follow-ups."
+    },
+    {
+      "issue": 1107,
+      "gate": "hardware",
+      "owner": "Physical calibration owner under #1166",
+      "nextAction": "Capture the held-out real-sensor cohort and publish profile-specific uncertainty and resource limits."
+    },
+    {
+      "issue": 1107,
+      "gate": "owner",
+      "owner": "Roy Salisbury",
+      "nextAction": "Record the equipment and access window and accept or reject each proposed rig profile."
+    },
+    {
+      "issue": 1171,
+      "gate": "hardware",
+      "owner": "Native Pi qualification owner",
+      "nextAction": "Run the matching workloads on the device and retain software, artifact, storage, power and thermal identities."
+    },
+    {
+      "issue": 1171,
+      "gate": "owner",
+      "owner": "Roy Salisbury with the Pi qualification owner",
+      "nextAction": "Confirm the test reservation and accept the supported target and backend envelope."
+    }
+  ],
+  "optionalDeferredIssues": [1396],
+  "artifacts": [
+    {
+      "path": "docs/astronomy/virtual-astrometry-qualification-v1.md",
+      "sha256": "8f5e0451d9279398f1a9cc6b180d8058b1bda8e7b0ca785146f0d45962d40d80",
+      "sizeBytes": 36688
+    },
+    {
+      "path": "docs/catalog/openngc-independent.md",
+      "sha256": "9dcdfc9b33b4a13806b906627207f0419a31cf37f1ef30d1c58388dfd13bc257",
+      "sizeBytes": 7962
+    },
+    {
+      "path": "docs/contracts/orbital-elements-v1.md",
+      "sha256": "4e2603769c358e81731e6c1aa0bdef614540cf1b35ab0c6d4ebc26e5724d9a5b",
+      "sizeBytes": 27508
+    },
+    {
+      "path": "docs/planning/orbital-data-decision-527.md",
+      "sha256": "76730e7f97aeeb4b637516fb117982872d772763cdd529f044554aa3cd548a4a",
+      "sizeBytes": 35854
+    },
+    {
+      "path": "docs/planning/sky-layers-source-decision-1396.md",
+      "sha256": "83148f9341fabcfb14f7612ac65d6d57b332e1bc80e903cc0911f50faf203cf0",
+      "sizeBytes": 95626
+    },
+    {
+      "path": "docs/runbooks/capture-satellites.md",
+      "sha256": "6d0300cc6a653d8336971b14d6b97d39c625621da84d8fdd5f0b4f1794a300ff",
+      "sizeBytes": 18997
+    },
+    {
+      "path": "docs/runbooks/measured-astrometry.md",
+      "sha256": "2afb255959869cba96af1f4d84a16e7658c4bf0c947092bbfd96a2b00200309b",
+      "sizeBytes": 11234
+    },
+    {
+      "path": "docs/runbooks/orbital-elements-refresh.md",
+      "sha256": "19c9279549ed549cfbdd0cdc6b6b244128fb1251a6317a951c4c17db85a0e9b7",
+      "sizeBytes": 59838
+    },
+    {
+      "path": "docs/validation/causal-satellite-association-530.md",
+      "sha256": "f86a6e43b162abe5ca96ec94d8b16aa14000b501666d9577e72fd629dac5b9bd",
+      "sizeBytes": 13846
+    },
+    {
+      "path": "docs/validation/horizon-obstruction-1394.md",
+      "sha256": "d6a21030e9170fb21214f1b54858b112f76dc43594937704b497c57a4d47c827",
+      "sizeBytes": 43294
+    },
+    {
+      "path": "docs/validation/issue-1170-pipeline-manifest.json",
+      "sha256": "ca0f1ba779010c60ce3542b79bc37b763379f161869be170f6a03c2c3809f840",
+      "sizeBytes": 5384
+    },
+    {
+      "path": "docs/validation/issue-526-measured-association-qualification.md",
+      "sha256": "827dd55fa831617f009338c3f25d5aee7d0fbb3ef8bb7d19be9f0e7a47fcfdd2",
+      "sizeBytes": 13382
+    },
+    {
+      "path": "docs/validation/orbital-prediction-v1/component-resources.md",
+      "sha256": "8c08e5602ff8dbdf3513bad0f613dc4cec2ab00b17f67a0b81b4ca211a1f4292",
+      "sizeBytes": 27122
+    },
+    {
+      "path": "docs/validation/satellite-cadence-1395-contention.md",
+      "sha256": "0ec2e4f3828118d2c5da033e2b81b76f55478b1b5eae96f8a189b785c623e825",
+      "sizeBytes": 32087
+    },
+    {
+      "path": "docs/validation/satellite-cadence-1395-installed.md",
+      "sha256": "4e37d79ba8ff94a3244c7dfac37bbe45a15483c26c907cd7cc8b273c323fd5af",
+      "sizeBytes": 12759
+    },
+    {
+      "path": "docs/validation/satellite-cadence-1395.md",
+      "sha256": "b65d87f3d75e8471f7a4d77a36104bf6f85757b8e0887655470032dcab102ef0",
+      "sizeBytes": 13308
+    },
+    {
+      "path": "docs/validation/satellite-presentation-v1/closing-evidence-1393.md",
+      "sha256": "7710c1567f616d462e46c203427f96339fa60a594d0ddbeae223b5d940f76a27",
+      "sizeBytes": 18794
+    }
+  ],
+  "signOff": { "operator": null, "owner": null }
+}
