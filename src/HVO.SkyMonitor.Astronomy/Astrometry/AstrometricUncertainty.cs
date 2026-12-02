@@ -321,9 +321,9 @@ public static class AstrometricUncertaintyEstimator
             return Withhold(model.Code, model.Reason, centroid with { Status = "inconsistent-with-residuals" }, validity, estimate);
         centroid = centroid with { Status = "consistent-with-residuals-unvalidated-probability" };
 
-        var conditional = Component(core.Conditional!, core.Rotation, core.Scale);
+        var conditional = Component(core.Conditional!, estimate);
         // A zero budget is a declaration, not an omission: the residual and held-out tests above are what make it credible.
-        var systematic = Component(core.Systematic!, core.Rotation, core.Scale) with
+        var systematic = Component(core.Systematic!, estimate) with
         {
             ReasonCode = options.SystematicPixelSigma > 0 || options.CommonModePixelSigma > 0 ? "declared-systematic-budget" : "declared-zero-budget"
         };
@@ -336,11 +336,11 @@ public static class AstrometricUncertaintyEstimator
                 new(Withheld, calibrationFailure, null, null, null, null));
         else
             shared = new(Available, Available, sharedCalibration.IdentitySha256, sharedCalibration.Covariance.Parameters,
-                Array.AsReadOnly(core.Sensitivity!), Component(core.Calibration!, core.Rotation, core.Scale));
+                Array.AsReadOnly(core.Sensitivity!), Component(core.Calibration!, estimate));
 
         AstrometricPoseCovarianceComponent total;
         if (shared.Status != Available) total = new(Withheld, shared.ReasonCode, null, null, null, null);
-        else total = Component([.. core.Conditional!.Select((v, i) => v + core.Systematic![i] + core.Calibration![i])], core.Rotation, core.Scale);
+        else total = Component([.. core.Conditional!.Select((v, i) => v + core.Systematic![i] + core.Calibration![i])], estimate);
         return Create(Available, Available, "Measured centroid covariance propagated through a fixed-association generalized least-squares refit; model-validity tests passed.",
             estimate, centroid, conditional, systematic, shared, total, validity);
     }
@@ -715,13 +715,15 @@ public static class AstrometricUncertaintyEstimator
 
     private static double Quadratic(PixelCovariance w, double x, double y) => w.Xx * x * x + 2 * w.Xy * x * y + w.Yy * y * y;
 
-    internal static AstrometricPoseCovarianceComponent Component(double[] covariance, AstrometricRotation rotation, double scale)
+    internal static AstrometricPoseCovarianceComponent Component(double[] covariance, AstrometricConditionalEstimate estimate)
     {
+        // Project onto the retained camera frame so even a nearly singular contribution can be reproduced from the evidence.
+        var rotation = AstrometricRotation.FromPose(new(estimate.BoresightAltitudeDegrees, estimate.BoresightAzimuthDegrees, estimate.RollDegrees));
         double Along(EnuVector v) { var sum = 0d; for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) sum += Axis(v, i) * covariance[i * 4 + j] * Axis(v, j); return sum; }
         var degrees = 180 / Math.PI;
         // Boresight displacement |w x Z| has mean square equal to the rotation variance about the two perpendicular camera axes.
         return new(Available, Available, Array.AsReadOnly((double[])covariance.Clone()), Math.Sqrt(Math.Max(0, Along(rotation.X) + Along(rotation.Y))) * degrees,
-            Math.Sqrt(Math.Max(0, Along(rotation.Z))) * degrees, scale * Math.Sqrt(Math.Max(0, covariance[15])));
+            Math.Sqrt(Math.Max(0, Along(rotation.Z))) * degrees, estimate.FocalScale * Math.Sqrt(Math.Max(0, covariance[15])));
     }
 
     private static double Axis(EnuVector v, int i) => i switch { 0 => v.East, 1 => v.North, _ => v.Up };

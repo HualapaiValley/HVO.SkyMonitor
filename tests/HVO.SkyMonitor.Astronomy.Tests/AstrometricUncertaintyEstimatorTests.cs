@@ -4,6 +4,7 @@ namespace HVO.SkyMonitor.Astronomy.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Astrometry")]
 public sealed class AstrometricUncertaintyEstimatorTests
 {
     private sealed record Solved(AstrometricCatalogData Catalog, AstrometricCalibration Calibration, AstrometricDetection[] Detections, AstrometricSolveResult Result);
@@ -334,6 +335,99 @@ public sealed class AstrometricUncertaintyEstimatorTests
     }
 
     [TestMethod]
+    [DataRow(90d)]
+    [DataRow(89.9999999d)]
+    [DataRow(89.99999d)]
+    [DataRow(89.99d)]
+    [DataRow(89.9d)]
+    [DataRow(89.5d)]
+    public void RetainedPosePreservesTheFittedBoresightAtZenith(double altitude)
+    {
+        var tilt = double.DegreesToRadians(90 - altitude);
+        var fitted = AstrometricRotation.Identity.Increment(0, 0, .7).Increment(-.6 * tilt, .8 * tilt, 0);
+        var retained = AstrometricRotation.FromPose(fitted.ToPose());
+        Assert.IsLessThan(1e-15, (fitted.Z - retained.Z).Length);
+    }
+
+    [TestMethod]
+    [DataRow(90d, 24)]
+    [DataRow(89.99999d, 4)]
+    [DataRow(89.99d, 4)]
+    [DataRow(89.9d, 4)]
+    [DataRow(89.5d, 4)]
+    public void NoisyAllSkyFitsPublishVerifiableUncertainty(double altitude, int realizations)
+    {
+        var utc = AstrometricTestFixture.Utc;
+        var truth = AstrometricTestFixture.Truth() with { BoresightAltitudeDegrees = altitude, BoresightAzimuthDegrees = 0, RollDegrees = 0 };
+        var calibration = AstrometricTestFixture.Calibration(truth);
+        var catalog = AstrometricTestFixture.Catalog();
+        var frame = AstrometricTestFixture.Frame(utc, seconds: 1);
+        var shared = Shared(calibration.Projection);
+        var options = new AstrometricUncertaintyOptions(SystematicPixelSigma: .01, CommonModePixelSigma: .005);
+        AstrometricFrameAssessment? prior = null;
+        for (var seed = 0; seed < realizations; seed++)
+        {
+            var detections = AstrometricTestFixture.Centroids(catalog, truth, utc, seed);
+            var result = prior is null ? AstrometricSolver.Solve(frame, calibration, catalog, detections)
+                : AstrometricSolver.Refine(frame, calibration, catalog, detections, prior);
+            Assert.IsTrue(result.Assessment.HasMeasuredMapping, result.Assessment.Reason);
+            prior = result.Assessment;
+            var solved = new Solved(catalog, calibration, detections, result);
+            var covariances = Covariances(solved, Sigma);
+            var value = Estimate(solved, covariances, shared: shared, readout: FullFrame, options: options);
+            Assert.AreEqual(AstrometricUncertaintyEstimator.Available, value.Total.Status, value.Reason);
+
+            var json = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(value);
+            var retained = System.Text.Json.JsonSerializer.Deserialize<AstrometricFrameUncertainty>(json)!;
+            AstrometricUncertaintyEvidence.ValidateInputs(retained, result.Assessment, calibration, detections,
+                covariances, result.Associations, AstrometricClockFacts.NotSupplied, FullFrame, new(), options, shared);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(90d, 0d)]
+    [DataRow(90d, 73d)]
+    [DataRow(89.99d, -112d)]
+    [DataRow(35d, 73d)]
+    public void RetainedErrorsMatchTheBoresightAndRejectSmallRehashedMismatches(double altitude, double roll)
+    {
+        var f = Accepted.Value;
+        var value = Estimate(f, Covariances(f, Sigma));
+        var estimate = value.Estimate! with { BoresightAltitudeDegrees = altitude, BoresightAzimuthDegrees = 90, RollDegrees = roll };
+        // Looking east gives Z = (cos alt, 0, sin alt). Roll variance is Zᵀ C Z and the perpendicular trace is the rest.
+        double[] covariance = [4e-10, .2e-10, 1e-10, 0, .2e-10, 3e-10, -.3e-10, 0, 1e-10, -.3e-10, 2e-10, 0, 0, 0, 0, .25e-10];
+        var (up, east) = Math.SinCos(double.DegreesToRadians(altitude));
+        var rollVariance = 4e-10 * east * east + 2e-10 * east * up + 2e-10 * up * up;
+        var boresightVariance = 9e-10 - rollVariance;
+        var component = new AstrometricPoseCovarianceComponent("available", "available", covariance,
+            double.RadiansToDegrees(Math.Sqrt(boresightVariance)), double.RadiansToDegrees(Math.Sqrt(rollVariance)), estimate.FocalScale * .5e-5);
+        void Validate(AstrometricPoseCovarianceComponent candidate)
+        {
+            var evidence = value with { Estimate = estimate, ConditionalFit = candidate, IdentitySha256 = string.Empty };
+            AstrometricUncertaintyEvidence.Validate(evidence with { IdentitySha256 = AstrometricIdentity.Hash(evidence) }, f.Result.Assessment);
+        }
+
+        Validate(component);
+        const double mismatch = 1 + 4e-12;
+        var changedCovariance = (double[])covariance.Clone();
+        changedCovariance[10] *= mismatch * mismatch;
+        foreach (var altered in new[]
+        {
+            component with { BoresightStandardErrorDegrees = component.BoresightStandardErrorDegrees * mismatch },
+            component with { RollStandardErrorDegrees = component.RollStandardErrorDegrees * mismatch },
+            component with { FocalScaleStandardError = component.FocalScaleStandardError * mismatch },
+            component with { Covariance = changedCovariance },
+            // Moving variance between pointing and roll preserves the trace while corrupting both summaries.
+            component with { BoresightStandardErrorDegrees = double.RadiansToDegrees(Math.Sqrt(boresightVariance - 1e-20)),
+                RollStandardErrorDegrees = double.RadiansToDegrees(Math.Sqrt(rollVariance + 1e-20)) }
+        })
+        {
+            var exception = Assert.Throws<ArgumentException>(() => Validate(altered));
+            Assert.AreEqual("component", exception.ParamName);
+        }
+    }
+
+    [TestMethod]
     [DataRow("dimension")]
     [DataRow("nonfinite")]
     [DataRow("asymmetric")]
@@ -395,9 +489,7 @@ public sealed class AstrometricUncertaintyEstimatorTests
         var estimate = value.Estimate!;
         value = value with
         {
-            ConditionalFit = AstrometricUncertaintyEstimator.Component(covariance,
-                AstrometricRotation.FromPose(new(estimate.BoresightAltitudeDegrees, estimate.BoresightAzimuthDegrees, estimate.RollDegrees)),
-                estimate.FocalScale),
+            ConditionalFit = AstrometricUncertaintyEstimator.Component(covariance, estimate),
             IdentitySha256 = string.Empty
         };
         value = value with { IdentitySha256 = AstrometricIdentity.Hash(value) };

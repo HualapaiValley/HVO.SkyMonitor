@@ -1,0 +1,1 @@
+- Zenith-pointing all-sky cameras can now retain valid astrometric uncertainty when noisy star measurements put the fitted direction close to straight up. (#1107)

@@ -36,9 +36,9 @@ internal static class AstrometricTestFixture
     }, "known-numeric-intrinsics", Hash("readout"));
     internal static AltAzPoint Horizontal(CelestialCatalogObject star, DateTimeOffset utc) => CoordinateTransforms.EquatorialToHorizontal(
         EquatorialPrecession.PrecessJ2000(new(star.RightAscensionHours, star.DeclinationDegrees), utc), utc, Observer.LatitudeDegrees, Observer.LongitudeDegrees);
-    internal static AstrometricDetection[] Centroids(AstrometricCatalogData catalog, ProjectionContext truth, DateTimeOffset utc)
+    internal static AstrometricDetection[] Centroids(AstrometricCatalogData catalog, ProjectionContext truth, DateTimeOffset utc, int seed = 812)
     {
-        var projector = ProjectorFactory.Create(truth); var random = new Random(812);
+        var projector = ProjectorFactory.Create(truth); var random = new Random(seed);
         var all = catalog.Stars.Select(s => (Star: s, Horizontal: Horizontal(s, utc))).Where(s => s.Horizontal.AltitudeDegrees > 5)
             .Select(s => (s.Star, Pixel: projector.Project(s.Horizontal))).Where(s => s.Pixel is { } p && p.X > 10 && p.Y > 10 && p.X < truth.WidthPixels - 10 && p.Y < truth.HeightPixels - 10).ToArray();
         return all.Where(s => all.All(t => t.Star.Id == s.Star.Id || Distance(t.Pixel!.Value, s.Pixel!.Value) > 13)).Select((s, i) =>

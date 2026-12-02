@@ -181,8 +181,7 @@ public static class AstrometricUncertaintyEvidence
             throw new ArgumentException("Covariance must be positive semidefinite.", nameof(component));
         if (estimate is { } e)
         {
-            var expected = AstrometricUncertaintyEstimator.Component(c.ToArray(),
-                AstrometricRotation.FromPose(new(e.BoresightAltitudeDegrees, e.BoresightAzimuthDegrees, e.RollDegrees)), e.FocalScale);
+            var expected = AstrometricUncertaintyEstimator.Component(c.ToArray(), e);
             if (!Close(component.BoresightStandardErrorDegrees!.Value, expected.BoresightStandardErrorDegrees!.Value) ||
                 !Close(component.RollStandardErrorDegrees!.Value, expected.RollStandardErrorDegrees!.Value) ||
                 !Close(component.FocalScaleStandardError!.Value, expected.FocalScaleStandardError!.Value))

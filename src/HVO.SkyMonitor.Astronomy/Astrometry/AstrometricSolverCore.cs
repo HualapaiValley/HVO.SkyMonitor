@@ -39,8 +39,13 @@ internal readonly record struct AstrometricRotation(EnuVector X, EnuVector Y, En
     }
     public CorePose ToPose()
     {
-        var h = CameraBasis.ToHorizontal(Z); var basis = CameraBasis.Create(h.AltitudeDegrees, h.AzimuthDegrees);
-        return new(h.AltitudeDegrees, h.AzimuthDegrees, Math.Atan2(EnuVector.Dot(X, basis.ImageUp), EnuVector.Dot(X, basis.Right)) * 180 / Math.PI);
+        // The horizontal components still resolve a tilt after the vertical component rounds to one.
+        var direction = Z.Normalize();
+        var altitude = double.RadiansToDegrees(Math.Atan2(direction.Up, double.Hypot(direction.East, direction.North)));
+        var azimuth = (double.RadiansToDegrees(Math.Atan2(direction.East, direction.North)) + 360) % 360;
+        var basis = CameraBasis.Create(altitude, azimuth);
+        var roll = Math.Atan2(EnuVector.Dot(X, basis.ImageUp), EnuVector.Dot(X, basis.Right));
+        return new(altitude, azimuth, double.RadiansToDegrees(roll));
     }
     public static AstrometricRotation FromPose(CorePose pose)
     { var b = CameraBasis.Create(pose.Altitude, pose.Azimuth, pose.Roll); return new(b.Right, b.ImageUp, b.Boresight); }
