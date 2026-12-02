@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
 # Restore and build one component from its own project roots. A lane must never
 # depend on a solution-wide restore or on another lane's build output. Each list

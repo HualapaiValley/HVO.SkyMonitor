@@ -309,15 +309,21 @@ class ComponentContracts(unittest.TestCase):
     def test_relative_entry_points_ignore_cdpath(self):
         alternate = self.scratch / "unrelated checkout"
         (alternate / "scripts").mkdir(parents=True)
-        env = {"CDPATH": str(alternate)}
-        with self.subTest(script=BUILD):
-            build = self.run_script(BUILD, "delivery", relative=True, **env)
-            self.assert_status(build, 0)
-            self.assertEqual(self.calls("dotnet"), self.build_calls(BUILD_ROOTS["delivery"]))
-        with self.subTest(script=PUBLISH):
-            publish = self.run_script(PUBLISH, "delivery", relative=True, **env)
-            self.assert_publish_evidence(publish, "delivery")
-        self.assertFalse((alternate / "TestResults").exists())
+        foreign_output = alternate / EVIDENCE / "installer-linux-x64"
+        foreign_output.mkdir(parents=True)
+        (foreign_output / "foreign.txt").write_bytes(b"foreign publish output\n")
+        before = snapshot(alternate)
+
+        for cdpath in (".", str(alternate)):
+            with self.subTest(script=BUILD, cdpath=cdpath):
+                build = self.run_script(BUILD, "delivery", relative=True, CDPATH=cdpath)
+                self.assert_status(build, 0)
+                self.assertEqual(self.calls("dotnet"), self.build_calls(BUILD_ROOTS["delivery"]))
+            with self.subTest(script=PUBLISH, cdpath=cdpath):
+                publish = self.run_script(PUBLISH, "delivery", relative=True, CDPATH=cdpath)
+                self.assert_publish_evidence(publish, "delivery")
+
+        self.assertEqual(snapshot(alternate), before)
 
     def test_entry_points_stop_if_script_directory_lookup_fails(self):
         shim = self.bin / "dirname"
@@ -376,19 +382,26 @@ exit 73
         self.assertEqual(snapshot(installer), installer_before)
         self.assertEqual((self.evidence / "installer-linux-x64.sha256").read_bytes(), b"stale checksum")
 
-    def test_publish_rejects_symlinked_evidence_root_before_cleanup(self):
-        self.evidence.parent.mkdir(parents=True)
-        foreign_output = self.caller / "cameraagent"
-        foreign_output.mkdir()
-        (foreign_output / "keep").write_bytes(b"unrelated evidence")
-        self.evidence.symlink_to(self.caller, target_is_directory=True)
-        before = snapshot(self.caller)
+    def test_publish_rejects_symlinked_evidence_paths_before_cleanup(self):
+        for directory in (Path("TestResults"), Path("TestResults/publish"), EVIDENCE):
+            with self.subTest(directory=directory):
+                target = self.caller / directory.name
+                foreign_output = target / EVIDENCE.relative_to(directory) / "cameraagent"
+                foreign_output.mkdir(parents=True)
+                (foreign_output / "keep").write_bytes(b"unrelated evidence")
+                before = snapshot(target)
 
-        result = self.run_script(PUBLISH, "cameraagent")
-        self.assert_status(result, 1)
-        self.assertIn("symlink", result.stderr)
-        self.assertEqual(self.calls(), [])
-        self.assertEqual(snapshot(self.caller), before)
+                link = self.repo / directory
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target, target_is_directory=True)
+                try:
+                    result = self.run_script(PUBLISH, "cameraagent")
+                    self.assert_status(result, 1)
+                    self.assertIn(f"symlink at {directory}.", result.stderr)
+                    self.assertEqual(self.calls(), [])
+                    self.assertEqual(snapshot(target), before)
+                finally:
+                    link.unlink()
 
     def test_publish_sorts_paths_in_byte_order_regardless_of_caller_locale(self):
         # Simulate a different collation without relying on installed locale data.
@@ -446,6 +459,20 @@ exec "$REAL_FIND" "$@"
         self.assertEqual(self.calls("sha256sum"), [])
         self.assert_no_publish_evidence("cameraagent")
 
+    def test_publish_requires_a_regular_cameraagent_assembly(self):
+        assembly = Path("cameraagent") / CAMERA_DLL
+        payload = self.payloads / assembly
+        alternate = payload.rename(payload.with_name("renamed.dll"))
+        for kind in ("missing", "symlink"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    payload.symlink_to(alternate.name)
+                result = self.run_script(PUBLISH, "cameraagent")
+                self.assert_status(result, 1)
+                self.assertIn(f"Expected a regular assembly at {EVIDENCE / assembly}.", result.stderr)
+                self.assertEqual(self.calls(), self.publish_calls("cameraagent"))
+                self.assert_no_publish_evidence("cameraagent")
+
     def test_publish_rejects_cameraagent_payload_containing_retired_host(self):
         retired = self.payloads / "cameraagent" / RETIRED_DLL
         retired.write_bytes(b"old host")
@@ -478,6 +505,15 @@ exec "$REAL_FIND" "$@"
         with self.subTest(kind="unhashed symlink"):
             self.assert_status(self.run_script(PUBLISH, "cameraagent"), 1)
             self.assert_no_publish_evidence("cameraagent")
+
+    def test_delivery_rejects_non_executable_installer(self):
+        installer = Path("installer-linux-x64") / INSTALLER_EXE
+        (self.payloads / installer).chmod(0o600)
+        result = self.run_script(PUBLISH, "delivery")
+        self.assert_status(result, 1)
+        self.assertIn(f"Expected a regular executable at {EVIDENCE / installer}.", result.stderr)
+        self.assertEqual(self.calls(), self.publish_calls("delivery"))
+        self.assert_no_publish_evidence("delivery")
 
     def test_delivery_rejects_installer_with_wrong_commit(self):
         result = self.run_script(PUBLISH, "delivery", INSTALLER_VERSION=f"{DEV_VERSION}+{'f' * 40}")

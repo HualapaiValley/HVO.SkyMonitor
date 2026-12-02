@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
 # Publish one component's shipping outputs from its own project roots and retain
 # a checksum manifest so a component lane produces its own delivery evidence.
@@ -87,7 +88,7 @@ trap 'rm -rf -- "$staging"' EXIT
 for name in "${outputs[@]}"; do
   output="$evidence_root/$name"
   manifest="$staging/$name.sha256"
-  (cd "$output" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --) > "$manifest"
+  (CDPATH='' cd -- "$output" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --) > "$manifest"
   [[ -s "$manifest" ]] || fail "No file checksums for $output."
   stats="$(find "$output" -type f -printf '%s\n' | awk '{bytes += $1} END {printf "files=%d bytes=%.0f\n", NR, bytes}')"
   printf '%s %s\n' "$name" "$stats" >> "$staging/summary.txt"
