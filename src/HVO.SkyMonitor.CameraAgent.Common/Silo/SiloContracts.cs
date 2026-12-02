@@ -229,6 +229,7 @@ internal sealed class SiloStoreUnavailableException(string storeId, string opera
     public string StoreId { get; } = storeId;
     public string Operation { get; } = operation;
     public bool WriteMayHaveLanded { get; } = writeMayHaveLanded;
+    internal string? Reason { get; init; }
 }
 
 /// <summary>The catalog disagrees with the durable journal it indexes; it must be rebuilt, not served as authoritative.</summary>
