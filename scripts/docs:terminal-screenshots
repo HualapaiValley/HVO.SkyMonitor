@@ -9,13 +9,14 @@
 # A screen's window title comes from its name: install-* is hvo-sky-install, ui-* is hvo-sky ui.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 # The test projects whose tests save screens: the installer's wizard, and hvo-sky ui.
 render_projects=(
   tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.SkyMonitor.Deployment.Cli.Tests.csproj
   tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj
 )
+screens=()
 
 usage() {
   printf 'Usage: scripts/docs:terminal-screenshots [--draw DIR]\n' >&2
@@ -23,27 +24,48 @@ usage() {
 }
 
 draw() {
-  local folder="$1" ans name title count=0
-  [[ -d "$folder" ]] || { printf 'There is no folder %s.\n' "$folder" >&2; exit 1; }
+  local folder="$1" ans name svg title
+  # A trailing slash or /. would hide a symlink from the directory check.
+  while [[ "$folder" != / && ( "$folder" == */ || "$folder" == */. ) ]]; do
+    folder="${folder%/}"
+    folder="${folder%/.}"
+    folder="${folder:-/}"
+  done
+  if [[ ! -d "$folder" || -L "$folder" ]]; then
+    printf 'Expected a real render directory: %s\n' "$folder" >&2
+    exit 1
+  fi
+
   shopt -s nullglob
-  for ans in "$folder"/*.ans; do
-    name="$(basename "$ans" .ans)"
+  for ans in "${folder%/}"/*.ans; do
+    svg="${ans%.ans}.svg"
+    if [[ ! -f "$ans" || -L "$ans" ]]; then
+      printf 'Expected a regular ANSI file: %s\n' "$ans" >&2
+      exit 1
+    fi
+    if [[ -L "$svg" || ( -e "$svg" && ! -f "$svg" ) ]]; then
+      printf 'Refusing to overwrite an unsafe SVG path: %s\n' "$svg" >&2
+      exit 1
+    fi
+    name="${ans##*/}"
+    name="${name%.ans}"
     case "$name" in
       install-*) title=hvo-sky-install ;;
       ui-*) title="hvo-sky ui" ;;
       *) title="$name" ;;
     esac
-    python3 "$repo_root/tests/cli/ansi-to-svg.py" "$ans" "${ans%.ans}.svg" --title "$title"
-    count=$((count + 1))
+    python3 "$repo_root/tests/cli/ansi-to-svg.py" --title="$title" -- "$ans" "$svg"
+    screens+=("$svg")
   done
   shopt -u nullglob
-  printf 'Drew %s terminal screens in %s.\n' "$count" "$folder"
+  printf 'Drew %s terminal screens in %s.\n' "${#screens[@]}" "$folder"
 }
 
 case "$#:${1:-}" in
   0:)
     ;;
   2:--draw)
+    [[ -n "$2" ]] || usage
     draw "$2"
     exit 0
     ;;
@@ -52,54 +74,81 @@ case "$#:${1:-}" in
     ;;
 esac
 
-work="$(mktemp -d)"
-target="$repo_root/docs/images/terminal"
+images="$repo_root/docs/images"
+target="$images/terminal"
+work=""
 staging=""
 retired=""
-cleanup() {
-  rm -rf -- "$work"
-  # A run stopped between the two renames puts the old set back rather than losing it.
-  if [[ -n "$retired" && ! -e "$target" ]]; then mv -- "$retired" "$target" && retired=""; fi
-  if [[ -n "$staging" ]]; then rm -rf -- "$staging"; fi
-  if [[ -n "$retired" && -e "$retired" ]]; then
-    printf 'The previous screenshots are retained at %s.\n' "$retired" >&2
+publish_lock=""
+
+restore_retired() {
+  if [[ -n "$retired" && -d "$retired" && ! -e "$target" && ! -L "$target" ]]; then
+    mv -- "$retired" "$target"
   fi
 }
+
+cleanup() {
+  local status=$?
+  trap '' HUP INT TERM
+  restore_retired || status=1
+  if [[ -n "$retired" && -d "$retired" ]]; then
+    printf 'The previous screenshots are retained at %s.\n' "$retired" >&2
+  fi
+  if [[ -n "$staging" ]]; then rm -rf -- "$staging" || status=1; fi
+  if [[ -n "$work" ]]; then rm -rf -- "$work" || status=1; fi
+  if [[ -n "$publish_lock" ]]; then rmdir -- "$publish_lock" || status=1; fi
+  exit "$status"
+}
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+work="$(mktemp -d -- "${TMPDIR:-/tmp}/hvo-terminal-renders.XXXXXX")"
 for project in "${render_projects[@]}"; do
   HVO_TERMINAL_RENDERS_DIR="$work" DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
     dotnet test "$repo_root/$project" --configuration Release \
       --filter "TestCategory=Unit&TestCategory!=Performance&FullyQualifiedName~RenderTests"
 done
 draw "$work"
-
-# The new set is built beside the old one and replaces it only when it holds screens: a run that saved none, or failed,
-# leaves the committed screenshots as they are. The old set is removed only once the new one is in its place; a swap
-# that fails puts it back.
-shopt -s nullglob
-screens=("$work"/*.svg)
-shopt -u nullglob
 if (( ${#screens[@]} == 0 )); then
   printf 'The render tests saved no screens: docs/images/terminal is left as it is.\n' >&2
   exit 1
 fi
-mkdir -p -- "$(dirname "$target")"
-staging="$target.staging.$$"
-mkdir -- "$staging"
-cp -- "${screens[@]}" "$staging"/
-if [[ -d "$target" ]]; then
-  retired="$target.old.$$"
-  mv -- "$target" "$retired"
-fi
-if ! mv -- "$staging" "$target"; then
-  if [[ -n "$retired" ]]; then
-    mv -- "$retired" "$target"
-    retired=""
+
+for directory in "$repo_root/docs" "$images" "$target"; do
+  if [[ -L "$directory" || ( -e "$directory" && ! -d "$directory" ) ]]; then
+    printf 'Expected a real screenshot directory: %s\n' "$directory" >&2
+    exit 1
   fi
-  printf 'The new screenshots could not replace docs/images/terminal, which is left as it was.\n' >&2
+done
+mkdir -p -- "$images"
+
+# Stage the complete set on the destination filesystem before starting the swap.
+staging="$(mktemp -d -- "$target.staging.XXXXXX")"
+mkdir -- "$staging/terminal"
+cp -- "${screens[@]}" "$staging/terminal/"
+
+# Serialize the two renames so another run cannot install its set between them.
+if ! mkdir -- "$target.lock"; then
+  printf 'Could not acquire the screenshot publication lock at %s.lock.\n' "$target" >&2
   exit 1
 fi
-staging=""
+publish_lock="$target.lock"
+if [[ -d "$target" ]]; then
+  backup="$target.old.${staging##*.}"
+  if [[ -e "$backup" || -L "$backup" ]]; then
+    printf 'The screenshot backup path already exists: %s\n' "$backup" >&2
+    exit 1
+  fi
+  retired="$backup"
+  mv -- "$target" "$retired"
+fi
+if ! mv -- "$staging/terminal" "$target"; then
+  restore_retired || true
+  printf 'The new screenshots could not replace docs/images/terminal.\n' >&2
+  exit 1
+fi
 if [[ -n "$retired" ]]; then
   rm -rf -- "$retired"
   retired=""

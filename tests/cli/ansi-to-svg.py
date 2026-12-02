@@ -2,8 +2,8 @@
 """Draws a terminal screen, as Terminal.Gui's ANSI driver or 'tmux capture-pane -e -N -p' writes it, as an SVG image.
 
 The terminal programs' tests (the installer's wizard, hvo-sky ui) save each screen this way (.ans), for the CI
-artifacts and for the screenshots in docs/images/terminal (#1317). It is RoofController's tests/cli/ansi-to-svg.py,
-unchanged but for this text. Only the standard library is used.
+artifacts and for the screenshots in docs/images/terminal (#1317). Adapted from RoofController's
+tests/cli/ansi-to-svg.py. Only the standard library is used.
 
 Text is placed cell by cell on a fixed grid, and frame lines and block shadows are drawn as shapes rather than as font
 glyphs, so the picture lines up whatever monospace font the viewer has.
@@ -13,8 +13,10 @@ glyphs, so the picture lines up whatever monospace font the viewer has.
 
 import argparse
 import html
+import os
 import re
 import sys
+import tempfile
 import unicodedata
 
 FONT_SIZE = 14
@@ -52,6 +54,7 @@ BLOCKS = {
 }
 
 SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+XML_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 # Every other escape sequence, which draws nothing: a control sequence that is not SGR (a truncated one too), an
 # operating system command such as an OSC 8 hyperlink (whose text stays), a device control string, and the two-character
@@ -236,8 +239,8 @@ def joins(previous, ch, after_joiner):
 def add_text(cells, text, style):
     after_joiner = False
     for ch in text:
-        # Control characters draw nothing, and are not allowed in the SVG.
-        if ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0:
+        # Drop terminal controls and characters forbidden in XML 1.0.
+        if ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0 or XML_FORBIDDEN.match(ch):
             continue
         index = -1 if cells and cells[-1] is not None else -2
         if len(cells) >= -index and joins(cells[index][0], ch, after_joiner):
@@ -312,6 +315,8 @@ def screen_background(rows):
 
 
 def render(rows, title):
+    if title:
+        title = XML_FORBIDDEN.sub("\ufffd", title)
     columns = max((len(row) for row in rows), default=0)
     screen = screen_background(rows)
     top = TITLE_HEIGHT if title else 0
@@ -434,8 +439,13 @@ def main():
     arguments = parser.parse_args()
     with open(arguments.source, encoding="utf-8", errors="replace") as source:
         rows = parse(source.read())
-    with open(arguments.target, "w", encoding="utf-8") as target:
-        target.write(render(rows, arguments.title))
+    # Publish a complete SVG without truncating an existing file or any of its hard links.
+    directory = os.path.dirname(arguments.target) or "."
+    with tempfile.TemporaryDirectory(prefix=".terminal-svg-", dir=directory) as staging:
+        screen = os.path.join(staging, "screen.svg")
+        with open(screen, "w", encoding="utf-8") as target:
+            target.write(render(rows, arguments.title))
+        os.replace(screen, arguments.target)
     return 0
 
 
