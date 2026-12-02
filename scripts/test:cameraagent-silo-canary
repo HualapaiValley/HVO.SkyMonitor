@@ -174,9 +174,12 @@ class CanaryTests(baseline.CanaryTests):
                       "2026-12-01T00:00:60Z", "2026-12-01T00:00:00.1234567890Z", "2026-12-01T00:00:00"):
             with self.subTest(recordedAt=value), self.assertRaises(ValidationError):
                 validator.validate(dict(simulated, recordedAt=value))
-        for key, value in (("interruptionLimitSeconds", 1801), ("verifiedCaptures", 1)):
-            with self.subTest(key=key, value=value), self.assertRaises(ValidationError):
-                rehearsal_validator.validate({**rehearsal, key: value})
+        for invalid in (
+                {**rehearsal, "interruptionLimitSeconds": 1801},
+                {**rehearsal, "verifiedCaptures": 1},
+                {**rehearsal, "stages": ["identify-site", *rehearsal["stages"][1:]]}):
+            with self.subTest(rehearsal=invalid), self.assertRaises(ValidationError):
+                rehearsal_validator.validate(invalid)
 
     def test_wave4_schema_validation_skips_without_jsonschema(self):
         with patch.dict(sys.modules, {"jsonschema": None}), self.assertRaisesRegex(
@@ -231,19 +234,21 @@ class CanaryTests(baseline.CanaryTests):
         self.assertNotIn("rehearsal", summary)
         self.assertFalse((output / canary.WAVE4_MANIFEST).exists())
 
-    def test_rehearsal_accepts_the_maximum_interruption_limit(self):
+    def test_rehearsal_and_inventory_agree_at_the_maximum_interruption_limit(self):
         def measure(step, row, fixture):
             if step == "resume-and-verify":
                 row["interruptionSeconds"] = 1800
 
-        for limit in (1800, 1800.0):
-            with self.subTest(limit=limit):
-                output, runner, _ = self.run_fixture(measure)
-                sheet = {**self.sheet, "interruptionSeconds": limit}
-                summary = canary.rehearse(sheet, output, "simulation", runner)
-                self.assertEqual(summary["status"], "passed")
-                row = summary["rehearsal"]
-                self.assertEqual((row["interruptionSeconds"], row["interruptionLimitSeconds"]), (1800, limit))
+        output, runner, _ = self.run_fixture(measure)
+        sheet = {**self.sheet, "interruptionSeconds": 1800}
+        summary = canary.rehearse(sheet, output, "simulation", runner)
+        self.assertEqual(summary["status"], "passed")
+        fingerprint = canary.validate_sheet(sheet)
+        self.assertEqual(summary["sheetSha256"], fingerprint)
+        self.assertEqual(canary.validate_sheet(sheet, max_interruption=1800), fingerprint)
+        self.assertEqual(canary.verify_decommission(sheet, "inventory")["sheetSha256"], fingerprint)
+        row = summary["rehearsal"]
+        self.assertEqual((row["interruptionSeconds"], row["interruptionLimitSeconds"]), (1800, 1800))
 
     def test_rehearsal_refuses_interruption_limits_above_the_maximum_before_dispatch(self):
         for limit in (1800.001, 1801):
@@ -251,11 +256,28 @@ class CanaryTests(baseline.CanaryTests):
                 runner = Mock()
                 sheet = {**self.sheet, "interruptionSeconds": limit}
                 with self.assertRaisesRegex(canary.QualificationError, "1800 seconds"):
+                    canary.validate_sheet(sheet, max_interruption=1800)
+                with self.assertRaisesRegex(canary.QualificationError, "1800 seconds"):
                     canary.rehearse(sheet, self.root / str(limit), "disposable-driver", runner)
                 runner.assert_not_called()
 
+    def test_rehearsal_and_inventory_refuse_invalid_interruption_limits(self):
+        for limit in (1800.0, 89.5, 1799.5, True, False, 0, -1, "90", None, MISSING):
+            with self.subTest(limit=limit):
+                sheet = {**self.sheet, "interruptionSeconds": limit}
+                if limit is MISSING:
+                    del sheet["interruptionSeconds"]
+                with self.assertRaisesRegex(canary.QualificationError, "interruptionSeconds"):
+                    canary.validate_sheet(sheet)
+                with self.assertRaisesRegex(canary.QualificationError, "interruptionSeconds"):
+                    canary.verify_decommission(sheet, "inventory")
+                runner = Mock()
+                with self.assertRaisesRegex(canary.QualificationError, "interruptionSeconds"):
+                    canary.rehearse(sheet, self.root / str(uuid.uuid4()), "disposable-driver", runner)
+                runner.assert_not_called()
+
     def test_planned_window_and_hyg_pin_are_checked_before_dispatch(self):
-        for key, value in (("interruptionSeconds", 89.5), ("observationMinimumSeconds", 0),
+        for key, value in (("observationMinimumSeconds", 0),
                            ("observationMinimumSeconds", True), ("observationMinimumSeconds", "15"),
                            ("catalogs", [dict(self.sheet["catalogs"][0], id="other-catalog")])):
             runner = Mock()
