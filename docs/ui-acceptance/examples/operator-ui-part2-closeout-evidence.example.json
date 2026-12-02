@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "epic": 1110,
+  "executionMode": "synthetic-example",
+  "verdict": "blocked",
+  "recordedAt": "2026-01-15T12:00:00.123456789Z",
+  "groups": {
+    "archive-captures-events": {
+      "verdict": "blocked",
+      "note": "Synthetic example. No archive capture, event or navigation evidence collected."
+    },
+    "current-sky": {
+      "verdict": "blocked",
+      "note": "No retained frame or browser evidence collected."
+    },
+    "pipeline-run": {
+      "verdict": "blocked",
+      "note": "No frozen execution or inspector interactions captured."
+    },
+    "nightly-products": {
+      "verdict": "blocked",
+      "note": "No retained products, lineage or playback evidence collected."
+    },
+    "site-time-zone": {
+      "verdict": "blocked",
+      "note": "No site clock, fallback or DST evidence collected."
+    },
+    "observing-day-live": {
+      "verdict": "blocked",
+      "note": "Await an accepted fresh-install canary and a real observing night.",
+      "results": { "checks": { "frozenNewHistory": false } }
+    },
+    "focus-manual-sessions": {
+      "verdict": "blocked",
+      "note": "No authorized focus session or saved measurement captured."
+    }
+  },
+  "artifacts": []
+}

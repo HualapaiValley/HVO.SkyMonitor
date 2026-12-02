@@ -1,0 +1,314 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CameraAgent Operator UI Part 2 closeout evidence (#1110)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "epic", "executionMode", "verdict", "recordedAt", "groups", "artifacts"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "epic": { "const": 1110 },
+    "executionMode": { "enum": ["synthetic-example", "live-canary"] },
+    "verdict": { "$ref": "#/$defs/verdict" },
+    "recordedAt": { "type": "string", "format": "date-time" },
+    "canary": { "$ref": "#/$defs/canary" },
+    "groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "archive-captures-events", "current-sky", "pipeline-run", "nightly-products",
+        "site-time-zone", "observing-day-live", "focus-manual-sessions"
+      ],
+      "properties": {
+        "archive-captures-events": { "$ref": "#/$defs/archiveCapturesEvents" },
+        "current-sky": { "$ref": "#/$defs/currentSky" },
+        "pipeline-run": { "$ref": "#/$defs/pipelineRun" },
+        "nightly-products": { "$ref": "#/$defs/nightlyProducts" },
+        "site-time-zone": { "$ref": "#/$defs/siteTimeZone" },
+        "observing-day-live": { "$ref": "#/$defs/observingDayLive" },
+        "focus-manual-sessions": { "$ref": "#/$defs/focusManualSessions" }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/artifact" }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "executionMode": { "const": "synthetic-example" } } },
+      "then": {
+        "properties": {
+          "verdict": { "enum": ["fail", "blocked"] },
+          "groups": { "additionalProperties": { "not": { "$ref": "#/$defs/passingGroup" } } }
+        }
+      },
+      "else": { "required": ["canary"] }
+    },
+    {
+      "$comment": "The verdict selectors apply to every key in groups. The groups schema fixes the key set.",
+      "if": { "properties": { "groups": { "additionalProperties": { "$ref": "#/$defs/passingGroup" } } } },
+      "then": { "properties": { "verdict": { "const": "pass" } } },
+      "else": {
+        "if": {
+          "properties": {
+            "groups": { "additionalProperties": { "properties": { "verdict": { "enum": ["pass", "blocked"] } } } }
+          }
+        },
+        "then": { "properties": { "verdict": { "const": "blocked" } } },
+        "else": { "properties": { "verdict": { "const": "fail" } } }
+      }
+    },
+    {
+      "if": { "properties": { "groups": { "properties": { "observing-day-live": { "$ref": "#/$defs/passingGroup" } } } } },
+      "then": {
+        "required": ["canary"],
+        "properties": { "canary": { "required": ["frozenNight"] } }
+      }
+    }
+  ],
+  "$defs": {
+    "verdict": { "enum": ["pass", "fail", "blocked"] },
+    "passingGroup": { "required": ["verdict"], "properties": { "verdict": { "const": "pass" } } },
+    "note": { "type": "string", "pattern": "\\S" },
+    "path": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*(?![\\s\\S])"
+    },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])" },
+    "utcInstant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "(?:Z|\\+00:00)(?![\\s\\S])"
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "$ref": "#/$defs/path" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "canary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["release", "sourceCommit", "imageDigest", "stateContract", "installAlias", "readinessPath"],
+      "properties": {
+        "release": { "const": "v0.10.0-beta.1" },
+        "sourceCommit": { "type": "string", "pattern": "^[0-9a-f]{40}(?![\\s\\S])" },
+        "imageDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])" },
+        "stateContract": { "const": "cameraagent-silo-state-v1" },
+        "installAlias": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*(?![\\s\\S])" },
+        "readinessPath": { "$ref": "#/$defs/path" },
+        "frozenNight": { "$ref": "#/$defs/frozenNight" }
+      }
+    },
+    "frozenNight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "observingDate", "calendarVersion", "siteTimeZone", "windowStartUtc", "windowEndUtc",
+        "sourcePeriodIdentitySha256", "snapshotPath", "observingDayEvidencePath"
+      ],
+      "properties": {
+        "observingDate": { "type": "string", "format": "date" },
+        "calendarVersion": { "const": "hvo-sunrise-reporting-period-v1" },
+        "siteTimeZone": { "$ref": "#/$defs/note" },
+        "windowStartUtc": { "$ref": "#/$defs/utcInstant" },
+        "windowEndUtc": { "$ref": "#/$defs/utcInstant" },
+        "sourcePeriodIdentitySha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}(?![\\s\\S])" },
+        "snapshotPath": { "$ref": "#/$defs/path" },
+        "observingDayEvidencePath": { "$ref": "#/$defs/path" }
+      }
+    },
+    "viewport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["horizontalOverflowPx", "visibleKeyboardFocus"],
+      "properties": {
+        "horizontalOverflowPx": { "type": "number", "minimum": 0 },
+        "visibleKeyboardFocus": { "type": "boolean" },
+        "minTouchTargetPx": { "type": "number", "minimum": 0 }
+      }
+    },
+    "passingViewport": {
+      "properties": { "horizontalOverflowPx": { "const": 0 }, "visibleKeyboardFocus": { "const": true } }
+    },
+    "passingTouchViewport": {
+      "$ref": "#/$defs/passingViewport",
+      "required": ["minTouchTargetPx"],
+      "properties": { "minTouchTargetPx": { "minimum": 44 } }
+    },
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict"],
+      "properties": {
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "note": { "$ref": "#/$defs/note" },
+        "artifactPaths": {
+          "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/path" }
+        },
+        "results": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["checks"],
+          "properties": {
+            "checks": { "type": "object", "minProperties": 1, "additionalProperties": { "type": "boolean" } },
+            "viewports": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "1440x900": { "$ref": "#/$defs/viewport" },
+                "390x844": { "$ref": "#/$defs/viewport" },
+                "320px": { "$ref": "#/$defs/viewport" }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        { "anyOf": [{ "required": ["results"] }, { "required": ["note"] }] },
+        {
+          "if": { "$ref": "#/$defs/passingGroup" },
+          "then": {
+            "required": ["results", "artifactPaths"],
+            "properties": {
+              "artifactPaths": { "minItems": 1 },
+              "results": {
+                "required": ["viewports"],
+                "properties": {
+                  "checks": { "additionalProperties": { "const": true } },
+                  "viewports": {
+                    "required": ["1440x900", "390x844", "320px"],
+                    "properties": {
+                      "1440x900": { "$ref": "#/$defs/passingViewport" },
+                      "390x844": { "$ref": "#/$defs/passingTouchViewport" },
+                      "320px": { "$ref": "#/$defs/passingTouchViewport" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "archiveCapturesEvents": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": {
+                "enum": ["exactCaptureAndRunLinks", "boundedEventsAndCalendar", "independentEventEvidence", "honestUnavailableStates"]
+              }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 4 } } } } }
+    },
+    "currentSky": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": { "enum": ["retainedFrameAndLayers", "truthfulQualityStates", "overlayAndFullscreen", "historyAndFocusReturn"] }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 4 } } } } }
+    },
+    "pipelineRun": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": {
+                "enum": ["frozenGraphAndAdmission", "attemptsAndArtifacts", "unsupportedEvidenceStates", "graphAndInspectorInteractions"]
+              }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 4 } } } } }
+    },
+    "nightlyProducts": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": {
+                "enum": [
+                  "generatedAndRetainedLibrary", "durableProductStateAndLineage", "retainedMediaAndDownloads",
+                  "calendarAndDayAttribution", "timeLapsePlaybackAndFailures"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 5 } } } } }
+    },
+    "siteTimeZone": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": { "enum": ["siteZoneAcrossPages", "labeledUtcFallback", "dstFoldAndGap", "utcContractPreserved"] }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 4 } } } } }
+    },
+    "observingDayLive": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": {
+                "enum": [
+                  "frozenNewHistory", "referenceAndBeforeAfter", "statesGeometryAndInteractions",
+                  "protocolManifestVerified", "ownerSignoff"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 5 } } } } }
+    },
+    "focusManualSessions": {
+      "$ref": "#/$defs/group",
+      "properties": {
+        "results": {
+          "properties": {
+            "checks": {
+              "propertyNames": {
+                "enum": ["authorizedOwnerAndExclusion", "boundedPreviewAndMeasurement", "stopTimeoutAndRecovery", "savedEvidenceAndUnsupportedStates"]
+              }
+            }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingGroup" },
+      "then": { "properties": { "results": { "properties": { "checks": { "minProperties": 4 } } } } }
+    }
+  }
+}
