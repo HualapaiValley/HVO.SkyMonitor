@@ -84,6 +84,60 @@ public sealed class CausalSatelliteAssociationContract530Tests
     }
 
     [TestMethod]
+    [DataRow(0.5)]
+    [DataRow(0.8)]
+    [DataRow(0.9)]
+    public void ShadowShortenedStreakStaysUnidentifiedAndRetainsEvidence(double sunlitFraction)
+    {
+        // The extracted streak covers the sunlit prefix. Extend the prediction into shadow through shutter close.
+        var first = Reference.Samples[0];
+        var middle = Reference.Samples[1];
+        var last = Reference.Samples[^1];
+        var sunlitDuration = (last.Utc - first.Utc) * sunlitFraction;
+        var firstPixel = first.Pixel!.Value;
+        var lastPixel = last.Pixel!.Value;
+        var shutterEndPixel = new PixelPoint(firstPixel.X + (lastPixel.X - firstPixel.X) / sunlitFraction,
+            firstPixel.Y + (lastPixel.Y - firstPixel.Y) / sunlitFraction);
+        OrbitalTrackSample[] samples =
+        [
+            first with { Illumination = OrbitalIllumination.Sunlit },
+            middle with { Utc = first.Utc + sunlitDuration / 2, Illumination = OrbitalIllumination.Sunlit },
+            last with { Utc = first.Utc + sunlitDuration, Illumination = OrbitalIllumination.Umbra },
+            last with { Pixel = shutterEndPixel, Horizontal = scene.Mapping.PixelToSky(shutterEndPixel)!.Horizontal, Illumination = OrbitalIllumination.Umbra }
+        ];
+        var track = OrbitalPredictionJson.CreateTrack(Reference with
+        {
+            Samples = samples,
+            Segments = [Reference.Segments.Single() with { SampleCount = samples.Length }],
+            Sampling = Reference.Sampling with
+            {
+                AchievedMaximumStepSeconds = samples.Zip(samples.Skip(1), static (earlier, later) => (later.Utc - earlier.Utc).TotalSeconds).Max()
+            }
+        });
+
+        var rawBytes = scene.Stars.Raw.Payload.ToArray();
+        var extractionBytes = TransientCandidateExtractionJson.Serialize(scene.Input.Extraction);
+        var assessment = AssessProduct(Population([track]));
+        var reopened = CausalSatelliteAssociationJson.ParseAssessment(CausalSatelliteAssociationJson.Serialize(assessment));
+        Assert.AreEqual(CausalSatelliteReason.Compared, reopened.Reason);
+        var candidate = reopened.Candidates.Single();
+        AssertIdentity(candidate);
+        Assert.AreEqual(CausalSatelliteDisposition.Unidentified, candidate.Disposition);
+        Assert.AreEqual(CausalSatelliteReason.NoPlausibleTrack, candidate.Reason);
+        Assert.AreEqual(0, candidate.PlausibleTrackCount);
+        var alternative = candidate.Alternatives.Single();
+        Assert.AreEqual(track.ProductSha256, alternative.TrackSha256);
+        Assert.IsFalse(alternative.Plausible);
+        Assert.IsTrue(alternative.Residuals.IlluminationChanges);
+        Assert.IsGreaterThan(alternative.Residuals.EnvelopePixels, alternative.Residuals.MaximumPathPixels);
+        Assert.AreEqual(scene.Input.Capture, reopened.Capture);
+        Assert.AreEqual(ProcessingIdentity.ComputePayloadSha256(rawBytes), reopened.Capture.RawSha256, ignoreCase: true);
+        Assert.AreEqual(scene.Input.Extraction.ExtractionIdentitySha256, reopened.ExtractionIdentitySha256);
+        CollectionAssert.AreEqual(rawBytes, scene.Stars.Raw.Payload.ToArray());
+        CollectionAssert.AreEqual(extractionBytes, TransientCandidateExtractionJson.Serialize(scene.Input.Extraction));
+    }
+
+    [TestMethod]
     public async Task RetainedElementPredictionRejectsOpticalDetectionAndInventedMagnitude()
     {
         var fixture = new CaptureOrbitalPredictionFixture();
@@ -358,6 +412,44 @@ public sealed class CausalSatelliteAssociationContract530Tests
         Assert.AreEqual(6, reopened.Candidates.Single().PlausibleTrackCount);
         CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(reopened));
         Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment(OrbitalContract.SerializeCanonical(truncated)));
+    }
+
+    [TestMethod]
+    public void PolylineV2RejectsCompatibilityV1Thresholds()
+    {
+        var current = AssessProduct(Population([Reference]));
+        var incompatible = current with { ThresholdVersion = "causal-satellite-compatibility-v1" };
+        var bytes = OrbitalContract.SerializeCanonical(incompatible);
+        Assert.AreEqual("association-assessment-binding",
+            Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment(bytes)).Message);
+    }
+
+    [TestMethod]
+    public void HistoricalPolylineV1RejectsFiveAlternatives()
+    {
+        var tracks = Enumerable.Range(1, 5).Select(i => Parallel(i, .01 * i)).ToArray();
+        var current = AssessProduct(Population(tracks));
+        Assert.HasCount(5, current.Candidates.Single().Alternatives);
+        var historical = current with { AlgorithmVersion = "causal-satellite-polyline-v1" };
+        var bytes = OrbitalContract.SerializeCanonical(historical);
+        Assert.AreEqual("association-candidate-binding",
+            Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment(bytes)).Message);
+    }
+
+    [TestMethod]
+    public void HistoricalPolylineV1RejectsAssessmentsAboveItsByteLimit()
+    {
+        const int historicalMaximumBytes = 512 * 1024;
+        var current = AssessProduct(Population([Reference]));
+        var historical = current with { AlgorithmVersion = "causal-satellite-polyline-v1" };
+        var track = historical.Tracks.Single();
+        // Use an ASCII dataset label to exceed the byte limit without exceeding the alternative limit.
+        var padding = historicalMaximumBytes - CausalSatelliteAssociationJson.Serialize(historical).Length + 1;
+        var oversized = historical with { Tracks = [track with { SourceDataset = track.SourceDataset + new string('x', padding) }] };
+        var bytes = OrbitalContract.SerializeCanonical(oversized);
+        Assert.AreEqual(historicalMaximumBytes + 1, bytes.Length);
+        Assert.AreEqual("association-byte-bound",
+            Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment(bytes)).Message);
     }
 
     private static void AssertIdentity(CausalSatelliteCandidateV1 candidate)
