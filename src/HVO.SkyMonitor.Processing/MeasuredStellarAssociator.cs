@@ -113,7 +113,8 @@ public static class MeasuredStellarAssociator
         MeasuredStellarAssociationSettingsV1 settings,
         StellarLabelPolicySettingsV1 labelPolicy,
         CancellationToken cancellationToken,
-        bool conservativeOmittedOccupancy = false)
+        bool conservativeOmittedOccupancy = false,
+        MeasuredAssociationMasks? masks = null)
     {
         ArgumentNullException.ThrowIfNull(scene);
         ArgumentNullException.ThrowIfNull(settings);
@@ -412,7 +413,7 @@ public static class MeasuredStellarAssociator
             if (detectionGrid.Near(expectedPixel).Any(candidate =>
                     DistanceSquared(detections[candidate].Pixel, expectedPixel) <= offsetRadius * offsetRadius))
                 return MeasuredStellarAssociationReasonCodes.OffsetMeasuredSource;
-            return MeasuredStellarAssociationReasonCodes.NoMeasuredSource;
+            return masks?.ReasonAt(expectedPixel) ?? MeasuredStellarAssociationReasonCodes.NoMeasuredSource;
         }
 
         // Preserve plausible competing catalog-star (and other planet) explanations even when the competing target was

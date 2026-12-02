@@ -221,7 +221,9 @@ internal sealed class CenteredViewLayerProducer(
         PresentationLayerPayloadV1 mapped;
         try
         {
-            mapped = MapPayload(evidence, definition.Preview.Transform, geometry, contributor is not null,
+            mapped = MapPayload(evidence.Payload,
+                evidence.Artifact.ContentIdentitySha256 ?? throw new InvalidDataException("The source layer has no retained content identity."),
+                definition.Preview.Transform, geometry, contributor is not null,
                 source.CaptureId == definition.Reference.Capture.CaptureId);
         }
         catch (ArgumentException) when (evidence.Payload.RichText is not null)
@@ -448,12 +450,10 @@ internal sealed class CenteredViewLayerProducer(
         return CenteredRegisteredStackRecipe.ReconstructSourceMap(evidence, mapping.Offset, plateInputs, token);
     }
 
-    private static PresentationLayerPayloadV1 MapPayload(SourceLayer evidence, CenteredViewPreviewTransform transform,
+    internal static PresentationLayerPayloadV1 MapPayload(PresentationLayerPayloadV1 source, string identity,
+        CenteredViewPreviewTransform transform,
         IImageRegistrationMap? registration, bool contributor, bool isReference)
     {
-        var source = evidence.Payload;
-        var identity = evidence.Artifact.ContentIdentitySha256
-            ?? throw new InvalidDataException("The source layer has no retained content identity.");
         if (source.RichText is { } rich)
         {
             if (contributor)
