@@ -60,7 +60,7 @@ internal static class SiloCreateOnly
     public static async ValueTask<SiloCreated> PutVerifiedAsync(
         ISiloObjectStore store, string key, long length, string sha256, Func<CancellationToken, ValueTask<Stream>> open,
         string? format, string bindingId, TimeProvider clock, Action? afterPut, CancellationToken cancellationToken,
-        Func<SiloExactLocator, CancellationToken, ValueTask<SiloProbe>>? probeOccupant = null)
+        Func<SiloExactLocator, CancellationToken, ValueTask<SiloProbe>>? probeOccupant = null, string? payloadMediaType = null)
     {
         if (!store.Descriptor.PersistenceQualified)
         {
@@ -83,7 +83,8 @@ internal static class SiloCreateOnly
                 SiloPutResult result;
                 try
                 {
-                    result = await store.PutCreateOnlyAsync(new(key, length, sha256, open, metadata), cancellationToken).ConfigureAwait(false);
+                    result = await store.PutCreateOnlyAsync(new(key, length, sha256, open, metadata, payloadMediaType), cancellationToken)
+                        .ConfigureAwait(false);
                 }
                 catch (SiloStoreUnavailableException uncertain) when (uncertain.WriteMayHaveLanded)
                 {

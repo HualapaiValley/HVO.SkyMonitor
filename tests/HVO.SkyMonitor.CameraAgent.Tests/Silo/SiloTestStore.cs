@@ -53,6 +53,8 @@ internal sealed class SiloTestStore(string storeId, string bucket, SiloStoreClas
 
     public bool Unreachable { get; set; }
 
+    public Action<SiloPutRequest>? BeforePut { get; set; }
+
     /// <summary>The PUT never lands and the client sees a timeout.</summary>
     public Func<string, bool>? FailBeforeLanding { get; set; }
 
@@ -100,6 +102,7 @@ internal sealed class SiloTestStore(string storeId, string bucket, SiloStoreClas
 
     public async ValueTask<SiloPutResult> PutCreateOnlyAsync(SiloPutRequest request, CancellationToken cancellationToken)
     {
+        BeforePut?.Invoke(request);
         ThrowIfUnreachable("put");
         if (FailBeforeLanding?.Invoke(request.Key) == true)
         {
