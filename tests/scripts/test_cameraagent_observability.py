@@ -112,9 +112,30 @@ class MutationTests(unittest.TestCase):
         self.edit(contract.VIEWS, '=> ["http.response.status_code"]', '=> []')
         self.rejects(r"dashboard\.json.*unknown label\(s\): http_response_status_code")
 
+    def test_unsupported_metric_view_guards_are_rejected(self):
+        path = self.root / contract.VIEWS
+        original = path.read_text(encoding="utf-8")
+        guard = 'name == "camera_agent.api_key.authentications"'
+        for replacement in (
+            'name is not "camera_agent.api_key.authentications"',
+            f'{guard} || name == "camera_agent.other"',
+        ):
+            with self.subTest(guard=replacement):
+                path.write_text(original.replace(guard, replacement, 1), encoding="utf-8")
+                self.rejects(r"SkyMonitorMetricViews\.cs.*unsupported metric view guard")
+
+    def test_gc_collection_generation_label(self):
+        metric = "dotnet_gc_collections_total"
+        self.write_dashboard_query(f'{metric}{{gc_heap_generation="gen0"}}',
+                                   legendFormat="{{gc_heap_generation}}")
+        contract.verify(self.root)
+        self.write_dashboard_query(f'{metric}{{gc_generation="gen0"}}', legendFormat="")
+        self.rejects(r"dashboard\.json.*unknown label\(s\): gc_generation")
+
     def test_sensitive_label_keys_are_rejected_in_selectors(self):
         for label in ("job_id", "artifact_id", "file_path", "sql", "timestamp", "user_id",
-                      "correlation_id", "JobId", "db_sql_text", "storage_object_key", "http_url_path"):
+                      "correlation_id", "JobId", "db_sql_text", "storage_object_key", "http_url_path",
+                      "db_statement", "db_query_text", "enduser_id", "url_full", "http_target", "http_url"):
             with self.subTest(label=label):
                 self.write_dashboard_query(f'{DASHBOARD_METRIC}{{{label}="synthetic"}}')
                 self.rejects(rf"dashboard\.json.*forbidden high-cardinality label '{label}'")
@@ -129,14 +150,37 @@ class MutationTests(unittest.TestCase):
                 self.rejects(r"forbidden high-cardinality label 'job_id'")
 
     def test_sensitive_label_arguments_are_rejected(self):
-        for expression in (
-            f'count_values("timestamp", {DASHBOARD_METRIC})',
-            f'label_replace({DASHBOARD_METRIC}, "file_path", "$1", "instance", "(.*)")',
-            f'label_join({DASHBOARD_METRIC}, "combined", "-", "instance", "user_id")',
+        for expression, label in (
+            (f'count_values("timestamp", {DASHBOARD_METRIC})', "timestamp"),
+            (f'COUNT_VALUES("job_id", {DASHBOARD_METRIC})', "job_id"),
+            (f'count_values by (instance) ("job_id", {DASHBOARD_METRIC})', "job_id"),
+            (f'count_values without (cpu_mode) ("timestamp", {DASHBOARD_METRIC})', "timestamp"),
+            (f'label_replace({DASHBOARD_METRIC}, "file_path", "$1", "instance", "(.*)")', "file_path"),
+            (f'label_join({DASHBOARD_METRIC}, "combined", "-", "instance", "user_id")', "user_id"),
         ):
             with self.subTest(expression=expression):
                 self.write_dashboard_query(expression)
-                self.rejects(r"forbidden high-cardinality label")
+                self.rejects(rf"dashboard\.json.*forbidden high-cardinality label '{label}'")
+
+    def test_count_values_destination_label_is_checked_in_recording_rules(self):
+        self.edit(RULES, "    rules:\n", "    rules:\n"
+                  "      - record: cameraagent:count_values_test\n"
+                  f'        expr: count_values by (instance) ("job_id", {DASHBOARD_METRIC})\n')
+        self.rejects(r"cameraagent\.rules\.yml cameraagent:count_values_test.*forbidden high-cardinality label 'job_id'")
+
+    def test_count_values_grouping_registers_the_destination_for_legends(self):
+        for expression in (
+            f'count_values by (instance) ("bucket_val", {DASHBOARD_METRIC})',
+            f'COUNT_VALUES WITHOUT (cpu_mode) ("bucket_val", {DASHBOARD_METRIC})',
+            f'count_values("bucket_val", {DASHBOARD_METRIC}) by (instance)',
+        ):
+            with self.subTest(expression=expression):
+                self.write_dashboard_query(expression, legendFormat="{{bucket_val}}")
+                contract.verify(self.root)
+
+    def test_count_values_checks_pre_argument_grouping_labels(self):
+        self.write_dashboard_query(f'count_values by (missing) ("bucket_val", {DASHBOARD_METRIC})')
+        self.rejects(r"dashboard\.json.*unknown label\(s\): missing")
 
     def test_sensitive_label_in_source_producer(self):
         self.edit(INGRESS, 'new("root", "primary")', 'new("job.id", "synthetic")')
@@ -166,6 +210,22 @@ class MutationTests(unittest.TestCase):
                   "    metric_relabel_configs:\n      - target_label: sql")
         self.rejects(r"prometheus\.yml.*forbidden high-cardinality label 'sql'")
 
+    def test_relabel_actions_must_be_text_and_cannot_be_labelmap(self):
+        path = self.root / SCRAPE
+        original = path.read_text(encoding="utf-8")
+        anchor = "    sample_limit: 16000"
+        for key in ("relabel_configs", "metric_relabel_configs"):
+            for action, diagnostic in (
+                ("labelmap", "dynamic label names are unsupported"),
+                ("LABELMAP", "dynamic label names are unsupported"),
+                ("LabelMap", "dynamic label names are unsupported"),
+                ("123", "expected nonempty text"),
+            ):
+                with self.subTest(key=key, action=action):
+                    path.write_text(original.replace(anchor, f"{anchor}\n    {key}:\n      - action: {action}", 1),
+                                    encoding="utf-8")
+                    self.rejects(rf"prometheus\.yml.*{key} action.*{diagnostic}")
+
     def test_label_like_text_inside_a_matcher_value_is_not_a_label(self):
         self.write_dashboard_query(f'{DASHBOARD_METRIC}{{instance=~"job_id|camera"}}')
         contract.verify(self.root)
@@ -185,6 +245,48 @@ class MutationTests(unittest.TestCase):
     def test_per_job_override_cannot_escape_scrape_interval_bounds(self):
         self.edit(SCRAPE, "  - job_name: cameraagent", "  - job_name: cameraagent\n    scrape_interval: 10s")
         self.rejects(r"job 'cameraagent' scrape_interval.*15–30 seconds")
+
+    def test_global_scrape_timeout_must_be_positive_and_within_the_interval(self):
+        path = self.root / SCRAPE
+        original = path.read_text(encoding="utf-8")
+        for timeout, diagnostic in (
+            ("30s", None),
+            ("31s", "must not exceed scrape interval"),
+            ("0s", "duration must be positive"),
+            ("invalid", "invalid Prometheus duration"),
+        ):
+            with self.subTest(timeout=timeout):
+                path.write_text(original.replace("scrape_timeout: 5s", f"scrape_timeout: {timeout}"),
+                                encoding="utf-8")
+                if diagnostic:
+                    self.rejects(rf"prometheus\.yml global\.scrape_timeout.*{diagnostic}")
+                else:
+                    contract.verify(self.root)
+
+    def test_job_scrape_timeout_uses_the_effective_interval(self):
+        anchor = "  - job_name: cameraagent"
+        self.edit(SCRAPE, anchor, f"{anchor}\n    scrape_timeout: 20s")
+        contract.verify(self.root)
+        self.edit(SCRAPE, anchor, f"{anchor}\n    scrape_interval: 15s")
+        self.rejects(r"job 'cameraagent' scrape_timeout.*must not exceed scrape interval")
+        self.edit(SCRAPE, "    scrape_timeout: 20s", "    scrape_timeout: 15s")
+        contract.verify(self.root)
+
+    def test_global_evaluation_interval_must_be_positive_when_present(self):
+        path = self.root / SCRAPE
+        original = path.read_text(encoding="utf-8")
+        for replacement, diagnostic in (
+            ("", None),
+            ("  evaluation_interval: 1m\n", None),
+            ("  evaluation_interval: 0s\n", "duration must be positive"),
+            ("  evaluation_interval: invalid\n", "invalid Prometheus duration"),
+        ):
+            with self.subTest(value=replacement):
+                path.write_text(original.replace("  evaluation_interval: 30s\n", replacement), encoding="utf-8")
+                if diagnostic:
+                    self.rejects(rf"prometheus\.yml global\.evaluation_interval.*{diagnostic}")
+                else:
+                    contract.verify(self.root)
 
     def test_oversized_scrape_interval_has_clean_cli_error(self):
         self.edit(SCRAPE, "scrape_interval: 30s", f"scrape_interval: {'9' * 5000}s")
@@ -228,6 +330,30 @@ class MutationTests(unittest.TestCase):
         self.edit(SCRAPE, "['cameraagent.example.invalid:443']", "['cameraagent.example.invalid:443'")
         self.rejects(r"prometheus\.yml:\d+: unterminated YAML scalar list")
 
+    def test_quotes_inside_plain_yaml_do_not_hide_mapping_separators(self):
+        self.edit(RULES, "summary: Four or more scheduled CameraAgent scrapes have failed.",
+                  'summary: Check "key: value" in logs.')
+        self.rejects(r"cameraagent\.rules\.yml:\d+: invalid or unsupported YAML scalar")
+
+    def test_quotes_inside_plain_yaml_do_not_hide_comments(self):
+        self.edit(RULES, 'expr: up{job="cameraagent"} == 0', 'expr: up{job="a # b"} == 0')
+        self.rejects(r"cameraagent\.rules\.yml.*unsupported PromQL token")
+
+    def test_quoted_yaml_scalars_preserve_separators_and_comment_characters(self):
+        (self.root / SCRAPE).write_text(
+            'double: "Check \\"key: value\\" # literal" # comment\n'
+            "single: 'it''s a: b # literal' # comment\n"
+            "sequence:\n"
+            '  - "one: two # literal" # comment\n'
+            "  - ['three # four', \"five: six\"] # comment\n",
+            encoding="utf-8",
+        )
+        self.assertEqual({
+            "double": 'Check "key: value" # literal',
+            "single": "it's a: b # literal",
+            "sequence": ["one: two # literal", ["three # four", "five: six"]],
+        }, contract.read_yaml(self.root, SCRAPE.name))
+
     def test_broken_yaml_indentation_is_rejected(self):
         self.edit(RULES, "        for: 2m", "         for: 2m")
         self.rejects(r"cameraagent\.rules\.yml:\d+: unexpected YAML indentation")
@@ -257,6 +383,25 @@ class MutationTests(unittest.TestCase):
     def test_unknown_alert_name_in_test_is_rejected(self):
         self.edit(RULE_TESTS, "alertname: CameraAgentContainerOom", "alertname: CameraAgentContainerGone")
         self.rejects(r"CameraAgentContainerGone: test references an unknown alert")
+
+    def test_rule_test_intervals_must_be_positive(self):
+        path = self.root / RULE_TESTS
+        original = path.read_text(encoding="utf-8")
+        for field, diagnostic in (
+            ("evaluation_interval", "evaluation_interval"),
+            ("- interval", "test 1 interval"),
+        ):
+            with self.subTest(field=field):
+                path.write_text(original.replace(f"{field}: 30s", f"{field}: 0s", 1), encoding="utf-8")
+                self.rejects(rf"cameraagent\.rules\.test\.yml {diagnostic}.*duration must be positive")
+
+    def test_alert_fixture_can_expect_a_matching_alertname(self):
+        self.edit(RULE_TESTS, "              name: cameraagent",
+                  "              name: cameraagent\n              alertname: CameraAgentContainerOom")
+        contract.verify(self.root)
+        self.edit(RULE_TESTS, "              alertname: CameraAgentContainerOom",
+                  "              alertname: CameraAgentContainerGone")
+        self.rejects(r"CameraAgentContainerOom exp_labels.*alertname must match 'CameraAgentContainerOom'")
 
     def test_alert_fixture_annotations_match_the_rule(self):
         self.edit(RULES, "The selected CameraAgent container recorded an OOM event.",

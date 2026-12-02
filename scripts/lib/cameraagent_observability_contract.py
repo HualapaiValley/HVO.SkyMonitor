@@ -31,6 +31,7 @@ FORBIDDEN_LABEL = re.compile(
     r"(?:^|_)(?:job_?ids?|artifact_?ids?|user_?ids?|correlation_?ids?|request_?ids?|"
     r"trace_?ids?|span_?ids?|(?:file_?|object_?|url_?)?paths?|object_?keys?|"
     r"sql(?:_?(?:text|statement|query))?|time_?stamps?(?:_?utc)?|"
+    r"db_(?:statement|query_text)|enduser_id|url_full|http_(?:target|url)|"
     r"(?:url_?)?query_?strings?|url_?query|payloads?)$"
 )
 
@@ -42,7 +43,7 @@ RUNTIME_SERIES = {
     "dotnet_gc_heap_total_allocated_bytes_total": set(),
     "dotnet_gc_last_collection_heap_size_bytes": {"gc_heap_generation"},
     "dotnet_gc_pause_time_seconds_total": set(),
-    "dotnet_gc_collections_total": {"gc_generation"},
+    "dotnet_gc_collections_total": {"gc_heap_generation"},
     "dotnet_monitor_lock_contentions_total": set(),
     "dotnet_thread_pool_queue_length_total": set(),
     "dotnet_thread_pool_thread_count_total": set(),
@@ -130,8 +131,9 @@ def read_dashboard(root):
 SINGLE_QUOTED = r"'(?:[^']|'')*'"
 DOUBLE_QUOTED = r'"(?:[^"\\\r\n]|\\.)*"'
 YAML_QUOTED = re.compile(rf"{SINGLE_QUOTED}|{DOUBLE_QUOTED}")
-YAML_COMMENT = re.compile(rf"{SINGLE_QUOTED}|{DOUBLE_QUOTED}|(?<!\S)#.*")
-YAML_KEY = re.compile(r"([a-zA-Z_][a-zA-Z0-9_.-]*):(?:[ ]+|$)")
+YAML_COMMENT = re.compile(r"(?<!\S)#")
+YAML_FLOW_END = re.compile(r"[,\]]|(?<!\S)#")
+YAML_KEY = re.compile(r"([a-zA-Z_][a-zA-Z0-9_.-]*):(?:[ \t]+|$)")
 YAML_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
 
@@ -145,36 +147,45 @@ def yaml_scalar(value, location):
             return json.loads(value)
         except ValueError as error:
             raise ContractError(f"{location}: invalid YAML string escape: {error}") from error
-    plain = YAML_QUOTED.sub("", value)
     require(value and not re.match(r"[!&*|>{}\[\]@%\x60?,]", value)
-            and not re.search(r":(?:\s|$)", plain), location, "invalid or unsupported YAML scalar")
+            and not re.search(r":(?:\s|$)", value), location, "invalid or unsupported YAML scalar")
     if value in {"true", "false", "null"} or YAML_NUMBER.fullmatch(value):
         return json.loads(value)
     return value
 
 
 def yaml_value(value, location):
+    # YAML quoting applies only at the start of a scalar.
     if not value.startswith("["):
+        quoted = YAML_QUOTED.match(value)
+        comment = YAML_COMMENT.search(value, quoted.end() if quoted else 0)
+        if comment:
+            value = value[:comment.start()].rstrip()
         return yaml_scalar(value, location)
-    require(value.endswith("]"), location, "unterminated YAML scalar list")
-    # Split at commas outside quoted values.
-    body = value[1:-1].strip()
-    if not body:
-        return []
-    commas = [part.start() for part in re.finditer(rf"{SINGLE_QUOTED}|{DOUBLE_QUOTED}|,", body)
-              if part.group() == ","]
-    boundaries = [-1, *commas, len(body)]
-    return [yaml_scalar(body[start + 1:end].strip(), location)
-            for start, end in zip(boundaries, boundaries[1:])]
+    values = []
+    start = 1
+    while True:
+        while value[start:start + 1].isspace():
+            start += 1
+        quoted = YAML_QUOTED.match(value, start)
+        end = YAML_FLOW_END.search(value, quoted.end() if quoted else start)
+        require(end and end[0] != "#", location, "unterminated YAML scalar list")
+        item = value[start:end.start()].rstrip()
+        if item or values or end[0] == ",":
+            values.append(yaml_scalar(item, location))
+        if end[0] == "]":
+            require(re.fullmatch(r"(?:\s+#.*)?", value[end.end():]), location,
+                    "unexpected text after YAML scalar list")
+            return values
+        start = end.end()
 
 
 def read_yaml(root, filename):
     path = ASSETS / filename
     lines = deque()
     for number, raw in enumerate(read_text(root, path).splitlines(), 1):
-        content = next((raw[:match.start()] for match in YAML_COMMENT.finditer(raw)
-                        if match.group().startswith("#")), raw).rstrip()
-        if content.strip():
+        content = raw.rstrip()
+        if content and not content.lstrip().startswith("#"):
             require(not content.startswith("\t", len(content) - len(content.lstrip(" "))),
                     f"{path}:{number}", "tabs are not allowed in YAML indentation")
             lines.append((number, len(content) - len(content.lstrip(" ")), content.lstrip(" ")))
@@ -200,7 +211,7 @@ def read_yaml(root, filename):
                 require(name not in keys, location, f"duplicate YAML key {name!r}")
                 keys.add(name)
                 value = raw[key.end():]
-            if value:
+            if value and not value.startswith("#"):
                 item = yaml_value(value, location)
             else:
                 require(lines and lines[0][1] > indent, location, "missing indented YAML value")
@@ -275,6 +286,11 @@ VIEW_ARM = re.compile(
     rf"(?m)^ *(Camera\s*\+\s*{DOUBLE_QUOTED}|{DOUBLE_QUOTED}(?:\s+or\s+{DOUBLE_QUOTED})*|_)"
     r"(?:\s+when\s+([\s\S]*?))?\s*=>\s*\[([^\]]*)\]"
 )
+VIEW_GUARD = re.compile(
+    rf"name\s*==\s*{DOUBLE_QUOTED}"
+    rf"|name\s+is\s+{DOUBLE_QUOTED}(?:\s+or\s+{DOUBLE_QUOTED})*"
+    rf"|name\.StartsWith\(\s*{DOUBLE_QUOTED}\s*,\s*StringComparison\.Ordinal\s*\)"
+)
 
 
 def source_code(text):
@@ -342,17 +358,18 @@ def read_views(root):
     code = source_code(read_text(root, VIEWS))
     constants = {name: string_literal(token, VIEWS) for name, token in CS_CONSTANT.findall(code)}
     arms = []
-    for selector, guard, tags in VIEW_ARM.findall(code):
+    for arm in VIEW_ARM.finditer(code):
+        selector, guard, tags = arm.groups()
         meters = {string_literal(token, VIEWS) for token in re.findall(DOUBLE_QUOTED, selector)}
         if selector.startswith("Camera"):
             require("Camera" in constants, VIEWS, "missing Camera meter prefix")
             meters = {constants["Camera"] + name for name in meters}
         tag_keys = {label_key(string_literal(token, VIEWS), VIEWS)
                     for token in re.findall(DOUBLE_QUOTED, tags)}
-        names = tuple(string_literal(token, VIEWS) for token in re.findall(DOUBLE_QUOTED, guard))
-        require(not guard or names and guard.startswith(("name == ", "name is ", "name.StartsWith(")),
-                VIEWS, f"unsupported metric view guard {guard!r}")
-        arms.append((meters, names, guard.startswith("name.StartsWith("), tag_keys))
+        require(guard is None or VIEW_GUARD.fullmatch(guard), VIEWS, f"unsupported metric view guard {guard!r}")
+        names = tuple(string_literal(token, VIEWS) for token in re.findall(DOUBLE_QUOTED, guard or ""))
+        prefix = guard is not None and guard.startswith("name.StartsWith(")
+        arms.append((meters, names, prefix, tag_keys))
     require(arms and not arms[-1][0], VIEWS, "expected a metric view switch with a default")
     literals = {string_literal(token, VIEWS) for token in re.findall(DOUBLE_QUOTED, code)}
     return arms, literals
@@ -480,7 +497,7 @@ PROM_TOKEN = re.compile(
 )
 GROUP_MODIFIERS = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
 PROM_KEYWORDS = GROUP_MODIFIERS | {"and", "or", "unless", "bool", "offset", "inf", "nan"}
-LABEL_FUNCTIONS = {"count_values", "label_join", "label_replace"}
+LABEL_FUNCTIONS = {"label_join", "label_replace"}
 
 
 def prom_tokens(expression, location):
@@ -566,6 +583,22 @@ def label_function(tokens, opening, function, location):
     return names[0], names[1:]
 
 
+def read_grouping_labels(tokens, opening, location):
+    require(tokens[opening:opening + 1] == ["("], location, "expected a PromQL grouping label list")
+    labels = set()
+    index = opening + 1
+    while tokens[index:index + 1] != [")"]:
+        require(index + 1 < len(tokens) and LABEL.fullmatch(tokens[index]),
+                location, "invalid PromQL grouping label list")
+        labels.add(label_key(tokens[index], location))
+        index += 1
+        if tokens[index] == ")":
+            break
+        require(tokens[index] == ",", location, "expected a comma between PromQL grouping labels")
+        index += 1
+    return labels, index + 1
+
+
 def query_references(expression, location):
     tokens = prom_tokens(nonempty_text(expression, location), location)
     metrics = {}
@@ -575,27 +608,25 @@ def query_references(expression, location):
     index = 0
     while index < len(tokens):
         token = tokens[index]
+        keyword = token.lower()
         following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        aggregate_group = following.lower() in {"by", "without"}
         index += 1
         if token == "(":
             depth += 1
         elif token == ")":
             depth -= 1
             require(depth >= 0, location, "unmatched PromQL parenthesis")
-        elif token.lower() in GROUP_MODIFIERS and following == "(":
-            index += 1
-            while tokens[index:index + 1] != [")"]:
-                require(index + 1 < len(tokens) and LABEL.fullmatch(tokens[index]),
-                        location, "invalid PromQL grouping label list")
-                grouping_labels.add(label_key(tokens[index], location))
-                index += 1
-                if tokens[index] == ")":
-                    break
-                require(tokens[index] == ",", location, "expected a comma between PromQL grouping labels")
-                index += 1
-            index += 1
-        elif token in LABEL_FUNCTIONS and following == "(":
-            destination, sources = label_function(tokens, index, token, location)
+        elif keyword in GROUP_MODIFIERS and following == "(":
+            labels, index = read_grouping_labels(tokens, index, location)
+            grouping_labels.update(labels)
+        elif (keyword == "count_values" and (following == "(" or aggregate_group)
+              or token in LABEL_FUNCTIONS and following == "("):
+            if aggregate_group:
+                labels, index = read_grouping_labels(tokens, index + 1, location)
+                grouping_labels.update(labels)
+                require(tokens[index:index + 1] == ["("], location, "expected count_values arguments")
+            destination, sources = label_function(tokens, index, keyword, location)
             new_labels.add(destination)
             grouping_labels.update(sources)
         elif token == "{" or METRIC.fullmatch(token) and following == "{":
@@ -603,8 +634,8 @@ def query_references(expression, location):
             name, labels, index = vector_selector(tokens, index - anonymous,
                                                    None if anonymous else token, location)
             metrics.setdefault(name, set()).update(labels)
-        elif METRIC.fullmatch(token) and token.lower() not in PROM_KEYWORDS:
-            if following != "(" and following.lower() not in {"by", "without"}:
+        elif METRIC.fullmatch(token) and keyword not in PROM_KEYWORDS:
+            if following != "(" and not aggregate_group:
                 metrics.setdefault(token, set())
         elif token == "}":
             raise ContractError(f"{location}: unmatched PromQL matcher brace")
@@ -656,16 +687,32 @@ def duration_ms(value, location):
     return duration
 
 
+def positive_duration_ms(value, location):
+    duration = duration_ms(value, location)
+    require(duration > 0, location, "duration must be positive")
+    return duration
+
+
 def scrape_interval(value, location):
-    require(15_000 <= duration_ms(value, location) <= 30_000, location,
-            "scrape interval must be 15–30 seconds")
+    interval = duration_ms(value, location)
+    require(15_000 <= interval <= 30_000, location, "scrape interval must be 15–30 seconds")
+    return interval
+
+
+def verify_scrape_timeout(config, interval, location):
+    if "scrape_timeout" in config:
+        require(positive_duration_ms(config["scrape_timeout"], location) <= interval, location,
+                "scrape timeout must not exceed scrape interval")
 
 
 def verify_scrape(config):
     location = "prometheus.yml"
     rule_files(config, location)
     global_config = mapping(config.get("global"), f"{location} global")
-    scrape_interval(global_config.get("scrape_interval"), f"{location} global.scrape_interval")
+    global_interval = scrape_interval(global_config.get("scrape_interval"), f"{location} global.scrape_interval")
+    verify_scrape_timeout(global_config, global_interval, f"{location} global.scrape_timeout")
+    if "evaluation_interval" in global_config:
+        positive_duration_ms(global_config["evaluation_interval"], f"{location} global.evaluation_interval")
     label_mapping(global_config.get("external_labels", {}), f"{location} global.external_labels")
     jobs = set()
     for config_job in items(config.get("scrape_configs"), f"{location} scrape_configs"):
@@ -674,8 +721,10 @@ def verify_scrape(config):
         where = f"{location} job {name!r}"
         require(name not in jobs, where, "duplicate scrape job")
         jobs.add(name)
+        interval = global_interval
         if "scrape_interval" in job:
-            scrape_interval(job["scrape_interval"], f"{where} scrape_interval")
+            interval = scrape_interval(job["scrape_interval"], f"{where} scrape_interval")
+        verify_scrape_timeout(job, interval, f"{where} scrape_timeout")
         if name in {"cameraagent", "cameraagent-host"}:
             limit = job.get("sample_limit")
             maximum = 16000 if name == "cameraagent" else 256
@@ -689,7 +738,10 @@ def verify_scrape(config):
         for key in ("relabel_configs", "metric_relabel_configs"):
             for relabel in items(job.get(key, []), f"{where} {key}", allow_empty=True):
                 relabel = mapping(relabel, f"{where} {key} entry")
-                require(relabel.get("action") != "labelmap", where, "dynamic label names are unsupported")
+                if "action" in relabel:
+                    action_location = f"{where} {key} action"
+                    action = nonempty_text(relabel["action"], action_location)
+                    require(action.lower() != "labelmap", action_location, "dynamic label names are unsupported")
                 if "target_label" in relabel:
                     label = label_key(nonempty_text(relabel["target_label"], where), where)
                     require(LABEL.fullmatch(label), where, f"invalid target_label {label!r}")
@@ -742,13 +794,13 @@ def verify_rules(document, catalog, used):
 
 def verify_rule_tests(document, alerts, catalog, used):
     rule_files(document, RULE_TESTS)
-    duration_ms(document.get("evaluation_interval"), f"{RULE_TESTS} evaluation_interval")
+    positive_duration_ms(document.get("evaluation_interval"), f"{RULE_TESTS} evaluation_interval")
     covered = set()
     alert_cases = expression_cases = 0
     for index, test in enumerate(items(document.get("tests"), f"{RULE_TESTS} tests"), 1):
         where = f"{RULE_TESTS} test {index}"
         test = mapping(test, where)
-        duration_ms(test.get("interval"), f"{where} interval")
+        positive_duration_ms(test.get("interval"), f"{where} interval")
         for sample in items(test.get("input_series"), f"{where} input_series"):
             sample = mapping(sample, f"{where} input series")
             name, labels = sample_selector(sample.get("series"), where)
@@ -776,9 +828,12 @@ def verify_rule_tests(document, alerts, catalog, used):
             expected = items(case.get("exp_alerts", []), f"{case_location} exp_alerts", allow_empty=True)
             for alert in expected:
                 alert = mapping(alert, case_location)
-                expected_labels = label_mapping(alert.get("exp_labels", {}), f"{case_location} exp_labels")
+                labels_location = f"{case_location} exp_labels"
+                expected_labels = label_mapping(alert.get("exp_labels", {}), labels_location)
+                if "alertname" in expected_labels:
+                    require(expected_labels["alertname"] == name, labels_location, f"alertname must match {name!r}")
                 rule, available = alerts[name]
-                ensure_labels(expected_labels.keys(), available, f"{case_location} exp_labels")
+                ensure_labels(expected_labels.keys(), available | {"alertname"}, labels_location)
                 annotations = mapping(alert.get("exp_annotations", {}), f"{case_location} exp_annotations")
                 rule_annotations = rule.get("annotations", {})
                 require(annotations.keys() == rule_annotations.keys(), case_location,
