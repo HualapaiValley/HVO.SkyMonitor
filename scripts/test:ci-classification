@@ -366,6 +366,14 @@ assert_release_scripts_output() {
   ((release_scripts_cases += 1))
 }
 
+assert_wave4_contracts_output() {
+  local output="$1" expected="$2"
+  [[ "$(grep '^wave4_contracts=' <<< "$output")" == "wave4_contracts=$expected" ]] || {
+    printf 'Expected one wave4_contracts=%s, received %s\n' "$expected" "$output" >&2
+    exit 1
+  }
+}
+
 catalog_recipe_cases=0
 assert_catalog_recipe_output() {
   local output="$1" expected="$2"
@@ -2069,6 +2077,7 @@ run_work_allow_and_secret() {
   assert_components_output "$output" false false false false
   assert_secret_scan_contract_output "$output" false
   assert_release_scripts_output "$output" false
+  assert_wave4_contracts_output "$output" false
 
   output="$(classify_in_repo "$repo" push "$base_sha" "$head_sha")"
   assert_plan_output "$output" full true
@@ -2076,6 +2085,7 @@ run_work_allow_and_secret() {
   assert_suites_output "$output" true true
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
 
   output="$(classify_in_repo "$repo" workflow_dispatch "$base_sha" "$head_sha")"
@@ -2084,10 +2094,12 @@ run_work_allow_and_secret() {
   assert_suites_output "$output" true true
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
 
   output="$(classify_in_repo "$repo" merge_group "$base_sha" "$head_sha")"
   assert_components_output "$output" true true true true
+  assert_wave4_contracts_output "$output" true
 
   # Restore-import verifier and offline proof changes select full mode (#1996).
   local -a restore_pairs=()
@@ -2107,6 +2119,7 @@ run_work_allow_and_secret() {
   grep -Fq 'Complete matrix: **false**' "$summary_file"
   grep -Fq 'Secret scan contract: **false**' "$summary_file"
   grep -Fq 'Release scripts: **false**' "$summary_file"
+  grep -Fq 'Wave 4 contracts: **false**' "$summary_file"
   grep -Fq 'Deployment reason: pull request does not change deployment-contract inputs' "$summary_file"
 
   local -a secret_scan_contract_paths=(
@@ -2256,6 +2269,101 @@ run_work_release_shard() {
     assert_release_scripts_output "$output" true
   fi
   printf '%d\n' "$release_scripts_cases" > "$parallel_dir/release_cases.shard.$shard_id"
+}
+
+run_work_wave4_contracts() {
+  # Use the certified fixture so a documentation exemption would actually work.
+  local repo="$fast_root.wave4"
+  cp -a "$fast_root" "$repo"
+  local -a rows=(
+    "scripts/verify:wave4-silo-evidence|true"
+    "scripts/verify:wave4-release-assets|true"
+    "scripts/package:wave4-silo-evidence|true"
+    "scripts/run:wave4-restore-campaign|true"
+    "scripts/report:wave4-silo-adoption|true"
+    "scripts/test:wave4-silo-evidence|true"
+    "scripts/test:wave4-release-verifier|true"
+    "scripts/test:wave4-evidence-packager|true"
+    "scripts/test:wave4-restore-campaign|true"
+    "scripts/test:wave4-plan-verifier-parity|true"
+    "scripts/test:wave4-adoption-report|true"
+    "scripts/audit:wave4-future|true"
+    "scripts/lib/wave4_silo_evidence_verifier.py|true"
+    "scripts/lib/wave4_release_verifier.py|true"
+    "scripts/lib/wave4_evidence_packager.py|true"
+    "scripts/lib/wave4_restore_campaign.py|true"
+    "scripts/lib/wave4_adoption_report.py|true"
+    "scripts/lib/wave4_future.py|true"
+    "tests/scripts/test_wave4_silo_evidence_verifier.py|true"
+    "tests/scripts/test_wave4_release_verifier.py|true"
+    "tests/scripts/test_wave4_evidence_packager.py|true"
+    "tests/scripts/test_wave4_adoption_report.py|true"
+    "tests/scripts/test_wave4_future.py|true"
+    "docs/silo-qualification/wave4-silo-qualification-plan-1964.md|true"
+    "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json|true"
+    "docs/silo-qualification/examples/wave4-silo-qualification-evidence.example.json|true"
+    "docs/silo-qualification/notes/future.txt|true"
+    "scripts/lib/cameraagent_silo_runtime.py|true"
+    "src/HVO.SkyMonitor.Deployment.Cli/SiloImagePin.cs|true"
+    ".github/workflows/ci.yml|true"
+    ".github/workflows/development-v1.yml|true"
+    "scripts/ci:classify|true"
+    "scripts/test:ci-classification|true"
+    "scripts/test:development-v1-ci|true"
+    "scripts/test:release-scripts|false"
+    "scripts/nested/test:wave4-silo-evidence|false"
+    "scripts/test:not-wave4-silo-evidence|false"
+    "scripts/test:Wave4-silo-evidence|false"
+    "scripts/lib/wave4_nested/helper.py|false"
+    "scripts/lib/wave4_release_verifier.py.bak|false"
+    "tests/scripts/test_wave4_nested/test.py|false"
+    "tests/scripts/test_wave4_adoption_report.py.bak|false"
+    "tests/other/test_wave4_adoption_report.py|false"
+    "docs/silo-qualification-spoof/plan.md|false"
+    "docs/runbooks/wave4-qualification-notes.md|false"
+    "src/HVO.SkyMonitor.CameraAgent/Components/Home.razor|false"
+    ".github/workflows/ci.yml.bak|false"
+  )
+  local -a paths=() specs=() pairs=()
+  local row path expected i base head output fast_cases=0
+  for row in "${rows[@]}"; do
+    path="${row%|*}"
+    paths+=("$path")
+    specs+=("$path|updated fixture"$'\n')
+  done
+  seed_commit_files "$repo" "${paths[@]}"
+  batch_commit_pairs pairs "$repo" "${#rows[@]}" "${specs[@]}"
+  for i in "${!rows[@]}"; do
+    IFS='|' read -r path expected <<< "${rows[$i]}"
+    read -r base head <<< "${pairs[$i]}"
+    assert_diff_status "$repo" "$base" "$head" M "$path"
+    output="$(classify_in_repo "$repo" pull_request "$base" "$head")"
+    assert_wave4_contracts_output "$output" "$expected"
+    if [[ "$expected" == true ]]; then
+      grep -Fxq 'mode=full' <<< "$output"
+      grep -Fxq 'docs_fast_path=false' <<< "$output"
+    fi
+    if [[ "$path" == docs/* ]]; then
+      if [[ "$expected" == true ]]; then
+        fast_reason_in "$repo" 'path outside documentation allowlist' "$base" "$head"
+      else
+        fast_expect_in "$repo" true pull_request "$base" "$head" docs-fast-only
+      fi
+    fi
+    if [[ "$path" == src/HVO.SkyMonitor.Deployment.Cli/SiloImagePin.cs ]]; then
+      assert_components_output "$output" false false false true
+    fi
+  done
+
+  # An out-of-scope destination must not hide removal of the original input.
+  git -C "$repo" reset -q --hard HEAD
+  base="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" mv docs/silo-qualification/notes/future.txt docs/silo-qualification-spoof/moved.txt
+  git -C "$repo" commit -qm 'Move a Wave 4 input'
+  head="$(git -C "$repo" rev-parse HEAD)"
+  output="$(classify_in_repo "$repo" pull_request "$base" "$head")"
+  assert_wave4_contracts_output "$output" true
+  printf 'Wave 4 classification passed: %d modified paths, %d docs fast-path checks and a move out of scope.\n' "${#rows[@]}" "$fast_cases"
 }
 
 run_work_catalog_recipe() {
@@ -2902,6 +3010,7 @@ run_work_deploy_fallback_cli() {
   output="$(classify_in_repo "$repo" pull_request "$head" "$head")"
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
   assert_plan_output "$output" full true
   assert_components_output "$output" true true true true
@@ -2909,6 +3018,7 @@ run_work_deploy_fallback_cli() {
   output="$(classify_in_repo "$repo" pull_request "$head" missing-commit)"
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
   assert_plan_output "$output" full true
   assert_components_output "$output" true true true true
@@ -2916,6 +3026,7 @@ run_work_deploy_fallback_cli() {
   output="$(classify_in_repo "$repo" pull_request missing-commit "$head")"
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
 
   commit_file_in "$repo" "docs/delete.md"
@@ -2956,6 +3067,7 @@ run_work_deploy_fallback_cli() {
   output="$(classify_in_repo "$repo" pull_request "$base" "$head")"
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
   assert_plan_output "$output" full true
   assert_components_output "$output" true true true true
@@ -2989,7 +3101,7 @@ esac
 EOF
   chmod +x "$repo/fake-bin/git"
 
-  local expected_fail_closed=$'mode=full\ndeployment=true\ndeployment_catalog=true\ndeployment_installer=true\ncomplete=true\nshared=true\ncameraagent=true\ndelivery=true\nsecret_scan_contract=true\nrelease_scripts=true\ncatalog_recipe=true'
+  local expected_fail_closed=$'mode=full\ndeployment=true\ndeployment_catalog=true\ndeployment_installer=true\ncomplete=true\nshared=true\ncameraagent=true\ndelivery=true\nsecret_scan_contract=true\nrelease_scripts=true\nwave4_contracts=true\ncatalog_recipe=true'
   local fake_case fake_failure
   for fake_case in malformed unterminated empty-path failure; do
     if [[ "$fake_case" == failure ]]; then fake_failure=true; else fake_failure=false; fi
@@ -3030,6 +3142,7 @@ EOF
     "$classifier" pull_request "$trailing_base" "$trailing_head")"
   assert_secret_scan_contract_output "$output" true
   assert_release_scripts_output "$output" true
+  assert_wave4_contracts_output "$output" true
   assert_catalog_recipe_output "$output" true
 
   printf '%d\n' "$secret_scan_contract_cases" > "$parallel_dir/secret_cases.fallback"
@@ -3353,7 +3466,7 @@ run_workflow_shape() {
     printf 'Draft pull requests must not start the classifier-selected CI plan.\n' >&2
     exit 1
   }
-  for output in mode deployment complete shared cameraagent delivery catalog_recipe; do
+  for output in mode deployment complete shared cameraagent delivery catalog_recipe wave4_contracts; do
     # shellcheck disable=SC2016 # The workflow expression is intentionally literal.
     grep -Fq "      $output: \${{ steps.classify.outputs.$output }}" <<< "$changes_job" || {
       printf 'Change Classification must publish the %s plan output.\n' "$output" >&2
@@ -4211,6 +4324,7 @@ start_parallel_job work_allow_secret run_work_allow_and_secret
 half_release="$(( ${#release_scripts_paths[@]} / 2 ))"
 start_parallel_job work_release_0 run_work_release_shard 0 true "${release_scripts_paths[@]:0:$half_release}"
 start_parallel_job work_release_1 run_work_release_shard 1 false "${release_scripts_paths[@]:$half_release}"
+start_parallel_job work_wave4_contracts run_work_wave4_contracts
 start_parallel_job work_catalog_recipe run_work_catalog_recipe
 start_parallel_job work_components_pre_csproj run_work_components_pre_csproj
 

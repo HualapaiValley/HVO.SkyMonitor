@@ -164,6 +164,96 @@ release_scripts_condition = (
     "steps.classify.outputs.release_scripts != 'false') }}"
 )
 
+wave4_title = "Test Wave 4 offline contracts"
+wave4_required_step = "Require Wave 4 contract validation"
+wave4_required_command = 'test "$WAVE4_RESULT" = success'
+wave4_required_condition = "${{ !cancelled() }}"
+wave4_conditions = {
+    "wave4-contracts": ("${{ !cancelled() && (steps.classify.outcome != 'success' || "
+                        "steps.classify.outputs.wave4_contracts != 'false') }}"),
+    "quality": "${{ !cancelled() && needs.changes.outputs.wave4_contracts != 'false' }}",
+}
+wave4_suites = [
+    "./scripts/test:wave4-silo-evidence",
+    "./scripts/test:wave4-release-verifier",
+    "./scripts/test:wave4-evidence-packager",
+    "./scripts/test:wave4-restore-campaign",
+    "./scripts/test:wave4-plan-verifier-parity",
+    "./scripts/test:wave4-adoption-report",
+]
+wave4_bootstrap = [
+    'python3 -I -m venv "$RUNNER_TEMP/hvo-wave4-python"',
+    'export PATH="$RUNNER_TEMP/hvo-wave4-python/bin:$PATH"',
+    "unset PYTHONPATH",
+    "python3 -I -m pip --isolated install --disable-pip-version-check --require-hashes --only-binary=:all: "
+    "--no-deps -r /dev/stdin <<'WAVE4_REQUIREMENTS'",
+]
+wave4_dependencies = ("attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py", "typing-extensions")
+
+
+def job_fields(workflow, job_id):
+    jobs = unique_mapping(parsed_document(workflow)["jobs"][1], "jobs")
+    return unique_mapping(jobs[job_id][1], f"job {job_id}")
+
+
+def step_settings(fields):
+    return {
+        key: ({name: scalar(value, name) for name, (_, value) in unique_mapping(node, key).items()}
+              if isinstance(node, yaml.MappingNode) else scalar(node, key))
+        for key, (_, node) in fields.items()
+    }
+
+
+def wave4_run(workflow, job_id):
+    # Check the executable YAML nodes so comments or a folded no-op cannot
+    # stand in for a selected, failure-propagating test step.
+    properties = job_fields(workflow, job_id)
+    if {"if", "continue-on-error"} & properties.keys() or scalar(properties["runs-on"][1], "runner") != "ubuntu-24.04":
+        raise ValueError(f"{job_id} must keep the required hosted job")
+    steps = [unique_mapping(node, "step") for node in properties["steps"][1].value]
+    matches = [i for i, fields in enumerate(steps)
+               if "name" in fields and scalar(fields["name"][1], "step name") == wave4_title]
+    if len(matches) != 1:
+        raise ValueError(f"{job_id} must contain one {wave4_title} step")
+    index = matches[0]
+    if job_id == "wave4-contracts":
+        if "needs" in properties or index != 2:
+            raise ValueError("Wave 4 must check out and classify before running the suites")
+        checkout = step_settings(steps[0])
+        if (checkout.keys() != {"name", "uses", "with"} or checkout["name"] != "Checkout exact commit" or
+                not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]) or
+                checkout["with"] != {"fetch-depth": "0", "persist-credentials": "false"}):
+            raise ValueError("Wave 4 must check out the exact event commit and history")
+        if step_settings(steps[1]) != {
+            "name": "Classify Wave 4 contract inputs",
+            "id": "classify",
+            "env": {
+                "EVENT_NAME": "${{ github.event_name }}",
+                "BASE_SHA": "${{ github.event.pull_request.base.sha || github.event.before }}",
+                "HEAD_SHA": "${{ github.sha }}",
+            },
+            "run": classifier_run_line.strip().removeprefix("run: "),
+        }:
+            raise ValueError("Wave 4 classifier must publish the event's exact range")
+    elif scalar(properties["needs"][1], "Quality dependency") != "changes":
+        raise ValueError("Quality must read the Change Classification outputs")
+    fields = steps[index]
+    if fields.keys() != {"name", "if", "shell", "run"} or (
+        scalar(fields["if"][1], "Wave 4 condition") != wave4_conditions[job_id] or
+        scalar(fields["shell"][1], "Wave 4 shell") != "bash"
+    ):
+        raise ValueError(f"{job_id} must skip Wave 4 only on cancellation or explicit false classification")
+    lines = scalar(fields["run"][1], "Wave 4 commands").splitlines()
+    pins_end = len(wave4_bootstrap) + len(wave4_dependencies)
+    lock = lines[len(wave4_bootstrap):pins_end]
+    if (lines[:len(wave4_bootstrap)] != wave4_bootstrap or
+            lines[pins_end:] != ["WAVE4_REQUIREMENTS", *wave4_suites] or
+            len(lock) != len(wave4_dependencies) or
+            any(not re.fullmatch(rf"{package}==[0-9]+(?:\.[0-9]+)+ --hash=sha256:[0-9a-f]{{64}}", line)
+                for package, line in zip(wave4_dependencies, lock))):
+        raise ValueError(f"{job_id} must install hash-pinned jsonschema and run all six suites")
+    return lines
+
 
 def step(section, name):
     match = re.search(
@@ -495,6 +585,24 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
             preflight.find("- name: Test release scripts"),
             "release script tests follow the classification they read")
     require("          ./scripts/test:release-scripts\n" in quality, "full Quality retains test:release-scripts")
+    try:
+        changes_outputs = unique_mapping(job_fields(full, "changes")["outputs"][1], "classification outputs")
+        require(scalar(changes_outputs["wave4_contracts"][1], "Wave 4 output") ==
+                "${{ steps.classify.outputs.wave4_contracts }}", "Wave 4 output comes from Change Classification")
+        require(wave4_run(short, "wave4-contracts") == wave4_run(full, "quality"),
+                "Development v1 and Quality run Wave 4 with identical dependencies and commands")
+        preflight_fields = job_fields(short, "preflight")
+        require(scalar(preflight_fields["needs"][1], "Preflight dependency") == "wave4-contracts" and
+                scalar(preflight_fields["if"][1], "Preflight condition") == wave4_required_condition,
+                "Preflight must report even when Wave 4 fails")
+        first_step = step_settings(unique_mapping(preflight_fields["steps"][1].value[0], "first Preflight step"))
+        require(first_step == {
+            "name": wave4_required_step,
+            "env": {"WAVE4_RESULT": "${{ needs.wave4-contracts.result }}"},
+            "run": wave4_required_command,
+        }, "Preflight requires a successful Wave 4 job before running its controls")
+    except (KeyError, ValueError, yaml.YAMLError) as error:
+        require(False, f"Wave 4 workflow wiring: {error}")
     require(
         re.findall(r"^\s+dotnet (restore|build|test)\b", build, re.M)
         == ["restore", "build"],
@@ -963,9 +1071,51 @@ mutations = (
         "${{ !cancelled() && (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts",
         "${{ (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts"), full),
     ("full release script tests removed", short, full.replace("./scripts/test:release-scripts", ":")),
+    ("Wave 4 classification output removed", short, full.replace(
+        "      wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}\n", "")),
+    ("Wave 4 classification output uses another lane", short, full.replace(
+        "wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}",
+        "wave4_contracts: ${{ steps.classify.outputs.deployment }}")),
+    ("v1 Wave 4 skips on unsuccessful classification", short.replace(
+        wave4_conditions["wave4-contracts"], "${{ !cancelled() && steps.classify.outputs.wave4_contracts != 'false' }}"), full),
+    ("Preflight is skipped when Wave 4 fails", short.replace(
+        f"    if: {wave4_required_condition}\n", ""), full),
+    ("Preflight drops the Wave 4 dependency", short.replace("    needs: wave4-contracts\n", ""), full),
+    ("Preflight tolerates Wave 4 failure", short.replace(wave4_required_command, "true"), full),
+    ("Preflight reads a constant Wave 4 result", short.replace("${{ needs.wave4-contracts.result }}", "success"), full),
+    ("Wave 4 checks a different revision", short.replace(
+        "          fetch-depth: 0\n", "          fetch-depth: 0\n          ref: development/v1\n", 1), full),
+    ("Wave 4 classifies an unrelated SHA", short.replace(
+        "          HEAD_SHA: ${{ github.sha }}", "          HEAD_SHA: ${{ github.event.before }}", 1), full),
     ("v1 shallow checkout", short.replace("fetch-depth: 0", "fetch-depth: 1"), full),
     ("full shallow checkout", short, full.replace("fetch-depth: 0", "fetch-depth: 1")),
 )
+for job_id, source in (("wave4-contracts", short), ("quality", full)):
+    condition = wave4_conditions[job_id]
+    step_header = f"      - name: {wave4_title}\n"
+    classifier_outputs = "needs.changes.outputs" if job_id == "quality" else "steps.classify.outputs"
+    cases = [
+        ("missing classifier output skips Wave 4", condition, condition.replace("!= 'false'", "== 'true'")),
+        ("Wave 4 condition defers to full component matrix", condition,
+         condition.replace(f"{classifier_outputs}.wave4_contracts", f"{classifier_outputs}.complete")),
+        ("Wave 4 step errors tolerated", step_header, step_header + "        continue-on-error: true\n"),
+        ("Wave 4 wheel hashes omitted", "          " + wave4_bootstrap[-1],
+         "          " + wave4_bootstrap[-1].replace("--require-hashes ", "")),
+    ]
+    for suite in wave4_suites:
+        line = f"          {suite}\n"
+        cases.extend((
+            (f"{suite} removed", line, ""),
+            (f"{suite} spoofed", line, f"          echo '{suite}'\n"),
+            (f"{suite} failure masked", line, f"          {suite} || true\n"),
+        ))
+    for label, original, replacement in cases:
+        candidate = source.replace(original, replacement, 1)
+        if candidate == source:
+            raise SystemExit(f"Wave 4 mutation could not be constructed in {job_id}: {label}")
+        case = (f"{job_id} {label}", short, candidate) if job_id == "quality" else (f"{job_id} {label}", candidate, full)
+        mutations += (case,)
+
 # Bind every credential, environment and trust source independently.
 queue_mutations = [
     ("statuses write", queue_gate.replace("statuses: read", "statuses: write")),
@@ -1131,6 +1281,8 @@ if actionlint is None:
 version = subprocess.run([str(actionlint), "-version"], capture_output=True, text=True, check=True)
 if version.stdout.splitlines()[0] != "1.7.12":
     raise SystemExit("Actionlint regressions require the workflow's pinned version 1.7.12")
+subprocess.run([str(actionlint), ".github/workflows/development-v1.yml", ".github/workflows/ci.yml"],
+               cwd=root, check=True)
 lint_cases = lint_mutations = 0
 for profile, source, title, executable in (
     ("Preflight", short, "Lint workflows", '"$RUNNER_TEMP/actionlint"'),
@@ -1239,6 +1391,15 @@ for result in mutation_results:
     survived = result[1]
     if survived is not None:
         raise SystemExit(f"Mutation was not rejected: {survived}")
+
+wave4_required = step(job(short, "preflight"), wave4_required_step).split("        run: ", 1)[1].strip()
+for result in ("success", "failure", "skipped", "cancelled", ""):
+    gate = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", wave4_required],
+                          env=dict(os.environ, WAVE4_RESULT=result))
+    if (gate.returncode == 0) != (result == "success"):
+        raise SystemExit(f"Preflight accepted an unexpected Wave 4 result: {result!r}")
+print("Wave 4 Preflight dependency passed: 5 job outcomes.")
+
 changelog = step(job(short, "preflight"), "Validate changelog fragments")
 for label, original, replacement in (
     ("limit removed", 'args+=(--base "$first")', ":"),
@@ -1764,6 +1925,7 @@ exit "$FAKE_EXIT"
         ("src/HVO.SkyMonitor.CameraAgent/wwwroot/css/themes/hvo-dark.css", ":root[data-theme=\"hvo-dark\"] { --hvo-body-bg: #0b1018; }\n"),
         ("src/HVO.SkyMonitor.CameraAgent/HVO.SkyMonitor.CameraAgent.csproj", real_cameraagent_csproj),
         ("docs/runbooks/cameraagent-silo-runtime.md", "# Silo runtime\n"),
+        ("docs/silo-qualification/wave4-silo-qualification-plan-1964.md", "# Wave 4 plan\n"),
         ("THIRD-PARTY-NOTICES.md", "# Third-party notices\n"),
         ("src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj",
          '<Project><ItemGroup><Compile Include="../HVO.SkyMonitor.CameraAgent/Configuration/OwnerPasswordFileText.cs" /></ItemGroup></Project>\n'),
@@ -1799,6 +1961,7 @@ exit "$FAKE_EXIT"
         ("CameraAgent Dockerfile PR runs Deployment.Cli.Tests", "src/HVO.SkyMonitor.CameraAgent/Dockerfile", "pull_request", "true", None),
         ("CameraAgent hvo-dark.css PR runs Deployment.Cli.Tests", "src/HVO.SkyMonitor.CameraAgent/wwwroot/css/themes/hvo-dark.css", "pull_request", "true", None),
         ("Silo replacement runbook PR runs Deployment.Cli.Tests and is not docs-fast-path skipped", "docs/runbooks/cameraagent-silo-runtime.md", "pull_request", "true", "reason=path outside documentation allowlist"),
+        ("Wave 4 plan PR runs Deployment.Cli.Tests", "docs/silo-qualification/wave4-silo-qualification-plan-1964.md", "pull_request", "true", "reason=path outside documentation allowlist"),
         ("THIRD-PARTY-NOTICES.md PR runs Deployment.Cli.Tests and is not docs-fast-path skipped", "THIRD-PARTY-NOTICES.md", "pull_request", "true", "reason=path outside documentation allowlist"),
         ("Linked CameraAgent source PR runs Deployment.Cli.Tests", "src/HVO.SkyMonitor.CameraAgent/Configuration/OwnerPasswordFileText.cs", "pull_request", "true", None),
         ("Deployment.Cli PR runs Deployment.Cli.Tests", "src/HVO.SkyMonitor.Deployment.Cli/Program.cs", "pull_request", "true", None),

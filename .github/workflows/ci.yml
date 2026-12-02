@@ -38,6 +38,7 @@ jobs:
       cameraagent: ${{ steps.classify.outputs.cameraagent }}
       delivery: ${{ steps.classify.outputs.delivery }}
       catalog_recipe: ${{ steps.classify.outputs.catalog_recipe }}
+      wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,6 +153,29 @@ jobs:
           mapfile -d '' -t workflows < "$RUNNER_TEMP/actionlint-workflows.list"
           ((${#workflows[@]} > 0)) || { echo 'No workflow files found for actionlint.' >&2; exit 1; }
           /tmp/actionlint "${workflows[@]}"
+      # These offline suites run in Quality without waiting for deployment
+      # artifacts or a qualification runner.
+      - name: Test Wave 4 offline contracts
+        if: ${{ !cancelled() && needs.changes.outputs.wave4_contracts != 'false' }}
+        shell: bash
+        run: |
+          python3 -I -m venv "$RUNNER_TEMP/hvo-wave4-python"
+          export PATH="$RUNNER_TEMP/hvo-wave4-python/bin:$PATH"
+          unset PYTHONPATH
+          python3 -I -m pip --isolated install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r /dev/stdin <<'WAVE4_REQUIREMENTS'
+          attrs==25.4.0 --hash=sha256:adcf7e2a1fb3b36ac48d97835bb6d8ade15b8dcce26aba8bf1d14847b57a3373
+          jsonschema==4.26.0 --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce
+          jsonschema-specifications==2025.9.1 --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe
+          referencing==0.37.0 --hash=sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231
+          rpds-py==0.30.0 --hash=sha256:47f236970bccb2233267d89173d3ad2703cd36a0e2a6e92d0560d333871a3d23
+          typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548
+          WAVE4_REQUIREMENTS
+          ./scripts/test:wave4-silo-evidence
+          ./scripts/test:wave4-release-verifier
+          ./scripts/test:wave4-evidence-packager
+          ./scripts/test:wave4-restore-campaign
+          ./scripts/test:wave4-plan-verifier-parity
+          ./scripts/test:wave4-adoption-report
       - name: Validate changelog fragments
         run: |
           ./scripts/release:changelog --check
