@@ -6,7 +6,7 @@ Cohort `530-s8-heldout-v2` has 20 declared evaluation rows. The scoring unit is 
 
 The frozen cohort fingerprint is `28DB917836669F174B59567B9614EA82C117AD9C3A4D50602BCF266576078668`. It is the SHA-256 of the UTF-8 output of `OrbitalContract.SerializeCanonical` over the cohort ID, start, exposure, rig, clock, dataset, ordered case specifications (including the private scoring key) and ordered N−2, N−1, N raw payload SHA-256 triples. Results and execution times are outside this identity.
 
-The acquisition uses the 72° altitude, 243° azimuth and 17° roll of the repository's measured-astrometry reference field. The object assignments, 20 challenge geometries and four acceptance thresholds were declared at `fe9c0c71c54eaf0c6b012bd72124079546caf434`. An earlier acquisition, `530-s8-heldout-v1` (SHA-256 `0CDDDB25B2A81FB251FD1163D339B2E8DFDF786CA483E666B22DDD0241A4214A`), stopped at input qualification. Its zenith-pointing measured fit had 26 stellar associations and the production validator returned `processing.invalid-layout` with “Standard errors differ from the pose covariance.” V2 uses a new shutter date and seeds 531801–531810. Every fit is checked before any association is scored. The production detector and association run with their shipped settings.
+The acquisition uses the 72° altitude, 243° azimuth and 17° roll of the repository's measured-astrometry reference field. The object assignments, 20 challenge geometries and four acceptance thresholds were declared at `fe9c0c71c54eaf0c6b012bd72124079546caf434`. An earlier acquisition, `530-s8-heldout-v1` (SHA-256 `0CDDDB25B2A81FB251FD1163D339B2E8DFDF786CA483E666B22DDD0241A4214A`), stopped at input qualification. Its zenith-pointing measured fit had 26 stellar associations and the production validator returned `processing.invalid-layout` with “Standard errors differ from the pose covariance.” V2 was frozen at `ff3d171cc2e46b01fd9de48ddb4f693ffd1ff0d9`, with a new shutter date and seeds 531801–531810. Every fit is checked before any association is scored. The production detector and association run with their shipped settings.
 
 ## From pixels to the private scoring key
 
@@ -32,7 +32,9 @@ The bright stratum uses peak injected streak signal of at least 3000 ADU. The no
 
 The frozen key specifies three successful ISS matches and one below-floor ISS miss, a resolved and an ambiguous Starlink pair, a Vanguard 1 match and near miss, three meteor geometries, one brightness-modulated aircraft-like streak, four matched controls and four reasoned unknowns. The aircraft evidence comes entirely from the image. The orbital identities and controlled trajectories are for virtual qualification. Physical passes and on-sky sensitivity require separate observations.
 
-## Predeclared stratified scorecard
+## Observed counts and 95% Wilson intervals
+
+All 20 rows met their frozen case expectations and every cell below matched the predeclared count and interval. The rows use 15 distinct target payloads. Each group of scenario, brightness or coverage rows partitions the same 20 trials. A dash marks an empty denominator.
 
 | Stratum | Rows | Detection recall | Match recall | False-match rate | Meteor misclassification |
 | --- | ---: | --- | --- | --- | --- |
@@ -53,3 +55,50 @@ The frozen key specifies three successful ISS matches and one below-floor ISS mi
 | Coverage/Missing | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
 | Coverage/Clipped | 1 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/0 — | 0/0 — |
 | Coverage/WeakGeometry | 2 | 1/1 [0.2065, 1.0000] | 0/1 [0.0000, 0.7935] | 0/1 [0.0000, 0.7935] | 0/0 — |
+
+## Per-case evidence
+
+The forecast column gives the NORAD numbers in the retained track product. ISS is 25544, the two Starlinks are 56838 and 65283, and inactive Vanguard 1 is 5. The last column lists only plausible alternatives, in the order returned. Both columns of outcomes use the candidate's reason when detected and the assessment's reason for an empty extraction.
+
+| Case | Input | Forecast NORAD | Measured candidates | Expected disposition / reason | Observed disposition / reason | Plausible NORAD |
+| --- | --- | --- | ---: | --- | --- | --- |
+| 01-iss-bright | 3200 ADU line | 25544 | 1 | LikelySatellite / Compared | LikelySatellite / Compared | 25544 |
+| 02-iss-nominal | 1050 ADU line | 25544 | 1 | LikelySatellite / Compared | LikelySatellite / Compared | 25544 |
+| 03-iss-faint | 112 ADU line, forecast displaced 0.65 px | 25544 | 1 | LikelySatellite / Compared | LikelySatellite / Compared | 25544 |
+| 04-iss-below-floor | 12 ADU line, same noise and forecast as 03 | 25544 | 0 | Empty / NoCandidates | Empty / NoCandidates | — |
+| 05-starlink-resolved | 1050 ADU line, two parallel tracks 4 px apart | 56838, 65283 | 1 | LikelySatellite / Compared | LikelySatellite / Compared | 65283 |
+| 06-starlink-ambiguous | Same pixels as 05, tracks 0.30 px apart | 56838, 65283 | 1 | Ambiguous / CompetingTracks | Ambiguous / CompetingTracks | 65283, 56838 |
+| 07-vanguard | 1080 ADU line, inactive Vanguard 1 | 5 | 1 | LikelySatellite / Compared | LikelySatellite / Compared | 5 |
+| 08-vanguard-near-miss | 112 ADU line, Vanguard 1 forecast displaced 1.65 px | 5 | 1 | Unidentified / NoPlausibleTrack | Unidentified / NoPlausibleTrack | — |
+| 09-collinear-meteor | 14-pixel meteor on a 32-pixel predicted segment | 5 | 1 | Unidentified / NoPlausibleTrack | Unidentified / NoPlausibleTrack | — |
+| 10-crossing-meteor | Vertical meteor intersecting a horizontal track | 25544 | 1 | Unidentified / NoPlausibleTrack | Unidentified / NoPlausibleTrack | — |
+| 11-wrong-shutter-meteor | Meteor aligned with the preceding shutter’s extrapolated path | 25544 | 1 | Unidentified / NoPlausibleTrack | Unidentified / NoPlausibleTrack | — |
+| 12-aircraft-pulses | Five dim samples for every three bright samples, 8 px from forecast | 56838 | 1 | Unidentified / NoPlausibleTrack | Unidentified / NoPlausibleTrack | — |
+| 13-quiet-sky | Quiet star field, matched to 02 | 25544 | 0 | Empty / NoCandidates | Empty / NoCandidates | — |
+| 14-shutter-dark | Shutter-dark bias and noise at the 02 settings | 25544 | 0 | Empty / NoCandidates | Empty / NoCandidates | — |
+| 15-fixed-hot-pixel | Stationary 25,000 ADU hot pixel across all shutters | 25544 | 0 | Empty / NoCandidates | Empty / NoCandidates | — |
+| 16-predicted-invisible | Same priors and two predicted paths as 06, zero optical signal | 56838, 65283 | 0 | Empty / NoCandidates | Empty / NoCandidates | — |
+| 17-stale | Same pixels as 02, 72-hour element age | — | 1 | Unknown / StaleSnapshot | Unknown / StaleSnapshot | — |
+| 18-missing | Same pixels as 02, snapshot unavailable | — | 1 | Unknown / MissingSnapshot | Unknown / MissingSnapshot | — |
+| 19-clipped | Same pixels as 01, exit through the aperture | 25544 | 1 | Unknown / ClippedTrack | Unknown / ClippedTrack | — |
+| 20-weak-fit | Same pixels as 03, insufficient fitting stars | 25544 | 1 | Unknown / UnqualifiedAstrometry | Unknown / UnqualifiedAstrometry | — |
+
+The seven end-to-end match misses comprise one detector miss, one ambiguous pair, one spatial near miss and four reasoned unknowns. The faint ISS track had a measured maximum path residual of 0.654 px. The faint Vanguard 1 near miss measured 1.655 px. Both envelopes were 1 px. On the ambiguous Starlink exposure both plausible records survived, with scores of 867690 and 854206 millionths. The aircraft-like streak's measured brightness profile ranged from 1433 to 10804 ADU per profile bin. All three meteor strokes were detected.
+
+## Reproduction and retained records
+
+On Linux x64, the production extractor reported `linear16-transient-components-pca-v1`. Association reported `causal-satellite-polyline-v1` with `causal-satellite-compatibility-v2`. The tests use .NET SDK 10.0.402 and the bundled Earth-orientation and leap-second fixtures.
+
+```bash
+export TMPDIR="$(mktemp -d /tmp/qXXXXXX)"
+export MSBUILDDISABLENODEREUSE=1 DOCKER_HOST=unix:///tmp/hvo-no-docker.sock
+flock --close /tmp/hvo-heavy-gate.lock dotnet test \
+  tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj \
+  -c Release --filter 'FullyQualifiedName~CausalSatelliteHeldOutScorecard530Tests' \
+  --logger trx --results-directory TestResults/530-scorecard
+python3 -c 'import os, shutil; shutil.rmtree(os.environ["TMPDIR"])'
+```
+
+The TRX attachment `530-s8-heldout-v2-scorecard.json` contains the full-precision Wilson endpoints and all 20 case records. Each record retains its sensor settings, private expectation, raw source hashes and capture IDs, extraction receipt, measured geometry and signal features, full sampled prediction tracks, astrometry and forecast pins, and the assessment with every ranked alternative and component residual. Its SHA-256 on this host was `931755D05BC2150371E409C2ED83604293B5DE96C1910B35A898ACE626625D57`.
+
+[Executable cohort and scorer](../../tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/CausalSatelliteHeldOutScorecard530Tests.cs) · [Earlier raw-scene qualification](causal-satellite-association-530.md) · [Issue #530, operator refinement AC 1 and 5](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530)

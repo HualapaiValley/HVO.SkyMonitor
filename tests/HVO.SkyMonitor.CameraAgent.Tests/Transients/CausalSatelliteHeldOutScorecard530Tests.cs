@@ -170,7 +170,14 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
     private static string Fingerprint(Case[] cases, IEnumerable<string[]> orderedRawHashes) =>
         ProcessingIdentity.ComputePayloadSha256(OrbitalContract.SerializeCanonical(new
         {
-            CohortId, Start, Exposure, Rig, Clock, Dataset, Cases = cases, OrderedRawSha256 = orderedRawHashes.ToArray()
+            CohortId,
+            Start,
+            Exposure,
+            Rig,
+            Clock,
+            Dataset,
+            Cases = cases,
+            OrderedRawSha256 = orderedRawHashes.ToArray()
         }));
 
     [TestMethod]
@@ -232,8 +239,11 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
             product.Variant, product.Recipe.IdentitySha256, product.MediaType, null, product.Payload, raw.CreatedUtc, Exposure,
             raw.Compatibility, SourceArtifactIds: product.SourceArtifactIds)
         {
-            ProductKind = product.Kind, SchemaVersion = product.SchemaVersion, ContentIdentitySha256 = product.ContentIdentitySha256,
-            RecipeDescriptor = product.Recipe.Descriptor, CaptureId = capture.CaptureId
+            ProductKind = product.Kind,
+            SchemaVersion = product.SchemaVersion,
+            ContentIdentitySha256 = product.ContentIdentitySha256,
+            RecipeDescriptor = product.Recipe.Descriptor,
+            CaptureId = capture.CaptureId
         };
         var associations = MeasuredStellarAssociationJson.Parse(measured.Payload).Associations;
         Assert.IsNotNull(associations);
