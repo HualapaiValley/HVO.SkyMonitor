@@ -3,9 +3,14 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# -ne 0 ]]; then
+    printf 'Usage: %s\n' "$0" >&2
+    exit 2
+fi
+
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -P -- "$SCRIPT_DIR/.." && pwd)"
 readonly REPO_ROOT
 readonly MANIFEST="$REPO_ROOT/tests/fixtures/stellarium/hualapai-fisheye-v1.json"
 readonly VALIDATOR="$REPO_ROOT/tests/fixtures/stellarium/validate.jq"
@@ -17,10 +22,35 @@ readonly EXPECTED_VERSION="23.4-2build3"
 readonly EXPECTED_EXECUTABLE_VERSION="Stellarium 24.4"
 readonly STELLARIUM_BIN="/usr/bin/stellarium"
 readonly REQUIRED_PACKAGES=(stellarium stellarium-data xvfb xauth libgl1-mesa-dri imagemagick jq)
-readonly RESULTS_ROOT="${STELLARIUM_RESULTS_ROOT:-$REPO_ROOT/TestResults/stellarium}"
+
+run_id="${STELLARIUM_RUN_ID:-$(date -u +%Y%m%dT%H%M%S%NZ)-$$}"
+case "$run_id" in
+    .|..|*/*)
+        echo "STELLARIUM_RUN_ID must name a single child directory of the results root." >&2
+        exit 2
+        ;;
+esac
+
+RESULTS_ROOT="${STELLARIUM_RESULTS_ROOT:-$REPO_ROOT/TestResults/stellarium}"
+if [[ "$RESULTS_ROOT" != /* ]]; then
+    RESULTS_ROOT="$(pwd -P)/$RESULTS_ROOT"
+fi
+readonly RESULTS_ROOT
+run_dir="$RESULTS_ROOT/$run_id"
+
+# Check every component, including a leaf hidden by a trailing slash.
+path="$RESULTS_ROOT"
+while [[ -n "$path" ]]; do
+    if [[ -L "$path" ]]; then
+        echo "Stellarium results path must be free of symlinks: $path." >&2
+        exit 2
+    fi
+    path="${path%/*}"
+done
 
 missing=()
 wrong_versions=()
+package_versions=()
 for package in "${REQUIRED_PACKAGES[@]}"; do
     if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q '^install ok installed$'; then
         missing+=("$package")
@@ -28,9 +58,13 @@ for package in "${REQUIRED_PACKAGES[@]}"; do
 done
 
 for package in stellarium stellarium-data; do
-    if installed="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null)" && [[ "$installed" != "$EXPECTED_VERSION" ]]; then
+    if ! installed="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null)"; then
+        installed=unavailable
+    fi
+    if [[ "$installed" != "$EXPECTED_VERSION" ]]; then
         wrong_versions+=("${package}=${installed} (expected ${EXPECTED_VERSION})")
     fi
+    package_versions+=("$installed")
 done
 
 if [[ ${#missing[@]} -gt 0 || ${#wrong_versions[@]} -gt 0 ]]; then
@@ -41,6 +75,8 @@ if [[ ${#missing[@]} -gt 0 || ${#wrong_versions[@]} -gt 0 ]]; then
     echo "Required apt packages: stellarium=${EXPECTED_VERSION} stellarium-data=${EXPECTED_VERSION} xvfb xauth libgl1-mesa-dri imagemagick jq" >&2
     exit 2
 fi
+stellarium_package_version="${package_versions[0]}"
+stellarium_data_package_version="${package_versions[1]}"
 
 for command in xvfb-run timeout jq convert; do
     if ! command -v "$command" >/dev/null 2>&1; then
@@ -76,28 +112,34 @@ if [[ "$actual_endpoint_source_sha256" != "$expected_endpoint_source_sha256" ]];
     exit 2
 fi
 
-run_id="${STELLARIUM_RUN_ID:-$(date -u +%Y%m%dT%H%M%S%NZ)-$$}"
-run_dir="$RESULTS_ROOT/$run_id"
-user_dir="$(mktemp -d -t hvo-stellarium-user.XXXXXX)"
-mkdir -p "$run_dir" "$HOME"
+if ! mkdir -p -- "$RESULTS_ROOT" "$HOME" || ! mkdir -- "$run_dir"; then
+    echo "Cannot create a fresh Stellarium run directory at $run_dir." >&2
+    exit 2
+fi
 
+user_dir=
 cleanup() {
-    rm -rf "$user_dir"
+    if [[ -n "$user_dir" ]]; then
+        rm -rf -- "$user_dir"
+    fi
 }
 trap cleanup EXIT
+# Bash can ignore a SIGINT sent only to it if the foreground command succeeds.
+trap 'exit 130' INT
+user_dir="$(mktemp -d -- "${TMPDIR:-/tmp}/hvo-stellarium-user.XXXXXX")"
 
-version_output="$(TZ=UTC LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe QT_SCALE_FACTOR=1 LC_ALL=C.UTF-8 \
-    xvfb-run -a -s "-screen 0 1024x1024x24 -nolisten tcp" "$STELLARIUM_BIN" --version 2>&1)"
-version="$(grep -oE 'Stellarium [0-9]+(\.[0-9]+)+' <<<"$version_output" | tail -n 1)"
-if [[ "$version" != "$EXPECTED_EXECUTABLE_VERSION" ]]; then
+if ! version_output="$(TZ=UTC LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe QT_SCALE_FACTOR=1 LC_ALL=C.UTF-8 \
+    xvfb-run -a -s "-screen 0 1024x1024x24 -nolisten tcp" "$STELLARIUM_BIN" --version 2>&1)" ||
+    ! version="$(grep -oE 'Stellarium [0-9][^[:space:]]*' <<<"$version_output" | tail -n 1)" ||
+    [[ "$version" != "$EXPECTED_EXECUTABLE_VERSION" ]]; then
     echo "Incorrect Stellarium executable version in '$version_output' (expected '$EXPECTED_EXECUTABLE_VERSION')." >&2
     exit 2
 fi
 dpkg-query -W -f='${Package}\t${Version}\n' | sort > "$run_dir/packages.txt"
 {
     echo "stellarium_version=$version"
-    echo "stellarium_package_version=$(dpkg-query -W -f='${Version}' stellarium)"
-    echo "stellarium_data_package_version=$(dpkg-query -W -f='${Version}' stellarium-data)"
+    echo "stellarium_package_version=$stellarium_package_version"
+    echo "stellarium_data_package_version=$stellarium_data_package_version"
     echo "utc=2025-01-15T08:00:00Z"
     echo "observer=Hualapai Valley Observatory; latitude=35.347; longitude=-113.878; elevation=0"
     echo "projection=ProjectionFisheye; fov=180; viewport=1024x1024; disk=true; mount=azimuthal; flips=false,false"
@@ -107,8 +149,8 @@ dpkg-query -W -f='${Package}\t${Version}\n' | sort > "$run_dir/packages.txt"
 } > "$run_dir/settings.txt"
 jq -n \
     --arg runtimeVersion "$version" \
-    --arg packageVersion "$(dpkg-query -W -f='${Version}' stellarium)" \
-    --arg dataPackageVersion "$(dpkg-query -W -f='${Version}' stellarium-data)" \
+    --arg packageVersion "$stellarium_package_version" \
+    --arg dataPackageVersion "$stellarium_data_package_version" \
     --arg manifest "$MANIFEST" \
     --arg startupScript "$SSC" \
     '{
@@ -165,7 +207,7 @@ jq -Rn -f "$PARSER" "$run_dir/stellarium-output.txt" > "$run_dir/actual.json"
 
 jq -n --slurpfile m "$MANIFEST" --slurpfile a "$run_dir/actual.json" -f "$VALIDATOR" > "$run_dir/report.json"
 
-if ! jq -e '.passed' "$run_dir/report.json" >/dev/null; then
+if ! jq -es 'length == 1 and .[0].passed == true' "$run_dir/report.json" >/dev/null; then
     echo "Stellarium coordinate validation failed. Inspect $run_dir/report.json and hualapai-fisheye.png." >&2
     exit 1
 fi

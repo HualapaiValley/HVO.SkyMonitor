@@ -3,19 +3,40 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $# -ne 0 ]]; then
+    printf 'Usage: %s\n' "$0" >&2
+    exit 2
+fi
+
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -P -- "$SCRIPT_DIR/.." && pwd)"
 readonly REPO_ROOT
-readonly IMAGE="${STELLARIUM_IMAGE:-hvo-stellarium-validation:24.4-noble}"
+readonly IMAGE="${STELLARIUM_IMAGE-hvo-stellarium-validation:24.4-noble}"
+readonly IMAGE_PATTERN='^([A-Za-z0-9]|\[[0-9A-Fa-f:]+\])[A-Za-z0-9._:/-]*$'
 readonly RESULTS="$REPO_ROOT/TestResults/stellarium"
+
+if [[ ! "$IMAGE" =~ $IMAGE_PATTERN ]]; then
+    echo "STELLARIUM_IMAGE must be a non-empty Docker image tag using safe characters." >&2
+    exit 2
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
     echo "Docker is required for pinned Stellarium validation." >&2
     exit 2
 fi
 
-mkdir -p "$RESULTS"
+check_results_path() {
+    if [[ -L "$REPO_ROOT/TestResults" || -L "$RESULTS" ]]; then
+        echo "Stellarium results path must be free of symlinks: $RESULTS." >&2
+        exit 2
+    fi
+}
+
+check_results_path
+if ! mkdir -p -- "$RESULTS"; then
+    exit 2
+fi
 
 docker build \
     --platform linux/amd64 \
@@ -23,6 +44,7 @@ docker build \
     --tag "$IMAGE" \
     "$REPO_ROOT"
 
+check_results_path
 docker run --rm \
     --platform linux/amd64 \
     --network none \

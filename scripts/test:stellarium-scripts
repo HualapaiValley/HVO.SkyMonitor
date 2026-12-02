@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Run the offline Stellarium shell contracts with Python's standard library.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export LC_ALL=C
+exec python3 -I -B -W error -m unittest discover \
+    -s "$SCRIPT_DIR/../tests/scripts" -p test_stellarium_scripts.py "$@"
