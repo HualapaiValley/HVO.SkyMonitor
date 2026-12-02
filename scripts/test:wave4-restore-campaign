@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+"""Loopback tests for the Wave 4 Restore API campaign and its CLI."""
+
+from copy import deepcopy
+from dataclasses import replace
+import datetime as dt
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS / "lib"))
+
+from wave4_restore_campaign import CampaignOptions, QualificationError, RestoreApi, run_campaign
+
+
+PATH = "/api/v1/operations/silo/restore/"
+SECRET = "synthetic-restore-owner-secret"
+HEADER_VALUE = "Bearer " + SECRET
+END = "2026-11-28T08:00:00Z"
+END_TIME = dt.datetime.fromisoformat(END.replace("Z", "+00:00"))
+START = "2026-11-28T07:00:00Z"
+EVIDENCE = "restore-campaign-evidence.json"
+REMOTE = b"r" * 100
+CACHED = b"p" * 60
+LOCAL = b"l" * 30
+TELEMETRY = {"configuredCacheBytes": 100, "peakPhysicalCacheBytes": 8192, "peakStagingBytes": 4096,
+             "concurrentAdmissionsCount": 2, "concurrentPublicationsCount": 3, "concurrentCatchUpCount": 1}
+
+
+def digest_bytes(body):
+    return hashlib.sha256(body).hexdigest()
+
+
+def digest_record(record):
+    return digest_bytes(json.dumps(record, sort_keys=True).encode())
+
+
+def receipt(number, role, content, tier, reused=False, *, sha256=None):
+    kind = "manifest" if role == "manifest" else "member"
+    item = {"kind": kind, "id": f"item-{number}", "revision": "r1", "sha256": sha256 or digest_bytes(content),
+            "role": role, "required": True}
+    version = {"storeId": f"silo-{tier}", "bucket": "fixture", "key": f"objects/{number}",
+               "versionId": f"version-{number}", "tier": tier, "source": "named"}
+    return {"inputs": [item], "bytes": len(content), "state": "verified", "version": version, "reused": reused}
+
+
+class RestoreFixture:
+    def __init__(self):
+        self.archive_payload = REMOTE
+        self.requests = []
+        self.contract_errors = []
+        self.restarted = False
+        self.restart_marker = None
+        self.drift_after_restart = False
+        self.duplicate_in_plan = False
+        self.batch_edit = None
+        self.plan_edit = None
+        self.batch_failures = 0
+        self.truncate_batch = False
+        self.batch_delayed = False
+        self.file_conflicts = 0
+        self.availability_epoch = 0
+        self.file_fault = None
+        self.redirect = None
+        self.plan_status = None
+        self.hold_open = False
+        self.pin_open = threading.Event()
+        self.pin_release = threading.Event()
+        self.expiry_exercised = False
+        self.alias = False
+        self.cache_all = False
+        self.local_only = False
+
+    @property
+    def archive_payload(self):
+        return self._archive_payload
+
+    @archive_payload.setter
+    def archive_payload(self, content):
+        self._archive_payload = content
+        self.archive_sha256 = digest_bytes(content)
+
+    def entries(self):
+        first = receipt(1, "raw", self.archive_payload, "local" if self.local_only else "archive", self.cache_all,
+                        sha256=self.archive_sha256)
+        if self.alias:
+            first["inputs"].append({**first["inputs"][0], "id": "alias-for-item-1", "role": "science"})
+        second = [receipt(2, "preview", CACHED, "archive", True), receipt(3, "manifest", LOCAL, "local")]
+        if self.duplicate_in_plan:
+            second[0] = first
+        return [(1, [first]), (2, second)]
+
+    def expected(self):
+        return [{"input": item, "bytes": row["bytes"], "version": row["version"]}
+                for _, rows in self.entries() for row in rows for item in row["inputs"]]
+
+    def writer_restarted(self):
+        return self.restarted or (self.restart_marker is not None and self.restart_marker.exists())
+
+    def preview(self, request):
+        assert set(request) == {"selection", "cursor", "pageSize"}
+        selection = request["selection"]
+        assert set(selection) in ({"fromUtc", "toUtc", "purpose"}, {"fromUtc", "toUtc", "purpose", "roles"})
+        assert selection["purpose"] in ("All", "Display", "Reprocess")
+        start = dt.datetime.fromisoformat(selection["fromUtc"].replace("Z", "+00:00"))
+        end = dt.datetime.fromisoformat(selection["toUtc"].replace("Z", "+00:00"))
+        assert end == END_TIME and (end - start).total_seconds() in (3600, 86400, 604800)
+        assert 1 <= request["pageSize"] <= 128
+        initial = {"bindingId": "isolated-writer", "selection": digest_record(selection), "generation": 7,
+                   "sequence": 101, "afterTicks": 0, "afterGroup": "", "afterRevision": "",
+                   "fromUtc": selection["fromUtc"].replace("Z", "+00:00"),
+                   "toUtc": selection["toUtc"].replace("Z", "+00:00")}
+        next_page = {**initial, "afterTicks": 639314461234567890, "afterGroup": "publication-1", "afterRevision": "r1"}
+        cursor = request["cursor"]
+        assert cursor in (None, initial, next_page)
+        first = cursor != next_page
+        number, rows = self.entries()[0 if first else 1]
+        publication = {"groupId": f"publication-{number}", "revisionId": "r1", "kind": "raw-capture", "state": "available"}
+        previews = [{**row, "state": "transfer-ready", "reused": False} for row in rows]
+        page = initial if first else next_page
+        selection_sha = digest_record([page, publication, [row["inputs"] for row in rows]])
+        if self.writer_restarted() and self.drift_after_restart and not first:
+            selection_sha = digest_record({"changed": selection_sha})
+        plan = {"page": page, "next": next_page if first else None, "publications": [publication], "objects": previews,
+                "onlineBytes": sum(row["bytes"] for row in rows), "selectionState": "available",
+                "selectionSha256": selection_sha, "availabilitySha256": digest_record([previews, self.availability_epoch])}
+        return plan, rows
+
+    def reply(self, handler, route, data):
+        if route == "plan":
+            if self.redirect is not None:
+                return handler.respond(307, b"", headers={"Location": self.redirect})
+            if self.plan_status is not None:
+                return handler.reply_json(self.plan_status, {"state": HEADER_VALUE, "debug": SECRET})
+            plan, _ = self.preview(data)
+            if self.plan_edit is not None:
+                self.plan_edit(plan)
+            return handler.reply_json(200, plan)
+        if route == "batch":
+            assert set(data) == {"request", "selectionSha256", "availabilitySha256"}
+            assert data["request"]["cursor"] is not None
+            plan, rows = self.preview(data["request"])
+            if plan["selectionSha256"] != data["selectionSha256"]:
+                return handler.reply_json(200, {"state": "selection-changed", "selectionState": "available",
+                                                "availabilityChanged": True, "next": None, "objects": plan["objects"]})
+            if self.batch_failures:
+                self.batch_failures -= 1
+                return handler.respond(503, SECRET.encode())
+            if self.truncate_batch:
+                self.truncate_batch = False
+                return handler.respond(200, b'{"state":', length=100)
+            returned = {"state": "complete", "selectionState": "available", "objects": deepcopy(rows), "next": plan["next"],
+                        "availabilityChanged": plan["availabilitySha256"] != data["availabilitySha256"]}
+            if self.batch_delayed:
+                self.batch_delayed = False
+                self.availability_epoch += 1
+                returned.update(state="incomplete", next=None, availabilityChanged=True)
+                returned["objects"][0].update(state="retrieval-required", reused=False)
+            if self.batch_edit is not None:
+                self.batch_edit(data, returned)
+            return handler.reply_json(200, returned)
+        assert route == "file" and set(data) == {"input", "bytes"}
+        found = next((row for _, rows in self.entries() for row in rows if data["input"] in row["inputs"]), None)
+        assert found is not None and data["bytes"] == found["bytes"]
+        if self.file_conflicts:
+            self.file_conflicts -= 1
+            self.availability_epoch += 1
+            return handler.reply_json(409, {"state": "retrieval-required", "debug": SECRET})
+        source = {"raw": self.archive_payload, "science": self.archive_payload, "preview": CACHED, "manifest": LOCAL}
+        content = source[data["input"]["role"]]
+        content_hash = data["input"]["sha256"]
+        if self.file_fault in (404, 410, 409):
+            state = {404: "missing", 410: "policy-expired", 409: "integrity-failed"}[self.file_fault]
+            return handler.reply_json(self.file_fault, {"state": state, "debug": HEADER_VALUE})
+        if self.file_fault == "hash":
+            content = b"z" * len(content)
+        if self.file_fault == "header":
+            content_hash = "0" * 64
+        headers = {"Content-Type": "application/octet-stream", "X-HVO-Content-Sha256": content_hash}
+        if self.file_fault == "chunked":
+            handler.send_response(200)
+            for name, value in headers.items():
+                handler.send_header(name, value)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(f"{len(content):x}\r\n".encode() + content + b"\r\n0\r\n\r\n")
+            return
+        if self.file_fault == "short":
+            return handler.respond(200, content[:-1], headers=headers)
+        if self.file_fault == "truncated":
+            return handler.respond(200, content[:-1], headers=headers, length=len(content))
+        if self.hold_open and data["input"]["role"] == "raw" and not self.expiry_exercised:
+            handler.start(200, len(content), headers)
+            handler.wfile.write(content[:1])
+            handler.wfile.flush()
+            self.pin_open.set()
+            try:
+                if self.pin_release.wait(2):
+                    handler.wfile.write(content[1:])
+            finally:
+                self.pin_open.clear()
+            return
+        handler.respond(200, content, headers=headers)
+
+
+class RestoreHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def start(self, status, length, headers):
+        self.send_response(status)
+        self.send_header("Content-Length", str(length))
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+
+    def respond(self, status, body, headers=None, length=None):
+        self.start(status, len(body) if length is None else length, headers or {})
+        self.wfile.write(body)
+
+    def reply_json(self, status, record):
+        self.respond(status, json.dumps(record).encode(), {"Content-Type": "application/json"})
+
+    def do_POST(self):
+        fixture = self.server.fixture
+        route = self.path.removeprefix(PATH)
+        try:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fixture.requests.append((route, request, fixture.writer_restarted()))
+            if self.headers.get("Authorization") != HEADER_VALUE or self.headers.get("X-Owner-Mode") != "read-write":
+                return self.reply_json(401, {"state": "unauthorized", "ignored": HEADER_VALUE})
+            assert self.headers.get("Content-Type") == "application/json"
+            assert self.path in (PATH + "plan", PATH + "batch", PATH + "file")
+            fixture.reply(self, route, request)
+        except (AssertionError, KeyError, ValueError) as error:
+            fixture.contract_errors.append(type(error).__name__)
+            self.reply_json(400, {"state": "invalid-request"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class CampaignTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="restore-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.header_file = self.root / "OWNER_HEADERS"
+        self.header_file.write_text(f"\nAuthorization: {HEADER_VALUE}\nX-Owner-Mode: read-write\n\n", encoding="utf-8")
+        self.header_file.chmod(0o600)
+        self.output = self.root / "evidence"
+        self.fixture = RestoreFixture()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), RestoreHandler)
+        self.server.fixture = self.fixture
+        self.server_thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.server_thread.start()
+        self.addCleanup(self.stop_server)
+        self.options = CampaignOptions(f"http://127.0.0.1:{self.server.server_port}", self.header_file, self.output, END,
+                                       window="hour", page_size=1, restart_after_batch=1, retry_delay_seconds=0,
+                                       same_route_tcp_mbps=1000, allow_loopback_http=True)
+
+    def stop_server(self):
+        self.fixture.pin_release.set()
+        self.server.shutdown()
+        self.server_thread.join(timeout=2)
+        self.server.server_close()
+        self.assertFalse(self.fixture.contract_errors)
+
+    def restart(self, audit):
+        self.assertFalse(self.fixture.restarted)
+        checkpoint = self.output / audit["checkpointFile"]
+        content = checkpoint.read_bytes()
+        self.assertEqual(stat.S_IMODE(checkpoint.stat().st_mode), 0o600)
+        self.assertEqual(digest_bytes(content), audit["checkpointSha256"])
+        state = json.loads(content)
+        self.assertEqual(state["next"]["afterGroup"], "publication-1")
+        self.assertEqual(state["completedItems"][0]["version"]["versionId"], "version-1")
+        self.assertIn("selectionSha256", state)
+        self.assertIn("availabilitySha256", state)
+        self.assertRegex(state["nextSelectionSha256"], "^[a-f0-9]{64}$")
+        self.fixture.restarted = True
+
+    def qualify(self, *, options=None, sample=None, expected=None, lease_hook=None, restart_hook=None):
+        times = iter((0, 1e-6) * 3)
+        return run_campaign(options or self.options, restart_hook=restart_hook or self.restart,
+                            lease_expiry_hook=lease_hook, telemetry_probe=sample or (lambda _: TELEMETRY),
+                            expected_items=expected, clock=lambda: next(times))
+
+    def record(self):
+        return json.loads((self.output / EVIDENCE).read_bytes())
+
+    def assert_failure(self, reason, **kwargs):
+        with self.assertRaisesRegex(QualificationError, reason) as rejected:
+            self.qualify(**kwargs)
+        self.assertNotIn(SECRET, str(rejected.exception))
+        report = self.record()
+        self.assertEqual(report["verdict"], "failed")
+        self.assertNotIn(SECRET, (self.output / EVIDENCE).read_text())
+        return report
+
+    def test_all_windows_and_exact_receipts_across_restart(self):
+        windows = ("hour", "day", "week")
+        contexts = []
+
+        def sample(context):
+            contexts.append(context)
+            return TELEMETRY
+
+        report = self.qualify(options=replace(self.options, window=None), sample=sample,
+                              expected={window: self.fixture.expected() for window in windows})
+        self.assertEqual(report, self.record())
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["requestedWindows"], list(windows))
+        self.assertEqual([context["window"] for context in contexts], list(windows))
+        for context in contexts:
+            self.assertRegex(context["startedAt"], r"T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+            self.assertLessEqual(context["startedAt"], context["endedAt"])
+        self.assertTrue(report["selectionExceedsCache"])
+        self.assertTrue(report["stablePaginationAndRestartVerified"])
+        self.assertTrue(report["exactVersionsAndChecksumsVerified"])
+        self.assertTrue(report["concurrentRestoreAndCatchUpVerified"])
+        self.assertEqual(report["verifiedRemoteBytes"], 3 * len(REMOTE))
+        self.assertEqual(report["verifiedLocalBytes"], 3 * len(LOCAL))
+        self.assertEqual(report["cacheReuseBytes"], 3 * len(CACHED))
+        self.assertEqual(report["totalRestoredBytes"], 3 * (len(REMOTE) + len(CACHED) + len(LOCAL)))
+        self.assertEqual(report["selectionBytes"], len(REMOTE) + len(CACHED) + len(LOCAL))
+        self.assertEqual(report["peakPhysicalCacheBytes"], 8192)
+        self.assertEqual(report["peakStagingBytes"], 4096)
+        self.assertEqual(report["budgets"], {"restoreHourMbps": 800, "restoreDayMbps": 800, "restoreWeekMbps": 800,
+                                             "restoreToTcpFraction": 0.8})
+        for name in windows:
+            observed = report["windows"][name]
+            self.assertEqual(observed["expectedItems"], 3)
+            self.assertEqual(observed["verifiedItems"], 3)
+            self.assertEqual(observed["expectedItemsSource"], "provided")
+            self.assertNotEqual(observed["batches"][0]["selectionSha256"], observed["batches"][1]["selectionSha256"])
+        self.assertEqual(report["windows"]["day"]["selection"]["fromUtc"], "2026-11-27T08:00:00Z")
+        self.assertEqual(report["windows"]["week"]["selection"]["fromUtc"], "2026-11-21T08:00:00Z")
+        batches = [(request, restarted) for route, request, restarted in self.fixture.requests if route == "batch"]
+        self.assertFalse(batches[0][1])
+        self.assertTrue(batches[1][1])
+        self.assertEqual(batches[1][0]["request"]["cursor"]["afterGroup"], "publication-1")
+        first, second = report["windows"]["hour"]["batches"]
+        self.assertEqual(json.loads((self.output / second["checkpointFile"]).read_bytes())["previousCheckpointSha256"],
+                         first["checkpointSha256"])
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o700)
+        self.assertEqual(len(list(self.output.iterdir())), 7)
+        for path in self.output.iterdir():
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertNotIn(SECRET.encode(), path.read_bytes())
+            self.assertNotIn(REMOTE, path.read_bytes())
+        recorded = (self.output / EVIDENCE).read_bytes()
+        self.assertEqual(recorded, (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        self.assertEqual(len([request for route, request, _ in self.fixture.requests if route == "file"]), 9)
+
+    def test_alias_inputs_are_each_verified_without_double_counting_bytes(self):
+        self.fixture.alias = True
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["verifiedRemoteBytes"], len(REMOTE))
+        calls = [request["input"]["id"] for route, request, _ in self.fixture.requests if route == "file"]
+        self.assertEqual(calls, ["item-1", "alias-for-item-1", "item-2", "item-3"])
+
+    def test_frozen_page_digest_drift_after_writer_restart_is_fatal(self):
+        self.fixture.drift_after_restart = True
+        report = self.assert_failure("selectionSha256 changed")
+        self.assertFalse(report["stablePaginationAndRestartVerified"])
+        self.assertFalse(report["restartCheckpointAudit"]["verified"])
+        self.assertEqual(len(list(self.output.glob("restore-checkpoint-*.json"))), 1)
+
+    def test_batch_selection_changed_receipt_is_fatal(self):
+        self.fixture.batch_edit = lambda _, result: result.update(state="selection-changed", next=None)
+        self.assert_failure("selectionSha256 changed")
+        self.assertFalse(list(self.output.glob("restore-checkpoint-*.json")))
+
+    def test_checkpoint_tampering_during_restart_is_fatal(self):
+        def rewrite(audit):
+            self.restart(audit)
+            (self.output / audit["checkpointFile"]).write_text("{}")
+
+        self.assert_failure("checkpoint changed", restart_hook=rewrite)
+        self.assertEqual(len([route for route, _, _ in self.fixture.requests if route == "batch"]), 1)
+
+    def test_duplicate_identity_across_planned_pages_is_fatal(self):
+        self.fixture.duplicate_in_plan = True
+        self.assert_failure("pagination repeated an input identity")
+        self.assertFalse(any(route == "batch" for route, _, _ in self.fixture.requests))
+
+    def test_duplicate_physical_version_across_pages_is_fatal(self):
+        def duplicate_version(plan):
+            if plan["page"]["afterGroup"]:
+                plan["objects"][0]["version"] = self.fixture.entries()[0][1][0]["version"]
+
+        self.fixture.plan_edit = duplicate_version
+        self.assert_failure("pagination repeated an exact object version")
+
+    def test_duplicate_identity_from_batch_is_fatal(self):
+        def duplicate(_, result):
+            result["objects"][0]["inputs"].append(deepcopy(result["objects"][0]["inputs"][0]))
+
+        self.fixture.batch_edit = duplicate
+        self.assert_failure("repeated an input identity")
+
+    def test_planned_item_missing_from_batch_is_fatal(self):
+        self.fixture.batch_edit = lambda _, result: result["objects"].pop()
+        self.assert_failure("omitted or added a planned input identity")
+
+    def test_missing_external_expected_item_is_fatal(self):
+        expected = self.fixture.expected()
+        expected.append({**expected[0], "input": {**expected[0]["input"], "id": "unlisted-member"}})
+        self.assert_failure("missing or differs from expected exact items", expected={"hour": expected})
+
+    def test_changed_version_in_batch_is_fatal(self):
+        self.fixture.batch_edit = lambda _, result: result["objects"][0]["version"].update(versionId="other-version")
+        self.assert_failure("changed a planned input, length, or exact version")
+
+    def test_nonadvancing_plan_cursor_is_fatal(self):
+        self.fixture.plan_edit = lambda plan: plan.update(next=plan["page"])
+        self.assert_failure("cursor changed the cutoff or failed to advance")
+
+    def test_batch_next_cursor_must_match_frozen_plan(self):
+        self.fixture.batch_edit = lambda _, result: result.update(next=None)
+        self.assert_failure("planned next cursor")
+
+    def test_bad_stream_checksum_is_fatal(self):
+        self.fixture.file_fault = "hash"
+        self.assert_failure("computed SHA-256 mismatch")
+
+    def test_bad_checksum_header_is_fatal(self):
+        self.fixture.file_fault = "header"
+        self.assert_failure("X-HVO-Content-Sha256 mismatch")
+
+    def test_wrong_announced_byte_length_is_fatal(self):
+        self.fixture.file_fault = "short"
+        self.assert_failure("byte length mismatch")
+
+    def test_wrong_streamed_byte_length_is_fatal(self):
+        self.fixture.file_fault = "truncated"
+        self.assert_failure("byte length mismatch")
+
+    def test_file_byte_length_and_digest_verify_with_chunked_framing(self):
+        self.fixture.file_fault = "chunked"
+        self.assertEqual(self.qualify()["verdict"], "passed")
+
+    def test_interrupted_batch_503_retries_same_request(self):
+        self.fixture.batch_failures = 1
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["interruptedBatchRetries"], 1)
+        self.assertEqual(report["windows"]["hour"]["retryAudit"],
+                         [{"route": "batch", "batch": 1, "retry": 1, "reason": "HTTP 503"}])
+        calls = [payload for route, payload, _ in self.fixture.requests if route == "batch"]
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(report["windows"]["hour"]["verifiedItems"], 3)
+        self.assertEqual(len(list(self.output.glob("restore-checkpoint-*.json"))), 2)
+
+    def test_interrupted_batch_body_retries_same_request(self):
+        self.fixture.truncate_batch = True
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["interruptedBatchRetries"], 1)
+        self.assertEqual(report["windows"]["hour"]["retryAudit"][0]["reason"], "interrupted response")
+
+    def test_batch_retries_are_bounded(self):
+        self.fixture.batch_failures = 8
+        report = self.assert_failure("batch retry limit reached", options=replace(self.options, max_batch_retries=1))
+        self.assertEqual(report["interruptedBatchRetries"], 1)
+        self.assertEqual(len([route for route, _, _ in self.fixture.requests if route == "batch"]), 2)
+        self.assertFalse(list(self.output.glob("restore-checkpoint-*.json")))
+
+    def test_incomplete_batch_retrieval_required_replans_same_cursor(self):
+        self.fixture.batch_delayed = True
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["windows"]["hour"]["retryAudit"][0]["reason"], "retrieval-required")
+        page = report["windows"]["hour"]["batches"][0]
+        self.assertNotEqual(page["plannedAvailabilitySha256"], page["availabilitySha256"])
+
+    def test_availability_changes_are_audited_without_allowing_version_drift(self):
+        def change(_, result):
+            self.fixture.availability_epoch += 1
+            result["availabilityChanged"] = True
+
+        self.fixture.batch_edit = change
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        page = report["windows"]["hour"]["batches"][0]
+        self.assertTrue(page["availabilityChanged"])
+        self.assertNotEqual(page["availabilitySha256"], page["confirmedAvailabilitySha256"])
+
+    def test_retrieval_conflict_recovers_before_pinned_lease_expiry(self):
+        self.fixture.file_conflicts = 1
+        self.fixture.hold_open = True
+
+        def witness(context):
+            self.assertEqual(context["inputSha256"], digest_bytes(REMOTE))
+            self.assertTrue(self.fixture.pin_open.wait(1))
+            witnessed = self.fixture.pin_open.is_set()
+            self.fixture.expiry_exercised = True
+            self.fixture.pin_release.set()
+            return {"expiryObserved": True, "pinActiveAtExpiry": witnessed}
+
+        report = self.qualify(lease_hook=witness)
+        self.assertEqual(report["verdict"], "passed")
+        self.assertTrue(report["leasePinAcrossExpiryVerified"])
+        self.assertEqual(report["windows"]["hour"]["retryAudit"],
+                         [{"route": "file", "batch": 1, "retry": 1, "reason": "retrieval-required"}])
+        requests = [request for route, request, _ in self.fixture.requests if route == "batch"]
+        self.assertEqual(requests[0]["request"], requests[1]["request"])
+        self.assertEqual(requests[0]["selectionSha256"], requests[1]["selectionSha256"])
+        self.assertNotEqual(requests[0]["availabilitySha256"], requests[1]["availabilitySha256"])
+
+    def test_unwitnessed_lease_expiry_is_fatal(self):
+        report = self.assert_failure("active pin were not witnessed",
+                                     lease_hook=lambda _: {"expiryObserved": True, "pinActiveAtExpiry": False})
+        self.assertFalse(report["leasePinAcrossExpiryVerified"])
+
+    def test_missing_expected_file_is_fatal(self):
+        self.fixture.file_fault = 404
+        self.assert_failure("HTTP 404")
+
+    def test_expired_expected_file_is_fatal(self):
+        self.fixture.file_fault = 410
+        self.assert_failure("HTTP 410")
+
+    def test_expected_file_integrity_refusal_is_fatal(self):
+        self.fixture.file_fault = 409
+        self.assert_failure("integrity-failed")
+
+    def test_cache_hits_contribute_zero_remote_throughput(self):
+        self.fixture.cache_all = True
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual(report["cacheReuseBytes"], len(REMOTE) + len(CACHED))
+        self.assertEqual(report["budgets"]["restoreHourMbps"], 0)
+        self.assertTrue(report["exactVersionsAndChecksumsVerified"])
+
+    def test_fresh_local_bytes_contribute_zero_remote_throughput(self):
+        self.fixture.local_only = True
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual(report["verifiedLocalBytes"], len(REMOTE) + len(LOCAL))
+        self.assertEqual(report["verifiedRemoteBytes"], 0)
+
+    def test_selection_equal_to_configured_cache_cannot_pass(self):
+        size = len(REMOTE) + len(CACHED) + len(LOCAL)
+        report = self.qualify(sample=lambda _: {**TELEMETRY, "configuredCacheBytes": size})
+        self.assertFalse(report["selectionExceedsCache"])
+        self.assertEqual(report["verdict"], "failed")
+
+    def test_uninstalled_zero_cache_limit_is_refused(self):
+        report = self.assert_failure("configured restore cache bytes must be positive",
+                                     sample=lambda _: {**TELEMETRY, "configuredCacheBytes": 0})
+        self.assertFalse(report["selectionExceedsCache"])
+
+    def test_zero_admissions_yields_insufficient_overlap(self):
+        report = self.qualify(sample=lambda _: {**TELEMETRY, "concurrentAdmissionsCount": 0})
+        self.assertEqual(report["verdict"], "insufficient-overlap")
+        self.assertFalse(report["concurrentRestoreAndCatchUpVerified"])
+
+    def test_zero_publications_yields_insufficient_overlap(self):
+        report = self.qualify(sample=lambda _: {**TELEMETRY, "concurrentPublicationsCount": 0})
+        self.assertEqual(report["verdict"], "insufficient-overlap")
+
+    def test_zero_catch_up_yields_insufficient_overlap(self):
+        report = self.qualify(sample=lambda _: {**TELEMETRY, "concurrentCatchUpCount": 0})
+        self.assertEqual(report["verdict"], "insufficient-overlap")
+
+    def test_same_route_tcp_fraction_floor_is_enforced(self):
+        report = self.qualify(options=replace(self.options, same_route_tcp_mbps=1200))
+        self.assertEqual(report["verdict"], "failed")
+        self.assertLess(report["budgets"]["restoreToTcpFraction"], 0.7)
+        self.assertEqual(report["budgets"]["restoreHourMbps"], 800)
+
+    def test_missing_baseline_and_peak_measurement_cannot_pass(self):
+        sample = {key: value for key, value in TELEMETRY.items() if key != "peakStagingBytes"}
+        report = self.qualify(options=replace(self.options, same_route_tcp_mbps=None), sample=lambda _: sample)
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual(len(report["reasons"]), 2)
+        self.assertIsNone(report["peakStagingBytes"])
+        self.assertIsNone(report["budgets"]["restoreToTcpFraction"])
+
+    def test_writer_restart_is_required_for_passing_pagination_evidence(self):
+        options = replace(self.options, restart_after_batch=None)
+        report = run_campaign(options, telemetry_probe=lambda _: TELEMETRY, clock=iter((0, 1e-6)).__next__)
+        self.assertEqual(report["verdict"], "failed")
+        self.assertFalse(report["stablePaginationAndRestartVerified"])
+
+    def test_group_and_world_accessible_owner_headers_refused(self):
+        for mode in (0o640, 0o604):
+            with self.subTest(mode=oct(mode)):
+                self.header_file.chmod(mode)
+                with self.assertRaisesRegex(QualificationError, "owner-only regular 0600"):
+                    self.qualify()
+        self.assertEqual(self.fixture.requests, [])
+
+    def test_header_symlink_and_fifo_are_refused(self):
+        symlink = self.root / "linked-headers"
+        symlink.symlink_to(self.header_file)
+        fifo = self.root / "header-pipe"
+        os.mkfifo(fifo, 0o600)
+        for path in (symlink, fifo):
+            with self.subTest(path=path.name):
+                with self.assertRaisesRegex(QualificationError, "private regular file|owner-only regular"):
+                    self.qualify(options=replace(self.options, owner_headers=path))
+        self.assertEqual(self.fixture.requests, [])
+
+    def test_control_and_reserved_request_headers_are_refused(self):
+        for data in (b"X-Key: secret\r\nX-Extra: injected\n", b"X-Key: secret\x00\n",
+                     b"Host: different.example\n", b"X-Key: once\nx-key: twice\n"):
+            with self.subTest(data=data):
+                self.header_file.write_bytes(data)
+                with self.assertRaisesRegex(QualificationError, "control|reserved|duplicate"):
+                    self.qualify()
+        self.assertEqual(self.fixture.requests, [])
+
+    def test_output_symlink_and_insecure_directory_are_refused(self):
+        actual = self.root / "private"
+        actual.mkdir(mode=0o700)
+        self.output.symlink_to(actual, target_is_directory=True)
+        with self.assertRaisesRegex(QualificationError, "private directory"):
+            self.qualify()
+        self.output.unlink()
+        self.output.mkdir(mode=0o755)
+        with self.assertRaisesRegex(QualificationError, "owner-only 0700"):
+            self.qualify()
+        self.assertEqual(list(actual.iterdir()), [])
+        self.assertEqual(self.fixture.requests, [])
+
+    def test_output_symlink_planted_after_open_is_refused(self):
+        target = self.root / "must-not-change"
+        target.write_bytes(b"original")
+
+        def inject(_):
+            (self.output / "restore-checkpoint-hour-000002.json").symlink_to(target)
+            self.fixture.restarted = True
+
+        self.assert_failure("publish a private restore record", restart_hook=inject)
+        self.assertEqual(target.read_bytes(), b"original")
+
+    def test_bad_base_urls_are_refused_before_any_http(self):
+        for url, allow in (("http://example.invalid", True), (self.options.base_url, False),
+                           ("https://user:secret@example.invalid", False), ("https://example.invalid?", False),
+                           ("https://example.invalid#", False), ("http://127.0.0.1.evil.invalid", True),
+                           ("http://[::1]extra:123", True), ("http://127.0.0.1:0", True)):
+            with self.subTest(url=url, allow=allow):
+                options = replace(self.options, base_url=url, allow_loopback_http=allow)
+                with self.assertRaisesRegex(QualificationError, "base URL|requires HTTPS") as refused:
+                    self.qualify(options=options)
+                self.assertNotIn("secret", str(refused.exception))
+        self.assertEqual(self.fixture.requests, [])
+
+    def test_localhost_uses_a_literal_loopback_connection(self):
+        url = self.options.base_url.replace("127.0.0.1", "localhost")
+        report = self.qualify(options=replace(self.options, base_url=url, purpose="Reprocess", roles=("raw", "science")))
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(self.fixture.requests[0][1]["selection"]["roles"], ["raw", "science"])
+        self.assertEqual(RestoreApi("http://[::1]:123", {}, True, 1).host, "::1")
+
+    def test_redirect_is_not_followed(self):
+        self.fixture.redirect = self.options.base_url + PATH + "file"
+        self.assert_failure("refused an HTTP redirect")
+        self.assertEqual(len(self.fixture.requests), 1)
+
+    def test_tls_verification_does_not_enable_ambient_session_key_logging(self):
+        ambient_log = self.root / "keylog"
+        with patch.dict(os.environ, SSLKEYLOGFILE=str(ambient_log)):
+            api = RestoreApi("https://example.invalid", {}, False, 1)
+        self.assertTrue(api.tls.check_hostname)
+        self.assertIsNone(getattr(api.tls, "keylog_filename", None))
+        self.assertFalse(ambient_log.exists())
+
+    def test_reflected_http_error_body_does_not_leak(self):
+        self.fixture.plan_status = 401
+        self.assert_failure("HTTP 401")
+
+    def test_reflected_credential_in_cursor_is_refused(self):
+        # Keep the next cursor otherwise valid so the credential check owns the refusal.
+        def reflect(plan):
+            plan["page"]["bindingId"] = SECRET
+            plan["next"]["bindingId"] = SECRET
+
+        self.fixture.plan_edit = reflect
+        self.assert_failure("reflected authentication material")
+        self.assertFalse(list(self.output.glob("restore-checkpoint-*.json")))
+
+    def test_credentials_from_hook_exception_are_not_disclosed(self):
+        def crash(_):
+            raise RuntimeError(HEADER_VALUE)
+
+        self.assert_failure("telemetry hook failed", sample=crash)
+
+    def test_cancellation_records_failure_and_keeps_completed_page(self):
+        def interrupt(audit):
+            self.restart(audit)
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.qualify(restart_hook=interrupt)
+        self.assertEqual(self.record()["reasons"], ["restore campaign interrupted"])
+        self.assertEqual(len(list(self.output.glob("restore-checkpoint-*.json"))), 1)
+
+    def test_cli_exit_status_permissions_and_private_output(self):
+        self.fixture.archive_payload = b"R" * (48 * 1024 * 1024)
+        size = len(self.fixture.archive_payload)
+        self.fixture.restart_marker = self.root / "writer-restarted"
+        restart = shlex.join([sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); print(sys.argv[2])",
+                             str(self.fixture.restart_marker), SECRET])
+        metrics = {**TELEMETRY, "configuredCacheBytes": size}
+        probe = shlex.join([sys.executable, "-c", f"print({json.dumps(metrics)!r})"])
+        args = [str(SCRIPTS / "run:wave4-restore-campaign"), "--base-url", self.options.base_url,
+                "--allow-loopback-http", "--output", str(self.output), "--to-utc", END, "--from-utc", START,
+                "--window", "hour", "--page-size", "1", "--restart-after-batch", "1", "--restart-command", restart,
+                "--telemetry-command", probe, "--same-route-tcp-mbps", "500", "--retry-delay-seconds", "0"]
+        with patch.dict(os.environ, OWNER_HEADERS=str(self.header_file)):
+            result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "passed")
+            self.assertNotIn(SECRET, result.stdout + result.stderr)
+            self.assertEqual(stat.S_IMODE((self.output / EVIDENCE).stat().st_mode), 0o600)
+            self.assertEqual(self.record()["verifiedRemoteBytes"], size)
+            self.assertTrue(self.fixture.restart_marker.is_file())
+            self.fixture.file_fault = 404
+            self.output = self.root / "refused"
+            args[args.index("--output") + 1] = str(self.output)
+            failed = subprocess.run(args, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("HTTP 404", failed.stderr)
+            self.assertNotIn(SECRET, failed.stdout + failed.stderr)
+            self.assertEqual(stat.S_IMODE((self.output / EVIDENCE).stat().st_mode), 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
