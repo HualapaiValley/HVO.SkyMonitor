@@ -105,7 +105,11 @@
       "anyOf": [{ "required": ["results"] }, { "required": ["note"] }]
     },
     "text": { "type": "string", "pattern": "\\S", "not": { "pattern": "[\\u0000-\\u001f\\u007f]" } },
-    "utc": { "type": "string", "format": "date-time", "pattern": "[Zz](?![\\s\\S])" },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,9})?[Zz](?![\\s\\S])"
+    },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])" },
     "artifactPath": {
       "type": "string",
@@ -275,11 +279,12 @@
         "disposableNonProduction": { "const": true },
         "filesystem": { "const": "ext4" },
         "nvme": { "const": true },
-        "osync": { "const": "on" },
+        "osync": { "const": "on", "description": "Observed MINIO_FS_OSYNC setting in the original and recovered Silo runtime." },
         "evidence": { "$ref": "#/$defs/evidencePaths" },
         "recoveryLimitSeconds": { "$ref": "#/$defs/positive" },
         "faultWindows": {
           "type": "object",
+          "description": "Four sequential cuts on the same device, ordered by cutUtc. The bundle validator allows bootIdBefore to be new or equal the immediately preceding bootIdAfter. Each bootIdAfter must differ from bootIdBefore and all prior boot IDs.",
           "required": ["admission", "staging", "object-write", "group-commit"],
           "propertyNames": { "enum": ["admission", "staging", "object-write", "group-commit"] },
           "additionalProperties": { "$ref": "#/$defs/faultWindowPass" }
@@ -298,7 +303,10 @@
       "properties": {
         "verdict": { "const": "pass" },
         "cutUtc": { "$ref": "#/$defs/utc" },
-        "checkpointUtc": { "$ref": "#/$defs/utc" },
+        "checkpointUtc": {
+          "$ref": "#/$defs/utc",
+          "description": "The latest checkpoint shows the requested window and is at or before cutUtc, at most two seconds earlier."
+        },
         "physicalCutWitnessed": { "const": true },
         "bootIdBefore": { "$ref": "#/$defs/bootId" },
         "bootIdAfter": { "$ref": "#/$defs/bootId" },
