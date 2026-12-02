@@ -29,10 +29,24 @@ public sealed partial class TransientDetail : SiteTimeComponent, IAsyncDisposabl
         Justification = "The query value is validated as an application-local return URL before use.")]
     public string? ReturnUrl { get; set; }
 
+    private CausalSatellitePreview? CausalPreview
+    {
+        get
+        {
+            if (_evidence?.Reference is not { Source: { } source, Capture: { } capture, Image: { PreviewUrl: { } url } image } ||
+                source.EvidenceId != _detail?.CandidateEvidence.CenterEvidenceId || source.CaptureId != capture.Capture.CaptureId ||
+                image.ArtifactId != source.ArtifactId || image.DisplayBasis != CameraAgentPresentationDisplayBasis.OwnArtifact ||
+                image.DisplayArtifactId is { } display && display != source.ArtifactId) return null;
+            var artifact = capture.Capture.Artifacts.SingleOrDefault(a => a.ArtifactId == source.ArtifactId && a.Role == HVO.SkyMonitor.AgentCore.FrameArtifactRole.Raw);
+            return artifact is null ? null : new(source.CaptureId, artifact.ArtifactId, artifact.ChecksumSha256, url);
+        }
+    }
+
     private string BackUrl
     {
         get
         {
+            if (ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is { } day) return day;
             var value = ReturnUrlHelper.NormalizeReturnUrl(ReturnUrl);
             return string.Equals(value, "/transients", StringComparison.Ordinal) ||
                 value.StartsWith("/transients?", StringComparison.Ordinal)
@@ -97,13 +111,16 @@ public sealed partial class TransientDetail : SiteTimeComponent, IAsyncDisposabl
     private static string FormatList(IReadOnlyList<string>? values) => values is null || values.Count == 0 ? "None recorded" : string.Join(", ", values);
     private static string FormatBoolean(bool? value) => value is null ? "Not recorded" : value.Value ? "Yes" : "No";
     private static string Number(double? value, string unit) => value is null || !double.IsFinite(value.Value) ? "Not recorded" : value.Value.ToString("0.##", CultureInfo.InvariantCulture) + " " + unit;
-    private string ObservingDayUrl => _evidence is not null && _calendar.TryResolve(_evidence.RecordedUtc, out var day)
+    private string ObservingDayUrl => ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) ?? DerivedDayUrl;
+    private string DerivedDayUrl => _evidence is not null && _calendar.TryResolve(_evidence.RecordedUtc, out var day)
         ? "/archive/day/" + day.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) +
           "?calendar=" + Uri.EscapeDataString(day.CalendarVersion) : "/archive/calendar";
     private string NearbyUrl
     {
         get
         {
+            if (ArchiveCalendarPage.ResolveDayReturn(ReturnUrl, _calendar) is { } selected)
+                return ArchiveCalendarPage.WithDayReturn(ArchiveCalendarPage.CapturesUrl(selected), selected);
             if (_evidence is null || !_calendar.TryResolve(_evidence.RecordedUtc, out var day))
             {
                 return "/gallery";

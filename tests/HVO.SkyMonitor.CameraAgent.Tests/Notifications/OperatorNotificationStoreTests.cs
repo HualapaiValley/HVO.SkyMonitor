@@ -45,10 +45,12 @@ public sealed class OperatorNotificationStoreTests
     {
         using var dir = TempStateDir.Create();
         var dpProvider = DataProtectionProvider.Create(new DirectoryInfo(Path.Combine(dir.Path, "dp-keys")));
-        const string smtpUser = "protected-user-1122";
-        const string smtpPass = "protected-pass-3344";
-        const string webhookUrl = "https://hooks.example.test/secret-path-5566?sig=7788";
-        const string webhookToken = "protected-token-9900";
+        const string smtpUser = "protected-smtp-user-1122";
+        const string smtpPass = "protected-smtp-pass-3344";
+        const string webhookPath = "protected-webhook-path-5566";
+        const string webhookSignature = "protected-webhook-signature-7788";
+        const string webhookUrl = $"https://hooks.example.test/{webhookPath}?sig={webhookSignature}";
+        const string webhookToken = "protected-webhook-token-9900";
         const string ntfyTopic = "protected-ntfy-topic-4455";
 
         using (var store = CreateStore(dir.Path, isDevelopment: false, dpProvider: dpProvider))
@@ -95,7 +97,8 @@ public sealed class OperatorNotificationStoreTests
             // Verify ONE atomic envelope file exists, contains zero plaintext secrets, and has 0600 permissions.
             Assert.IsTrue(File.Exists(store.ConfigFilePath));
             var diskContent = await File.ReadAllTextAsync(store.ConfigFilePath).ConfigureAwait(false);
-            foreach (var canary in new[] { smtpUser, smtpPass, "secret-path-5566", "7788", webhookToken, ntfyTopic })
+            // The envelope includes randomized base64url ciphertext. Use full-length markers even for URL components.
+            foreach (var canary in new[] { smtpUser, smtpPass, webhookPath, webhookSignature, webhookToken, ntfyTopic })
             {
                 Assert.DoesNotContain(canary, diskContent, StringComparison.Ordinal);
             }

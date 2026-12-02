@@ -80,7 +80,8 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         }
         if (result.IsSuccess && result.Value is { } detail)
         {
-            _model = ProcessingGraphDraftModel.FromPipeline(detail.Pipeline, detail.State.RevisionId, detail.State.Name, NextRevisionLabel(detail.State.Revision));
+            _model = ProcessingGraphDraftModel.FromPipeline(detail.Pipeline, detail.State.RevisionId, detail.State.Name,
+                NextRevisionLabel(detail.State.Revision), detail.NodeVersions);
         }
         else
         {
@@ -118,7 +119,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         var generation = _draftGeneration;
         try
         {
-            var converted = sceneStyle ? SceneStyleDraftUpgrade.Upgrade(pipeline) : FrameFactsDraftConversion.Convert(pipeline);
+            var converted = sceneStyle ? _model.UpgradeSceneStyle(pipeline) : FrameFactsDraftConversion.Convert(pipeline);
             var preview = await GraphService.PreviewAsync(converted, _model.SourceRevisionId, CancellationToken.None).ConfigureAwait(true);
             if (preview.Kind == OperatorUiResultKind.Unauthorized)
             {
@@ -188,7 +189,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         => _model.Nodes.Any(static node => node.OptionsForm?.Descriptor.StepAlias == FrameFactsPresentation.StepAlias);
 
     private bool HasLegacyFrameFactsConversionNode
-        => _model.Nodes.Any(static node => FrameFactsDraftConversion.IsLegacy(node.Type));
+        => _model.CanConvertAll(FrameFactsDraftConversion.IsLegacy);
 
     private bool HasFrameFactsAnchor => HasRichFrameFactsNode || HasLegacyFrameFactsConversionNode;
 

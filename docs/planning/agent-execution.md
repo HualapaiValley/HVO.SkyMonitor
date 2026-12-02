@@ -73,13 +73,15 @@ unrelated features remained independent. See the
 [#1606 owner clarification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606#issuecomment-6370275612).
 
 The #1615 reassessment favored simplifying the pending-upgrade protocol on
-existing primitives first. It retained a controlled snapshot alternative if a
-bounded implementation reduced recovery-specific paths and tests after including
-provisioning and fallback, or if representative copying dominated a stated
-pause budget. Affected stories cited #1615 alongside #1606 and #1607. The
-reassessment cleared the ordering gate. Implementation acceptance and adoption
-of any proposed test-policy changes remained separate. See the
-[#1615 recurring-cost reassessment](../validation/upgrade-recovery-cost-1615.md).
+existing primitives first and retained a controlled snapshot alternative. The
+study would reverse that recommendation if a bounded implementation on one
+controlled Linux instance demonstrated fewer recovery-specific paths and tests
+after including provisioning and fallback, or if copying representative
+databases and mutable files dominated a stated pause budget. The decision
+cleared the reassessment gate. Affected stories were to cite #1615 alongside
+#1606 and #1607. Implementation acceptance and adoption of proposed test-policy
+changes remained separate. See the
+[#1615 recurring-cost reassessment](../validation/upgrade-recovery-cost-1615.md#recommendation-and-accepted-tradeoffs).
 
 The earlier #1606 design allowed explicit forward-only DB, file and schema
 conversions with declared inputs, validation, interruption and resume, operator

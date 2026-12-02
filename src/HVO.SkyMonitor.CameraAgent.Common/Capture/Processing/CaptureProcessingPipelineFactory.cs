@@ -63,7 +63,12 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         .ToArray();
 
     public CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config)
-        => PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (_registrationsByCanonicalAlias.ContainsKey(ExposureMeasurementProducts.StepAlias))
+            ExposureMeasurementGraphPlan.EnsureMatchesProfile(config.Pipeline, config.CenteredExposure);
+        return PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
+    }
 
     public CaptureProcessingPlanPreview PreviewRetainedPlan(CameraModuleConfig config)
         => PreviewPlan(config, CaptureProcessingGraphCompilation.RetainedCapture);
@@ -125,7 +130,10 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                     Nodes = graph.Nodes.Select(static node => node.PlanSha256).ToArray()
                 })),
                 projectedDesired,
-                projectedEffective);
+                projectedEffective)
+            {
+                NodeVersions = graph.SharedPlan is { } plan ? new(plan.CanonicalDefinition, pipeline) : null
+            };
         }
         finally
         {
@@ -806,7 +814,7 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
             .Select(step => new ProcessingGraphNodeDefinition(
                 string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim(),
                 step.Type,
-                "cameraagent-v2-disabled",
+                ProcessingGraphNodeVersions.Disabled,
                 ProcessingOperationKind.Transform,
                 false,
                 step.Required

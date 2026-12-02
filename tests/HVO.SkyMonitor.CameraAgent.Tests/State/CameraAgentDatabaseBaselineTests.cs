@@ -289,6 +289,47 @@ public sealed class CameraAgentDatabaseBaselineTests
     }
 
     [TestMethod]
+    [DataRow("space%20-at-100%")]
+    [DataRow("percent%25%E2%98%83")]
+    public async Task IdentityInspectsDatabaseInDirectoryWithLiteralPercent(string directoryName)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var directory = Directory.CreateDirectory(Path.Combine(harness.StateRoot, directoryName));
+        var path = Path.Combine(directory.FullName, "identity.db");
+        var context = harness.OpenIdentity(options => options.UseSqlite(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Pooling = false
+        }.ToString()));
+        await using var disposeContext = context.ConfigureAwait(false);
+        await context.Database.MigrateAsync().ConfigureAwait(false);
+        context.Users.Add(new ApplicationUser { Id = "baseline-user", UserName = "retained" });
+        await context.SaveChangesAsync().ConfigureAwait(false);
+        Assert.IsFalse(DatabaseSuffixes.Skip(1).Any(suffix => File.Exists(path + suffix)),
+            "The fixture must take the immutable URI inspection path.");
+
+        await CameraAgentIdentitySchema.InitializeAsync(context, CancellationToken.None).ConfigureAwait(false);
+
+        Assert.AreEqual("retained", (await context.Users.AsNoTracking().SingleAsync().ConfigureAwait(false)).UserName);
+    }
+
+    [TestMethod]
+    [DataRow("space%20-at-100%")]
+    [DataRow("percent%25%E2%98%83")]
+    public void SqliteSchemaBaselineInspectsDatabaseInDirectoryWithLiteralPercent(string directoryName)
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var directory = Directory.CreateDirectory(Path.Combine(harness.StateRoot, directoryName));
+        var path = Path.Combine(directory.FullName, "baseline.db");
+        using (var database = Open(path))
+            _ = Scalar(database, "PRAGMA application_id = 42; PRAGMA user_version = 1;");
+        Assert.IsFalse(DatabaseSuffixes.Skip(1).Any(suffix => File.Exists(path + suffix)),
+            "The fixture must take the immutable URI inspection path.");
+
+        Assert.IsFalse(SqliteSchemaBaseline.CheckBeforeOpen(path, "Test", version: 1, applicationId: 42, timeoutSeconds: 1));
+    }
+
+    [TestMethod]
     public async Task IdentityBaselineMatchesTheModelAndSupportsAnEfForwardMigration()
     {
         using var harness = CameraAgentStateStoreHarness.Create();
@@ -368,6 +409,7 @@ public sealed class CameraAgentDatabaseBaselineTests
         var error = await AssertRefusedWithoutMutationAsync(harness, "identity", path).ConfigureAwait(false);
         Assert.IsInstanceOfType<InvalidDataException>(error);
         Assert.IsInstanceOfType<SqliteException>(error.InnerException);
+        StringAssert.Contains(error.Message, "unsupported migration history", StringComparison.Ordinal);
     }
 
     [TestMethod]
@@ -410,7 +452,9 @@ public sealed class CameraAgentDatabaseBaselineTests
     }
 
     [TestMethod]
-    public async Task IdentityRefusesUnsupportedHistoryInWalWithoutCreatingSharedMemory()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task IdentityRefusesUnsupportedHistoryInWalWithoutUsingLiveSharedMemory(bool hasSharedMemory)
     {
         using var harness = CameraAgentStateStoreHarness.Create();
         await harness.OpenStoreAsync("identity").ConfigureAwait(false);
@@ -426,25 +470,90 @@ public sealed class CameraAgentDatabaseBaselineTests
             _ = Scalar(writer, "UPDATE __EFMigrationsHistory SET MigrationId = '20990101000000_ForeignIdentity';");
             File.Copy(copy, path, overwrite: true);
             File.Copy(copy + "-wal", path + "-wal");
+            if (hasSharedMemory)
+                File.Copy(copy + "-shm", path + "-shm");
         }
         finally { snapshot.Delete(recursive: true); }
 
-        var error = await AssertRecoveryFilesUntouchedAsync(path, "-wal", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
-        Assert.IsInstanceOfType<InvalidDataException>(error);
+        var before = ReadDatabaseFingerprints(path);
+        Assert.AreEqual(hasSharedMemory, File.Exists(path + "-shm"));
+        InvalidDataException error;
+        // An exclusive share makes any attempt to open the live shared-memory file for copying fail.
+        using (hasSharedMemory ? File.Open(path + "-shm", FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
+            error = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
+        StringAssert.Contains(error.Message, "fresh install required", StringComparison.Ordinal);
         Assert.IsNull(error.InnerException, "Inspection should see the unsupported migration committed in the WAL.");
+        CollectionAssert.AreEqual(before, ReadDatabaseFingerprints(path));
     }
 
     [TestMethod]
-    public async Task IdentityRefusesNonSqliteFileWithoutMutation()
+    public async Task IdentityRecoveryInspectionRequiresAClosedStartupConnection()
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        var context = harness.OpenIdentity();
+        await using var disposeContext = context.ConfigureAwait(false);
+        await context.Database.MigrateAsync().ConfigureAwait(false);
+        await context.Database.OpenConnectionAsync().ConfigureAwait(false);
+        var connection = (SqliteConnection)context.Database.GetDbConnection();
+        Assert.AreEqual("wal", Scalar(connection, "PRAGMA journal_mode=WAL;"));
+        _ = Scalar(connection, "SELECT COUNT(*) FROM sqlite_schema;");
+        Assert.IsTrue(File.Exists(harness.StorePath(Identity) + "-shm"));
+
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => CameraAgentIdentitySchema.InitializeAsync(context, CancellationToken.None)).ConfigureAwait(false);
+
+        StringAssert.Contains(error.Message, "closed startup connection", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task IdentityRefusesUnsupportedCheckpointedWalWithoutCreatingLiveSidecars()
+    {
+        using var harness = CameraAgentStateStoreHarness.Create();
+        await harness.OpenStoreAsync("identity").ConfigureAwait(false);
+        var path = harness.StorePath(Identity);
+        using (var database = Open(path))
+        {
+            Assert.AreEqual("wal", Scalar(database, "PRAGMA journal_mode=WAL;"));
+            _ = Scalar(database, "UPDATE __EFMigrationsHistory SET MigrationId = '20990101000000_ForeignIdentity';");
+        }
+        var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+        CollectionAssert.AreEqual(new byte[] { 2, 2 }, bytes[18..20], "The database must remain in WAL mode.");
+        Assert.IsFalse(DatabaseSuffixes.Skip(1).Any(suffix => File.Exists(path + suffix)),
+            "Closing the last writer must checkpoint the unsupported migration and remove all sidecars.");
+
+        var error = await AssertRecoveryFilesUntouchedAsync(path, "", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
+
+        Assert.IsInstanceOfType<InvalidDataException>(error);
+        Assert.IsNull(error.InnerException, "Inspection should read and reject the checkpointed migration history.");
+        Assert.IsFalse(File.Exists(path + "-shm"), "Refusal must leave no live shared-memory sidecar.");
+    }
+
+    [TestMethod]
+    [DataRow(false, SQLitePCL.raw.SQLITE_NOTADB)]
+    [DataRow(true, SQLitePCL.raw.SQLITE_CORRUPT)]
+    public async Task IdentityRefusesUnreadableDatabaseWithoutMutation(bool hasSqliteHeader, int sqliteErrorCode)
     {
         using var harness = CameraAgentStateStoreHarness.Create();
         var path = harness.StorePath(Identity);
-        await File.WriteAllTextAsync(path, "Not an SQLite database.").ConfigureAwait(false);
+        if (hasSqliteHeader)
+        {
+            using (var database = Open(path))
+                _ = Scalar(database, "CREATE TABLE AspNetUsers(Id TEXT PRIMARY KEY);");
+            var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+            bytes[100] = 0; // Invalid b-tree page type after the intact 100-byte SQLite file header.
+            await File.WriteAllBytesAsync(path, bytes).ConfigureAwait(false);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(path, "Not an SQLite database.").ConfigureAwait(false);
+        }
 
         var error = await AssertRecoveryFilesUntouchedAsync(path, "", () => harness.OpenStoreAsync("identity")).ConfigureAwait(false);
+
         Assert.IsInstanceOfType<InvalidDataException>(error);
         Assert.IsInstanceOfType<SqliteException>(error.InnerException);
-        Assert.AreEqual(SQLitePCL.raw.SQLITE_NOTADB, ((SqliteException)error.InnerException).SqliteErrorCode);
+        Assert.AreEqual(sqliteErrorCode, ((SqliteException)error.InnerException).SqliteErrorCode);
+        Assert.AreEqual("CameraAgent Identity database is corrupt or is not a SQLite database. Fresh install required.", error.Message);
     }
 
     [TestMethod]

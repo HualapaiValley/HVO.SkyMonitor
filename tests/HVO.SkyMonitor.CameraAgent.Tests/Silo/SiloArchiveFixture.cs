@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Xml.Linq;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using Microsoft.AspNetCore.Builder;
@@ -21,13 +23,17 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
     internal const string Bucket = "archive-bucket";
     internal const string MarkerVersion = "marker-version";
     internal static readonly byte[] Payload = "verified payload"u8.ToArray();
+    private const string CustodianAccessKey = "TestArchiveCustodian";
 
     private readonly ConcurrentDictionary<(string Key, string Version), byte[]> _versions = new();
+    private readonly ConcurrentDictionary<(string Key, string Version), DateTimeOffset> _retention = new();
+    private readonly ConcurrentDictionary<(string Key, string Version), byte> _legalHolds = new();
     private readonly ConcurrentDictionary<string, int> _gets = new(StringComparer.Ordinal);
     private readonly WebApplication _app;
     private readonly X509Certificate2 _authority;
     private readonly X509Certificate2 _server;
     private readonly SiloArchiveMarker _marker;
+    private int _legalHoldWrites;
 
     internal ConfigurationManager Configuration { get; } = new();
     internal IConfigurationSection Settings => Configuration.GetSection(SettingsPath);
@@ -35,6 +41,7 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
     internal string? UnavailableKey { get; set; }
     internal string? StallKey { get; set; }
     internal TaskCompletionSource Stalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal int LegalHoldWrites => Volatile.Read(ref _legalHoldWrites);
 
     private SiloArchiveFixture(string binding, string certificateProfile)
     {
@@ -105,6 +112,15 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
 
     internal void Delete(SiloExactLocator locator) => _versions.TryRemove((locator.Key, locator.VersionId), out _);
 
+    internal void SetRetention(SiloExactLocator locator, DateTimeOffset retainUntil) =>
+        _retention[(locator.Key, locator.VersionId)] = retainUntil;
+
+    internal void ConfigureCustodyCredentials()
+    {
+        Settings["CustodyAccessKey"] = CustodianAccessKey;
+        Settings["CustodySecretKey"] = "test-custody-secret";
+    }
+
     internal void Replicate(SiloTestStore store, SiloExactLocator locator) =>
         Put(locator.Key, locator.VersionId, store.Read(locator.Key, locator.VersionId));
 
@@ -165,10 +181,49 @@ internal sealed class SiloArchiveFixture : IAsyncDisposable
             await response.WriteAsync("<Error><Code>NoSuchVersion</Code></Error>").ConfigureAwait(false);
             return;
         }
+        if (request.Query.ContainsKey("legal-hold"))
+        {
+            await RespondToLegalHoldAsync(context, (key, version)).ConfigureAwait(false);
+            return;
+        }
         response.Headers["x-amz-version-id"] = version;
+        if (_retention.TryGetValue((key, version), out var until))
+        {
+            response.Headers["x-amz-object-lock-mode"] = "GOVERNANCE";
+            response.Headers["x-amz-object-lock-retain-until-date"] = until.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
+        }
+        if (_legalHolds.ContainsKey((key, version)))
+            response.Headers["x-amz-object-lock-legal-hold"] = "ON";
         response.ContentLength = bytes.Length;
         if (!HttpMethods.IsHead(request.Method))
             await response.Body.WriteAsync(bytes, context.RequestAborted).ConfigureAwait(false);
+    }
+
+    private async Task RespondToLegalHoldAsync(HttpContext context, (string Key, string Version) version)
+    {
+        var request = context.Request;
+        if (HttpMethods.IsGet(request.Method))
+        {
+            var status = _legalHolds.ContainsKey(version) ? "ON" : "OFF";
+            await context.Response.WriteAsync($"<LegalHold><Status>{status}</Status></LegalHold>").ConfigureAwait(false);
+            return;
+        }
+
+        Interlocked.Increment(ref _legalHoldWrites);
+        // The reader can inspect holds, but only the custody principal can place one.
+        if (!HttpMethods.IsPut(request.Method) || !request.Headers.Authorization.ToString().StartsWith(
+            $"AWS4-HMAC-SHA256 Credential={CustodianAccessKey}/", StringComparison.Ordinal))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+        var hold = (await XDocument.LoadAsync(request.Body, LoadOptions.None, context.RequestAborted).ConfigureAwait(false)).Root;
+        if (hold is null || hold.Name.LocalName != "LegalHold" || hold.Element(hold.Name.Namespace + "Status")?.Value != "ON")
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+        _legalHolds.TryAdd(version, 0);
     }
 
     public async ValueTask DisposeAsync()

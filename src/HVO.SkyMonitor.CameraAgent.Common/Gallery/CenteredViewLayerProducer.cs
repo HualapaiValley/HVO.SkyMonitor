@@ -3,6 +3,7 @@ using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 
@@ -112,9 +113,11 @@ internal sealed class CenteredViewLayerProducer(
         var sourceExposure = contributor?.Exposure ?? definition.Reference;
         if (evidence.Satellite is { } satellite)
         {
-            if (contributor is null || satellite.Exposure.StartUtc != sourceExposure.ExposureStartedUtc ||
-                satellite.Exposure.EndUtc != sourceExposure.ExposureEndedUtc)
-                throw new InvalidDataException("The satellite status does not match the contributing exposure.");
+            if (contributor is null)
+                throw new InvalidDataException("A satellite segment requires a contributing exposure.");
+            if (!MatchesSatelliteShutter(sourceExposure, satellite.Exposure, evidence.SatelliteManifest))
+                return await views.PublishLayerAsync(viewBase.BaseId, new(key, evidence.Lookup.Revision!.Value, evidence.Pin,
+                    observedUtc, CenteredViewReadiness.Incompatible, "centered.satellite-exposure-mismatch", null), token).ConfigureAwait(false);
             reason ??= satellite.Reason;
             partial |= satellite.Status == "Partial";
             if (!satellite.Renderable)
@@ -122,7 +125,8 @@ internal sealed class CenteredViewLayerProducer(
                 var readiness = satellite is { Status: "Complete", TrackCount: 0 }
                     ? CenteredViewReadiness.AssessedEmpty : CenteredViewReadiness.Incompatible;
                 return await views.PublishLayerAsync(viewBase.BaseId, new(key, evidence.Lookup.Revision!.Value,
-                    evidence.Pin, observedUtc, readiness, reason, null), token).ConfigureAwait(false);
+                    evidence.Pin, observedUtc, readiness, reason, null)
+                { Satellite = satellite }, token).ConfigureAwait(false);
             }
         }
         if (evidence.AssociationInvalidReason is { } invalidAssociationReason)
@@ -173,7 +177,8 @@ internal sealed class CenteredViewLayerProducer(
             // A retained base can lose or reject its own registration parents.
             // Settle that binding; do not suppress other bases for this source.
             return await views.PublishLayerAsync(viewBase.BaseId, new(key, evidence.Lookup.Revision!.Value,
-                evidence.Pin, observedUtc, CenteredViewReadiness.Incompatible, "centered.registration-map-unavailable", null), token)
+                evidence.Pin, observedUtc, CenteredViewReadiness.Incompatible, "centered.registration-map-unavailable", null)
+            { Satellite = evidence.Satellite }, token)
                 .ConfigureAwait(false);
         }
         if (evidence.Payload.WidthPixels != sourceExposure.Input.Geometry.Layout.Width ||
@@ -216,7 +221,9 @@ internal sealed class CenteredViewLayerProducer(
         PresentationLayerPayloadV1 mapped;
         try
         {
-            mapped = MapPayload(evidence, definition.Preview.Transform, geometry, contributor is not null,
+            mapped = MapPayload(evidence.Payload,
+                evidence.Artifact.ContentIdentitySha256 ?? throw new InvalidDataException("The source layer has no retained content identity."),
+                definition.Preview.Transform, geometry, contributor is not null,
                 source.CaptureId == definition.Reference.Capture.CaptureId);
         }
         catch (ArgumentException) when (evidence.Payload.RichText is not null)
@@ -231,7 +238,8 @@ internal sealed class CenteredViewLayerProducer(
         {
             if (mapped.Segments.Count == 0)
                 return await views.PublishLayerAsync(viewBase.BaseId, new(key, evidence.Lookup.Revision!.Value,
-                    evidence.Pin, observedUtc, CenteredViewReadiness.Incompatible, "centered.segments-outside-registration", null), token)
+                    evidence.Pin, observedUtc, CenteredViewReadiness.Incompatible, "centered.segments-outside-registration", null)
+                { Satellite = evidence.Satellite }, token)
                     .ConfigureAwait(false);
             partial = true;
         }
@@ -287,8 +295,26 @@ internal sealed class CenteredViewLayerProducer(
                 ? SceneStylePresentation.ProducerVersion : GeometryVersion,
             style.ZOrder, style.BlendMode, style.OpacityMillionths, style.EnabledByDefault, options);
         return await views.PublishLayerAsync(viewBase.BaseId, new(key, evidence.Lookup.Revision!.Value, evidence.Pin,
-            observedUtc, partial ? CenteredViewReadiness.Partial : CenteredViewReadiness.Ready, reason, layer), token)
+            observedUtc, partial ? CenteredViewReadiness.Partial : CenteredViewReadiness.Ready, reason, layer)
+        { Satellite = evidence.Satellite }, token)
             .ConfigureAwait(false);
+    }
+
+    internal static bool MatchesSatelliteShutter(CenteredViewExposure source, OrbitalUtcInterval interval, ArtifactManifestV2? manifest)
+    {
+        if (interval.StartUtc.Offset != TimeSpan.Zero || interval.EndUtc.Offset != TimeSpan.Zero ||
+            manifest is null || CaptureContractJson.ComputeDescriptorSha256(manifest.Descriptor) !=
+            CaptureContractJson.ComputeDescriptorSha256(source.Input.Raw))
+            return false;
+        if (manifest.CenteredExposure is { Source: var admission } &&
+            (admission.Camera != source.Input.Key.Camera || admission.RunId != source.Input.Key.RunId))
+            return false;
+        // A named virtual exposure can record more precise times than the raw descriptor.
+        // Once an observed shutter is declared, both of its exact endpoints are authoritative.
+        if (manifest.Scene?.VirtualExposure?.TimeMapping is VirtualExposureTimeMapping.ShutterUtc or VirtualExposureTimeMapping.FixedCelestialAndShutterUtc)
+            return VirtualSkyNamedPass.ReadObservedShutter(manifest.Scene, source.Input.Raw) is { } shutter &&
+                shutter.ScenarioStartUtc == interval.StartUtc && shutter.ScenarioEndUtc == interval.EndUtc;
+        return interval.StartUtc == source.ExposureStartedUtc && interval.EndUtc == source.ExposureEndedUtc;
     }
 
     private async ValueTask<SourceLayer> ReadEvidenceAsync(ExposureProductLookup source, CenteredViewLayerStyle style, CancellationToken token)
@@ -365,9 +391,11 @@ internal sealed class CenteredViewLayerProducer(
             payload.SchemaVersion != product.Slot.SchemaVersion || payload.ContentIdentitySha256 != product.ContentIdentitySha256 ||
             payload.ContentIdentitySha256 != artifact.ContentIdentitySha256)
             throw new InvalidDataException("A retained layer payload does not match the recorded evidence.");
-        var satellite = style.Kind == "predicted-satellites"
-            ? await ReadSatelliteStatusAsync(source.Exposure.CaptureId, artifact, token).ConfigureAwait(false) : null;
-        return new(source, pin, artifact, payload, Satellite: satellite);
+        if (style.Kind != OrbitalTrackPresentation.CenteredLayerKind)
+            return new(source, pin, artifact, payload);
+        var satellite = await ReadSatelliteStatusAsync(source.Exposure.CaptureId, artifact, token).ConfigureAwait(false);
+        var manifest = await views.ReadCommittedRawManifestAsync(source.Exposure.CaptureId, token).ConfigureAwait(false);
+        return new(source, pin, artifact, payload, Satellite: satellite, SatelliteManifest: manifest);
     }
 
     private async ValueTask<CaptureSatelliteStatusV1> ReadSatelliteStatusAsync(Guid captureId, ProcessingArtifact layer,
@@ -422,12 +450,10 @@ internal sealed class CenteredViewLayerProducer(
         return CenteredRegisteredStackRecipe.ReconstructSourceMap(evidence, mapping.Offset, plateInputs, token);
     }
 
-    private static PresentationLayerPayloadV1 MapPayload(SourceLayer evidence, CenteredViewPreviewTransform transform,
+    internal static PresentationLayerPayloadV1 MapPayload(PresentationLayerPayloadV1 source, string identity,
+        CenteredViewPreviewTransform transform,
         IImageRegistrationMap? registration, bool contributor, bool isReference)
     {
-        var source = evidence.Payload;
-        var identity = evidence.Artifact.ContentIdentitySha256
-            ?? throw new InvalidDataException("The source layer has no retained content identity.");
         if (source.RichText is { } rich)
         {
             if (contributor)
@@ -619,6 +645,6 @@ internal sealed class CenteredViewLayerProducer(
         ProcessingArtifact Artifact, PresentationLayerPayloadV1 Payload, ExposureMeasurementV1? Measurement = null,
         CameraAgentRetainedAstrometry? Astrometry = null, CaptureSatelliteStatusV1? Satellite = null,
         RegionalStellarVisibilityV1? RegionalVisibility = null, MeasuredStellarAssociationsV1? Associations = null,
-        string? AssociationInvalidReason = null);
+        string? AssociationInvalidReason = null, ArtifactManifestV2? SatelliteManifest = null);
     private static readonly JsonSerializerOptions GeometryJson = new(JsonSerializerDefaults.Web);
 }

@@ -52,7 +52,7 @@ The [Pi 5 performance workflow](runbooks/ci-pipeline.md#raspberry-pi-5-performan
 
 Ready PRs can use a documentation fast path after Preflight succeeds. Hosted Preflight and full `CI / Quality` run the SDK-free `./scripts/ci:classify --check-docs-inventory HEAD` gate, which validates file modes, audit rules, source inventory bytes, certificate schema, `sourceSha256`, the committed `global.json` SDK version pin, and the committed restored project set (solution projects plus the coverage-gate project when present) — failing closed whenever the source inventory or restore-import certificate is stale, drifted, missing, or unsafe. SDK-backed full restore replay (`./scripts/ci:classify --verify-docs-restore`) validates the observed Linux x64 SDK binary digest, package sources and archive/payload digests, and each project's resolved graph and generated `.nuget.g.props`/`.nuget.g.targets` imports; full-mode `CI / Quality` runs both the offline `./scripts/test:ci-docs-restore-import` proof and `./scripts/ci:classify --verify-docs-restore HEAD` under the pinned `.NET` SDK. Build and Unit verifies the checked-out merge parents and runs the first parent's classifier against both exact endpoints, the PR head and the merge tree. Only regular, non-executable added or modified UTF-8 text without control characters under `docs/` with `.md`, `.markdown` or `.txt` extensions, plus root `README.md`, `AGENTS.md` and `CLAUDE.md`, can qualify. Catalog, contracts, validation, generated evidence, merge-queue drill artifacts, the test-executed Silo replacement runbook (`docs/runbooks/cameraagent-silo-runtime.md`), images and upgrade notes are excluded. Both endpoint inventories must pass the existing project and import audit and match the base inventory. A tree with SDK or package restore inputs also requires a successful replay against the base's reviewed restore-import certificate. The fast path skips the ordinary workload, including the solution build, Unit, coverage and terminal screenshots. A missing, stale or unverifiable certificate or any uncertain classification still selects full validation and never produces a skipped-green required result. Build and Unit records the merge, base and PR head, decision, reason and Preflight dependency. See the [restore-import runbook](runbooks/development-v1-restore-imports.md) for capture, review and diagnosis. Refs #1989, #1995 and #1996.
 
-Draft pull requests run hosted Preflight only. Marking a reviewed pull request ready starts the self-hosted Build and Unit check. A merge-queue group (`merge_group`) runs both checks with the full workload on the group's temporary commit, together with the [queue's reviewed-head gate](#merge-queue). Pushes to `development/v1` also run both checks. After a queue-generated push, Build and Unit uses a short hosted job when Preflight verifies that the exact pushed SHA already passed the Development v1 merge-group workflow. Direct pushes and inconclusive lookups select the full workload. The full workload runs two measured `CameraAgent.Tests` shards alongside the remaining Unit projects and enforces the canonical floors across their combined coverage. See [post-merge push validation](runbooks/ci-pipeline.md#development-v1-post-merge-pushes).
+Draft pull requests run hosted Preflight only. Marking a reviewed pull request ready starts the self-hosted Build and Unit check. A merge-queue group (`merge_group`) runs both checks with the full workload on the group's temporary commit, together with the [queue's reviewed-head gate](#merge-queue). Pushes to `development/v1` also run both checks. After a queue-generated push, Build and Unit uses a short hosted job when Preflight verifies that the exact pushed SHA already passed the Development v1 merge-group workflow. Direct pushes and inconclusive lookups select the full workload. The full workload runs four `CameraAgent.Tests` Unit shards alongside the remaining Unit projects and enforces the canonical floors across their combined coverage. See [post-merge push validation](runbooks/ci-pipeline.md#development-v1-post-merge-pushes).
 
 ### Workflow contract YAML parser
 
@@ -68,11 +68,12 @@ x64 wheel in `scripts/ci/pyyaml-requirements.txt`, using `--require-hashes`,
 or the yamllint pipx fallback; the contract reports its interpreter and parser
 version and tests refusal when neither is available.
 
-The workflow contract compares the complete queue-gate source with its approved
-fixture, including workflow/job defaults, environment and container settings.
-All workflows and job overrides reject `checks: write`, `statuses: write` and
-`write-all`; workflow tokens cannot publish an alternate required check/status.
-Job properties must use known lowercase keys. Workflow discovery includes
+The workflow contract compares the queue-gate source byte for byte with its
+approved fixture, including workflow/job defaults, environment and container settings.
+Each job must declare token permissions or inherit an explicit workflow
+declaration. The allowlist rejects `checks: write`, `statuses: write` and
+`write-all`. Steps inherit the job token. Workflow and job properties must
+use known lowercase keys. Workflow discovery includes
 hidden files and case-insensitive `.yml`/`.yaml` extensions. Both lint steps enumerate with NUL delimiters, pass
 an explicit file array to actionlint and reject an empty list;
 actionlint's default discovery omits uppercase extensions. The contract exercises
@@ -100,16 +101,17 @@ GitHub queue ref as objects and verifies that it still points to the event SHA.
 The gate refreshes the destination tip through the read-only ref API and walks
 the group's first parents to that tip. It requires exactly two parents per entry,
 with a limit of 100 entries. Each second parent must equal an open PR's current
-head targeting this repository's `development/v1`. Earlier entries require a
-unique matching PR association because the diff approval binds the PR number.
-If another open PR targeting `development/v1` (including a fork PR in this
-public repository) shares an earlier queued PR A's head, the association cannot
-uniquely identify PR A when verifying a later queued PR B (`found 2`); the gate
-rejects PR B's merge group (so GitHub removes PR B from the queue and rebuilds
-the following merge group with the remaining queued PRs, which can fail
-independently if the same ambiguity persists), not PR A itself. Use a
-single-entry group so GitHub's queue ref identifies the PR directly.
-An earlier entry landing during traversal can become the trusted stopping point.
+head targeting this repository's `development/v1`. For an earlier queued PR A,
+the gate reads every page of commit associations. If multiple open PRs share
+that head, including a fork PR, it uses GitHub's merge queue to identify A by
+the exact synthetic merge commit. A must appear in the matching associations.
+The gate checks A's current head, merge tree and approval when verifying the
+later PR B's group. If GitHub cannot identify A, B's group fails. GitHub
+removes B and rebuilds the groups behind it. A keeps its own queue check.
+If several earlier entries land during resolution, the protected tip can move
+past the entry being looked up. The gate stops when the refreshed tip's exact
+SHA appears on the verified first-parent path and reports how many queued PRs
+remain above it.
 Fork PRs use commit statuses in the base repository.
 
 ### Diff-bound review approval

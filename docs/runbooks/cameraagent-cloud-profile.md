@@ -27,9 +27,13 @@ same linear regime at full sensor dimensions. These are virtual input settings,
 not a physical calibration certificate.
 
 Qualify a clear reference with the same rig, readout, calibration, geometry,
-gain, exposure and recorded processing profile as the assessed captures. The
-processing-profile hash includes the configured graph step options, including the
-reference setting. A day/night setpoint change can also make a reference
+gain, exposure and recorded processing profile as the assessed captures. CameraAgent
+hashes the pipeline steps and their options from the active capture-profile revision
+for ordinary captures and from the bound graph revision for centered-exposure
+captures. A graph-only edit to `clearReferenceManifestPath` can therefore make a
+retained reference incompatible with new centered-exposure captures bound to that
+revision. For ordinary captures, the option affects the hash when it changes in the
+active capture profile. A day/night setpoint change can also make a reference
 incompatible. See the [cloud evidence contract](../contracts/cloud-assessment-v1.md)
 and [assessment options](cloud-assessment-options.md).
 

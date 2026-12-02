@@ -25,10 +25,10 @@ internal sealed class ProjectedSceneStageReconciliationService(
             await Task.Delay(TimeSpan.FromSeconds(1), timeProvider, stoppingToken).ConfigureAwait(false);
         while (!stoppingToken.IsCancellationRequested)
         {
-            ProjectedSceneStageReconciliationResult result;
+            ProjectedSceneStageReconciliationResult? result;
             try
             {
-                result = await ReconcileOnceAsync(stoppingToken).ConfigureAwait(false);
+                result = await TryReconcileOnceAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -40,12 +40,31 @@ internal sealed class ProjectedSceneStageReconciliationService(
                 result = new(0, 0, 1);
                 state.SetProjectedSceneBacklog(1);
             }
-            await Task.Delay(result.BacklogCount > 0 ? BacklogDelay : PeriodicDelay, timeProvider, stoppingToken)
-                .ConfigureAwait(false);
+            if (result is null)
+            {
+                try
+                {
+                    await admission!.CaptureRunningSignal.WaitAsync(PeriodicDelay, timeProvider, stoppingToken)
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // Retry admission initialization even if no resume was signalled.
+                }
+            }
+            else
+            {
+                await Task.Delay(result.BacklogCount > 0 ? BacklogDelay : PeriodicDelay, timeProvider, stoppingToken)
+                    .ConfigureAwait(false);
+            }
         }
     }
 
     internal async ValueTask<ProjectedSceneStageReconciliationResult> ReconcileOnceAsync(
+        CancellationToken cancellationToken)
+        => await TryReconcileOnceAsync(cancellationToken).ConfigureAwait(false) ?? new(0, 0, 0);
+
+    private async ValueTask<ProjectedSceneStageReconciliationResult?> TryReconcileOnceAsync(
         CancellationToken cancellationToken)
     {
         // Stage reconciliation deletes unowned stages, so it is held with retention. An admitted pass keeps its
@@ -54,7 +73,7 @@ internal sealed class ProjectedSceneStageReconciliationService(
         if (maintenance.HeldBy is { } heldBy)
         {
             logger.MaintenanceHeld("Projected-scene stage reconciliation", heldBy);
-            return new(0, 0, 0);
+            return null;
         }
         using var interruption = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, maintenance.InterruptionToken);
         var passToken = interruption.Token;

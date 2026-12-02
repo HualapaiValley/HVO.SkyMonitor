@@ -3,7 +3,7 @@ using HVO.SkyMonitor.Astronomy;
 
 namespace HVO.SkyMonitor.Processing;
 
-/// <summary>A source-bound presentation view. The retained scene and its measured associations are never rewritten.</summary>
+/// <summary>Horizon eligibility in the delivered coordinates of one retained scene.</summary>
 public sealed class HorizonObstructionSceneEligibility
 {
     private readonly HorizonObstructionEvaluator _evaluator;
@@ -81,12 +81,17 @@ public sealed class HorizonObstructionSceneEligibility
     public bool IsClear(PixelPoint pixel) => Direction(pixel) is { } direction &&
         _evaluator.Evaluate(direction) == HorizonObstructionEligibility.Clear;
 
+    internal bool IsQualified => IsAligned && _evaluator.IsCompatible;
+
+    internal bool IsObstructed(PixelPoint pixel) => Direction(pixel) is { } direction &&
+        _evaluator.Evaluate(direction) == HorizonObstructionEligibility.Obstructed;
+
     public bool IsSegmentClear(PixelPoint from, PixelPoint to) => Direction(from) is { } a && Direction(to) is { } b &&
         _evaluator.IsSegmentClear(a, b);
 
     private AltAzPoint? Direction(PixelPoint pixel)
     {
-        if (!IsAligned || !_evaluator.IsCompatible || !double.IsFinite(pixel.X) || !double.IsFinite(pixel.Y) ||
+        if (!IsQualified || !double.IsFinite(pixel.X) || !double.IsFinite(pixel.Y) ||
             pixel.X < 0 || pixel.Y < 0 || pixel.X > _transform.OutputWidthPixels || pixel.Y > _transform.OutputHeightPixels)
             return null;
         var apparent = _projector.Unproject(ProjectedSceneImageTransform.Inverse(_transform, pixel));

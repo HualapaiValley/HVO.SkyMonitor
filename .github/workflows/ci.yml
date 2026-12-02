@@ -258,6 +258,8 @@ jobs:
             scripts/test:silo-runtime-qualification \
             scripts/qualify:cameraagent-silo \
             scripts/test:cameraagent-silo-qualification \
+            scripts/rehearse:cameraagent-silo-canary \
+            scripts/verify:cameraagent-silo-decommission \
             scripts/lib/deployment-installer-qualification.sh
           ./scripts/test:deployment-installer-qualification
       - name: Run production catalog lifecycle contracts
@@ -273,6 +275,7 @@ jobs:
           mkdir -p TestResults/deployment-contracts
           ./scripts/test:silo-runtime-qualification 2>&1 | tee TestResults/deployment-contracts/silo-runtime-qualification.log
           ./scripts/test:cameraagent-silo-qualification 2>&1 | tee TestResults/deployment-contracts/cameraagent-silo-qualification.log
+          ./scripts/test:cameraagent-silo-canary 2>&1 | tee TestResults/deployment-contracts/cameraagent-silo-canary.log
       - name: Run exhaustive disposable offline installer contract
         if: needs.changes.outputs.deployment_installer == 'true'
         run: ./scripts/test:deployment-installer

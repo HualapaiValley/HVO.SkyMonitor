@@ -23,6 +23,56 @@ public sealed class CameraAgentObservingDayUiServiceTests
     private static readonly DateTimeOffset NightEnd = NightStart.AddDays(1);
 
     [TestMethod]
+    public async Task DayUsesTheExactObservationRangeAndLoadsEvidenceForItsReturnedPage()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var token = cancellation.Token;
+        var calendar = ObservingDayCalendar.Create("UTC").SelectVersion(ObservingDayCalendar.LegacyNoonVersion);
+        var day = calendar.Resolve(new DateOnly(2026, 7, 21));
+        var archive = new Mock<ICameraAgentArchive>(MockBehavior.Strict);
+        archive.Setup(store => store.GetObservingDayAsync(day.Date, day.CalendarVersion, token))
+            .ReturnsAsync(new CameraAgentObservingDayDetail(new(day, 0, 7, null, null), [], TimeSpan.Zero));
+        archive.Setup(store => store.GetCalendarAsync(It.IsAny<CameraAgentGalleryCalendarQuery>(), token))
+            .ReturnsAsync(new CameraAgentGalleryCalendar(day.TimeZoneId, false, [], day.CalendarVersion));
+        var candidate = new CameraAgentTransientOperatorCandidate(Guid.NewGuid(), Guid.NewGuid(), "Complete", "Validated",
+            "finalized", day.EndUtc, day.EndUtc, "Available", "Absent", "Absent", "Available");
+        var missing = candidate with { CandidateId = Guid.NewGuid() };
+        var transients = new Mock<ICameraAgentTransientOperatorProjection>(MockBehavior.Strict);
+        var query = new CameraAgentTransientOperatorQuery(100, null, day.StartUtc, day.EndUtc.AddTicks(-1), UseObservationTime: true);
+        transients.Setup(store => store.GetPageAsync(query, token))
+            .ReturnsAsync(new CameraAgentTransientOperatorPage([candidate, missing], "next", 137));
+        var evidence = new CameraAgentEventEvidenceView(new(candidate, new("Available", day.StartUtc, null, 0, null, null, []),
+            new("Absent"), new("Absent"), new("Absent"), new("Available", "Validated")), []);
+        var events = new Mock<ICameraAgentEventEvidenceUiService>(MockBehavior.Strict);
+        events.Setup(store => store.GetAsync(candidate.CandidateId, false, token))
+            .ReturnsAsync(OperatorUiResult<CameraAgentEventEvidenceView>.Success(evidence));
+        events.Setup(store => store.GetAsync(missing.CandidateId, false, token))
+            .ReturnsAsync(OperatorUiResult<CameraAgentEventEvidenceView>.Failure(OperatorUiResultKind.Unavailable, "Missing evidence"));
+        var principal = new ClaimsPrincipal(new ClaimsIdentity("test"));
+        var authentication = new Mock<AuthenticationStateProvider>();
+        authentication.Setup(provider => provider.GetAuthenticationStateAsync()).ReturnsAsync(new AuthenticationState(principal));
+        var authorization = new Mock<IAuthorizationService>();
+        authorization.Setup(service => service.AuthorizeAsync(principal, null, CameraAgentAuthorizationPolicyNames.OperationsReadV1))
+            .ReturnsAsync(AuthorizationResult.Success());
+        var automations = new Mock<ILocalAutomationStore>(MockBehavior.Strict);
+        automations.Setup(store => store.GetStateAsync(token)).ReturnsAsync(LocalAutomationOperatorState.Empty);
+        using var schedule = new CaptureScheduleRuntimeCoordinator(null!, null!, null!, null!, null!, TimeProvider.System);
+        var service = new CameraAgentObservingDayUiService(authentication.Object, authorization.Object, archive.Object,
+            transients.Object, automations.Object, schedule, NullLogger<CameraAgentObservingDayUiService>.Instance, events.Object);
+
+        var result = await service.GetAsync(day.Date, day.CalendarVersion, token).ConfigureAwait(false);
+
+        Assert.IsNotNull(result.Value);
+        Assert.AreEqual(137L, result.Value.Day.CandidateCount);
+        Assert.IsTrue(result.Value.CandidatesTruncated);
+        Assert.AreSame(evidence, result.Value.EventEvidence.Single().Value);
+        Assert.AreEqual(candidate.CandidateId, result.Value.EventEvidence.Single().Key);
+        transients.Verify(store => store.GetPageAsync(query, token), Times.Once);
+        events.Verify(store => store.GetAsync(candidate.CandidateId, false, token), Times.Once);
+        events.Verify(store => store.GetAsync(missing.CandidateId, false, token), Times.Once);
+    }
+
+    [TestMethod]
     [DataRow(11, true)]
     [DataRow(14, true)]
     [DataRow(12, false)]
@@ -70,7 +120,7 @@ public sealed class CameraAgentObservingDayUiServiceTests
         // A real, uninitialized coordinator truthfully has no active schedule and touches no persistence/module.
         using var schedule = new CaptureScheduleRuntimeCoordinator(null!, null!, null!, null!, null!, TimeProvider.System);
         var service = new CameraAgentObservingDayUiService(authentication.Object, authorization.Object, archive.Object,
-            transients.Object, automations.Object, schedule, NullLogger<CameraAgentObservingDayUiService>.Instance);
+            transients.Object, automations.Object, schedule, NullLogger<CameraAgentObservingDayUiService>.Instance, Mock.Of<ICameraAgentEventEvidenceUiService>());
 
         var result = await service.GetAsync(date, SunriseReportingPeriod.CurrentVersion, CancellationToken.None)
             .ConfigureAwait(false);

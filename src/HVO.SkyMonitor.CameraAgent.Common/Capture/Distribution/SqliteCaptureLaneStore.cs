@@ -4,6 +4,7 @@ using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using Microsoft.Data.Sqlite;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -834,6 +835,7 @@ LIMIT 1;
         };
     }
 
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The schema probe selects between two fixed waiting-work predicates; lane policy is a bound parameter.")]
     private static async Task<CaptureLaneBacklog> ReadTransientBacklogAsync(
         SqliteConnection connection,
         CaptureLaneDefinition lane,
@@ -842,11 +844,13 @@ LIMIT 1;
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = ValidTransientAbandonmentsCteSql + "\n" + """
+        var waitingWork = (await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false)).WaitingWorkSql;
+        command.Parameters.AddWithValue("$required", lane.Required);
+        command.CommandText = ValidTransientAbandonmentsCteSql + "\n" + $"""
             SELECT
                 (SELECT COUNT(*) FROM capture_lane_work
                  WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')) +
-                    (SELECT COUNT(*) FROM transient_capture_work work WHERE state IN ('pending', 'candidate_persisted', 'quarantined') OR
+                    (SELECT COUNT(*) FROM transient_capture_work work WHERE {waitingWork} OR
                         (state = 'abandoned' AND NOT EXISTS (SELECT 1 FROM valid_abandonments operation
                             WHERE operation.raw_capture_row_id = work.raw_capture_row_id
                               AND operation.lane_work_id = work.lane_work_id
@@ -872,7 +876,7 @@ LIMIT 1;
                     WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
                     UNION ALL
                     SELECT created_unix_ms FROM transient_capture_work work
-                    WHERE state IN ('pending', 'candidate_persisted', 'quarantined') OR
+                    WHERE {waitingWork} OR
                         (state = 'abandoned' AND NOT EXISTS (SELECT 1 FROM valid_abandonments operation
                             WHERE operation.raw_capture_row_id = work.raw_capture_row_id
                               AND operation.lane_work_id = work.lane_work_id
@@ -905,7 +909,8 @@ LIMIT 1;
         await reader.DisposeAsync().ConfigureAwait(false);
         using var sequencesCommand = connection.CreateCommand();
         sequencesCommand.Transaction = transaction;
-        sequencesCommand.CommandText = ValidTransientAbandonmentsCteSql + ",\n" + """
+        sequencesCommand.Parameters.AddWithValue("$required", lane.Required);
+        sequencesCommand.CommandText = ValidTransientAbandonmentsCteSql + ",\n" + $"""
             active_centers(raw_capture_row_id) AS (
                 SELECT raw_capture_row_id
                 FROM capture_lane_work
@@ -913,7 +918,7 @@ LIMIT 1;
                 UNION
                 SELECT raw_capture_row_id
                 FROM transient_capture_work work
-                WHERE state IN ('pending', 'candidate_persisted', 'quarantined') OR
+                WHERE {waitingWork} OR
                     (state = 'abandoned' AND NOT EXISTS (SELECT 1 FROM valid_abandonments operation
                         WHERE operation.raw_capture_row_id = work.raw_capture_row_id
                           AND operation.lane_work_id = work.lane_work_id

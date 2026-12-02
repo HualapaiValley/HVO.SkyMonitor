@@ -1,0 +1,1 @@
+- The satellite pass list shows azimuth, altitude and geometric twilight context at the start, peak and end of each pass. (#1393)

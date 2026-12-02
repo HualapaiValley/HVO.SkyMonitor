@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -17,6 +18,7 @@ internal static class LinuxCustomScriptSandbox
     private const string Bubblewrap = "/usr/bin/bwrap";
     private const string SystemdRun = "/usr/bin/systemd-run";
     private const string Prlimit = "/usr/bin/prlimit";
+    private const string BusyBox = "/usr/bin/busybox";
     internal const string ScopeDescription = "HVO bounded custom script";
     // This trusted, single-threaded shell execs in place before prlimit lowers RLIMIT_NOFILE.
     // Enumerate the entire inherited table (including high-numbered fds), never only 3..63.
@@ -36,29 +38,27 @@ internal static class LinuxCustomScriptSandbox
 
     internal static string? ProbeUnavailableReason(Architecture architecture)
     {
-        if (architecture != Architecture.X64) return "script.sandbox-architecture-unqualified";
-        if (!OperatingSystem.IsLinux()) return "script.sandbox-linux-required";
-        if (!FilesAvailable()) return "script.sandbox-tools-required";
-        if (IsRoot()) return "script.sandbox-nonroot-required";
-        if (!HasProtectedCgroupMount(File.ReadAllText("/proc/self/mountinfo"))) return "script.sandbox-nsdelegate-required";
-        if (!IsStaticElf(File.ReadAllBytes("/usr/bin/busybox"))) return "script.sandbox-static-shell-required";
-        var result = ExecuteAsync(new() { Id = "probe", Content = ":", TimeoutSeconds = 3 }, CancellationToken.None)
-            .AsTask().GetAwaiter().GetResult();
+        if (CheckPrerequisites(architecture) is { } reason) return reason;
+        var result = RunAsync(new() { Id = "probe", Content = ":", TimeoutSeconds = 3 }, CustomScriptSyscallPolicy.Native,
+            CancellationToken.None).AsTask().GetAwaiter().GetResult();
         return result.Status == "completed" && result.ExitCode == 0 ? null : "script.sandbox-probe-failed";
     }
 
     internal static ValueTask<CustomScriptSandboxResult> ExecuteAsync(CustomScriptRegistration script,
         CancellationToken cancellationToken) => ExecuteAsync(script, RuntimeInformation.ProcessArchitecture, cancellationToken);
 
-    internal static async ValueTask<CustomScriptSandboxResult> ExecuteAsync(CustomScriptRegistration script,
+    internal static ValueTask<CustomScriptSandboxResult> ExecuteAsync(CustomScriptRegistration script,
         Architecture architecture, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (architecture != Architecture.X64) return new("isolation-unavailable", null, 0, 0);
-        if (script.ScratchBytes < Environment.SystemPageSize)
-            return new("isolation-unavailable", null, 0, 0);
-        if (!HasProtectedCgroupMount(await File.ReadAllTextAsync("/proc/self/mountinfo", cancellationToken).ConfigureAwait(false)))
-            return new("isolation-unavailable", null, 0, 0);
+        if (script.ScratchBytes < Environment.SystemPageSize || CheckPrerequisites(architecture) is not null)
+            return ValueTask.FromResult(new CustomScriptSandboxResult("isolation-unavailable", null, 0, 0));
+        return RunAsync(script, CustomScriptSyscallPolicy.Native, cancellationToken);
+    }
+
+    private static async ValueTask<CustomScriptSandboxResult> RunAsync(CustomScriptRegistration script,
+        CustomScriptSyscallPolicy policy, CancellationToken cancellationToken)
+    {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(script.TimeoutSeconds));
         using var outputLimit = new CancellationTokenSource();
         using var launchFailure = new CancellationTokenSource();
@@ -158,7 +158,7 @@ internal static class LinuxCustomScriptSandbox
                     return;
                 }
                 // Bubblewrap consumes this finite binary policy before exec; script stdin is /dev/null.
-                await process.StandardInput.BaseStream.WriteAsync(CustomScriptSyscallPolicy.Create(), stop.Token).ConfigureAwait(false);
+                await process.StandardInput.BaseStream.WriteAsync(policy.CreateFilter(), stop.Token).ConfigureAwait(false);
                 await process.StandardInput.BaseStream.FlushAsync(stop.Token).ConfigureAwait(false);
             }
             catch (Exception exception) when (exception is IOException or OperationCanceledException) { }
@@ -194,11 +194,11 @@ internal static class LinuxCustomScriptSandbox
             "--property=MemoryMax=67108864", "--property=MemorySwapMax=0",
             "--property=TasksMax=16", "--property=CPUQuota=50%", "--property=KillSignal=SIGKILL",
             "--property=RuntimeMaxSec=" + (script.TimeoutSeconds + 10).ToString(CultureInfo.InvariantCulture), "--",
-            "/usr/bin/busybox", "sh", "-c", CloseInheritedDescriptors, "hvo-script-launcher", Prlimit,
+            BusyBox, "sh", "-c", CloseInheritedDescriptors, "hvo-script-launcher", Prlimit,
             "--core=0", "--as=33554432", "--nofile=64", "--fsize=" + script.ScratchBytes,
             "--cpu=" + script.TimeoutSeconds, "--", Bubblewrap,
             "--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-            "--ro-bind", "/usr/bin/busybox", "/bin/sh", "--ro-bind", "/usr/bin/busybox", "/bin/sleep",
+            "--ro-bind", BusyBox, "/bin/sh", "--ro-bind", BusyBox, "/bin/sleep",
             "--proc", "/proc", "--remount-ro", "/proc", "--dev-bind", "/dev/null", "/dev/null", "--size", scratchCapacity.ToString(CultureInfo.InvariantCulture),
             "--tmpfs", "/work", "--symlink", "/work", "/tmp", "--chdir", "/work",
             "--clearenv", "--setenv", "PATH", "/bin", "--setenv", "HOME", "/work",
@@ -214,8 +214,25 @@ internal static class LinuxCustomScriptSandbox
         }
     }
 
-    private static bool FilesAvailable() => RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
-        new[] { "/sys/fs/cgroup/cgroup.controllers", SystemdRun, Bubblewrap, Prlimit, "/usr/bin/busybox" }.All(File.Exists);
+    private static string? CheckPrerequisites(Architecture architecture)
+    {
+        if (architecture != RuntimeInformation.ProcessArchitecture || architecture != RuntimeInformation.OSArchitecture || !BitConverter.IsLittleEndian ||
+            CustomScriptSyscallPolicy.ForArchitecture(architecture) is not { } policy) return "script.sandbox-architecture-unqualified";
+        if (!OperatingSystem.IsLinux()) return "script.sandbox-linux-required";
+        if (!new[] { "/sys/fs/cgroup/cgroup.controllers", SystemdRun, Bubblewrap, Prlimit, BusyBox }.All(File.Exists))
+            return "script.sandbox-tools-required";
+        if (IsRoot()) return "script.sandbox-nonroot-required";
+        try
+        {
+            if (!HasProtectedCgroupMount(File.ReadAllText("/proc/self/mountinfo"))) return "script.sandbox-nsdelegate-required";
+            using var interpreter = File.OpenRead(BusyBox);
+            return IsStaticElf(interpreter, policy) ? null : "script.sandbox-static-shell-required";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return "script.sandbox-tools-required";
+        }
+    }
 
     internal static bool HasProtectedCgroupMount(string mountInfo) => mountInfo.Split('\n')
         .Any(static line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries) is var fields &&
@@ -224,17 +241,41 @@ internal static class LinuxCustomScriptSandbox
             tail.Split(' ', StringSplitOptions.RemoveEmptyEntries) is ["cgroup2", _, var options] &&
             options.Split(',').Contains("nsdelegate", StringComparer.Ordinal));
 
-    internal static bool IsStaticElf(byte[] bytes)
+    internal static bool IsStaticElf(Stream interpreter, CustomScriptSyscallPolicy policy)
     {
-        if (bytes.Length < 64 || bytes[0] != 0x7f || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' ||
-            bytes[4] != 2 || bytes[5] != 1) return false;
-        var offset = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(32));
-        var size = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(54));
-        var count = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(56));
-        if (size < 56 || count == 0 || offset > (ulong)bytes.Length || (ulong)size * count > (ulong)bytes.Length - offset) return false;
+        Span<byte> header = stackalloc byte[64];
+        var length = (ulong)interpreter.Length;
+        if (length < (uint)header.Length) return false;
+        interpreter.ReadExactly(header);
+        if (!header[..7].SequenceEqual("\u007fELF\u0002\u0001\u0001"u8) || // ELF64, little-endian, current version
+            BinaryPrimitives.ReadUInt16LittleEndian(header[16..]) is not (2 or 3) || // ET_EXEC / ET_DYN
+            BinaryPrimitives.ReadUInt16LittleEndian(header[18..]) != policy.ElfMachine ||
+            BinaryPrimitives.ReadUInt32LittleEndian(header[20..]) != 1 ||
+            BinaryPrimitives.ReadUInt16LittleEndian(header[52..]) != header.Length) return false;
+        var entry = BinaryPrimitives.ReadUInt64LittleEndian(header[24..]);
+        var offset = BinaryPrimitives.ReadUInt64LittleEndian(header[32..]);
+        var size = BinaryPrimitives.ReadUInt16LittleEndian(header[54..]);
+        var count = BinaryPrimitives.ReadUInt16LittleEndian(header[56..]);
+        Span<byte> segment = stackalloc byte[56];
+        if (size != segment.Length || count == 0 || offset < (uint)header.Length ||
+            offset > length || (ulong)size * count > length - offset) return false;
+        interpreter.Position = (long)offset;
+        var executableEntry = false;
         for (var i = 0; i < count; i++)
-            if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan((int)offset + i * size)) == 3) return false;
-        return true;
+        {
+            interpreter.ReadExactly(segment);
+            var type = BinaryPrimitives.ReadUInt32LittleEndian(segment);
+            if (type is 2 or 3) return false; // PT_DYNAMIC or PT_INTERP, even if a native executable segment also exists.
+            if (type != 1) continue; // PT_LOAD
+            var flags = BinaryPrimitives.ReadUInt32LittleEndian(segment[4..]);
+            var fileOffset = BinaryPrimitives.ReadUInt64LittleEndian(segment[8..]);
+            var address = BinaryPrimitives.ReadUInt64LittleEndian(segment[16..]);
+            var fileSize = BinaryPrimitives.ReadUInt64LittleEndian(segment[32..]);
+            var memorySize = BinaryPrimitives.ReadUInt64LittleEndian(segment[40..]);
+            if (fileOffset > length || fileSize > length - fileOffset || fileSize > memorySize) return false;
+            executableEntry |= (flags & 1) != 0 && entry >= address && entry - address < fileSize;
+        }
+        return executableEntry;
     }
 
     private static bool HasVerifiedBudget(int processId, string unit)

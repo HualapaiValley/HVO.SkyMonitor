@@ -6,9 +6,12 @@ HTTP, image-processing, camera-SDK, or host orchestration behavior.
 
 ## Supported Schema
 
-CameraAgent uses `ArtifactManifestV2` for the raw-ingress staging sidecar and
-the retained raw-evidence member in Silo. Each manifest sets `schemaVersion` to
-`v2` and carries one `ReconstructionDescriptor` and a `relativeArtifactPath`.
+CameraAgent uses `ArtifactManifestV2` for the raw-ingress staging sidecar. In
+Silo, the v2 manifest is stored as `raw-evidence-1` for raw captures,
+`product-evidence-1` for derived image products with a frame layout, and
+`calibration-evidence-1` for calibration-library artifacts. Each v2 manifest sets
+`schemaVersion` to `v2` and carries one `ReconstructionDescriptor` and a
+`relativeArtifactPath`.
 `CaptureContractJson.ParseManifest` rejects unknown versions and malformed
 documents with stable validation results.
 
@@ -26,6 +29,18 @@ additive optional v2 fields. Their absence means the capture did not
 record those facts; readers do not infer them from current configuration. Null
 optional evidence is omitted during serialization, preserving existing bytes and
 descriptor hashes.
+
+`descriptor.timing.provenance` optionally retains camera-supplied timing evidence.
+It carries an evidence reference and one or more of exposure, readout and clock
+facts. Exposure and readout include a timing basis and exact UTC timestamps when
+the basis is known. An explicit `Unknown` exposure basis serializes
+`"startedUtc":null,"endedUtc":null`. Absent `readout` and `clock` members serialize
+as `null`. Clock facts carry a source, synchronization state and optional maximum
+and estimated error in seconds. The descriptor hash includes the serialized
+provenance and its `null` values. When provenance is omitted, the
+millisecond-precision command/status observations remain available as a
+fallback and existing descriptor bytes and hashes are preserved.
+[Capture timing contract](capture-orbital-prediction-v1.md)
 
 `descriptor.location` is also additive and optional. It records the stable
 deployment-location ID and version plus source, known horizontal accuracy, and

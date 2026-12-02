@@ -296,9 +296,8 @@ public static class CaptureSatelliteProducts
             input.UnavailableReason ?? (output!.Input.SnapshotUnavailableReason?.ToString() ??
                 (output.Tracks.Count == 0 && output.Status == OrbitalExecutionStatus.Complete
                     ? nameof(CaptureSatelliteReason.NoExposureSegments) : output.Reason.ToString())),
-            output?.Tracks.Count ?? 0, "ConfiguredRig", input.VirtualShutter is { } shutter
-                ? new(shutter.ScenarioStartUtc, shutter.ScenarioEndUtc)
-                : new(input.Descriptor.Timing.ExposureStartedUtc, input.Descriptor.Timing.ExposureEndedUtc),
+            output?.Tracks.Count ?? 0, "ConfiguredRig",
+            output?.Input.Timing.Exposure ?? CaptureOrbitalPredictionInput.BindTiming(input.Descriptor, input.VirtualShutter).Exposure,
             output?.Input.PopulationCoverage ?? manifest?.Coverage ?? new("explicit-requested-object-identities", OrbitalPopulationCompleteness.Unknown,
                 ["Prediction inputs unavailable; population coverage unknown."]),
             (output?.Input.SnapshotManifest ?? manifest)?.Sources.Max(static s => (DateTimeOffset?)s.RetrievedUtc),
