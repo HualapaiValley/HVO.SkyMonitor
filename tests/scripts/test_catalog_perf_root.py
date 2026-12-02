@@ -72,7 +72,9 @@ class CatalogPerfRootTests(unittest.TestCase):
 
     def test_valid_single_version_paths(self):
         self.make_catalog()
-        for argument in (self.root, self.root.name, f"{self.root}/"):
+        alias = self.work / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        for argument in (self.root, self.root.name, f"{self.root}/", alias, f"{alias}/../{self.root.name}"):
             with self.subTest(argument=argument):
                 self.assert_accepts(argument)
 
@@ -96,16 +98,22 @@ class CatalogPerfRootTests(unittest.TestCase):
         self.make_catalog()
         self.assert_accepts(self.root.name)
 
-    def test_root_path_follows_symlink_before_parent_component(self):
+    def test_root_path_with_symlink_before_parent_component_is_ambiguous(self):
         parent = self.work / "real-parent"
         child = parent / "child"
         child.mkdir(parents=True)
         alias = self.work / "alias"
         alias.symlink_to(child, target_is_directory=True)
-        self.root.mkdir()  # A logical cd would land in this decoy.
+        logical_root = self.root
         self.root = parent / self.root.name
         self.make_catalog()
-        self.assert_accepts(f"{alias}/../{self.root.name}")
+        argument = f"{alias}/../{self.root.name}"
+        diagnostic = 'is ambiguous because it combines a symbolic link with ".."'
+        with self.subTest(logical_destination="missing"):
+            self.assert_refuses(argument, diagnostic=diagnostic)
+        logical_root.mkdir()
+        with self.subTest(logical_destination="different"):
+            self.assert_refuses(argument, diagnostic=diagnostic)
 
     def test_glob_characters_in_root_are_literal(self):
         self.root = self.work / "catalog [production]*?"
@@ -204,6 +212,7 @@ class CatalogPerfRootTests(unittest.TestCase):
         self.assert_refuses(
             self.root, diagnostic="must target versions/PACKAGE_VERSION",
             env={"LC_ALL": utf8_locale},
+            setup="shopt -u globasciiranges 2>/dev/null || true",
         )
 
     def test_current_target_ending_in_newline_is_not_trimmed(self):

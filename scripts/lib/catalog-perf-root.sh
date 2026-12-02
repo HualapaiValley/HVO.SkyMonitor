@@ -25,7 +25,7 @@
 # Deliberately shape-only: the reviewed-database identity check belongs to the campaign that pins a package
 # version, and a campaign that only mounts the tree must not be made to pin one.
 assert_catalog_perf_root_shape() {
-    local root root_prefix pointer target resolved databases link_component
+    local root physical_root logical_root root_prefix pointer target resolved databases link_component
     # Match IsValidVersion's ASCII ranges regardless of the caller's collation.
     local LC_ALL=C
 
@@ -38,13 +38,20 @@ assert_catalog_perf_root_shape() {
     if [[ "$root" != /* ]]; then
         root="./$root"
     fi
-    # Anchor relative paths to bypass CDPATH and enter names such as "-" literally. Use physical traversal
-    # through symlinks and "..". The marker preserves newlines at the end of the path printed by pwd.
-    if ! root="$(cd -P "$root" 2>/dev/null && pwd -P && printf '.')"; then
+    # The relative anchor makes names such as "-" literal. The markers preserve trailing newlines from pwd.
+    if ! physical_root="$(CDPATH='' cd -P -- "$root" 2>/dev/null && pwd -P && printf '.')"; then
         printf 'HVO_CATALOG_PERF_ROOT must name a directory this process can enter: %s\n' "$1" >&2
         return 2
     fi
-    root="${root%$'\n.'}"
+    # cp traverses links physically while .NET normalizes ".." lexically. POSIX mode makes cd -L
+    # report a failure when the logical directory cannot be entered.
+    if ! logical_root="$(set -o posix && CDPATH='' cd -L -- "$root" 2>/dev/null && pwd -P && printf '.')" ||
+        [[ "$logical_root" != "$physical_root" ]]; then
+        printf 'HVO_CATALOG_PERF_ROOT path %s is ambiguous because it combines a symbolic link with "..". Use a path without "..".\n' \
+            "$1" >&2
+        return 2
+    fi
+    root="${physical_root%$'\n.'}"
     root_prefix="${root%/}/"
     pointer="${root_prefix}current"
     if [[ ! -L "$pointer" ]]; then

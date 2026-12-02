@@ -2,5 +2,5 @@
 set -euo pipefail
 export LC_ALL=C
 
-CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 exec python3 -I -B -W error -m unittest discover -s tests/scripts -p test_catalog_perf_root.py "$@"
