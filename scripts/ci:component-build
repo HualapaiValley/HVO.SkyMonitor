@@ -6,16 +6,14 @@ set -euo pipefail
 # contains the component's own shipping project roots (everything the lane
 # publishes) plus its test project roots.
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
-
-component="${1:-}"
-mode="${2:-}"
-[[ $# -le 2 && ( -z "$mode" || "$mode" == --list-projects ) ]] || {
-  printf 'Usage: scripts/ci:component-build <component> [--list-projects]\n' >&2
+usage() {
+  printf 'Usage: scripts/ci:component-build <shared|cameraagent|delivery> [--list-projects]\n' >&2
   exit 2
 }
-case "$component" in
+
+mode="${2-}"
+[[ $# -eq 1 || ( $# -eq 2 && "$mode" == --list-projects ) ]] || usage
+case "$1" in
   shared)
     projects=(
       tests/HVO.SkyMonitor.AgentCore.Tests/HVO.SkyMonitor.AgentCore.Tests.csproj
@@ -44,10 +42,7 @@ case "$component" in
       tests/HVO.SkyMonitor.Deployment.Distribution.Tests/HVO.SkyMonitor.Deployment.Distribution.Tests.csproj
     )
     ;;
-  *)
-    printf 'Usage: scripts/ci:component-build <shared|cameraagent|delivery> [--list-projects]\n' >&2
-    exit 2
-    ;;
+  *) usage ;;
 esac
 
 # The read-only plan uses the same roots as restore/build; controls need no SDK.
@@ -55,6 +50,9 @@ if [[ "$mode" == --list-projects ]]; then
   printf '%s\n' "${projects[@]}"
   exit 0
 fi
+
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+CDPATH='' cd -- "$script_dir/.."
 
 for project in "${projects[@]}"; do
   dotnet restore "$project"
