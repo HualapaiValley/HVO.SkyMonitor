@@ -56,13 +56,14 @@ if grep -En 'Historical and non-executable|quarantined historical' "${DOCS[@]}";
     exit 1
 fi
 
-if grep -En 'src/HVO[.]SkyMonitor[.]LogicHost/|(^|[[:space:]])[.]/scripts/(deploy:environment|identity:smoke|smoke:env|infra:(backup|restore)-app-state)([[:space:]]|$)|compose[.]logichost[.]yml' "${DOCS[@]}"; then
+# shellcheck disable=SC2016 # Backticks delimit inline Markdown commands.
+if grep -En 'src/HVO[.]SkyMonitor[.]LogicHost/|(^|[[:space:]`])[.]/scripts/(deploy:environment|identity:smoke|smoke:env|infra:(backup|restore)-app-state)([[:space:]`]|$)|compose[.]logichost[.]yml' "${DOCS[@]}"; then
     printf 'Active operations guidance contains a retired application path or command.\n' >&2
     exit 1
 fi
 
-if grep -ERn --exclude-dir=bin --exclude-dir=obj --include='appsettings*.json' \
-    '"(AdminPassword|ClientSecret|AccessKey|SecretKey|Key)"[[:space:]]*:[[:space:]]*"[^"[:space:]]+"' \
+if grep -ERl --exclude-dir=bin --exclude-dir=obj --include='appsettings*.json' \
+    '"(AdminPassword|ClientSecret|AccessKey|SecretKey|Key)"[[:space:]]*:[[:space:]]*"[[:space:]]*[^"[:space:]][^"]*"' \
     src/HVO.SkyMonitor.CameraAgent; then
     printf 'Application appsettings contains a usable committed credential.\n' >&2
     exit 1
@@ -70,9 +71,9 @@ fi
 
 tracked_path_exists() {
     local path
-    while IFS= read -r path; do
+    while IFS= read -r -d '' path; do
         [[ -e "$path" ]] && return 0
-    done < <(git ls-files "$1")
+    done < <(git ls-files -z -- "$1")
     return 1
 }
 
