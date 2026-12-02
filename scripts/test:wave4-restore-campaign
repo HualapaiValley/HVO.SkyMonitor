@@ -4,6 +4,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import datetime as dt
+from decimal import Decimal
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -23,7 +25,9 @@ sys.dont_write_bytecode = True
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS / "lib"))
 
-from wave4_restore_campaign import CampaignOptions, QualificationError, RestoreApi, run_campaign
+from wave4_restore_campaign import (
+    EVIDENCE, MANIFEST, MAX_EXPECTED_ITEMS_JSON, CampaignOptions, QualificationError, RestoreApi, main, run_campaign, utc_now,
+)
 
 
 PATH = "/api/v1/operations/silo/restore/"
@@ -32,12 +36,14 @@ HEADER_VALUE = "Bearer " + SECRET
 END = "2026-11-28T08:00:00Z"
 END_TIME = dt.datetime.fromisoformat(END.replace("Z", "+00:00"))
 START = "2026-11-28T07:00:00Z"
-EVIDENCE = "restore-campaign-evidence.json"
 REMOTE = b"r" * 100
 CACHED = b"p" * 60
 LOCAL = b"l" * 30
 TELEMETRY = {"configuredCacheBytes": 100, "peakPhysicalCacheBytes": 8192, "peakStagingBytes": 4096,
              "concurrentAdmissionsCount": 2, "concurrentPublicationsCount": 3, "concurrentCatchUpCount": 1}
+RESTART_WITNESS = {"writerBefore": "writer-start-1", "writerAfter": "writer-start-2", "ready": True}
+LEASE_WITNESS = {"expiryObserved": True, "pinActiveAtExpiry": True}
+DEFAULT = object()
 
 
 def digest_bytes(body):
@@ -61,17 +67,22 @@ class RestoreFixture:
     def __init__(self):
         self.archive_payload = REMOTE
         self.requests = []
+        self.status_requests = 0
+        self.status_response = (404, {})
         self.contract_errors = []
         self.restarted = False
         self.restart_marker = None
         self.drift_after_restart = False
-        self.duplicate_in_plan = False
+        self.entries_edit = None
         self.batch_edit = None
         self.plan_edit = None
         self.batch_failures = 0
+        self.interrupt_marker = None
         self.truncate_batch = False
         self.batch_delayed = False
         self.file_conflicts = 0
+        self.file_503_states = []
+        self.file_truncations = 0
         self.availability_epoch = 0
         self.file_fault = None
         self.redirect = None
@@ -99,13 +110,20 @@ class RestoreFixture:
         if self.alias:
             first["inputs"].append({**first["inputs"][0], "id": "alias-for-item-1", "role": "science"})
         second = [receipt(2, "preview", CACHED, "archive", True), receipt(3, "manifest", LOCAL, "local")]
-        if self.duplicate_in_plan:
-            second[0] = first
-        return [(1, [first]), (2, second)]
+        entries = [(1, [first]), (2, second)]
+        if self.entries_edit is not None:
+            self.entries_edit(entries)
+        return entries
 
     def expected(self):
-        return [{"input": item, "bytes": row["bytes"], "version": row["version"]}
-                for _, rows in self.entries() for row in rows for item in row["inputs"]]
+        items = {}
+        for _, rows in self.entries():
+            for row in rows:
+                for item in row["inputs"]:
+                    key = item["kind"], item["id"], item["revision"]
+                    if key not in items or item["required"]:
+                        items[key] = {"input": item, "bytes": row["bytes"], "version": row["version"]}
+        return list(items.values())
 
     def writer_restarted(self):
         return self.restarted or (self.restart_marker is not None and self.restart_marker.exists())
@@ -159,6 +177,9 @@ class RestoreFixture:
             if self.batch_failures:
                 self.batch_failures -= 1
                 return handler.respond(503, SECRET.encode())
+            if self.interrupt_marker is not None and self.interrupt_marker.exists():
+                self.interrupt_marker.unlink()
+                return handler.respond(503, b"")
             if self.truncate_batch:
                 self.truncate_batch = False
                 return handler.respond(200, b'{"state":', length=100)
@@ -179,8 +200,12 @@ class RestoreFixture:
             self.file_conflicts -= 1
             self.availability_epoch += 1
             return handler.reply_json(409, {"state": "retrieval-required", "debug": SECRET})
-        source = {"raw": self.archive_payload, "science": self.archive_payload, "preview": CACHED, "manifest": LOCAL}
-        content = source[data["input"]["role"]]
+        if self.file_503_states:
+            state = self.file_503_states.pop(0)
+            self.availability_epoch += 1
+            return handler.reply_json(503, {"state": state, "debug": SECRET})
+        source = {"objects/1": self.archive_payload, "objects/2": CACHED, "objects/3": LOCAL}
+        content = source[found["version"]["key"]]
         content_hash = data["input"]["sha256"]
         if self.file_fault in (404, 410, 409):
             state = {404: "missing", 410: "policy-expired", 409: "integrity-failed"}[self.file_fault]
@@ -201,6 +226,9 @@ class RestoreFixture:
         if self.file_fault == "short":
             return handler.respond(200, content[:-1], headers=headers)
         if self.file_fault == "truncated":
+            return handler.respond(200, content[:-1], headers=headers, length=len(content))
+        if self.file_truncations:
+            self.file_truncations -= 1
             return handler.respond(200, content[:-1], headers=headers, length=len(content))
         if self.hold_open and data["input"]["role"] == "raw" and not self.expiry_exercised:
             handler.start(200, len(content), headers)
@@ -234,6 +262,16 @@ class RestoreHandler(BaseHTTPRequestHandler):
     def reply_json(self, status, record):
         self.respond(status, json.dumps(record).encode(), {"Content-Type": "application/json"})
 
+    def do_GET(self):
+        fixture = self.server.fixture
+        fixture.status_requests += 1
+        if self.headers.get("Authorization") != HEADER_VALUE or self.headers.get("X-Owner-Mode") != "read-write":
+            return self.reply_json(401, {"state": "unauthorized"})
+        if self.path != PATH.removesuffix("restore/") + "status":
+            fixture.contract_errors.append("unexpected status path")
+            return self.reply_json(404, {})
+        self.reply_json(*fixture.status_response)
+
     def do_POST(self):
         fixture = self.server.fixture
         route = self.path.removeprefix(PATH)
@@ -261,6 +299,10 @@ class CampaignTests(unittest.TestCase):
         self.header_file.chmod(0o600)
         self.output = self.root / "evidence"
         self.fixture = RestoreFixture()
+        self.seconds = Decimal(0)
+        self.planning_seconds = Decimal(0)
+        self.batch_seconds = Decimal(0)
+        self.raw_file_seconds = Decimal("0.000001")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), RestoreHandler)
         self.server.fixture = self.fixture
         self.server_thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -268,7 +310,8 @@ class CampaignTests(unittest.TestCase):
         self.addCleanup(self.stop_server)
         self.options = CampaignOptions(f"http://127.0.0.1:{self.server.server_port}", self.header_file, self.output, END,
                                        window="hour", page_size=1, restart_after_batch=1, retry_delay_seconds=0,
-                                       same_route_tcp_mbps=1000, allow_loopback_http=True)
+                                       pin_min_bytes=2, same_route_tcp_mbps=1000, allow_loopback_http=True,
+                                       interrupt_batch_hook=self.interrupt)
 
     def stop_server(self):
         self.fixture.pin_release.set()
@@ -285,20 +328,59 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(digest_bytes(content), audit["checkpointSha256"])
         state = json.loads(content)
         self.assertEqual(state["next"]["afterGroup"], "publication-1")
-        self.assertEqual(state["completedItems"][0]["version"]["versionId"], "version-1")
+        self.assertEqual({item["version"]["versionId"] for item in state["completedItems"]},
+                         {row["version"]["versionId"] for row in self.fixture.entries()[0][1]})
         self.assertIn("selectionSha256", state)
         self.assertIn("availabilitySha256", state)
         self.assertRegex(state["nextSelectionSha256"], "^[a-f0-9]{64}$")
         self.fixture.restarted = True
+        return RESTART_WITNESS
 
-    def qualify(self, *, options=None, sample=None, expected=None, lease_hook=None, restart_hook=None):
-        times = iter((0, 1e-6) * 3)
-        return run_campaign(options or self.options, restart_hook=restart_hook or self.restart,
-                            lease_expiry_hook=lease_hook, telemetry_probe=sample or (lambda _: TELEMETRY),
-                            expected_items=expected, clock=lambda: next(times))
+    def interrupt(self, audit):
+        self.assertEqual(audit["batch"], 1)
+        self.assertRegex(audit["selectionSha256"], "^[a-f0-9]{64}$")
+        self.fixture.batch_failures += 1
+        return {"triggered": True}
+
+    def qualify(self, *, options=None, sample=None, expected=DEFAULT, lease_hook=DEFAULT, restart_hook=DEFAULT):
+        options = replace(options or self.options, output=self.output)
+        self.seconds = Decimal(0)
+        if expected is DEFAULT:
+            expected = {window: self.fixture.expected() for window in ("hour", "day", "week")}
+        if restart_hook is DEFAULT:
+            restart_hook = self.restart if options.restart_after_batch is not None else None
+        if lease_hook is DEFAULT:
+            lease_hook = lambda _: LEASE_WITNESS
+        api_json = RestoreApi.json
+        verify_file = RestoreApi.verify_file
+
+        def timed_json(api, route, payload):
+            self.seconds += self.planning_seconds if route == "plan" else self.batch_seconds
+            return api_json(api, route, payload)
+
+        def timed_file(api, item, length, on_open):
+            verify_file(api, item, length, on_open)
+            if item["id"] == "item-1":
+                self.seconds += self.raw_file_seconds
+
+        with patch.object(RestoreApi, "json", timed_json), patch.object(RestoreApi, "verify_file", timed_file):
+            return run_campaign(options, restart_hook=restart_hook, lease_expiry_hook=lease_hook,
+                                telemetry_probe=sample or (lambda _: TELEMETRY), expected_items=expected,
+                                clock=lambda: self.seconds)
 
     def record(self):
         return json.loads((self.output / EVIDENCE).read_bytes())
+
+    def assert_manifest(self, verdict):
+        path = self.output / MANIFEST
+        result = subprocess.run([str(SCRIPTS / "verify:wave4-silo-evidence"), "--manifest", str(path), "--json"],
+                                capture_output=True, check=True, text=True, timeout=10)
+        self.assertEqual(json.loads(result.stdout)["verdict"], verdict)
+        manifest = json.loads(path.read_bytes())
+        self.assertEqual(manifest["tracks"]["populated"]["results"], {"evidence": [EVIDENCE]})
+        self.assertEqual({entry["path"] for entry in manifest["artifacts"]},
+                         {file.name for file in self.output.iterdir()} - {MANIFEST})
+        return manifest
 
     def assert_failure(self, reason, **kwargs):
         with self.assertRaisesRegex(QualificationError, reason) as rejected:
@@ -330,6 +412,10 @@ class CampaignTests(unittest.TestCase):
         self.assertTrue(report["stablePaginationAndRestartVerified"])
         self.assertTrue(report["exactVersionsAndChecksumsVerified"])
         self.assertTrue(report["concurrentRestoreAndCatchUpVerified"])
+        self.assertTrue(report["leasePinAcrossExpiryVerified"])
+        self.assertTrue(report["batchInterruptionAudit"]["triggered"])
+        self.assertTrue(report["batchInterruptionAudit"]["retryObserved"])
+        self.assertEqual(report["interruptedBatchRetries"], 1)
         self.assertEqual(report["verifiedRemoteBytes"], 3 * len(REMOTE))
         self.assertEqual(report["verifiedLocalBytes"], 3 * len(LOCAL))
         self.assertEqual(report["cacheReuseBytes"], 3 * len(CACHED))
@@ -349,13 +435,13 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(report["windows"]["week"]["selection"]["fromUtc"], "2026-11-21T08:00:00Z")
         batches = [(request, restarted) for route, request, restarted in self.fixture.requests if route == "batch"]
         self.assertFalse(batches[0][1])
-        self.assertTrue(batches[1][1])
-        self.assertEqual(batches[1][0]["request"]["cursor"]["afterGroup"], "publication-1")
+        self.assertTrue(batches[2][1])
+        self.assertEqual(batches[2][0]["request"]["cursor"]["afterGroup"], "publication-1")
         first, second = report["windows"]["hour"]["batches"]
         self.assertEqual(json.loads((self.output / second["checkpointFile"]).read_bytes())["previousCheckpointSha256"],
                          first["checkpointSha256"])
         self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o700)
-        self.assertEqual(len(list(self.output.iterdir())), 7)
+        self.assertEqual(len(list(self.output.iterdir())), 8)
         for path in self.output.iterdir():
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertNotIn(SECRET.encode(), path.read_bytes())
@@ -363,6 +449,7 @@ class CampaignTests(unittest.TestCase):
         recorded = (self.output / EVIDENCE).read_bytes()
         self.assertEqual(recorded, (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode())
         self.assertEqual(len([request for route, request, _ in self.fixture.requests if route == "file"]), 9)
+        self.assert_manifest("blocked")
 
     def test_alias_inputs_are_each_verified_without_double_counting_bytes(self):
         self.fixture.alias = True
@@ -386,24 +473,130 @@ class CampaignTests(unittest.TestCase):
 
     def test_checkpoint_tampering_during_restart_is_fatal(self):
         def rewrite(audit):
-            self.restart(audit)
+            witness = self.restart(audit)
             (self.output / audit["checkpointFile"]).write_text("{}")
+            return witness
 
         self.assert_failure("checkpoint changed", restart_hook=rewrite)
-        self.assertEqual(len([route for route, _, _ in self.fixture.requests if route == "batch"]), 1)
+        batches = [request for route, request, _ in self.fixture.requests if route == "batch"]
+        self.assertTrue(all(not request["request"]["cursor"]["afterGroup"] for request in batches))
 
-    def test_duplicate_identity_across_planned_pages_is_fatal(self):
-        self.fixture.duplicate_in_plan = True
-        self.assert_failure("pagination repeated an input identity")
+    @staticmethod
+    def share_raw(entries):
+        raw = entries[0][1][0]
+        repeated = deepcopy(raw)
+        repeated["reused"] = True
+        entries[1][1].append(repeated)
+        return raw, repeated
+
+    def test_shared_dependencies_verify_once_and_required_is_ored_across_pages(self):
+        def shared(entries):
+            raw, repeated = self.share_raw(entries)
+            raw["inputs"][0]["required"] = False
+            repeated["inputs"].append({**repeated["inputs"][0], "id": "shared-science", "role": "science"})
+
+        self.fixture.entries_edit = shared
+        expected = self.fixture.expected()
+        self.assertTrue(next(item["input"]["required"] for item in expected if item["input"]["id"] == "item-1"))
+        report = self.qualify(expected={"hour": expected})
+        self.assertEqual(report["verdict"], "passed")
+        window = report["windows"]["hour"]
+        self.assertEqual(window["expectedItems"], 4)
+        self.assertEqual(window["verifiedItems"], 4)
+        self.assertEqual(window["selectionBytes"], len(REMOTE) + len(CACHED) + len(LOCAL))
+        self.assertEqual(window["verifiedRemoteBytes"], len(REMOTE))
+        self.assertEqual(window["totalRestoredBytes"], window["selectionBytes"])
+        self.assertEqual([batch["verifiedItems"] for batch in window["batches"]], [1, 3])
+        calls = [request["input"]["id"] for route, request, _ in self.fixture.requests if route == "file"]
+        self.assertCountEqual(calls, ["item-1", "item-2", "item-3", "shared-science"])
+
+    def test_a_shared_version_reused_then_fetched_is_credited_once_to_the_fetch(self):
+        def shared(entries):
+            raw, repeated = self.share_raw(entries)
+            raw["reused"], repeated["reused"] = True, False
+            repeated["inputs"][0]["required"] = False
+
+        self.fixture.entries_edit = shared
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        first, second = report["windows"]["hour"]["batches"]
+        self.assertEqual(first["verifiedRemoteBytes"] + first["cacheReuseBytes"], 0)
+        self.assertEqual(second["verifiedRemoteBytes"], len(REMOTE))
+        self.assertEqual(report["verifiedRemoteBytes"], len(REMOTE))
+        self.assertEqual(report["cacheReuseBytes"], len(CACHED))
+
+    def test_shared_input_metadata_drift_is_fatal(self):
+        self.fixture.entries_edit = self.share_raw
+        mutations = {
+            "sha256": lambda row: row["inputs"][0].update(sha256="0" * 64),
+            "bytes": lambda row: row.update(bytes=row["bytes"] + 1),
+            "role": lambda row: row["inputs"][0].update(role="calibration"),
+            "version": lambda row: row["version"].update(versionId="other-version"),
+        }
+        for name, change in mutations.items():
+            with self.subTest(field=name):
+                self.output = self.root / name
+
+                def mutate(plan):
+                    if plan["page"]["afterGroup"]:
+                        change(plan["objects"][-1])
+                        plan["onlineBytes"] = sum(row["bytes"] for row in plan["objects"])
+
+                self.fixture.plan_edit = mutate
+                self.assert_failure("changed a shared input")
         self.assertFalse(any(route == "batch" for route, _, _ in self.fixture.requests))
 
-    def test_duplicate_physical_version_across_pages_is_fatal(self):
+    def test_shared_physical_version_metadata_drift_is_fatal_with_distinct_aliases(self):
+        self.fixture.entries_edit = self.share_raw
+        mutations = {
+            "sha256": lambda row: row["inputs"][0].update(sha256="0" * 64),
+            "bytes": lambda row: row.update(bytes=row["bytes"] + 1),
+            "tier": lambda row: row["version"].update(tier="cold"),
+            "source": lambda row: row["version"].update(source="changed"),
+        }
+        for name, change in mutations.items():
+            with self.subTest(field=name):
+                self.output = self.root / name
+
+                def mutate(plan):
+                    if plan["page"]["afterGroup"]:
+                        row = plan["objects"][-1]
+                        row["inputs"][0]["id"] = "other-identity"
+                        change(row)
+                        plan["onlineBytes"] = sum(entry["bytes"] for entry in plan["objects"])
+
+                self.fixture.plan_edit = mutate
+                self.assert_failure("changed a shared object version")
+        self.assertFalse(any(route == "batch" for route, _, _ in self.fixture.requests))
+
+    def test_duplicate_publications_across_pages_are_fatal(self):
+        def duplicate_publication(plan):
+            plan["publications"][0]["groupId"] = "publication-1"
+
+        self.fixture.plan_edit = duplicate_publication
+        self.assert_failure("pagination repeated a publication")
+        self.assertFalse(any(route == "batch" for route, _, _ in self.fixture.requests))
+
+    def test_shared_identity_receipt_is_checked_again_before_skipping_its_stream(self):
+        self.fixture.entries_edit = self.share_raw
+
+        def drift(request, result):
+            if request["request"]["cursor"]["afterGroup"]:
+                result["objects"][-1]["inputs"][0]["role"] = "calibration"
+
+        self.fixture.batch_edit = drift
+        report = self.assert_failure("changed a planned input")
+        self.assertEqual(len(report["windows"]["hour"]["batches"]), 1)
+
+    def test_duplicate_physical_version_within_one_page_is_fatal(self):
         def duplicate_version(plan):
-            if plan["page"]["afterGroup"]:
-                plan["objects"][0]["version"] = self.fixture.entries()[0][1][0]["version"]
+            row = deepcopy(plan["objects"][0])
+            row["inputs"][0]["id"] = "another-alias"
+            plan["objects"].append(row)
+            plan["onlineBytes"] += row["bytes"]
 
         self.fixture.plan_edit = duplicate_version
-        self.assert_failure("pagination repeated an exact object version")
+        self.assert_failure("page repeated an exact object version")
 
     def test_duplicate_identity_from_batch_is_fatal(self):
         def duplicate(_, result):
@@ -445,9 +638,12 @@ class CampaignTests(unittest.TestCase):
         self.fixture.file_fault = "short"
         self.assert_failure("byte length mismatch")
 
-    def test_wrong_streamed_byte_length_is_fatal(self):
+    def test_persistently_truncated_stream_exhausts_bounded_retries(self):
         self.fixture.file_fault = "truncated"
-        self.assert_failure("byte length mismatch")
+        report = self.assert_failure("retry limit reached \\(interrupted stream\\)",
+                                     options=replace(self.options, interrupt_batch_hook=None))
+        self.assertEqual(len([route for route, _, _ in self.fixture.requests if route == "file"]), 3)
+        self.assertFalse(report["leasePinAcrossExpiryVerified"])
 
     def test_file_byte_length_and_digest_verify_with_chunked_framing(self):
         self.fixture.file_fault = "chunked"
@@ -455,7 +651,7 @@ class CampaignTests(unittest.TestCase):
 
     def test_interrupted_batch_503_retries_same_request(self):
         self.fixture.batch_failures = 1
-        report = self.qualify()
+        report = self.qualify(options=replace(self.options, interrupt_batch_hook=None))
         self.assertEqual(report["verdict"], "passed")
         self.assertEqual(report["interruptedBatchRetries"], 1)
         self.assertEqual(report["windows"]["hour"]["retryAudit"],
@@ -467,7 +663,7 @@ class CampaignTests(unittest.TestCase):
 
     def test_interrupted_batch_body_retries_same_request(self):
         self.fixture.truncate_batch = True
-        report = self.qualify()
+        report = self.qualify(options=replace(self.options, interrupt_batch_hook=None))
         self.assertEqual(report["verdict"], "passed")
         self.assertEqual(report["interruptedBatchRetries"], 1)
         self.assertEqual(report["windows"]["hour"]["retryAudit"][0]["reason"], "interrupted response")
@@ -483,7 +679,7 @@ class CampaignTests(unittest.TestCase):
         self.fixture.batch_delayed = True
         report = self.qualify()
         self.assertEqual(report["verdict"], "passed")
-        self.assertEqual(report["windows"]["hour"]["retryAudit"][0]["reason"], "retrieval-required")
+        self.assertEqual(report["windows"]["hour"]["retryAudit"][-1]["reason"], "retrieval-required")
         page = report["windows"]["hour"]["batches"][0]
         self.assertNotEqual(page["plannedAvailabilitySha256"], page["availabilitySha256"])
 
@@ -514,12 +710,129 @@ class CampaignTests(unittest.TestCase):
         report = self.qualify(lease_hook=witness)
         self.assertEqual(report["verdict"], "passed")
         self.assertTrue(report["leasePinAcrossExpiryVerified"])
-        self.assertEqual(report["windows"]["hour"]["retryAudit"],
-                         [{"route": "file", "batch": 1, "retry": 1, "reason": "retrieval-required"}])
+        self.assertEqual(report["windows"]["hour"]["retryAudit"][-1],
+                         {"route": "file", "batch": 1, "retry": 2, "reason": "retrieval-required"})
         requests = [request for route, request, _ in self.fixture.requests if route == "batch"]
-        self.assertEqual(requests[0]["request"], requests[1]["request"])
-        self.assertEqual(requests[0]["selectionSha256"], requests[1]["selectionSha256"])
-        self.assertNotEqual(requests[0]["availabilitySha256"], requests[1]["availabilitySha256"])
+        self.assertEqual(requests[1]["request"], requests[2]["request"])
+        self.assertEqual(requests[1]["selectionSha256"], requests[2]["selectionSha256"])
+        self.assertNotEqual(requests[1]["availabilitySha256"], requests[2]["availabilitySha256"])
+
+    def test_file_503_retries_only_transient_states_and_rechecks_the_page(self):
+        for state in ("availability-changed", "temporarily-unavailable", "cache-in-use"):
+            with self.subTest(state=state):
+                self.output = self.root / state
+                self.fixture.restarted = False
+                self.fixture.requests.clear()
+                self.fixture.file_503_states = [state]
+                report = self.qualify()
+                self.assertEqual(report["verdict"], "passed")
+                self.assertEqual(report["windows"]["hour"]["retryAudit"][-1]["reason"], state)
+                batches = [request for route, request, _ in self.fixture.requests if route == "batch"]
+                self.assertEqual(batches[1]["request"], batches[2]["request"])
+                self.assertNotEqual(batches[1]["availabilitySha256"], batches[2]["availabilitySha256"])
+
+    def test_fatal_or_unknown_file_503_does_not_retry(self):
+        states = ("cache-limit", "space-unavailable", "cache-unavailable", "unverified", SECRET, ["cache-in-use"])
+        for number, state in enumerate(states):
+            with self.subTest(state=state):
+                self.output = self.root / f"refused-{number}"
+                self.fixture.requests.clear()
+                self.fixture.file_503_states = [state]
+                report = self.assert_failure("HTTP 503", options=replace(self.options, interrupt_batch_hook=None))
+                self.assertEqual(report["windows"]["hour"]["retryAudit"], [])
+                self.assertEqual([route for route, _, _ in self.fixture.requests].count("file"), 1)
+
+    def test_file_retry_reuses_verified_inputs_and_preserves_proven_remote_credit(self):
+        def move_preview(entries):
+            entries[0][1].insert(0, entries[1][1].pop(0))
+
+        self.fixture.entries_edit = move_preview
+        attempts = []
+
+        def after_batch(request, result):
+            if not request["request"]["cursor"]["afterGroup"]:
+                attempts.append(result)
+                if len(attempts) == 2:
+                    result["objects"][1]["reused"] = True
+
+        def truncate_raw(api, item, length, on_open):
+            if item["role"] == "raw" and len(attempts) == 1:
+                self.fixture.file_truncations = 1
+            return original(api, item, length, on_open)
+
+        self.fixture.batch_edit = after_batch
+        original = RestoreApi.verify_file
+        with patch.object(RestoreApi, "verify_file", truncate_raw):
+            report = self.qualify()
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["verifiedRemoteBytes"], len(REMOTE))
+        self.assertEqual(report["cacheReuseBytes"], len(CACHED))
+        self.assertEqual(report["windows"]["hour"]["retryAudit"][-1]["reason"], "interrupted stream")
+        files = [request["input"]["id"] for route, request, _ in self.fixture.requests if route == "file"]
+        self.assertEqual(files, ["item-2", "item-1", "item-1", "item-3"])
+
+    def test_incomplete_batch_credits_exact_fresh_objects_reused_after_retry(self):
+        def move_preview(entries):
+            entries[0][1].append(entries[1][1].pop(0))
+
+        self.fixture.entries_edit = move_preview
+        attempts = []
+
+        def after_batch(request, result):
+            if not request["request"]["cursor"]["afterGroup"]:
+                attempts.append(result)
+                if len(attempts) == 1:
+                    result.update(state="incomplete", next=None)
+                    result["objects"][1].update(state="temporarily-unavailable", reused=False, version=None)
+                else:
+                    result["objects"][0]["reused"] = True
+
+        self.fixture.batch_edit = after_batch
+        report = self.qualify(options=replace(self.options, interrupt_batch_hook=None))
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["interruptedBatchRetries"], 1)
+        self.assertEqual(report["verifiedRemoteBytes"], len(REMOTE))
+        self.assertEqual(report["cacheReuseBytes"], len(CACHED))
+        self.assertEqual(report["windows"]["hour"]["batches"][0]["verifiedRemoteBytes"], len(REMOTE))
+
+    def test_pin_chooses_largest_member_even_after_a_manifest_and_smaller_member(self):
+        def manifest_and_preview_first(entries):
+            entries[0][1][:], entries[1][1][:] = list(reversed(entries[1][1])), entries[0][1][:]
+
+        self.fixture.entries_edit = manifest_and_preview_first
+        self.fixture.hold_open = True
+
+        def witness(audit):
+            self.assertTrue(self.fixture.pin_open.wait(1))
+            self.assertEqual((audit["batch"], audit["inputKind"], audit["inputRole"], audit["inputId"], audit["inputBytes"]),
+                             (2, "member", "raw", "item-1", len(REMOTE)))
+            self.fixture.expiry_exercised = True
+            self.fixture.pin_release.set()
+            return LEASE_WITNESS
+
+        setsockopt = socket.socket.setsockopt
+        buffers = []
+
+        def record_buffer(sock, level, option, value):
+            result = setsockopt(sock, level, option, value)
+            if (level, option) == (socket.SOL_SOCKET, socket.SO_RCVBUF):
+                buffers.append(value)
+            return result
+
+        with patch.object(socket.socket, "setsockopt", record_buffer):
+            report = self.qualify(lease_hook=witness)
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual((report["leasePinAudit"]["inputRevision"], report["leasePinAudit"]["inputRole"]), ("r1", "raw"))
+        self.assertTrue(report["leasePinAudit"]["verified"])
+        self.assertEqual(buffers[0], 16 * 1024)
+        self.assertEqual(len(buffers), 2)
+
+    def test_pin_minimum_fails_without_falling_back_to_smaller_members(self):
+        report = self.qualify(options=replace(self.options, pin_min_bytes=len(REMOTE) + 1),
+                              lease_hook=lambda _: self.fail("the pin hook ran on an undersized member"))
+        self.assertEqual(report["verdict"], "failed")
+        self.assertFalse(report["leasePinAcrossExpiryVerified"])
+        self.assertIn("no restore member met the 101-byte minimum for the lease expiry exercise", report["reasons"])
 
     def test_unwitnessed_lease_expiry_is_fatal(self):
         report = self.assert_failure("active pin were not witnessed",
@@ -554,9 +867,11 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(report["verifiedRemoteBytes"], 0)
 
     def test_selection_equal_to_configured_cache_cannot_pass(self):
+        self.fixture.entries_edit = self.share_raw
         size = len(REMOTE) + len(CACHED) + len(LOCAL)
         report = self.qualify(sample=lambda _: {**TELEMETRY, "configuredCacheBytes": size})
         self.assertFalse(report["selectionExceedsCache"])
+        self.assertEqual(report["selectionBytes"], size)
         self.assertEqual(report["verdict"], "failed")
 
     def test_uninstalled_zero_cache_limit_is_refused(self):
@@ -568,6 +883,7 @@ class CampaignTests(unittest.TestCase):
         report = self.qualify(sample=lambda _: {**TELEMETRY, "concurrentAdmissionsCount": 0})
         self.assertEqual(report["verdict"], "insufficient-overlap")
         self.assertFalse(report["concurrentRestoreAndCatchUpVerified"])
+        self.assert_manifest("blocked")
 
     def test_zero_publications_yields_insufficient_overlap(self):
         report = self.qualify(sample=lambda _: {**TELEMETRY, "concurrentPublicationsCount": 0})
@@ -583,6 +899,67 @@ class CampaignTests(unittest.TestCase):
         self.assertLess(report["budgets"]["restoreToTcpFraction"], 0.7)
         self.assertEqual(report["budgets"]["restoreHourMbps"], 800)
 
+    def test_decimal_floors_reject_values_that_round_up_in_binary64(self):
+        self.fixture.archive_payload = b"r" * 700
+        self.raw_file_seconds = Decimal("0.000008")
+        boundaries = ((Decimal("1000"), "passed"), (Decimal("1000.0000000000000000000000000000000000001"), "failed"))
+        for number, (baseline, verdict) in enumerate(boundaries):
+            with self.subTest(floor="ratio", verdict=verdict):
+                self.output = self.root / f"ratio-{number}"
+                self.fixture.restarted = False
+                report = self.qualify(options=replace(self.options, same_route_tcp_mbps=baseline))
+                self.assertEqual(report["verdict"], verdict)
+                self.assertEqual(report["budgets"]["restoreHourMbps"], 700)
+                self.assertEqual(report["budgets"]["restoreToTcpFraction"] == 0.7, verdict == "passed")
+
+        self.output = self.root / "mbps"
+        self.fixture.restarted = False
+        self.fixture.archive_payload = b"r" * 655
+        self.raw_file_seconds = Decimal("0.0000080000000000000000000001")
+        report = self.qualify(options=replace(self.options, same_route_tcp_mbps=900))
+        self.assertEqual(report["verdict"], "failed")
+        self.assertLess(report["budgets"]["restoreHourMbps"], 655)
+        self.assertIn("hour verified remote restore throughput is below 655 Mbps", report["reasons"])
+
+    def test_transfer_metrics_exclude_planning_control_and_retry_backoff(self):
+        self.batch_seconds = Decimal("0.0000001")
+        self.raw_file_seconds = Decimal("0.0000007")
+        unpaused = self.qualify()["windows"]["hour"]
+        self.fixture.restarted = False
+        self.output = self.root / "paused"
+        self.planning_seconds = Decimal(90)
+
+        def delayed(hook, seconds):
+            def run(context):
+                self.seconds += seconds
+                return hook(context)
+            return run
+
+        def simulate_backoff(seconds):
+            self.seconds += Decimal(str(seconds))
+
+        options = replace(self.options, retry_delay_seconds=5, interrupt_batch_hook=delayed(self.interrupt, 45))
+        with patch("wave4_restore_campaign.time.sleep", side_effect=simulate_backoff) as sleep:
+            report = self.qualify(options=options, restart_hook=delayed(self.restart, 120),
+                                  lease_hook=delayed(lambda _: LEASE_WITNESS, 330))
+        self.assertEqual(report["verdict"], "passed")
+        paused = report["windows"]["hour"]
+        sleep.assert_called_once_with(5)
+        self.assertEqual(unpaused["transferElapsedSeconds"], 1e-6)
+        self.assertEqual(paused["transferElapsedSeconds"], unpaused["transferElapsedSeconds"])
+        self.assertEqual(paused["controlPauseSeconds"], 495)
+        self.assertEqual(paused["wallElapsedSeconds"], 860.000001)
+        self.assertEqual(paused["restoreMbps"], unpaused["restoreMbps"])
+        self.assertEqual(paused["restoreToTcpFraction"], unpaused["restoreToTcpFraction"])
+
+    def test_zero_and_negative_transfer_timing_fail_closed(self):
+        self.raw_file_seconds = Decimal(0)
+        self.assert_failure("transfer time must be positive")
+        self.output = self.root / "backwards"
+        self.fixture.restarted = False
+        self.raw_file_seconds = Decimal("-0.000001")
+        self.assert_failure("clock moved backwards")
+
     def test_missing_baseline_and_peak_measurement_cannot_pass(self):
         sample = {key: value for key, value in TELEMETRY.items() if key != "peakStagingBytes"}
         report = self.qualify(options=replace(self.options, same_route_tcp_mbps=None), sample=lambda _: sample)
@@ -593,9 +970,86 @@ class CampaignTests(unittest.TestCase):
 
     def test_writer_restart_is_required_for_passing_pagination_evidence(self):
         options = replace(self.options, restart_after_batch=None)
-        report = run_campaign(options, telemetry_probe=lambda _: TELEMETRY, clock=iter((0, 1e-6)).__next__)
+        report = self.qualify(options=options)
         self.assertEqual(report["verdict"], "failed")
         self.assertFalse(report["stablePaginationAndRestartVerified"])
+        self.assertEqual(report["reasons"], ["writer restart and multi-batch resumption were not verified"])
+
+    def test_restart_needs_witness_of_a_changed_ready_writer(self):
+        self.assert_failure("writer restart and readiness were not witnessed", restart_hook=lambda _: None)
+        self.output = self.root / "unchanged-writer"
+        report = self.assert_failure("restart witness must show a changed writer identity",
+                                     restart_hook=lambda _: {**RESTART_WITNESS, "writerAfter": RESTART_WITNESS["writerBefore"]})
+        self.assertFalse(report["stablePaginationAndRestartVerified"])
+        self.assert_manifest("fail")
+
+    def test_expected_items_from_the_plan_alone_cannot_pass(self):
+        report = self.qualify(expected=None)
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual(report["windows"]["hour"]["expectedItemsSource"], "plan")
+        self.assertEqual(report["reasons"], ["hour restore lacks independent expected items"])
+
+    def test_missing_lease_expiry_witness_cannot_pass(self):
+        report = self.qualify(lease_hook=None)
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual(report["reasons"], ["lease expiry with an active restore pin was not verified"])
+
+    def test_interruption_hook_claim_without_a_real_retry_cannot_pass(self):
+        for number, hook in enumerate((None, lambda _: {"triggered": False}, lambda _: {"triggered": True})):
+            self.output = self.root / f"unobserved-retry-{number}"
+            self.fixture.restarted = False
+            report = self.qualify(options=replace(self.options, interrupt_batch_hook=hook))
+            self.assertEqual(report["verdict"], "failed")
+            self.assertEqual(report["interruptedBatchRetries"], 0)
+            self.assertEqual(report["reasons"], ["no interrupted batch retry was observed"])
+            if hook is not None:
+                self.assertFalse(report["batchInterruptionAudit"]["retryObserved"])
+
+    def test_status_ceiling_must_match_configured_cache_before_any_transfer(self):
+        self.fixture.status_response = (200, {"restoreCacheMaximumBytes": 99})
+        report = self.assert_failure("configured restore cache size disagrees with Silo status",
+                                     options=replace(self.options, configured_cache_bytes=100))
+        self.assertEqual(report["statusCacheMaximumBytes"], 99)
+        self.assertEqual(self.fixture.status_requests, 1)
+        self.assertEqual(self.fixture.requests, [])
+        self.assert_manifest("fail")
+
+    def test_status_ceiling_can_supply_the_configured_cache_size(self):
+        self.fixture.status_response = (200, {"restoreCacheMaximumBytes": 100})
+        report = self.qualify(sample=lambda _: {key: value for key, value in TELEMETRY.items() if key != "configuredCacheBytes"})
+        self.assertEqual(report["verdict"], "passed")
+        self.assertEqual(report["configuredCacheBytes"], 100)
+        self.assertEqual(self.fixture.status_requests, 1)
+
+    def test_absent_or_null_status_ceiling_leaves_the_configured_limit_in_effect(self):
+        for status in (200, 501):
+            with self.subTest(status=status):
+                self.output = self.root / f"status-{status}"
+                self.fixture.restarted = False
+                self.fixture.status_response = (status, {"restoreCacheMaximumBytes": None})
+                report = self.qualify(options=replace(self.options, configured_cache_bytes=100))
+                self.assertEqual(report["verdict"], "passed")
+                self.assertEqual(report["configuredCacheBytes"], 100)
+                self.assertIsNone(report["statusCacheMaximumBytes"])
+
+    def test_an_oversized_selection_with_one_member_role_does_not_pass(self):
+        def same_role(entries):
+            entries[1][1][0]["inputs"][0]["role"] = "raw"
+
+        self.fixture.entries_edit = same_role
+        report = self.qualify()
+        self.assertEqual(report["verdict"], "failed")
+        self.assertTrue(report["selectionExceedsCache"])
+        self.assertEqual(report["windows"]["hour"]["memberRoles"], ["raw"])
+        self.assertEqual(report["reasons"], ["no oversized restore selection exercised mixed member roles"])
+
+    def test_numeric_options_reject_booleans(self):
+        for name in ("page_size", "restart_after_batch", "max_batch_retries", "retry_delay_seconds", "timeout_seconds",
+                     "lease_expiry_timeout_seconds", "pin_min_bytes", "configured_cache_bytes", "same_route_tcp_mbps"):
+            with self.subTest(option=name), self.assertRaises(QualificationError):
+                self.qualify(options=replace(self.options, **{name: True}))
+        self.assertFalse(self.fixture.requests)
+        self.assertEqual(self.fixture.status_requests, 0)
 
     def test_group_and_world_accessible_owner_headers_refused(self):
         for mode in (0o640, 0o604):
@@ -645,6 +1099,7 @@ class CampaignTests(unittest.TestCase):
         def inject(_):
             (self.output / "restore-checkpoint-hour-000002.json").symlink_to(target)
             self.fixture.restarted = True
+            return RESTART_WITNESS
 
         self.assert_failure("publish a private restore record", restart_hook=inject)
         self.assertEqual(target.read_bytes(), b"original")
@@ -667,6 +1122,14 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "passed")
         self.assertEqual(self.fixture.requests[0][1]["selection"]["roles"], ["raw", "science"])
         self.assertEqual(RestoreApi("http://[::1]:123", {}, True, 1).host, "::1")
+
+    def test_ipv6_literals_without_ports_connect_to_default_ports(self):
+        for url, host, port in (("http://[::1]", "::1", 80), ("https://[2001:db8::5]", "2001:db8::5", 443)):
+            with self.subTest(url=url), patch.object(socket, "create_connection", side_effect=OSError) as connect:
+                api = RestoreApi(url, {}, True, 1)
+                with self.assertRaisesRegex(QualificationError, "could not verify Silo status"):
+                    api.cache_ceiling()
+                connect.assert_called_once_with((host, port), 1, None)
 
     def test_redirect_is_not_followed(self):
         self.fixture.redirect = self.options.base_url + PATH + "file"
@@ -711,19 +1174,63 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(self.record()["reasons"], ["restore campaign interrupted"])
         self.assertEqual(len(list(self.output.glob("restore-checkpoint-*.json"))), 1)
 
+    def test_zero_microseconds_are_recorded_at_fixed_precision(self):
+        with patch("wave4_restore_campaign.dt.datetime") as source:
+            source.now.return_value = END_TIME
+            self.assertEqual(utc_now(), "2026-11-28T08:00:00.000000Z")
+
+    def test_cli_uses_distinct_lease_timeout_and_larger_inventory_limit(self):
+        args = ["--base-url", self.options.base_url, "--owner-headers", str(self.header_file), "--output", str(self.output),
+                "--to-utc", END, "--lease-expiry-command", "lease-observer", "--expected-items", "fixture.json"]
+        for timeout, extra in ((600, []), (740, ["--lease-expiry-timeout-seconds", "740", "--pin-min-bytes", "2"])):
+            with self.subTest(timeout=timeout), patch("wave4_restore_campaign.command_hook") as hook, \
+                    patch("wave4_restore_campaign.read_private_file", return_value=b"{}") as read, \
+                    patch("wave4_restore_campaign.run_campaign", return_value={"verdict": "passed", "reasons": []}) as run, \
+                    patch("builtins.print"):
+                self.assertEqual(main(args + extra), 0)
+                hook.assert_called_once_with("lease-observer", timeout)
+                read.assert_called_once_with(Path("fixture.json"), "expected restore items", MAX_EXPECTED_ITEMS_JSON)
+                options = run.call_args.args[0]
+                self.assertEqual(options.lease_expiry_timeout_seconds, timeout)
+                self.assertEqual(options.pin_min_bytes, 2 if extra else 4 * 1024 * 1024)
+        self.assertGreater(MAX_EXPECTED_ITEMS_JSON, 100 * 1024 * 1024)
+        self.assertGreater(CampaignOptions("", Path(), Path(), END).lease_expiry_timeout_seconds, 300)
+
+    def test_cli_does_not_accept_abbreviated_options(self):
+        result = subprocess.run([str(SCRIPTS / "run:wave4-restore-campaign"), "--base-url", self.options.base_url,
+                                 "--output", str(self.output), "--to-utc", END, "--pin-min", "2"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments: --pin-min", result.stderr)
+
     def test_cli_exit_status_permissions_and_private_output(self):
         self.fixture.archive_payload = b"R" * (48 * 1024 * 1024)
         size = len(self.fixture.archive_payload)
         self.fixture.restart_marker = self.root / "writer-restarted"
-        restart = shlex.join([sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); print(sys.argv[2])",
-                             str(self.fixture.restart_marker), SECRET])
+        self.fixture.interrupt_marker = self.root / "interrupt-batch"
+
+        def witness_command(witness, marker=None):
+            program = "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); " if marker is not None else ""
+            program += f"print({json.dumps(witness)!r})"
+            return shlex.join([sys.executable, "-c", program] + ([str(marker)] if marker is not None else []))
+
+        restart = witness_command(RESTART_WITNESS, self.fixture.restart_marker)
+        interrupt = witness_command({"triggered": True}, self.fixture.interrupt_marker)
+        lease = witness_command(LEASE_WITNESS)
         metrics = {**TELEMETRY, "configuredCacheBytes": size}
-        probe = shlex.join([sys.executable, "-c", f"print({json.dumps(metrics)!r})"])
+        probe = witness_command(metrics)
+        inventory = self.root / "expected.json"
+        inventory.write_text(json.dumps({"hour": self.fixture.expected()}), encoding="utf-8")
+        inventory.chmod(0o600)
+        poison = self.root / "poison"
+        poison.mkdir()
+        (poison / "argparse.py").write_text("raise RuntimeError('unexpected PYTHONPATH')\n", encoding="utf-8")
         args = [str(SCRIPTS / "run:wave4-restore-campaign"), "--base-url", self.options.base_url,
                 "--allow-loopback-http", "--output", str(self.output), "--to-utc", END, "--from-utc", START,
                 "--window", "hour", "--page-size", "1", "--restart-after-batch", "1", "--restart-command", restart,
+                "--interrupt-batch-command", interrupt, "--lease-expiry-command", lease, "--expected-items", str(inventory),
                 "--telemetry-command", probe, "--same-route-tcp-mbps", "500", "--retry-delay-seconds", "0"]
-        with patch.dict(os.environ, OWNER_HEADERS=str(self.header_file)):
+        with patch.dict(os.environ, OWNER_HEADERS=str(self.header_file), PYTHONPATH=str(poison)):
             result = subprocess.run(args, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "passed")
@@ -731,6 +1238,15 @@ class CampaignTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.output / EVIDENCE).stat().st_mode), 0o600)
             self.assertEqual(self.record()["verifiedRemoteBytes"], size)
             self.assertTrue(self.fixture.restart_marker.is_file())
+            self.assert_manifest("blocked")
+            self.output = self.root / "no-restart"
+            args[args.index("--output") + 1] = str(self.output)
+            args[args.index("--restart-command") + 1] = shlex.join([sys.executable, "-c", "pass"])
+            failed = subprocess.run(args, capture_output=True, text=True, timeout=15)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("writer restart hook failed", failed.stderr)
+            self.assertFalse(self.record()["stablePaginationAndRestartVerified"])
+            self.assert_manifest("fail")
             self.fixture.file_fault = 404
             self.output = self.root / "refused"
             args[args.index("--output") + 1] = str(self.output)
