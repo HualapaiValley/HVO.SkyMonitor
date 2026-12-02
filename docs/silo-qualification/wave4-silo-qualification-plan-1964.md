@@ -325,10 +325,11 @@ non-production `deviceId`, `cutMethod` and `cutMethodDetail`, named
 method from `ac-cord-unplug`, `pdu-relay-cut`, `dc-supply-switch`, `ups-output-cut`,
 `breaker-trip` or `poe-port-power-cut`. Describe the exact physical actuator and
 procedure in `cutMethodDetail`. Bind the authorized recovery time limit and exact
-installed release to the device. Software reboot, shutdown, container termination
-and simulated witnesses invalidate a physical trial. Use the
-reviewed qualifier with admission digest normalization and the two-second
-latest-checkpoint rule. Record the tool SHA and fix lineage.
+installed release to the device used for all four windows. Software reboot,
+shutdown, container termination and simulated witnesses invalidate a physical
+trial. Use the reviewed qualifier with the two-second latest-checkpoint rule.
+It validates 64-character raw-admission SHA-256 hex and normalizes it to
+lowercase for comparison. Record the tool SHA and fix lineage.
 [#2126 acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2126)
 · [Verifier correction](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2126#issuecomment-7314405335)
 · [Runbook](../runbooks/cameraagent-silo-runtime.md#abrupt-power-loss-evidence)
@@ -359,7 +360,9 @@ independent equipment event and exact UTC cut time.
 
 After restoring power to the same device, preserve the run root, containers,
 journal and witness. Confirm the changed `/proc/sys/kernel/random/boot_id` and
-matching release checksum list, CameraAgent image ID, Silo pin and `osync`.
+matching release checksum list, CameraAgent image ID and Silo pin. Confirm
+`MINIO_FS_OSYNC=on` in the original and recovered Silo runtime and record `on`
+in `powerLoss.results.osync`.
 Use the original witness (or its verified off-device copy) and the independently
 recorded `CUT_UTC`. Run verify once per window, with a fresh output directory.
 
@@ -369,10 +372,21 @@ recorded `CUT_UTC`. Run verify once per window, with a fresh output directory.
   --root "$QUAL_PARENT/$FAULT_WINDOW" --output "$EVIDENCE_PARENT/$FAULT_WINDOW-verify" --max-seconds 1800
 ```
 
-Pass requires all four windows. The latest matching checkpoint must be at or
-before the cut and ≤ 2 s old, with zero post-cut witness observations. For every
-externally witnessed admission, verify the same capture ID, sequence, length
-and SHA-256 and settled raw. For every acknowledged publication, verify the
+Pass requires all four windows. The latest checkpoint must show the requested
+boundary and occur at or before the cut, with an age of at most two seconds.
+Use the independent cut time for `cutUtc` and the latest witness checkpoint time
+for `checkpointUtc`. Use the bundle’s RFC 3339 UTC format, converting `+00:00` to
+`Z` and preserving fractional seconds. Post-cut checkpoints, admission commits
+and timestamped publication observations fail verification.
+
+Record `bootIdBefore` and `bootIdAfter` as lowercase UUIDs. In chronological
+`cutUtc` order, `bootIdBefore` may be new or equal the immediately preceding
+window’s `bootIdAfter` when that boot is still current. Each `bootIdAfter` must
+differ from `bootIdBefore` in its window and from every boot ID in earlier
+windows.
+
+Verify each externally witnessed admission settles to raw with the same capture
+ID, sequence, length and SHA-256. For every acknowledged publication, verify the
 exact segment, visible catalog row, manifest and required payload versions by
 store/bucket/key/version ID, length and SHA-256. Check catalog consistency and
 resume service with a newly committed capture. Account for each unacknowledged
@@ -382,8 +396,8 @@ visibility, silent data/catalog corruption, lost acknowledged captures or hash
 mismatches. Record verified bytes, throughput, elapsed cut-to-verification and
 recovery workspace against the approved limit and the #1964 baseline. Report
 the gap in the baseline where physical recovery has no recorded value. A
-timeout, unchanged boot ID, missed boundary or witness gap keeps the affected
-window from passing. [Witness boundaries](../../scripts/lib/cameraagent_silo_evidence.py)
+timeout or witness gap keeps the affected window from passing.
+[Witness boundaries](../../scripts/lib/cameraagent_silo_evidence.py)
 
 ## Track 3 — #1975 installed rehearsal and live canary
 
@@ -504,10 +518,9 @@ only.
   for all four windows. Count interrupted groups outside the witnessed publication
   set and classify each as verified visible complete or hidden.
   `elapsedFromCutSeconds` includes restoration and exact verification. Each cut
-  must produce a previously unseen boot ID and occur at or after the previous
-  window’s recovery completion. Set `recordedAt` at or after the last recovery
-  completion. Attach the independent equipment/witness proof, preserved identity
-  checks and verification output.
+  must occur at or after the previous window’s recovery completion. Set
+  `recordedAt` at or after the last recovery completion. Attach the independent
+  equipment/witness proof, preserved identity checks and verification output.
 - **`canary`** records the installed lab and live site observations, their
   approved limits, both fault outcomes and the post-observation sign-off.
   Use the driver’s stage IDs for `rehearsal`. Use `identify-site` as the first
@@ -532,10 +545,10 @@ trusted Python environment. `-P` enables Python’s safe-path mode for stdin and
 keeps the current directory off the implicit import path. The command also
 clears `PYTHONPATH`. `SCHEMA` and `MANIFEST` default to the committed schema and
 example. Set them to the trusted schema path and the selected manifest when
-checking a live bundle. Use RFC 3339 UTC timestamps with a `Z` suffix, hours
-`00`–`23`, minutes and seconds `00`–`59`, and zero to nine fractional digits.
-The checker uses the standard library to validate the date and fails if its
-format self-test fails.
+checking a live bundle. Use RFC 3339 UTC timestamps with a `T` or `t` separator,
+a `Z` or `z` suffix, hours `00`–`23`, minutes and seconds `00`–`59`, and up to
+nine fractional digits. The checker uses the standard library to validate the
+date and fails if its format self-test fails.
 
 ```bash
 SCHEMA=${SCHEMA:-docs/silo-qualification/wave4-silo-qualification-evidence.schema.json}
@@ -667,16 +680,22 @@ def verify_power_loss(results, recorded_at):
     end = epoch_ns(results["authorizedUntilUtc"])
     require(start < end, "invalid power-cut authorization interval")
     seen_boots = set()
+    previous_after = None
     latest_completion = start
     windows = sorted((epoch_ns(row["cutUtc"]), name, row) for name, row in results["faultWindows"].items())
     for cut, name, row in windows:
         gap = cut - epoch_ns(row["checkpointUtc"])
-        require(start <= cut <= end and 0 <= gap <= 2 * NANOSECOND, f"{name}: cut or checkpoint outside permitted interval")
+        require(start <= cut <= end, f"{name}: cut is outside the authorized UTC interval")
+        require(gap >= 0, f"{name}: checkpoint is after the cut")
+        require(gap <= 2 * NANOSECOND, f"{name}: checkpoint is more than 2 seconds before the cut")
         require(cut >= latest_completion, f"{name}: cut precedes the previous window's recovery completion")
         before, after = row["bootIdBefore"], row["bootIdAfter"]
-        seen_boots.add(before)
-        require(after not in seen_boots, f"{name}: power cut must produce a previously unseen boot ID")
-        seen_boots.add(after)
+        require(before == previous_after or before not in seen_boots,
+                f"{name}: bootIdBefore reuses a retired boot ID")
+        require(after != before, f"{name}: bootIdAfter must differ from bootIdBefore")
+        require(after not in seen_boots, f"{name}: bootIdAfter reuses a previously observed boot ID")
+        seen_boots.update((before, after))
+        previous_after = after
         require(row["witnessedAdmissions"] == row["verifiedAdmissions"]
                 and row["witnessedPublications"] == row["verifiedPublications"], f"{name}: missing witness confirmations")
         require(row["interruptedGroups"] == row["visibleCompleteGroups"] + row["hiddenGroups"],
