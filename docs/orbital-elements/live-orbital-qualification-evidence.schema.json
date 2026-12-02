@@ -1,0 +1,528 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HVO.SkyMonitor issue #527 orbital-element qualification evidence",
+  "description": "Private research manifest. Use the protocol validator for timestamps, attempt arithmetic and artifact integrity.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "issue",
+    "executionMode",
+    "runId",
+    "softwareCommit",
+    "createdAt",
+    "verdict",
+    "phases",
+    "artifacts"
+  ],
+  "properties": {
+    "schemaVersion": {"const": "hvo-orbital-qualification-evidence-v1"},
+    "issue": {"const": 527},
+    "executionMode": {"enum": ["live", "synthetic-example"]},
+    "runId": {"$ref": "#/$defs/nonBlank"},
+    "softwareCommit": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "createdAt": {"$ref": "#/$defs/timestamp"},
+    "verdict": {"enum": ["pass", "fail", "blocked"]},
+    "phases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["liveCsv", "populationAudit", "supplementalPolicy", "integrity"],
+      "properties": {
+        "liveCsv": {"$ref": "#/$defs/liveCsvPhase"},
+        "populationAudit": {"$ref": "#/$defs/populationAuditPhase"},
+        "supplementalPolicy": {"$ref": "#/$defs/supplementalPolicyPhase"},
+        "integrity": {"$ref": "#/$defs/integrityPhase"}
+      }
+    },
+    "artifacts": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/artifact"}}
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "phases": {
+            "properties": {
+              "liveCsv": {"properties": {"verdict": {"const": "pass"}}},
+              "populationAudit": {"properties": {"verdict": {"const": "pass"}}},
+              "supplementalPolicy": {"properties": {"verdict": {"const": "pass"}}},
+              "integrity": {"properties": {"verdict": {"const": "pass"}}}
+            }
+          }
+        }
+      },
+      "then": {"properties": {"verdict": {"const": "pass"}}},
+      "else": {"properties": {"verdict": {"enum": ["fail", "blocked"]}}}
+    },
+    {
+      "if": {"properties": {"verdict": {"const": "fail"}}},
+      "then": {
+        "anyOf": [
+          {
+            "properties": {
+              "phases": {"properties": {"liveCsv": {"properties": {"verdict": {"const": "fail"}}}}}
+            }
+          },
+          {
+            "properties": {
+              "phases": {
+                "properties": {"populationAudit": {"properties": {"verdict": {"const": "fail"}}}}
+              }
+            }
+          },
+          {
+            "properties": {
+              "phases": {
+                "properties": {"supplementalPolicy": {"properties": {"verdict": {"const": "fail"}}}}
+              }
+            }
+          },
+          {
+            "properties": {
+              "phases": {"properties": {"integrity": {"properties": {"verdict": {"const": "fail"}}}}}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {"properties": {"executionMode": {"const": "synthetic-example"}}},
+      "then": {
+        "properties": {
+          "verdict": {"not": {"const": "pass"}},
+          "phases": {
+            "properties": {
+              "liveCsv": {"properties": {"verdict": {"not": {"const": "pass"}}}},
+              "populationAudit": {"properties": {"verdict": {"not": {"const": "pass"}}}},
+              "supplementalPolicy": {"properties": {"verdict": {"not": {"const": "pass"}}}},
+              "integrity": {"properties": {"verdict": {"not": {"const": "pass"}}}}
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonBlank": {"type": "string", "minLength": 1, "pattern": "\\S"},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "count": {"type": "integer", "minimum": 0},
+    "milliseconds": {"type": "number", "minimum": 0},
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,126}(?![\\s\\S])",
+          "not": {"const": "manifest.json"}
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "phase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict"],
+      "properties": {
+        "verdict": {"enum": ["pass", "fail", "blocked"]},
+        "note": {"$ref": "#/$defs/nonBlank"},
+        "results": {"type": "object", "minProperties": 1}
+      },
+      "if": {"not": {"required": ["results"]}},
+      "then": {"required": ["note"]}
+    },
+    "liveCsvPhase": {
+      "allOf": [
+        {"$ref": "#/$defs/phase"},
+        {
+          "properties": {"results": {"$ref": "#/$defs/liveCsvResults"}},
+          "if": {"properties": {"verdict": {"const": "pass"}}},
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "required": [
+                  "attempts",
+                  "minimumAttemptGapSeconds",
+                  "conditionalRequestsSent",
+                  "automaticRetries",
+                  "sharedEgressLedgerVerified",
+                  "offlineCacheFallbackVerified"
+                ],
+                "properties": {
+                  "attempts": {
+                    "items": {"$ref": "#/$defs/compliantAttempt"},
+                    "contains": {"required": ["csv"]},
+                    "minContains": 3
+                  },
+                  "minimumAttemptGapSeconds": {"minimum": 7200},
+                  "conditionalRequestsSent": {"const": 0},
+                  "automaticRetries": {"const": 0},
+                  "sharedEgressLedgerVerified": {"const": true},
+                  "offlineCacheFallbackVerified": {"const": true}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "liveCsvResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attempts": {"type": "array", "items": {"$ref": "#/$defs/attempt"}},
+        "minimumAttemptGapSeconds": {"$ref": "#/$defs/count"},
+        "conditionalRequestsSent": {"$ref": "#/$defs/count"},
+        "automaticRetries": {"$ref": "#/$defs/count"},
+        "sharedEgressLedgerVerified": {"type": "boolean"},
+        "offlineCacheFallbackVerified": {"type": "boolean"}
+      }
+    },
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startedAt", "settledAt", "outcome", "httpStatus", "providerHalted"],
+      "properties": {
+        "startedAt": {"$ref": "#/$defs/timestamp"},
+        "settledAt": {"$ref": "#/$defs/timestamp"},
+        "outcome": {
+          "enum": [
+            "Activated",
+            "UnchangedPayload",
+            "ProviderHalted",
+            "TransportFailed",
+            "Quarantined",
+            "StorageFailed",
+            "Interrupted"
+          ]
+        },
+        "httpStatus": {"type": ["integer", "null"], "minimum": 100, "maximum": 599},
+        "providerHalted": {"type": "boolean"},
+        "operatorResumedAt": {"$ref": "#/$defs/timestamp"},
+        "csv": {"$ref": "#/$defs/csvMeasurement"}
+      }
+    },
+    "compliantAttempt": {
+      "allOf": [
+        {
+          "if": {"properties": {"httpStatus": {"not": {"enum": [null, 200]}}}},
+          "then": {"properties": {"providerHalted": {"const": true}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "ProviderHalted"}}},
+          "then": {
+            "properties": {"providerHalted": {"const": true}, "httpStatus": {"not": {"const": 200}}}
+          }
+        },
+        {
+          "if": {"required": ["operatorResumedAt"]},
+          "then": {"properties": {"providerHalted": {"const": true}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"enum": ["Activated", "UnchangedPayload"]}}},
+          "then": {
+            "properties": {"httpStatus": {"const": 200}, "providerHalted": {"const": false}}
+          }
+        },
+        {
+          "if": {"required": ["csv"]},
+          "then": {
+            "properties": {
+              "outcome": {"enum": ["Activated", "UnchangedPayload"]},
+              "csv": {
+                "required": [
+                  "wireBytes",
+                  "rawBytes",
+                  "normalizedBytes",
+                  "snapshotManifestBytes",
+                  "recordCount",
+                  "objectCount",
+                  "contentCoding",
+                  "parseMs",
+                  "candidateValidationMs"
+                ],
+                "properties": {
+                  "wireBytes": {"minimum": 1, "maximum": 33554432},
+                  "rawBytes": {"minimum": 1, "maximum": 33554432},
+                  "normalizedBytes": {"minimum": 1, "maximum": 134217728},
+                  "snapshotManifestBytes": {"minimum": 1, "maximum": 1048576},
+                  "recordCount": {"minimum": 1, "maximum": 100000},
+                  "objectCount": {"minimum": 1, "maximum": 100000}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "csvMeasurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wireBytes": {"type": ["integer", "null"], "minimum": 0},
+        "rawBytes": {"$ref": "#/$defs/count"},
+        "normalizedBytes": {"$ref": "#/$defs/count"},
+        "snapshotManifestBytes": {"$ref": "#/$defs/count"},
+        "recordCount": {"$ref": "#/$defs/count"},
+        "objectCount": {"$ref": "#/$defs/count"},
+        "contentCoding": {"enum": ["identity", "gzip", null]},
+        "parseMs": {"$ref": "#/$defs/milliseconds"},
+        "candidateValidationMs": {"$ref": "#/$defs/milliseconds"}
+      },
+      "minProperties": 1
+    },
+    "populationAuditPhase": {
+      "allOf": [
+        {"$ref": "#/$defs/phase"},
+        {
+          "properties": {"results": {"$ref": "#/$defs/populationResults"}},
+          "if": {"properties": {"verdict": {"const": "pass"}}},
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "required": [
+                  "coverage",
+                  "missingObjectsReviewed",
+                  "decayAndManeuverGapsReviewed",
+                  "selectionWindow",
+                  "policyBoundaryViolations",
+                  "decision"
+                ],
+                "properties": {
+                  "coverage": {
+                    "required": [
+                      "active",
+                      "visualBright",
+                      "starlink",
+                      "leo",
+                      "meo",
+                      "geo",
+                      "heo",
+                      "inactivePayloads",
+                      "rocketBodies",
+                      "debris",
+                      "analyst"
+                    ],
+                    "properties": {
+                      "active": {
+                        "properties": {
+                          "objects": {"type": "integer", "minimum": 1},
+                          "missingFromActive": {"const": 0}
+                        }
+                      }
+                    },
+                    "anyOf": [
+                      {
+                        "properties": {"visualBright": {"properties": {"objects": {"type": "integer"}}}}
+                      },
+                      {
+                        "properties": {"starlink": {"properties": {"objects": {"type": "integer"}}}}
+                      },
+                      {"properties": {"geo": {"properties": {"objects": {"type": "integer"}}}}},
+                      {
+                        "properties": {"inactivePayloads": {"properties": {"objects": {"type": "integer"}}}}
+                      },
+                      {
+                        "properties": {"rocketBodies": {"properties": {"objects": {"type": "integer"}}}}
+                      },
+                      {"properties": {"debris": {"properties": {"objects": {"type": "integer"}}}}},
+                      {"properties": {"analyst": {"properties": {"objects": {"type": "integer"}}}}}
+                    ]
+                  },
+                  "missingObjectsReviewed": {"const": true},
+                  "decayAndManeuverGapsReviewed": {"const": true},
+                  "selectionWindow": {
+                    "required": ["minimumEpochOffsetHours", "maximumEpochOffsetHours", "staleAbsoluteAgeHours"],
+                    "properties": {
+                      "minimumEpochOffsetHours": {"const": -24},
+                      "maximumEpochOffsetHours": {"const": 168},
+                      "staleAbsoluteAgeHours": {"const": 48}
+                    }
+                  },
+                  "policyBoundaryViolations": {"const": 0},
+                  "decision": {
+                    "required": ["disposition", "scope", "ownerApproval"],
+                    "properties": {"disposition": {"enum": ["qualified", "declined"]}}
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "populationResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "active": {"$ref": "#/$defs/groupAudit"},
+            "visualBright": {"$ref": "#/$defs/groupAudit"},
+            "starlink": {"$ref": "#/$defs/groupAudit"},
+            "leo": {"$ref": "#/$defs/groupAudit"},
+            "meo": {"$ref": "#/$defs/groupAudit"},
+            "geo": {"$ref": "#/$defs/groupAudit"},
+            "heo": {"$ref": "#/$defs/groupAudit"},
+            "inactivePayloads": {"$ref": "#/$defs/groupAudit"},
+            "rocketBodies": {"$ref": "#/$defs/groupAudit"},
+            "debris": {"$ref": "#/$defs/groupAudit"},
+            "analyst": {"$ref": "#/$defs/groupAudit"}
+          }
+        },
+        "missingObjectsReviewed": {"type": "boolean"},
+        "decayAndManeuverGapsReviewed": {"type": "boolean"},
+        "selectionWindow": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "minimumEpochOffsetHours": {"type": "number"},
+            "maximumEpochOffsetHours": {"type": "number"},
+            "staleAbsoluteAgeHours": {"type": "number"}
+          }
+        },
+        "policyBoundaryViolations": {"$ref": "#/$defs/count"},
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "disposition": {"enum": ["qualified", "declined", "unresolved"]},
+            "scope": {"$ref": "#/$defs/nonBlank"},
+            "ownerApproval": {"$ref": "#/$defs/signOff"}
+          }
+        }
+      }
+    },
+    "groupAudit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "objects", "missingFromActive"],
+      "properties": {
+        "reference": {"$ref": "#/$defs/nonBlank"},
+        "objects": {"type": ["integer", "null"], "minimum": 0},
+        "missingFromActive": {"type": ["integer", "null"], "minimum": 0}
+      },
+      "if": {"properties": {"objects": {"type": "null"}}},
+      "then": {"properties": {"missingFromActive": {"type": "null"}}},
+      "else": {"properties": {"missingFromActive": {"type": "integer"}}}
+    },
+    "supplementalPolicyPhase": {
+      "allOf": [
+        {"$ref": "#/$defs/phase"},
+        {
+          "properties": {"results": {"$ref": "#/$defs/supplementalResults"}},
+          "if": {"properties": {"verdict": {"const": "pass"}}},
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "required": ["spaceTrack", "supGp", "clientEnabled"],
+                "properties": {
+                  "spaceTrack": {
+                    "allOf": [
+                      {"$ref": "#/$defs/approvedSourceDecision"},
+                      {"properties": {"redistribution": {"const": "prohibited"}}}
+                    ]
+                  },
+                  "supGp": {"$ref": "#/$defs/approvedSourceDecision"},
+                  "clientEnabled": {"const": false},
+                  "otherSources": {"additionalProperties": {"$ref": "#/$defs/approvedSourceDecision"}}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "supplementalResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "spaceTrack": {"$ref": "#/$defs/sourceDecision"},
+        "supGp": {"$ref": "#/$defs/sourceDecision"},
+        "otherSources": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/nonBlank"},
+          "additionalProperties": {"$ref": "#/$defs/sourceDecision"}
+        },
+        "clientEnabled": {"type": "boolean"}
+      }
+    },
+    "sourceDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "datasets": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/nonBlank"}
+        },
+        "disposition": {"enum": ["qualified", "declined", "unresolved"]},
+        "terms": {"$ref": "#/$defs/nonBlank"},
+        "precedence": {"$ref": "#/$defs/nonBlank"},
+        "redistribution": {"$ref": "#/$defs/nonBlank"},
+        "ownerApproval": {"$ref": "#/$defs/signOff"}
+      }
+    },
+    "approvedSourceDecision": {
+      "required": ["datasets", "disposition", "terms", "precedence", "redistribution", "ownerApproval"],
+      "properties": {"disposition": {"enum": ["qualified", "declined"]}}
+    },
+    "integrityPhase": {
+      "allOf": [
+        {"$ref": "#/$defs/phase"},
+        {
+          "properties": {"results": {"$ref": "#/$defs/integrityResults"}},
+          "if": {"properties": {"verdict": {"const": "pass"}}},
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "required": ["artifactCount", "operatorSignOff", "ownerSignOff"],
+                "properties": {
+                  "artifactCount": {"minimum": 1},
+                  "operatorSignOff": {"$ref": "#/$defs/signOff"},
+                  "ownerSignOff": {"$ref": "#/$defs/signOff"}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "integrityResults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "artifactCount": {"$ref": "#/$defs/count"},
+        "operatorSignOff": {"$ref": "#/$defs/signOff"},
+        "ownerSignOff": {"$ref": "#/$defs/signOff"}
+      }
+    },
+    "signOff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actor", "signedAt", "reference"],
+      "properties": {
+        "actor": {"$ref": "#/$defs/nonBlank"},
+        "signedAt": {"$ref": "#/$defs/timestamp"},
+        "reference": {"$ref": "#/$defs/nonBlank"}
+      }
+    }
+  }
+}

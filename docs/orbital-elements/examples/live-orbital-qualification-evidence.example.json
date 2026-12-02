@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "hvo-orbital-qualification-evidence-v1",
+  "issue": 527,
+  "executionMode": "synthetic-example",
+  "runId": "synthetic-example-527",
+  "softwareCommit": "7f88927b2bc1f53e05d141be351f6b955a58ae9a",
+  "createdAt": "2000-01-01T00:00:00Z",
+  "verdict": "blocked",
+  "phases": {
+    "liveCsv": {
+      "verdict": "blocked",
+      "note": "No provider requests or measurements were made."
+    },
+    "populationAudit": {
+      "verdict": "blocked",
+      "note": "Illustrative selection constants only.",
+      "results": {
+        "selectionWindow": {
+          "minimumEpochOffsetHours": -24,
+          "maximumEpochOffsetHours": 168,
+          "staleAbsoluteAgeHours": 48
+        }
+      }
+    },
+    "supplementalPolicy": {
+      "verdict": "blocked",
+      "note": "No dataset terms, source precedence or redistribution approval was sought.",
+      "results": {
+        "clientEnabled": false
+      }
+    },
+    "integrity": {
+      "verdict": "blocked",
+      "note": "This example has no supporting artifacts or operator and owner signatures.",
+      "results": {
+        "artifactCount": 0
+      }
+    }
+  },
+  "artifacts": []
+}
