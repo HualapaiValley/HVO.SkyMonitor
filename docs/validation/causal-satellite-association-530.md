@@ -1,5 +1,7 @@
 # Held-out causal satellite association (#530 Slice 3)
 
+The Slice 6 conformance map covers AC 2, 3 and 6 on the production association path. [Slice 6 conformance](#slice-6-conformance)
+
 This cohort exercises Slice 1 from synthetic raw sensor bytes through CameraAgent's
 ordinary causal detector and satellite association. The fixture and its boundary
 controls were developed against the production code at `bcdf7890`. The results
@@ -190,3 +192,39 @@ streak brightness, and residual backgrounds on supported cameras and skies.
 
 #1395 tracks production frame-to-publication cadence and declared-hardware
 evidence. [#1395](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
+
+## Slice 6 conformance
+
+The table names Unit methods in [CausalSatelliteAssociationContract530Tests.cs][contract-tests].
+The public `Assess` cases use a measured astrometric fit and an ordinary causal extraction. Their
+synthetic orbital paths exercise the comparison boundary. The separate raw cohort above exercises
+the detector and the retained prediction reader end to end. [Issue and acceptance criteria][issue530]
+
+| Clause | Production behavior | Direct evidence |
+| --- | --- | --- |
+| 2 · Unordered geometry | `Compare` canonicalizes the measured polyline and tries both endpoint pairings. A single exposure leaves direction and angular speed unknown. | `ReversingIntegratedStreakPreservesEveryScoreResidualAndReason` reverses only the measured polyline. The entire candidate serializes identically, including the ranked scores, separation, residuals, disposition and both motion flags. |
+| 2 · Brightness | The extraction owns the ADU profile and measured saturation. The prediction owns the illumination samples. The geometric scorer uses neither as a magnitude or score term. | `BrightnessProfileSaturationAndShadowNeverSupplyAMagnitudeOrScoreBonus` varies the measured profile and saturation against both steady unknown illumination and a shadow transition. Only the corresponding flags and track identity change. An absent required profile fails receipt validation. `RetainedElementPredictionRejectsOpticalDetectionAndInventedMagnitude` also checks the canonical prediction reader and writer. |
+| 3 · Zero, one or many | Each measured candidate keeps its event and observation IDs. Every compared path keeps its track/record identity, plausibility, score, path, endpoint and relative-length residuals, and detector, fit, pose, clock, sampling and orbital uncertainty. Unknown physical orbit error remains null. | `EveryComparedTrackRetainsItsRankResidualsAndPins` reopens assessments with 0, 1 and 6 plausible tracks plus two decoys each, reconstructs the scores and verifies ranking under reversed track input order. It checks the fit, clock, uncertainty, snapshot, propagator and version pins, and the original extraction bytes. |
+| 3 · No-match and optical detection | With qualified coverage, zero plausible tracks gives `Unidentified / NoPlausibleTrack`. Missing coverage gives a reasoned `Unknown`. The association produces an interpretation of an existing observation. It has no event rejection, deletion or meteor-classification operation. | `EmptyCoverageAndUnavailableCoverageKeepDifferentOutcomesForTheSameObservation` checks zero tracks, stale elements and a missing snapshot. `PredictionAloneLeavesTheMeasuredLayerEmpty` supplies a crossing track with no extracted candidates and gets `NoCandidates`, zero optical candidates and a retained prediction pin. `MixedMeasurementQualityRetainsEveryEventAndObservation` preserves matching, unmatched and degenerate siblings and their source bytes. |
+| 6 · Adversarial cases and rates | The shutter interval, clipping and fit/clock eligibility gate assignment. A compatible alternative beside a clipped track can still be examined under an overall `Unknown`. An integrated streak carries no sub-exposure motion measurement. | `WrongShutterAndClippingWithholdIdentityEvenBesideACompatibleTrack` and `WeakAstrometryAndPoorClockRetainTheMeasurementAndWithholdTheMatch` cover these refusals. The rows above cover reversal, near-parallel ambiguity, stale/missing population, saturation and flare/shadow changes. `FrozenGeometryControlsQuantifyRecallFalseMatchesAndMeteorMisclassifications` scores an intersecting and a short collinear meteor against a predicted path. |
+| 6 · Measured and predicted layers | The review reads measured points from the bound extraction. Predicted segments come from the separately pinned track for the same shutter and are projected through the pinned measured fit. | `RankedAmbiguityAndIndependentLayersUseOnlyTheExactExposure` toggles both review polylines independently. `RetainedSatellitePredictionAndMeasuredTrailHaveIndependentControlsAndFrozenSaveSelection` checks the shared capture controls and saved layer selection. [Review component tests][review-tests] · [Capture controls][layer-tests] · [#1393 presentation evidence][layers] |
+| 6 · Bounded population | The scorer projects at most 32 tracks once per capture and compares at most 32 measured candidates with those paths. Each path admits up to 256 predicted samples and 64 measured points per comparison. | `MaximumPopulationAccountsForEveryComparisonAndRefusesTheNextTrack` reopens 32 × 32 distinct candidate/track pairs and all 1,024 residual sets. A 33rd track yields `TrackLimit` with zero comparisons and all 32 measured candidate IDs retained. The existing maximum-work Unit exercises both point limits together. [Boundary tests][association-tests] |
+
+The frozen **geometry controls** yielded **3/3 correct single-track matches**, **0/4 confusers with any plausible match** and **0/2 meteors labeled likely satellite**. The separately scored **15-exposure raw cohort** yielded **14/14 optical streaks detected**, **3/3 correct single-track matches**, **0/6 false matches** and **0/3 meteor false matches**. The denominators and sampling limits for the raw cohort appear above. Neither fixture estimates real-sky rates. [Raw cohort tests][raw-tests]
+
+`causal-satellite-polyline-v2` retains the full ranked list within a 1 MiB assessment limit. The geometric thresholds remain `causal-satellite-compatibility-v2`. Historical polyline-v1 assessments retain their original bytes, four-alternative limit and threshold version, including when the recorded plausible count exceeded four. `HistoricalTopFourRemainByteIdenticalAndNewAssessmentsRejectLostPlausibleTracks` covers both historical threshold versions. [Scorer][scorer] · [Canonical contracts][contracts]
+
+Read **likely satellite** as geometric compatibility during the recorded exposure. TLE/OMM element epoch and source validity limit which tracks can be compared. The retained selection policy evaluates both shutter endpoints relative to the element epoch. Offsets earlier than −24 h or later than +168 h fall outside its window, and an absolute age above 48 h is stale. A fresh record can still lack physical orbital uncertainty, and the population can omit objects. Optical visibility remains unknown. Only the pixels supply detected signal, and the operator can review the event independently of the score. Physical accuracy and full frame-to-publication cadence require separate evidence. [Selection policy][selection] · [Capture prediction contract][prediction] · [#1395 cadence qualification][cadence]
+
+[contract-tests]: ../../tests/HVO.SkyMonitor.Processing.Tests/CausalSatelliteAssociationContract530Tests.cs
+[association-tests]: ../../tests/HVO.SkyMonitor.Processing.Tests/CausalSatelliteAssociationTests.cs
+[scorer]: ../../src/HVO.SkyMonitor.Processing/CausalSatelliteAssociation.cs
+[contracts]: ../../src/HVO.SkyMonitor.Processing/CausalSatelliteAssociationContracts.cs
+[review-tests]: ../../tests/HVO.SkyMonitor.CameraAgent.Tests/Components/TransientSatelliteReviewTests.cs
+[layer-tests]: ../../tests/HVO.SkyMonitor.CameraAgent.Tests/Components/CurrentSkySatelliteTests.cs
+[layers]: satellite-presentation-v1/closing-evidence-1393.md
+[raw-tests]: ../../tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/CausalSatelliteHeldOutQualificationTests.cs
+[selection]: ../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalRecordSelection.cs
+[prediction]: ../../src/HVO.SkyMonitor.Processing/CaptureOrbitalPredictionContracts.cs
+[issue530]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530
+[cadence]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395

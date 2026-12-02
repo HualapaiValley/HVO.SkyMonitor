@@ -1,0 +1,1 @@
+- Satellite association review now shows the residuals for every track compared with a streak, including alternatives ranked below fourth. (#530)
