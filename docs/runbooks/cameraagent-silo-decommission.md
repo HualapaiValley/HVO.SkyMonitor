@@ -61,7 +61,7 @@ Witness a **newly settled** active exposure after the purge has finished. Record
 
 ### Private evidence JSON
 
-All timestamps are UTC ISO 8601. Map each filesystem identity to an integer byte count. Receipt fields are defined in the [rehearsal contract](cameraagent-silo-canary-cutover.md#run-the-rehearsal-tooling). Retain the original target observations as evidence for each field. The verifier never contacts a host or invokes purge.
+Use UTC RFC 3339 timestamps (`YYYY-MM-DDTHH:MM:SS[.fraction]` with up to 9 fractional digits and a suffix of `Z`, `z`, `+00:00`, or `-00:00`). The verifier rejects basic ISO 8601 forms and non-UTC offsets. Wave 4 manifests use `Z` or `z`. Map each filesystem identity to an integer byte count. Receipt fields are defined in the [rehearsal contract](cameraagent-silo-canary-cutover.md#run-the-rehearsal-tooling). Retain the original target observations as evidence for each field. The verifier never contacts a host or invokes purge.
 
 | Member | Required fields and source |
 | --- | --- |
