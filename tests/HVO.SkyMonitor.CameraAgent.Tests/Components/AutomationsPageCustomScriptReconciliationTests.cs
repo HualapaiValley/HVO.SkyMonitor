@@ -259,6 +259,64 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ConfirmationRevalidatesTheScriptAndRefreshesTheAvailableChoices(bool invalidPackage)
+    {
+        const string replacement = "registered.replacement";
+        var script = RegisteredScript();
+        var registration = script.Descriptor.ScriptInvocations.Single();
+        using var registry = MixedRegistry(script);
+        using var fixture = new AutomationWizardFixture(registry: registry.Registry);
+        var token = CancellationToken.None;
+        var result = await fixture.Service.SaveAsync(ScriptControlsFixture.Save(), token).ConfigureAwait(false);
+        Assert.IsTrue(result.IsSuccess, result.Message);
+        var original = result.Value!.State.Definitions.Single();
+        var context = AutomationScriptControlsTests.Context(fixture.Service);
+        await using var contextLifetime = context.ConfigureAwait(false);
+        var page = context.Render<AutomationsPage>();
+
+        await page.WaitForElement("#automation-edit-script:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
+        await ChangeAsync(page, "name", "Revised operator check").ConfigureAwait(false);
+        await ClickAsync(page, "save").ConfigureAwait(false);
+        await ClickAsync(page, "save").ConfigureAwait(false);
+        Assert.IsNotNull(page.Find("[aria-label='Next run preview']"));
+
+        script.Descriptor = script.Descriptor with
+        {
+            Available = !invalidPackage,
+            Targets = invalidPackage ? [] : [replacement],
+            ScriptInvocations = invalidPackage ? [] : [registration with { Target = replacement }],
+            UnavailableReason = invalidPackage ? CustomScriptSandboxPackage.InvalidReason : null
+        };
+        await ConfirmAsync(page).ConfigureAwait(false);
+        var current = (await fixture.Store.GetStateAsync(token).ConfigureAwait(false)).Definitions.Single();
+        Assert.AreEqual(original.Version, current.Version);
+        Assert.AreEqual(original.RevisionSha256, current.RevisionSha256);
+        Assert.AreEqual(original.Definition, current.Definition);
+        Assert.IsNull(current.NextRunUtc);
+
+        var message = page.Find("dialog [role=alert]").TextContent;
+        if (invalidPackage)
+        {
+            Assert.Contains("The packaged custom script tools could not be verified", message, StringComparison.Ordinal);
+            Assert.DoesNotContain(CustomScriptSandboxPackage.InvalidReason, page.Markup, StringComparison.Ordinal);
+            Assert.IsEmpty(page.FindAll("#automation-script-step, #automation-confirm"));
+            return;
+        }
+
+        Assert.Contains("not a registered target", message, StringComparison.Ordinal);
+        Assert.IsEmpty(page.FindAll($"#automation-script-target option[value='{ScriptTarget}']"));
+        await ChangeAsync(page, "script-target", replacement).ConfigureAwait(false);
+        await ClickAsync(page, "save").ConfigureAwait(false);
+        await ConfirmAsync(page).ConfigureAwait(false);
+        current = (await fixture.Store.GetStateAsync(token).ConfigureAwait(false)).Definitions.Single();
+        Assert.AreEqual(2L, current.Version);
+        Assert.AreEqual(replacement, current.Definition.TaskTarget);
+        Assert.AreEqual(original.RevisionSha256, current.History.Single(revision => revision.Version == 1).RevisionSha256);
+    }
+
+    [TestMethod]
     public async Task HistoryKeepsSourceRetryBoundToTheRecordedWindowWhenTheLiveTaskIsAnUnavailableScript()
     {
         var script = RegisteredScript();

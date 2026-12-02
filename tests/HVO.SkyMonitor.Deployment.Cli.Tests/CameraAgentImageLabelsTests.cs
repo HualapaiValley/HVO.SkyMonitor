@@ -31,4 +31,13 @@ public sealed class CameraAgentImageLabelsTests
         Assert.IsNull(identity.IdentityMigration);
         Assert.AreEqual("cameraagent", identity.Component);
     }
+
+    [TestMethod]
+    public void ADeclaredCustomScriptPackageCannotHaveANonStringIdentity()
+    {
+        using var labels = JsonDocument.Parse("""{"io.hvo.skymonitor.custom-script-package":null}""");
+        var refusal = Assert.ThrowsExactly<InstallerException>(() =>
+            CameraAgentImageLabels.Identity("archive", "sha256:abc", "sha256:abc", "amd64", null, labels.RootElement));
+        Assert.IsTrue(refusal.IsRefusal);
+    }
 }

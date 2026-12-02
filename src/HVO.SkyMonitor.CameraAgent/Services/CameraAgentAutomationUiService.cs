@@ -483,6 +483,7 @@ internal sealed class CameraAgentAutomationUiService(
         "script.binding-invalid" or "script.registration-invalid" or "script.registration-duplicate" =>
             "The custom script registrations are invalid. Ask the host owner to review startup configuration.",
         "script.sandbox-tools-required" => "Custom scripts require sandbox tools that are not installed on this host.",
+        "script.sandbox-package-invalid" => "The packaged custom script tools could not be verified. Ask the host owner to check the CameraAgent image.",
         "script.sandbox-architecture-unqualified" => "Custom scripts are unavailable on this host architecture.",
         null => "No owner-registered custom script is available. Ask the host owner to review startup configuration.",
         _ => "The custom script sandbox is unavailable. Ask the host owner to check its prerequisites and availability diagnostics."

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 
@@ -9,7 +10,7 @@ internal sealed class CustomScriptSyscallPolicy(string identity, ushort elfMachi
     internal string Identity { get; } = identity;
     internal ushort ElfMachine { get; } = elfMachine;
 
-    private static readonly CustomScriptSyscallPolicy X64 = new("hvo-custom-script-linux-x64-v4", 62, 56, 9, 10,
+    private static readonly CustomScriptSyscallPolicy X64 = new(CameraAgentCustomScriptPackage.X64Policy, 62, 56, 9, 10,
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
          26, 27, 28, 32, 33, 34, 35, 39, 57, 58, 59, 60, 61, 62, 63, 72, 73, 74, 75, 76, 77, 78,
          79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 95, 96, 97, 98, 99, 100, 102, 104,

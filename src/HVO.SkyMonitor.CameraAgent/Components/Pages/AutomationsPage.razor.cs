@@ -913,12 +913,15 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             _focusTargetId = _restoreFocusId;
             return;
         }
-        if (result.Kind is OperatorUiResultKind.Conflict or OperatorUiResultKind.NotFound)
+        var rejectedScriptSave = result.Kind == OperatorUiResultKind.Invalid && kind == PendingCommandKind.Save && ScriptTask;
+        if (result.Kind is OperatorUiResultKind.Conflict or OperatorUiResultKind.NotFound || rejectedScriptSave)
         {
-            // Re-read durable state so the next attempt carries the current expected version.
+            // Re-read the current version and available script registrations before allowing an edit to be retried.
             await LoadAsync();
         }
-        SetCommandMessage(result.Message ?? "The automation command failed.", error: true);
+        SetCommandMessage(rejectedScriptSave && ScriptInvocations.Count == 0
+            ? ScriptUnavailableReason
+            : result.Message ?? "The automation command failed.", error: true);
         if (kind == PendingCommandKind.Save)
         {
             // A rejected save goes back to the editor with the reason, so the operator can correct it in place.

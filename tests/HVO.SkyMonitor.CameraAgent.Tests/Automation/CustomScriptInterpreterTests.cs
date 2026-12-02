@@ -71,7 +71,7 @@ public sealed class CustomScriptInterpreterTests
         return LinuxCustomScriptSandbox.IsStaticElf(stream, policy);
     }
 
-    private static byte[] Elf(ushort machine, uint extraSegment = 0)
+    internal static byte[] Elf(ushort machine, uint extraSegment = 0)
     {
         // ELF64 header followed by one executable PT_LOAD containing the entry, and one additional program header.
         var bytes = new byte[176];

@@ -48,6 +48,7 @@ using Scalar.AspNetCore;
 using Microsoft.Extensions.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
+using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Endpoints;
@@ -155,6 +156,13 @@ public class Program
     public static async Task Main(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
+        if (args is [CustomScriptSandboxPackage.VerificationArgument])
+        {
+            var reason = CustomScriptSandboxPackage.VerifyInstalledPackage();
+            await Console.Out.WriteLineAsync(reason ?? "script.sandbox-package-verified").ConfigureAwait(false);
+            Environment.ExitCode = reason is null ? 0 : 2;
+            return;
+        }
         if (args.Contains(SiloRecoveryInitializer.Argument, StringComparer.Ordinal))
         {
             Environment.ExitCode = await OpenSiloRecoveryAsync(args).ConfigureAwait(false);

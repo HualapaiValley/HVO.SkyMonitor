@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 
@@ -15,10 +16,10 @@ internal sealed record CustomScriptSandboxResult(string Status, int? ExitCode, l
 /// </summary>
 internal static class LinuxCustomScriptSandbox
 {
-    private const string Bubblewrap = "/usr/bin/bwrap";
-    private const string SystemdRun = "/usr/bin/systemd-run";
-    private const string Prlimit = "/usr/bin/prlimit";
-    private const string BusyBox = "/usr/bin/busybox";
+    internal const string Bubblewrap = "/usr/bin/bwrap";
+    internal const string SystemdRun = "/usr/bin/systemd-run";
+    internal const string Prlimit = "/usr/bin/prlimit";
+    internal const string BusyBox = "/usr/bin/busybox";
     internal const string ScopeDescription = "HVO bounded custom script";
     // This trusted, single-threaded shell execs in place before prlimit lowers RLIMIT_NOFILE.
     // Enumerate the entire inherited table (including high-numbered fds), never only 3..63.
@@ -219,12 +220,16 @@ internal static class LinuxCustomScriptSandbox
         if (architecture != RuntimeInformation.ProcessArchitecture || architecture != RuntimeInformation.OSArchitecture || !BitConverter.IsLittleEndian ||
             CustomScriptSyscallPolicy.ForArchitecture(architecture) is not { } policy) return "script.sandbox-architecture-unqualified";
         if (!OperatingSystem.IsLinux()) return "script.sandbox-linux-required";
-        if (!new[] { "/sys/fs/cgroup/cgroup.controllers", SystemdRun, Bubblewrap, Prlimit, BusyBox }.All(File.Exists))
+        var packaged = Environment.GetEnvironmentVariable(CameraAgentCustomScriptPackage.EnvironmentVariable) is not null;
+        if (packaged && CustomScriptSandboxPackage.VerifyInstalledPackage() is { } packageFailure) return packageFailure;
+        if (!File.Exists("/sys/fs/cgroup/cgroup.controllers") ||
+            (!packaged && !new[] { SystemdRun, Bubblewrap, Prlimit, BusyBox }.All(File.Exists)))
             return "script.sandbox-tools-required";
         if (IsRoot()) return "script.sandbox-nonroot-required";
         try
         {
             if (!HasProtectedCgroupMount(File.ReadAllText("/proc/self/mountinfo"))) return "script.sandbox-nsdelegate-required";
+            if (packaged) return null; // Package verification already checked the static interpreter.
             using var interpreter = File.OpenRead(BusyBox);
             return IsStaticElf(interpreter, policy) ? null : "script.sandbox-static-shell-required";
         }

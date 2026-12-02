@@ -15,7 +15,16 @@ internal static class CameraAgentImageLabels
         string architecture,
         string? archiveSha256,
         JsonElement labels)
-        => new(
+    {
+        if (labels.ValueKind == JsonValueKind.Object &&
+            labels.TryGetProperty(CameraAgentCustomScriptPackage.ImageLabel, out var package) &&
+            (architecture != "amd64" || package.ValueKind != JsonValueKind.String ||
+                !package.ValueEquals(CameraAgentCustomScriptPackage.X64Policy)))
+        {
+            throw InstallerException.Refused("The CameraAgent image declares an invalid custom-script prerequisite policy for its platform.");
+        }
+
+        return new(
             source,
             reference,
             imageId,
@@ -31,6 +40,7 @@ internal static class CameraAgentImageLabels
             RawIngressSchema: Label(labels, "io.hvo.skymonitor.raw-ingress-schema"),
             CatalogManifestVersion: Label(labels, "io.hvo.skymonitor.catalog-manifest-version"),
             FirstBootContract: Label(labels, FirstBootContractLabel));
+    }
 
     /// <summary>
     /// The label's value, or null when it is absent. The Docker API types labels as strings; a value of any other JSON

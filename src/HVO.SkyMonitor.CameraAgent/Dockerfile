@@ -105,16 +105,36 @@ FROM scratch AS cameraagent-publish
 COPY --from=build /app/publish /
 
 # Stage 2: Runtime
-FROM ${DOTNET_ASPNET_IMAGE}
+FROM ${DOTNET_ASPNET_IMAGE} AS runtime-base
 WORKDIR /app
+ARG TARGETARCH
 
 # Install health-check and ASI SDK runtime dependencies. The proprietary SDK is mounted separately.
 # Freeze package bytes for both native architectures. Advance this snapshot with dependency updates;
 # never replace it with a moving mirror, even when the base-image digest remains pinned.
-RUN sed -i -E 's@https?://[^ ]*(archive.ubuntu.com/ubuntu/?|security.ubuntu.com/ubuntu/?|ports.ubuntu.com/ubuntu-ports/?)@https://snapshot.ubuntu.com/ubuntu/20261021T000000Z@g' /etc/apt/sources.list.d/ubuntu.sources \
+# The x64 sandbox needs the systemd-run client and its version-matched shared library.
+RUN sed -i -E 's@https?://[^ ]*(archive.ubuntu.com/ubuntu/?|security.ubuntu.com/ubuntu/?|ports.ubuntu.com/ubuntu-ports/?)@https://snapshot.ubuntu.com/ubuntu/20261125T000000Z@g' /etc/apt/sources.list.d/ubuntu.sources \
     && awk '/^URIs:/ { count++; if (NF < 2) bad=1; for (i=2; i<=NF; i++) if ($i !~ /^https:\/\/snapshot\.ubuntu\.com\/ubuntu\/[0-9]+T[0-9]+Z\/?$/) bad=1 } END { exit (count == 0 || bad) }' /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::Check-Valid-Until=false update \
     && apt-get install -y --no-install-recommends curl libusb-1.0-0 \
+    && case "${TARGETARCH}" in \
+        amd64) \
+            apt-get install -y --no-install-recommends bubblewrap busybox-static util-linux libsystemd-shared \
+            && staging="$(mktemp -d)" \
+            && chown _apt "$staging" \
+            && (cd "$staging" \
+                && apt-get download "systemd=$(dpkg-query -W -f='${Version}' libsystemd-shared)" \
+                && dpkg-deb --extract ./systemd_*.deb ./package \
+                && install -m 0755 ./package/usr/bin/systemd-run /usr/bin/systemd-run) \
+            && rm -rf "$staging" \
+            && install -d -m 0755 /usr/share/hvo/custom-script-sandbox \
+            && { printf '%s\n' hvo-custom-script-linux-x64-v4 \
+                 && sha256sum /usr/bin/bwrap /usr/bin/busybox /usr/bin/prlimit /usr/bin/systemd-run; \
+               } > /usr/share/hvo/custom-script-sandbox/prerequisites.sha256 \
+            && chmod 0444 /usr/share/hvo/custom-script-sandbox/prerequisites.sha256 ;; \
+        arm64) ;; \
+        *) exit 64 ;; \
+       esac \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/cache/ldconfig/aux-cache \
     && rm -f /var/lib/dpkg/status-old /var/lib/apt/extended_states \
     && find /var/log -type f -delete
@@ -122,6 +142,16 @@ RUN sed -i -E 's@https?://[^ ]*(archive.ubuntu.com/ubuntu/?|security.ubuntu.com/
 # Copy published application. The build stage already applied the runtime permissions.
 COPY --from=build /app/publish .
 COPY --from=build /app/replay-runner /app/replay-runner
+
+FROM runtime-base AS runtime-arm64
+
+FROM runtime-base AS runtime-amd64
+# The verifier checks package integrity. Availability still requires a successful non-root systemd scope probe.
+ENV HVO_CUSTOM_SCRIPT_PACKAGE="hvo-custom-script-linux-x64-v4"
+RUN ["dotnet", "HVO.SkyMonitor.CameraAgent.dll", "--verify-custom-script-package"]
+LABEL io.hvo.skymonitor.custom-script-package="hvo-custom-script-linux-x64-v4"
+
+FROM runtime-${TARGETARCH}
 
 # Declared after the payload so that the package install stays cached across revisions. The version label is set
 # explicitly so it never inherits the base image's operating-system version.

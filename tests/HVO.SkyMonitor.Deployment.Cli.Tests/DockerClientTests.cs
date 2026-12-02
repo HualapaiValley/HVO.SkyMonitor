@@ -231,6 +231,38 @@ public sealed class DockerClientTests
     }
 
     [TestMethod]
+    [DataRow("amd64", CameraAgentCustomScriptPackage.X64Policy, true)]
+    [DataRow("amd64", "hvo-custom-script-linux-x64-v3", false)]
+    [DataRow("amd64", "", false)]
+    [DataRow("amd64", null, true)]
+    [DataRow("arm64", CameraAgentCustomScriptPackage.X64Policy, false)]
+    [DataRow("arm64", "hvo-custom-script-linux-arm64-v1", false)]
+    [DataRow("arm64", null, true)]
+    public async Task PrepareImageAsync_AdmitsOnlyThePackagedPolicyForItsDeclaredArchitecture(
+        string architecture, string? package, bool accepted)
+    {
+        var imageId = $"sha256:{new string('b', 64)}";
+        var labels = new Dictionary<string, string>();
+        if (package is not null)
+            labels[CameraAgentCustomScriptPackage.ImageLabel] = package;
+        var docker = new DockerClient(new StoreScopedProcessRunner(architecture, imageId, labels));
+        var operation = docker.PrepareImageAsync(CreateRequest(imageId), allowMutation: false, release: null, CancellationToken.None);
+
+        if (accepted)
+        {
+            var (_, image) = await operation;
+            Assert.AreEqual(imageId, image.ImageId);
+            Assert.AreEqual(architecture, image.Architecture);
+        }
+        else
+        {
+            var refused = await Assert.ThrowsExactlyAsync<InstallerException>(() => operation);
+            Assert.IsTrue(refused.IsRefusal);
+            Assert.Contains("custom-script prerequisite policy", refused.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [TestMethod]
     public async Task PrepareImageAsync_NoDownload_InspectsExistingDigestWithoutPulling()
     {
         var digest = $"ghcr.io/example/cameraagent@sha256:{new string('a', 64)}";
