@@ -80,6 +80,38 @@ FROM build AS final
         self.dockerfile("Dockerfile", "ARG BASE\nFROM ${BASE}\n")
         self.check("unresolved FROM argument")
 
+    def test_automatic_target_architecture_selects_earlier_stages(self):
+        self.dockerfile("Dockerfile", f"""FROM ubuntu:24.04@sha256:{A} AS base
+FROM base AS runtime-amd64
+FROM base AS runtime-arm64
+FROM --platform=$TARGETPLATFORM runtime-${{TARGETARCH}} AS selected
+FROM selected
+""")
+        self.check()
+
+    def test_automatic_target_architecture_requires_both_stages_before_use(self):
+        for earlier, later in (("amd64", "arm64"), ("arm64", "amd64")):
+            with self.subTest(missing=later):
+                self.dockerfile("Dockerfile", f"""FROM scratch AS runtime-{earlier}
+FROM runtime-$TARGETARCH
+FROM scratch AS runtime-{later}
+""")
+                self.check(f"TARGETARCH={later} must resolve to an earlier stage alias")
+
+    def test_automatic_target_architecture_cannot_select_an_external_image(self):
+        for digest in ("", f"@sha256:{A}"):
+            with self.subTest(digest=digest):
+                self.dockerfile("Dockerfile", f"FROM registry.example/runtime-${{TARGETARCH}}{digest}\n")
+                self.check("TARGETARCH=amd64 must resolve to an earlier stage alias")
+
+    def test_target_architecture_selector_rejects_defaults_and_quoted_expansion(self):
+        stages = "FROM scratch AS runtime-amd64\nFROM scratch AS runtime-arm64\n"
+        for dockerfile in ("ARG TARGETARCH=amd64\n" + stages + "FROM runtime-${TARGETARCH}\n",
+                           stages + "FROM 'runtime-${TARGETARCH}'\n"):
+            with self.subTest(dockerfile=dockerfile):
+                self.dockerfile("Dockerfile", dockerfile)
+                self.check("must be unquoted and use the automatic platform value")
+
     def test_malformed_digest_fails(self):
         self.dockerfile("Dockerfile", "FROM ubuntu:24.04@sha256:abc\n")
         self.check("FROM must be pinned by sha256 digest")

@@ -11,6 +11,8 @@ import sys
 
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z_0-9]*)\}|([A-Za-z_][A-Za-z_0-9]*))")
 PIN = re.compile(r"([^@\s]+)@sha256:([0-9a-f]{64})")
+STAGE_ALIAS = re.compile(r"[a-z][a-z0-9_.-]*")
+TARGET_ARCHITECTURES = ("amd64", "arm64")
 SDK = "mcr.microsoft.com/dotnet/sdk"
 DEVCONTAINER = "mcr.microsoft.com/devcontainers/base"
 INSTRUCTIONS = set("ADD ARG CMD COPY ENTRYPOINT ENV EXPOSE FROM HEALTHCHECK LABEL MAINTAINER ONBUILD RUN SHELL STOPSIGNAL USER VOLUME WORKDIR".split())
@@ -176,6 +178,20 @@ def expand(value, arguments, image=False):
     return value
 
 
+def resolve_from_image(source, raw_source, arguments, stages):
+    if not any((match[1] or match[2]) == "TARGETARCH" for match in VARIABLE.finditer(source)):
+        return expand(source, arguments, image=True)
+
+    # BuildKit supplies TARGETARCH. This selector never goes through external image resolution.
+    if source != raw_source or arguments.get("TARGETARCH") is not None:
+        raise ValueError("TARGETARCH in FROM must be unquoted and use the automatic platform value")
+    for architecture in TARGET_ARCHITECTURES:
+        stage = expand(source, {"TARGETARCH": architecture}, image=True).lower()
+        if not STAGE_ALIAS.fullmatch(stage) or stage not in stages:
+            raise ValueError(f"FROM for TARGETARCH={architecture} must resolve to an earlier stage alias: {stage}")
+    return None
+
+
 def normalized_name(name):
     # Compare Docker Hub's short forms and the default HTTPS registry port equally.
     host, slash, rest = name.partition("/")
@@ -225,14 +241,14 @@ def check(root):
                     continue
                 found_from = True
                 tokens = shlex.split(value)
-                if tokens and tokens[0].startswith("--platform="):
-                    tokens.pop(0)
+                source_index = 1 if tokens and tokens[0].startswith("--platform=") else 0
+                tokens = tokens[source_index:]
                 if not (len(tokens) == 1 or (len(tokens) == 3 and tokens[1].upper() == "AS")):
                     raise ValueError("unsupported FROM syntax")
-                image = expand(tokens[0], arguments, image=True)
+                image = resolve_from_image(tokens[0], value.split()[source_index], arguments, stages)
                 # Stage references inherit the checked, pinned base. Only earlier
                 # aliases are allowed; a forward reference remains an external image.
-                if image.lower() not in stages and image != "scratch":
+                if image is not None and image.lower() not in stages and image != "scratch":
                     match = PIN.fullmatch(image)
                     if not match:
                         raise ValueError(f"FROM must be pinned by sha256 digest: {image}")

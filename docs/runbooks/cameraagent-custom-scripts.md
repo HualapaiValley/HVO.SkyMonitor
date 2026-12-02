@@ -81,6 +81,9 @@ limits. Content, argument values and host paths are not projected. Validation
 and review precede the existing optimistic-version/idempotent save contract.
 An edited definition with a retired invocation must explicitly select its current
 approved replacement in that step; the old revision stays unchanged until save.
+If preview or confirmation rejects a stale registration, the wizard refreshes the choices
+and keeps the revision the operator opened. A concurrent edit still triggers the version
+conflict on retry.
 
 An enabled script definition has an explicit, confirmed **Run now** control. It
 queues one durable invocation without moving the periodic schedule; duplicate
@@ -108,6 +111,31 @@ the exact retained attempt after drain, including when it is older than recent h
 Fixed safe errors explain unavailable registrations, stale versions, pending runs
 and missing/nonlocal runs. Neither UI nor HTTP accepts script uploads, executable
 paths, environment overrides or credentials.
+
+## Verify the Linux x64 image package
+
+The Linux x64 CameraAgent image sets `HVO_CUSTOM_SCRIPT_PACKAGE=hvo-custom-script-linux-x64-v4`
+and publishes the same policy in its `io.hvo.skymonitor.custom-script-package` OCI label.
+The image build verifies the package. To repeat that check from `/app` in the x64 image,
+run this command with the image's environment intact.
+
+```sh
+dotnet HVO.SkyMonitor.CameraAgent.dll --verify-custom-script-package
+```
+
+The verifier checks the policy header and the exact ordered SHA-256 entries in
+`/usr/share/hvo/custom-script-sandbox/prerequisites.sha256` for `/usr/bin/bwrap`,
+`/usr/bin/busybox`, `/usr/bin/prlimit` and `/usr/bin/systemd-run`. It checks file
+types and permissions, recomputes each digest and checks that BusyBox is a native
+static ELF. Success prints `script.sandbox-package-verified` and exits `0`.
+Failure prints `script.sandbox-package-invalid` and exits `2`.
+
+When `HVO_CUSTOM_SCRIPT_PACKAGE` is set, the adapter also verifies the package at
+startup and before each launch. If it reports `script.sandbox-package-invalid`,
+the host owner should check the installed image and its packaged manifest and tools.
+An image with verified tools still needs the non-root systemd/cgroup launch probe
+to pass. Container delegation, ARM64 image qualification, and production service
+qualification remain open in [#1767](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1767).
 
 ## Execution boundary
 

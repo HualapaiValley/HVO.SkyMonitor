@@ -1,3 +1,5 @@
+using HVO.SkyMonitor.Deployment.Contracts;
+
 namespace HVO.SkyMonitor.CameraAgent.Tests.Deployment;
 
 /// <summary>
@@ -17,6 +19,10 @@ public sealed class CameraAgentImageBuildIdentityTests
     private const string CameraAgentPublishCommand = "/src/scripts/release:cameraagent-publish publish -c Release -o /app/publish ";
     private const string ReplayRunnerPublishCommand =
         "dotnet publish ../HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj ";
+    private const string RuntimeBase = "FROM ${DOTNET_ASPNET_IMAGE} AS runtime-base";
+    private const string Amd64Runtime = "FROM runtime-base AS runtime-amd64";
+    private const string Arm64Runtime = "FROM runtime-base AS runtime-arm64";
+    private const string FinalRuntime = "FROM runtime-${TARGETARCH}";
     private static readonly string[] GlobalIdentityDeclarations = ["ARG HVO_VERSION=\"\"", "ARG HVO_SOURCE_REVISION=unknown"];
 
     // Version/revision inherit the global defaults. ReadyToRun is a build-only opt-in, and the release's created time
@@ -120,6 +126,9 @@ public sealed class CameraAgentImageBuildIdentityTests
     {
         var instructions = ReadInstructions();
         var runtimeStage = instructions.FindLastIndex(static instruction => instruction.StartsWith("FROM ", StringComparison.Ordinal));
+        var runtimeBase = instructions.IndexOf(RuntimeBase);
+        Assert.IsGreaterThan(-1, runtimeBase);
+        Assert.IsGreaterThan(runtimeBase, runtimeStage);
         var runtime = instructions[runtimeStage..];
         var label = runtime.Single(static instruction => instruction.StartsWith("LABEL ", StringComparison.Ordinal));
 
@@ -128,9 +137,35 @@ public sealed class CameraAgentImageBuildIdentityTests
         // The release's created time (install contract section 1), never the base image's.
         StringAssert.Contains(label, "org.opencontainers.image.created=\"${HVO_CREATED}\"", StringComparison.Ordinal);
         // The package install and payload copy stay cached across revisions and release times.
-        var payload = runtime.FindLastIndex(static instruction => instruction.StartsWith("COPY --from=build ", StringComparison.Ordinal));
-        Assert.IsGreaterThan(payload, runtime.IndexOf("ARG HVO_SOURCE_REVISION"));
-        Assert.IsGreaterThan(payload, runtime.IndexOf("ARG HVO_CREATED"));
+        var payload = instructions.FindLastIndex(static instruction => instruction.StartsWith("COPY --from=build ", StringComparison.Ordinal));
+        Assert.IsGreaterThan(runtimeBase, payload);
+        Assert.IsGreaterThan(payload, instructions.FindIndex(runtimeStage, static instruction => instruction == "ARG HVO_SOURCE_REVISION"));
+        Assert.IsGreaterThan(payload, instructions.FindIndex(runtimeStage, static instruction => instruction == "ARG HVO_CREATED"));
+    }
+
+    [TestMethod]
+    public void Dockerfile_DeclaresTheCustomScriptPackagePolicyOnTheX64Stage()
+    {
+        var instructions = ReadInstructions();
+        var amd64 = instructions.IndexOf(Amd64Runtime);
+        var arm64 = instructions.IndexOf(Arm64Runtime);
+        var final = instructions.FindLastIndex(static instruction => instruction.StartsWith("FROM ", StringComparison.Ordinal));
+        Assert.IsGreaterThan(-1, amd64);
+        Assert.IsGreaterThan(-1, arm64);
+        Assert.IsGreaterThan(amd64, final);
+        Assert.IsGreaterThan(arm64, final);
+        Assert.AreEqual(FinalRuntime, instructions[final]);
+
+        var packageLabel = $"{CameraAgentCustomScriptPackage.ImageLabel}=";
+        var labels = instructions.Where(instruction => instruction.StartsWith("LABEL ", StringComparison.Ordinal) &&
+            instruction.Contains(packageLabel, StringComparison.Ordinal)).ToArray();
+        Assert.HasCount(1, labels);
+        Assert.AreEqual($"LABEL {packageLabel}\"{CameraAgentCustomScriptPackage.X64Policy}\"", labels[0]);
+
+        var nextStage = instructions.FindIndex(amd64 + 1, static instruction => instruction.StartsWith("FROM ", StringComparison.Ordinal));
+        var labelIndex = instructions.IndexOf(labels[0]);
+        Assert.IsGreaterThan(amd64, labelIndex);
+        Assert.IsLessThan(nextStage, labelIndex);
     }
 
     /// <summary>Reads Dockerfile/helper lines, joining explicit continuations and dropping comments.</summary>

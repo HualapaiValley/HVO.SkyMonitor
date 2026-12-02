@@ -10,6 +10,7 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 /// </summary>
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Deployment")]
 public sealed class CameraAgentImageLabelsTests
 {
     [TestMethod]
@@ -33,9 +34,13 @@ public sealed class CameraAgentImageLabelsTests
     }
 
     [TestMethod]
-    public void ADeclaredCustomScriptPackageCannotHaveANonStringIdentity()
+    [DataRow("null")]
+    [DataRow("123")]
+    [DataRow("true")]
+    [DataRow("{}")]
+    public void ADeclaredCustomScriptPackageCannotHaveANonStringIdentity(string jsonValue)
     {
-        using var labels = JsonDocument.Parse("""{"io.hvo.skymonitor.custom-script-package":null}""");
+        using var labels = JsonDocument.Parse($$"""{"io.hvo.skymonitor.custom-script-package":{{jsonValue}}}""");
         var refusal = Assert.ThrowsExactly<InstallerException>(() =>
             CameraAgentImageLabels.Identity("archive", "sha256:abc", "sha256:abc", "amd64", null, labels.RootElement));
         Assert.IsTrue(refusal.IsRefusal);

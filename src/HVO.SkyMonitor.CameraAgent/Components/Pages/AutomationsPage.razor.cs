@@ -361,6 +361,34 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         }
     }
 
+    private async Task RefreshScriptRegistrationsAsync()
+    {
+        try
+        {
+            var automation = await AutomationService.GetAsync(_lifetime.Token);
+            if (automation.Kind == OperatorUiResultKind.Unauthorized)
+            {
+                NavigationManager.NavigateTo("/Account/AccessDenied");
+            }
+            else if (automation.IsSuccess && automation.Value is { } state && _automation is not null)
+            {
+                // The form still describes the revision the operator opened. The next attempt must use its version.
+                _automation = _automation with { Registry = state.Registry };
+                if (SelectedScript is null)
+                {
+                    _targetInput = string.Empty;
+                }
+                if (ScriptInvocations.Count == 0)
+                {
+                    _scriptStep = false;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+    }
+
     /// <summary>
     /// The schedule calendar supplies the site timezone and the capture windows. Without it every time is shown in
     /// UTC and labelled so, and the day track has no capture-window band.
@@ -659,6 +687,14 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             {
                 await LoadAsync();
             }
+            else if (result.Kind == OperatorUiResultKind.Invalid && ScriptTask)
+            {
+                await RefreshScriptRegistrationsAsync();
+                if (ScriptInvocations.Count == 0)
+                {
+                    SetCommandMessage(ScriptUnavailableReason, error: true);
+                }
+            }
             return _schedulePreview is not null;
         }
         if (!_windowStep)
@@ -846,6 +882,7 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         _busy = true;
         _commandMessage = null;
         OperatorUiResult<LocalAutomationCommandResult> result;
+        bool rejectedScriptSave;
         try
         {
             result = kind == PendingCommandKind.Remove
@@ -874,6 +911,12 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
                             ? kind == PendingCommandKind.Save ? _sourceWindowInput : _pendingDefinition?.Definition.SourceWindow
                             : null),
                     CancellationToken.None);
+            rejectedScriptSave = result.Kind == OperatorUiResultKind.Invalid && kind == PendingCommandKind.Save &&
+                signature.Value.TaskKind == LocalAutomationTaskKind.CustomScript;
+            if (rejectedScriptSave && !_lifetime.IsCancellationRequested)
+            {
+                await RefreshScriptRegistrationsAsync();
+            }
         }
         finally
         {
@@ -913,10 +956,8 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             _focusTargetId = _restoreFocusId;
             return;
         }
-        var rejectedScriptSave = result.Kind == OperatorUiResultKind.Invalid && kind == PendingCommandKind.Save && ScriptTask;
-        if (result.Kind is OperatorUiResultKind.Conflict or OperatorUiResultKind.NotFound || rejectedScriptSave)
+        if (result.Kind is OperatorUiResultKind.Conflict or OperatorUiResultKind.NotFound)
         {
-            // Re-read the current version and available script registrations before allowing an edit to be retried.
             await LoadAsync();
         }
         SetCommandMessage(rejectedScriptSave && ScriptInvocations.Count == 0

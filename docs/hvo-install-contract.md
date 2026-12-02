@@ -427,6 +427,17 @@ it gives the newest schema a release may write, and every schema it reads:
   in the same shape. CameraAgent lifecycle admission uses the baseline identifier and the candidate's
   catalog, Identity and raw journal declarations.
 
+### CameraAgent custom-script prerequisites (#1767)
+
+The Linux `amd64` CameraAgent image stamps `io.hvo.skymonitor.custom-script-package`
+with `hvo-custom-script-linux-x64-v4` after its build verifies the packaged tools.
+When the installer inspects the selected image, it accepts a declared value only
+if it is that exact string on `amd64`. It refuses malformed or unexpected values
+and declarations on other architectures. Images without the label remain admissible
+under the other image checks. The label records which package the image ships.
+Custom-script availability also requires CameraAgent to pass its non-root systemd/cgroup
+launch probe. See the [custom-script runbook](runbooks/cameraagent-custom-scripts.md#verify-the-linux-x64-image-package).
+
 ### SkyMonitor Silo layout (#1966)
 
 The CameraAgent Silo layout ([cutover contract](planning/cameraagent-silo-cutover.md)) is the default

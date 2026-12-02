@@ -29,14 +29,15 @@ public static class CustomScriptSandboxPackage
 
     /// <summary>Returns a content-free reason code if the image's required package is missing or invalid.</summary>
     public static string? VerifyInstalledPackage()
-        => RuntimeInformation.OSArchitecture == Architecture.X64 &&
-            Verify(Environment.GetEnvironmentVariable(CameraAgentCustomScriptPackage.EnvironmentVariable),
-            RuntimeInformation.ProcessArchitecture, ManifestDirectory, ToolDirectory) ? null : InvalidReason;
+        => Verify(Environment.GetEnvironmentVariable(CameraAgentCustomScriptPackage.EnvironmentVariable),
+            RuntimeInformation.ProcessArchitecture, RuntimeInformation.OSArchitecture, ManifestDirectory, ToolDirectory)
+            ? null : InvalidReason;
 
-    internal static bool Verify(string? declaredPolicy, Architecture architecture, string manifestDirectory, string toolDirectory)
+    internal static bool Verify(string? declaredPolicy, Architecture processArchitecture, Architecture osArchitecture,
+        string manifestDirectory, string toolDirectory)
     {
-        if (!OperatingSystem.IsLinux() || !BitConverter.IsLittleEndian || architecture != Architecture.X64 ||
-            declaredPolicy != CameraAgentCustomScriptPackage.X64Policy) return false;
+        if (!OperatingSystem.IsLinux() || !BitConverter.IsLittleEndian || processArchitecture != Architecture.X64 ||
+            osArchitecture != Architecture.X64 || declaredPolicy != CameraAgentCustomScriptPackage.X64Policy) return false;
 
         try
         {

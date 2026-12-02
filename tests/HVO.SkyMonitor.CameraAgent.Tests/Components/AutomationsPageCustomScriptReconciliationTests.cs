@@ -5,6 +5,7 @@ using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.Automation;
 using Microsoft.Extensions.Options;
+using Moq;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
@@ -259,9 +260,11 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task ConfirmationRevalidatesTheScriptAndRefreshesTheAvailableChoices(bool invalidPackage)
+    [DataRow(true, true)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(false, false)]
+    public async Task PreviewAndConfirmationRevalidateTheScriptAndRefreshTheAvailableChoices(bool atConfirmation, bool invalidPackage)
     {
         const string replacement = "registered.replacement";
         var script = RegisteredScript();
@@ -279,8 +282,11 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         await page.WaitForElement("#automation-edit-script:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
         await ChangeAsync(page, "name", "Revised operator check").ConfigureAwait(false);
         await ClickAsync(page, "save").ConfigureAwait(false);
-        await ClickAsync(page, "save").ConfigureAwait(false);
-        Assert.IsNotNull(page.Find("[aria-label='Next run preview']"));
+        if (atConfirmation)
+        {
+            await ClickAsync(page, "save").ConfigureAwait(false);
+            Assert.IsNotNull(page.Find("[aria-label='Next run preview']"));
+        }
 
         script.Descriptor = script.Descriptor with
         {
@@ -289,7 +295,12 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
             ScriptInvocations = invalidPackage ? [] : [registration with { Target = replacement }],
             UnavailableReason = invalidPackage ? CustomScriptSandboxPackage.InvalidReason : null
         };
-        await ConfirmAsync(page).ConfigureAwait(false);
+        if (atConfirmation)
+            await ConfirmAsync(page).ConfigureAwait(false);
+        else
+            await ClickAsync(page, "save").ConfigureAwait(false);
+
+        Assert.IsEmpty(page.FindAll("[aria-label='Next run preview'], #automation-confirm"));
         var current = (await fixture.Store.GetStateAsync(token).ConfigureAwait(false)).Definitions.Single();
         Assert.AreEqual(original.Version, current.Version);
         Assert.AreEqual(original.RevisionSha256, current.RevisionSha256);
@@ -314,6 +325,90 @@ public sealed class AutomationsPageCustomScriptReconciliationTests
         Assert.AreEqual(2L, current.Version);
         Assert.AreEqual(replacement, current.Definition.TaskTarget);
         Assert.AreEqual(original.RevisionSha256, current.History.Single(revision => revision.Version == 1).RevisionSha256);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RejectedScriptEditStillReportsAConcurrentRevisionWhenRetried(bool atConfirmation)
+    {
+        const string replacement = "registered.replacement";
+        var script = RegisteredScript();
+        var registration = script.Descriptor.ScriptInvocations.Single();
+        using var registry = MixedRegistry(script);
+        using var fixture = new AutomationWizardFixture(registry: registry.Registry);
+        var token = CancellationToken.None;
+        var request = ScriptControlsFixture.Save();
+        var created = await fixture.Service.SaveAsync(request, token).ConfigureAwait(false);
+        Assert.IsTrue(created.IsSuccess, created.Message);
+
+        LocalAutomationDefinitionState? concurrent = null;
+        async Task SaveConcurrentRevisionAsync()
+        {
+            var saved = await fixture.Service.SaveAsync(request with
+            {
+                TaskTarget = replacement,
+                Name = "Other operator revision",
+                ExpectedVersion = 1,
+                IdempotencyKey = "concurrent-edit"
+            }, token).ConfigureAwait(false);
+            Assert.IsTrue(saved.IsSuccess, saved.Message);
+            concurrent = saved.Value!.State.Definitions.Single();
+        }
+
+        var service = new Mock<ICameraAgentAutomationUiService>(MockBehavior.Strict);
+        service.Setup(item => item.GetAsync(It.IsAny<CancellationToken>())).Returns(fixture.Service.GetAsync);
+        service.Setup(item => item.SaveAsync(It.IsAny<LocalAutomationSaveRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(fixture.Service.SaveAsync);
+        service.Setup(item => item.PreviewScheduleAsync(It.IsAny<LocalAutomationSaveRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(async (LocalAutomationSaveRequest preview, CancellationToken cancellation) =>
+            {
+                var result = await fixture.Service.PreviewScheduleAsync(preview, cancellation).ConfigureAwait(false);
+                if (!atConfirmation && result.Kind == OperatorUiResultKind.Invalid)
+                {
+                    // Preview reads the expected version before checking the target. Interleave the other save
+                    // after that read and before the component can refresh its registration choices.
+                    await SaveConcurrentRevisionAsync().ConfigureAwait(false);
+                }
+                return result;
+            });
+
+        var context = AutomationScriptControlsTests.Context(service.Object);
+        await using var contextLifetime = context.ConfigureAwait(false);
+        var page = context.Render<AutomationsPage>();
+        await page.WaitForElement("#automation-edit-script:not([disabled])").ClickAsync(new()).ConfigureAwait(false);
+        await ChangeAsync(page, "name", "First operator edit").ConfigureAwait(false);
+        await ClickAsync(page, "save").ConfigureAwait(false);
+        if (atConfirmation)
+        {
+            await ClickAsync(page, "save").ConfigureAwait(false);
+            Assert.IsNotNull(page.Find("[aria-label='Next run preview']"));
+        }
+
+        script.Descriptor = script.Descriptor with { Targets = [replacement], ScriptInvocations = [registration with { Target = replacement }] };
+        if (atConfirmation)
+        {
+            await SaveConcurrentRevisionAsync().ConfigureAwait(false);
+            await ConfirmAsync(page).ConfigureAwait(false);
+        }
+        else
+        {
+            await ClickAsync(page, "save").ConfigureAwait(false);
+        }
+
+        Assert.IsNotNull(concurrent);
+        Assert.AreEqual(2L, concurrent.Version);
+        Assert.Contains("not a registered target", page.Find("dialog [role=alert]").TextContent, StringComparison.Ordinal);
+        Assert.IsEmpty(page.FindAll($"#automation-script-target option[value='{ScriptTarget}']"));
+        await ChangeAsync(page, "script-target", replacement).ConfigureAwait(false);
+        await ClickAsync(page, "save").ConfigureAwait(false);
+
+        Assert.Contains("This automation changed since the page was read", page.Find("dialog [role=alert]").TextContent, StringComparison.Ordinal);
+        Assert.IsEmpty(page.FindAll("#automation-confirm"));
+        var current = (await fixture.Store.GetStateAsync(token).ConfigureAwait(false)).Definitions.Single();
+        Assert.AreEqual(concurrent.Version, current.Version);
+        Assert.AreEqual(concurrent.RevisionSha256, current.RevisionSha256);
+        Assert.AreEqual(concurrent.Definition, current.Definition);
     }
 
     [TestMethod]

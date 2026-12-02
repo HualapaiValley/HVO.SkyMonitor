@@ -21,6 +21,30 @@ public sealed class CustomScriptSandboxPackageTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
+    public void SandboxProbeRefusesAnInvalidPackageBeforeHostPrerequisiteChecks()
+    {
+        var architecture = RuntimeInformation.ProcessArchitecture;
+        if (architecture != RuntimeInformation.OSArchitecture || !BitConverter.IsLittleEndian ||
+            CustomScriptSyscallPolicy.ForArchitecture(architecture) is null)
+        {
+            Assert.Inconclusive("Requires a native Linux x64 or ARM64 process.");
+        }
+
+        const string variable = CameraAgentCustomScriptPackage.EnvironmentVariable;
+        var original = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, "invalid-package-test-policy");
+            Assert.AreEqual(CustomScriptSandboxPackage.InvalidReason, LinuxCustomScriptSandbox.ProbeUnavailableReason());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, original);
+        }
+    }
+
+    [TestMethod]
     [DataRow("bwrap")]
     [DataRow("busybox")]
     [DataRow("prlimit")]
@@ -48,9 +72,10 @@ public sealed class CustomScriptSandboxPackageTests
     [DataRow("duplicate-entry")]
     [DataRow("wrong-path")]
     [DataRow("bad-digest")]
+    [DataRow("uppercase-digest")]
     [DataRow("trailing-entry")]
+    [DataRow("trailing-blank-line")]
     [DataRow("over-size-limit")]
-    [DataRow("writable-by-others")]
     public void InvalidManifestsRefuseThePackage(string fault)
     {
         using var package = new PackageFixture();
@@ -63,27 +88,39 @@ public sealed class CustomScriptSandboxPackageTests
             case "duplicate-entry": manifest[2] = manifest[1]; break;
             case "wrong-path": manifest[1] = manifest[1].Replace("/usr/bin/bwrap", "/tmp/bwrap", StringComparison.Ordinal); break;
             case "bad-digest": manifest[1] = "z" + manifest[1][1..]; break;
+            case "uppercase-digest": manifest[1] = manifest[1][..64].ToUpperInvariant() + manifest[1][64..]; break;
             case "trailing-entry": manifest = [.. manifest, manifest[1]]; break;
+            case "trailing-blank-line": manifest = [.. manifest, string.Empty]; break;
             case "over-size-limit": manifest = [new string('x', 1025)]; break;
         }
         if (fault != "missing")
         {
             File.WriteAllText(package.Manifest, string.Join('\n', manifest) + "\n");
-            if (fault == "writable-by-others")
-                File.SetUnixFileMode(package.Manifest, File.GetUnixFileMode(package.Manifest) | UnixFileMode.OtherWrite);
         }
         Assert.IsFalse(package.Verify());
     }
 
     [TestMethod]
-    [DataRow(null, Architecture.X64)]
-    [DataRow("", Architecture.X64)]
-    [DataRow("hvo-custom-script-linux-arm64-v1", Architecture.X64)]
-    [DataRow(CameraAgentCustomScriptPackage.X64Policy, Architecture.Arm64)]
-    public void OnlyTheDeclaredX64PackageCanBeVerified(string? declaration, Architecture architecture)
+    [DataRow(PackageFixture.ReadableManifest | UnixFileMode.GroupWrite)]
+    [DataRow(PackageFixture.ReadableManifest | UnixFileMode.OtherWrite)]
+    [DataRow(PackageFixture.ReadableManifest & ~UnixFileMode.OtherRead)]
+    public void ManifestMustBeReadableAndProtectedFromUnprivilegedWrites(UnixFileMode mode)
     {
         using var package = new PackageFixture();
-        Assert.IsFalse(package.Verify(declaration, architecture));
+        File.SetUnixFileMode(package.Manifest, mode);
+        Assert.IsFalse(package.Verify());
+    }
+
+    [TestMethod]
+    [DataRow(null, Architecture.X64, Architecture.X64)]
+    [DataRow("", Architecture.X64, Architecture.X64)]
+    [DataRow("hvo-custom-script-linux-arm64-v1", Architecture.X64, Architecture.X64)]
+    [DataRow(CameraAgentCustomScriptPackage.X64Policy, Architecture.Arm64, Architecture.X64)]
+    [DataRow(CameraAgentCustomScriptPackage.X64Policy, Architecture.X64, Architecture.Arm64)]
+    public void PackageRequiresTheX64PolicyAndNativeX64Architecture(string? declaration, Architecture process, Architecture os)
+    {
+        using var package = new PackageFixture();
+        Assert.IsFalse(package.Verify(declaration, process, os));
     }
 
     [TestMethod]
@@ -112,6 +149,9 @@ public sealed class CustomScriptSandboxPackageTests
 
     [TestMethod]
     [DataRow(UnixFileMode.UserRead | UnixFileMode.UserWrite)]
+    [DataRow(PackageFixture.Executable & ~UnixFileMode.OtherRead)]
+    [DataRow(PackageFixture.Executable & ~UnixFileMode.OtherExecute)]
+    [DataRow(PackageFixture.Executable | UnixFileMode.GroupWrite)]
     [DataRow(PackageFixture.Executable | UnixFileMode.OtherWrite)]
     [DataRow(PackageFixture.Executable | UnixFileMode.SetUser)]
     [DataRow(PackageFixture.Executable | UnixFileMode.SetGroup)]
@@ -123,17 +163,21 @@ public sealed class CustomScriptSandboxPackageTests
     }
 
     [TestMethod]
-    public void ToolSizeIsBoundedEvenWhenItsDigestMatches()
+    [DataRow(0L)]
+    [DataRow(CustomScriptSandboxPackage.MaximumToolBytes + 1L)]
+    public void ToolMustBeNonEmptyAndBoundedEvenWhenItsDigestMatches(long size)
     {
         using var package = new PackageFixture();
         using (var file = File.OpenWrite(package.Tool("systemd-run")))
-            file.SetLength(CustomScriptSandboxPackage.MaximumToolBytes + 1L);
+            file.SetLength(size);
         package.WriteManifest();
         Assert.IsFalse(package.Verify());
     }
 
     private sealed class PackageFixture : IDisposable
     {
+        internal const UnixFileMode ReadableManifest = UnixFileMode.UserRead | UnixFileMode.UserWrite |
+            UnixFileMode.GroupRead | UnixFileMode.OtherRead;
         internal const UnixFileMode Executable = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
             UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
         private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("script-package-");
@@ -163,11 +207,12 @@ public sealed class CustomScriptSandboxPackageTests
                 return $"{Convert.ToHexStringLower(SHA256.HashData(stream))}  /usr/bin/{name}";
             });
             File.WriteAllText(Manifest, CameraAgentCustomScriptPackage.X64Policy + "\n" + string.Join('\n', entries) + "\n");
-            File.SetUnixFileMode(Manifest, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            File.SetUnixFileMode(Manifest, ReadableManifest);
         }
 
-        internal bool Verify(string? declaration = CameraAgentCustomScriptPackage.X64Policy, Architecture architecture = Architecture.X64)
-            => CustomScriptSandboxPackage.Verify(declaration, architecture, _root.FullName, _root.FullName);
+        internal bool Verify(string? declaration = CameraAgentCustomScriptPackage.X64Policy,
+            Architecture process = Architecture.X64, Architecture os = Architecture.X64)
+            => CustomScriptSandboxPackage.Verify(declaration, process, os, _root.FullName, _root.FullName);
 
         public void Dispose() => _root.Delete(recursive: true);
     }
