@@ -1512,9 +1512,12 @@ exit "$FAKE_EXIT"
 
     def writer_is_running(pid):
         try:
-            state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
             return False
+        if not stat:
+            return False
+        state = stat.rsplit(")", 1)[1].split()[0]
         return state not in ("Z", "X")
 
     output.write_text("")
