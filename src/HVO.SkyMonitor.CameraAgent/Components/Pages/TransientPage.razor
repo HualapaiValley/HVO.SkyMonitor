@@ -7,6 +7,11 @@
 @rendermode InteractiveServer
 
 <PageTitle>Detected events</PageTitle>
+@if (ArchiveCalendarPage.SelectedDayReturn(DayReturn) is { } selectedDay)
+{
+    <a class="btn btn-outline-light" href="@selectedDay">Back to observing day</a>
+}
+
 
 <div class="transient-page archive-main">
     <header class="archive-heading">
@@ -36,7 +41,7 @@
             <button type="button" class="@(CalendarView ? "active" : null)" aria-label="Event calendar view" aria-pressed="@(CalendarView ? "true" : "false")" @onclick="() => SetView(true)"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="13"></rect><path d="M6 2v4m8-4v4M3 8h14"></path></svg></button>
         </div>
     </section>
-    @if (HasRange) { <p class="range-state">Candidate creation range: @RangeLabel. <a href="/transients">Clear range and filters</a></p> }
+    @if (HasRange) { <p class="range-state">@(ObservationRange ? "Candidate observation range (record time when unmeasured)" : "Candidate creation range"): @RangeLabel. <a href="/transients">Clear range and filters</a></p> }
     @if (_isLoading)
     {
         <section class="page-state" role="status"><strong>Loading retained event evidence</strong></section>
@@ -94,7 +99,7 @@
                         <a class="event-card-media" href="@DetailUrl(candidate.CandidateId)" aria-label="Open exact candidate evidence">
                             @if (evidence?.Reference?.Image is { } image && !_failedPreviews.Contains(candidate.CandidateId)) { <RetainedPreviewImage Source="@image.PreviewUrl!.OriginalString" Alt="Exact candidate source frame; extracted event media is unavailable" OnFailure="() => MarkPreviewFailed(candidate.CandidateId)" /> }
                             else { <div class="event-media-placeholder">Candidate source image unavailable</div> }
-                            <span>@SiteTimestamp(RecordedUtc(candidate)) @(evidence?.Reference?.Source is null ? "· candidate recorded" : "· source observed")</span>
+                            <span>@SiteTimestamp(RecordedUtc(candidate)) @((ObservationRange ? candidate.ObservationStartedUtc.HasValue : evidence?.Reference?.Source is not null) ? "· source observed" : "· candidate recorded")</span>
                         </a>
                         <div class="event-card-main">
                             <header><div><p class="eyebrow">@ObservingDateLabel(candidate) reporting date / Local camera</p><h2>@CameraAgentEventFacts.Title(assessment)</h2></div><span class="classification-chip @CameraAgentEventFacts.ClassificationKey(assessment)">@CameraAgentEventFacts.Classification(assessment)</span></header>

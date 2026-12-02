@@ -529,6 +529,10 @@ is_deployment_path() {
     scripts/qualify:silo-runtime | scripts/test:silo-runtime-qualification | scripts/qualify:cameraagent-silo | scripts/test:cameraagent-silo-qualification | tests/scripts/test_cameraagent_silo_qualification.py | scripts/test:deployment-installer | scripts/test:deployment-installer-qualification | scripts/catalog/* | scripts/infra:operation-lock)
       return 0
       ;;
+    docs/silo-qualification/* | scripts/rehearse:cameraagent-silo-canary | scripts/verify:cameraagent-silo-decommission | \
+      scripts/test:cameraagent-silo-canary | tests/scripts/test_cameraagent_silo_canary.py)
+      return 0
+      ;;
     deploy/*)
       return 0
       ;;

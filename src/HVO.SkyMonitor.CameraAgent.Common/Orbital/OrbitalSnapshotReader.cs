@@ -203,17 +203,17 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
 
     /// <summary>
     /// Missing or contained-violating bytes for a known manifest are integrity failures; database, I/O, disposal and
-    /// fail-closed schema errors are storage unavailability. Cancellation of the caller's token propagates.
+    /// fail-closed schema errors are storage unavailability. <see cref="OperationCanceledException"/> propagates,
+    /// as do filesystem cancellation faults when the caller's token is canceled.
     /// </summary>
     private static OrbitalSnapshotUnavailableReason? MapFault(Exception exception, CancellationToken cancellationToken)
         => exception switch
         {
-            OperationCanceledException when cancellationToken.IsCancellationRequested => null,
             FileSystemFaultException { Kind: FileSystemFaultKind.Cancelled } when cancellationToken.IsCancellationRequested => null,
-            FileSystemFaultException { Kind: FileSystemFaultKind.Containment } => OrbitalSnapshotUnavailableReason.IntegrityFailure,
-            FileNotFoundException or DirectoryNotFoundException => OrbitalSnapshotUnavailableReason.IntegrityFailure,
+            FileSystemFaultException { Kind: FileSystemFaultKind.Containment or FileSystemFaultKind.NotFound }
+                or FileNotFoundException or DirectoryNotFoundException or EndOfStreamException => OrbitalSnapshotUnavailableReason.IntegrityFailure,
             IOException or UnauthorizedAccessException or SqliteException or InvalidDataException or InvalidOperationException
-                or OperationCanceledException => OrbitalSnapshotUnavailableReason.StorageUnavailable,
+                => OrbitalSnapshotUnavailableReason.StorageUnavailable,
             _ => null
         };
 

@@ -152,7 +152,8 @@ public sealed class CameraAgentSatellitePlanner(
                 snapshot.RecordsFor(pass.Lineage.ObjectIdentity).Single(record => record.RecordSha256 == pass.Lineage.RecordSha256).ObjectName
                     ?? pass.Lineage.ObjectIdentity.CatalogNumber, pass)
             {
-                Source = sources.GetValueOrDefault(pass.Lineage.SourceDataset)
+                Source = sources.GetValueOrDefault(pass.Lineage.SourceDataset),
+                AnchorDirections = prediction.PassAnchorDirections.GetValueOrDefault(pass.ProductSha256)
             }).ToArray());
         var now = timeProvider.GetUtcNow();
         // A later identical request must never resurrect an expired handle or overwrite another result prefix.

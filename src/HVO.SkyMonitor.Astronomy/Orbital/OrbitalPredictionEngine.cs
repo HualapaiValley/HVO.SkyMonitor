@@ -40,14 +40,15 @@ public sealed partial class OrbitalPredictionEngine : IOrbitalPredictionEngine, 
     {
         ArgumentNullException.ThrowIfNull(query);
         query.Validate();
+        var anchorDirections = new Dictionary<string, OrbitalPassAnchorDirections>(StringComparer.Ordinal);
         return ValueTask.FromResult(Run<OrbitalPassSummaryV1>(query.Request, OrbitalGeometryBasis.ConfiguredRig,
             (record, lineage, evaluator, budget) =>
             {
-                var found = OrbitalPassSearch.Search(query, lineage, record.Elements, evaluator.Evaluate, budget);
+                var found = OrbitalPassSearch.Search(query, lineage, record.Elements, evaluator.Evaluate, budget, anchorDirections);
                 return new ObjectOutput<OrbitalPassSummaryV1>(found.Passes, found.Reason, found.Detail);
             },
             (status, reason, objects, evaluations, elapsed, products, failures, diagnostics) =>
-                new(query, status, reason, objects, evaluations, elapsed, products, failures, diagnostics), cancellationToken));
+                new(query, status, reason, objects, evaluations, elapsed, products, failures, diagnostics, anchorDirections), cancellationToken));
     }
 
     private OrbitalPredictionResult<T> Run<T>(OrbitalPredictionRequest request, OrbitalGeometryBasis geometryBasis,

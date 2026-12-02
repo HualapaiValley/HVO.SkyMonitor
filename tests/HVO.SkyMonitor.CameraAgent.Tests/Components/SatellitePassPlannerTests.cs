@@ -267,6 +267,81 @@ public sealed class SatellitePassPlannerTests
     }
 
     [TestMethod]
+    public void Search_ShowsAnchorDirectionsAndSolarContextBeforeSelectionAndAfterTimezoneChange()
+    {
+        var arc = Fixture.Arc;
+        var start = arc.Samples[arc.Anchors.StartSampleIndex!.Value];
+        var peak = arc.Samples[arc.Anchors.PeakSampleIndex!.Value];
+        var end = arc.Samples[arc.Anchors.EndSampleIndex!.Value];
+        var row = Fixture.Search.Passes.Single() with { AnchorDirections = new(start.Horizontal, peak.Horizontal, end.Horizontal) };
+        var search = Fixture.Search with { Passes = [row] };
+        var service = new Adapter { SearchView = search, ArcView = Fixture.Detail };
+        var ephemeris = new RecordingSunEphemeris();
+        using var context = Context(service);
+        context.Services.AddSingleton<IPlanetEphemeris>(ephemeris);
+        var cut = Render(context);
+        SearchFixture(cut);
+
+        var directions = cut.FindAll(".pass-anchor-direction").Select(element => element.TextContent).ToArray();
+        CollectionAssert.AreEqual(new[] { start, peak, end }.Select(sample => FormattableString.Invariant(
+            $"Azimuth {sample.Horizontal.AzimuthDegrees:0.###}° · Altitude {sample.Horizontal.AltitudeDegrees:0.###}°")).ToArray(), directions);
+        var solar = cut.FindAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray();
+        Assert.HasCount(3, solar);
+        Assert.IsTrue(solar.All(value => !value.Contains("Unknown", StringComparison.Ordinal)));
+        CollectionAssert.AreEqual(new[] { start.Utc, peak.Utc, end.Utc }, ephemeris.Calls);
+        Assert.IsEmpty(service.ArcRequests);
+        Assert.Contains("-07:00 (America/Phoenix)", cut.Find("tbody").TextContent, StringComparison.Ordinal);
+
+        cut.Find(".satellite-select").Click();
+        CollectionAssert.AreEqual(solar, cut.FindAll(".anchor-solar-context").Select(element => element.TextContent).ToArray());
+        cut.Find("#satellite-show-path").Change(false);
+        Assert.HasCount(6, ephemeris.Calls, "Re-rendering the list and detail must reuse their solar facts.");
+
+        var observer = Fixture.Context.Observer with { TimeZoneId = "America/New_York", CanonicalSha256 = new('C', 64) };
+        service.SearchView = search with { Context = Fixture.Context with { Observer = observer } };
+        cut.Render(parameters => parameters.Add(component => component.Observer, observer));
+        Assert.IsEmpty(cut.FindAll(".satellite-table"));
+        Assert.IsEmpty(cut.FindAll(".satellite-detail"));
+        SearchFixture(cut);
+        var newTimes = cut.Find("tbody").TextContent;
+        Assert.Contains("-04:00 (America/New_York)", newTimes, StringComparison.Ordinal);
+        foreach (var sample in new[] { start, peak, end })
+            Assert.Contains(sample.Utc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture), newTimes, StringComparison.Ordinal);
+        CollectionAssert.AreEqual(directions, cut.FindAll(".pass-anchor-direction").Select(element => element.TextContent).ToArray());
+        CollectionAssert.AreEqual(solar, cut.FindAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray());
+        Assert.HasCount(1, service.ArcRequests);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Search_ShowsUnknownForUnresolvedAnchorsOrMissingEphemeris(bool hasEphemeris)
+    {
+        var peak = Fixture.Arc.Samples[Fixture.Arc.Anchors.PeakSampleIndex!.Value];
+        var row = Fixture.Search.Passes.Single() with { AnchorDirections = new(null, peak.Horizontal, null) };
+        using var context = Context(new Adapter { SearchView = Fixture.Search with { Passes = [row] } });
+        var ephemeris = new RecordingSunEphemeris();
+        if (hasEphemeris) context.Services.AddSingleton<IPlanetEphemeris>(ephemeris);
+        var cut = Render(context);
+        SearchFixture(cut);
+
+        var directions = cut.FindAll(".pass-anchor-direction").Select(element => element.TextContent).ToArray();
+        CollectionAssert.AreEqual(new[]
+        {
+            "Azimuth Unknown · Altitude Unknown",
+            FormattableString.Invariant($"Azimuth {peak.Horizontal.AzimuthDegrees:0.###}° · Altitude {peak.Horizontal.AltitudeDegrees:0.###}°"),
+            "Azimuth Unknown · Altitude Unknown"
+        }, directions);
+        var solar = cut.FindAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray();
+        Assert.HasCount(3, solar);
+        Assert.Contains("sky context Unknown", solar[0], StringComparison.Ordinal);
+        Assert.AreEqual(!hasEphemeris, solar[1].Contains("sky context Unknown", StringComparison.Ordinal));
+        Assert.Contains("sky context Unknown", solar[2], StringComparison.Ordinal);
+        Assert.DoesNotContain("Unknown°", cut.Find("tbody").TextContent, StringComparison.Ordinal);
+        CollectionAssert.AreEqual(hasEphemeris ? new[] { peak.Utc } : [], ephemeris.Calls);
+    }
+
+    [TestMethod]
     public void Selection_UsesOriginalSearchAndPassIdentitiesAndIndependentDisplayToggles()
     {
         var service = new Adapter { SearchView = Fixture.Search, ArcView = Fixture.Detail };
@@ -649,6 +724,20 @@ public sealed class SatellitePassPlannerTests
 
     private static OperatorUiResult<CameraAgentSatellitePlanningResponse<T>> Success<T>(T value) where T : class
         => OperatorUiResult<CameraAgentSatellitePlanningResponse<T>>.Success(new(CameraAgentSatellitePlanningOutcome.Ready, "Planning result available.", value));
+
+    private sealed class RecordingSunEphemeris : IPlanetEphemeris
+    {
+        private readonly AstronomyEnginePlanetEphemeris _inner = new();
+        internal List<DateTimeOffset> Calls { get; } = [];
+        public string ModelVersion => _inner.ModelVersion;
+
+        public SolarSystemPosition GetPosition(SolarSystemBody body, DateTimeOffset utc)
+        {
+            Assert.AreEqual(SolarSystemBody.Sun, body);
+            Calls.Add(utc);
+            return _inner.GetPosition(body, utc);
+        }
+    }
 
     private sealed class Adapter : ICameraAgentSatellitePlanningUiService
     {

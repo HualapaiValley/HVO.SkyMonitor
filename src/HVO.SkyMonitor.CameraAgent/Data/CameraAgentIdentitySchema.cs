@@ -1,3 +1,4 @@
+using System.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
@@ -5,6 +6,7 @@ namespace HVO.SkyMonitor.CameraAgent.Data;
 
 internal static class CameraAgentIdentitySchema
 {
+    // Run during startup before other SQLite connections to this database can open or be pooled.
     internal static async Task InitializeAsync(ApplicationDbContext context, CancellationToken cancellationToken)
     {
         var connectionString = new SqliteConnectionStringBuilder(context.Database.GetConnectionString());
@@ -14,8 +16,11 @@ internal static class CameraAgentIdentitySchema
             {
                 await InspectExistingAsync(context, connectionString, cancellationToken).ConfigureAwait(false);
             }
-            catch (SqliteException exception) when (exception.SqliteErrorCode is
-                SQLitePCL.raw.SQLITE_ERROR or SQLitePCL.raw.SQLITE_CORRUPT or SQLitePCL.raw.SQLITE_NOTADB)
+            catch (SqliteException exception) when (exception.SqliteErrorCode is SQLitePCL.raw.SQLITE_CORRUPT or SQLitePCL.raw.SQLITE_NOTADB)
+            {
+                throw new InvalidDataException("CameraAgent Identity database is corrupt or is not a SQLite database. Fresh install required.", exception);
+            }
+            catch (SqliteException exception) when (exception.SqliteErrorCode == SQLitePCL.raw.SQLITE_ERROR)
             {
                 throw FreshInstallRequired(exception);
             }
@@ -29,23 +34,29 @@ internal static class CameraAgentIdentitySchema
     {
         cancellationToken.ThrowIfCancellationRequested();
         var path = connectionString.DataSource;
-        var recoveryPaths = new[] { path + "-wal", path + "-journal", path + "-shm" };
+        var recoveryPaths = new[] { path + "-wal", path + "-journal" };
         var recovery = recoveryPaths.Select(GetFileState).ToArray();
-        var immutable = recovery.All(file => !file.Exists);
+        var immutable = recovery.All(file => !file.Exists) && !File.Exists(path + "-shm");
         DirectoryInfo? scratch = null;
         try
         {
             if (immutable)
             {
-                connectionString.DataSource = new Uri(Path.GetFullPath(path)).AbsoluteUri + "?immutable=1";
+                var fullPath = Path.GetFullPath(path).Replace(Path.DirectorySeparatorChar, '/');
+                var escapedPath = string.Join('/', fullPath.Split('/').Select(Uri.EscapeDataString));
+                connectionString.DataSource = $"file:{escapedPath}?immutable=1";
             }
             else
             {
-                // Recover the private copy before examining its migration history.
+                // Closing a FileStream on a live SQLite file can release this process's POSIX locks on that file.
+                if (context.Database.GetDbConnection().State != ConnectionState.Closed)
+                    throw new InvalidOperationException("CameraAgent Identity recovery inspection requires a closed startup connection.");
+
                 scratch = Directory.CreateTempSubdirectory("hvo-identity-inspect-");
                 var copy = Path.Combine(scratch.FullName, Path.GetFileName(path));
                 var database = GetFileState(path);
                 await CopyForRecoveryAsync(path, copy, cancellationToken).ConfigureAwait(false);
+                // SQLite rebuilds the shared-memory index from the WAL in the private directory.
                 foreach (var file in recovery)
                     if (file.Exists)
                         await CopyForRecoveryAsync(file.Path, copy + file.Path[path.Length..], cancellationToken).ConfigureAwait(false);

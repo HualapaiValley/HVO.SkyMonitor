@@ -15,6 +15,7 @@ internal enum CameraAgentReplayProfile
 internal sealed record InstallRequest
 {
     public const string DefaultProductRoot = "/var/lib/hvo-sky";
+    internal const string SiloStorageLayoutRequired = "--storage-layout must be silo.";
 
     /// <summary>The longest camera name CameraAgent accepts as its operator-facing display name.</summary>
     public const int MaximumFriendlyNameLength = 80;
@@ -63,7 +64,7 @@ internal sealed record InstallRequest
     public CameraAgentReplayProfile ReplayProfile { get; init; } = CameraAgentReplayProfile.InProcess;
 
     /// <summary>
-    /// The storage layout of a new instance. Silo is the clean-install default.
+    /// The storage layout. New instances use Silo.
     /// </summary>
     public CameraAgentStorageLayout StorageLayout { get; init; } = CameraAgentStorageLayout.Silo;
 
@@ -129,6 +130,15 @@ internal sealed record InstallRequest
 
     private readonly string _ownerEmail = OwnerCredentialDefaults.Email;
 
+    internal void ValidateForNewInstallation()
+    {
+        if (StorageLayout != CameraAgentStorageLayout.Silo)
+        {
+            throw new InstallUsageException(SiloStorageLayoutRequired);
+        }
+        Validate();
+    }
+
     public void Validate()
     {
         if (IlluminationMode is not null && !IlluminationModes.Contains(IlluminationMode, StringComparer.Ordinal))
@@ -141,7 +151,7 @@ internal sealed record InstallRequest
         }
         if (!Enum.IsDefined(StorageLayout))
         {
-            throw new InstallUsageException("--storage-layout must be filesystem or silo.");
+            throw new InstallUsageException(SiloStorageLayoutRequired);
         }
         if (StorageLayout == CameraAgentStorageLayout.Silo && ReplayProfile != CameraAgentReplayProfile.InProcess)
         {

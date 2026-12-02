@@ -120,7 +120,7 @@ public sealed partial class RawCaptureIngressTests
             using (var connection = await OpenJournalAsync(root).ConfigureAwait(false))
             {
                 Assert.AreEqual((long)SqliteRawCaptureJournal.CurrentSchemaVersion, await ScalarLongAsync(connection, "PRAGMA user_version;").ConfigureAwait(false));
-                Assert.AreEqual(75L, await ScalarLongAsync(connection, """
+                Assert.AreEqual(83L, await ScalarLongAsync(connection, """
                 SELECT COUNT(*) FROM sqlite_master
                 WHERE name IN (
                     'raw_capture_sequences', 'raw_capture_assignments', 'raw_captures', 'raw_capture_stage_events', 'raw_ingress_reconciliation',
@@ -132,6 +132,9 @@ public sealed partial class RawCaptureIngressTests
                     'ix_capture_lane_work_backlog', 'ix_capture_lane_work_raw', 'ix_capture_lane_work_ordered',
                     'transient_event_identities', 'transient_candidates', 'transient_candidate_sources',
                     'ix_transient_candidates_backlog', 'ix_transient_candidates_operator',
+                    'transient_observation_bounds', 'ix_transient_observation_position', 'ix_transient_observation_long_end',
+                    'tr_observation_candidate_insert', 'tr_observation_candidate_update', 'tr_observation_source_insert',
+                    'tr_observation_source_update', 'tr_observation_source_delete',
                     'ix_transient_candidate_sources_raw', 'transient_runtime_policy', 'transient_capture_work',
                     'transient_candidate_conflicts', 'transient_runtime_operations',
                     'ix_transient_runtime_operations_target', 'ix_transient_capture_work_backlog',

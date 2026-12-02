@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+exec env -u PYTHONPATH python3 -P -B "$(dirname "${BASH_SOURCE[0]}")/lib/silo_power_loss_windows.py" "$@"

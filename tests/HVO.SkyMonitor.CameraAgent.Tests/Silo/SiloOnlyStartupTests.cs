@@ -24,6 +24,7 @@ public sealed class SiloOnlyStartupTests
     [TestMethod]
     [DataRow("Storage:Root")]
     [DataRow("StorageRoot")]
+    [DataRow("DerivedProductLifecycle:Enabled")]
     [DataRow("RetentionSweepIntervalMinutes")]
     [DataRow("DiskPressureThresholdPercent")]
     [DataRow("DiskPressureRecoveryPercent")]

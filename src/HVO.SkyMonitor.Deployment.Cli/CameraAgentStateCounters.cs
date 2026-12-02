@@ -176,19 +176,43 @@ internal static class CameraAgentStateCounters
         ["__EFMigrationsLock.Id"] = "EF Core's migration lock row",
     };
 
+    private static readonly AsyncLocal<Action<string>?> CarryStepOverride = new();
+    private static readonly AsyncLocal<IHostEnvironment?> TrialHostOverride = new();
+    private static readonly Action<string> DefaultCarryStep = static _ => { };
+
     /// <summary>
     /// Runs at each step of reading, planning and applying a carry, named <c>read:&lt;store&gt;</c>, <c>trim</c>,
     /// <c>screen:&lt;store&gt;</c>, <c>trial:&lt;store&gt;</c>, <c>trial-verify:&lt;store&gt;</c>,
     /// <c>trial-commit:&lt;store&gt;</c>, and, on the staged copy, <c>apply:&lt;store&gt;</c>,
     /// <c>apply-verify:&lt;store&gt;</c>, <c>apply-commit:&lt;store&gt;</c>, <c>apply-closed:&lt;store&gt;</c> and
     /// <c>apply-readback:&lt;store&gt;</c>. Fault-injection tests throw from it, or damage the file being carried, to prove
-    /// every step degrades rather than blocks a restore and never leaves the live store partly written; production leaves
-    /// it empty.
+    /// every step degrades rather than blocks a restore and never leaves the live store partly written.
+    /// The default callback does nothing.
     /// </summary>
-    internal static Action<string> CarryStep { get; set; } = static _ => { };
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// Capture the previous value and restore it in a <c>finally</c> block.
+    /// Assigning <see langword="null"/> or the default restores the default.
+    /// </remarks>
+    [AllowNull]
+    internal static Action<string> CarryStep
+    {
+        get => CarryStepOverride.Value ?? DefaultCarryStep;
+        set => CarryStepOverride.Value = ReferenceEquals(value, DefaultCarryStep) ? null : value;
+    }
 
     /// <summary>The filesystem measured before a trial; tests replace it without filling a real volume.</summary>
-    internal static IHostEnvironment TrialHost { get; set; } = LinuxHostEnvironment.Instance;
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// Capture the previous value and restore it in a <c>finally</c> block.
+    /// Assigning <see langword="null"/> or the default restores the default.
+    /// </remarks>
+    [AllowNull]
+    internal static IHostEnvironment TrialHost
+    {
+        get => TrialHostOverride.Value ?? LinuxHostEnvironment.Instance;
+        set => TrialHostOverride.Value = ReferenceEquals(value, LinuxHostEnvironment.Instance) ? null : value;
+    }
 
     /// <summary>What a restore carries into the snapshot it puts back, and what it puts back without carrying, with why.</summary>
     /// <param name="Floors">The floors that were screened against the target snapshot and carried in a trial.</param>

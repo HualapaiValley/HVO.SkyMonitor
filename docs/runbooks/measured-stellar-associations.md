@@ -47,19 +47,17 @@ its label policy suppresses unmeasured star and point-source planet (Mercury–N
 labels while leaving resolved Sun/Moon discs untouched. Retained artifact recipes
 and algorithm stamps identify the actual implementation.
 
-A portable v12 or v13 draft compiles to its declared plan identity; that is not
-execution compatibility. CameraAgent delivery reconstructs the installed plan
-and rejects a definition it cannot represent exactly. Explicitly rebuild its
-options as a **new** local draft, validate and activate the v15 revision to
-execute them with the current producer. The old draft/identity stays unchanged;
-no automatic descriptor upgrade ships. Superseded frozen named revisions also
-need operator selection of a compatible revision; configured-basic recompiles
-at startup.
+A portable v12 or v13 draft compiles to its declared plan identity. To execute
+its options with the current producer, explicitly rebuild them as a **new**
+local draft, then validate and activate the v15 revision. Superseded frozen
+named revisions also need operator selection of a compatible revision.
+Configured-basic recompiles at startup.
 
-`SavedV12Draft_RejectsVersionSubstitutionAndExecutesExplicitlyRecompiledV13Revision`
-pins actual delivery rejection followed by durable execution of the rebuilt
-draft: option effect, new identity, actual current-producer (v15) output stamps
-and fail-closed labels. `BothSceneVersionsRoundTripWithoutChangingSavedDrafts`
+`SavedV12Draft_RetainsDeclaredVersionAndExecutesExplicitlyRecompiledRevision`
+checks the saved draft's declared plan identity, the new plan identity, and
+durable execution of the rebuilt draft. It verifies the saved options take
+effect, retained outputs carry the current v15 producer stamp, and unmeasured
+stars remain unlabelled. `BothSceneVersionsRoundTripWithoutChangingSavedDrafts`
 separately pins byte preservation. This migration treatment addresses
 [PR1549 F1](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1541#issuecomment-6352713879).
 

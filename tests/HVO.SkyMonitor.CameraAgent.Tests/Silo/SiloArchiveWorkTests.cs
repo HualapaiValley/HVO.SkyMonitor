@@ -626,6 +626,39 @@ public sealed class SiloArchiveWorkTests
     }
 
     [TestMethod]
+    public async Task ProtectAndConfirmRequireAnExactLegalHeldSurvivor()
+    {
+        var token = TestContext.CancellationToken;
+        var clock = new SiloTestClock(SiloHarness.Start);
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        using var worker = new SiloArchiveWorker(fixture.Configuration, services, clock, NullLogger<SiloArchiveWorker>.Instance);
+        var survivor = new SiloExactLocator(fixture.Marker.StoreId, fixture.Marker.Bucket, "p/payload", "version-1");
+        var bytes = SiloArchiveFixture.Payload;
+        var identity = new SiloObjectIdentity(SiloIdentityKind.Member, "artifact", "1", SiloHash.Sha256(bytes), bytes.LongLength);
+        fixture.Put(survivor.Key, survivor.VersionId, bytes);
+        fixture.SetRetention(survivor, clock.GetUtcNow().AddDays(1));
+
+        Assert.IsFalse(await worker.ProtectAsync(identity, survivor, token).ConfigureAwait(false));
+        fixture.ConfigureCustodyCredentials();
+        Assert.IsFalse(await worker.ConfirmProtectedAsync(identity, survivor, token).ConfigureAwait(false));
+        Assert.AreEqual(0, fixture.LegalHoldWrites, "Confirmation must be read-only even with custody credentials.");
+
+        Assert.IsTrue(await worker.ProtectAsync(identity, survivor, token).ConfigureAwait(false));
+        fixture.Settings["CustodyAccessKey"] = null;
+        fixture.Settings["CustodySecretKey"] = null;
+        Assert.IsTrue(await worker.ConfirmProtectedAsync(identity, survivor, token).ConfigureAwait(false));
+        Assert.IsTrue(await worker.ProtectAsync(identity, survivor, token).ConfigureAwait(false));
+        Assert.AreEqual(1, fixture.LegalHoldWrites, "An already held version needs no additional custody write.");
+
+        var wrongIdentity = identity with { Sha256 = new string('b', 64) };
+        Assert.IsFalse(await worker.ConfirmProtectedAsync(wrongIdentity, survivor, token).ConfigureAwait(false));
+        fixture.WriteExpiry(survivor, clock.GetUtcNow());
+        Assert.IsFalse(await worker.ConfirmProtectedAsync(identity, survivor, token).ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task UnavailableCheckpointBlocksPrefixAndRetriesAfterBoundedBackoff()
     {
         var token = TestContext.CancellationToken;

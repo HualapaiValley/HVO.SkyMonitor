@@ -49,11 +49,15 @@ public static class GroupedSvgPresentationRenderer
             throw new ArgumentException("Grouped SVG rendering supports ScenePixels layers only.", nameof(manifest));
         }
 
+        var hasCenteredObjectLabels = false;
         for (var index = 0; index < payloads.Count; index++)
         {
             payloads[index].ValidateStructure();
             if (!SceneStylePresentation.MatchesRetainedLayer(payloads[index], manifest.Layers[index]))
                 throw new ArgumentException("The retained scene style requires its exact renderer and producer versions.", nameof(manifest));
+            if (manifest.Layers[index].LayerKind == OrbitalTrackPresentation.CenteredLayerKind &&
+                payloads[index].TextBlocks.Any(block => block.Anchor == PresentationTextAnchor.Point))
+                hasCenteredObjectLabels = true;
         }
         var elementCount = payloads.Sum(ElementCount);
         if (elementCount > MaximumSvgElements)
@@ -62,6 +66,7 @@ public static class GroupedSvgPresentationRenderer
         }
 
         var identity = ComputeIdentity(manifest, baseChecksumSha256);
+        var centeredLabels = hasCenteredObjectLabels ? OrbitalTrackPresentation.SelectCenteredLabels(manifest.Layers, payloads) : null;
         var buffer = new StringBuilder(Math.Min(MaximumSvgBytes, 4096 + elementCount * 64));
         using (var output = new BoundedSvgWriter(buffer))
         using (var writer = XmlWriter.Create(output, new XmlWriterSettings
@@ -79,7 +84,7 @@ public static class GroupedSvgPresentationRenderer
             writer.WriteAttributeString("data-presentation-identity", identity);
             for (var index = 0; index < manifest.Layers.Count; index++)
             {
-                WriteLayer(writer, manifest.Layers[index], payloads[index], index);
+                WriteLayer(writer, manifest.Layers[index], payloads[index], index, centeredLabels);
             }
             writer.WriteEndElement();
         }
@@ -116,15 +121,17 @@ public static class GroupedSvgPresentationRenderer
         {
             throw new ArgumentException("Base checksum must be a canonical SHA-256 value.", nameof(baseChecksumSha256));
         }
-        var bytes = Encoding.ASCII.GetBytes(string.Join('|',
-            PresentationLayerCompositor.SelectAlgorithmVersion(manifest.Layers.Select(layer => layer.RendererVersion)) switch
-            {
-                PresentationLayerCompositor.PreviousAlgorithmVersion => "cameraagent-grouped-svg-v3-plex",
-                PresentationLayerCompositor.SemanticAlgorithmVersion => SemanticRendererVersion,
-                PresentationLayerCompositor.RichTextAlgorithmVersion => RichTextRendererVersion,
-                PresentationLayerCompositor.SceneStyleAlgorithmVersion => "cameraagent-grouped-svg-v8-scene-style",
-                _ => RendererVersion
-            },
+        var renderer = PresentationLayerCompositor.SelectAlgorithmVersion(manifest.Layers.Select(layer => layer.RendererVersion)) switch
+        {
+            PresentationLayerCompositor.PreviousAlgorithmVersion => "cameraagent-grouped-svg-v3-plex",
+            PresentationLayerCompositor.SemanticAlgorithmVersion => SemanticRendererVersion,
+            PresentationLayerCompositor.RichTextAlgorithmVersion => RichTextRendererVersion,
+            PresentationLayerCompositor.SceneStyleAlgorithmVersion => "cameraagent-grouped-svg-v8-scene-style",
+            _ => RendererVersion
+        };
+        if (manifest.Layers.Any(layer => layer.LayerKind == OrbitalTrackPresentation.CenteredLayerKind))
+            renderer += "+centered-satellite-labels-v1";
+        var bytes = Encoding.ASCII.GetBytes(string.Join('|', renderer,
             manifest.ManifestIdentitySha256,
             baseChecksumSha256,
             string.Join(',', manifest.Layers.Select(static layer => layer.LayerIdentitySha256))));
@@ -135,7 +142,8 @@ public static class GroupedSvgPresentationRenderer
         XmlWriter writer,
         PresentationLayerV1 layer,
         PresentationLayerPayloadV1 payload,
-        int index)
+        int index,
+        HashSet<(int Layer, int Block)>? centeredLabels)
     {
         writer.WriteStartElement("g");
         writer.WriteAttributeString("id", DomGroupId(index));
@@ -225,8 +233,12 @@ public static class GroupedSvgPresentationRenderer
                 writer.WriteAttributeString("fill", Color(corner.Color));
                 writer.WriteEndElement();
             }
-        foreach (var block in payload.TextBlocks)
+        for (var blockIndex = 0; blockIndex < payload.TextBlocks.Count; blockIndex++)
         {
+            var block = payload.TextBlocks[blockIndex];
+            if (layer.LayerKind == OrbitalTrackPresentation.CenteredLayerKind && block.Anchor == PresentationTextAnchor.Point &&
+                centeredLabels?.Contains((index, blockIndex)) != true)
+                continue;
             if (block.Backplate is { } plate && block.Lines.Count > 0)
             {
                 using var font = PresentationFont.Create(block.Scale);

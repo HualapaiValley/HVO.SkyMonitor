@@ -175,16 +175,18 @@ public sealed class StoragePageTests
     }
 
     [TestMethod]
-    public void RunReconciliation_IsDisabledWithTheAutomaticSchedule()
+    public void RunReconciliation_IsDisabledWithAnExplanationOfAutomaticSiloRecovery()
     {
         using var context = CreateContext(out _);
 
         var cut = context.Render<StoragePage>();
 
         var button = cut.Find("#storage-reconcile");
+        const string reason = "CameraAgent checks raw ingress at startup and reconciles Silo storage in the background.";
         Assert.IsTrue(button.HasAttribute("disabled"));
         Assert.AreEqual("storage-reconcile-reason", button.GetAttribute("aria-describedby"));
-        Assert.AreEqual(StoragePage.ReconcileUnavailableReason, cut.Find("#storage-reconcile-reason").TextContent);
+        Assert.AreEqual(reason, button.GetAttribute("title"));
+        Assert.AreEqual(reason, cut.Find("#storage-reconcile-reason").TextContent);
     }
 
     [TestMethod]
