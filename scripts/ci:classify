@@ -104,10 +104,11 @@ is_release_scripts_path() {
 
 is_wave4_contract_path() {
   # The release verifier imports the runtime pins, and its test checks the installer pins.
+  # silo_power_loss_windows.py imports cameraagent_silo_evidence.py at runtime.
   case "$1" in
     docs/silo-qualification/* | scripts/lib/cameraagent_silo_runtime.py | src/HVO.SkyMonitor.Deployment.Cli/SiloImagePin.cs | \
     scripts/package:silo-power-loss-evidence | scripts/test:silo-power-loss-windows | \
-    scripts/lib/silo_power_loss_windows.py | tests/scripts/test_silo_power_loss_windows.py | \
+    scripts/lib/silo_power_loss_windows.py | scripts/lib/cameraagent_silo_evidence.py | tests/scripts/test_silo_power_loss_windows.py | \
     .github/workflows/ci.yml | .github/workflows/development-v1.yml | scripts/ci:classify | \
     scripts/test:ci-classification | scripts/test:development-v1-ci)
       return 0

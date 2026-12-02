@@ -2297,6 +2297,7 @@ run_work_wave4_contracts() {
     "scripts/lib/wave4_adoption_report.py|true"
     "scripts/lib/wave4_future.py|true"
     "scripts/lib/silo_power_loss_windows.py|true"
+    "scripts/lib/cameraagent_silo_evidence.py|true"
     "tests/scripts/test_wave4_silo_evidence_verifier.py|true"
     "tests/scripts/test_wave4_release_verifier.py|true"
     "tests/scripts/test_wave4_evidence_packager.py|true"

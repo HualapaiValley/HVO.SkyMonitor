@@ -256,7 +256,7 @@ triggers. Coverage shares the existing 1080-second workload deadline and appears
 as a fourth timed stage in the `hvo-development-v1-ci-v6` evidence manifest;
 failed runs retain generated settings, raw/merged XML, report paths and timings.
 A coverage failure in the full workload fails Build and Unit on ready PRs,
-v1 pushes and `merge_group/checks_requested`. Drafts run Preflight only.
+v1 pushes and `merge_group/checks_requested`. Drafts run hosted Wave 4 Contracts and Preflight only.
 Verified queue-generated pushes link to the coverage evidence from the successful
 merge-group run for their SHA. See [post-merge push validation](#development-v1-post-merge-pushes).
 
