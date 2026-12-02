@@ -23,19 +23,18 @@ import time
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-from cameraagent_silo_evidence import (BUDGETS, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, Ledger, Witness,
-                                      admissions, aggregate_reports, fixture, in_flight, normalize_admission_sha256,
+from cameraagent_silo_evidence import (BUDGETS, CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, STATE, VERSION,
+                                      Ledger, Witness, admissions, aggregate_reports, export_populated, fixture,
+                                      in_flight, normalize_admission_sha256,
                                       percentile, publications, read_sql, report, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
 REPO = Path(__file__).resolve().parents[2]
 PROJECT = "HualapaiValley/HVO.SkyMonitor"
-VERSION = "0.10.0-beta.1"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 APP = "HVO.SkyMonitor.CameraAgent"
 LIFECYCLE = "/api/internal/deployment/lifecycle"
-STATE = "cameraagent-silo-state-v1"
 SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 INSTALLER_CAMERA_PATH = "/app/cameraagent.deploy.json"
 FIXTURE_CAMERA_PATH = "/app/data/raw/qualification-camera.json"
@@ -86,14 +85,18 @@ def check_root(path, runner, *, fresh):
     return root
 
 
-def require_nvme(root, runner):
+def nvme_backed(root, runner):
     device = runner.run(["findmnt", "--noheadings", "--output", "SOURCE", "--target", str(root.parent)]).strip()
-    require(device.startswith("/dev/") and not any(ch.isspace() for ch in device),
-            "physical power-loss qualification must use a local NVMe-backed ext4 filesystem")
+    if not device.startswith("/dev/") or any(ch.isspace() for ch in device):
+        return False
     graph = json.loads(runner.run(["lsblk", "--inverse", "--json", "--output", "NAME,TRAN", device]))
     def nvme(node):
         return node["tran"] == "nvme" or any(nvme(child) for child in node.get("children", []))
-    require(any(nvme(node) for node in graph["blockdevices"]),
+    return any(nvme(node) for node in graph["blockdevices"])
+
+
+def require_nvme(root, runner):
+    require(nvme_backed(root, runner),
             "physical power-loss qualification must use a local NVMe-backed ext4 filesystem")
 
 
@@ -226,7 +229,10 @@ def local_store(docker, root, arch, name, *, compression="off"):
         "--env", "MINIO_SECRET_KEY_FILE=/run/hvo-silo/root-password",
         IMAGE, "server", "/data", "--address", ":9000")
     docker.run("container", "start", identity)
-    info, edge = check_silo(docker.inspect("container", identity), arch)
+    item = docker.inspect("container", identity)
+    info, edge = check_silo(item, arch)
+    require([v for v in item["Config"]["Env"] if v.startswith("MINIO_COMPRESSION_ENABLE=")] ==
+            [f"MINIO_COMPRESSION_ENABLE={compression}"], "stock Silo compression setting differs from the probe")
     require(docker.inspect("network", network)["Internal"] and edge["NetworkID"] == network,
             "Silo network is not the private invocation network")
     host = edge["IPAddress"]
@@ -430,7 +436,7 @@ class ResourceSamples:
 
 
 def restore_selection(agent, selection, *, after_page=None, sample=None, allow_reuse=False,
-                      page_size=16, max_seconds=10800):
+                      page_size=16, max_seconds=10800, local_only=False):
     start = time.monotonic()
     cursor = None
     seen_pages = set()
@@ -462,6 +468,7 @@ def restore_selection(agent, selection, *, after_page=None, sample=None, allow_r
         for item in result["objects"]:
             if not item.get("reused") and item.get("version"):
                 amount += item["bytes"] or 0
+                require(not local_only or item["version"]["tier"] == "local", "degraded playback used a non-local copy")
                 if item["version"]["tier"] == "archive":
                     remote += item["bytes"] or 0
         page_count += 1
@@ -555,25 +562,33 @@ def local_restores(agent, cadence, count, first, resources, evidence, after_page
 
     if count <= 10:
         return measure_capture_window(agent, cadence, resources, "local-restore", restore_single)
-    latest = read_sql(agent.admissions, "SELECT MAX(exposure_started_unix_ms) AS ended FROM raw_captures")[0]["ended"]
+    latest = read_sql(agent.admissions, """
+        SELECT MAX(exposure_started_unix_ms) AS ended FROM raw_captures WHERE state = 'committed'
+        """)[0]["ended"]
     upper = dt.datetime.fromtimestamp((latest + 1) / 1000, dt.timezone.utc)
     selections = {window: {"fromUtc": (upper - dt.timedelta(hours=hours)).isoformat(), "toUtc": upper.isoformat()}
                   for window, hours in WINDOWS}
 
+    window_metrics = {}
+
     def restore_windows():
         rates = {}
         for window, selection in selections.items():
+            start_ms = unix_ms()
             restored = restore_selection(agent, selection, sample=sample)
-            evidence.write({"kind": "restore", "window": window, **restored})
+            window_metrics[window] = capture_metrics(agent, cadence, start_ms, unix_ms(), include_edges=True)
+            evidence.write({"kind": "restore", "window": window, **restored, "capture": window_metrics[window]})
             rates[f"localRestore{window.title()}Mbps"] = restored["mbps"]
         return rates
 
     rates, capture_window = measure_capture_window(agent, cadence, resources, "local-restore", restore_windows)
+    capture_window["byWindow"] = window_metrics
     if after_page is not None:
         # Prove cursor resumption on the same hour selection after closing the active-writer window.
         resumed = restore_selection(agent, selections["hour"], after_page=after_page, allow_reuse=True,
                                     sample=lambda **options: resources.sample("local-restore-restart", **options))
         require(resumed["pages"] > 1, "restore cursor drill did not cross a page boundary")
+        capture_window["cursorDrillPages"] = resumed["pages"]
         evidence.write({"kind": "restore", "check": "resumable-cursor", "window": "hour", **resumed})
     return rates, capture_window
 
@@ -603,6 +618,13 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, r
     total = sum(verify_publication(agent.s3, row) for row in (first, last))
     metrics["localRoleVerificationMbps"] = round(total * 8e-6 / (time.monotonic() - read_start), 3)
     metrics.update(capture_metrics(agent, cadence, 0, unix_ms()))
+    captures = {row["groupId"] for row in samples}
+    committed = read_sql(agent.admissions, """
+        SELECT COUNT(DISTINCT capture_id) AS count FROM raw_captures
+        WHERE state = 'committed' AND replace(capture_id, '-', '') IN (SELECT value FROM json_each(?))
+        """, (encode(sorted(captures)),))[0]["count"]
+    require(committed == len(captures) == count, "raw publications did not match distinct committed captures")
+    metrics["committedCaptures"] = committed
     scenarios["clean-local"] = "pass"
     evidence.write({"kind": "check", "check": "clean-local", "result": "pass",
                     "rawPublications": len(samples), "sampledExactBytes": total})
@@ -644,12 +666,13 @@ def silo_outage(agent, docker, container, witness, evidence):
     return {"siloProcessOutageSeconds": elapsed, "siloOutageCaptureGapSeconds": gap}
 
 
-def compare_compression(docker, root, arch, invocation, agent, group, evidence):
+def compare_compression(docker, root, arch, invocation, agent, group, evidence, metrics):
     largest = max(group["objects"][1:], key=lambda obj: obj["length"])
     require(0 < largest["length"] <= 2**26, "sample exceeds the bounded compression corpus")
     raw, version = agent.s3.request("GET", largest["key"], version=largest["versionId"], limit=largest["length"])
     require(version == largest["versionId"] and hashlib.sha256(raw).hexdigest() == largest["sha256"],
             "compression fixture did not read the captured raw bytes")
+    comparison = {}
     for mode in ("off", "on"):
         directory = root / ("compression-" + mode)
         container, host, access, secret, _ = local_store(
@@ -666,11 +689,13 @@ def compare_compression(docker, root, arch, invocation, agent, group, evidence):
             store.verify({"bucket": store.bucket, "key": key, "versionId": version,
                           "length": len(raw), "sha256": largest["sha256"]})
         elapsed = time.monotonic() - started
-        evidence.write({"kind": "compression", "stockCompression": mode, "counts": 4,
-                        "logicalBytes": len(raw) * 4, "physicalBytes": allocated_bytes(directory / "silo") - before,
-                        "putAndExactGetMbps": round(len(raw) * 4 * 8e-6 / elapsed, 3)})
+        comparison[mode] = {"counts": 4, "sampleSha256": largest["sha256"], "logicalBytes": len(raw) * 4,
+                            "physicalBytes": allocated_bytes(directory / "silo") - before,
+                            "putAndExactGetMbps": round(len(raw) * 4 * 8e-6 / elapsed, 3)}
+        evidence.write({"kind": "compression", "stockCompression": mode, **comparison[mode]})
         require(docker.owns("container", docker.inspect("container", container)), "comparison store ownership changed")
         docker.run("container", "stop", container)
+    metrics["stockCompression"] = comparison
 
 
 def full_fixture(path, scale):
@@ -795,6 +820,41 @@ def installed_application(docker):
     return apps[0]
 
 
+def campaign_installation(release, install, source, docker, app, container, silo, arch):
+    manifest = json.loads((release / "release.json").read_text())
+    platform = "linux/" + arch
+    stock = manifest["images"]["silo"]
+    native_silo = [row for row in stock["platforms"] if row["platform"] == platform]
+    require(stock["repository"] == "docker.io/pgsty/silo" and stock["digest"] == silo["indexDigest"] == PIN and
+            len(native_silo) == 1 and all(native_silo[0][key] == silo[key] for key in ("manifestDigest", "configDigest"))
+            and silo["osync"] == "on", "installed Silo differs from its exact release platform or sync setting")
+    require(docker.inspect("container", container)["HostConfig"]["ReadonlyRootfs"] is True,
+            "installed Silo root filesystem is not read-only")
+
+    camera = manifest["images"]["cameraAgent"]
+    native = [row for row in camera["offlineArchives"] if row["platform"] == platform]
+    require(len(native) == 1 and native[0]["sha256"] == source["assetsSha256"].get(native[0]["name"]) and
+            isinstance(manifest["stateContracts"]["cameraAgent"], dict), "missing native CameraAgent release inventory")
+    child, config = native[0]["manifestDigest"], native[0]["configDigest"]
+    require(all(re.fullmatch("sha256:[0-9a-f]{64}", value) for value in (child, config)),
+            "invalid native CameraAgent digest")
+    running = docker.inspect("container", app)
+    image_id = running["Image"]
+    descriptor = running.get("ImageManifestDescriptor")
+    if descriptor:
+        require(descriptor["digest"] == child and descriptor["platform"]["architecture"] == arch and
+                descriptor["platform"]["os"] == "linux" and image_id in (camera["digest"], child, config),
+                "running CameraAgent differs from its attested release child")
+    else:
+        require(image_id in (child, config), "running CameraAgent has no matching native release identity")
+    label = docker.run("image", "inspect", "--format",
+                       '{{index .Config.Labels "io.hvo.skymonitor.state-contract"}}', image_id).strip()
+    require(label == STATE, "installed CameraAgent image has a different state contract")
+    return {"installerSha256": source["assetsSha256"][install.name], "stateContract": label,
+            "cameraAgentManifestDigest": child, "cameraAgentConfigDigest": config, "cameraAgentImageId": image_id,
+            "silo": silo, "siloReadOnlyRoot": True, "filesystem": "ext4"}
+
+
 def installed_camera_setting(instance_root, expected_path):
     setting = private(canonical(instance_root / "config/secrets/CameraAgent__ConfigFilePath"), directory=False)
     require(setting.read_text().strip() == expected_path, "unexpected installed camera configuration path")
@@ -895,15 +955,18 @@ class Archive:
         return result.get("receipt") if result["state"] == "reachable" else None
 
     def exact_windows(self, agent, evidence, resources, *, max_seconds=10800):
-        latest = read_sql(agent.admissions, "SELECT MAX(exposure_started_unix_ms) AS at FROM raw_captures")[0]["at"] + 1
-        rates, lag = {}, []
+        latest = read_sql(agent.admissions, """
+            SELECT MAX(exposure_started_unix_ms) AS at FROM raw_captures WHERE state = 'committed'
+            """)[0]["at"] + 1
+        rates, lag, windows = {}, [], {}
         archive_bytes = None
         for window, hours in WINDOWS:
+            start_ms = unix_ms()
             start = time.monotonic()
             preceding = latest - hours * 3600_000
             headers = read_sql(agent.admissions, """
                 SELECT replace(capture_id, '-', '') AS groupId, exposure_started_unix_ms AS started
-                FROM raw_captures WHERE exposure_started_unix_ms >= ? AND exposure_started_unix_ms < ?
+                FROM raw_captures WHERE state='committed' AND exposure_started_unix_ms >= ? AND exposure_started_unix_ms < ?
                 ORDER BY exposure_started_unix_ms
                 """, (preceding, latest))
             require(headers, "archive window did not select any captures")
@@ -928,13 +991,15 @@ class Archive:
                     require(len(visible) == 1, "archive receipt does not name a locally settled group")
                     lag.append(max(0, dt.datetime.fromisoformat(receipt["verifiedUtc"]).timestamp() - visible[0]["at"] / 1000))
             elapsed = time.monotonic() - start
+            windows[window] = capture_metrics(agent, CADENCE, start_ms, unix_ms(), include_edges=True)
             rate = round(total * 8e-6 / elapsed, 3)
             rates[f"restore{window.title()}Mbps"] = rate
             evidence.write({"kind": "restore", "source": "archive", "window": window, "verifiedBytes": total,
-                            "seconds": round(elapsed, 3), "mbps": rate})
+                            "seconds": round(elapsed, 3), "mbps": rate, "capture": windows[window]})
             archive_bytes = total
         rates["archiveReceiptP99Seconds"] = percentile(lag, .99)
         rates["archiveWeekVerifiedBytes"] = archive_bytes
+        rates["archiveRestoreWindows"] = windows
         return rates
 
     def cold_boot(self, agent, docker, app, evidence, first, resources, cadence):
@@ -950,19 +1015,20 @@ class Archive:
         retry(agent.ready, 60, "archive outage prevented local startup")
         retry(lambda: self.status(agent)["state"] in ("blocked", "pending"), 120,
               "archive outage was not observed")
-        local = retry(lambda: admissions(agent.admissions, prior), 90, "archive outage stopped local capture")
+        local = retry(lambda: admissions(agent.admissions, prior, committed_only=True), 90, "archive outage stopped local capture")
         verify_publication(agent.s3, first)
         retry(lambda: self.status(agent)["state"] == "blocked", 120, "archive outage did not surface a degraded state")
         resources.sample("degraded-restore", force=True)
         restored = restore_selection(agent, {"captureId": str(uuid.UUID(first["groupId"])), "roles": ["raw"]},
-                                     sample=lambda **options: resources.sample("degraded-restore", **options))
+                                     sample=lambda **options: resources.sample("degraded-restore", **options),
+                                     local_only=True)
         resources.sample("degraded-restore", force=True)
-        evidence.write({"kind": "check", "check": "degraded-cold-boot", "result": "pass",
-                        "localAdmissions": len(local), "localRestoredBytes": restored["verifiedBytes"]})
+        degraded = {"state": "blocked", "localAdmissions": len(local), "localRestoredBytes": restored["verifiedBytes"]}
+        evidence.write({"kind": "check", "check": "degraded-cold-boot", "result": "pass", **degraded})
         resources.sample("archive-catch-up", force=True)
         create_file(self.control / "reconnect-request", "")
         reconnected = self.wait("reconnected").stat().st_mtime_ns // 1_000_000
-        return self.finish_catch_up(agent, evidence, resources, cadence, reconnected)
+        return {"degradedArchive": degraded, **self.finish_catch_up(agent, evidence, resources, cadence, reconnected)}
 
     def finish_catch_up(self, agent, evidence, resources, cadence, reconnected_ms):
         def caught_up():
@@ -980,7 +1046,8 @@ class Archive:
         evidence.write({"kind": "check", "check": "archive-catch-up", "result": "pass",
                         "secondsUntilReachableUpperBound": upper_bound, "remainingBacklog": final["backlogCount"],
                         **window})
-        return {"archiveCatchUpSecondsUpperBound": upper_bound, "archiveCatchUpWindow": window}
+        return {"archiveCatchUpSecondsUpperBound": upper_bound, "archiveCatchUpSeconds": upper_bound,
+                "archiveBacklogRemaining": final["backlogCount"], "archiveCatchUpWindow": window}
 
 
 def install_release(args, runner, docker, root, arch, instance, invocation):
@@ -1001,13 +1068,20 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     state["appImageId"] = image
     require(not agent.sample(), "installed CameraAgent published before authorized resume")
     app = installed_application(docker)
+    if args.phase == "campaign":
+        source["installation"] = campaign_installation(release, install, source, docker, app, container, silo, arch)
+        if arch == "arm64":
+            source["installation"]["nvme"] = nvme_backed(root, runner)
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app))
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()
     docker.run("container", "start", app)
-    retry(agent.ready, 120, "installed CameraAgent did not become ready with the campaign fixture")
+    lifecycle = retry(agent.ready, 120, "installed CameraAgent did not become ready with the campaign fixture")
+    if args.phase == "campaign":
+        require(lifecycle["inForce"] and not lifecycle["resumed"],
+                "installed CameraAgent did not retain its first-boot pause")
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive
@@ -1659,7 +1733,8 @@ def verify(agent, state, args, evidence, started, runtime):
 
 
 def arguments(argv):
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Use 'aggregate --help' to combine exact-release reports.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="See 'aggregate --help' to combine release reports "
+                                     "or 'export-populated --help' for a Wave 4 Track 1 evidence bundle.")
     parser.add_argument("--root", required=True, help="fresh disposable directory under an owner-only ext4 parent")
     parser.add_argument("--output", required=True, help="fresh owner-only evidence directory outside the run root")
     parser.add_argument("--docker-socket", default="/var/run/docker.sock")
@@ -1742,18 +1817,24 @@ def check_python():
 def main(argv):
     check_python()
     os.umask(0o077)
-    if argv[:1] == ["aggregate"]:
-        parser = argparse.ArgumentParser(prog="qualify:cameraagent-silo aggregate",
-                                         description="Combine retained evidence for one attested release.",
-                                         epilog="Use the same report.json format for independently measured cases. "
-                                                "Include the matching release source, native architecture, observations, "
-                                                "scenarios and references to the retained evidence.")
+    if argv[:1] in (["aggregate"], ["export-populated"]):
+        exporting = argv[0] == "export-populated"
+        parser = argparse.ArgumentParser(prog="qualify:cameraagent-silo " + argv[0],
+                                         description="Export a Wave 4 populated-track manifest and hashed native reports."
+                                         if exporting else "Combine retained evidence for one attested release.",
+                                         epilog="Supply native report.json files, including independently measured cases. "
+                                                "The Wave 4 export writes a blocked or failed manifest. The Wave 4 plan "
+                                                "describes the evidence and approval records needed to complete the bundle.")
         parser.add_argument("--output", required=True, help="fresh evidence directory under an owner-only parent")
         parser.add_argument("reports", nargs="+", help="absolute paths to owner-only native release report.json files")
         args = parser.parse_args(argv[1:])
         output = canonical(args.output, exists=False)
         private(output.parent)
-        aggregate_reports(output, [private(canonical(path), directory=False) for path in args.reports])
+        paths = [private(canonical(path), directory=False) for path in args.reports]
+        if exporting:
+            export_populated(output, paths)
+        else:
+            aggregate_reports(output, paths)
         return 0
     args = arguments(argv)
     runner = Commands(args.max_seconds)
@@ -1803,7 +1884,8 @@ def main(argv):
         metrics, scenarios = {}, {}
         evidence.write({"kind": "platform", "architecture": arch, "filesystem": "ext4", "mode": args.phase})
         if args.phase == "campaign":
-            evidence.write({"kind": "fixture", **full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1))})
+            reference = full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1))
+            evidence.write({"kind": "fixture", **reference})
         if args.smoke:
             publish = root / "publish"
             with (root / "build.log").open("x") as log:
@@ -1824,7 +1906,7 @@ def main(argv):
                         if scenarios.get(name, "pass") == "pass":
                             scenarios[name] = result
                     if camera == "mono":
-                        compare_compression(docker, root, arch, invocation, agent, first, evidence)
+                        compare_compression(docker, root, arch, invocation, agent, first, evidence, camera_metrics)
                         scenarios["compression-comparison"] = "smoke-pass"
             metrics["admissionMisses"] = sum(metrics[camera]["admissionMisses"] for camera in ("mono", "color"))
         elif fresh:
@@ -1835,6 +1917,8 @@ def main(argv):
             if args.phase == "arm":
                 arm(agent, state, root, args, time.monotonic(), silo)
             else:
+                source["referenceFixture"] = reference
+                source["toolingCommit"] = runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip()
                 resources = ResourceSamples(agent, evidence)
                 metrics, scenarios, first = measure_trial(
                     agent, docker, container, started, evidence, 8 if args.pressure else 30240, 20, resources,
@@ -1847,7 +1931,7 @@ def main(argv):
                         agent, docker, application, container, root, state, archive, args, evidence, first)
                     scenarios["pressure-" + args.pressure] = pressure_result
                     metrics.update(pressure_metrics)
-                compare_compression(docker, root, arch, invocation, agent, first, evidence)
+                compare_compression(docker, root, arch, invocation, agent, first, evidence, metrics)
                 scenarios["compression-comparison"] = "pass"
                 if archive and not args.pressure:
                     rates, window = measure_capture_window(agent, 20, resources, "archive-restore",

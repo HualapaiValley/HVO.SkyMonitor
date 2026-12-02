@@ -8,12 +8,15 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
 
-from cameraagent_silo_runtime import create_file, encode, require, sync_directory
+from cameraagent_silo_runtime import CHILDREN, PIN, create_file, encode, require, sync_directory
 
 FORMAT = "cameraagent-silo-qualification/1"
+VERSION = "0.10.0-beta.1"
+STATE = "cameraagent-silo-state-v1"
 CADENCE = 20
 WEEK = 7 * 24 * 60 * 60 // CADENCE
 EPOCH = dt.datetime(2026, 1, 5, tzinfo=dt.timezone.utc)
@@ -56,6 +59,7 @@ BUDGETS = {
     "switchoverSeconds": ("max", 300),
     "switchoverReadySeconds": ("max", 120),
 }
+POPULATED_BUDGETS = {**BUDGETS, "archiveCatchUpSeconds": ("max", 300), "archiveBacklogRemaining": ("max", 0)}
 SCENARIOS = ("clean-local", "clean-archive", "degraded-cold-boot", "concurrent-restores",
              "pressure-disabled", "pressure-unreachable", "pressure-full", "switchover",
              "silo-failure", "replacement-restore", "semantic-readiness", "power-loss",
@@ -63,6 +67,14 @@ SCENARIOS = ("clean-local", "clean-archive", "degraded-cold-boot", "concurrent-r
 POWER_LOSS_WINDOWS = ("admission", "staging", "object-write", "group-commit")
 RELEASE_IDENTITY_FIELDS = ("version", "commit", "imageIndexDigest", "checksumsSha256", "githubProvenance")
 CAMERA_PIXEL_FORMATS = ("Mono16", "BayerRggb16")
+POPULATED_PROFILES = {
+    ("Mono16", "clean-local"): "monoLocal",
+    ("BayerRggb16", "clean-local"): "bayerLocal",
+    ("Mono16", "clean-archive"): "monoArchive",
+    ("BayerRggb16", "clean-archive"): "bayerArchive",
+}
+PRESSURE_CASES = ("pressure-disabled", "pressure-unreachable", "pressure-full")
+RESTORE_WINDOWS = ("hour", "day", "week")
 SAFE_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 SAFE_KEY = re.compile(r"(?:p|m|j)/[A-Za-z0-9_./-]{1,400}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -150,12 +162,13 @@ def normalize_admission_sha256(value):
     return value.lower()
 
 
-def admissions(path, after=0):
-    result = read_sql(path, """
+def admissions(path, after=0, *, committed_only=False):
+    state_filter = "AND state = 'committed'" if committed_only else ""
+    result = read_sql(path, f"""
         SELECT raw_capture_row_id AS cursor, replace(capture_id, '-', '') AS capture, capture_sequence AS sequence,
                payload_sha256 AS sha256, payload_length AS length, state,
                committed_unix_ms AS committedMs, exposure_started_unix_ms AS startedMs
-        FROM raw_captures WHERE raw_capture_row_id > ? ORDER BY raw_capture_row_id LIMIT 256
+        FROM raw_captures WHERE raw_capture_row_id > ? {state_filter} ORDER BY raw_capture_row_id LIMIT 256
         """, (after,))
     for row in result:
         require(re.fullmatch("[0-9a-f]{32}", row["capture"]), "invalid capture identity in admission journal")
@@ -299,12 +312,10 @@ def combined_status(states):
     return next((state for state in ("pass", "same-daemon-pass", "insufficient-overlap") if state in observed), "missing")
 
 
-def aggregate_reports(output, paths):
-    """Combine exact-release reports, including supplemental measurements in the same format."""
-    runs, fingerprints = [], []
+def native_reports(paths):
+    """Read each report once so its provenance and artifact hash describe the same bytes."""
     seen = set()
     source = None
-    architectures = ("amd64", "arm64")
     for path in paths:
         data = path.read_bytes()
         sha256 = hashlib.sha256(data).hexdigest()
@@ -312,7 +323,7 @@ def aggregate_reports(output, paths):
         seen.add(sha256)
         run = json.loads(data)
         require(isinstance(run, dict) and run.get("format") == FORMAT and run.get("mode") == "release" and
-                run.get("architecture") in architectures and isinstance(run.get("source"), dict) and
+                run.get("architecture") in tuple(CHILDREN) and isinstance(run.get("source"), dict) and
                 isinstance(run.get("observations"), dict) and isinstance(run.get("scenarios"), dict) and
                 all(isinstance(status, str) for status in run["scenarios"].values()),
                 "aggregate inputs must be native release reports")
@@ -333,24 +344,222 @@ def aggregate_reports(output, paths):
                                          name in ("clean-archive", "degraded-cold-boot", "same-route-tcp"))
                 for name, status in scenarios.items()):
             scenarios.pop("clean-local")
-        runs.append(run)
-        fingerprints.append({"architecture": run["architecture"], "sha256": sha256,
-                             "cameraPixelFormat": run["source"].get("cameraPixelFormat")})
-    require(runs, "supply at least one native release report")
+        yield run, sha256, data
+    require(seen, "supply at least one native release report")
 
-    # Keep the least favorable observation so a passing run cannot hide a measured budget failure.
+
+def least_favorable(observations, budgets):
     metrics = {}
-    for name, (direction, _) in BUDGETS.items():
-        values = [run["observations"].get(name) for run in runs if run["observations"].get(name) is not None]
+    for name, (direction, _) in budgets.items():
+        values = [row[name] for row in observations if row.get(name) is not None]
         require(all(type(value) is int or (type(value) is float and math.isfinite(value)) for value in values),
                 f"invalid budget observation for {name}")
         if values:
             metrics[name] = max(values) if direction == "max" else min(values)
+    return metrics
+
+
+def populated_budget_rows(observations):
+    metrics = dict(observations)
+    catch_up = metrics.get("archiveCatchUpSecondsUpperBound")
+    if catch_up is not None:
+        require(metrics.get("archiveCatchUpSeconds", catch_up) == catch_up, "conflicting archive catch-up observations")
+        metrics["archiveCatchUpSeconds"] = catch_up
+    yield metrics
+    for name in ("restoreWindow", "archiveRestoreWindow", "archiveCatchUpWindow"):
+        window = observations.get(name, {})
+        require(isinstance(window, dict), "invalid capture window")
+        yield window
+    archive = observations.get("archiveRestoreWindows", {})
+    local = observations.get("restoreWindow", {}).get("byWindow", {})
+    for windows in (archive, local):
+        require(isinstance(windows, dict) and all(isinstance(row, dict) for row in windows.values()),
+                "invalid per-window restore observations")
+        yield from windows.values()
+
+
+def populated_budget_failures(rows):
+    failures = set()
+    for row in rows:
+        for name, (direction, limit) in POPULATED_BUDGETS.items():
+            value = row.get(name)
+            if value is None:
+                continue
+            require(type(value) is int or (type(value) is float and math.isfinite(value)),
+                    f"invalid budget observation for {name}")
+            if value < 0 or (value > limit if direction == "max" else value < limit):
+                failures.add(name)
+            if name in ("spoolBacklogP99", "headroomReserveBytes") and type(value) is not int:
+                failures.add(name)
+            if (name == "sealedBackupIntervalSeconds" and value == 0 or
+                    name == "reclaimedFractionWithin600Seconds" and value > 1):
+                failures.add(name)
+        p95, p99 = row.get("publicationP95Seconds"), row.get("publicationP99Seconds")
+        if p95 is not None and p99 is not None and p95 > p99:
+            failures.add("publication percentiles")
+    return failures
+
+
+def observed_installation(source, arch):
+    installation = source.get("installation")
+    if installation is None:
+        return {}
+    manifest, config = CHILDREN[arch]
+    expected_silo = {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": "on"}
+    require(isinstance(installation, dict) and installation.get("stateContract") == STATE and
+            installation.get("filesystem") == "ext4" and installation.get("silo") == expected_silo,
+            "reported Silo runtime does not match the release platform and sync setting")
+    rid = "linux-x64" if arch == "amd64" else "linux-arm64"
+    installer = installation.get("installerSha256")
+    assets = source.get("assetsSha256", {})
+    require(isinstance(assets, dict) and isinstance(installer, str) and HASH.fullmatch(installer) and
+            assets.get("hvo-sky-install-" + rid) == installer, "reported installer differs from the release checksums")
+    digests = tuple(installation.get(name) for name in ("cameraAgentManifestDigest", "cameraAgentConfigDigest"))
+    require(all(isinstance(value, str) and re.fullmatch("sha256:[0-9a-f]{64}", value) for value in digests) and
+            installation.get("cameraAgentImageId") in (*digests, source["imageIndexDigest"]),
+            "reported CameraAgent image does not match the native release identity")
+    result = {"filesystem": installation["filesystem"], "siloManifestDigest": manifest, "osync": expected_silo["osync"]}
+    if "nvme" in installation:
+        require(type(installation["nvme"]) is bool, "invalid NVMe observation")
+        result["nvme"] = installation["nvme"]
+    return result
+
+
+def observed_restore_overlap(metrics, archive):
+    def captured(row):
+        return all(type(row.get(name)) is int and row[name] > 0 for name in ("admissionsObserved", "publicationsObserved"))
+
+    local = metrics.get("restoreWindow", {}).get("byWindow", {})
+    if not all(captured(local.get(window, {})) for window in RESTORE_WINDOWS):
+        return False
+    if not archive:
+        return True
+    remote = metrics.get("archiveRestoreWindows", {})
+    return (all(captured(remote.get(window, {})) for window in RESTORE_WINDOWS) and
+            captured(metrics.get("archiveCatchUpWindow", {})) and metrics.get("archiveBacklogRemaining") == 0)
+
+
+def populated_platform(arch, runs):
+    captures, result, failures = {}, {}, set()
+    overlap = set()
+    installations = [observed_installation(run["source"], arch) for run in runs]
+    scopes = {name: [run for run in runs if run["scenarios"].get(name) == "pass"] for name in SCENARIOS}
+    for installation in installations:
+        result.update(installation)
+    if any(installation.get("nvme") is False for installation in installations):
+        result["nvme"] = False
+        if arch == "arm64":
+            failures.add("NVMe")
+
+    measured = [run["observations"] for run in runs]
+    budget_rows = [row for metrics in measured for row in populated_budget_rows(metrics)]
+    failures.update(populated_budget_failures(budget_rows))
+    result["budgets"] = least_favorable(budget_rows, POPULATED_BUDGETS)
+    failures.update(populated_budget_failures([result["budgets"]]))
+    for (pixel, scenario), field in POPULATED_PROFILES.items():
+        for run in scopes[scenario]:
+            source, observations = run["source"], run["observations"]
+            if source.get("cameraPixelFormat") != pixel or not observed_installation(source, arch):
+                continue
+            reference, camera_hash = source.get("referenceFixture", {}), source.get("cameraFixtureSha256")
+            if (not isinstance(camera_hash, str) or not HASH.fullmatch(camera_hash) or not isinstance(reference, dict) or
+                    reference.get("rows") != 2 * WEEK or reference.get("cadenceSeconds") != CADENCE or
+                    not isinstance(reference.get("sha256"), str) or not HASH.fullmatch(reference["sha256"])):
+                continue
+            count = observations.get("committedCaptures")
+            if type(count) is int and count >= 0:
+                captures[field] = min(captures.get(field, count), count)
+                if count >= WEEK and observed_restore_overlap(observations, scenario == "clean-archive"):
+                    overlap.add(field)
+    if captures:
+        result.update(fixtureDays=7, cadenceSeconds=CADENCE, capturesPerCamera=captures)
+    if set(captures) == set(POPULATED_PROFILES.values()) and min(captures.values()) >= WEEK:
+        result["cleanInstallsVerified"] = True
+    if any(count < WEEK for count in captures.values()):
+        failures.add("committed captures")
+    if overlap == set(POPULATED_PROFILES.values()):
+        result["concurrentRestoreAndCatchUpVerified"] = True
+    for scenario in SCENARIOS:
+        if scenario != "power-loss" and combined_status(run["scenarios"].get(scenario) for run in runs) == "fail":
+            failures.add(scenario)
+    degraded = [run["observations"].get("degradedArchive") for run in scopes["degraded-cold-boot"]]
+    if any(isinstance(row, dict) and row.get("state") == "blocked" and
+           all(type(row.get(field)) is int and row[field] > 0 for field in ("localAdmissions", "localRestoredBytes"))
+           for row in degraded):
+        result["archiveDegradedLocalServiceVerified"] = True
+    if all(scopes[case] for case in PRESSURE_CASES):
+        result["pressureStatesAndPinsVerified"] = True
+    if scopes["switchover"] and scopes["semantic-readiness"]:
+        result["oneWriterAndSemanticReadinessVerified"] = True
+    if scopes["replacement-restore"]:
+        result["independentReplacementVerified"] = True
+    if any(type(pages) is int and pages > 1
+           for pages in (metrics.get("restoreWindow", {}).get("cursorDrillPages") for metrics in measured)):
+        result["stablePaginationAndRestartVerified"] = True
+    return result, failures
+
+
+def export_populated(output, paths):
+    """Stage measured Track 1 evidence for completion with separately accepted records."""
+    inputs = list(native_reports(paths))
+    source = inputs[0][0]["source"]
+    require(source["version"] == VERSION, "expected Wave 4 evidence for " + VERSION)
+    platforms, failures, files = {}, [], []
+    for arch in CHILDREN:
+        runs = [run for run, _, _ in inputs if run["architecture"] == arch and
+                "recordedFaultWindow" not in run["observations"]]
+        if runs:
+            platform = "linux/" + arch
+            platforms[platform], failed = populated_platform(arch, runs)
+            failures.extend(f"{platform} {name}" for name in sorted(failed))
+    for index, (run, sha256, data) in enumerate(inputs, start=1):
+        name = f"reports/{run['architecture']}-{index}.json"
+        files.append(({"path": name, "sha256": sha256}, data))
+
+    verdict = "fail" if failures else "blocked"
+    note = ("Measured failures include " + ", ".join(failures) + ".") if failures else (
+        "Complete the remaining Track 1 cases and attach accepted release verification, target authorization, "
+        "group-commit power-loss evidence, and adoption decision records.")
+    artifacts = [artifact for artifact, _ in files]
+    manifest = {
+        "schemaVersion": 1, "executionMode": "live", "verdict": verdict,
+        "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "release": {"tag": "v" + VERSION, "stateContract": STATE, "stockSiloIndexDigest": PIN,
+                    "sourceCommit": source["commit"], "cameraAgentImageDigest": source["imageIndexDigest"],
+                    "checksumsSha256": source["checksumsSha256"], "checksumsVerified": True, "provenanceVerified": True},
+        "tracks": {"populated": {"verdict": verdict, "note": note,
+                                 "results": {"platforms": platforms, "evidence": [entry["path"] for entry in artifacts]}}},
+        "artifacts": artifacts,
+    }
+    output.mkdir(mode=0o700)
+    try:
+        (output / "reports").mkdir(mode=0o700)
+        for artifact, data in files:
+            with (output / artifact["path"]).open("xb") as copied:
+                copied.write(data)
+                copied.flush()
+                os.fsync(copied.fileno())
+        sync_directory(output / "reports")
+        create_file(output / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    except BaseException:
+        shutil.rmtree(output)
+        raise
+
+
+def aggregate_reports(output, paths):
+    """Combine exact-release reports, including supplemental measurements in the same format."""
+    runs, fingerprints = [], []
+    for run, sha256, _ in native_reports(paths):
+        runs.append(run)
+        fingerprints.append({"architecture": run["architecture"], "sha256": sha256,
+                             "cameraPixelFormat": run["source"].get("cameraPixelFormat")})
+    source = {name: runs[0]["source"][name] for name in RELEASE_IDENTITY_FIELDS}
+    metrics = least_favorable([run["observations"] for run in runs], BUDGETS)
 
     scenarios = {name: combined_status(run["scenarios"].get(name) for run in runs) for name in SCENARIOS}
     clean_profiles = ("clean-local", "clean-archive")
     coverage, pixel_coverage = {}, {}
-    for arch in architectures:
+    for arch in CHILDREN:
         native_runs = [run for run in runs if run["architecture"] == arch]
         coverage[arch] = {name: combined_status(run["scenarios"].get(name) for run in native_runs)
                           for name in clean_profiles}
