@@ -33,10 +33,10 @@ public sealed class CustomScriptTaskAdapter : ILocalAutomationPeriodicTaskAdapte
         { Reject("script.registration-invalid"); return; }
         if (value.Scripts.Select(static script => script.Id).Distinct(StringComparer.Ordinal).Count() != value.Scripts.Count)
         { Reject("script.registration-duplicate"); return; }
-        foreach (var script in value.Scripts.Select(static script => script.Snapshot())) _scripts.Add(script.Target, script);
-        _unavailableReason = LinuxCustomScriptSandbox.ProbeUnavailableReason();
-        _available = _unavailableReason is null;
-        if (!_available && logger is not null) Unavailable(logger, _unavailableReason!, null);
+        var scripts = value.Scripts.Select(static script => script.Snapshot()).ToArray();
+        if (LinuxCustomScriptSandbox.ProbeUnavailableReason() is { } reason) { Reject(reason); return; }
+        foreach (var script in scripts) _scripts.Add(script.Target, script);
+        _available = true;
 
         void Reject(string reason)
         {

@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Run the original canary/closeout cases and the Wave 4 rehearsal contract."""
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import unittest
+import uuid
+from unittest.mock import Mock, patch
+
+sys.dont_write_bytecode = True
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "tests/scripts"))
+import test_cameraagent_silo_canary as baseline
+
+canary = baseline.canary
+MISSING = object()
+
+
+class CanaryTests(baseline.CanaryTests):
+    def assert_refuses_observation(self, step, key, value):
+        def change(action, row, fixture):
+            if action != step:
+                return
+            *parents, name = key.split(".")
+            for parent in parents:
+                row = row[parent]
+            if value is MISSING:
+                del row[name]
+            else:
+                row[name] = value
+
+        with self.subTest(step=step, key=key, value=value):
+            path, runner, calls = self.run_fixture(change)
+            with self.assertRaises(canary.QualificationError):
+                canary.rehearse(self.sheet, path, "simulation", runner)
+            summary = canary.read_json(path / canary.SUMMARY)
+            self.assertEqual(calls, list(canary.STEPS[:canary.STEPS.index(step) + 1]))
+            self.assertEqual((summary["status"], summary["pending"]), ("refused", step))
+            self.assertEqual(set(summary["observations"]), set(calls[:-1]))
+            self.assertIn("refusedObservation", summary)
+            self.assertNotIn("rehearsal", summary)
+            self.assertFalse((path / canary.WAVE4_MANIFEST).exists())
+
+    def optional_wave4_validators(self):
+        try:
+            from jsonschema import Draft202012Validator, FormatChecker
+        except ModuleNotFoundError as error:
+            if error.name != "jsonschema":
+                raise
+            return None
+
+        # Register the format explicitly, even when optional format packages are absent.
+        formats = FormatChecker(formats=())
+
+        @formats.checks("date-time", raises=canary.QualificationError)
+        def date_time(value):
+            if isinstance(value, str):
+                canary.timestamp({"date-time": value}, "date-time")
+            return True
+
+        probe = Draft202012Validator({"type": "string", "format": "date-time"}, format_checker=formats)
+        for value in ("2024-02-29T00:00:00Z", "2026-12-01T00:00:00.123456789+00:00"):
+            self.assertTrue(probe.is_valid(value), value)
+        for value in ("2026-02-30T00:00:00Z", "2026-12-31T24:00:00Z", "2026-12-01T00:60:00Z",
+                      "2026-12-01T00:00:60Z", "2026-12-01T00:00:00.1234567890Z", "2026-12-01T00:00:00"):
+            self.assertFalse(probe.is_valid(value), value)
+
+        schema = canary.read_json(REPO / "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json")
+        Draft202012Validator.check_schema(schema)
+        # A blocked track permits partial results. Independently apply the full
+        # passing rehearsal subschema, including the lab-only first stage.
+        rehearsal_schema = {"$defs": schema["$defs"], "$ref": "#/$defs/canaryPass/properties/rehearsal"}
+        return (Draft202012Validator(schema, format_checker=formats),
+                Draft202012Validator(rehearsal_schema, format_checker=formats))
+
+    def assert_wave4_rehearsal(self, row):
+        verified = (
+            "obsoleteInactiveAfterHostRestart", "emptyHistoryAndHeldStartVerified", "preResumeFixForwardVerified",
+            "firstAdmissionRecovered", "operatorChecksVerified", "independentBackupReadVerified", "expiryHeld",
+        )
+        counts = {"verifiedCaptures": 2, "minimumFreeBytes": 1, "freeBytesFloor": 1}
+        durations = ("interruptionSeconds", "interruptionLimitSeconds", "observationSeconds", "observationMinimumSeconds")
+        self.assertIsInstance(row, dict)
+        self.assertEqual(row.keys(), {"stages", "peakWriters", "centralRequests", "archiveState",
+                                      *verified, *counts, *durations})
+        self.assertEqual(row["stages"], [
+            "identify-disposable", "stop-obsolete", "reboot-and-check", "install-held", "fault-before-resume",
+            "fix-forward-held", "resume-and-fault-first-admission", "recover-new-layout", "resume-and-verify",
+        ])
+        for name in verified:
+            self.assertIs(row[name], True, name)
+        for name, expected in (("peakWriters", 1), ("centralRequests", 0)):
+            self.assertIs(type(row[name]), int, name)
+            self.assertEqual(row[name], expected, name)
+        for name, minimum in counts.items():
+            self.assertIs(type(row[name]), int, name)
+            self.assertGreaterEqual(row[name], minimum, name)
+        for name in durations:
+            self.assertIn(type(row[name]), (int, float), name)
+            self.assertTrue(0 < row[name] < float("inf"), name)
+        self.assertLessEqual(row["interruptionSeconds"], row["interruptionLimitSeconds"])
+        self.assertLessEqual(row["interruptionLimitSeconds"], 1800)
+        self.assertGreaterEqual(row["minimumFreeBytes"], row["freeBytesFloor"])
+        self.assertGreaterEqual(row["observationSeconds"], row["observationMinimumSeconds"])
+        self.assertIn(row["archiveState"], ("disabled", "reachable"))
+
+    def test_wave4_cli_bundles_validate_against_the_committed_schema(self):
+        validators = self.optional_wave4_validators()
+        self.sheet["observationMinimumSeconds"] = 15.5
+        self.sheet["owner"] = "Accountable Camera Owner"
+        sheet_path = self.write_json("sheet", self.sheet)
+        for flag in ("--dry-run", "--simulate"):
+            with self.subTest(mode=flag):
+                output = self.root / flag[2:]
+                run = self.cli("rehearse:cameraagent-silo-canary", flag, "--sheet", sheet_path, "--output", output)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                summary = json.loads(run.stdout)
+                manifest = canary.read_json(output / canary.WAVE4_MANIFEST)
+                self.assertEqual(manifest.keys(), {"schemaVersion", "executionMode", "verdict", "recordedAt", "release",
+                                                   "tracks", "artifacts"})
+                self.assertIs(type(manifest["schemaVersion"]), int)
+                self.assertEqual(manifest["schemaVersion"], 1)
+                self.assertEqual((manifest["executionMode"], manifest["verdict"]), ("synthetic-example", "blocked"))
+                self.assertRegex(manifest["recordedAt"], r"[Zz]\Z")
+                canary.timestamp(manifest, "recordedAt")
+                proof = self.sheet["releaseProof"]
+                self.assertEqual(manifest["release"], {
+                    "tag": "v0.10.0-beta.1", "stateContract": "cameraagent-silo-state-v1",
+                    "stockSiloIndexDigest": "sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329",
+                    "sourceCommit": proof["commit"], "checksumsSha256": proof["checksumsSha256"],
+                    "cameraAgentImageDigest": "sha256:" + proof["cameraAgentSha256"],
+                })
+                self.assertEqual(manifest["tracks"].keys(), {"canary"})
+                track = manifest["tracks"]["canary"]
+                self.assertEqual(track.keys(), {"verdict", "results", "note"})
+                self.assertEqual(track["verdict"], "blocked")
+                self.assertRegex(track["note"], r"\S")
+                self.assertNotRegex(track["note"], r"[\x00-\x1f\x7f]")
+                results = track["results"]
+                self.assertEqual(results["evidence"], [canary.SUMMARY])
+                raw = (output / canary.SUMMARY).read_bytes()
+                self.assertEqual(json.loads(raw), summary)
+                artifact = {"path": canary.SUMMARY, "sha256": hashlib.sha256(raw).hexdigest()}
+                self.assertEqual(manifest["artifacts"], [artifact])
+                self.assertEqual({p.name for p in output.iterdir()}, {canary.SUMMARY, canary.WAVE4_MANIFEST})
+                if flag == "--dry-run":
+                    self.assertEqual((summary["status"], summary["observations"]), ("planned", {}))
+                    self.assertEqual(results.keys(), {"evidence"})
+                else:
+                    self.assertEqual(summary["status"], "passed")
+                    self.assertEqual(results.keys(), {"evidence", "rehearsal", "activeOwner", "labAuthorizationRef", "operator"})
+                    row = results["rehearsal"]
+                    self.assert_wave4_rehearsal(row)
+                    self.assertEqual(row, summary["rehearsal"])
+                    self.assertEqual(results["activeOwner"], self.sheet["owner"])
+                    self.assertEqual(results["labAuthorizationRef"], self.sheet["cutoverAuthorization"]["record"])
+                    self.assertEqual(results["operator"], self.sheet["cutoverAuthorization"]["operator"])
+                    self.assertEqual(row["observationMinimumSeconds"], 15.5)
+                    self.assertEqual(row["verifiedCaptures"], 2)
+                if validators is not None:
+                    validator, rehearsal_validator = validators
+                    validator.validate(manifest)
+                    if flag == "--simulate":
+                        rehearsal_validator.validate(results["rehearsal"])
+
+    def test_rehearsal_projects_measured_durations_and_lowest_headroom(self):
+        self.sheet.update(profile="local-plus-archive", interruptionSeconds=1750)
+
+        for lowest in ("install-held", "fix-forward-held", "recover-new-layout", "resume-and-verify"):
+            def measure(step, row, fixture):
+                if "freeBytes" in row:
+                    row["freeBytes"] += 12 if step == lowest else 200
+                if "anonymousStatus" in row:
+                    row["anonymousStatus"] = 403
+                if step == "identify-disposable":
+                    row["observationMinimumSeconds"] = 15.5
+                if step == "resume-and-verify":
+                    row.update(interruptionSeconds=12.547, observationSeconds=27.5)
+
+            with self.subTest(lowest=lowest):
+                path, runner, _ = self.run_fixture(measure)
+                summary = canary.rehearse(self.sheet, path, "disposable-driver", runner)
+                row = summary["rehearsal"]
+                self.assertEqual((row["interruptionSeconds"], row["interruptionLimitSeconds"]), (12.547, 1750))
+                self.assertEqual((row["observationSeconds"], row["observationMinimumSeconds"]), (27.5, 15.5))
+                floor = self.sheet["minFreeBytes"]
+                self.assertEqual((row["minimumFreeBytes"], row["freeBytesFloor"]), (floor + 12, floor))
+                self.assertEqual(row["archiveState"], "reachable")
+                self.assertFalse((path / canary.WAVE4_MANIFEST).exists())
+
+    def test_final_write_failure_keeps_the_receipts_and_withdraws_the_uncommitted_manifest(self):
+        output, runner, _ = self.run_fixture()
+        write = canary.save_record
+
+        def fail_final_summary(path, content):
+            if path.name == canary.SUMMARY and (output / canary.WAVE4_MANIFEST).exists():
+                self.assertEqual(canary.read_json(path)["status"], "incomplete")
+                raise OSError("cannot commit final summary")
+            write(path, content)
+
+        with patch.object(canary, "save_record", fail_final_summary), self.assertRaisesRegex(OSError, "final summary"):
+            canary.rehearse(self.sheet, output, "simulation", runner)
+        summary = canary.read_json(output / canary.SUMMARY)
+        self.assertEqual((summary["status"], set(summary["observations"])), ("refused", set(canary.STEPS)))
+        self.assertNotIn("rehearsal", summary)
+        self.assertFalse((output / canary.WAVE4_MANIFEST).exists())
+
+    def test_planned_window_and_hyg_pin_are_checked_before_dispatch(self):
+        for key, value in (("interruptionSeconds", 1801), ("observationMinimumSeconds", 0),
+                           ("observationMinimumSeconds", True), ("observationMinimumSeconds", "15"),
+                           ("catalogs", [dict(self.sheet["catalogs"][0], id="other-catalog")])):
+            runner = Mock()
+            with self.subTest(key=key, value=value), self.assertRaises(canary.QualificationError):
+                canary.rehearse({**self.sheet, key: value}, self.root / str(uuid.uuid4()), "disposable-driver", runner)
+            runner.assert_not_called()
+        for value in (MISSING, 0, -1, True, "15"):
+            self.assert_refuses_observation("identify-disposable", "observationMinimumSeconds", value)
+        self.sheet["observationMinimumSeconds"] = 20
+        for value in (MISSING, 0, True, 19.9):
+            self.assert_refuses_observation("identify-disposable", "observationMinimumSeconds", value)
+
+    def test_dry_run_checks_the_hyg_pin_for_each_authorization_scope(self):
+        for scope, catalog, planned in (
+                ("disposable", "hyg-v44-fixture", True), ("disposable", "hyg-v44-openngc-fixture", True),
+                ("disposable", "other-catalog", False), ("site", "hyg-v44-fixture", False),
+                ("site", "hyg-v44-openngc-fixture", False), ("site", "hyg-v44-production", True),
+                ("site", "hyg-v44-openngc-production", True)):
+            with self.subTest(scope=scope, catalog=catalog):
+                self.sheet["cutoverAuthorization"]["scope"] = scope
+                self.sheet["catalogs"][0]["id"] = catalog
+                output = self.root / f"{scope}-{catalog}"
+                runner = Mock()
+                if planned:
+                    summary = canary.rehearse(self.sheet, output, "dry-run", runner)
+                    self.assertEqual((summary["status"], summary["observations"]), ("planned", {}))
+                else:
+                    with self.assertRaisesRegex(canary.QualificationError, "pinned HYG 4.4 catalog"):
+                        canary.rehearse(self.sheet, output, "dry-run", runner)
+                    self.assertFalse((output / canary.WAVE4_MANIFEST).exists())
+                runner.assert_not_called()
+
+    def test_a_site_sheet_with_a_production_pin_still_cannot_dispatch_a_driver(self):
+        self.sheet["cutoverAuthorization"]["scope"] = "site"
+        self.sheet["catalogs"][0]["id"] = "hyg-v44-production"
+        runner = Mock()
+        with self.assertRaisesRegex(canary.QualificationError, "unexpected scope"):
+            canary.rehearse(self.sheet, self.output, "disposable-driver", runner)
+        runner.assert_not_called()
+
+    def test_obsolete_fencing_survives_each_stage(self):
+        for step in ("identify-disposable", "stop-obsolete", "reboot-and-check"):
+            for bad in ("unmeasured", str(uuid.UUID(int=0))):
+                self.assert_refuses_observation(step, "bootId", bad)
+        for step in canary.STEPS[1:]:
+            self.assert_refuses_observation(step, "obsoleteRunning", True)
+            field = "restartEnabled" if step in ("stop-obsolete", "reboot-and-check") else "obsoleteDisabled"
+            for value in (MISSING, 0 if field == "restartEnabled" else 1):
+                self.assert_refuses_observation(step, field, value)
+
+    def test_held_readiness_and_pre_resume_fix_forward_evidence(self):
+        for step in ("install-held", "fix-forward-held", "recover-new-layout"):
+            for key, value in (("anonymousStatus", MISSING), ("anonymousStatus", 200), ("anonymousStatus", "403"),
+                               ("authenticated", 1), ("bindingVerified", False), ("store", "another-store"),
+                               ("storageBindingId", "0" * 64), ("writers", [self.sheet["active"]["instanceId"]])):
+                self.assert_refuses_observation(step, key, value)
+        for step in ("install-held", "fix-forward-held"):
+            for key, value in (("galleryCaptures", 1), ("publications", False), ("pauseOwnerOperationId", MISSING),
+                               ("pauseVersion", True), ("pauseVersion", 0)):
+                self.assert_refuses_observation(step, key, value)
+        for key, value in (("publications", 1), ("publications", MISSING), ("journalAndSpoolChecked", 1),
+                           ("candidateStopped", False), ("writers", [self.sheet["obsolete"]["instanceId"]])):
+            self.assert_refuses_observation("fault-before-resume", key, value)
+        self.assert_refuses_observation("fix-forward-held", "instanceId", self.sheet["obsolete"]["instanceId"])
+
+    def test_both_resumes_require_the_verbatim_owner_true_booleans_and_pause_version(self):
+        for step in ("resume-and-fault-first-admission", "resume-and-verify"):
+            for value in (MISSING, True, self.sheet["owner"].upper(), self.sheet["owner"] + " "):
+                self.assert_refuses_observation(step, "owner", value)
+            for key in ("resumeAccepted", "obsoleteDisabled", "expiryHeld"):
+                for value in (MISSING, False, 1, "true"):
+                    self.assert_refuses_observation(step, key, value)
+            self.assert_refuses_observation(step, "resumeExpectedVersion", 0)
+            self.assert_refuses_observation(step, "resumeOwnerOperationId", self.sheet["obsolete"]["instanceId"])
+        self.assert_refuses_observation("resume-and-fault-first-admission", "witnessArmedBeforeResume", False)
+        for value in (MISSING, 0):
+            self.assert_refuses_observation("resume-and-fault-first-admission", "firstAdmission.sequence", value)
+
+    def test_first_resume_uses_the_fix_forward_pause_owner(self):
+        initial_owner = "11111111-1111-1111-1111-111111111111"
+        fixed_owner = "22222222-2222-2222-2222-222222222222"
+
+        for resume_owner in (fixed_owner, initial_owner):
+            def change(step, row, fixture):
+                if step == "install-held":
+                    row["pauseOwnerOperationId"] = initial_owner
+                elif step == "fix-forward-held":
+                    row["pauseOwnerOperationId"] = fixed_owner
+                elif step == "resume-and-fault-first-admission":
+                    row["resumeOwnerOperationId"] = resume_owner
+
+            with self.subTest(resume_owner=resume_owner):
+                path, runner, calls = self.run_fixture(change)
+                if resume_owner == fixed_owner:
+                    canary.rehearse(self.sheet, path, "simulation", runner)
+                    self.assertEqual(calls, list(canary.STEPS))
+                else:
+                    with self.assertRaisesRegex(canary.QualificationError, "unexpected resumeOwnerOperationId"):
+                        canary.rehearse(self.sheet, path, "simulation", runner)
+                    self.assertEqual(calls[-1], "resume-and-fault-first-admission")
+
+    def test_recovery_requires_the_same_completed_pause_and_initialized_lifecycle_read(self):
+        for key, value in (
+                ("operationId", MISSING), ("httpStatus", 403), ("cameraFenced", False),
+                ("pendingJournal.state", "paused"), ("pendingJournal.latestCommand.status", "completed"),
+                ("pendingJournal.latestCommand.idempotency_key", "other"),
+                ("pendingJournal.latestCommand.actor", "other"), ("pendingJournal.version", 2),
+                ("pendingJournal.version", 4),
+                ("journal.state", "pause_requested"), ("journal.latestCommand.status", "pending"),
+                ("journal.latestCommand.idempotency_key", "other"), ("journal.latestCommand.actor", "other"),
+                ("journal.latestCommand.target_state", "running"), ("journal.latestCommand.changed", True),
+                ("journal.latestCommand.result_state", "running"), ("journal.latestCommand.result_version", 0),
+                ("captureControl.state", "Running"), ("captureControl.isInitialized", 1), ("captureControl.version", 0)):
+            self.assert_refuses_observation("recover-new-layout", "recoveryPause." + key, value)
+        for key, value in (("admissions", 2), ("admissionHeld", False), ("recoveredAdmission.sequence", 2),
+                           ("recoveredAdmission.captureId", "substituted"), ("recoveredAdmission.bytes", 5)):
+            self.assert_refuses_observation("recover-new-layout", key, value)
+
+    def test_replayed_pause_with_consistent_readbacks_preserves_the_admission_and_stops(self):
+        held_version = 7
+        for paused_version in (held_version, held_version + 1, held_version + 2):
+            def replay(step, row, fixture):
+                if step == "fix-forward-held":
+                    fixture.pause_version = row["pauseVersion"] = held_version
+                elif step == "recover-new-layout":
+                    pause = row["recoveryPause"]
+                    del pause["pendingJournal"]
+                    pause["journal"]["version"] = paused_version
+                    pause["journal"]["latestCommand"]["result_version"] = paused_version
+                    pause["captureControl"]["version"] = paused_version
+                    self.spool = fixture.spool
+
+            with self.subTest(paused_version=paused_version):
+                path, runner, calls = self.run_fixture(replay)
+                with self.assertRaisesRegex(canary.QualificationError, "follow the accepted first resume"):
+                    canary.rehearse(self.sheet, path, "simulation", runner)
+                self.assertEqual(calls[-1], "recover-new-layout")
+                summary = canary.read_json(path / canary.SUMMARY)
+                receipt = summary["observations"]["resume-and-fault-first-admission"]["firstAdmission"]
+                raw = self.spool.read_bytes()
+                self.assertEqual((len(raw), hashlib.sha256(raw).hexdigest()), (receipt["bytes"], receipt["sha256"]))
+
+    def test_already_completed_pause_uses_original_operation_when_owner_is_absent_or_empty_uuid(self):
+        for owner, status in ((MISSING, 200), (str(uuid.UUID(int=0)), 500)):
+            with self.subTest(owner=owner, status=status):
+                def completed(step, row, fixture):
+                    if step != "recover-new-layout":
+                        return
+                    pause = row["recoveryPause"]
+                    del pause["pendingJournal"]
+                    pause["httpStatus"] = status
+                    if owner is MISSING:
+                        del pause["ownerOperationId"]
+                    else:
+                        pause["ownerOperationId"] = owner
+                    fixture.pause_owner = pause["operationId"]
+                    pause["journal"]["latestCommand"]["actor"] = "installer-lifecycle:" + fixture.pause_owner
+
+                path, runner, calls = self.run_fixture(completed)
+                summary = canary.rehearse(self.sheet, path, "simulation", runner)
+                self.assertTrue(summary["rehearsal"]["firstAdmissionRecovered"])
+                self.assertEqual(calls, list(canary.STEPS))
+
+    def test_observation_requires_positive_bounded_time_and_two_history_reads(self):
+        self.sheet["observationMinimumSeconds"] = 30
+        for key, value in (("interruptionSeconds", 0), ("interruptionSeconds", 90.001), ("interruptionSeconds", True),
+                           ("observationSeconds", 29.9), ("observationSeconds", "30"), ("observationSeconds", MISSING),
+                           ("cadenceSeconds", 0), ("peakWriters", 2), ("peakWriters", True), ("historyCaptureIds", [])):
+            self.assert_refuses_observation("resume-and-verify", key, value)
+
+    def test_history_requires_both_capture_ids_and_only_nonempty_strings(self):
+        path, runner, _ = self.run_fixture()
+        history = canary.rehearse(self.sheet, path, "simulation", runner)["observations"]
+        step = "resume-and-verify"
+        row = history[step]
+        gallery = row["historyCaptureIds"]
+        for capture_id in gallery:
+            with self.subTest(capture_id=capture_id), self.assertRaisesRegex(canary.QualificationError, "both verified captures"):
+                canary.check_step(step, dict(row, historyCaptureIds=[capture_id]), self.sheet, history)
+        for bad in (None, 1, True, {}, [], ""):
+            with self.subTest(bad=bad), self.assertRaisesRegex(canary.QualificationError, "nonempty strings"):
+                canary.check_step(step, dict(row, historyCaptureIds=[*gallery, bad]), self.sheet, history)
+
+    def test_nonfinite_observations_preserve_a_json_refusal_checkpoint(self):
+        for evidence in ({"observationSeconds": float("nan")}, {"extra": {"samples": [float("inf")]}}):
+            def change(step, row, fixture):
+                if step == "resume-and-verify":
+                    row.update(evidence)
+
+            with self.subTest(evidence=evidence):
+                path, runner, calls = self.run_fixture(change)
+                with self.assertRaisesRegex(canary.QualificationError, "observation is not valid JSON"):
+                    canary.rehearse(self.sheet, path, "simulation", runner)
+                summary = canary.read_json(path / canary.SUMMARY)
+                self.assertEqual((summary["status"], summary["pending"]), ("refused", "resume-and-verify"))
+                self.assertIn("observation is not valid JSON", summary["reason"])
+                self.assertEqual(set(summary["observations"]), set(calls[:-1]))
+                self.assertNotIn("refusedObservation", summary)
+                self.assertNotIn("rehearsal", summary)
+                self.assertFalse((path / canary.WAVE4_MANIFEST).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,32 +1,31 @@
 # Product and Instance Persistent Layout
 
 SkyMonitor owns one production product root: `/var/lib/hvo-sky` by
-default, or the root named by the root-owned host policy
-`/etc/hvo-sky/host.json` (`{"productRoot": "/srv/data/hvo-skymonitor", "mountPoint": "/srv"}`),
-which places it on another filesystem without a bind mount. Application
-instances and catalogs are separate identity domains beneath that root:
+default. A root-owned host policy can place it on another filesystem without
+a bind mount. Application instances and catalogs are separate identity domains
+beneath that root:
 
 ```text
 <product-root>/                       # /var/lib/hvo-sky unless the host policy names another
 |-- operations/                       # product-wide runtime operation lock
-|-- catalogs/<catalog-id>/{current,previous,versions/}
+|-- catalogs/<catalog-id>/{current,versions/}
 `-- cameraagents/<instance-uuid>/{config,state,silo}   # config/compose holds the instance's Compose files
 ```
 
 Persistent deployment rejects any product root other than the production one.
-The host policy, its validation, and `hvo-sky-install host set-product-root` are
-described in
-[deployment-installer.md](deployment-installer.md#production-product-root-on-another-filesystem):
-the file and every component of the root must be `root:root` and not writable by
-group or other users, the root must exist, use only portable path characters,
-contain no symbolic link, live on one mount, and resolve through the mount
-currently at the recorded `mountPoint` path, and a root that already holds
-instances is never moved. The `mountPoint` check confirms that a mount exists at
-that path, not which filesystem it is, so verify the backing filesystem with
-`findmnt -no SOURCE,UUID <mountPoint>` after storage changes. Each instance
-keeps its Compose files inside its own `config/compose`, so configuration and
-state stay one backup unit wherever the root lives. Isolated contract tests may
-use a disposable root beneath their private `/tmp/hvo-deploy-test.*` directory.
+Follow the [host policy procedure](deployment-installer.md#production-product-root-on-another-filesystem)
+to set the production root with `hvo-sky-install host set-product-root`. The
+policy file, the product root itself, and each parent directory along both paths
+must be owned by `root:root` and unwritable by group or others. The product root
+must already exist, use only portable path characters, and live on one mount.
+The installer rejects symbolic links along both paths.
+When the policy records a `mountPoint`, the installer checks
+that the root resolves through that mount. After storage changes, verify the
+backing filesystem with `findmnt -no SOURCE,UUID <mountPoint>`.
+A root that already holds instances cannot be moved. Each instance keeps its
+Compose files in `config/compose`. Treat its manifest, application identity,
+`config/`, `state/`, and `silo/` as one [backup unit](#backup-unit).
+Isolated contract tests may use a disposable product root.
 The deployment never treats `/var/lib/hvo-sky`, a hostname, target name, friendly
 name, container name, port, or application identity as an instance ID. The
 self-contained local installer enforces this root and records its exact
@@ -60,14 +59,16 @@ and row count. The source bundle, installed manifest, ledger and selected versio
 
 Several CameraAgent instances can use the same verified catalog installation.
 The installer mounts the selected catalog read-only. Installed hosts pin both `Catalog:RequiredCatalogId` and
-`Catalog:RequiredPackageVersion`. Each frame's scene provenance records the
-catalog ID and package version, and changing a selection never rewrites recorded
-frames ([HYG 4.4 catalog snapshot](../catalog/hyg-v44.md)).
+`Catalog:RequiredPackageVersion`. After a switch, the instance manifest keeps
+the prior revision for catalog rollback. Each frame's scene provenance records
+the catalog ID and package version, and changing a selection never rewrites
+recorded frames ([HYG 4.4 catalog snapshot](../catalog/hyg-v44.md)).
 
 ## Backup Unit
 
-Back up an instance's `instance-manifest.json`, `config/`, `state/`, and `silo/`
-together. The instance files include Identity, the operator settings file
+Back up an instance's `instance-manifest.json`, `application-identity.json`,
+`config/`, `state/`, and `silo/` together.
+The instance files include Identity, the operator settings file
 (`state/identity/appsettings.local.json`), Data Protection keys, provisioning
 secrets, protected deployment-location history, schedule and profile revisions,
 the raw-ingress journal with capture sequence and processing state, calibration

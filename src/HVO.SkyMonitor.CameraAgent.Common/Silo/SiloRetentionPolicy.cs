@@ -43,18 +43,38 @@ internal sealed record SiloRetentionPolicy(bool ExpiryHeld, IReadOnlyList<SiloRo
     internal SiloPolicyRecord ToRecord()
     {
         Validate();
-        return new(PolicyId, JsonSerializer.SerializeToElement(this, SiloJson.Options));
+        return SerializeRecord();
     }
+
+    internal SiloPolicyRecord ToRecoveryHoldRecord()
+    {
+        // Recovery must retain the replayed policy, including any legacy manifest variants.
+        ValidateCommonRules();
+        return (this with { ExpiryHeld = true }).SerializeRecord();
+    }
+
+    private SiloPolicyRecord SerializeRecord() => new(PolicyId, JsonSerializer.SerializeToElement(this, SiloJson.Options));
 
     internal static SiloRetentionPolicy Read(string json)
     {
         var policy = JsonSerializer.Deserialize<SiloRetentionPolicy>(json, SiloJson.Options)
             ?? throw new InvalidDataException("The Silo retention policy is empty.");
-        policy.Validate();
+        // Journal replay must accept policies written before manifest rules were rejected.
+        policy.ValidateCommonRules();
         return policy;
     }
 
     internal void Validate()
+    {
+        ValidateCommonRules();
+        if (CaptureProfiles?.Any(static profile => profile.Variants.Any(static variant =>
+            string.Equals(variant.Role, "manifest", StringComparison.OrdinalIgnoreCase))) == true)
+        {
+            throw new ArgumentException("Capture profile variants cannot use the 'manifest' role.", nameof(CaptureProfiles));
+        }
+    }
+
+    private void ValidateCommonRules()
     {
         ArgumentNullException.ThrowIfNull(Roles);
         if (Roles.Count > 128 || Roles.Any(static role => role is null) ||

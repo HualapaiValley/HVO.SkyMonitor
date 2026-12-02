@@ -1,6 +1,7 @@
 using System.Globalization;
 using Bunit;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -36,6 +37,40 @@ public sealed class SiloRestorePanelTests
 
         Assert.AreEqual(OperatorUiResultKind.Unavailable, result.Kind);
         Assert.AreEqual("Silo evidence is temporarily unavailable.", result.Message);
+    }
+
+    [TestMethod]
+    [DataRow("manifest", "day", "Capture profile variants cannot use the 'manifest' role.")]
+    [DataRow("MaNiFeSt", "day", "Capture profile variants cannot use the 'manifest' role.")]
+    [DataRow("raw", "rain", "Each supported sky condition can select only one capture profile.")]
+    public async Task SiloOperatorUiService_SavingInvalidCaptureProfileSurfacesDiagnostic(
+        string role, string skyCondition, string message)
+    {
+        var token = TestContext.CancellationToken;
+        var root = Directory.CreateTempSubdirectory("hvo-silo-ui-policy-");
+        try
+        {
+            using var services = SiloInfrastructureFixture.OpenStore(root.FullName);
+            await services.GetRequiredService<RawCaptureIngress>().InitializeAsync(token).ConfigureAwait(false);
+            using var context = new BunitContext();
+            ConfigureSiloUi(context, retention: services.GetRequiredService<ICameraAgentSiloRetention>());
+            var service = context.Services.GetRequiredService<SiloOperatorUiService>();
+            var policy = new CameraAgentSiloRetentionPolicy(false, [],
+                [new("day", [new(role, TimeSpan.Zero)], SkyConditions: [skyCondition])]);
+
+            var result = await service.SetPolicyAsync(policy, token).ConfigureAwait(false);
+
+            Assert.AreEqual(OperatorUiResultKind.Invalid, result.Kind);
+            StringAssert.StartsWith(result.Message, message, StringComparison.Ordinal);
+            var saved = await service.ReadRetentionAsync(null, token).ConfigureAwait(false);
+            Assert.AreEqual(OperatorUiResultKind.Success, saved.Kind);
+            Assert.IsTrue(saved.Value!.Policy.ExpiryHeld);
+            Assert.IsNull(saved.Value.Policy.CaptureProfiles);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
     }
 
     [TestMethod]

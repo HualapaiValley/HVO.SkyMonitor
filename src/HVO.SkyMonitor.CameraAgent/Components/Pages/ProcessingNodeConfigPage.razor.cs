@@ -176,7 +176,8 @@ public sealed partial class ProcessingNodeConfigPage : ComponentBase, IDisposabl
                 _detail.Pipeline,
                 _detail.State.RevisionId,
                 _detail.State.Name,
-                ProcessingGraphEditorPage.NextRevisionLabel(_detail.State.Revision));
+                ProcessingGraphEditorPage.NextRevisionLabel(_detail.State.Revision),
+                _detail.NodeVersions);
 
             var targetId = (QueryNodeId ?? NodeId ?? string.Empty).Trim();
             _nodeIndex = _model.Nodes.FindIndex(row => string.Equals(row.Id, targetId, StringComparison.Ordinal));

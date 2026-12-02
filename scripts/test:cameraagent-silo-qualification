@@ -2,4 +2,214 @@
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHONPATH="$repo/scripts/lib" exec python3 -B "$repo/tests/scripts/test_cameraagent_silo_qualification.py" "$@"
+PYTHONPATH="$repo/scripts/lib:$repo/tests/scripts" exec python3 -B - "$repo" "$@" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import cameraagent_silo_evidence as evidence
+import cameraagent_silo_qualification as qualification
+from cameraagent_silo_runtime import CHILDREN, PIN, QualificationError, digest
+import test_cameraagent_silo_qualification as existing
+
+
+def load_tests(loader, tests, pattern):
+    tests.addTests(loader.loadTestsFromModule(existing))
+    return tests
+
+
+def __getattr__(name):
+    return getattr(existing, name)
+
+
+REPO = Path(sys.argv.pop(1))
+
+
+class Wave4EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        self.root = Path(parent.name)
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.source = {"version": evidence.VERSION, "commit": "a" * 40, "checksumsSha256": "b" * 64,
+                       "githubProvenance": "verified", "imageIndexDigest": "sha256:" + "c" * 64}
+
+    def native_report(self, arch, observations, scenarios, *, pixel=None, mode="release", **overrides):
+        destination = Path(tempfile.mkdtemp(dir=self.root))
+        source = self.source.copy()
+        if pixel:
+            manifest, config = CHILDREN[arch]
+            rid = "linux-x64" if arch == "amd64" else "linux-arm64"
+            source.update(
+                cameraPixelFormat=pixel, cameraFixtureSha256="a" * 64 if pixel == "Mono16" else "f" * 64,
+                referenceFixture={"rows": 2 * evidence.WEEK, "cadenceSeconds": evidence.CADENCE, "sha256": "d" * 64},
+                assetsSha256={"hvo-sky-install-" + rid: "e" * 64},
+                installation={"filesystem": "ext4", "nvme": arch == "arm64", "installerSha256": "e" * 64,
+                              "stateContract": evidence.STATE, "cameraAgentImageId": source["imageIndexDigest"],
+                              "cameraAgentManifestDigest": "sha256:" + "1" * 64,
+                              "cameraAgentConfigDigest": "sha256:" + "2" * 64,
+                              "silo": {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": "on"}},
+            )
+        evidence.report(destination, mode, arch, {**source, **overrides}, observations, scenarios)
+        return destination / "report.json"
+
+    def export(self, paths):
+        output = self.root / "bundle"
+        with patch.object(qualification, "Docker") as docker:
+            self.assertEqual(0, qualification.main(["export-populated", "--output", str(output), *map(str, paths)]))
+        docker.assert_not_called()
+        bundle = json.loads((output / "manifest.json").read_text())
+        self.assertEqual({"manifest.json", *(entry["path"] for entry in bundle["artifacts"])},
+                         {p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()})
+        self.assertEqual([digest(path) for path in paths], [entry["sha256"] for entry in bundle["artifacts"]])
+        for path, artifact in zip(paths, bundle["artifacts"], strict=True):
+            copy = output / artifact["path"]
+            self.assertEqual(path.read_bytes(), copy.read_bytes())
+            self.assertEqual(0o600, copy.stat().st_mode & 0o777)
+        return bundle
+
+    def test_export_binds_pins_capture_counts_and_platform_specific_budgets(self):
+        overlap = {"admissionsObserved": 1, "publicationsObserved": 1, "publicationP95Seconds": 3,
+                   "publicationP99Seconds": 4}
+        windows = dict.fromkeys(evidence.RESTORE_WINDOWS, overlap)
+        paths = []
+        for arch in CHILDREN:
+            for index, ((pixel, scenario), _) in enumerate(evidence.POPULATED_PROFILES.items()):
+                archive = scenario == "clean-archive"
+                metrics = {"committedCaptures": evidence.WEEK + index, "admissionMisses": 0,
+                           "restoreWindow": {"byWindow": windows, "cursorDrillPages": 5}}
+                if archive:
+                    metrics.update(archiveRestoreWindows=windows, archiveCatchUpWindow=overlap,
+                                   archiveBacklogRemaining=0, archiveCatchUpSecondsUpperBound=90 + index,
+                                   degradedArchive={"state": "blocked", "localAdmissions": 1, "localRestoredBytes": 200},
+                                   restoreWeekMbps=810 - index if arch == "amd64" else 690 - index)
+                scenarios = {scenario: "pass", "replacement-restore": "same-daemon-pass"}
+                if archive:
+                    scenarios["degraded-cold-boot"] = "pass"
+                paths.append(self.native_report(arch, metrics, scenarios, pixel=pixel))
+        paths.extend(self.native_report("amd64", {"reclaimedFractionWithin600Seconds": fraction}, {case: "pass"})
+                     for case, fraction in zip(evidence.PRESSURE_CASES, (.98, .97, .96), strict=True))
+        paths.append(self.native_report("arm64", {"recordedFaultWindow": "group-commit", "startupSeconds": 120},
+                                        {"power-loss": "pass"}))
+        bundle = self.export(paths)
+        track = bundle["tracks"]["populated"]
+        self.assertEqual(("live", "blocked", "blocked"), (bundle["executionMode"], bundle["verdict"], track["verdict"]))
+        self.assertTrue(bundle["recordedAt"].endswith("Z"))
+        self.assertEqual(self.source["imageIndexDigest"], bundle["release"]["cameraAgentImageDigest"])
+        self.assertEqual(PIN, bundle["release"]["stockSiloIndexDigest"])
+        self.assertEqual(self.source["checksumsSha256"], bundle["release"]["checksumsSha256"])
+        self.assertEqual([entry["path"] for entry in bundle["artifacts"]], track["results"]["evidence"])
+        amd, arm = (track["results"]["platforms"]["linux/" + arch] for arch in CHILDREN)
+        for arch, row in zip(CHILDREN, (amd, arm), strict=True):
+            self.assertEqual(CHILDREN[arch][0], row["siloManifestDigest"])
+            self.assertEqual(("ext4", "on", 7, 20), tuple(row[key] for key in ("filesystem", "osync", "fixtureDays", "cadenceSeconds")))
+            self.assertEqual({name: evidence.WEEK + i for i, name in enumerate(evidence.POPULATED_PROFILES.values())},
+                             row["capturesPerCamera"])
+            self.assertTrue(row["concurrentRestoreAndCatchUpVerified"])
+            self.assertTrue(row["archiveDegradedLocalServiceVerified"])
+            self.assertTrue(row["stablePaginationAndRestartVerified"])
+            self.assertEqual(93, row["budgets"]["archiveCatchUpSeconds"])
+            self.assertEqual(0, row["budgets"]["archiveBacklogRemaining"])
+            self.assertNotIn("independentReplacementVerified", row)
+        self.assertEqual((807, 687), (amd["budgets"]["restoreWeekMbps"], arm["budgets"]["restoreWeekMbps"]))
+        self.assertEqual(.96, amd["budgets"]["reclaimedFractionWithin600Seconds"])
+        self.assertTrue(amd["pressureStatesAndPinsVerified"])
+        self.assertNotIn("pressureStatesAndPinsVerified", arm)
+        self.assertNotIn("reclaimedFractionWithin600Seconds", arm["budgets"])
+
+    def test_outside_budget_values_and_inconsistent_pairs_cannot_hide_in_platform_summary(self):
+        full = self.native_report("amd64", {"reclaimedFractionWithin600Seconds": .94, "archiveBacklogRemaining": 1,
+                                            "archiveCatchUpSeconds": 301,
+                                            "restoreWindow": {"byWindow": {"day": {"publicationP95Seconds": 4,
+                                                                                  "publicationP99Seconds": 3}}}},
+                                  {"pressure-full": "below-reclamation-budget"})
+        local = self.native_report("amd64", {"publicationP95Seconds": 3, "publicationP99Seconds": 7}, {})
+        bundle = self.export([full, local])
+        track = bundle["tracks"]["populated"]
+        self.assertEqual(("fail", "fail"), (bundle["verdict"], track["verdict"]))
+        for failed in ("publication percentiles", "reclaimedFractionWithin600Seconds", "archiveBacklogRemaining",
+                       "archiveCatchUpSeconds", "pressure-full"):
+            self.assertIn(failed, track["note"])
+        self.assertEqual(7, track["results"]["platforms"]["linux/amd64"]["budgets"]["publicationP99Seconds"])
+
+    def test_legacy_unmeasured_proofs_stay_missing(self):
+        bundle = self.export([self.native_report("arm64", {"admissionsObserved": 30240}, {"clean-local": "pass"})])
+        platform = bundle["tracks"]["populated"]["results"]["platforms"]["linux/arm64"]
+        self.assertEqual("blocked", bundle["verdict"])
+        self.assertEqual({"budgets": {}}, platform)
+        overlap = {"admissionsObserved": 1, "publicationsObserved": 1}
+        windows = dict.fromkeys(evidence.RESTORE_WINDOWS, overlap)
+        self.assertFalse(evidence.observed_restore_overlap({"restoreWindow": {"byWindow": {"week": overlap}}}, False))
+        self.assertFalse(evidence.observed_restore_overlap(
+            {"restoreWindow": {"byWindow": windows}, "archiveRestoreWindows": windows, "archiveBacklogRemaining": 0},
+            True))
+
+    def test_refuses_wrong_release_mixed_identity_wrong_runtime_and_smoke(self):
+        good = self.native_report("amd64", {}, {})
+        wrong_runtime = self.native_report("arm64", {}, {}, pixel="Mono16")
+        payload = json.loads(wrong_runtime.read_text())
+        payload["source"]["installation"]["silo"]["manifestDigest"] = CHILDREN["amd64"][0]
+        wrong_runtime.write_text(json.dumps(payload))
+        for paths, message in (
+                ([self.native_report("amd64", {}, {}, version="0.10.0-beta.2")], "expected Wave 4"),
+                ([good, self.native_report("arm64", {}, {}, checksumsSha256="8" * 64)], "different releases"),
+                ([good, good], "duplicate report"),
+                ([wrong_runtime], "reported Silo runtime"),
+                ([self.native_report("amd64", {}, {}, mode="smoke")], "native release reports"),
+                ([self.native_report("amd64", {"archiveCatchUpSecondsUpperBound": 5, "archiveCatchUpSeconds": 3}, {})],
+                 "conflicting archive catch-up")):
+            with self.subTest(message=message), self.assertRaisesRegex(QualificationError, message):
+                self.export(paths)
+            self.assertFalse((self.root / "bundle").exists())
+
+    def test_export_cleans_owned_output_after_failed_write(self):
+        path = self.native_report("amd64", {}, {})
+        with patch.object(evidence, "create_file", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            self.export([path])
+        self.assertFalse((self.root / "bundle").exists())
+        self.assertTrue(path.is_file())
+
+    def test_populated_schema_budget_names_match_projection(self):
+        schema = REPO / "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json"
+        budgets = json.loads(schema.read_text())["$defs"]["populatedBudgets"]["required"]
+        self.assertEqual(set(budgets), set(evidence.POPULATED_BUDGETS))
+
+    def test_installation_checks_native_camera_manifest_and_state_label(self):
+        platform = "linux/amd64"
+        silo_manifest, silo_config = CHILDREN["amd64"]
+        silo = {"indexDigest": PIN, "manifestDigest": silo_manifest, "configDigest": silo_config, "osync": "on"}
+        child, config, archive = "sha256:" + "1" * 64, "sha256:" + "2" * 64, "agent.oci"
+        install = self.root / "hvo-sky-install-linux-x64"
+        source = {**self.source, "assetsSha256": {install.name: "f" * 64, archive: "9" * 64}}
+        release = {"stateContracts": {"cameraAgent": {}}, "images": {
+            "silo": {"repository": "docker.io/pgsty/silo", "digest": PIN,
+                     "platforms": [{"platform": platform, "manifestDigest": silo_manifest, "configDigest": silo_config}]},
+            "cameraAgent": {"digest": source["imageIndexDigest"], "offlineArchives": [
+                {"platform": platform, "name": archive, "sha256": "9" * 64, "manifestDigest": child,
+                 "configDigest": config}]},
+        }}
+        (self.root / "release.json").write_text(json.dumps(release))
+        docker = Mock()
+        docker.run.return_value = evidence.STATE
+        running = {"Image": source["imageIndexDigest"], "ImageManifestDescriptor": {
+            "digest": child, "platform": {"architecture": "amd64", "os": "linux"}}}
+        docker.inspect.side_effect = lambda _kind, container: (
+            running if container == "app" else {"HostConfig": {"ReadonlyRootfs": True}})
+        observed = qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
+        self.assertEqual("f" * 64, observed["installerSha256"])
+        self.assertEqual(child, observed["cameraAgentManifestDigest"])
+        running["ImageManifestDescriptor"]["digest"] = "sha256:" + "4" * 64
+        with self.assertRaisesRegex(QualificationError, "attested release child"):
+            qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
+        running = {"Image": config}
+        docker.run.return_value = "different"
+        with self.assertRaisesRegex(QualificationError, "different state contract"):
+            qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
+
+
+unittest.main()
+PY

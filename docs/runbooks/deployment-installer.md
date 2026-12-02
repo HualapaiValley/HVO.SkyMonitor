@@ -75,8 +75,7 @@ files whose contents no longer match the recorded checksum are preserved with an
 Admitted test roots map every program destination below `<product-root>/programs/` and never publish to the host's
 real PATH folders. Their admitted product root is the virtual filesystem root for destination trust checks; production
 checks continue through `/`. Each newly created program directory gets an explicit safe mode, independent of umask.
-For a completed Silo installation, re-run `cameraagent install` with its recorded `--instance-id`
-and the original inputs. The installer verifies the running CameraAgent and its Silo store read-only.
+[Re-running an install](#re-running-an-install) describes how to verify a completed Silo installation.
 
 `hvo-sky-install --version` prints the installer's version and the commit it was built from, as
 `<version>+<40-character commit>`, and exits 0. Like `--help`, it needs no Docker and does not read the
@@ -228,7 +227,7 @@ Every command ends with one of these codes:
 
 | Code | Meaning | Examples |
 | --- | --- | --- |
-| `0` | Done. With `--plan`, the plan can be carried out | An install, a re-run with nothing to change, `status`, `--help` |
+| `0` | Done. With `--plan`, planning succeeded | An install, a re-run with nothing to change, `status`, `--help` |
 | `1` | A step failed. Re-running the same command continues, with `--resume` where the message says so | Docker or CameraAgent did not respond, a verification failed, an install record that could not be written |
 | `2` | The command line or the answers file is invalid, or a question had no one to answer it | An unknown option, an answers file with an unknown member, a missing `--friendly-name` without a terminal |
 | `3` | Refused, and nothing was changed | Unmet [host prerequisites](#host-prerequisites), including an upgrade on a host that cannot enforce the container limits, a host policy that cannot be trusted, running as root, a re-run that describes a different instance, an incompatible preflight, a [release](#release-install) the installer will not use or whose image is not the release's, an upgrade to the image already active or to an older release, a rollback with no retained previous image |
@@ -281,29 +280,38 @@ same. Install, its re-run, `cameraagent upgrade`, `reinstall`, `uninstall`
 and `purge` report a plan; `reset-state` and the catalog commands report their
 existing dry-run output.
 
-A plan makes the same checks the command makes before it changes anything: host
-prerequisites, the host policy, the release, the answers against the installed
-instance, an unfinished lifecycle operation that demands `--resume`, and whether the
-instance's persisted state suits its image. A plan that would be refused is not
-printed: the refusal is reported and the command exits `3`, so a printed plan can be
-carried out. A fresh install's plan reports `composeModelSha256` as empty, because
-Docker renders a Compose model only from files. A release image Docker does not hold
+A plan checks applicable prerequisites such as the host policy, the release, the
+answers against the installed instance, an unfinished lifecycle operation that
+demands `--resume`, and whether the instance's persisted state suits its image.
+If a check refuses the command, it exits `3` without printing a plan. A fresh
+install's plan reports `composeModelSha256` as empty because Docker renders a
+Compose model only from files. A release image Docker does not hold
 yet, such as the registry image `install.sh` hands an install or an upgrade, is
 planned from the image read and checked from the release's archive or registry,
 since a plan imports nothing.
 
+A completed Silo re-run plan evaluates the full host prerequisites, including
+storage for the product and Docker data roots. It checks that the immutable
+inputs match the retained records and that the manifest describes an installed
+Silo instance. Runtime verification takes place during the actual re-run, which
+can refuse with exit `3` if, for example, CameraAgent is stopped.
+[Host prerequisites](#host-prerequisites)
+
+Use the original answers for a completed Silo installation from a local image.
+This example uses the default product root and an archive store. Run
+`hvo-sky-install cameraagent install --answers silo-camera.json --plan` to see the
+plan.
+
 ```console
-$ hvo-sky-install cameraagent install --answers camera.json --memory 6g --plan
 ...
 Plan:
-  unchanged  folder     /var/lib/hvo-sky/cameraagents/<uuid> (instance)
-  unchanged  file       /var/lib/hvo-sky/cameraagents/<uuid>/config/camera-module.json (camera configuration)
-  change     file       /var/lib/hvo-sky/cameraagents/<uuid>/config/compose/compose.yml (Compose model, 2 CPUs, 6 GiB of memory and 256 PIDs)
-  change     file       /var/lib/hvo-sky/cameraagents/<uuid>/instance-manifest.json (instance manifest, 2 CPUs, 6 GiB of memory and 256 PIDs)
-  change     file       /var/lib/hvo-sky/cameraagents/<uuid>/state/deployment/installation-result.json (installation result, its Compose model)
-  change     container  hvo-skymonitor-<uuid> (recreated with 2 CPUs, 6 GiB of memory and 256 PIDs)
-  change     record     /etc/hvo-sky/install.json (instance <uuid>)
-0 to create, 5 to change, 2 unchanged.
+  unchanged  cameraagent  hvo-skymonitor-8f6a1d0e6c1b4e579a3e2d4b5c6e7f80 (the run verifies it is running, healthy and on the recorded image)
+  unchanged  container  hvo-skymonitor-8f6a1d0e6c1b4e579a3e2d4b5c6e7f80-silo (the run verifies the pinned Silo RELEASE.2026-11-12T00-00-00Z image and its runtime shape)
+  unchanged  network    hvo-skymonitor-8f6a1d0e6c1b4e579a3e2d4b5c6e7f80_silo (the run verifies it is internal)
+  unchanged  silo-store  hvo-8f6a1d0e6c1b4e579a3e2d4b5c6e7f80 (the run verifies the binding from CameraAgent's network)
+  unchanged  silo-data-root  /var/lib/hvo-sky/cameraagents/8f6a1d0e-6c1b-4e57-9a3e-2d4b5c6e7f80/silo (the run verifies its filesystem and headroom)
+  unchanged  silo-archive  https://archive.example.org (the run verifies it read-only)
+Nothing to change: the run verifies the Silo-layout instance.
 ```
 
 With `--json` the plan is the result's `plan` member: `items`, each with `action`
@@ -344,9 +352,11 @@ schema version. The members are those `--config` reads, under the same names:
   `Registry`, as `--release` and `--image-source`; see [Release Install](#release-install)),
   `imageArchive`, `imageArchiveSha256`, `passwordFile`, `acknowledgePlaintextHttp`,
   `generatePassword`, `noDownload` and `replayProfile` (`InProcess` or `LocalRunner`).
-  A release install names `release` and leaves out `imageReference`. The run flags
-  `dryRun`, `resume` and `json` are not answers: give `--plan`, `--resume` and
-  `--json` on the command line.
+  The Silo members are `storageLayout`, `siloImageArchive`, `siloArchiveEndpoint`,
+  `siloArchiveBucket`, `siloArchiveCaFile` and `siloArchiveCredentialFile`.
+  For a release install, set `release` and omit `imageReference`. The installer
+  also refuses `imageArchive` or `imageArchiveSha256` whenever `release` is set.
+  Give the run flags `--plan`, `--resume` and `--json` on the command line.
 - No secret is ever an answer. A password is given in its own owner-only file
   (`passwordFile`) or generated (`generatePassword`).
 - `illuminationMode` optionally selects `LegacyScalarSolar`, `SolarDriven` or
@@ -354,12 +364,11 @@ schema version. The members are those `--config` reads, under the same names:
   `--illumination-mode ControlledNight`. Put the member in the answers file when
   using `--answers`; it is not a command-line override beside that file.
 - Only `--cpus`, `--memory`, `--release`, `--image-source`, `--catalog-bundle` and
-  `--no-download` may accompany `--answers`. Each replaces the file's member: the
-  limits, so a re-run with the same file changes the limits (see
-  [Re-running an install](#re-running-an-install)), and the release and catalog, so
-  [`install.sh`](#installsh) can hand the installer its verified release and catalog
-  beside an answers file. A file that names `imageReference` or `imageArchive` cannot
-  be given `--release`; leave the image to the release.
+  `--no-download` may accompany `--answers`. Each overrides the corresponding
+  member. For a fresh installation, `--cpus` and `--memory` are optional. The
+  release and catalog overrides let [`install.sh`](#installsh) supply its verified
+  assets alongside an answers file. Leave `imageReference`, `imageArchive` and
+  `imageArchiveSha256` out of an answers file used with `--release`.
 
 `--config FILE` is deprecated. It installs exactly as before and warns: on standard
 error, or with `--json` as an `option-deprecated` entry in the result's `warnings`.
@@ -446,117 +455,35 @@ existing generated configuration and request identities. All three named modes
 can be explicit; values are case-sensitive and misspellings are usage errors.
 Omission and explicit `LegacyScalarSolar` select the same lighting but have
 different configuration and request identities. Keep the setting omitted when
-resuming or re-running an installation begun without it, including interrupted
-installations with a legacy request hash. An explicit lighting choice cannot
-resume a legacy journal that never bound that choice. Changing the
-baseline lighting of a completed installation through a re-run is refused, just
-as other camera configuration changes are: the re-run exits `3`, names
-`--illumination-mode` with the installed and requested values (`omitted` for
-lighting left out), and changes nothing.
+resuming or re-running an installation begun without it. A completed Silo
+install re-run with a different lighting choice is refused with exit `3`.
 
 The installer baseline is separate from the active named-rig revision. The
 supported `camera.skyLighting` setting stages a rig revision for the next start;
 it does not rewrite the manifest-bound baseline. Installation verification
 continues to hash that baseline file. Upgrade and reinstall preserve it and its
-canonical identity. Editing `camera-module.json` by hand changes its canonical
-identity: verification refuses it, and a re-run refuses it with exit `3`, naming
-the file, and leaves it as it is (see [Re-running an install](#re-running-an-install)).
-A raw-byte file checksum is not the canonical JSON checksum: whitespace or
-property-order differences alone do not indicate drift, and a re-run writes the
-installer's exact text back. For existing installations, use the active-rig
-setting to change lighting without editing the baseline or manifest.
+canonical identity. Canonical JSON hashing ignores whitespace and property order.
+Use the active-rig setting to change lighting on an existing installation.
 
 ### Re-running an install
 
-Running a completed install again with the same answers prints every item
-unchanged and `Nothing to change: the instance is installed as the answers
-describe.` It validates the installed instance against its records and checks it is
-healthy, and then stops: it writes nothing, not even a file with the same content,
-and starts and restarts nothing.
+For a completed Silo installation, supply its recorded instance ID (`--instance-id`,
+or `instanceId` in the answers file) and the original install inputs. Combining
+`--instance-id` with `--answers` exits `2`. The re-run verifies the running
+CameraAgent and its Silo binding read-only. It checks the recorded image, the
+pinned Silo runtime, data-root headroom and the optional archive store. `--plan`
+lists the verification items as unchanged. Different install inputs cause a
+refusal with exit `3`. To inspect the installed instance, run
+`hvo-sky-install cameraagent silo-verify --instance-id UUID`.
 
-A re-run puts back whatever no longer matches the records: Compose files that differ
-from what the records describe are rewritten, a container that is not running healthy
-on the recorded image is started again, a result behind its manifest is repaired,
-and an install record behind the instance's records is settled. Each is listed as a
-change, in the plan as in the run.
-
-A re-run is held to the instance its records describe, not to the bytes of the first
-request: the camera name, owner email, bind address, port, product root, location,
-time zone, lighting (`--illumination-mode`), replay profile, image and catalog must
-match the installed instance. Any difference is refused with exit `3`, names each
-differing option, and changes nothing. Only the container limits change with a re-run
-(see [Container Resources](#container-resources)). After an upgrade, a re-run names the
-image the instance now runs; the image itself changes only with `cameraagent upgrade`.
+For an unfinished install, use `--resume` with the original inputs.
 
 #### When the installer's configuration defaults changed
 
-The installer generates `camera-module.json` from the installed answers and its own
-defaults, and the instance's records bind the canonical identity of that file. When a
-newer installer's defaults differ, a re-run compares the instance's configuration
-with what each generation of defaults the installer knows writes for the installed
-answers, and sorts every difference into one of three classes:
-
-| Class | Example | Outcome |
-| --- | --- | --- |
-| Request-driven | A different answer, such as another `--illumination-mode` or `--time-zone`. A supported `--cpus`/`--memory` change is not one. | Refused, exit `3`, each option named with the installed and requested values. Nothing changes. |
-| Default-driven | The installer's defaults moved since the instance was installed or last re-run. | Adopted, exit `0`, when the running image supports them (below). The plan and the run name each change. |
-| Unexplained | The recorded identity is not one any known generation writes for the installed answers; `camera-module.json` was edited by hand or cannot be read; the manifest and the result record identities no interrupted re-run leaves behind. | Refused, exit `3` (`--json` `errorCode` `refused`), naming the file or record and the remedy. Nothing changes. |
-
-An adoption is the first re-run of an instance after the newer installer is in place,
-with the installed answers or with new limits. Its plan and its run list
-`camera-module.json` as a change that names each adopted change, and recreate the
-container, which reads the file only when it starts:
-
-```text
-  change     file       /var/lib/hvo-sky/cameraagents/<uuid>/config/camera-module.json (camera configuration, adopts the installer's new defaults: pipeline: 11 → 13 steps (adds CloudAssessment, CloudPresentation))
-  change     file       /var/lib/hvo-sky/cameraagents/<uuid>/instance-manifest.json (instance manifest, configuration <sha256>)
-  change     file       /var/lib/hvo-sky/cameraagents/<uuid>/state/deployment/installation-result.json (installation result, its configuration identity)
-  change     container  hvo-skymonitor-<uuid> (recreated with 2 CPUs, 4 GiB of memory and 256 PIDs and the adopted configuration)
-```
-
-`--plan --json` carries the same items. The run verifies the instance on the adopted
-configuration before it records the new identity in the manifest, then the result. The
-rig profile, schedule, request identity, lighting and active named-rig revision do not
-change. A second identical re-run prints `Nothing to change`.
-
-**Running-image prerequisite.** A re-run keeps the image, so an instance adopts a change
-that needs the image's support only when its running image already declares it. The
-cloud steps (`installer-defaults-2`) need an image whose cloud assessment records a
-missing rain-state source instead of failing (Refs #1777); such images carry the label
-`io.hvo.skymonitor.configuration-defaults=installer-defaults-2` or later. On an image
-without it the re-run, and its plan, are refused with exit `3`, rewriting nothing and
-starting nothing: upgrade the instance with `cameraagent upgrade` to a release whose
-image carries the label, then re-run. A re-run never upgrades the image.
-
-The prerequisite gates the re-run of a completed install. A fresh install and the
-`--resume` of an unfinished one write the installer's current defaults. Use an
-image that carries the label when installing or resuming an install.
-
-**Failures and interruptions.** A failure before the manifest records the new identity,
-whether of the file, Compose, health, verification or an interruption, puts the
-previous configuration, limits and records back and exits `1`; re-run the same install
-to carry on. An interruption after that leaves the result or the install record behind
-the manifest, and the next re-run settles them without restarting anything. A
-`camera-module.json` an interrupted adoption left behind is carried forward, not
-refused.
-
-**Edited, missing and reformatted files.** A hand-edited `camera-module.json` is never
-overwritten: move it aside and re-run, which writes the configuration the records
-describe (or adopts the new defaults). A missing file is written back. A file that
-differs only in whitespace or property order keeps its canonical identity and is
-written back with the installer's exact text, listed as a change.
-
-**Older installers.** The manifest records the configuration identity, not which
-generation of defaults wrote it. An installer that does not know the generation an
-instance is on refuses its re-run with exit `3` and changes nothing; an installer from
-before this behaviour stops with exit `1` and `The completed installation differs from
-its retained immutable manifest`, also changing nothing. Re-run such an instance with
-the installer that last re-ran it, or a newer one. `cameraagent upgrade` and
-`cameraagent reinstall` keep the configuration on disk as it is; the next re-run adopts
-newer defaults.
-
-An unfinished install is different: `--resume` continues it only with exactly the
-inputs it began with.
+A fresh install generates `camera-module.json` from the current installer
+defaults and the supplied answers. For the procedure to adopt new defaults on
+the prior filesystem layout, see the
+[pre-baseline deployment runbook](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/7719263037a631fad37b4edcbf6aaffb3d7aa2a5/docs/runbooks/deployment-installer.md#when-the-installers-configuration-defaults-changed).
 
 ### Install record
 
@@ -613,10 +540,11 @@ production product root.
   adds: which way the image last changed. After an upgrade, `previousVersion` is the
   release before it; after a rollback, `rolledBackFrom` is the release the rollback
   left and `previousVersion` is `null`.
-- The instance's own records stay authoritative. Each operation that completes on
-  an instance (install, its re-run, upgrade, rollback, reinstall, uninstall) settles
-  that instance's entry from them before it records its completion, and `purge`
-  removes the entry. A write happens only when the entry changes.
+- The instance's own records stay authoritative. Install, upgrade, rollback,
+  reinstall and uninstall settle the instance's entry from those records before
+  recording completion. A write happens only when the entry changes. `purge`
+  removes the entry. A completed Silo install re-run performs read-only
+  verification.
 - The installer runs as the runtime user, so it changes the root-owned record
   through one narrow `sudo` helper (`internal-record-instance`). The helper accepts
   only the product root and one entry, re-reads the host policy itself, writes only
@@ -684,10 +612,13 @@ part of the password.
 `--json` selects the versioned structured result. Its `warnings` array lists each
 [advisory host finding](#host-prerequisites) as a `code` and a `message`, and is
 empty when there is none; the retained `state/deployment/installation-result.json`
-does not carry it, nor the [`plan`](#plan). `--plan` (or its older name `--dry-run`) validates the catalog, Docker daemon, loaded image, generated
-configuration, and rendered Compose model using private temporary storage without
-creating the product root, loading/pulling an image, or starting a container, and
-reports the [plan](#plan).
+does not carry it, nor the plan.
+
+For a fresh install, `--plan` (also `--dry-run`) checks the host prerequisites,
+catalog bundle and candidate image, then renders the configuration and Compose
+files in memory. A completed Silo re-run plan checks admission and the retained
+installation records, and lists the live checks an actual re-run would perform.
+[Plan](#plan)
 
 Missing required values are prompted only on an interactive terminal; without one,
 a missing value is a usage error (exit `2`). The install can instead be read from an
@@ -799,8 +730,7 @@ hvo-sky-install cameraagent install ... --cpus 3 --memory 6g
   to `1024g`.
 - In an [answers file](#answers-file) (or a deprecated `--config` file) they are the
   `cpus` number and the `memory` string, for example `"cpus": 3, "memory": "6g"`.
-  Leaving a member out, or setting it to `null`, leaves that limit to the default on
-  a first install, and keeps the recorded limit on a re-run.
+  Omitting a member or setting it to `null` selects the default at installation.
 - A limit below 2 CPUs or 4 GiB is **refused** as a usage error with exit code
   `2`. No acknowledgement admits one: the contract makes these limits a floor,
   and [#1044](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1044)
@@ -840,57 +770,14 @@ installer default:
   keeps its container limits. The recovery start applies the limits Docker can enforce.
   See [Upgrade, rollback and the host's limits](#upgrade-rollback-and-the-hosts-limits) for enforcement details.
 - **Reinstall** keeps the recorded limits.
-- **A re-run** of a completed install changes them (contract section 7). A limit
-  given on the re-run replaces the recorded one and counts as set by the operator; a
-  limit left out keeps what the instance records. The same limit written another way,
-  such as `6g` and `6144m`, changes nothing. Giving the default explicitly changes no
-  limit, only records it as the operator's, so the next upgrade keeps it.
+- **A re-run** of a completed Silo install must match the original install's
+  explicit limits. A different valid value, explicitly setting a previously
+  omitted limit (even to the default), or omitting a previously explicit limit
+  is refused with exit `3`. Equivalent values such as `6g` and `6144m` match.
 - A failed upgrade candidate restores the exact prior Compose file and manifest,
   limits included.
-- The [host check](#host-prerequisites) runs against the limits a re-run moves to,
-  before anything changes: a CPU limit above the CPUs Docker reports is refused
-  with exit `3`, and the 2 CPU and 4 GiB floor still refuses a lower limit as a
-  usage error.
 
-To change the limits of an installed instance, re-run its install with the new
-limits, from the answers file it was installed with or the same options:
-
-```bash
-hvo-sky-install cameraagent install --answers camera.json --cpus 3 --memory 6g --plan
-hvo-sky-install cameraagent install --answers camera.json --cpus 3 --memory 6g
-```
-
-The re-run first validates the instance at the limits it records and checks it is
-healthy. It then rewrites the Compose file with the new limits, Compose recreates
-the container, and the instance must come back healthy and verified. Only then are
-the instance manifest, the installation result and the
-[install record](#install-record) rewritten, in that order. The manifest is the
-change's commit point:
-
-- Until the manifest is written, anything that stops the change, an interruption
-  included, rewrites the Compose file with the recorded limits, recreates the
-  container with them and puts the recorded manifest back before the failure is
-  reported (exit `1`, or `130` when interrupted). The restore has its own four-minute
-  bound.
-- Once the manifest is written, the container and the instance's records agree on
-  the new limits. An interruption while the result or the install record is written
-  leaves them behind, and the next re-run settles them.
-- A power loss before the manifest is written, which leaves the container on the new
-  limits and the records on the old ones, is settled by the next re-run too: the
-  records decide, so a re-run that gives no limits puts the container back, and one
-  that gives the new limits finishes the change.
-
-The installation stays completed throughout.
-
-An instance installed before limits were recorded has no `resources` member. It
-runs the original 1 CPU, 1 GiB and 256 PID limits. No operator could set them,
-because the installer had no option for them, so none counts as set by the
-operator. Its next `cameraagent upgrade` moves it to 2 CPUs and 4 GiB and records
-`resources` with both flags `false`; until then a re-run of its install keeps the
-original limits exactly, unless the re-run gives a limit: the original 1 CPU and
-1 GiB are below the floor, so the limit not given moves to the default. A runtime `docker update` override, such as a memory
-override approved during recovery, is not an installer setting: it is not
-recorded, and the container an upgrade creates carries the recorded limits.
+Upgrade replaces any temporary `docker update` overrides with the limits resolved from the manifest.
 
 An upgrade refuses, before it touches anything, a Compose file whose CameraAgent
 limit lines differ from the limits its manifest records. Lifecycle commands do not
@@ -1021,7 +908,7 @@ operation is cancelled while it runs.
 
 The installer checks that a release's files agree with each other; it does not check who built them. Verify that with
 `sha256sum --check SHA256SUMS` and `gh attestation verify` before installing, as
-the [pre-release runbook](prereleases.md) shows.
+shown in [Installing a pre-release](prereleases.md#installing-a-pre-release).
 
 An archive install retains the verified archive under
 `<instance-root>/state/deployment/image-archive.tar`, so a resumed or repeated
@@ -1682,10 +1569,10 @@ qualification profiles use that to retain full catalog depth.
   settings unset until it is corrected, and the page reports the file as unreadable and refuses to save over it.
 
 Earlier installers also wrote the camera name to `config/secrets/CameraAgent__DisplayName`, a read-only setting
-outside the operator's control. The installer now deletes it. An instance upgraded without an install rerun
-still has it: its name is copied into the settings file the first time CameraAgent reads the site profile, after
-which the file's name is shown and the secret is unused. Delete
-`config/secrets/CameraAgent__DisplayName` by hand so that no read-only copy of the name remains.
+outside the operator's control. The installer deletes it when it rewrites the instance's configuration. A
+completed Silo re-run is read-only, so any existing copy remains. The first time CameraAgent reads the site
+profile, it can copy the legacy name into the settings file. Once the file has a site profile, its camera name
+takes precedence. Delete `config/secrets/CameraAgent__DisplayName` by hand to remove the read-only copy.
 
 ## Bootstrap And Recovery
 
@@ -1799,10 +1686,9 @@ hvo-sky-install cameraagent install --resume --instance-id <uuid> <same-inputs>
 ```
 
 Immutable input drift fails closed before production configuration or container
-mutation. A completed rerun returns the retained result when healthy; if the
-container is stopped, it revalidates the catalog, image, configuration, owner,
-deployment location, and Compose identities and converges the same instance back
-to healthy without regenerating identity or credentials.
+mutation. A completed Silo install re-run with the original inputs verifies the
+running instance read-only. If the CameraAgent container is stopped, the re-run
+is refused with exit `3`.
 
 ## State Contract Preflight
 
@@ -2603,30 +2489,21 @@ future lifecycle scope.
 
 ## Harness Inputs For A Published Image
 
-Both container harnesses can exercise a published image instead of building one,
-so a release can be proved against the bytes an operator receives:
+Exercise a current published CameraAgent image in a disposable Silo-layout
+install from the release directory. [Silo runtime installation](cameraagent-silo-runtime.md#install)
 
-```bash
-# Run a disposable clean install, preflight, checkpoint recovery, reinstall and rollback.
-case "$(uname -m)" in
-  x86_64) release_architecture=amd64 ;;
-  aarch64|arm64) release_architecture=arm64 ;;
-  *) printf 'Unsupported machine architecture: %s\n' "$(uname -m)" >&2; exit 2 ;;
-esac
-HVO_PRODUCTION_CATALOG_BUNDLE=<bundle> \
-HVO_INSTALLER_RELEASE_ARCHIVE=<release>/skymonitor-cameraagent-<version>-linux-${release_architecture}.oci.tar \
-  ./scripts/test:deployment-installer
+The legacy `scripts/test:deployment-installer` harness accepts
+`HVO_INSTALLER_RELEASE_ARCHIVE` in place of a locally built image. It explicitly
+selects filesystem storage and LocalRunner replay, which require an image
+compatible with that layout.
 
-# Two-agent standalone smoke against a published image. Diagnostic mode only:
-# this run records the local worktree revision, so it cannot produce citable
-# evidence for an image built elsewhere.
-HVO_CAMERAAGENT_SMOKE_IMAGE=<tag, repository digest, or image ID> \
-  ./scripts/test:cameraagent-dual-standalone-smoke
-```
+The `scripts/test:cameraagent-dual-standalone-smoke` runner accepts a prebuilt
+image for diagnostics via `HVO_CAMERAAGENT_SMOKE_IMAGE`. The checked-in Compose
+file lacks the Silo service and binding needed to start a current image.
+[Two isolated standalone CameraAgents](smoke-test.md#two-isolated-standalone-cameraagents)
 
-With the variables unset, both harnesses build their own image.
-
-The harness derives its native platform once from `uname -m`: `x86_64` selects
+The legacy installer harness derives its native platform from `uname -m`.
+`x86_64` selects
 `linux/amd64` and the `linux-x64` deployment CLI, while `aarch64` or `arm64`
 selects `linux/arm64` and the `linux-arm64` CLI. Any other architecture is
 refused. The Docker server must be local Linux of the same normalized
@@ -2640,11 +2517,11 @@ Every integration pre-release runs the published-release path on native ARM64
 before it is published: the workflow's arm64 job installs a throwaway instance
 from the draft's arm64 offline archive on a native ARM64 runner and upgrades it
 by digest from GHCR ([prereleases.md](prereleases.md#what-the-workflow-does)).
-To repeat it by hand on a qualified ARM64 host, download a pre-release's files
-as the [pre-release runbook](prereleases.md)
-shows and run `scripts/test:release-install --release <folder>`. Never use a
-production CameraAgent host for it. A final release or release candidate runs the same test from its draft on both
-linux-x64 (a GitHub-hosted runner) and linux-arm64 before the owner can approve publishing it
+To repeat it by hand on a qualified ARM64 host, download the files as shown in
+[Installing a pre-release](prereleases.md#installing-a-pre-release) and run `scripts/test:release-install --release <folder>`.
+Never use a production CameraAgent host for it. Betas, release candidates, and
+final releases run the same test from their drafts on both linux-x64 (a
+GitHub-hosted runner) and linux-arm64 before the owner can approve publication
 ([releases.md](releases.md#what-the-workflow-does)).
 
 ## Build Evidence

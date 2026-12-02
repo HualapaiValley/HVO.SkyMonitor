@@ -1,0 +1,1 @@
+- CameraAgent can inspect databases in paths containing percent signs, reports unreadable Identity databases at startup, and identifies invalid or oversized previews on archive cards when another stage has expired. (#2155)

@@ -19,7 +19,6 @@ internal sealed partial class RawCaptureIngress :
     IRawCaptureIngress,
     IRawEvidenceOperations,
     IRawIngressRecoveryControl,
-    IRawIngressPressureReporter,
     IRawIngressWakeupReporter,
     ICaptureLaneStore,
     IProcessingLaneQuarantineOperations,
@@ -1041,21 +1040,6 @@ internal sealed partial class RawCaptureIngress :
     {
         Interlocked.Increment(ref _reconciliationRequests);
         Volatile.Write(ref _initialized, false);
-    }
-
-    public void ReportPressure(bool underPressure)
-    {
-        var baseline = _state.GetBaseSnapshot();
-        if (baseline.Availability is RawIngressAvailability.Initializing or RawIngressAvailability.Unhealthy)
-        {
-            return;
-        }
-        var stagingPressure = SiloPressureRelease is not null;
-        var degraded = underPressure || stagingPressure || baseline.QuarantineCount > 0 ||
-                       baseline.Reason == "reconciliation-held";
-        _state.UpdateBaseStatus(
-            degraded ? RawIngressAvailability.Degraded : RawIngressAvailability.Accepting,
-            underPressure ? "disk-pressure" : stagingPressure ? "silo-staging-pressure" : degraded ? baseline.Reason : "accepting");
     }
 
     public void ReportWakeup(bool queued) => _telemetry.RecordWakeup(queued);

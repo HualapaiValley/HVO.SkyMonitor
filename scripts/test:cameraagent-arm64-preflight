@@ -85,6 +85,7 @@ expect fail "$work/home" "$work/missing"
 expect fail "$work/home" "$work/link"
 expect fail "$work/home" "$work/readonly"
 # A write failure despite -w must fail closed, and the aligned case must work again.
+# shellcheck disable=SC2317 # Invoked by the sourced runtime directory check.
 mktemp() { return 1; }
 expect fail "$work/home" ''
 unset -f mktemp
@@ -216,3 +217,5 @@ class RuntimeDirectories(unittest.TestCase):
 
 unittest.main(verbosity=2)
 PYTHON
+
+python3 -B "$script_dir/../tests/scripts/test_cameraagent_arm64_smoke.py"

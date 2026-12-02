@@ -29,6 +29,9 @@ public sealed partial class ProductsPage : SiteTimeComponent, IAsyncDisposable
 
     [Inject] internal ICameraAgentOperatorUiService OperatorService { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
+    [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
+    public string? DayReturn { get; set; }
+
     [Parameter, SupplyParameterFromQuery(Name = "role")] public string? Role { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "kind")] public string? Kind { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "availability")] public string? Availability { get; set; }

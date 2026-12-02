@@ -2851,6 +2851,14 @@ run_work_deploy_fallback_cli() {
     "scripts/qualify:cameraagent-silo|false|true"
     "scripts/test:cameraagent-silo-qualification|false|true"
     "tests/scripts/test_cameraagent_silo_qualification.py|false|true"
+    "docs/silo-qualification/wave4-silo-qualification-plan-1964.md|false|false"
+    "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json|false|false"
+    "docs/silo-qualification/examples/wave4-silo-qualification-evidence.example.json|false|false"
+    "scripts/lib/cameraagent_silo_canary.py|false|true"
+    "scripts/rehearse:cameraagent-silo-canary|false|false"
+    "scripts/verify:cameraagent-silo-decommission|false|false"
+    "scripts/test:cameraagent-silo-canary|false|false"
+    "tests/scripts/test_cameraagent_silo_canary.py|false|false"
   )
   local -a tgt_specs=() tgt_pairs=()
   local tpath tcat tinst
@@ -3309,9 +3317,31 @@ run_workflow_shape() {
 
   local deployment_job changes_job output required_job job key draft_failure_step step_name non_draft_step
   local evidence_step evidence_condition job_body architecture_job badges_job badge_continue_count badge_patch_count badge_file
+  local deployment_syntax lightweight_contracts wrapper
   deployment_job="$(extract_workflow_job deployment-contracts)"
+  grep -Fxq "    if: needs.changes.outputs.deployment == 'true'" <<< "$deployment_job" || {
+    printf 'Deployment Contracts must follow the deployment classifier output.\n' >&2
+    exit 1
+  }
   grep -Fq './scripts/test:silo-runtime-qualification' <<< "$deployment_job" || {
     printf 'Deployment Contracts must run the stock Silo qualifier containment test.\n' >&2
+    exit 1
+  }
+  deployment_syntax="$(awk '
+    /^          \.\/scripts\/ci:shell-syntax / { syntax = 1 }
+    syntax { print }
+    syntax && $0 !~ /\\$/ { exit }
+  ' <<< "$deployment_job")"
+  for wrapper in scripts/rehearse:cameraagent-silo-canary scripts/verify:cameraagent-silo-decommission; do
+    grep -Eq "[[:space:]]$wrapper([[:space:]]|$)" <<< "$deployment_syntax" || {
+      printf 'Deployment Contracts must syntax-check %s.\n' "$wrapper" >&2
+      exit 1
+    }
+  done
+  lightweight_contracts="$(sed -n '/^      - name: Run lightweight deployment contracts$/,/^      - name: /p' <<< "$deployment_job")"
+  grep -Fxq '          ./scripts/test:cameraagent-silo-canary 2>&1 | tee TestResults/deployment-contracts/cameraagent-silo-canary.log' \
+    <<< "$lightweight_contracts" || {
+    printf 'Lightweight deployment contracts must run and log the Silo canary tests.\n' >&2
     exit 1
   }
   grep -Fq 'types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]' "$workflow" || {

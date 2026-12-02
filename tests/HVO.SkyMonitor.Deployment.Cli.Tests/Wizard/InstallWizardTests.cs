@@ -38,7 +38,7 @@ public sealed class InstallWizardTests
     [DataRow("Location", new[] { "--latitude", "35", "--longitude", "-114", "--elevation", "1300" }, true)]
     [DataRow("Limits", new[] { "--cpus", "2", "--memory", "4g", "--replay-profile", "in-process" }, false)]
     [DataRow("Limits", new[] { "--cpus", "2", "--memory", "4g" }, false)]
-    [DataRow("Limits", new[] { "--cpus", "2", "--memory", "4g", "--storage-layout", "filesystem" }, true)]
+    [DataRow("Limits", new[] { "--cpus", "2", "--memory", "4g", "--storage-layout", "silo" }, false)]
     [DataRow("Owner", new[] { "--owner-email", "a@example.test", "--generate-password" }, false)]
     [DataRow("Owner", new[] { "--owner-email", "a@example.test", "--password-file", "/srv/hvo/password" }, false)]
     [DataRow("Owner", new[] { "--owner-email", "a@example.test" }, true)]
@@ -102,8 +102,8 @@ public sealed class InstallWizardTests
         using var driver = WizardDriver.Start(host,
         [
             "cameraagent", "install", "--friendly-name", "North", "--image-source", "registry", "--bind-address", "0.0.0.0",
-            "--latitude", "35", "--longitude", "-114", "--elevation", "1300", "--cpus", "3", "--memory", "6g",
-            "--password-file", "/srv/hvo/password", "--storage-layout", "filesystem"
+            "--latitude", "35", "--longitude", "-114", "--elevation", "1300", "--cpus", "3",
+            "--password-file", "/srv/hvo/password", "--storage-layout", "silo"
         ]);
 
         var software = (SoftwarePage)driver.Page;
@@ -129,8 +129,8 @@ public sealed class InstallWizardTests
 
         var limits = driver.NextTo<LimitsPage>();
         Assert.IsNull(limits.CpusField);
-        Assert.IsNull(limits.MemoryField);
-        Assert.IsNotNull(limits.ReplayChoice);
+        Assert.IsNotNull(limits.MemoryField);
+        Assert.IsNull(limits.ReplayChoice);
 
         var owner = driver.NextTo<OwnerPage>();
         Assert.IsNull(owner.PasswordChoice);
@@ -285,9 +285,9 @@ public sealed class InstallWizardTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(null)]
     [DataRow("silo")]
-    [DataRow("filesystem")]
-    public void SavedSiloInputsApplyOnlyToSilo(string layout)
+    public void SavedSiloInputsAreRestored(string? layout)
     {
         using var host = new WizardHost();
         Directory.CreateDirectory(Path.GetDirectoryName(host.AnswersPath)!);
@@ -297,16 +297,14 @@ public sealed class InstallWizardTests
              "siloArchiveEndpoint":"https://archive.example","siloArchiveBucket":"hvo-archive",
              "siloArchiveCaFile":"/srv/ca.pem","siloArchiveCredentialFile":"/srv/archive-credential"}
             """);
-        var session = new InstallWizardSession(
-            ["cameraagent", "install", "--storage-layout", layout], host.Services, host.Terminal, WizardHost.Version);
+        string[] args = layout is null ? ["cameraagent", "install"] : ["cameraagent", "install", "--storage-layout", layout];
+        var session = new InstallWizardSession(args, host.Services, host.Terminal, WizardHost.Version);
         Assert.IsNotNull(session.Saved, session.SavedProblem);
 
         var answers = session.ToAnswers();
         string?[] inputs = [answers.SiloImageArchive, answers.SiloArchiveEndpoint, answers.SiloArchiveBucket,
             answers.SiloArchiveCaFile, answers.SiloArchiveCredentialFile];
-        string?[] expected = layout == "silo"
-            ? ["/srv/silo.tar", "https://archive.example", "hvo-archive", "/srv/ca.pem", "/srv/archive-credential"]
-            : [null, null, null, null, null];
+        string[] expected = ["/srv/silo.tar", "https://archive.example", "hvo-archive", "/srv/ca.pem", "/srv/archive-credential"];
         CollectionAssert.AreEqual(expected, inputs);
     }
 

@@ -46,6 +46,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     private readonly IObservingDayCalendarProvider _observingDays;
     private readonly IDeploymentLocationStore? _deploymentLocation;
     private readonly SiloArtifactStorage? _silo;
+    private readonly IExposureMeasurementRunReader? _measurements;
 
     public SqliteCameraAgentGallery(
         IOptions<CameraAgentHostOptions> options,
@@ -53,9 +54,11 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         IObservingDayCalendarProvider? observingDays = null,
         IDeploymentLocationStore? deploymentLocation = null,
         Microsoft.Extensions.Logging.ILogger<SqliteCameraAgentGallery>? logger = null,
-        SiloArtifactStorage? silo = null)
+        SiloArtifactStorage? silo = null,
+        IExposureMeasurementRunReader? measurements = null)
     {
         _silo = silo;
+        _measurements = measurements;
         _logger = logger;
         ArgumentNullException.ThrowIfNull(options);
         _processingStore = processingStore ?? throw new ArgumentNullException(nameof(processingStore));
@@ -595,8 +598,14 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         var summary = await GetCalendarAsync(new CameraAgentGalleryCalendarQuery(observingDate, observingDate,
             CalendarVersion: calendar.CalendarVersion), cancellationToken).ConfigureAwait(false);
         var facts = summary.Days.Count == 1 ? summary.Days[0] : new CameraAgentGalleryCalendarDay(day, 0, 0, null, null);
-        var (instants, integration) = await ReadExposuresAsync(day, cancellationToken).ConfigureAwait(false);
-        return new CameraAgentObservingDayDetail(facts, instants, integration);
+        var (instants, integration, knownDurations) = await ReadExposuresAsync(day, cancellationToken).ConfigureAwait(false);
+        var (samples, truncated) = await ReadDayQualityAsync(day, cancellationToken).ConfigureAwait(false);
+        return new CameraAgentObservingDayDetail(facts, instants, integration)
+        {
+            KnownDurationCount = knownDurations,
+            QualitySamples = samples,
+            QualitySamplesTruncated = truncated
+        };
     }
 
     /// <summary>
@@ -606,14 +615,15 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     /// the sum rather than failing the night. One index walk; no manifest hydration beyond the
     /// one extracted field.
     /// </summary>
-    private async Task<(IReadOnlyList<DateTimeOffset> Instants, TimeSpan Integration)> ReadExposuresAsync(
+    private async Task<(IReadOnlyList<DateTimeOffset> Instants, TimeSpan Integration, int KnownDurations)> ReadExposuresAsync(
         ObservingDay day, CancellationToken cancellationToken)
     {
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT raw.exposure_started_unix_ms,
-                   json_extract(CAST(raw.manifest_json AS TEXT), '$.descriptor.controls.effectiveExposure')
+                   CASE WHEN json_valid(CAST(raw.manifest_json AS TEXT)) THEN
+                       json_extract(CAST(raw.manifest_json AS TEXT), '$.descriptor.controls.effectiveExposure') END
             FROM raw_captures raw INDEXED BY ix_raw_captures_gallery_time
             WHERE raw.exposure_started_unix_ms >= $day_start AND raw.exposure_started_unix_ms < $day_end
               AND raw.state = 'committed'
@@ -623,18 +633,76 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         command.Parameters.AddWithValue("$day_end", day.EndUnixMillisecondsExclusive);
         var instants = new List<DateTimeOffset>();
         var total = TimeSpan.Zero;
+        var knownDurations = 0;
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             instants.Add(DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(0)));
-            if (!await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) &&
-                TimeSpan.TryParse(reader.GetString(1), CultureInfo.InvariantCulture, out var exposure) &&
+            if (reader.GetValue(1) is string duration &&
+                TimeSpan.TryParse(duration, CultureInfo.InvariantCulture, out var exposure) &&
                 exposure > TimeSpan.Zero)
             {
                 total += exposure;
+                knownDurations++;
             }
         }
-        return (instants, total);
+        return (instants, total, knownDurations);
+    }
+
+    // A day can hold thousands of full-resolution measurements. Select only captures with a
+    // recorded measurement node, then use the same verified payload readers as capture detail.
+    // Each evidence type has its own budget so frequent cloud readings cannot hide source measurements.
+    private async Task<(List<ObservingDayQualitySample> Samples, bool Truncated)> ReadDayQualityAsync(
+        ObservingDay day, CancellationToken token)
+    {
+        const int limit = CameraAgentObservingDayDetail.QualitySampleLimit;
+        using var connection = await OpenReadOnlyAsync(token).ConfigureAwait(false);
+        var samples = new List<ObservingDayQualitySample>();
+        var truncated = false;
+        foreach (var recipe in new[] { BuiltInProcessingRecipes.CloudAssessment, BuiltInProcessingRecipes.ExposureMeasurement })
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT raw.capture_id, raw.exposure_started_unix_ms
+                FROM raw_captures raw INDEXED BY ix_raw_captures_gallery_time
+                WHERE raw.exposure_started_unix_ms >= $start AND raw.exposure_started_unix_ms < $end
+                  AND raw.state = 'committed' AND EXISTS (
+                      SELECT 1 FROM processing_nodes n WHERE n.capture_id = raw.capture_id
+                        AND n.recipe_name = $recipe AND n.status = 'Completed')
+                ORDER BY raw.exposure_started_unix_ms DESC, raw.capture_sequence DESC, raw.raw_capture_row_id DESC
+                LIMIT $limit;
+                """;
+            command.Parameters.AddWithValue("$start", day.StartUnixMillisecondsInclusive);
+            command.Parameters.AddWithValue("$end", day.EndUnixMillisecondsExclusive);
+            command.Parameters.AddWithValue("$recipe", recipe);
+            command.Parameters.AddWithValue("$limit", limit + 1);
+            var candidates = new List<(Guid CaptureId, DateTimeOffset Exposure)>();
+            using (var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(token).ConfigureAwait(false))
+                {
+                    if (candidates.Count == limit) { truncated = true; break; }
+                    candidates.Add((Guid.ParseExact(reader.GetString(0), "N"), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1))));
+                }
+            }
+            foreach (var (id, exposure) in candidates)
+            {
+                if (recipe == BuiltInProcessingRecipes.CloudAssessment)
+                {
+                    var cloud = await ReadCloudAssessmentAsync(id, token).ConfigureAwait(false);
+                    if (cloud.Availability == "Available") samples.Add(new(exposure, Cloud: cloud));
+                }
+                else if (_measurements is not null &&
+                    await _processingStore.ReadLiveExecutionIdAsync(id, token).ConfigureAwait(false) is { } executionId &&
+                    await _processingStore.ReadExecutionDetailAsync(executionId, token).ConfigureAwait(false) is { } execution &&
+                    (await _measurements.ReadAsync(execution, token).ConfigureAwait(false))?.Measurement is { } measurement &&
+                    measurement.Sources.Status != ExposureMeasurementStatus.Unavailable)
+                {
+                    samples.Add(new(exposure, Usable: measurement.Sources.Status == ExposureMeasurementStatus.Usable));
+                }
+            }
+        }
+        return (samples, truncated);
     }
 
     public async ValueTask<CameraAgentGalleryNeighbours?> GetNeighboursAsync(

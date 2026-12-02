@@ -50,6 +50,10 @@ internal static class SiloRetentionEndpoints
         {
             return await action(retention).ConfigureAwait(false);
         }
+        catch (ArgumentException exception) when (exception.ParamName == nameof(CameraAgentSiloRetentionPolicy.CaptureProfiles))
+        {
+            return Results.Problem(detail: exception.Message, statusCode: StatusCodes.Status400BadRequest);
+        }
         catch (ArgumentException)
         {
             return Results.BadRequest();

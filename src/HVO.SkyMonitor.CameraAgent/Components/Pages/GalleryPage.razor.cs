@@ -42,6 +42,9 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     [Inject] internal ICameraAgentArchiveCardUiService ArchiveCards { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
 
+    [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
+    public string? DayReturn { get; set; }
+
     [Parameter, SupplyParameterFromQuery(Name = "from")] public string? From { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "to")] public string? To { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "origin")] public string? Origin { get; set; }

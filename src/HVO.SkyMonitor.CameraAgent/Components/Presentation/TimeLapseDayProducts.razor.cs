@@ -14,6 +14,12 @@ public sealed partial class TimeLapseDayProducts : ComponentBase
     [Parameter, EditorRequired] public CameraAgentTimeLapseDay Day { get; set; } = default!;
     [Parameter] public bool Enabled { get; set; }
 
+    [Parameter] public string? DayReturn { get; set; }
+
+    private string DetailUrl(Guid id) => Pages.ArchiveCalendarPage.SelectedDayReturn(DayReturn) is { } day
+        ? Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString(TimeLapseLinks.Detail(id), "returnUrl", day)
+        : TimeLapseLinks.Detail(id);
+
     private async Task RetryAsync(CameraAgentTimeLapseJob job)
     {
         if (_retrying) return;
