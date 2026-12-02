@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+script_dir="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec python3 -I -B -W error -m unittest discover \
+    -s "$script_dir/../tests/scripts" -p test_replay_receipts.py "$@"

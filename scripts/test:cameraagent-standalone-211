@@ -457,7 +457,7 @@ verify_terminal_replay_evidence() {
     cmp --silent "$temporary/replay-final.json" "$RESULTS/$replay_final" \
         || { rm -rf -- "$temporary"; return 1; }
 
-    verify_replay_run_manifest "$RESULTS" \
+    REPLAY_EXPECTED_DIRTY_SHA256="$DIRTY_SHA256" verify_replay_run_manifest "$RESULTS" \
         "$in_process_evidence" "$local_runner_evidence" \
         "$in_process_gate" "$local_runner_gate" \
         "$pair" "$trial_pair" "$replay_final" "$final_acceptance" \
