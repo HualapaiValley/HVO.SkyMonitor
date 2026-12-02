@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
@@ -155,15 +156,36 @@ public sealed class CaptureScheduleRuntimeCoordinatorTests
         _ = await fixture.Admission.PauseAsync(
             "pause-schedule", version, "owner", "test", CancellationToken.None).ConfigureAwait(false);
 
-        var pendingGrant = fixture.Runtime.WaitForGrantAsync(CancellationToken.None);
-        await Task.Delay(50).ConfigureAwait(false);
-        Assert.IsFalse(pendingGrant.IsCompleted);
-        _ = await fixture.Admission.ResumeAsync(
-            "resume-schedule", fixture.Admission.Snapshot.Version, "owner", "test", CancellationToken.None)
-            .ConfigureAwait(false);
+        using var stopWaiting = new CancellationTokenSource();
+        var pendingGrant = fixture.Runtime.WaitForGrantAsync(stopWaiting.Token);
+        try
+        {
+            // Wait for the runtime to publish its pause decision after the SQLite write.
+            var pauseWait = Stopwatch.StartNew();
+            while (!pendingGrant.IsCompleted &&
+                   fixture.Runtime.Snapshot?.CurrentDecision?.Reason != CaptureScheduleAdmissionReason.ManualPause &&
+                   pauseWait.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(20).ConfigureAwait(false);
+            }
 
-        var resumedGrant = await pendingGrant.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-        Assert.IsTrue(resumedGrant.AdmissionWasInterrupted);
+            Assert.IsFalse(pendingGrant.IsCompleted, "The grant wait finished while capture was paused.");
+            Assert.AreEqual<CaptureScheduleAdmissionReason?>(
+                CaptureScheduleAdmissionReason.ManualPause,
+                fixture.Runtime.Snapshot?.CurrentDecision?.Reason,
+                "The schedule runtime did not record the manual pause within five seconds.");
+
+            _ = await fixture.Admission.ResumeAsync(
+                "resume-schedule", fixture.Admission.Snapshot.Version, "owner", "test", CancellationToken.None)
+                .ConfigureAwait(false);
+            var resumedGrant = await pendingGrant.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.IsTrue(resumedGrant.AdmissionWasInterrupted);
+        }
+        finally
+        {
+            await stopWaiting.CancelAsync().ConfigureAwait(false);
+            await ((Task)pendingGrant).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
     }
 
     [TestMethod]

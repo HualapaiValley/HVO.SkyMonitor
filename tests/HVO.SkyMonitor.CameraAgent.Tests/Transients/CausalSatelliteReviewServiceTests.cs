@@ -160,13 +160,30 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
         }
 
         [TestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task RetrospectivePacketRestoresExactInputsWhenTheOriginalSnapshotWasUnavailable(bool withheldPlan)
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        [DataRow(true, true)]
+        public async Task RetrospectivePacketRestoresExactInputsWhenTheOriginalSnapshotWasUnavailable(bool withheldPlan, bool sensorTiming)
         {
             using var scenario = new CausalReviewScenario();
             var f = new CaptureSatelliteFixture();
             var original = f.Input.Plan;
+            var descriptor = f.Descriptor;
+            if (sensorTiming)
+            {
+                var observed = descriptor.Timing;
+                descriptor = descriptor with
+                {
+                    Timing = observed with
+                    {
+                        Provenance = new("shutter-sensor-v1",
+                            new(CaptureSensorTimingBasis.Actual, observed.ExposureStartedUtc, observed.ExposureEndedUtc),
+                            new(CaptureSensorTimingBasis.Unknown), new("camera-clock", CaptureClockSynchronization.Synchronized, .001))
+                    }
+                };
+            }
+            var boundTiming = CaptureOrbitalPredictionInput.BindTiming(descriptor, null);
             var cutoff = original.Availability.OriginalCutoffUtc;
             var late = cutoff.AddHours(2);
             var snapshot = OrbitalSnapshot.Create(f.Snapshot.Records, [f.Snapshot.Manifest.Sources.Single() with { RetrievedUtc = late }],
@@ -176,24 +193,25 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
                 CatalogNumbers = original.Objects.Select(o => o.CatalogNumber).ToArray(),
                 Bounds = original.Bounds
             };
-            var missing = new CaptureOrbitalPredictionInput(f.Descriptor, original.Observer, original.Geometry, original.Timing, original.Model,
+            var missing = new CaptureOrbitalPredictionInput(descriptor, original.Observer, original.Geometry, sensorTiming ? boundTiming : original.Timing, original.Model,
                 original.Bounds, original.Availability, OrbitalSnapshotReadResult.Unavailable(OrbitalSnapshotUnavailableReason.NotConfigured),
                 new(original.SelectionPolicy.Sources), original.Objects);
             var carrier = f.Evidence with
             {
+                Descriptor = descriptor,
                 Plan = withheldPlan ? (ReadOnlyMemory<byte>?)null : missing.SerializePlan(),
                 SnapshotManifest = null,
                 SnapshotRecords = null,
                 UnavailableReason = withheldPlan ? nameof(CaptureSatelliteReason.SnapshotNotOriginallyAvailable) : null,
                 RequestOptions = JsonSerializer.SerializeToElement(options)
             };
-            var assessment = scenario.Assessment with { Capture = CausalSatelliteCaptureV1.FromDescriptor(f.Descriptor) };
+            var assessment = scenario.Assessment with { Capture = CausalSatelliteCaptureV1.FromDescriptor(descriptor) };
             var selected = RetrospectiveSatellitePacketProducer.BuildInput(carrier, withheldPlan ? null : missing.Plan, snapshot,
                 assessment, new string('B', 64), cutoff, late);
             var restored = CaptureSatelliteProducts.Restore(selected, OrbitalSnapshotReadResult.Available(snapshot));
-            Assert.AreEqual(original.DescriptorSha256, restored.Plan.DescriptorSha256);
+            Assert.AreEqual(missing.Plan.DescriptorSha256, restored.Plan.DescriptorSha256);
             Assert.AreEqual(original.Model, restored.Plan.Model);
-            Assert.AreEqual(original.Timing.Exposure, restored.Plan.Timing.Exposure);
+            Assert.AreEqual(withheldPlan ? boundTiming : missing.Plan.Timing, restored.Plan.Timing);
             Assert.AreEqual(original.SelectionPolicy.IdentitySha256, restored.Plan.SelectionPolicy.IdentitySha256);
             Assert.AreEqual(new CaptureOrbitalAvailabilityV1(CaptureOrbitalAssessmentMode.RetrospectiveReassessment,
                 cutoff, late, original.Availability.TimeDataAvailableUtc), restored.Plan.Availability);
@@ -204,7 +222,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
             var originalBytes = CaptureSatelliteProducts.SerializeInput(carrier);
             var selectedBytes = CaptureSatelliteProducts.SerializeInput(selected);
             var exact = OrbitalSnapshotReadResult.Available(snapshot);
-            var result = await CaptureSatelliteProducts.PredictAsync(selected, f.Raw, "retrospective", default, exactSnapshot: exact).ConfigureAwait(false);
+            var raw = f.Raw with { DescriptorIdentitySha256 = missing.Plan.DescriptorSha256 };
+            var result = await CaptureSatelliteProducts.PredictAsync(selected, raw, "retrospective", default, exactSnapshot: exact).ConfigureAwait(false);
             Assert.IsNotNull(result);
             var laterPacket = CausalSatellitePredictionEvidence.Read(selectedBytes, result.Payload, exact);
             var originalPacket = CausalSatellitePredictionEvidence.Read(originalBytes, null, null);

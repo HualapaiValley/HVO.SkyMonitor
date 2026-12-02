@@ -111,8 +111,9 @@ internal sealed class RetrospectiveSatellitePacketProducer(SqliteCaptureProcessi
                 carrier.RequestOptions?.Deserialize<CaptureSatelliteTracksOptions>() is not { } options)
                 throw CausalReviewException.Unavailable("The original packet has no recoverable capture prediction plan.");
             CheckPopulation(options.CatalogNumbers.Select(n => new OrbitalObjectIdentity("norad", n)));
+            var timing = CaptureOrbitalPredictionInput.BindTiming(carrier.Descriptor, carrier.VirtualShutter);
             plan = CaptureSatelliteTracksProcessingStep.CreatePlan(carrier.Descriptor, carrier.Rig, carrier.Observer!.Value,
-                exposure, carrier.VirtualShutter, time, options, availability, exact,
+                timing, carrier.VirtualShutter, time, options, availability, exact,
                 CaptureSatelliteTracksOptions.CreateSelectionPolicy(options.AllowStaleDiagnostics));
         }
         if (plan.Plan.Timing.Exposure != exposure || plan.Plan.Selections.Any(s => s.SelectedRecord is not { } record ||

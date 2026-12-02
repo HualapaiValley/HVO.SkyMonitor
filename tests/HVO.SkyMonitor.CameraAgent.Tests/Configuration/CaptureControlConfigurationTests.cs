@@ -103,6 +103,31 @@ public sealed class CaptureControlConfigurationTests
     }
 
     [TestMethod]
+    [DataRow("null")]
+    [DataRow("[]")]
+    [DataRow("\"filesystem\"")]
+    [DataRow("10")]
+    [DataRow("false")]
+    public async Task LoadAsync_NonObjectStorageOptionsAreRejected(string optionsJson)
+    {
+        var failure = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => LoadAsync(root =>
+            root["pipeline"]!["steps"] = JsonNode.Parse($$"""[{"type":"Storage","options":{{optionsJson}}}]""")))
+            .ConfigureAwait(false);
+
+        Assert.AreEqual("Storage.Options must be a JSON object.", failure.Message);
+    }
+
+    [TestMethod]
+    [DataRow("""[{"type":"Storage"}]""")]
+    [DataRow("""[{"type":"Storage","options":{"updateLatestFrame":true,"publishArchive":false}}]""")]
+    public async Task LoadAsync_StorageOptionsCanBeOmittedOrAnObject(string stepsJson)
+    {
+        var configuration = await LoadAsync(root => root["pipeline"]!["steps"] = JsonNode.Parse(stepsJson)).ConfigureAwait(false);
+
+        Assert.AreEqual("Storage", Assert.ContainsSingle(configuration.Pipeline.Steps).Type);
+    }
+
+    [TestMethod]
     public async Task LoadAsync_ContinuousHostMeteredPolicy_LoadsCompletePolicy()
     {
         var config = await LoadAsync(root => Set(root, "rig.pipeline.cadenceMode", "\"Continuous\""))

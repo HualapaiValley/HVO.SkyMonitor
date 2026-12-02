@@ -19,6 +19,8 @@ public static class MeasuredStellarAssociationReasonCodes
     public const string OffsetMeasuredSource = AstrometricDiagnosticReasons.OffsetMeasuredSource;
     public const string NoMeasuredSource = AstrometricDiagnosticReasons.NoMeasuredSource;
     public const string MeasurementIncomplete = "measurement-incomplete";
+    public const string CloudMasked = "cloud-masked";
+    public const string HorizonObstructed = "horizon-obstructed";
 
     public const string NoCatalogPrediction = AstrometricDiagnosticReasons.NoCatalogPrediction;
     public const string NearAssociatedPrediction = AstrometricDiagnosticReasons.NearAssociatedPrediction;
@@ -46,8 +48,10 @@ public static class MeasuredStellarAssociationReasonCodes
         LabelLowSignalToNoise, LabelSignalToNoiseUnavailable, LabelSaturated, LabelTrailed
     };
 
-    internal static bool IsPredictionReason(string? value) =>
+    internal static bool IsPredictionReason(string? value, MeasuredAssociationMaskEvidenceV1? masks) =>
         value is not null && (PredictionReasons.Contains(value) ||
+            value == CloudMasked && masks?.CloudAssessmentArtifactId is not null ||
+            value == HorizonObstructed && masks?.HorizonEligibilityIdentitySha256 is not null ||
             value.StartsWith(MeasurementExcludedPrefix, StringComparison.Ordinal) &&
             StellarExclusionReasons.All.Contains(value[MeasurementExcludedPrefix.Length..], StringComparer.Ordinal));
 }
@@ -153,7 +157,19 @@ public sealed record MeasuredStellarAssociationMethodV1(
     [property: JsonRequired] string AlgorithmVersion,
     [property: JsonRequired] MeasuredStellarAssociationSettingsV1 Settings,
     [property: JsonRequired] string LabelPolicyVersion,
-    [property: JsonRequired] StellarLabelPolicySettingsV1 LabelPolicy);
+    [property: JsonRequired] StellarLabelPolicySettingsV1 LabelPolicy,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    MeasuredAssociationMaskEvidenceV1? Masks = null);
+
+/// <summary>References to qualified mask evidence in the capture's delivered pixel space.</summary>
+public sealed record MeasuredAssociationMaskEvidenceV1(
+    [property: JsonRequired] string AlgorithmVersion,
+    Guid? CloudAssessmentArtifactId,
+    string? CloudAssessmentIdentitySha256,
+    string? HorizonEligibilityIdentitySha256)
+{
+    public const string CurrentAlgorithmVersion = "measured-association-mask-reasons-v1";
+}
 
 /// <summary>One catalog prediction matched one-to-one to one measured source. Pixels are output-image pixel edges.</summary>
 public sealed record MeasuredStellarAssociationV1(
@@ -445,6 +461,15 @@ public static class MeasuredStellarAssociationJson
         if (method is null || !Text(method.AlgorithmVersion) || !Text(method.LabelPolicyVersion) ||
             method.Settings is null || method.LabelPolicy is null)
             return Invalid(InvalidContract, nameof(value.Method));
+        if (method.Masks is { } masks &&
+            (isV1 || measurement.Status != StellarMeasurementStatus.Completed ||
+             masks.AlgorithmVersion != MeasuredAssociationMaskEvidenceV1.CurrentAlgorithmVersion ||
+             (masks.CloudAssessmentArtifactId is null) != (masks.CloudAssessmentIdentitySha256 is null) ||
+             masks.CloudAssessmentArtifactId is { } cloudId &&
+                (cloudId == Guid.Empty || cloudId == source.ArtifactId || !Sha256(masks.CloudAssessmentIdentitySha256)) ||
+             masks.HorizonEligibilityIdentitySha256 is { } horizonId && !Sha256(horizonId) ||
+             masks.CloudAssessmentArtifactId is null && masks.HorizonEligibilityIdentitySha256 is null))
+            return Invalid(InvalidContract, nameof(method.Masks));
         try
         {
             method.Settings.Validate();
@@ -513,7 +538,7 @@ public static class MeasuredStellarAssociationJson
             var item = value.UnmatchedPredictions[index];
             if (item is null || !CatalogId(item.CatalogId) || !catalogIds.Add(item.CatalogId) || !Finite(item.Magnitude) ||
                 !Finite(item.ExpectedX) || !Finite(item.ExpectedY) ||
-                !MeasuredStellarAssociationReasonCodes.IsPredictionReason(item.ReasonCode) ||
+                !MeasuredStellarAssociationReasonCodes.IsPredictionReason(item.ReasonCode, method.Masks) ||
                 index > 0 && string.CompareOrdinal(value.UnmatchedPredictions[index - 1].CatalogId, item.CatalogId) >= 0)
                 return Invalid(InvalidContract, $"unmatchedPredictions[{index}]");
         }
@@ -562,7 +587,7 @@ public static class MeasuredStellarAssociationJson
                     !string.Equals(item.ObjectId, PointSourcePlanetId(item.Body), StringComparison.Ordinal) ||
                     !planetIds.Add(item.ObjectId) || !Finite(item.Magnitude) ||
                     !Finite(item.ExpectedX) || !Finite(item.ExpectedY) ||
-                    !MeasuredStellarAssociationReasonCodes.IsPredictionReason(item.ReasonCode) ||
+                    !MeasuredStellarAssociationReasonCodes.IsPredictionReason(item.ReasonCode, method.Masks) ||
                     index > 0 && string.CompareOrdinal(planets.UnmatchedPredictions[index - 1].ObjectId, item.ObjectId) >= 0)
                     return Invalid(InvalidContract, $"pointSourcePlanets.unmatchedPredictions[{index}]");
             }

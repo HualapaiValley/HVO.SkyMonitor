@@ -390,8 +390,12 @@ def verify_queue():
         require(git.merge_base(checkout, tip) == checkout, "protected base moved off trusted history")
         return tip
 
-    current, count = group, 0
-    while current != (tip := trusted_tip()):
+    current = group
+    # An authenticated tip can advance past the current entry during the
+    # walk. Record only first parents reached through fully verified merges.
+    distance_from_group = {group: 0}
+    while (tip := trusted_tip()) not in distance_from_group:
+        count = distance_from_group[current]
         require(count < 100, "merge group exceeds 100 entries or does not reach the protected base")
         parents = git.parents(current)
         require(len(parents) == 2 and parents[0] != parents[1],
@@ -400,18 +404,20 @@ def verify_queue():
         if count:
             pr = api.earlier_pr(current, head)
         pull = api.pull(pr) if pr is not None else None
-        if count and current == (tip := trusted_tip()):
-            break  # An earlier entry can land while its PR is being resolved, even if a fork stays open.
+        if count and (tip := trusted_tip()) in distance_from_group:
+            break  # Earlier entries can land while their PR identity is being resolved.
         require(pull is not None, f"cannot resolve an open PR for queued head {head} at {current}")
         require(pull["state"] == "open", f"pull request #{pr} is closed")
         require(pull["head"]["sha"] == head, f"pull request #{pr} head is not its queued second parent")
         git.require_merge_tree(current, parent, head)
         reviewed, _ = verify_approval(git, api, pr, head, tip)
         print(f"#{pr} queued head {head} verified against approval on {reviewed}")
-        current, count = parent, count + 1
+        distance_from_group[parent] = count + 1
+        current = parent
 
+    count = distance_from_group[tip]
     require(count > 0, "merge group contains no queued PRs")
-    print(f"Verified {count} entries to protected base {current} for merge group {group}")
+    print(f"Verified {count} entries to protected base {tip} for merge group {group}")
 
 
 def publish_approval(args):

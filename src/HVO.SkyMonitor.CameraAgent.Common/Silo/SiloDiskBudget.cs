@@ -63,10 +63,14 @@ internal sealed class SiloDiskBudget(
                 captureReserve, catalogReserve, cleanupReserve, recoveryMargin, _reserved, _nextCapture,
                 Math.Min(sample.TotalBytes / 20, ReclaimCaptureHourBytes));
             var admissionHeld = _release is not null;
-            // Prefer Silo at its admission floor. If Silo has recovered and admission is still held, State is blocking it.
+            // If Silo has recovered and admission is still held, State is blocking it.
             var stateHoldsAdmission = admissionHeld && siloMargin > 0 &&
                 (stateMargin <= 0 || siloMargin >= recoveryMargin);
-            return (capacity, stateHoldsAdmission ? sample.StateCapacity : null, admissionHeld);
+            // When both mounts hold admission, report critical State pressure ahead of a Silo warning.
+            var stateHasMoreSeverePressure = siloMargin <= 0 && stateMargin <= 0 &&
+                sample.StateCapacity is { IsCriticallyLow: true } &&
+                !new StorageCapacity(sample.TotalBytes, sample.AvailableBytes).IsCriticallyLow;
+            return (capacity, stateHoldsAdmission || stateHasMoreSeverePressure ? sample.StateCapacity : null, admissionHeld);
         }
     }
 

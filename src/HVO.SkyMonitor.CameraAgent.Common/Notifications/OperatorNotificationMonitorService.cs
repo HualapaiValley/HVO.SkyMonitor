@@ -428,7 +428,7 @@ public sealed class OperatorNotificationMonitorService(
         {
             var alias = ResolveSanitizedStorageAlias(snapshot.StorageRoot, locations);
             var isProbeFailure = !string.IsNullOrWhiteSpace(snapshot.ProbeFailure);
-            var severity = isProbeFailure || snapshot.Capacity.AvailablePercent < 5.0
+            var severity = isProbeFailure || snapshot.Capacity.IsCriticallyLow
                 ? OperatorNotificationSeverity.Critical
                 : OperatorNotificationSeverity.Warning;
 

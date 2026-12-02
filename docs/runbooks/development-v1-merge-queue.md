@@ -45,8 +45,10 @@ For a later PR B's group, the gate looks up earlier PR A by its exact head
 among open PRs targeting this repository's `development/v1`. If a fork shares
 that head, the gate reads the destination queue's entries and matches A's
 synthetic merge SHA to its PR number. The usual C4 approval checks apply to A.
-If A lands during the lookup, the gate stops at its merge commit after
-re-reading the protected tip and verifying its ancestry.
+The gate re-reads the protected tip during the walk and after each earlier
+PR lookup. If several entries land together, the gate stops at the exact
+protected commit on the first-parent path it has already verified. A tip
+on a different merge line requires the group to be rebuilt.
 
 GitHub can omit the association for a `main`-to-`development/v1` back-merge.
 If an earlier entry has no matching association or its queue identity is

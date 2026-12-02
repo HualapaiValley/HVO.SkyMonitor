@@ -211,8 +211,8 @@ public sealed partial class SiloRuntimeTests
     }
 
     [TestMethod]
-    [DataRow("filesystem-image", "need --storage-layout silo")]
-    [DataRow("filesystem-archive", "need --storage-layout silo")]
+    [DataRow("filesystem-image", "--storage-layout must be silo.")]
+    [DataRow("filesystem-archive", "--storage-layout must be silo.")]
     [DataRow("partial-archive", "go together")]
     [DataRow("plain-http", "plain HTTP is not supported")]
     [DataRow("path-endpoint", "with a host and optional port only")]
