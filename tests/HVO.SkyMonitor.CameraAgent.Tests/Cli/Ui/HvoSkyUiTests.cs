@@ -1,5 +1,6 @@
 using System.Net;
 using System.Runtime.Versioning;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using HVO.SkyMonitor.CameraAgent.Cli.Client;
 using HVO.SkyMonitor.CameraAgent.Cli.Ui;
@@ -566,6 +567,26 @@ public sealed class HvoSkyUiTests
         Assert.AreEqual("Attention: the configuration is unavailable.", page.Note);
         Assert.AreEqual(HvoTone.Warning, SkyUiStatusPage.Capture(summary, driver.Ui.Now).Single(static field => field.Label == "Config").Tone);
         Assert.AreEqual(HvoTone.Warning, SkyUiStatusPage.Workers(summary).Single(static field => field.Label == "Transients").Tone);
+    }
+
+    [TestMethod]
+    [DataRow(null, "")]
+    [DataRow(0, "")]
+    [DataRow(-1, "")]
+    [DataRow(7, ", kept 7 d")]
+    public void Status_StorageShowsOnlyPositiveRetentionDays(int? days, string suffix)
+    {
+        var summary = JsonSerializer.SerializeToElement(new
+        {
+            storage = new
+            {
+                value = new[] { new { alias = "silo", availableBytes = 25, totalBytes = 100, effectiveRetentionDays = days, isUnderPressure = true } }
+            }
+        });
+
+        var field = Assert.ContainsSingle(SkyUiStatusPage.Storage(summary));
+
+        Assert.AreEqual(new SkyUiField("silo", $"25 B free of 100 B (25% free){suffix}, UNDER PRESSURE", HvoTone.Danger), field);
     }
 
     [TestMethod]

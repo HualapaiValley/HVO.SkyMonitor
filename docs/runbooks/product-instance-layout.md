@@ -15,10 +15,11 @@ beneath that root:
 Persistent deployment rejects any product root other than the production one.
 Follow the [host policy procedure](deployment-installer.md#production-product-root-on-another-filesystem)
 to set the production root with `hvo-sky-install host set-product-root`. The
-policy file and the directories leading to it and to the product root must be
-owned by `root:root` and unwritable by group or others. The root must already
-exist, use only portable path characters, contain no symbolic links, and live
-on one mount. When the policy records a `mountPoint`, the installer checks
+policy file, the product root itself, and each parent directory along both paths
+must be owned by `root:root` and unwritable by group or others. The product root
+must already exist, use only portable path characters, and live on one mount.
+The installer rejects symbolic links along both paths.
+When the policy records a `mountPoint`, the installer checks
 that the root resolves through that mount. After storage changes, verify the
 backing filesystem with `findmnt -no SOURCE,UUID <mountPoint>`.
 A root that already holds instances cannot be moved. Each instance keeps its

@@ -173,6 +173,8 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
 
     public CaptureAdmissionSnapshot Snapshot => Volatile.Read(ref _snapshot);
 
+    internal Task CaptureRunningSignal => Volatile.Read(ref _runningSignal).Task;
+
     public async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
         if (Snapshot.IsInitialized)
@@ -636,7 +638,7 @@ public sealed class CaptureAdmissionCoordinator : IDisposable
                 await pressureRelease.WaitAsync(cancellationToken).ConfigureAwait(false);
                 continue;
             }
-            var signal = Volatile.Read(ref _runningSignal).Task;
+            var signal = CaptureRunningSignal;
             if (TryEnter())
             {
                 return new CaptureAdmissionLease(this);

@@ -526,7 +526,7 @@ else
                         {
                             <label><input type="checkbox" disabled /><span class="layer-swatch residuals"></span><span><strong>Astrometric residuals</strong><small>@MeasuredDiagnosticsReason</small></span></label>
                         }
-                        @if (!HasLayer(HVO.SkyMonitor.Processing.OrbitalTrackPresentation.LayerKind))
+                        @if (!HasLayer(OrbitalTrackPresentation.LayerKind, OrbitalTrackPresentation.CenteredLayerKind))
                         {
                             <label><input type="checkbox" disabled /><span class="layer-swatch satellites"></span><span><strong>Predicted satellite tracks</strong><small>No compatible prediction retained for this capture</small></span></label>
                         }
@@ -687,7 +687,19 @@ else
                         <div><dt>Display basis</dt><dd>@DisplayBasisLabel</dd></div>
                         <div><dt>Evidence</dt><dd>@EvidenceLabel(capture.EvidenceOrigin)</dd></div>
                         <div><dt>Observing night</dt><dd>@ObservingNightLabel</dd></div>
-                        <div><dt>Cloud</dt><dd>@(_facts is { } cloudFacts ? FormatCloud(cloudFacts.Cloud) : "Unavailable")</dd></div>
+                        <div><dt>Cloud</dt><dd>
+                            @if (_facts is { Cloud.Availability: "Available", Cloud.Status: not null } facts && facts.CaptureId == capture.CaptureId)
+                            {
+                                @FormatCloud(facts.Cloud)
+                                <small>Image assessment for capture #@facts.CaptureSequence at <time datetime="@facts.ExposureStartedUtc.ToString("O")">@SatelliteUtc(facts.ExposureStartedUtc)</time>.
+                                    Quality @(facts.Cloud.Quality ?? "Unknown"). Coverage confidence @(facts.Cloud.ConfidenceMillionths is { } confidence ? FormattableString.Invariant($"{confidence / 10000d:0.#}%") : "Unknown").</small>
+                            }
+                            else
+                            {
+                                <span>Unknown</span>
+                                @if (_facts is { Cloud.Availability: "Malformed" } invalid && invalid.CaptureId == capture.CaptureId) { <small>Invalid retained assessment.</small> }
+                            }
+                        </dd></div>
                     </dl>
                     @if (!IsArchived) { <p class="summary-copy">@SummaryMessage</p> }
                     @if (_facts?.CombinedLineageUnavailable == true) { <p class="facts-unavailable" role="status">Combined stage lineage is not available in this bounded view.</p> }
@@ -752,6 +764,11 @@ else
     private RenderFragment LayerToggle(CameraAgentPresentationLayer layer) => __builder =>
     {
         <label><input type="checkbox" disabled="@(!ShowLayeredHero || !_layerInteractive || layer.Satellite is { Renderable: false })" checked="@_selectedLayers.Contains(layer.IdentitySha256)" @onchange="args => SelectLayer(layer.IdentitySha256, args.Value is true)" data-layer-target="@layer.DomGroupId" data-layer-identity="@layer.IdentitySha256" /><span class="layer-swatch @layer.Kind"></span><span><strong>@LayerLabel(layer.Kind)</strong><small>@LayerDescription(layer.Kind) @SatelliteDescription(layer.Satellite)</small></span></label>
+        @if (IsSatelliteLayer(layer.Kind))
+        {
+            var profile = _facts is { } facts && facts.CaptureId == _layers?.CaptureId ? facts.CaptureProfile : null;
+            @SatelliteFacts(layer.Satellite, profile?.RigProfileSha256, profile?.OpticalCalibrationVersion)
+        }
     };
 
     private static RenderFragment SatelliteSourceCredit => __builder =>
@@ -775,5 +792,28 @@ else
             <span class="layer-swatch @row.Layer.Key.Kind"></span>
             <span><strong>@row.Label <em class="layer-readiness-tag layer-readiness-tag--@row.ReadinessCode.ToLowerInvariant()">@row.ReadinessLabel</em></strong><small>@row.Description</small></span>
         </label>
+        @if (IsSatelliteLayer(row.Layer.Key.Kind))
+        {
+            var geometry = _centeredDisplay?.View.Base.Definition.Contributors
+                .FirstOrDefault(member => member.Exposure.Capture.CaptureId == row.Layer.Key.SourceCaptureId)?.Exposure.Input.Geometry;
+            @SatelliteFacts(row.Layer.Satellite ?? row.DrawableLayer?.Satellite, geometry?.RigIdentitySha256, geometry?.OpticalCalibrationVersion)
+        }
+    };
+
+    private static RenderFragment SatelliteFacts(CaptureSatelliteStatusV1? status, string? rigSha256, string? calibration) => __builder =>
+    {
+        <details class="satellite-capture-facts">
+            <summary>Prediction evidence</summary>
+            <dl>
+                <dt>Prediction interval</dt><dd>@(status is null ? "Unknown" : $"{SatelliteUtc(status.Exposure.StartUtc)} – {SatelliteUtc(status.Exposure.EndUtc)}")</dd>
+                <dt>Geometric horizon</dt><dd>@(status?.Renderable == true ? "Source segments at or above 0°" : "Unknown")</dd>
+                <dt>Satellite sunlight / shadow</dt><dd>Unknown</dd>
+                <dt>Optical visibility</dt><dd>@(status?.PhysicalVisibility ?? "Unknown")</dd>
+                <dt>Requested source population</dt><dd>@(status?.Coverage.RequestedPopulation ?? "Unknown")</dd>
+                <dt>Retained prediction input SHA-256</dt><dd><code>@(status?.InputIdentitySha256 ?? "Unknown")</code></dd>
+                <dt>Configured rig SHA-256</dt><dd><code>@(rigSha256 ?? "Unknown")</code></dd>
+                <dt>Optical calibration version</dt><dd>@(string.IsNullOrWhiteSpace(calibration) ? "Unknown" : calibration)</dd>
+            </dl>
+        </details>
     };
 }

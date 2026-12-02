@@ -32,20 +32,24 @@ internal sealed class CaptureSatelliteWorkStore(IOptions<CameraAgentHostOptions>
     private sealed record Header(string Key, string NodeId, string Variant, string RawPayloadPath, string RawSidecarPath,
         Guid CaptureId, Guid RawArtifactId, string InputSha256, string? ManifestSha256);
 
-    internal async ValueTask<CaptureSatelliteWork> PrepareAsync(CaptureProcessingContext context, string nodeId, string variant,
+    internal ValueTask<CaptureSatelliteWork> PrepareAsync(CaptureProcessingContext context, string nodeId, string variant,
+        Func<ValueTask<CaptureSatelliteInputV1>> resolve, CancellationToken cancellationToken)
+        => PrepareAsync(context.RawCapture?.Manifest ?? throw new InvalidDataException("Satellite inputs require committed raw evidence."),
+            nodeId, variant, resolve, cancellationToken);
+
+    internal async ValueTask<CaptureSatelliteWork> PrepareAsync(ArtifactManifestV2 raw, string nodeId, string variant,
         Func<ValueTask<CaptureSatelliteInputV1>> resolve, CancellationToken cancellationToken)
     {
         var lifecycle = StorageLifecycleLock.ForRoot(root);
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try { return await PrepareCoreAsync(context, nodeId, variant, resolve, cancellationToken).ConfigureAwait(false); }
+        try { return await PrepareCoreAsync(raw, nodeId, variant, resolve, cancellationToken).ConfigureAwait(false); }
         finally { lifecycle.Release(); }
     }
 
-    private async ValueTask<CaptureSatelliteWork> PrepareCoreAsync(CaptureProcessingContext context, string nodeId, string variant,
+    private async ValueTask<CaptureSatelliteWork> PrepareCoreAsync(ArtifactManifestV2 raw, string nodeId, string variant,
         Func<ValueTask<CaptureSatelliteInputV1>> resolve, CancellationToken cancellationToken)
     {
-        var raw = context.RawCapture ?? throw new InvalidDataException("Satellite inputs require committed raw evidence.");
-        var key = WorkKey(raw.Manifest.Descriptor.Capture.CaptureId, nodeId);
+        var key = WorkKey(raw.Descriptor.Capture.CaptureId, nodeId);
         var directory = DirectoryFor(key);
         var headerPath = Path.Combine(directory, "header.json");
         if (File.Exists(headerPath)) return await ReadAsync(headerPath, cancellationToken).ConfigureAwait(false);
@@ -70,8 +74,8 @@ internal sealed class CaptureSatelliteWorkStore(IOptions<CameraAgentHostOptions>
             : await resolve().ConfigureAwait(false);
         var bytes = CaptureSatelliteProducts.SerializeInput(input);
         var manifest = input.Plan is null ? null : CaptureSatelliteProducts.ReadSnapshotManifest(input)?.ManifestSha256;
-        var header = new Header(key, nodeId, variant, raw.Manifest.RelativeArtifactPath,
-            Path.ChangeExtension(raw.Manifest.RelativeArtifactPath, ".json"), input.Descriptor.Capture.CaptureId,
+        var header = new Header(key, nodeId, variant, raw.RelativeArtifactPath,
+            Path.ChangeExtension(raw.RelativeArtifactPath, ".json"), input.Descriptor.Capture.CaptureId,
             input.Descriptor.Artifact.ArtifactId, ProcessingIdentity.ComputePayloadSha256(bytes), manifest);
         CameraAgentFileSystem.EnsureStorageRootDurable(root);
         Directory.CreateDirectory(directory);
@@ -86,20 +90,28 @@ internal sealed class CaptureSatelliteWorkStore(IOptions<CameraAgentHostOptions>
     }
 
     internal async ValueTask<ReadOnlyMemory<byte>?> ReadOrPredictAsync(CaptureSatelliteWork work, ProcessingArtifact raw,
-        HVO.SkyMonitor.Astronomy.OrbitalSnapshotReadResult? exactSnapshot, CancellationToken cancellationToken)
+        HVO.SkyMonitor.Astronomy.OrbitalSnapshotReadResult? exactSnapshot, CancellationToken cancellationToken, bool requireComplete = false)
     {
         if (work.Input.Plan is null) return null;
         var path = Path.Combine(DirectoryFor(work.Key), "result.json");
         if (File.Exists(path))
         {
             var bytes = await ReadBoundedAsync(path, CaptureOrbitalPredictionJson.MaximumOutputBytes, cancellationToken).ConfigureAwait(false);
-            _ = CaptureOrbitalPredictionJson.Parse(bytes, CaptureSatelliteProducts.Restore(work.Input, exactSnapshot));
+            Validate(bytes);
             return bytes;
         }
         var result = await CaptureSatelliteProducts.PredictAsync(work.Input, raw, work.Variant, cancellationToken, exactSnapshot: exactSnapshot).ConfigureAwait(false)
             ?? throw new InvalidDataException("Prepared satellite plan produced no result.");
+        if (requireComplete) Validate(result.Payload);
         await CaptureProcessingPersistence.WriteAtomicallyAsync(root, path, result.Payload, null, cancellationToken).ConfigureAwait(false);
         return result.Payload;
+
+        void Validate(ReadOnlyMemory<byte> bytes)
+        {
+            var prediction = CaptureOrbitalPredictionJson.Parse(bytes.Span, CaptureSatelliteProducts.Restore(work.Input, exactSnapshot));
+            if (requireComplete && prediction.Status != HVO.SkyMonitor.Astronomy.OrbitalExecutionStatus.Complete)
+                throw new InvalidDataException("The retrospective prediction did not complete for the requested population.");
+        }
     }
 
     internal async ValueTask<CaptureSatelliteWork> PinAsync(CaptureSatelliteWork work, CancellationToken cancellationToken)

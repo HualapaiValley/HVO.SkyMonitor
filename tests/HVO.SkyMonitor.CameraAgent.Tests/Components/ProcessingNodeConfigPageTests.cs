@@ -25,6 +25,62 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed class ProcessingNodeConfigPageTests
 {
     [TestMethod]
+    public async Task DisabledAndFixedTransferPreviewsKeepTheirOwnPinsWhenEdited()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-option-previews");
+        try
+        {
+            var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
+            {
+                Pipeline = new([
+                    new("ProjectedScene", "scene", DependsOn: ["$raw"]),
+                    new("Preview", "fixed", Options: JsonSerializer.SerializeToElement(new { fixedTransfer = new { blackLevel = 0, whiteLevel = 65535, gamma = 1 } }),
+                        DependsOn: ["$raw"]),
+                    new("Preview", "off", Enabled: false, DependsOn: ["$raw"])
+                ])
+            };
+            using var provider = ProcessingGraphOperationsTests.CreateProvider(root);
+            await provider.GetRequiredService<IRawCaptureIngress>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var registry = await operations.EnsureConfiguredBasicAsync(config, CancellationToken.None).ConfigureAwait(false);
+            var service = Services.CameraAgentProcessingGraphUiServiceTests.CreateService(operations, true,
+                provider.GetRequiredService<ICaptureProcessingPipelineFactory>(), configuration: config);
+            foreach (var (id, version) in new[] { ("fixed", PreviewOptionDescriptors.FixedVersion), ("off", ProcessingGraphNodeVersions.Disabled) })
+            {
+                using var context = new BunitContext();
+                context.JSInterop.Mode = JSRuntimeMode.Loose;
+                context.Services.AddSingleton<ICameraAgentProcessingGraphUiService>(service);
+                var page = context.Render<ProcessingNodeConfigPage>(parameters => parameters
+                    .Add(p => p.RevisionId, registry.ActiveRevisionId).Add(p => p.NodeId, id));
+                var identity = page.WaitForElement("[aria-label='Stage identity']");
+                var pin = identity.QuerySelectorAll("div").Single(item => item.QuerySelector("dt")?.TextContent == "Pinned version");
+                Assert.AreEqual(version, pin.QuerySelector("code")!.TextContent);
+                var fixedMode = id == "fixed";
+                var descriptor = ProcessingNodeOptionsCatalog.BuiltIn.Resolve("Preview", fixedMode ? version : PreviewOptionDescriptors.PercentileVersion).Descriptor!;
+                StringAssert.Contains(identity.TextContent, descriptor.DescriptorId, StringComparison.Ordinal);
+                Assert.AreEqual(fixedMode, page.FindAll("input[id$='-gamma']").Count != 0);
+                var option = fixedMode ? "gamma" : "outputVariant";
+                await page.Find($"input[id$='-{option}']").ChangeAsync(new ChangeEventArgs { Value = fixedMode ? "2" : "off-preview" }).ConfigureAwait(false);
+                await page.FindAll("label").Single(label => label.TextContent.StartsWith("Revision label", StringComparison.Ordinal)).QuerySelector("input")!
+                    .ChangeAsync(new ChangeEventArgs { Value = id }).ConfigureAwait(false);
+                await page.Find("form").SubmitAsync().ConfigureAwait(false);
+                page.WaitForElement("#config-preview-heading");
+                await page.Find("button.btn-primary").ClickAsync().ConfigureAwait(false);
+                var href = page.WaitForElement(".config-banner a").GetAttribute("href")!;
+                var saved = (await operations.ReadRevisionSourceAsync(href.Split('/')[^1], CancellationToken.None).ConfigureAwait(false))!;
+                var step = saved.Pipeline.Steps.Single(item => item.Id == id);
+                Assert.AreEqual(version, saved.NodeVersions.Find(step));
+                Assert.IsFalse(saved.Pipeline.Steps.Single(item => item.Id == "off").Enabled);
+                if (fixedMode)
+                    Assert.AreEqual(2, step.Options!.Value.GetProperty("fixedTransfer").GetProperty("gamma").GetInt32());
+                else
+                    Assert.AreEqual("off-preview", step.Options!.Value.GetProperty("outputVariant").GetString());
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
     public void DedicatedPageEditsColorFontGlyphAndSavesNewImmutableRevision()
     {
         using var context = new BunitContext();

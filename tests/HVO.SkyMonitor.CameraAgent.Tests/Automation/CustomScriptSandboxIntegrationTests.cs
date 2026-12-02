@@ -317,7 +317,7 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         var error = process.StandardError.ReadToEndAsync();
         try
         {
-            await process.StandardInput.BaseStream.WriteAsync(CustomScriptSyscallPolicy.Create()).ConfigureAwait(false);
+            await process.StandardInput.BaseStream.WriteAsync(CustomScriptSyscallPolicy.Native.CreateFilter()).ConfigureAwait(false);
             process.StandardInput.Close();
             // The ephemeral ready marker proves the sandbox child started before its launcher dies.
             Assert.AreEqual("ready", await process.StandardOutput.ReadLineAsync()
@@ -373,6 +373,7 @@ public sealed partial class CustomScriptSandboxIntegrationTests
     [DataRow("namespace")]
     [DataRow("socket")]
     [DataRow("executable-memory")]
+    [DataRow("kernel-interfaces")]
     public async Task NativePayloadCannotBypassResourceOrNamespacePolicies(string mode)
     {
         var bytes = await CustomScriptNativeFixture.CompileAsync(false).ConfigureAwait(false);
@@ -394,8 +395,9 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         var content = CustomScriptNativeFixture.WritePayload(bytes, "/work/preload.so") +
             "LD_PRELOAD=/work/preload.so /bin/sleep 0 || exit 41; " +
             "if read value; then exit 42; fi; " + string.Concat(Enumerable.Repeat(": padding;", 1500)) + " exit 0";
-        var result = await LinuxCustomScriptSandbox.ExecuteAsync(CustomScriptTaskAdapterTests.Script(content), default)
-            .ConfigureAwait(false);
+        var script = CustomScriptTaskAdapterTests.Script(content);
+        Assert.IsTrue(script.IsValid(), "The encoded preload fixture must fit a registered invocation.");
+        var result = await LinuxCustomScriptSandbox.ExecuteAsync(script, default).ConfigureAwait(false);
         Assert.AreEqual(0, result.ExitCode);
         Assert.AreEqual(0L, result.StdoutBytes);
     }

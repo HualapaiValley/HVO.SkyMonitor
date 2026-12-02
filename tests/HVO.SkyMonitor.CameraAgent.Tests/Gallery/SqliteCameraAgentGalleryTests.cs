@@ -122,7 +122,9 @@ public sealed class SqliteCameraAgentGalleryTests
     }
 
     [TestMethod]
-    public async Task ProductDetailOverlaysSettledSiloPolicyExpiryOnPredecessors()
+    [DataRow("Available", null)]
+    [DataRow("Missing", "test-disposition")]
+    public async Task ProductDetailOverlaysSettledSiloPolicyExpiryOnPredecessors(string storedState, string? storedReason)
     {
         using var fixture = await GalleryFixture.CreateAsync(withSilo: true).ConfigureAwait(false);
         var raw = await fixture.AddRawAsync(Utc(1), "Physical", null).ConfigureAwait(false);
@@ -131,6 +133,8 @@ public sealed class SqliteCameraAgentGalleryTests
             revisedRecipeBuild: "missing-build").ConfigureAwait(false);
         var current = await fixture.AddProcessingOutputAsync(raw, "Preview", DurableProcessingNodeStatus.Completed,
             revisedRecipeBuild: "current-build").ConfigureAwait(false);
+        if (storedReason is not null)
+            await fixture.SetOutputAvailabilityAsync(older.Artifact.ArtifactId, storedState).ConfigureAwait(false);
         await fixture.SetOutputAvailabilityAsync(missing.Artifact.ArtifactId, "Missing").ConfigureAwait(false);
         var artifactId = current.Artifact.ArtifactId;
 
@@ -138,8 +142,8 @@ public sealed class SqliteCameraAgentGalleryTests
         Assert.IsNotNull(before);
         Assert.HasCount(2, before.Predecessors);
         var retained = before.Predecessors.Single(predecessor => predecessor.ArtifactId == older.Artifact.ArtifactId);
-        Assert.AreEqual("Available", retained.Availability);
-        Assert.IsNull(retained.AvailabilityReason);
+        Assert.AreEqual(storedState, retained.Availability);
+        Assert.AreEqual(storedReason, retained.AvailabilityReason);
 
         await fixture.ExpireSiloArtifactsAsync(raw.Descriptor.Artifact.ArtifactId, older.Artifact.ArtifactId).ConfigureAwait(false);
         var detail = await fixture.Gallery.GetProductAsync(artifactId, CancellationToken.None).ConfigureAwait(false);
@@ -153,6 +157,10 @@ public sealed class SqliteCameraAgentGalleryTests
         var missingPredecessor = detail.Predecessors.Single(predecessor => predecessor.ArtifactId == missing.Artifact.ArtifactId);
         Assert.AreEqual("Missing", missingPredecessor.Availability);
         Assert.AreEqual("test-disposition", missingPredecessor.AvailabilityReason);
+        var output = await fixture.ReadStoredOutputAsync(older.Artifact.ArtifactId).ConfigureAwait(false);
+        Assert.IsNotNull(output);
+        Assert.AreEqual(storedState, output.AvailabilityState);
+        Assert.AreEqual(storedReason, output.AvailabilityReason);
     }
 
     [TestMethod]
@@ -1549,6 +1557,9 @@ public sealed class SqliteCameraAgentGalleryTests
         internal string? SecondaryRoot { get; private init; }
 
         internal SqliteCameraAgentGallery Gallery { get; }
+
+        internal ValueTask<DurableProcessingOutput?> ReadStoredOutputAsync(Guid artifactId)
+            => _processingStore.ReadOutputByArtifactIdAsync(artifactId, CancellationToken.None);
 
         internal async Task ExpireSiloArtifactsAsync(Guid rawId, Guid productId)
         {

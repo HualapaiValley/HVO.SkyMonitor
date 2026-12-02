@@ -3,7 +3,9 @@ using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
+using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.LocalFiles;
@@ -127,7 +129,7 @@ internal sealed partial class RawCaptureIngress
         else if (Interlocked.Exchange(ref _siloPressureRelease, null) is { } release)
         {
             if (_state.GetBaseSnapshot().Reason == "silo-staging-pressure")
-                ReportPressure(underPressure: false);
+                RefreshSiloStagingPressureStatus();
             release.TrySetResult();
         }
     }
@@ -138,6 +140,20 @@ internal sealed partial class RawCaptureIngress
             Interlocked.CompareExchange(ref _siloPressureRelease, new(TaskCreationOptions.RunContinuationsAsynchronously), null);
         if (_state.GetBaseSnapshot().Reason == "accepting")
             _state.UpdateBaseStatus(RawIngressAvailability.Degraded, "silo-staging-pressure");
+    }
+
+    private void RefreshSiloStagingPressureStatus()
+    {
+        var baseline = _state.GetBaseSnapshot();
+        if (baseline.Availability is RawIngressAvailability.Initializing or RawIngressAvailability.Unhealthy)
+        {
+            return;
+        }
+        var stagingPressure = SiloPressureRelease is not null;
+        var degraded = stagingPressure || baseline.QuarantineCount > 0 || baseline.Reason == "reconciliation-held";
+        _state.UpdateBaseStatus(
+            degraded ? RawIngressAvailability.Degraded : RawIngressAvailability.Accepting,
+            stagingPressure ? "silo-staging-pressure" : degraded ? baseline.Reason : "accepting");
     }
 
     private async ValueTask<IReadOnlyList<Guid>> ReadRetentionHoldsAsync(CancellationToken cancellationToken)
@@ -230,7 +246,8 @@ internal sealed partial class RawCaptureIngress
                 return "silo-admission-evidence-refused";
 
             var existing = await silo.State.ReadGroupAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
-            var draft = existing?.Draft ?? CreateSiloDraft(entry, manifest, revision, ReadCaptureCondition(manifest.Descriptor));
+            var draft = existing?.Draft ?? CreateSiloDraft(entry, manifest, revision,
+                await ReadCaptureConditionAsync(manifest.Descriptor, cancellationToken).ConfigureAwait(false));
             try
             {
                 var root = PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot));
@@ -377,7 +394,8 @@ internal sealed partial class RawCaptureIngress
         }
     }
 
-    internal SiloCaptureCondition? ReadCaptureCondition(ReconstructionDescriptor descriptor)
+    internal async ValueTask<SiloCaptureCondition?> ReadCaptureConditionAsync(
+        ReconstructionDescriptor descriptor, CancellationToken cancellationToken)
     {
         var window = descriptor.RetainedScheduleAdmission is
         {
@@ -393,7 +411,14 @@ internal sealed partial class RawCaptureIngress
                 {
                     var utc = descriptor.Timing.ExposureStartedUtc;
                     var location = locations.Resolve(provenance, utc);
-                    var thresholds = new CaptureSolarRegimePolicy();
+                    CameraModuleConfig? configuration = null;
+                    if (services.GetService<ICameraAgentConfigurationAccessor>() is { IsConfigured: true } accessor)
+                    {
+                        configuration = services.GetService<CaptureScheduleRuntimeCoordinator>()?.Snapshot?.Configuration
+                            ?? await accessor.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    // Raw publication can recover staged captures before capture configuration is ready.
+                    var thresholds = configuration?.Rig.ControlPolicy?.SolarRegimes ?? new CaptureSolarRegimePolicy();
                     sky = SolarAltitudeClassifier.Classify(ephemeris, utc, location.LatitudeDegrees, location.LongitudeDegrees,
                         thresholds.DayAltitudeThresholdDegrees, thresholds.NightAltitudeThresholdDegrees).Regime.ToString();
                 }

@@ -58,14 +58,24 @@ internal static class CameraAgentLifecycleEndpoints
         }
     }
 
-    private static async Task<IResult> ReadArchiveAsync(CameraAgentSiloArchiveRead request, HttpContext context,
+    internal static async Task<IResult> ReadArchiveAsync(CameraAgentSiloArchiveRead request, HttpContext context,
         IConfiguration configuration, CancellationToken cancellationToken)
     {
         if (!IsAuthorized(context, configuration)) return Results.Unauthorized();
         context.Response.Headers.CacheControl = "no-store";
         var archive = context.RequestServices.GetService<ICameraAgentSiloArchive>();
         if (archive is null) return Results.NotFound();
-        var downloaded = await archive.ReadAsync(request, cancellationToken).ConfigureAwait(false);
+        CameraAgentSiloArchiveContent downloaded;
+        try
+        {
+            downloaded = await archive.ReadAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or TimeoutException or System.Data.Common.DbException or
+            InvalidOperationException or OperationCanceledException or HttpRequestException or System.Net.Sockets.SocketException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Results.Json(new { State = "blocked" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         context.Response.RegisterForDispose(downloaded);
         if (downloaded.Content is { } content)
         {

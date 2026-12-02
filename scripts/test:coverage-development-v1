@@ -15,9 +15,11 @@ import hashlib
 import json
 import os
 import pathlib
+import runpy
 import shutil
 import subprocess
 import sys
+from uuid import UUID
 import xml.etree.ElementTree as ET
 
 root, scratch = map(pathlib.Path, sys.argv[1:])
@@ -512,26 +514,74 @@ shard_map_dir = inventory_repo / "scripts/ci"
 shard_map_dir.mkdir()
 shard_map = shard_map_dir / "cameraagent-unit-shards.json"
 shard_groups = [[f"Area{index}"] for index in range(1, 5)]
-shard_map.write_text(json.dumps({"areaGroups": shard_groups}))
+shard_names = [f"cameraagent-shard-{index}" for index in range(1, 5)]
+shard_class = "CoverageFixture.CameraSuite"
+shard_manifest = {
+    "areaGroups": shard_groups,
+    "methodGroup": {"area": "Area1", "shard": shard_names[1], "class": shard_class,
+                    "methods": ["Moved", "DataDriven"]},
+}
+shard_map_text = json.dumps(shard_manifest)
+shard_map.write_text(shard_map_text)
+
+shard_driver = fixture_scripts / "ci:development-v1-unit"
+shutil.copy2(root / "scripts/ci:development-v1-unit", shard_driver)
+partition = runpy.run_path(str(shard_driver))["partition"]
+discovery = []
+expected_cases = {}
+for shard, test_methods in zip(shard_names, (
+    [("Area1", "Retained")],
+    [("Area2", "Regular"), ("Area1", "Moved"), ("Area1", "DATADRIVEN"), ("Area1", "DATADRIVEN")],
+    [("Area3", "Regular")],
+    [("Area4", "Regular")],
+)):
+    expected_cases[shard] = {}
+    for area, method in test_methods:
+        identifier = str(UUID(int=len(discovery) + 1))
+        name = f"{shard_class}.{method}"
+        discovery.append({"Id": identifier, "Name": name, "Areas": [area], "Categories": ["Unit"]})
+        expected_cases[shard][identifier] = name
+partitions, _ = partition(shard_manifest, discovery)
+assert partitions == expected_cases, partitions
 
 
-def write_shard(shard):
-    shard_build = camera_release / "dev-v1-shards.fixture" / shard
-    shutil.copytree(camera_build, shard_build)
+def shard_assembly(shard):
+    return camera_release / "dev-v1-shards.fixture" / shard / f"{camera_project}.dll"
+
+
+def write_shard(shard, case_ids):
+    assembly = shard_assembly(shard)
+    shutil.copytree(camera_build, assembly.parent)
     original = results / shard / "coverage.cobertura.xml"
     collected = results / f"{shard}-attachment/In/computer/coverage.cobertura.xml"
     for path_to_copy in (original, collected):
         path_to_copy.parent.mkdir(parents=True)
         shutil.copy2(valid, path_to_copy)
     shard_trx = results / f"{shard}.trx"
-    shard_trx.write_text((results / "fixture.trx").read_text().replace(
-        str(assembly_output / "Fixture.Tests.dll"), str(shard_build / f"{camera_project}.dll")
+    trx = ET.fromstring((results / "fixture.trx").read_text().replace(
+        str(assembly_output / "Fixture.Tests.dll"), str(assembly)
     ).replace('runDeploymentRoot="attachment"', f'runDeploymentRoot="{shard}-attachment"'))
+    ns = trx.tag.removesuffix("TestRun")
+    definitions = trx.find(ns + "TestDefinitions")
+    definitions.clear()
+    entries = ET.SubElement(trx, ns + "TestEntries")
+    test_results = ET.SubElement(trx, ns + "Results")
+    for number, identifier in enumerate(case_ids, 100):
+        execution = str(UUID(int=number))
+        test = ET.SubElement(definitions, ns + "UnitTest", id=identifier)
+        ET.SubElement(test, ns + "TestMethod", codeBase=str(assembly))
+        ET.SubElement(test, ns + "Execution", id=execution)
+        ET.SubElement(entries, ns + "TestEntry", testId=identifier, executionId=execution)
+        ET.SubElement(test_results, ns + "UnitTestResult", testId=identifier, executionId=execution, outcome="Passed")
+    summary = trx.find(ns + "ResultSummary")
+    summary.set("outcome", "Completed")
+    count = str(len(case_ids))
+    ET.SubElement(summary, ns + "Counters", total=count, passed=count, executed=count)
+    ET.ElementTree(trx).write(shard_trx)
     return original, shard_trx
 
 
-shard_names = [f"cameraagent-shard-{index}" for index in range(1, 5)]
-shards = [write_shard(name) for name in shard_names]
+shards = [write_shard(name, expected_cases[name]) for name in shard_names]
 shard_reports = [str(original) for original, _ in shards]
 
 sharded_command = [value if value != "--unit-results" else "--sharded-unit-results" for value in validate_inputs]
@@ -552,6 +602,65 @@ def shard_coverage_case(label, reports, expected, needle, *, skip_deployment_cli
 
 shard_coverage_case("coverage validates all four CameraAgent shards and other Unit projects", shard_reports, 0,
                     "Verified 5 Unit report identities")
+
+# Exercise the real --verify handoff and reuse the compiled coverage validator.
+sharded_results = inventory_repo / "unit"
+shutil.copytree(results, sharded_results)
+plan_file = inventory_repo / "cameraagent-shard-plan.json"
+plan = {name: {"assembly": str(shard_assembly(name)), "cases": partitioned}
+        for name, partitioned in partitions.items()}
+plan_text = json.dumps(plan)
+plan_file.write_text(plan_text)
+
+
+def shard_wrapper_case(label, expected, *needles):
+    global cases
+    target = inventory_repo / f"sharded-coverage-{expected}"
+    result = subprocess.run(
+        [str(fixture_scripts / "coverage:development-v1"), "--cameraagent-shards", str(sharded_results), str(target)],
+        capture_output=True, text=True, env=wrapper_env, timeout=30,
+    )
+    output = result.stdout + result.stderr
+    if result.returncode != expected or any(needle not in output for needle in needles) or (expected and target.exists()):
+        raise SystemExit(f"FAIL {label}: exit={result.returncode}\n{output}")
+    cases += 1
+    print(f"PASS {label}")
+
+
+shard_wrapper_case("--cameraagent-shards verifies a multi-method Area split before enforcing coverage", 0,
+                   "cover all 7 discovered Unit cases with zero duplicates or omissions",
+                   "Verified 5 Unit report identities", "parsed all 5 expected Unit reports", "Coverage gate passed.")
+for label, invalid_map, diagnostic in (
+    ("one Area group", json.dumps({"areaGroups": [["Area1", "Area2", "Area3", "Area4"]]}),
+     "at least two CameraAgent Area groups"),
+    ("case-insensitive duplicate Area", json.dumps({"areaGroups": [*shard_groups[:-1], ["area1"]]}),
+     "invalid or repeated CameraAgent Area 'area1'"),
+    ("duplicate JSON key", '{"areaGroups": [], ' + shard_map_text[1:],
+     "repeated property in CameraAgent shard JSON"),
+):
+    shard_map.write_text(invalid_map)
+    shard_wrapper_case(f"--cameraagent-shards rejects {label} before merging", 1, diagnostic)
+shard_map.write_text(shard_map_text)
+plan_file.unlink()
+shard_wrapper_case("--cameraagent-shards requires the execution plan", 1,
+                   "No such file or directory", "cameraagent-shard-plan.json")
+
+# Move one test back to its original Area shard in the plan. All shard TRXs and
+# coverage reports are still present, so counting the input files cannot catch this.
+wrong_plan = copy.deepcopy(plan)
+source_cases, receiver_cases = (wrong_plan[name]["cases"] for name in shard_names[:2])
+moved_id = next(identifier for identifier, name in receiver_cases.items() if name == f"{shard_class}.Moved")
+source_cases[moved_id] = receiver_cases.pop(moved_id)
+plan_file.write_text(json.dumps(wrong_plan))
+shard_wrapper_case("--cameraagent-shards rejects a moved case assigned to the wrong shard", 1,
+                   "cameraagent-shard-1.trx: 1 missing and 0 unexpected Unit cases", f"{shard_class}.Moved")
+plan_file.write_text(plan_text)
+(sharded_results / f"{shard_names[-1]}.trx").unlink()
+shard_wrapper_case("--cameraagent-shards rejects a missing fourth shard TRX despite complete coverage reports", 1,
+                   "shard TRX inventory differs; missing: ['cameraagent-shard-4']")
+shutil.rmtree(sharded_results)
+plan_file.unlink()
+
 deployment_project_name = "HVO.SkyMonitor.Deployment.Cli.Tests"
 deployment_root = inventory_repo / "tests" / deployment_project_name
 deployment_build = deployment_root / "bin/Release/net10.0"
@@ -599,13 +708,17 @@ original.write_text("<coverage")
 shard_coverage_case("one CameraAgent shard has malformed coverage", shard_reports, 1, "Coverage input validation failed")
 shutil.copy2(valid, original)
 extra_name = "cameraagent-shard-5"
-extra_original, _ = write_shard(extra_name)
+extra_original, _ = write_shard(extra_name, [str(UUID(int=8))])
 shard_coverage_case("unexpected CameraAgent shard with a valid TRX and report", [*shard_reports, str(extra_original)], 1,
                     f"{extra_name}.trx")
 for shard in [*shard_names, extra_name]:
     (results / f"{shard}.trx").unlink()
     shutil.rmtree(results / shard)
     shutil.rmtree(results / f"{shard}-attachment")
+for groups in ([], [["Area1", "Area2", "Area3", "Area4"]]):
+    shard_map.write_text(json.dumps({"areaGroups": groups}))
+    shard_coverage_case(f"coverage rejects a shard map with {len(groups)} Area groups", [], 1,
+                        "requires at least two Area groups")
 shard_map.write_text(json.dumps({"areaGroups": [*shard_groups[:-1], ["area1"]]}))
 shard_coverage_case("duplicate Area across coverage shard groups", [], 1, "nonempty groups of valid, unique Areas")
 shard_map.unlink()

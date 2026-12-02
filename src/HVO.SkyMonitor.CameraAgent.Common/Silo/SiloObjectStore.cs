@@ -298,9 +298,9 @@ internal static class SiloVerifier
                 Bytes = (mismatch is null ? captureBytes : captureMismatch) ? captured?.ToArray() : null
             };
         }
-        catch (SiloStoreUnavailableException)
+        catch (SiloStoreUnavailableException exception)
         {
-            return new(SiloProbeStatus.Unavailable, locator, clock.GetUtcNow(), "store-unavailable");
+            return new(SiloProbeStatus.Unavailable, locator, clock.GetUtcNow(), exception.Reason ?? "store-unavailable");
         }
     }
 

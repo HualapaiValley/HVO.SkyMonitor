@@ -491,10 +491,8 @@ public sealed partial class VirtualSkyPipelineTests
     /// The overlay is applied only when the base availability is already <c>Accepting</c>
     /// (see <c>RawIngressState.PublishSnapshot</c>), so the reason string discriminates exactly: observing
     /// <c>projected-scene-backlog</c> is itself proof that the base was healthy. Every genuine degradation
-    /// keeps its own reason and still fails here -- <c>disk-pressure</c>, <c>index-projection-failed</c>,
-    /// <c>reconciliation-findings</c>, <c>capacity-exhausted</c>, <c>capacity-probe-failed</c>. Disk pressure
-    /// is deliberately still gated: it is a condition under which this pipeline's evidence is suspect, which
-    /// backlog is not.
+    /// keeps its own reason and still fails here, including <c>index-projection-failed</c>,
+    /// <c>reconciliation-findings</c>, <c>capacity-exhausted</c>, and <c>capacity-probe-failed</c>.
     /// </remarks>
     private static void AssertIngressAdmitting(
         RawIngressSnapshot snapshot,

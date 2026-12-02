@@ -53,11 +53,6 @@ internal interface IRawIngressRecoveryControl
     void InvalidateEvidence();
 }
 
-internal interface IRawIngressPressureReporter
-{
-    void ReportPressure(bool underPressure);
-}
-
 internal interface IRawIngressWakeupReporter
 {
     void ReportWakeup(bool queued);

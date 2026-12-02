@@ -305,6 +305,7 @@ public sealed class CameraAgentSatellitePlannerTests
         Assert.AreEqual(OrbitalExecutionStatus.Partial, result.Value!.Prediction.Status);
         Assert.AreEqual(OrbitalPredictionReason.EvaluationBudget, result.Value.Prediction.Reason);
         Assert.HasCount(1, result.Value.Passes);
+        Assert.IsNull(result.Value.Passes[0].AnchorDirections);
         var detail = await input.Planner.GetArcAsync(result.Value.SearchIdentitySha256, result.Value.Passes[0].Pass.ProductSha256, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, detail.Outcome, detail.Message);
         Assert.AreEqual(OrbitalExecutionStatus.Unavailable, detail.Value!.Prediction.Status);
@@ -803,13 +804,15 @@ public sealed class CameraAgentSatellitePlannerTests
         Assert.IsTrue(result.Value.Passes.Count > 0);
         Assert.AreEqual(csv ? OrbitalContract.CelesTrakGpCsvProfile : OrbitalContract.CelesTrakGpProfile, result.Value.SnapshotProfileVersion);
         Assert.AreEqual(input.Snapshots.Current!.Manifest.Sources.Single(), result.Value.Passes[0].Source);
-        var parent = result.Value.Passes[0].Pass;
+        var row = result.Value.Passes[0];
+        var parent = row.Pass;
         var detail = await input.Planner.GetArcAsync(result.Value.SearchIdentitySha256, parent.ProductSha256, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, detail.Outcome, detail.Message);
         Assert.AreEqual(OrbitalExecutionStatus.Complete, detail.Value!.Prediction.Status);
         var arc = detail.Value.Prediction.Products.Single();
         Assert.AreEqual(parent.ProductSha256, arc.Pass.ProductSha256);
         Assert.AreEqual(parent.SearchInterval, arc.Pass.SearchInterval);
+        AssertPassAnchorDirections(row, arc);
         Assert.IsTrue(arc.Samples.Count > 2);
         Assert.IsTrue(arc.Samples.All(sample => sample.Illumination == OrbitalIllumination.Unknown && sample.Pixel is null));
         Assert.IsNull(arc.OrbitUncertainty.Value);
@@ -842,13 +845,52 @@ public sealed class CameraAgentSatellitePlannerTests
         Assert.AreEqual(2, view.Prediction.WorkDiagnostics.SelectedObjectSlots);
         Assert.AreEqual(OrbitalPopulationCompleteness.Partial, view.Prediction.PopulationCoverage.Completeness);
         Assert.IsTrue(view.Passes.Count >= 2);
-        foreach (var parent in view.Passes.Select(row => row.Pass))
+        foreach (var row in view.Passes)
         {
+            var parent = row.Pass;
             Assert.AreEqual(request.StartUtc, parent.SearchInterval.StartUtc);
             Assert.AreEqual(request.EndUtc, parent.SearchInterval.EndUtc);
             Assert.AreEqual(input.Snapshots.Current.Manifest.ManifestSha256, parent.Lineage.SnapshotManifestSha256);
-            Assert.IsNotNull(view.Prediction.WorkDiagnostics);
+            var detail = await input.Planner.GetArcAsync(view.SearchIdentitySha256, parent.ProductSha256, TestContext.CancellationToken).ConfigureAwait(false);
+            Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, detail.Outcome, detail.Message);
+            Assert.AreEqual(OrbitalExecutionStatus.Complete, detail.Value!.Prediction.Status);
+            AssertPassAnchorDirections(row, detail.Value.Prediction.Products.Single());
         }
+    }
+
+    [TestMethod]
+    public async Task RealEngineClippedIssWindowRetainsExactDirectionsAndReusesThemFromCacheAsync()
+    {
+        var input = new PlanningTestInputs(realEngine: true);
+        var token = TestContext.CancellationToken;
+        var request = await input.RequestAsync().ConfigureAwait(false);
+        var full = await input.Planner.SearchAsync(request, token).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, full.Outcome, full.Message);
+        var peak = full.Value!.Passes.Single().Pass.PeakUtc;
+        var clippedRequest = request with { StartUtc = peak.AddSeconds(-10), EndUtc = peak.AddSeconds(10) };
+        var clipped = await input.Planner.SearchAsync(clippedRequest, token).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, clipped.Outcome, clipped.Message);
+        var row = clipped.Value!.Passes.Single();
+        Assert.AreEqual(OrbitalPassBoundary.SearchWindow, row.Pass.StartBoundary);
+        Assert.AreEqual(OrbitalPassBoundary.SearchWindow, row.Pass.EndBoundary);
+        Assert.AreEqual(new OrbitalUtcInterval(clippedRequest.StartUtc, clippedRequest.EndUtc), row.Pass.PassInterval);
+        var detail = await input.Planner.GetArcAsync(clipped.Value.SearchIdentitySha256, row.Pass.ProductSha256, token).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, detail.Outcome, detail.Message);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, detail.Value!.Prediction.Status);
+        AssertPassAnchorDirections(row, detail.Value.Prediction.Products.Single());
+
+        var cached = await input.Planner.SearchAsync(clippedRequest, token).ConfigureAwait(false);
+        Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, cached.Outcome, cached.Message);
+        Assert.AreSame(clipped.Value.Prediction, cached.Value!.Prediction);
+        Assert.AreSame(row, cached.Value.Passes.Single());
+    }
+
+    private static void AssertPassAnchorDirections(CameraAgentSatellitePassRow row, OrbitalPassArcV1 arc)
+    {
+        Assert.AreEqual(row.Pass.ProductSha256, arc.Pass.ProductSha256);
+        Assert.AreEqual(new OrbitalPassAnchorDirections(arc.Samples[arc.Anchors.StartSampleIndex!.Value].Horizontal,
+            arc.Samples[arc.Anchors.PeakSampleIndex!.Value].Horizontal, arc.Samples[arc.Anchors.EndSampleIndex!.Value].Horizontal),
+            row.AnchorDirections);
     }
 
     private static CameraAgentSatellitePlanner CreatePlanner(PlanningTestInputs input, ICameraAgentSkyMapProjection sky)

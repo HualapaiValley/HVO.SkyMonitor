@@ -49,7 +49,7 @@ def canonical(path, *, exists=True):
 
 
 def private(path, *, directory=True):
-    info = path.stat(follow_symlinks=False)
+    info = path.lstat()
     shape = stat.S_ISDIR if directory else stat.S_ISREG
     require(shape(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
             "expected an owner-only directory or file")

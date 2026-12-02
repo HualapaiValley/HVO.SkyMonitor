@@ -94,24 +94,30 @@ internal sealed partial class CaptureProcessingPersistence
         return output;
     }
 
-    internal async ValueTask PersistCenteredViewProductAsync(
+    internal ValueTask PersistCenteredViewProductAsync(
         ReconstructionDescriptor reference, ProcessingProduct product, CancellationToken cancellationToken)
     {
-        ValidateProductForPublication(product);
+        var nodeId = product.Role == FrameArtifactRole.Preview ? CenteredViewPreviewNode : CenteredViewPublicationProducer + "-layer";
+        return PersistOnDemandProductsAsync(reference, nodeId, [product], cancellationToken, CenteredViewPublicationProducer);
+    }
+
+    internal async ValueTask PersistOnDemandProductsAsync(ReconstructionDescriptor reference, string nodeId,
+        IReadOnlyList<ProcessingProduct> products, CancellationToken cancellationToken, string? producer = null)
+    {
+        foreach (var product in products) ValidateProductForPublication(product);
         var gate = StorageLifecycleLock.ForRoot(_storageRoot);
-        await StorageLifecycleLock.WaitAsync(gate, CenteredViewPublicationProducer, _logger, cancellationToken).ConfigureAwait(false);
+        await StorageLifecycleLock.WaitAsync(gate, producer ?? nodeId, _logger, cancellationToken).ConfigureAwait(false);
         try
         {
-            // A stable producer node preserves the journal's bounded per-producer retention ranking.
-            var nodeId = product.Role == FrameArtifactRole.Preview ? CenteredViewPreviewNode : CenteredViewPublicationProducer + "-layer";
-            var output = DescribeMetadataProduct(reference, nodeId, product);
-            await PersistSiloOutputsAsync(reference, [output], [product], nodeId, null, cancellationToken).ConfigureAwait(false);
-            _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, CenteredViewPublicationProducer);
+            var outputs = products.Select(product => DescribeMetadataProduct(reference, nodeId, product)).ToList();
+            await PersistSiloOutputsAsync(reference, outputs, products, nodeId, null, cancellationToken).ConfigureAwait(false);
+            _faultInjector.Inject(CaptureProcessingFaultPoint.AfterOutputsPublishedBeforeNodeCommit, producer ?? nodeId);
+            var primary = products[0];
             var node = new CaptureProcessingGraphNode(nodeId, OnDemandMaterializationStep.Instance, [], false,
-                product.Recipe.Descriptor.Name, product.Role, product.Variant, product.Recipe.IdentitySha256);
+                primary.Recipe.Descriptor.Name, primary.Role, primary.Variant, primary.Recipe.IdentitySha256);
             await _store.WriteNodeAsync(reference.Capture.CaptureId, node, DurableProcessingNodeStatus.Completed, null, 1,
                 reference.Profiles.Processing.Sha256, null, _timeProvider.GetUtcNow(), null,
-                ProcessingOutcomeStatus.Produced, [], 0, null, [output], cancellationToken).ConfigureAwait(false);
+                ProcessingOutcomeStatus.Produced, [], 0, null, outputs, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

@@ -66,8 +66,13 @@ eligible batch is still pending. The writer also restores a staged raw payload
 and verifies that the next batch preserves that view. The retention service
 releases its locks before the pause and takes them back in their usual order.
 
-Reproduce with the pinned SDK and a temporary directory on the test filesystem.
-Run the snapshot-growth and contention tests under the shared heavy gate.
+The Python probe is archived at `d5bc902d8`.
+[Archived probe source](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/d5bc902d8d6647bc97fafacd719b04f5d0da9c08/tests/HVO.SkyMonitor.CameraAgent.Tests/Capture/Processing/centered_view_retention_probe.py)
+
+Run the tests and probe from the root of a checkout of
+`8feea707762701ed1a2f0004c8bf2fcbed06186e`, where the schema declarations match
+the probe's SQL parser. Use the pinned SDK, a temporary directory on the test
+filesystem, and the shared heavy gate.
 
 ```bash
 export TMPDIR="$(mktemp -d /tmp/cvr.XXXXXX)" MSBUILDDISABLENODEREUSE=1

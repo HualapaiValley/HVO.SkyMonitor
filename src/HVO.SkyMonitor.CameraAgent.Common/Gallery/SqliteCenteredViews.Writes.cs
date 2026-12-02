@@ -83,7 +83,10 @@ internal sealed partial class SqliteCenteredViews
                 return previous;
             // The feed can observe expired or missing bytes at the original product order.
             // If the same product is recovered, retain the old view and append its restored presentation.
-            if (!IsUnavailableProductInventory(existing) || existing.Evidence is { } pin && layer.Evidence != pin)
+            // A pre-status revision can acquire the verified facts for the very same evidence.
+            var addsSatelliteStatus = existing.Satellite is null && layer.Satellite is not null &&
+                Serialize(existing) == Serialize(layer with { Satellite = null });
+            if (!addsSatelliteStatus && (!IsUnavailableProductInventory(existing) || existing.Evidence is { } pin && layer.Evidence != pin))
                 throw new InvalidOperationException("The evidence order was already committed with different content.");
         }
 
