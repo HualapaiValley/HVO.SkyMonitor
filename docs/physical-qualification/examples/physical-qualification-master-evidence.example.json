@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "evidenceMode": "synthetic-example",
+  "verdict": "blocked",
+  "generatedAtUtc": "2026-12-01T00:00:00Z",
+  "targetBranch": "development/v1",
+  "targetCommitSha": "0000000000000000000000000000000000000000",
+  "epicIssue": 1166,
+  "astrometry1107": {
+    "verdict": "blocked",
+    "reason": "Awaiting a scheduled camera/lens window and independent reference astrometry."
+  },
+  "piEdge1171": {
+    "verdict": "blocked",
+    "reason": "Awaiting a scheduled Raspberry Pi slot for native ABI canaries and the CPU workload."
+  },
+  "cloud1004": {
+    "verdict": "blocked",
+    "reason": "Awaiting a scheduled ASI174 rig window and an independently qualified clear-reference manifest."
+  },
+  "arm64NativeAbiMatrix": {
+    "SkiaSharp": { "status": "blocked", "reason": "Awaiting the Pi codec and presentation canary." },
+    "SQLite": { "status": "blocked", "reason": "Awaiting the Pi catalog and persistence canary." },
+    "FFmpeg": { "status": "blocked", "reason": "Awaiting the Pi CPU encode and ffprobe canary." },
+    "ZwoSdk": { "status": "not-applicable", "reason": "The planned CPU workload uses immutable frames." }
+  },
+  "optionalGpuBackends": [
+    {
+      "backend": "pi-gpu",
+      "status": "unrun",
+      "testsStatus": "unrun",
+      "reason": "The illustrative Pi capability probe has not run.",
+      "fallbackExecutionIdentity": {
+        "backend": "cpu",
+        "executionId": "example-pi-cpu-execution",
+        "productId": "example-pi-cpu-product"
+      }
+    },
+    {
+      "backend": "intel-gpu",
+      "status": "unavailable",
+      "testsStatus": "unrun",
+      "reason": "This example assumes no Intel GPU test host is available.",
+      "fallbackExecutionIdentity": {
+        "backend": "cpu",
+        "executionId": "example-intel-host-cpu-execution",
+        "productId": "example-intel-host-cpu-product"
+      }
+    }
+  ],
+  "selectedQualifiedGpuBackends": [],
+  "siblingPortfolioRefs": ["#288", "#381", "#158", "#141"],
+  "artifacts": []
+}

@@ -1,0 +1,375 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HVO.SkyMonitor physical qualification master evidence for issue 1166",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "evidenceMode", "verdict", "generatedAtUtc", "targetBranch", "targetCommitSha", "epicIssue",
+    "astrometry1107", "piEdge1171", "cloud1004", "arm64NativeAbiMatrix", "optionalGpuBackends",
+    "selectedQualifiedGpuBackends", "siblingPortfolioRefs", "artifacts"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "evidenceMode": { "enum": ["synthetic-example", "live-physical-campaign"] },
+    "verdict": { "$ref": "#/$defs/verdict" },
+    "generatedAtUtc": { "$ref": "#/$defs/timestamp" },
+    "targetBranch": { "$ref": "#/$defs/text" },
+    "targetCommitSha": { "type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$" },
+    "epicIssue": { "const": 1166 },
+    "astrometry1107": { "$ref": "#/$defs/astrometryCampaign" },
+    "piEdge1171": { "$ref": "#/$defs/piCampaign" },
+    "cloud1004": { "$ref": "#/$defs/cloudCampaign" },
+    "arm64NativeAbiMatrix": { "$ref": "#/$defs/abiMatrix" },
+    "optionalGpuBackends": {
+      "type": "array",
+      "maxItems": 3,
+      "items": { "$ref": "#/$defs/gpuEntry" },
+      "allOf": [
+        { "contains": { "properties": { "backend": { "const": "pi-gpu" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "properties": { "backend": { "const": "intel-gpu" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "properties": { "backend": { "const": "nvidia-gpu" } } }, "minContains": 0, "maxContains": 1 }
+      ]
+    },
+    "selectedQualifiedGpuBackends": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/gpuBackend" } },
+    "siblingPortfolioRefs": {
+      "description": "Informational issue references only.",
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "enum": ["#288", "#381", "#158", "#141"] }
+    },
+    "artifacts": { "type": "array", "items": { "$ref": "#/$defs/artifact" } },
+    "signOff": { "$ref": "#/$defs/signOff" }
+  },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          { "properties": { "astrometry1107": { "$ref": "#/$defs/failingCampaign" } } },
+          { "properties": { "piEdge1171": { "$ref": "#/$defs/failingCampaign" } } },
+          { "properties": { "cloud1004": { "$ref": "#/$defs/failingCampaign" } } }
+        ]
+      },
+      "then": { "properties": { "verdict": { "const": "fail" } } },
+      "else": { "properties": { "verdict": { "enum": ["pass", "blocked"] } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "astrometry1107": { "$ref": "#/$defs/passingCampaign" },
+          "piEdge1171": { "$ref": "#/$defs/passingCampaign" },
+          "cloud1004": { "$ref": "#/$defs/passingCampaign" }
+        }
+      },
+      "then": {
+        "properties": { "verdict": { "const": "pass" }, "evidenceMode": { "const": "live-physical-campaign" } },
+        "required": ["signOff"]
+      },
+      "else": { "properties": { "verdict": { "enum": ["fail", "blocked"] } } }
+    },
+    {
+      "if": { "properties": { "evidenceMode": { "const": "synthetic-example" } } },
+      "then": {
+        "properties": {
+          "astrometry1107": { "not": { "$ref": "#/$defs/passingCampaign" } },
+          "piEdge1171": { "not": { "$ref": "#/$defs/passingCampaign" } },
+          "cloud1004": { "not": { "$ref": "#/$defs/passingCampaign" } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "piEdge1171": { "$ref": "#/$defs/passingCampaign" } } },
+      "then": {
+        "properties": {
+          "arm64NativeAbiMatrix": {
+            "properties": {
+              "SkiaSharp": { "$ref": "#/$defs/passingAbi" },
+              "SQLite": { "$ref": "#/$defs/passingAbi" },
+              "FFmpeg": { "$ref": "#/$defs/passingAbi" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "selectedQualifiedGpuBackends": { "contains": { "const": "pi-gpu" } } } },
+      "then": {
+        "properties": {
+          "optionalGpuBackends": {
+            "contains": { "$ref": "#/$defs/qualifiedGpu", "properties": { "backend": { "const": "pi-gpu" } } }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "selectedQualifiedGpuBackends": { "contains": { "const": "intel-gpu" } } } },
+      "then": {
+        "properties": {
+          "optionalGpuBackends": {
+            "contains": { "$ref": "#/$defs/qualifiedGpu", "properties": { "backend": { "const": "intel-gpu" } } }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "selectedQualifiedGpuBackends": { "contains": { "const": "nvidia-gpu" } } } },
+      "then": {
+        "properties": {
+          "optionalGpuBackends": {
+            "contains": { "$ref": "#/$defs/qualifiedGpu", "properties": { "backend": { "const": "nvidia-gpu" } } }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "text": { "type": "string", "pattern": "\\S" },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "verdict": { "enum": ["pass", "fail", "blocked"] },
+    "passingCampaign": { "properties": { "verdict": { "const": "pass" } } },
+    "failingCampaign": { "properties": { "verdict": { "const": "fail" } } },
+    "passingAbi": { "properties": { "status": { "const": "pass" } } },
+    "artifactPath": {
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*(?![\\s\\S])"
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "sizeBytes"],
+      "properties": {
+        "path": { "$ref": "#/$defs/artifactPath" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "sizeBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "signOff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operator", "owner", "signedAtUtc"],
+      "properties": {
+        "operator": { "$ref": "#/$defs/text" },
+        "owner": { "$ref": "#/$defs/text" },
+        "signedAtUtc": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "campaignGate": {
+      "required": ["verdict"],
+      "dependentRequired": {
+        "immutableArtifactPath": ["immutableArtifactSha256"],
+        "immutableArtifactSha256": ["immutableArtifactPath"]
+      },
+      "if": { "$ref": "#/$defs/passingCampaign" },
+      "then": {
+        "required": [
+          "targetHost", "targetProfile", "completedAtUtc", "immutableArtifactPath", "immutableArtifactSha256", "evidence"
+        ]
+      },
+      "else": { "required": ["reason"] }
+    },
+    "astrometryCampaign": {
+      "$ref": "#/$defs/campaignGate",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "reason": { "$ref": "#/$defs/text" },
+        "targetHost": { "$ref": "#/$defs/text" },
+        "targetProfile": { "$ref": "#/$defs/text" },
+        "completedAtUtc": { "$ref": "#/$defs/timestamp" },
+        "immutableArtifactPath": { "$ref": "#/$defs/artifactPath" },
+        "immutableArtifactSha256": { "$ref": "#/$defs/sha256" },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "predeclaredPartitionsAndTolerances": { "$ref": "#/$defs/artifactPath" },
+            "captureAndIndependentReference": { "$ref": "#/$defs/artifactPath" },
+            "physicalFitAndUncertainty": { "$ref": "#/$defs/artifactPath" },
+            "activationAndRollback": { "$ref": "#/$defs/artifactPath" }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingCampaign" },
+      "then": {
+        "properties": {
+          "evidence": {
+            "required": ["predeclaredPartitionsAndTolerances", "captureAndIndependentReference", "physicalFitAndUncertainty", "activationAndRollback"]
+          }
+        }
+      }
+    },
+    "piCampaign": {
+      "$ref": "#/$defs/campaignGate",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "reason": { "$ref": "#/$defs/text" },
+        "targetHost": { "$ref": "#/$defs/text" },
+        "targetProfile": { "$ref": "#/$defs/text" },
+        "completedAtUtc": { "$ref": "#/$defs/timestamp" },
+        "immutableArtifactPath": { "$ref": "#/$defs/artifactPath" },
+        "immutableArtifactSha256": { "$ref": "#/$defs/sha256" },
+        "artifactRid": { "const": "linux-arm64" },
+        "buildHost": { "$ref": "#/$defs/text" },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "isolatedRunManifest": { "$ref": "#/$defs/artifactPath" },
+            "cpuCorrectness": { "$ref": "#/$defs/artifactPath" },
+            "cpuResourceAndThermalReport": { "$ref": "#/$defs/artifactPath" },
+            "cleanup": { "$ref": "#/$defs/artifactPath" }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingCampaign" },
+      "then": {
+        "required": ["artifactRid", "buildHost"],
+        "properties": {
+          "evidence": { "required": ["isolatedRunManifest", "cpuCorrectness", "cpuResourceAndThermalReport", "cleanup"] }
+        }
+      }
+    },
+    "cloudCampaign": {
+      "$ref": "#/$defs/campaignGate",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "reason": { "$ref": "#/$defs/text" },
+        "targetHost": { "$ref": "#/$defs/text" },
+        "targetProfile": { "$ref": "#/$defs/text" },
+        "completedAtUtc": { "$ref": "#/$defs/timestamp" },
+        "immutableArtifactPath": { "$ref": "#/$defs/artifactPath" },
+        "immutableArtifactSha256": { "$ref": "#/$defs/sha256" },
+        "clearReferenceManifestVersion": { "const": 2 },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clearReferenceManifest": { "$ref": "#/$defs/artifactPath" },
+            "physicalFractionalAccuracy": { "$ref": "#/$defs/artifactPath" },
+            "authenticatedVisualAcceptance": { "$ref": "#/$defs/artifactPath" },
+            "ownerActivation": { "$ref": "#/$defs/artifactPath" }
+          }
+        }
+      },
+      "if": { "$ref": "#/$defs/passingCampaign" },
+      "then": {
+        "required": ["clearReferenceManifestVersion"],
+        "properties": {
+          "evidence": { "required": ["clearReferenceManifest", "physicalFractionalAccuracy", "authenticatedVisualAcceptance", "ownerActivation"] }
+        }
+      }
+    },
+    "abiMatrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["SkiaSharp", "SQLite", "FFmpeg", "ZwoSdk"],
+      "properties": {
+        "SkiaSharp": { "$ref": "#/$defs/coreAbiEntry" },
+        "SQLite": { "$ref": "#/$defs/coreAbiEntry" },
+        "FFmpeg": { "$ref": "#/$defs/coreAbiEntry" },
+        "ZwoSdk": { "$ref": "#/$defs/abiEntry" }
+      }
+    },
+    "coreAbiEntry": {
+      "$ref": "#/$defs/abiEntry",
+      "properties": { "status": { "$ref": "#/$defs/verdict" } }
+    },
+    "abiEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["pass", "fail", "blocked", "not-applicable"] },
+        "reason": { "$ref": "#/$defs/text" },
+        "loadedVersion": { "$ref": "#/$defs/text" },
+        "binarySha256": { "$ref": "#/$defs/sha256" },
+        "evidencePath": { "$ref": "#/$defs/artifactPath" }
+      },
+      "if": { "$ref": "#/$defs/passingAbi" },
+      "then": { "required": ["loadedVersion", "binarySha256", "evidencePath"] },
+      "else": { "required": ["reason"] }
+    },
+    "gpuBackend": { "enum": ["pi-gpu", "intel-gpu", "nvidia-gpu"] },
+    "qualifiedGpu": { "properties": { "status": { "const": "qualified" } } },
+    "executionIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "executionId", "productId"],
+      "properties": {
+        "backend": { "enum": ["cpu", "pi-gpu", "intel-gpu", "nvidia-gpu"] },
+        "executionId": { "$ref": "#/$defs/text" },
+        "productId": { "$ref": "#/$defs/text" }
+      }
+    },
+    "gpuComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpuHost", "gpuHost", "workloadSha256", "metric", "cpuValue", "gpuValue", "minimumGainPercent", "evidencePath"],
+      "properties": {
+        "cpuHost": { "$ref": "#/$defs/text" },
+        "gpuHost": { "$ref": "#/$defs/text" },
+        "workloadSha256": { "$ref": "#/$defs/sha256" },
+        "metric": { "enum": ["elapsed-ms", "p95-latency-ms", "throughput-frames-per-second", "peak-rss-bytes", "energy-joules"] },
+        "cpuValue": { "type": "number", "exclusiveMinimum": 0 },
+        "gpuValue": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "minimumGainPercent": { "type": "number", "minimum": 0 },
+        "evidencePath": { "$ref": "#/$defs/artifactPath" }
+      }
+    },
+    "gpuEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "status", "testsStatus", "fallbackExecutionIdentity"],
+      "properties": {
+        "backend": { "$ref": "#/$defs/gpuBackend" },
+        "status": { "enum": ["qualified", "unavailable", "unsupported", "deferred", "no-benefit", "failed", "unrun"] },
+        "testsStatus": { "enum": ["pass", "fail", "unrun"] },
+        "reason": { "$ref": "#/$defs/text" },
+        "fallbackExecutionIdentity": {
+          "$ref": "#/$defs/executionIdentity",
+          "properties": { "backend": { "const": "cpu" } }
+        },
+        "candidateExecutionIdentity": {
+          "$ref": "#/$defs/executionIdentity",
+          "properties": { "backend": { "$ref": "#/$defs/gpuBackend" } }
+        },
+        "cpuBaselineComparison": { "$ref": "#/$defs/gpuComparison" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "enum": ["unrun", "deferred"] } } },
+          "then": { "properties": { "testsStatus": { "const": "unrun" } } }
+        },
+        {
+          "if": { "properties": { "status": { "enum": ["unavailable", "unsupported", "failed"] } } },
+          "then": { "properties": { "testsStatus": { "enum": ["fail", "unrun"] } } }
+        },
+        {
+          "if": { "properties": { "status": { "enum": ["qualified", "no-benefit"] } } },
+          "then": {
+            "required": ["candidateExecutionIdentity", "cpuBaselineComparison"],
+            "properties": {
+              "testsStatus": { "const": "pass" },
+              "cpuBaselineComparison": { "properties": { "gpuValue": { "type": "number" } } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "status": { "const": "failed" } } },
+          "then": { "required": ["cpuBaselineComparison"] }
+        },
+        {
+          "if": { "properties": { "testsStatus": { "const": "fail" } } },
+          "then": { "required": ["candidateExecutionIdentity"] }
+        }
+      ]
+    }
+  }
+}
