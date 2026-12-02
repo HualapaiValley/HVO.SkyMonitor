@@ -540,22 +540,36 @@ the complete executed scope, including separately held work.
 
 ### Validate a bundle
 
-Run from the repository root with Python 3.11+ and `jsonschema >= 4.0` in a
-trusted Python environment. `-P` enables Python’s safe-path mode for stdin and
-keeps the current directory off the implicit import path. The command also
-clears `PYTHONPATH`. `SCHEMA` and `MANIFEST` default to the committed schema and
-example. Set them to the trusted schema path and the selected manifest when
+Run `./scripts/verify:wave4-silo-evidence --manifest /path/to/manifest.json`
+from the repository root with Python 3.11 or later. Both the CLI and the inline
+reference validate the manifest against the schema and use exact decimal
+arithmetic. When using `jsonschema`, both self-test `date-time` and `uniqueItems`
+validation. Only the CLI enforces owner-only permissions for live bundles and
+checks bundle quiescence during verification.
+
+The CLI validates with `jsonschema >= 4.2` or uses its built-in standard-library
+fallback when the package is absent. Use `--require-jsonschema` to require the
+package and `--json` for machine-readable output. Run the CLI without arguments
+to check the committed example.
+
+Run the self-contained reference below with `jsonschema >= 4.2` in a trusted
+Python environment. Releases 4.0.0 through 4.1.2 check only the first pair
+when they sort an array for `uniqueItems`, so they can miss duplicates such as
+`["a", "b", "b"]` and `["b", "a", "b"]`. `-P` enables Python’s safe-path mode for
+stdin and keeps the current directory off the implicit import path. The command
+also clears `PYTHONPATH`. `SCHEMA` and `MANIFEST` default to the committed schema
+and example. Set them to the trusted schema path and the selected manifest when
 checking a live bundle. Use RFC 3339 UTC timestamps with a `T` or `t` separator,
 a `Z` or `z` suffix, hours `00`–`23`, minutes and seconds `00`–`59`, and up to
-nine fractional digits. The checker uses the standard library to validate the
-date and fails if its format self-test fails.
+nine fractional digits. The reference checks calendar dates with the standard
+library.
 
 ```bash
 SCHEMA=${SCHEMA:-docs/silo-qualification/wave4-silo-qualification-evidence.schema.json}
 MANIFEST=${MANIFEST:-docs/silo-qualification/examples/wave4-silo-qualification-evidence.example.json}
 env -u PYTHONPATH python3 -P - "$SCHEMA" "$MANIFEST" <<'PY'
 import datetime as dt
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -578,10 +592,14 @@ def reject_constant(token):
     raise ValueError(f"invalid JSON constant: {token}")
 
 
-def finite_float(token):
-    value = float(token)
-    require(math.isfinite(value), f"non-finite JSON number: {token}")
-    return value
+def finite_number(token):
+    require(math.isfinite(float(token)), f"non-finite JSON number: {token}")
+    try:
+        value = Decimal(token)
+    except InvalidOperation as error:
+        raise ValueError(f"JSON number has an unsupported exponent: {token}") from error
+    # Keep fractional values exact and use int for the Draft 2020-12 integer type.
+    return int(value) if value == value.to_integral_value() else value
 
 
 def unique_keys(pairs):
@@ -594,11 +612,12 @@ def unique_keys(pairs):
 
 def load_json(path):
     with path.open(encoding="utf-8") as source:
-        return json.load(source, parse_constant=reject_constant, parse_float=finite_float,
+        return json.load(source, parse_constant=reject_constant, parse_float=finite_number,
                          object_pairs_hook=unique_keys)
 
 
 NANOSECOND = 1_000_000_000
+SECOND_FRACTION = Decimal("0.000000001")
 TIMESTAMP = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
     r"(?:\.([0-9]{1,9}))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -634,6 +653,14 @@ def checked_formats():
     )
     require(all(probe.is_valid(value) for value in valid)
             and not any(probe.is_valid(value) for value in invalid), "date-time format self-test failed")
+    unique_probe = Draft202012Validator({"type": "array", "uniqueItems": True})
+    # Older jsonschema releases checked only the first pair in sorted order.
+    require(
+        not unique_probe.is_valid(["a", "b", "a"])
+        and not unique_probe.is_valid(["b", "a", "b"])
+        and unique_probe.is_valid(["a", "b"]),
+        "uniqueItems self-test failed",
+    )
     return formats
 
 
@@ -675,6 +702,14 @@ def verify_artifacts(manifest, entries, references):
     require(not expected, f"missing files: {sorted(expected)!r}")
 
 
+def recovery_ns(seconds):
+    # Round up without a context-rounded product or a huge denominator for tiny durations.
+    if 0 < seconds <= SECOND_FRACTION:
+        return 1
+    numerator, denominator = seconds.as_integer_ratio()
+    return -(-(numerator * NANOSECOND) // denominator)
+
+
 def verify_power_loss(results, recorded_at):
     start = epoch_ns(results["authorizedFromUtc"])
     end = epoch_ns(results["authorizedUntilUtc"])
@@ -703,7 +738,7 @@ def verify_power_loss(results, recorded_at):
         elapsed = row["elapsedFromCutSeconds"]
         require(row["verificationSeconds"] <= elapsed <= results["recoveryLimitSeconds"],
                 f"{name}: recovery time outside the approved limit")
-        latest_completion = cut + math.ceil(Decimal(str(elapsed)) * NANOSECOND)
+        latest_completion = cut + recovery_ns(elapsed)
     require(epoch_ns(recorded_at) >= latest_completion, "recordedAt precedes power-loss recovery completion")
 
 
