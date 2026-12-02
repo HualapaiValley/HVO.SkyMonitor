@@ -1,0 +1,390 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Epic 1964 Wave 4 exact-release Silo qualification evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "executionMode", "verdict", "recordedAt", "release", "tracks", "artifacts"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "executionMode": { "enum": ["live", "synthetic-example"] },
+    "verdict": { "$ref": "#/$defs/verdict" },
+    "recordedAt": { "$ref": "#/$defs/utc" },
+    "release": { "$ref": "#/$defs/release" },
+    "tracks": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "populated": {
+          "$ref": "#/$defs/track",
+          "if": { "$ref": "#/$defs/passingTrack" },
+          "then": { "required": ["results"], "properties": { "results": { "$ref": "#/$defs/populatedPass" } } }
+        },
+        "powerLoss": {
+          "$ref": "#/$defs/track",
+          "if": { "$ref": "#/$defs/passingTrack" },
+          "then": { "required": ["results"], "properties": { "results": { "$ref": "#/$defs/powerLossPass" } } }
+        },
+        "canary": {
+          "$ref": "#/$defs/track",
+          "if": { "$ref": "#/$defs/passingTrack" },
+          "then": { "required": ["results"], "properties": { "results": { "$ref": "#/$defs/canaryPass" } } }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": { "$ref": "#/$defs/artifactPath" },
+          "sha256": { "$ref": "#/$defs/sha256" }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "tracks": { "additionalProperties": { "$ref": "#/$defs/passingTrack" } } } },
+      "then": { "properties": { "verdict": { "const": "pass" } } },
+      "else": { "properties": { "verdict": { "enum": ["fail", "blocked"] } } }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "fail" } } },
+      "then": {
+        "properties": {
+          "tracks": {
+            "anyOf": [
+              { "required": ["populated"], "properties": { "populated": { "$ref": "#/$defs/failedTrack" } } },
+              { "required": ["powerLoss"], "properties": { "powerLoss": { "$ref": "#/$defs/failedTrack" } } },
+              { "required": ["canary"], "properties": { "canary": { "$ref": "#/$defs/failedTrack" } } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "executionMode": { "const": "synthetic-example" } } },
+      "then": { "properties": { "tracks": { "$ref": "#/$defs/noPassingTracks" } } }
+    },
+    {
+      "if": { "properties": { "tracks": { "not": { "$ref": "#/$defs/noPassingTracks" } } } },
+      "then": { "properties": {
+        "release": { "$ref": "#/$defs/verifiedRelease" },
+        "artifacts": { "minItems": 1 }
+      } }
+    }
+  ],
+  "$defs": {
+    "verdict": { "enum": ["pass", "fail", "blocked"] },
+    "passingTrack": { "required": ["verdict"], "properties": { "verdict": { "const": "pass" } } },
+    "failedTrack": { "required": ["verdict"], "properties": { "verdict": { "const": "fail" } } },
+    "noPassingTracks": { "additionalProperties": { "not": { "$ref": "#/$defs/passingTrack" } } },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict"],
+      "properties": {
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "note": { "$ref": "#/$defs/text" },
+        "results": { "type": "object", "minProperties": 1, "properties": {
+          "evidence": { "$ref": "#/$defs/evidencePaths" }
+        } }
+      },
+      "anyOf": [{ "required": ["results"] }, { "required": ["note"] }]
+    },
+    "text": { "type": "string", "pattern": "\\S", "not": { "pattern": "[\\u0000-\\u001f\\u007f]" } },
+    "utc": { "type": "string", "format": "date-time", "pattern": "[Zz]$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])" },
+    "artifactPath": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*(?![\\s\\S])"
+    },
+    "evidencePaths": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/artifactPath" } },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tag", "stateContract", "stockSiloIndexDigest"],
+      "properties": {
+        "tag": { "const": "v0.10.0-beta.1" },
+        "stateContract": { "const": "cameraagent-silo-state-v1" },
+        "stockSiloIndexDigest": { "const": "sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329" },
+        "sourceCommit": { "type": "string", "pattern": "^[0-9a-f]{40}(?![\\s\\S])" },
+        "cameraAgentImageDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])" },
+        "checksumsSha256": { "$ref": "#/$defs/sha256" },
+        "checksumsVerified": { "type": "boolean" },
+        "provenanceVerified": { "type": "boolean" },
+        "ownerReleaseCutRef": { "$ref": "#/$defs/text" },
+        "verificationEvidence": { "$ref": "#/$defs/artifactPath" }
+      }
+    },
+    "verifiedRelease": {
+      "required": [
+        "sourceCommit", "cameraAgentImageDigest", "checksumsSha256", "checksumsVerified",
+        "provenanceVerified", "ownerReleaseCutRef", "verificationEvidence"
+      ],
+      "properties": {
+        "checksumsVerified": { "const": true },
+        "provenanceVerified": { "const": true }
+      }
+    },
+    "populatedPass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ownerTargetAuthorizationRef", "adoptionDecisionRef", "publicationPowerLossEvidence", "evidence", "platforms"],
+      "properties": {
+        "ownerTargetAuthorizationRef": { "$ref": "#/$defs/text" },
+        "adoptionDecisionRef": { "$ref": "#/$defs/text" },
+        "publicationPowerLossEvidence": { "$ref": "#/$defs/artifactPath" },
+        "evidence": { "$ref": "#/$defs/evidencePaths" },
+        "platforms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["linux/amd64", "linux/arm64"],
+          "properties": {
+            "linux/amd64": {
+              "$ref": "#/$defs/populatedPlatform",
+              "properties": { "siloManifestDigest": {
+                "const": "sha256:6f48a60830eb101e19f955124914554d73c4a4721396d3d13d61634e1396eadf"
+              } }
+            },
+            "linux/arm64": {
+              "$ref": "#/$defs/populatedPlatform",
+              "required": ["nvme"],
+              "properties": {
+                "nvme": { "const": true },
+                "siloManifestDigest": { "const": "sha256:dad2a4bc279f9095d9835398dda266abd4f2f7486d0cb66a071951f1e4a6791d" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "populatedPlatform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filesystem", "siloManifestDigest", "osync", "fixtureDays", "cadenceSeconds", "capturesPerCamera",
+        "cleanInstallsVerified", "fixtureRolesAndDependenciesVerified", "archiveDegradedLocalServiceVerified",
+        "concurrentRestoreAndCatchUpVerified", "selectionExceedsCache", "stablePaginationAndRestartVerified",
+        "pressureStatesAndPinsVerified", "oneWriterAndSemanticReadinessVerified", "independentReplacementVerified",
+        "exactVersionsAndChecksumsVerified", "compressionAndBaselineCompared", "budgets"
+      ],
+      "properties": {
+        "filesystem": { "const": "ext4" },
+        "nvme": { "type": "boolean" },
+        "siloManifestDigest": { "type": "string" },
+        "osync": { "const": "on" },
+        "fixtureDays": { "const": 7 },
+        "cadenceSeconds": { "const": 20 },
+        "capturesPerCamera": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 30240 },
+          "required": ["monoLocal", "bayerLocal", "monoArchive", "bayerArchive"],
+          "propertyNames": { "enum": ["monoLocal", "bayerLocal", "monoArchive", "bayerArchive"] }
+        },
+        "cleanInstallsVerified": { "const": true },
+        "fixtureRolesAndDependenciesVerified": { "const": true },
+        "archiveDegradedLocalServiceVerified": { "const": true },
+        "concurrentRestoreAndCatchUpVerified": { "const": true },
+        "selectionExceedsCache": { "const": true },
+        "stablePaginationAndRestartVerified": { "const": true },
+        "pressureStatesAndPinsVerified": { "const": true },
+        "oneWriterAndSemanticReadinessVerified": { "const": true },
+        "independentReplacementVerified": { "const": true },
+        "exactVersionsAndChecksumsVerified": { "const": true },
+        "compressionAndBaselineCompared": { "const": true },
+        "budgets": { "$ref": "#/$defs/populatedBudgets" }
+      }
+    },
+    "populatedBudgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "admissionMisses", "publicationP95Seconds", "publicationP99Seconds", "spoolBacklogP99", "spoolBoundSeconds",
+        "spoolDrainBudgetFraction", "startupSeconds", "archiveReceiptP99Seconds", "archiveCatchUpSeconds",
+        "archiveBacklogRemaining", "sealedBackupIntervalSeconds", "catalogRtoSeconds", "primaryArchiveRtoSeconds",
+        "primaryLocalRtoSeconds", "replacementSeconds", "drainSeconds", "switchoverReadySeconds", "resumeSeconds",
+        "switchoverSeconds", "attendedSwitchoverSeconds", "restoreHourMbps", "restoreDayMbps", "restoreWeekMbps",
+        "restoreToTcpFraction", "reclaimedFractionWithin600Seconds", "reclaimPendingBudgetFraction", "headroomReserveBytes"
+      ],
+      "properties": {
+        "admissionMisses": { "const": 0 },
+        "publicationP95Seconds": { "$ref": "#/$defs/nonnegative", "maximum": 5 },
+        "publicationP99Seconds": { "$ref": "#/$defs/nonnegative", "maximum": 10 },
+        "spoolBacklogP99": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "spoolBoundSeconds": { "type": "number", "minimum": 7200 },
+        "spoolDrainBudgetFraction": { "$ref": "#/$defs/nonnegative", "maximum": 1 },
+        "startupSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 60 },
+        "archiveReceiptP99Seconds": { "$ref": "#/$defs/nonnegative", "maximum": 300 },
+        "archiveCatchUpSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 300 },
+        "archiveBacklogRemaining": { "const": 0 },
+        "sealedBackupIntervalSeconds": { "$ref": "#/$defs/positive", "maximum": 86400 },
+        "catalogRtoSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 1800 },
+        "primaryArchiveRtoSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 1800 },
+        "primaryLocalRtoSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 1800 },
+        "replacementSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 10 },
+        "drainSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 120 },
+        "switchoverReadySeconds": { "$ref": "#/$defs/nonnegative", "maximum": 120 },
+        "resumeSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 15 },
+        "switchoverSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 300 },
+        "attendedSwitchoverSeconds": { "$ref": "#/$defs/nonnegative", "maximum": 1800 },
+        "restoreHourMbps": { "type": "number", "minimum": 655 },
+        "restoreDayMbps": { "type": "number", "minimum": 655 },
+        "restoreWeekMbps": { "type": "number", "minimum": 655 },
+        "restoreToTcpFraction": { "type": "number", "minimum": 0.7 },
+        "reclaimedFractionWithin600Seconds": { "type": "number", "minimum": 0.95, "maximum": 1 },
+        "reclaimPendingBudgetFraction": { "$ref": "#/$defs/nonnegative", "maximum": 1 },
+        "headroomReserveBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "nonnegative": { "type": "number", "minimum": 0 },
+    "positive": { "type": "number", "exclusiveMinimum": 0 },
+    "count": { "type": "integer", "minimum": 0 },
+    "positiveCount": { "type": "integer", "minimum": 1 },
+    "powerLossPass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ownerAuthorizationRef", "deviceId", "cutMethod", "physicalOperator", "authorizedFromUtc", "authorizedUntilUtc",
+        "disposableNonProduction", "filesystem", "nvme", "osync", "evidence", "recoveryLimitSeconds", "faultWindows"
+      ],
+      "properties": {
+        "ownerAuthorizationRef": { "$ref": "#/$defs/text" },
+        "deviceId": { "$ref": "#/$defs/text" },
+        "cutMethod": {
+          "$ref": "#/$defs/text",
+          "not": { "anyOf": [
+            { "pattern": "[Gg][Rr][Aa][Cc][Ee][Ff][Uu][Ll]|[Rr][Ee][Bb][Oo][Oo][Tt]|[Ss][Hh][Uu][Tt][ -]?[Dd][Oo][Ww][Nn]" },
+            { "pattern": "\\b([Ss][Yy][Ss][Tt][Ee][Mm][Cc][Tt][Ll]|[Pp][Oo][Ww][Ee][Rr][Oo][Ff][Ff]|[Hh][Aa][Ll][Tt]|[Kk][Ee][Xx][Ee][Cc])\\b" },
+            { "pattern": "[Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]|[Ss][Ii][Gg][Kk][Ii][Ll][Ll]|[Ss][Ii][Mm][Uu][Ll][Aa][Tt]" }
+          ] }
+        },
+        "physicalOperator": { "$ref": "#/$defs/text" },
+        "authorizedFromUtc": { "$ref": "#/$defs/utc" },
+        "authorizedUntilUtc": { "$ref": "#/$defs/utc" },
+        "disposableNonProduction": { "const": true },
+        "filesystem": { "const": "ext4" },
+        "nvme": { "const": true },
+        "osync": { "const": "on" },
+        "evidence": { "$ref": "#/$defs/evidencePaths" },
+        "recoveryLimitSeconds": { "$ref": "#/$defs/positive" },
+        "faultWindows": {
+          "type": "object",
+          "required": ["admission", "staging", "object-write", "group-commit"],
+          "propertyNames": { "enum": ["admission", "staging", "object-write", "group-commit"] },
+          "additionalProperties": { "$ref": "#/$defs/faultWindowPass" }
+        }
+      }
+    },
+    "faultWindowPass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict", "cutUtc", "checkpointUtc", "physicalCutWitnessed", "bootIdBefore", "bootIdAfter",
+        "witnessedAdmissions", "verifiedAdmissions", "witnessedPublications", "verifiedPublications", "verifiedBytes",
+        "interruptedGroups", "visibleCompleteGroups", "hiddenGroups", "partialGroupsExposed", "sha256Mismatches",
+        "silentDataCorruption", "silentCatalogCorruption", "verificationSeconds", "verificationMbps", "elapsedFromCutSeconds"
+      ],
+      "properties": {
+        "verdict": { "const": "pass" },
+        "cutUtc": { "$ref": "#/$defs/utc" },
+        "checkpointUtc": { "$ref": "#/$defs/utc" },
+        "physicalCutWitnessed": { "const": true },
+        "bootIdBefore": { "$ref": "#/$defs/bootId" },
+        "bootIdAfter": { "$ref": "#/$defs/bootId" },
+        "witnessedAdmissions": { "$ref": "#/$defs/positiveCount" },
+        "verifiedAdmissions": { "$ref": "#/$defs/positiveCount" },
+        "witnessedPublications": { "$ref": "#/$defs/positiveCount" },
+        "verifiedPublications": { "$ref": "#/$defs/positiveCount" },
+        "verifiedBytes": { "$ref": "#/$defs/positiveCount" },
+        "interruptedGroups": { "$ref": "#/$defs/count" },
+        "visibleCompleteGroups": { "$ref": "#/$defs/count" },
+        "hiddenGroups": { "$ref": "#/$defs/count" },
+        "partialGroupsExposed": { "const": 0 },
+        "sha256Mismatches": { "const": 0 },
+        "silentDataCorruption": { "const": 0 },
+        "silentCatalogCorruption": { "const": 0 },
+        "verificationSeconds": { "$ref": "#/$defs/positive", "maximum": 1800 },
+        "verificationMbps": { "$ref": "#/$defs/positive" },
+        "elapsedFromCutSeconds": { "$ref": "#/$defs/positive" }
+      }
+    },
+    "bootId": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])" },
+    "canaryPass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "labAuthorizationRef", "siteAuthorizationRef", "siteSignOffRef", "operator", "activeOwner", "qualificationEvidence",
+        "retentionStartUtc", "evidence", "rehearsal", "site"
+      ],
+      "properties": {
+        "labAuthorizationRef": { "$ref": "#/$defs/text" },
+        "siteAuthorizationRef": { "$ref": "#/$defs/text" },
+        "siteSignOffRef": { "$ref": "#/$defs/text" },
+        "operator": { "$ref": "#/$defs/text" },
+        "activeOwner": { "$ref": "#/$defs/text" },
+        "qualificationEvidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["populated", "powerLoss"],
+          "properties": {
+            "populated": { "$ref": "#/$defs/artifactPath" },
+            "powerLoss": { "$ref": "#/$defs/artifactPath" }
+          }
+        },
+        "retentionStartUtc": { "$ref": "#/$defs/utc" },
+        "evidence": { "$ref": "#/$defs/evidencePaths" },
+        "rehearsal": {
+          "$ref": "#/$defs/canaryObserved",
+          "properties": { "stages": { "prefixItems": [{ "const": "identify-disposable" }] } }
+        },
+        "site": {
+          "$ref": "#/$defs/canaryObserved",
+          "properties": { "stages": { "prefixItems": [{ "const": "identify-site" }] } }
+        }
+      }
+    },
+    "canaryObserved": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stages", "obsoleteInactiveAfterHostRestart", "emptyHistoryAndHeldStartVerified", "preResumeFixForwardVerified",
+        "firstAdmissionRecovered", "operatorChecksVerified", "independentBackupReadVerified", "expiryHeld", "peakWriters",
+        "centralRequests", "verifiedCaptures", "interruptionSeconds", "interruptionLimitSeconds", "minimumFreeBytes",
+        "freeBytesFloor", "observationSeconds", "observationMinimumSeconds", "archiveState"
+      ],
+      "properties": {
+        "stages": {
+          "type": "array", "minItems": 9, "items": false,
+          "prefixItems": [
+            { "type": "string" }, { "const": "stop-obsolete" }, { "const": "reboot-and-check" },
+            { "const": "install-held" }, { "const": "fault-before-resume" }, { "const": "fix-forward-held" },
+            { "const": "resume-and-fault-first-admission" }, { "const": "recover-new-layout" }, { "const": "resume-and-verify" }
+          ]
+        },
+        "obsoleteInactiveAfterHostRestart": { "const": true },
+        "emptyHistoryAndHeldStartVerified": { "const": true },
+        "preResumeFixForwardVerified": { "const": true },
+        "firstAdmissionRecovered": { "const": true },
+        "operatorChecksVerified": { "const": true },
+        "independentBackupReadVerified": { "const": true },
+        "expiryHeld": { "const": true },
+        "peakWriters": { "const": 1 },
+        "centralRequests": { "const": 0 },
+        "verifiedCaptures": { "type": "integer", "minimum": 2 },
+        "interruptionSeconds": { "$ref": "#/$defs/positive", "maximum": 1800 },
+        "interruptionLimitSeconds": { "$ref": "#/$defs/positive", "maximum": 1800 },
+        "minimumFreeBytes": { "$ref": "#/$defs/positiveCount" },
+        "freeBytesFloor": { "$ref": "#/$defs/positiveCount" },
+        "observationSeconds": { "$ref": "#/$defs/positive" },
+        "observationMinimumSeconds": { "$ref": "#/$defs/positive" },
+        "archiveState": { "enum": ["disabled", "reachable"] }
+      }
+    }
+  }
+}

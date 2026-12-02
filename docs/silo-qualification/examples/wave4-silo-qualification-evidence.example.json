@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "executionMode": "synthetic-example",
+  "verdict": "blocked",
+  "recordedAt": "2026-12-01T00:00:00Z",
+  "release": {
+    "tag": "v0.10.0-beta.1",
+    "stateContract": "cameraagent-silo-state-v1",
+    "stockSiloIndexDigest": "sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
+  },
+  "tracks": {
+    "populated": {
+      "verdict": "blocked",
+      "note": "Synthetic placeholder pending Roy's target and release decisions and paired installed trials."
+    },
+    "powerLoss": {
+      "verdict": "blocked",
+      "note": "Synthetic placeholder pending separate authorization of the device, physical cut method, operator and window."
+    },
+    "canary": {
+      "verdict": "blocked",
+      "note": "Synthetic placeholder pending qualified release evidence, installed rehearsal and the separate site decision."
+    }
+  },
+  "artifacts": []
+}
