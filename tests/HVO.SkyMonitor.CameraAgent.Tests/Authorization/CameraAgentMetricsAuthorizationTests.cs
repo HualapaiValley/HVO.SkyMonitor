@@ -157,8 +157,8 @@ public sealed partial class CameraAgentMetricsAuthorizationTests
             "outcome=\"incomplete\"", "le=\"0.001", "camera_agent_workload_scene_metadata_bytes_bucket",
             "dotnet_process_cpu_time_seconds_total", "dotnet_process_memory_working_set_bytes",
             "dotnet_gc_heap_total_allocated_bytes_total", "dotnet_gc_last_collection_heap_size_bytes",
-            "dotnet_gc_pause_time_seconds_total", "# TYPE dotnet_thread_pool_queue_length gauge",
-            "# TYPE dotnet_thread_pool_thread_count gauge",
+            "dotnet_gc_pause_time_seconds_total", "# TYPE dotnet_thread_pool_queue_length_total counter",
+            "# TYPE dotnet_thread_pool_thread_count_total counter",
             "camera_agent_ingress_accepting", "http_server_request_duration_seconds_bucket"
         })
         {
