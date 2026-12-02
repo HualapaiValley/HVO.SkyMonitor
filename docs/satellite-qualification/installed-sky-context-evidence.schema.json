@@ -105,10 +105,7 @@
               "results": {
                 "properties": {
                   "arrivalToPublicationP95Seconds": { "maximum": 5 },
-                  "fabricatedTrackOnMissingTimeCount": { "const": 0 },
-                  "drawableOverlayOnMissingTimeCount": { "const": 0 },
-                  "withheldRawReopened": { "const": true },
-                  "recoveryExactCaptureObserved": { "const": true },
+                  "withheldTimeCaptureCount": { "const": 0 },
                   "trackReplayByteIdentical": { "const": true }
                 }
               }
@@ -221,12 +218,7 @@
               "if": { "properties": { "verdict": { "not": { "const": "fail" } } } },
               "then": {
                 "properties": {
-                  "results": {
-                    "properties": {
-                      "w1": { "$ref": "#/$defs/workloadWithoutDegradedInputMisses" },
-                      "w2": { "$ref": "#/$defs/workloadWithoutDegradedInputMisses" }
-                    }
-                  }
+                  "results": { "$ref": "#/$defs/cadenceResultsWithoutDegradedInputMisses" }
                 }
               }
             }
@@ -357,7 +349,14 @@
       "then": {
         "properties": {
           "phases": {
-            "properties": { "configuredCadence": { "required": ["results"] } }
+            "properties": {
+              "configuredCadence": {
+                "required": ["results"],
+                "properties": {
+                  "results": { "$ref": "#/$defs/cadenceResultsWithoutDegradedInputMisses" }
+                }
+              }
+            }
           }
         }
       }
@@ -771,6 +770,7 @@
         "arrivalToPublicationP95Seconds",
         "arrivalToPublicationMaxSeconds",
         "deadlineMissCount",
+        "degradedInputCaptureCount",
         "degradedInputIncompleteCount",
         "cadenceViolationCount",
         "silentDegradationCount",
@@ -802,9 +802,13 @@
           "$ref": "#/$defs/count",
           "description": "Scored captures without a complete required causal result before the earlier of the next actual buffer or five seconds."
         },
+        "degradedInputCaptureCount": {
+          "$ref": "#/$defs/count",
+          "description": "Deliberately degraded exposures scored within this arm's continuous capture block, including complete and incomplete results."
+        },
         "degradedInputIncompleteCount": {
           "$ref": "#/$defs/count",
-          "description": "Subset of deadlineMissCount with deliberately degraded inputs and an incomplete required causal result, including on-time incomplete statuses."
+          "description": "Subset of degradedInputCaptureCount and deadlineMissCount with an incomplete required causal result, including on-time incomplete statuses."
         },
         "cadenceViolationCount": { "$ref": "#/$defs/count" },
         "silentDegradationCount": { "$ref": "#/$defs/count" },
@@ -823,12 +827,27 @@
         "minFreeDiskBytes": { "$ref": "#/$defs/count" },
         "pendingWorkAtDrain": { "$ref": "#/$defs/count" }
       },
-      "if": { "properties": { "degradedInputIncompleteCount": { "minimum": 1 } } },
-      "then": {
-        "properties": {
-          "scoredCaptureCount": { "minimum": 1 },
-          "deadlineMissCount": { "minimum": 1 }
+      "x-countOrder": ["degradedInputIncompleteCount", "degradedInputCaptureCount", "scoredCaptureCount"],
+      "allOf": [
+        {
+          "if": { "properties": { "degradedInputCaptureCount": { "minimum": 1 } } },
+          "then": { "properties": { "scoredCaptureCount": { "minimum": 1 } } }
+        },
+        {
+          "if": { "properties": { "degradedInputIncompleteCount": { "minimum": 1 } } },
+          "then": {
+            "properties": {
+              "degradedInputCaptureCount": { "minimum": 1 },
+              "deadlineMissCount": { "minimum": 1 }
+            }
+          }
         }
+      ]
+    },
+    "cadenceResultsWithoutDegradedInputMisses": {
+      "properties": {
+        "w1": { "$ref": "#/$defs/workloadWithoutDegradedInputMisses" },
+        "w2": { "$ref": "#/$defs/workloadWithoutDegradedInputMisses" }
       }
     },
     "workloadWithoutDegradedInputMisses": {
@@ -852,6 +871,7 @@
     "passingEnabledCadenceArm": {
       "$ref": "#/$defs/passingCadenceArm",
       "properties": {
+        "degradedInputCaptureCount": { "minimum": 1 },
         "drawableLayerCount": { "minimum": 1 }
       }
     },

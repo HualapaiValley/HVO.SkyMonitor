@@ -21,7 +21,7 @@ software validation receipt and its relationship to that deployed commit in
 | #529 | Bounded orbital engine and CameraAgent's retained capture-track and layer products. | Verify the timing-provenance, legacy replay and population qualification slice, including the timing compatibility of the #530 consumer. [#529](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529) |
 | #530 | Causal extraction and association, durable review and held-out software evaluation. The merged host consumes a supplied retrospective packet. | Verify Slice 4 production of retrospective packets from selected local evidence and the interrupted-publication retry. [Review runbook](../runbooks/causal-satellite-review.md#record-or-revisit-a-decision) · [#530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530) |
 | #526 (closed 2026-12-02) | Exposure-source measurement and one-to-one catalog association, with retained measured and expected presentation. The shared vocabulary already includes `no-measured-source`. | Verify the deployed release includes the merged #2283 closeout or its successor for three-way mask disposition, native-raster accuracy and archive/replay byte identity. [#526 closure](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/526#issuecomment-7341967597) · [#2283](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2283) |
-| #1395 | Causal and centered cadence measurement contracts, Silo integration and contention fixtures from Slices 1–3. | Verify Slice 4's population/confuser evidence and the W2 coverage/integration correction. Keep the W2 frozen-slot and drain assertions and all reported late/incomplete results in the record. [#1395](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) |
+| #1395 | Causal and centered cadence measurement contracts, Silo integration and contention fixtures from Slices 1–3. | Verify Slice 4's population/confuser evidence and the W2 coverage/integration correction. In #2285's enabled run, 12 of 26 scored exposures had complete causal results. Roy's ruling counts the incomplete results due to the track and candidate caps as misses, so the run fails the five-second gate. Keep the W2 frozen-slot and drain assertions and all reported late/incomplete results in the record. [#2285](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2285) · [Roy's ruling](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7341962493) · [#1395](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) |
 
 The installed-Silo reference fixture used VirtualSky, eight buffers per arm and
 an isolated versioned stock bucket on Linux x64. All 32 exact raw versions
@@ -38,7 +38,7 @@ each rig and window used for the intended claim.
 | Prerequisite | Receipt to retain |
 | --- | --- |
 | #1107 physical optical calibration | `opticalCalibrationReceipt` records the accepted camera/lens/readout/site profile, independent held-out residuals and uncertainty, accepted calibration and catalog identities, and the active calibration revision. Use the actual optical profile and supported shutter range. [#1107](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1107) · [Session calibration](../astronomy/session-optical-calibration-v1.md) |
-| #1710 physical GPS/PPS timing | `gpsPpsReceipt` binds the installed receiver and PPS path to independently measured UTC offset, uncertainty and loss/reacquisition, with clock status covering the exposures. Retain the active source as well as the actual PPS measurement. NMEA arrival includes serial delay, and a joined GPS fix and PPS observation has its own uncertainty. [#1710](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1710) · [GPS/PPS contract](../time-sync/gps-preparation.md#pps-receiver-contract) |
+| #2300 physical GPS/PPS timing | `gpsPpsReceipt` binds the installed receiver and PPS path to independently measured UTC offset, uncertainty and loss/reacquisition, with clock status covering the exposures. Retain the active source as well as the actual PPS measurement. NMEA arrival includes serial delay, and a joined GPS fix and PPS observation has its own uncertainty. [#2300](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2300) · [GPS/PPS contract](../time-sync/gps-preparation.md#pps-receiver-contract) |
 | #1975 fresh Silo canary | `siloCanaryReceipt` binds the approved release and SHA256SUMS/provenance to the fresh instance, sole capture owner, versioned stock store, retained first admission, restart/recovery, independent backup read and real-night capture IDs. Verify authenticated readiness and exact raw reopen on the new layout. Keep initial destructive expiry held until cleared by the canary owner. [#1975](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1975) · [Canary sequence](../runbooks/cameraagent-silo-canary-cutover.md#disposable-host-and-authorized-site-sequence) |
 
 Use the authorized observing window and the canary's approved recovery plan.
@@ -46,11 +46,10 @@ If a receipt, required software closeout or physical observation is missing,
 record the gap and preserve what was collected. Use `blocked` for missing
 evidence and `fail` for an observed acceptance violation. A failed phase makes
 the run `fail` even if other evidence is missing. Preserve failed artifacts and the
-capture owner's ability to recover the new installation. Conduct deliberate
-fault drills in a separately authorized window or isolated installed test
-instance with its own raw evidence and a single camera writer. Place
-deliberately degraded-input exposures in scored slots of the applicable
-qualification arm. Apply the same five-second gate in the fault window.
+capture owner's ability to recover the new installation. Obtain separate
+authorization for fault drills and use a single camera writer. Schedule
+deliberate input degradation in scored slots within the applicable arm's
+continuous capture block and retain the exact raw evidence.
 
 ## Set up the recorder and freeze the workload
 
@@ -70,9 +69,9 @@ qualification arm. Apply the same five-second gate in the fault window.
    and/or W2 profiles and bind each to its physical receipts. Record active
    calibration/clock/horizon and cloud-mask evidence, catalog/time inputs, the
    declared object population and the query, detector and renderer bounds.
-   Freeze the degraded-input scenarios and their scored slots in the
-   applicable arms, including any separately authorized drills. Cover stale
-   or missing data, poor clock or geometry and clipped tracks.
+   Freeze the degraded-input scenarios and their scored slots within the
+   applicable capture blocks. Cover stale or missing data, poor clock or
+   geometry, clipped tracks and track or candidate population-cap exhaustion.
    Predeclare the held-out selection, truth sources, thresholds and
    denominators before viewing scored results. [#1395 workload and acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
    · [Canonical workloads](../planning/performance-validation.md#2-canonical-workloads)
@@ -199,9 +198,9 @@ minimum attempt gap between each pair of successive successful fetches.
    samples, their readout transforms and separate drawable segments across
    clipping/discontinuities. Repeat from the retained input packet and verify
    track and product bytes. Store node, queue and rendering measurements.
-   A Phase 2 pass requires Phase 5's full arrival-to-publication results for
-   every declared profile, regardless of the run verdict. Phase 5 determines
-   whether the declared workload met the five-second gate. [Capture time binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureSatelliteTracksProcessingStep.cs)
+   A Phase 2 pass requires Phase 5's full arrival-to-publication results and
+   zero degraded-input incompletes across all declared arms, regardless of
+   the run verdict. Phase 5 applies the full five-second cadence gate. [Capture time binding](../../src/HVO.SkyMonitor.CameraAgent.Common/Capture/Processing/CaptureSatelliteTracksProcessingStep.cs)
    · [Recipe](../../src/HVO.SkyMonitor.Processing/CaptureOrbitalPredictionRecipe.cs)
    · [Numerical engine](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalPredictionEngine.cs)
 3. Exercise the declared time-input fault scenarios in the enabled arm's
@@ -210,10 +209,11 @@ minimum attempt gap between each pair of successive successful fetches.
    exact raw version. If the required prediction is withheld, confirm
    `Unavailable`, zero tracks and zero drawable segments in both capture and
    centered presentations. Report these captures in `withheldTimeCaptureCount`
-   and in the enabled arm's `degradedInputIncompleteCount` and
-   `deadlineMissCount`. Record zero for `withheldTimeCaptureCount` if no scored
-   exposure had its required prediction withheld in this control. Include the
-   reason and the readback/recovery fields when the count is positive. Record
+   and in the enabled arm's `degradedInputCaptureCount`,
+   `degradedInputIncompleteCount` and `deadlineMissCount`. Record zero for
+   `withheldTimeCaptureCount` if no scored exposure had its required
+   prediction withheld in this control. Include the reason and the
+   readback/recovery fields when the count is positive. Record
    `withheldTimeReason` using an eligible CameraAgent code
    `TimeInputsUnavailable:Disabled`, `TimeInputsUnavailable:OverrideIncomplete`,
    `TimeInputsUnavailable:OverrideInvalid`, `TimeInputsUnavailable:BundledInvalid`,
@@ -238,7 +238,9 @@ minimum attempt gap between each pair of successive successful fetches.
    requested/visited/evaluated/projected objects, selected records, counts
    clipped by each cap, interval/sample coverage, runtime and memory. Require
    explicit partial/unavailable under exhausted bounds and account for omitted
-   catalog populations. [Timed prediction products](../contracts/orbital-elements-v1.md#timed-prediction-and-pass-products)
+   catalog populations. Treat track and candidate population-cap exhaustion
+   as degraded-input scenarios. Each resulting incomplete required product
+   counts as a five-second deadline miss. [Timed prediction products](../contracts/orbital-elements-v1.md#timed-prediction-and-pass-products)
    · [Illumination contract](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalPredictionProducts.cs)
    · [Work accounting](../astronomy/orbital-work-accounting-v1.md)
 
@@ -359,11 +361,13 @@ the extra receipts in `additionalFiles` and mapping them to their profiles in
 `workloadPlan`. Run sequential baseline and satellite-enabled arms within
 the run window for every declared profile. Keep sustained, predeclared dark
 capture blocks with ordinary storage and background load. Phase 5 passes
-when every declared profile meets the gates in both arms. Include one
-workload summary per declared profile in `results`. If an arm summary is
-unavailable, retain its partial traces in the evidence and explain the gap
-in the phase note. An incomplete result from deliberately degraded input
-makes the cadence phase and run `fail`, even if some summaries are unavailable.
+when every declared profile meets the gates in both arms. Include both arm
+summaries for each declared profile when reporting `results`. If a summary
+is unavailable, omit `results`, retain the partial traces and record the gap
+and any observed acceptance violation in the phase note. Use `fail` for the
+cadence phase and run when a deliberately degraded exposure yields an
+incomplete required result. The validator enforces those verdicts when an
+arm summary reports the incomplete result.
 For Pi 5 ARM64 or a W6 claim use separately observed native hardware and the
 declared workload. Record any separately authorized coverage with the exact rig.
 [Performance workloads](../planning/performance-validation.md#2-canonical-workloads)
@@ -380,6 +384,8 @@ declared workload. Record any separately authorized coverage with the exact rig.
    centered reference. Apply the longer sustained window frozen in the
    workload. Record `observedSeconds` as monotonic elapsed time for that
    arm's capture block, including the counted warm-up and successor captures.
+   Run the degraded-input drills in the frozen scored slots within that block
+   and include those captures in the same cadence and duration checks.
    Record the drain separately. Use a positive `budgets.maxStartIntervalSeconds`
    at least as large as `targetIntervalSeconds`. CameraAgent schedules each
    start from the previous actual start. In a passing arm the scheduled and
@@ -401,11 +407,13 @@ declared workload. Record any separately authorized coverage with the exact rig.
    can be complete. An incomplete, missing or late required result is a
    deadline miss. Incomplete results from deliberately degraded input count
    against the five-second qualification even when the incomplete status
-   was published on time. Keep every deliberately degraded-input exposure
-   in `scoredCaptureCount` for its arm, including in separately authorized
-   fault windows. Count each incomplete result once in `deadlineMissCount`
-   and in its `degradedInputIncompleteCount` subset. A passing arm requires
-   both counts to be zero. [Roy's #1395 ruling](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7341962493)
+   was published on time. Score every deliberately degraded exposure in the
+   arm's capture block. Count each in both `degradedInputCaptureCount` and
+   `scoredCaptureCount`, regardless of completeness. Count each degraded-input
+   incomplete once in `degradedInputIncompleteCount` and `deadlineMissCount`.
+   A cadence pass requires at least one degraded-input capture in each
+   declared enabled arm and zero deadline misses and degraded-input
+   incompletes in both arms of every declared profile. [Roy's #1395 ruling](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7341962493)
 
    Reopen and checksum the exact current artifacts. Include hash,
    admission, queue wait, preparation, compute, render, commit and local
@@ -460,15 +468,15 @@ declared workload. Record any separately authorized coverage with the exact rig.
    specific to Coverlet-instrumented W2. Use the 60 s guard or the tighter
    site budget for this live protocol. [Installed guard and measurements](../validation/satellite-cadence-1395-installed.md#workload)
    · [Centered fixture limits](../validation/satellite-cadence-1395.md#deterministic-faults)
-6. Exercise cold startup, overload, cancellation and restart in the fault
-   window with the declared durations and the active storage layout. Check
+6. Exercise cold startup, overload, cancellation and restart with the
+   declared durations and the active storage layout. Schedule cold startup
+   before the capture block and restart after it. Exercise the deliberately
+   degraded-input drills in scored slots within the applicable arm. Check
    that capacity and incomplete outcomes are explicit, exact raw admissions
    remain readable and pending work resumes or expires within its original
    bound. Reopen one exact raw and centered revision after restart. Run a
    healthy successor control and record its fresh identity and publication
-   time. Include deliberately degraded-input exposures from these drills
-   in the scored totals. Record the capture owner's recovery signoff in the
-   cadence artifact.
+   time. Record the capture owner's recovery signoff in the cadence artifact.
 
 The capture-control meter reports
 `camera_agent.capture_control.segment.duration` and
@@ -529,8 +537,11 @@ replacing exact Silo versions.
 
 Validate with the [Draft 2020-12 schema](installed-sky-context-evidence.schema.json)
 and the following Python 3.9+ validator on Linux. Install
-`jsonschema >= 4.0` in the validation environment. The checker accepts the
-CameraAgent RFC 3339 profile with offsets and zero or 1–9 fractional digits.
+`jsonschema >= 4.0` in the validation environment. Use the inline validator
+for full validation. It implements the schema's `x-countOrder` keyword to
+enforce `0 <= degradedInputIncompleteCount <= degradedInputCaptureCount <= scoredCaptureCount`.
+The checker accepts the CameraAgent RFC 3339 profile with offsets and zero or
+1–9 fractional digits.
 It checks calendar validity with Python's datetime. Record leap-second
 provenance in the time inputs, since the timestamp profile uses ordinary
 seconds 00–59. Use finite floating-point values in double range. The validator
@@ -594,8 +605,19 @@ def is_integer(checker, value):
     return Draft202012Validator.TYPE_CHECKER.is_type(value, "integer")
 
 
+def validate_count_order(validator, fields, instance, _schema):
+    if not validator.is_type(instance, "object"):
+        return
+    for lower, upper in zip(fields, fields[1:]):
+        lower_count, upper_count = instance.get(lower), instance.get(upper)
+        if (validator.is_type(lower_count, "integer") and validator.is_type(upper_count, "integer")
+                and lower_count > upper_count):
+            yield ValidationError(f"{lower} exceeds {upper}", path=(lower,))
+
+
 ExactValidator = extend(
     Draft202012Validator,
+    validators={"x-countOrder": validate_count_order},
     type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", is_integer),
 )
 formats = FormatChecker()

@@ -8,7 +8,7 @@
     "startedUtc": "2026-12-02T00:00:00.1Z",
     "endedUtc": "2026-12-03T12:00:00.000000001Z"
   },
-  "note": "All run identities and observations are invented. One W2 enabled exposure with withheld time inputs returned an on-time incomplete status and counts as a five-second deadline miss. The hashed schema demonstrates bundle validation.",
+  "note": "All run identities and observations are invented. Both enabled arms scored degraded inputs within their capture blocks. One W2 enabled exposure with withheld time inputs returned an on-time incomplete status and counts as a five-second deadline miss. The hashed schema demonstrates bundle validation.",
   "disclaimer": "Synthetic schema validation fixture only — NOT a live-sky or installed-hardware qualification run.",
   "software": {
     "baselineCommitSha": "1111111111111111111111111111111111111111",
@@ -115,6 +115,7 @@
             "arrivalToPublicationP95Seconds": 2.6,
             "arrivalToPublicationMaxSeconds": 2.8,
             "deadlineMissCount": 0,
+            "degradedInputCaptureCount": 0,
             "degradedInputIncompleteCount": 0,
             "cadenceViolationCount": 0,
             "silentDegradationCount": 0,
@@ -143,6 +144,7 @@
             "arrivalToPublicationP95Seconds": 3.5,
             "arrivalToPublicationMaxSeconds": 4.2,
             "deadlineMissCount": 0,
+            "degradedInputCaptureCount": 13,
             "degradedInputIncompleteCount": 0,
             "cadenceViolationCount": 0,
             "silentDegradationCount": 0,
@@ -191,6 +193,7 @@
             "arrivalToPublicationP95Seconds": 3.1,
             "arrivalToPublicationMaxSeconds": 3.4,
             "deadlineMissCount": 0,
+            "degradedInputCaptureCount": 0,
             "degradedInputIncompleteCount": 0,
             "cadenceViolationCount": 0,
             "silentDegradationCount": 0,
@@ -219,6 +222,7 @@
             "arrivalToPublicationP95Seconds": 4.6,
             "arrivalToPublicationMaxSeconds": 4.9,
             "deadlineMissCount": 1,
+            "degradedInputCaptureCount": 1,
             "degradedInputIncompleteCount": 1,
             "cadenceViolationCount": 0,
             "silentDegradationCount": 0,
@@ -245,7 +249,7 @@
     "additionalFiles": [
       {
         "path": "installed-sky-context-evidence.schema.json",
-        "sha256": "cce9fe413cdcc41cd0049707e0b7099d201ac549d3b31dc24f98c568145f04fa"
+        "sha256": "beb98dbc10ce9b50a4e05c78968212612cae4a843c8e951795d2381aa153817d"
       }
     ]
   }
