@@ -38,14 +38,8 @@ if args[0] == "reportgenerator":
     if status:
         sys.exit(status)
     reports = next(arg.removeprefix("-reports:") for arg in args if arg.startswith("-reports:")).split(";")
-    receipts = []
-    for report in reports:
-        try:
-            ET.parse(report)
-        except (OSError, ET.ParseError) as error:
-            print(f"2026-12-02T11:20:31: Error during reading report '{report}': {error}")
-        else:
-            receipts.append(str(Path(report).absolute()))
+    # ReportGenerator 5.5.11 emits receipts even when no parser recognizes the content.
+    receipts = [str(Path(report).absolute()) for report in reports]
     if "FIXTURE_PARSE_RECEIPTS" in os.environ:
         receipts = json.loads(os.environ["FIXTURE_PARSE_RECEIPTS"])
     for index, report in enumerate(receipts, start=1):
@@ -488,14 +482,43 @@ class EnforceTests(ScriptFixture):
                            f"Fixture parser rejected {self.report}")
         self.assertEqual(self.calls(), [self.gate_call("--development-v1", self.baseline, self.report)])
 
-    def test_corrupt_raw_report_fails_even_when_the_merger_produces_output(self):
-        corrupt = self.write_report("corrupt.xml", "<coverage>")
-        result = self.enforce(self.raw, corrupt)
-        self.assert_result(result, 1, "ReportGenerator input integrity failed")
-        self.assertIn(f"Error during reading report '{corrupt}'", result.stdout)
-        self.assertIn(f"missing={[str(self.caller / corrupt)]}", result.stderr)
-        merge, = self.calls()
-        self.assertFalse(self.merge_directory(merge).exists())
+    def assert_invalid_raw_report(self, content):
+        report = "invalid report.xml"
+        (self.caller / report).write_bytes(content)
+        for profile in ((), ("--development-v1",)):
+            with self.subTest(profile=profile):
+                result = self.enforce(*profile, self.raw, report)
+                self.assert_result(result, 1, f"Invalid Cobertura report '{report}'")
+                self.assertEqual(self.calls(), [])
+
+    def test_empty_raw_report_is_rejected_before_dotnet(self):
+        self.assert_invalid_raw_report(b"")
+
+    def test_foreign_xml_raw_report_is_rejected_before_dotnet(self):
+        self.assert_invalid_raw_report(b"<foo/>")
+
+    def test_binary_raw_report_is_rejected_before_dotnet(self):
+        self.assert_invalid_raw_report(b"\xa3\x00\xc7\xe1\x04\xff")
+
+    def test_truncated_raw_report_is_rejected_before_dotnet(self):
+        self.assert_invalid_raw_report(b"<coverage><packages />")
+
+    def test_non_utf8_raw_report_is_rejected_before_dotnet(self):
+        for encoding in ("utf-16", "utf-16-le", "iso-8859-1"):
+            with self.subTest(encoding=encoding):
+                xml = f'<?xml version="1.0" encoding="{encoding}"?>\n<!-- café -->{COBERTURA}'
+                self.assert_invalid_raw_report(xml.encode(encoding))
+
+    def test_raw_report_requires_exactly_one_direct_packages_element(self):
+        for children in ("", "<packages /><packages />", "<wrapper><packages /></wrapper>"):
+            with self.subTest(children=children):
+                self.assert_invalid_raw_report(f"<coverage>{children}</coverage>".encode("utf-8"))
+
+    def test_duplicate_raw_report_paths_are_rejected_before_dotnet(self):
+        for path in (self.raw, f"./{self.raw}"):
+            with self.subTest(path=path):
+                self.assert_result(self.enforce(self.raw, path), 2, f"Duplicate report path: {path}")
+                self.assertEqual(self.calls(), [])
 
     def test_ambiguous_raw_report_paths_are_rejected_before_dotnet(self):
         for name in ('report;other.xml', 'report,other.xml', 'report"quoted".xml', 'report*.xml', 'report?.xml',

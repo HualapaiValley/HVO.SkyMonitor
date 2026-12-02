@@ -77,6 +77,33 @@ run_coverage_gate() {
 if [[ "$already_merged" == true ]]; then
   merged_report="$1"
 else
+  # ReportGenerator can log a receipt without recognizing the input format.
+  python3 -B - "$@" <<'PYVALIDATE'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+seen = set()
+for report in sys.argv[1:]:
+    try:
+        path = Path(report).resolve(strict=True)
+        if path in seen:
+            print(f"Duplicate report path: {report}", file=sys.stderr)
+            sys.exit(2)
+        seen.add(path)
+
+        contents = path.read_bytes()
+        # Reject non-UTF-8 bytes, including NULs in BOM-less UTF-16.
+        contents.decode("utf-8")
+        if b"\0" in contents:
+            raise ValueError("NUL byte in UTF-8 XML")
+        root = ET.fromstring(contents)
+        if root.tag != "coverage" or len(root.findall("packages")) != 1:
+            raise ValueError("expected a <coverage> root with exactly one <packages> child")
+    except (OSError, ValueError, LookupError, ET.ParseError) as error:
+        raise SystemExit(f"Invalid Cobertura report '{report}': {error}")
+PYVALIDATE
+
   if [[ "$development_v1" == true ]]; then
     # This validator requires source roots under src/.
     run_coverage_gate --validate-reports "$baseline" "$@"
