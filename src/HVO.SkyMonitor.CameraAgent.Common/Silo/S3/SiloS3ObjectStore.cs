@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Mime;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Authentication;
@@ -70,6 +72,7 @@ internal sealed class SiloS3ObjectStore(
         {
             BucketName = Descriptor.Bucket,
             Key = request.Key,
+            ContentType = GetContentType(request),
             IfNoneMatch = "*",
             ChecksumAlgorithm = ChecksumAlgorithm.SHA256,
             ChecksumSHA256 = Convert.ToBase64String(Convert.FromHexString(request.Sha256)),
@@ -100,6 +103,21 @@ internal sealed class SiloS3ObjectStore(
                 throw new SiloChecksumRejectedException(request.Key);
             }
         }, cancellationToken, writeMayHaveLanded: true).ConfigureAwait(false);
+    }
+
+    private static string GetContentType(SiloPutRequest request)
+    {
+        // Silo records have .json keys. Payload keys encode retention class and digest, regardless of media type.
+        if (request.PayloadMediaType is null)
+        {
+            return request.Key.EndsWith(".json", StringComparison.Ordinal)
+                ? MediaTypeNames.Application.Json : MediaTypeNames.Application.Octet;
+        }
+
+        var isJson = MediaTypeHeaderValue.TryParse(request.PayloadMediaType, out var header) && header.MediaType is { } mediaType &&
+            (mediaType.Equals(MediaTypeNames.Application.Json, StringComparison.OrdinalIgnoreCase) ||
+             mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+        return isJson ? MediaTypeNames.Application.Json : MediaTypeNames.Application.Octet;
     }
 
     public async ValueTask<SiloOpenResult> OpenVersionAsync(string key, string versionId, CancellationToken cancellationToken)
