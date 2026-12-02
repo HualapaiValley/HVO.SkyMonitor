@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,8 @@ from uuid import UUID
 from xml.etree import ElementTree as ET
 
 
-driver = runpy.run_path(str(Path(__file__).resolve().with_name("ci:development-v1-unit")))
+DRIVER_PATH = Path(__file__).resolve().with_name("ci:development-v1-unit")
+driver = runpy.run_path(str(DRIVER_PATH))
 REPO_ROOT = driver["ROOT"]
 partition = driver["partition"]
 main = driver["main"]
@@ -71,10 +73,8 @@ class UnitContractTests(unittest.TestCase):
 
     def test_partition_rejects_invalid_inventory(self):
         for label, areas, cases in (
-            ("one shard", [self.areas[0]], self.cases),
             ("no Areas in shard", [*self.areas[:-1], []], self.cases),
             ("overlap", [*self.areas[:-1], ["Gallery", "Capture.Processing"]], self.cases),
-            ("case-insensitive overlap", [*self.areas[:-1], ["Gallery", "capture.processing"]], self.cases),
             ("unmapped Area", self.areas, [*self.cases, discovered(8, "NewArea")]),
             ("unmapped class", self.areas, [*self.cases, discovered(8, "Ignored") | {"Areas": []}]),
             ("duplicate discovery identity", self.areas, [*self.cases, self.cases[0]]),
@@ -84,34 +84,104 @@ class UnitContractTests(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(ValueError):
                 partition({"areaGroups": areas}, cases)
 
-    def test_method_group_moves_every_data_row_without_moving_other_methods(self):
+    def test_partition_requires_at_least_two_area_groups(self):
+        areas = ["Capture.Processing", "Modules.VirtualSky"]
+        cases = [discovered(index, area) for index, area in enumerate(areas, 1)]
+        for groups, inventory in (([], []), ([areas], cases)):
+            with self.subTest(groups=groups), self.assertRaisesRegex(ValueError, "at least two CameraAgent Area groups"):
+                partition({"areaGroups": groups}, inventory)
+        plan, _ = partition({"areaGroups": [[area] for area in areas]}, cases)
+        self.assertEqual(tuple(plan), names[:2])
+
+    def test_partition_rejects_case_insensitive_duplicate_areas(self):
+        areas = [*self.areas[:-1], ["Gallery", "capture.processing"]]
+        cases = [*self.cases, discovered(8, "capture.processing")]
+        with self.assertRaisesRegex(ValueError, "invalid or repeated CameraAgent Area 'capture.processing'"):
+            partition({"areaGroups": areas}, cases)
+
+    def test_method_group_moves_all_rows_of_two_methods_with_complementary_filters(self):
         method_group = {
-            "area": "Capture.Processing", "shard": names[1], "class": CLASS_NAME, "methods": ["Parameterized"],
+            "area": "Capture.Processing", "shard": names[1], "class": CLASS_NAME,
+            "methods": ["Parameterized", "Secondary"],
         }
         retained = discovered(8, "Capture.Processing", name=f"{CLASS_NAME}.ParameterizedOther")
+        mixed_case = discovered(9, "Capture.Processing", name=f"{CLASS_NAME.lower()}.SECONDARY")
         manifest = self.manifest | {"methodGroup": method_group}
-        cases = [*self.cases, retained]
+        cases = [*self.cases, retained, mixed_case]
         plan, filters = partition(manifest, cases)
         self.assertEqual(set(plan[names[0]]), {retained["Id"]})
-        self.assertEqual(set(plan[names[1]]), {test["Id"] for test in self.cases[:3]})
+        self.assertEqual(plan[names[1]], {test["Id"]: test["Name"] for test in [*self.cases[:3], mixed_case]})
         unit = driver["UNIT_FILTER"]
-        self.assertEqual(filters[names[0]], f"{unit}&((Area=Capture.Processing&FullyQualifiedName!={CLASS_NAME}.Parameterized))")
-        self.assertEqual(filters[names[1]], f"{unit}&(Area=Modules.VirtualSky|(Area=Capture.Processing&(FullyQualifiedName={CLASS_NAME}.Parameterized)))")
-        for invalid in ({"methods": ["Missing"]}, {"methods": ["Parameterized", "parameterized"]},
+        self.assertEqual(filters[names[0]],
+                         f"{unit}&((Area=Capture.Processing&FullyQualifiedName!={CLASS_NAME}.Parameterized"
+                         f"&FullyQualifiedName!={CLASS_NAME}.Secondary))")
+        self.assertEqual(filters[names[1]],
+                         f"{unit}&(Area=Modules.VirtualSky|(Area=Capture.Processing&"
+                         f"(FullyQualifiedName={CLASS_NAME}.Parameterized|FullyQualifiedName={CLASS_NAME}.Secondary)))")
+        duplicate_method = method_group | {"methods": ["Parameterized", "parameterized", "Secondary"]}
+        with self.assertRaisesRegex(ValueError, "repeated CameraAgent method in method group"):
+            partition(self.manifest | {"methodGroup": duplicate_method}, cases)
+        for invalid in ({"methods": ["Missing"]},
                         {"methods": ["Parameterized|Area=Gallery"]}, {"shard": names[0]},
                         {"shard": "cameraagent-shard-5"}, {"area": "Unmapped"}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 partition(self.manifest | {"methodGroup": method_group | invalid}, cases)
 
+    def write_execution_plan(self, evidence):
+        (evidence / "unit").mkdir(parents=True)
+        partitions, _ = partition(self.manifest, self.cases)
+        plan = {name: {"cases": cases, "assembly": str(evidence / name / "Camera.dll")}
+                for name, cases in partitions.items()}
+        for name, entry in plan.items():
+            write_results(evidence, name, entry["assembly"], entry["cases"])
+        (evidence / "cameraagent-shard-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        return plan
+
+    def test_verify_cli_loads_shard_evidence_and_rejects_duplicate_manifest_keys(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch).resolve()
+            evidence = repo / "evidence"
+            shard_map = repo / driver["SHARD_MAP"]
+            shard_map.parent.mkdir(parents=True)
+            script = shard_map.parent.parent / DRIVER_PATH.name
+            shutil.copy2(DRIVER_PATH, script)
+            self.write_execution_plan(evidence)
+            manifest = json.dumps(self.manifest)
+            shard_map.write_text(manifest, encoding="utf-8")
+
+            def invoke_verify():
+                env = {key: value for key, value in os.environ.items() if key != "DOCKER_HOST"}
+                return subprocess.run([sys.executable, str(script), "--verify", "."], cwd=evidence, env=env,
+                                      capture_output=True, text=True, timeout=10)
+
+            result = invoke_verify()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"{names[-1]}: 1 accounted cases", result.stdout)
+            self.assertIn("cover all 5 discovered Unit cases with zero duplicates or omissions", result.stdout)
+
+            duplicate_methods = (
+                f'{{"area": "Capture.Processing", "shard": "{names[1]}", "class": "{CLASS_NAME}", '
+                '"methods": ["Old"], "methods": ["Parameterized"]}'
+            )
+            for label, duplicate_keys in (
+                ("areaGroups", '{"areaGroups": [], ' + manifest[1:]),
+                ("methodGroup.methods", manifest[:-1] + f', "methodGroup": {duplicate_methods}' + "}"),
+            ):
+                with self.subTest(label=label):
+                    shard_map.write_text(duplicate_keys, encoding="utf-8")
+                    result = invoke_verify()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("repeated property in CameraAgent shard JSON", result.stderr)
+                    with (patch.dict(main.__globals__, ROOT=repo),
+                          patch.dict(os.environ, DOCKER_HOST=driver["DOCKER_DISABLED"]),
+                          patch.object(subprocess, "run", side_effect=AssertionError("Unexpected discovery")),
+                          self.assertRaisesRegex(ValueError, "repeated property in CameraAgent shard JSON")):
+                        main([str(evidence)])
+
     def test_execution_rejects_missing_malformed_extra_duplicate_and_foreign_results(self):
         with tempfile.TemporaryDirectory() as scratch:
             evidence = Path(scratch)
-            (evidence / "unit").mkdir()
-            partitions, _ = partition(self.manifest, self.cases)
-            plan = {name: {"cases": cases, "assembly": str(evidence / name / "Camera.dll")}
-                    for name, cases in partitions.items()}
-            for name, entry in plan.items():
-                write_results(evidence, name, entry["assembly"], list(entry["cases"]))
+            plan = self.write_execution_plan(evidence)
             with contextlib.redirect_stdout(io.StringIO()):
                 verify(evidence, plan, names)
             last = evidence / "unit" / f"{names[-1]}.trx"

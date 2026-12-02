@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -27,6 +28,17 @@ public sealed class SkyMonitorObservabilityExtensionsTests
 {
     private const string Category = "HVO.SkyMonitor.CameraAgent.Common";
     private const string BuildVersion = "0.0.0-dev+e5eb865e66b0e7343653b210f5841e029e99cf54";
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public void ExplicitTimeBucketsApplyOnlyToTimeHistograms()
+    {
+        using var meter = new Meter("view-contract");
+        var views = new SkyMonitorMetricViews();
+        Assert.IsInstanceOfType<ExplicitBucketHistogramConfiguration>(views.SelectView(meter.CreateHistogram<double>("duration", "s")));
+        Assert.IsNotInstanceOfType<ExplicitBucketHistogramConfiguration>(views.SelectView(meter.CreateObservableGauge("age", () => 1.0, "s")));
+        Assert.IsNotInstanceOfType<ExplicitBucketHistogramConfiguration>(views.SelectView(meter.CreateHistogram<long>("size", "By")));
+    }
 
     [TestMethod]
     [TestCategory("Unit")]
@@ -74,6 +86,40 @@ public sealed class SkyMonitorObservabilityExtensionsTests
         Assert.IsTrue(options.AdditionalMeterNames.Contains(
             "HVO.SkyMonitor.CameraAgent.ReplayRunner",
             StringComparer.Ordinal));
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public void AddSkyMonitorObservability_CollectsTheCausalSatelliteMeter()
+    {
+        const string meterName = "HVO.SkyMonitor.CameraAgent.CausalSatellite";
+        var builder = Host.CreateApplicationBuilder();
+        builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://127.0.0.1:1";
+        builder.AddSkyMonitorObservability();
+        using var exporter = new MeterNameExporter();
+        using var reader = new BaseExportingMetricReader(exporter);
+        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddReader(reader));
+        using var host = builder.Build();
+        _ = host.Services.GetRequiredService<MeterProvider>();
+        using var meter = new Meter(meterName);
+        meter.CreateCounter<long>("causal_satellite.revisions").Add(1);
+
+        Assert.IsTrue(reader.Collect());
+        var options = host.Services.GetRequiredService<IOptions<OtlpExportOptions>>().Value;
+        CollectionAssert.Contains(options.AdditionalMeterNames.ToArray(), meterName);
+        CollectionAssert.Contains(exporter.MeterNames.ToArray(), meterName);
+    }
+
+    private sealed class MeterNameExporter : BaseExporter<Metric>
+    {
+        internal HashSet<string> MeterNames { get; } = new(StringComparer.Ordinal);
+
+        public override ExportResult Export(in Batch<Metric> batch)
+        {
+            foreach (var metric in batch)
+                MeterNames.Add(metric.MeterName);
+            return ExportResult.Success;
+        }
     }
 
     [TestMethod]

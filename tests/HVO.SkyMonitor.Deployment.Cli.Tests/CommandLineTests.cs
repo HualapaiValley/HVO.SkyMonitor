@@ -44,13 +44,57 @@ public sealed class CommandLineTests
     }
 
     [TestMethod]
-    public void Parse_LocalReplayRunnerProfile_RequiresAnExplicitFilesystemLayout()
+    public void Parse_LocalReplayRunnerProfile_IsRejectedWithSilo()
     {
-        var request = CommandLine.Parse(ValidArguments.Concat([
-            "--storage-layout", "filesystem", "--replay-profile", "local-runner"
-        ]).ToArray());
+        var refusal = Assert.ThrowsExactly<InstallUsageException>(() =>
+            CommandLine.Parse([.. ValidArguments, "--storage-layout", "silo", "--replay-profile", "local-runner"]));
 
-        Assert.AreEqual(CameraAgentReplayProfile.LocalRunner, request.ReplayProfile);
+        Assert.AreEqual("--storage-layout silo supports only --replay-profile in-process.", refusal.Message);
+    }
+
+    [TestMethod]
+    [DataRow("filesystem")]
+    [DataRow("s3")]
+    public void Parse_RejectsUnsupportedStorageLayout(string layout)
+    {
+        var refusal = Assert.ThrowsExactly<InstallUsageException>(() =>
+            CommandLine.Parse([.. ValidArguments, "--storage-layout", layout]));
+
+        Assert.AreEqual("--storage-layout must be silo.", refusal.Message);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("--config", "\"Filesystem\"")]
+    [DataRow("--answers", "\"Filesystem\"")]
+    [DataRow("--config", "99")]
+    public void Parse_RejectsUnsupportedStorageLayoutInAnInputFile(string option, string layoutJson)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var json = new System.Text.Json.Nodes.JsonObject
+            {
+                ["friendlyName"] = "North Camera",
+                ["release"] = "/srv/hvo/release",
+                ["catalogBundle"] = "/srv/hvo/catalog.bundle",
+                ["storageLayout"] = System.Text.Json.Nodes.JsonNode.Parse(layoutJson)
+            };
+            if (option == "--answers")
+            {
+                json["schemaVersion"] = 1;
+                json["instanceId"] = Guid.NewGuid().ToString("D");
+            }
+            File.WriteAllText(path, json.ToJsonString());
+
+            var refusal = Assert.ThrowsExactly<InstallUsageException>(() => CommandLine.Parse(["cameraagent", "install", option, path]));
+
+            Assert.AreEqual("--storage-layout must be silo.", refusal.Message);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [TestMethod]

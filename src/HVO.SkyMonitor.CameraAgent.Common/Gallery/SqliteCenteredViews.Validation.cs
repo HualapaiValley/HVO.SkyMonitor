@@ -135,6 +135,14 @@ internal sealed partial class SqliteCenteredViews
 
         if (layer.Evidence is { } evidence)
             ValidateArtifact(evidence);
+        if (layer.Satellite is { } satellite &&
+            (layer.Key.Kind != OrbitalTrackPresentation.CenteredLayerKind || layer.Key.Scope != CenteredViewLayerScope.Contributor ||
+             layer.Evidence is null || layer.ObservedUtc is null ||
+             satellite.SchemaVersion != CaptureSatelliteProducts.StatusSchema || satellite.GeometryBasis != "ConfiguredRig" ||
+             satellite.PhysicalVisibility != "Unknown" || !IsValidSatelliteReadiness(layer, satellite) ||
+             !definition.Contributors.Single(member => member.Exposure.Capture.CaptureId == sourceId)
+                 .Exposure.MatchesRecordedMilliseconds(satellite.Exposure)))
+            throw new ArgumentException("Prediction status must describe the assessed contributor layer.", nameof(layer));
         if (layer.Readiness is CenteredViewReadiness.Ready or CenteredViewReadiness.Partial or CenteredViewReadiness.AssessedEmpty &&
             (layer.Evidence is null || layer.ObservedUtc is null || layer.EvidenceOrder == 0))
             throw new ArgumentException("Assessed layers must bind to a committed evidence product and observation time.", nameof(layer));
@@ -147,6 +155,15 @@ internal sealed partial class SqliteCenteredViews
             LayeredPresentationJson.Validate(drawable);
         }
     }
+
+    private static bool IsValidSatelliteReadiness(CenteredViewLayer layer, CaptureSatelliteStatusV1 status) => layer.Readiness switch
+    {
+        CenteredViewReadiness.Ready or CenteredViewReadiness.Partial => status.Renderable && layer.Drawable is not null,
+        CenteredViewReadiness.AssessedEmpty => !status.Renderable && status is { Status: "Complete", TrackCount: 0 },
+        CenteredViewReadiness.Incompatible => layer.Drawable is null && (!status.Renderable ||
+            layer.Reason is "centered.registration-map-unavailable" or "centered.segments-outside-registration"),
+        _ => false
+    };
 
     private static void ValidateArtifact(CenteredViewArtifact artifact)
     {

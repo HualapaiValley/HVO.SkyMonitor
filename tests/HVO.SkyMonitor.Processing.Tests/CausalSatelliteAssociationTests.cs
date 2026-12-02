@@ -53,6 +53,25 @@ public sealed class CausalSatelliteAssociationTests
     }
 
     [TestMethod]
+    public async Task ExactSnapshotStorageFailureIsDistinctFromMissingSnapshot()
+    {
+        var fixture = new CaptureSatelliteFixture();
+        var external = CaptureSatelliteProducts.SerializeInput(fixture.Evidence with { SnapshotRecords = null });
+        var predicted = await CaptureSatelliteProducts.PredictAsync(fixture.Evidence, fixture.Raw,
+            "satellites", CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(predicted);
+
+        var failed = CausalSatellitePredictionEvidence.Read(external, predicted.Payload,
+            OrbitalSnapshotReadResult.Unavailable(OrbitalSnapshotUnavailableReason.StorageUnavailable));
+        var missing = CausalSatellitePredictionEvidence.Read(external, predicted.Payload,
+            OrbitalSnapshotReadResult.Unavailable(OrbitalSnapshotUnavailableReason.UnknownIdentity));
+        Assert.AreEqual(CausalSatelliteReason.PredictionUnavailable, failed.Reason);
+        Assert.AreEqual(CausalSatelliteReason.MissingSnapshot, missing.Reason);
+        Assert.AreEqual(missing.Pin, failed.Pin);
+        Assert.IsNull(failed.Product);
+    }
+
+    [TestMethod]
     public void FrozenCrossingAndParallelAlternativesUseStableOrderingAndCap()
     {
         foreach (var competing in new[]
@@ -197,6 +216,7 @@ public sealed class CausalSatelliteAssociationTests
 
         var assessed = Run(output);
         Assert.AreEqual(CausalSatelliteReason.Compared, assessed.Reason);
+        Assert.AreEqual("causal-satellite-compatibility-v2", assessed.ThresholdVersion);
         var match = assessed.Candidates.Single();
         Assert.AreEqual(CausalSatelliteDisposition.LikelySatellite, match.Disposition);
         Assert.IsNull(solution.Uncertainty.Total.Covariance);
@@ -205,7 +225,6 @@ public sealed class CausalSatelliteAssociationTests
         Assert.AreEqual(PoseEnvelopePixels(solution.Uncertainty,
             3600 / Math.Min(scale.XArcsecondsPerPixel!.Value, scale.YArcsecondsPerPixel!.Value), radius),
             match.Alternatives.Single().Residuals.PosePixels!.Value, 1e-8);
-        CheckPosePropagation(solution.Uncertainty);
         var observation = TransientObservationFactory.CreateAssessmentObservation(new(match.CandidateId, ObservationId, 0, receipt));
         Assert.AreEqual(observation.EventId, match.EventId);
         Assert.AreEqual(observation.ExtractionIdentitySha256, assessed.ExtractionIdentitySha256);
@@ -361,20 +380,30 @@ public sealed class CausalSatelliteAssociationTests
         }
     }
 
-    private static void CheckPosePropagation(AstrometricFrameUncertainty available)
+    [TestMethod]
+    public async Task PoseEnvelopeUsesFractionalFocalScaleErrorAtTheCovarianceEstimate()
     {
+        var fixture = await MeasuredAstrometryFixture.CreateAtAsync(0, stellarFluxScale: .18).ConfigureAwait(false);
+        var outcome = await new ProcessingRecipeExecutor().ExecuteAsync(fixture.Request(options:
+            MeasuredAstrometryFixture.Options with { Uncertainty = new(SystematicPixelSigma: .05) })).ConfigureAwait(false);
+        var available = MeasuredAstrometryJson.Parse(outcome.Products.Single().Payload).Uncertainty!;
+        Assert.IsTrue(available.IsAvailable);
+
         var fit = available.ConditionalFit with
         { BoresightStandardErrorDegrees = .001, RollStandardErrorDegrees = .10, FocalScaleStandardError = .002 };
         var systematic = available.Systematic with
         { BoresightStandardErrorDegrees = .002, RollStandardErrorDegrees = .20, FocalScaleStandardError = .004 };
         var fallback = available with { ConditionalFit = fit, Systematic = systematic };
 
-        // A narrow-field plate scale amplifies pointing error while roll only moves the trail's near-axis radius.
-        Assert.AreEqual(3 * (.001 * 600 + 3 * (.10 * Math.PI / 180 + .002)),
-            PoseEnvelopePixels(available with { Total = fit }, 600, 3), 1e-10);
-        // A short streak near the edge has a large radius independent of its own length.
-        Assert.AreEqual(3 * Math.Sqrt(5) * (.001 * 5 + 270 * (.10 * Math.PI / 180 + .002)),
-            PoseEnvelopePixels(fallback, 5, 270), 1e-10);
+        foreach (var scale in new[] { .8, 1.2 })
+        {
+            var estimate = available.Estimate! with { FocalScale = scale };
+            // The angular term uses the local plate scale. Roll and fractional focal error use pixel radius.
+            Assert.AreEqual(3 * (.001 * 600 + 3 * (.10 * Math.PI / 180 + .002 / scale)),
+                PoseEnvelopePixels(available with { Total = fit, Estimate = estimate }, 600, 3), 1e-10);
+            Assert.AreEqual(3 * Math.Sqrt(5) * (.001 * 5 + 270 * (.10 * Math.PI / 180 + .002 / scale)),
+                PoseEnvelopePixels(fallback with { Estimate = estimate }, 5, 270), 1e-10);
+        }
     }
 
     [TestMethod]
@@ -392,6 +421,8 @@ public sealed class CausalSatelliteAssociationTests
             CausalSatelliteReason.Compared, 1, 1, [track], [candidate]);
         var bytes = CausalSatelliteAssociationJson.Serialize(assessment);
         CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(CausalSatelliteAssociationJson.ParseAssessment(bytes)));
+        var previous = CausalSatelliteAssociationJson.Serialize(assessment with { ThresholdVersion = "causal-satellite-compatibility-v1" });
+        CollectionAssert.AreEqual(previous, CausalSatelliteAssociationJson.Serialize(CausalSatelliteAssociationJson.ParseAssessment(previous)));
         Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment([.. bytes, (byte)'\n']));
         Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.Serialize(assessment with
         { Candidates = [candidate with { DirectionKnown = true }] }));

@@ -102,12 +102,9 @@ definable here.
 
 `<raw-ingress-root>/.automation/local-automations.db`, a dedicated SQLite database
 with WAL journaling, `synchronous = FULL`, and `PRAGMA user_version` pinned to the
-contract's schema version. The drift guard counts schema objects, which cannot see a
-column change, so any column change bumps the schema version (currently 4). Startup atomically
-migrates the supported schema-3 predecessor by adding the retained script-stop audit table;
-other older schemas are refused. Startup verifies the version, the exact schema object
-count, and `PRAGMA integrity_check`, and refuses a newer, drifted, or corrupt database.
-The image declares writes 4 and reads 3 to 4. The installer lifecycle starts with the
+contract's schema version. Startup checks the version, application ID, exact schema
+object count, and `PRAGMA integrity_check`. The baseline schema version is 1 and
+includes the retained script-stop audit table. The installer lifecycle starts with the
 [0.10.0-beta.1 state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
 
 Every open re-asserts that write-ahead logging is actually in force and that neither the database nor its `-wal`, `-shm`, or `-journal`
@@ -280,9 +277,10 @@ ignored.
 
 Deleting `local-automations.db` loses only the local automation definitions and their
 run journal. Capture, calibration, and deployment-location evidence are unaffected and
-the store is recreated empty on the next start. A database whose `user_version` or
-schema object count does not match the contract makes startup fail closed; archive it
-and complete an explicit state-disposition procedure rather than editing it in place.
+the store is recreated empty on the next start. Startup reports
+`fresh install required` for an unsupported `user_version`, application ID, or
+schema object count. Archive the refused database and its SQLite sidecars together
+before following the [CameraAgent fresh-install contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).
 
 ## Scheduled CameraAgent restart
 

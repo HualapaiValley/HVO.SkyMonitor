@@ -85,6 +85,10 @@ public sealed record CaptureTimingDescriptor(
     /// <summary>Gets when the module applied the active setpoint, when reported.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? SetpointAppliedUtc { get; init; }
+
+    /// <summary>Optional sensor and clock evidence retained at raw admission.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CaptureTimingProvenance? Provenance { get; init; }
 }
 
 /// <summary>Requested and effective camera controls at capture time.</summary>
@@ -246,6 +250,10 @@ internal static class ReconstructionDescriptorValidator
             descriptor.Timing.ReadoutCompletedUtc > descriptor.Timing.DurableIngressUtc)
         {
             return Failure(CaptureContractReasonCodes.InvalidTimingOrder, "descriptor.timing");
+        }
+        if (descriptor.Timing.Provenance is { } provenance && !provenance.IsValidFor(descriptor.Timing))
+        {
+            return Failure(CaptureContractReasonCodes.InvalidTimingOrder, "descriptor.timing.provenance");
         }
         if (descriptor.Controls is null || descriptor.Controls.RequestedExposure < TimeSpan.Zero || descriptor.Controls.EffectiveExposure < TimeSpan.Zero ||
             !double.IsFinite(descriptor.Controls.RequestedGain) || !double.IsFinite(descriptor.Controls.EffectiveGain) ||

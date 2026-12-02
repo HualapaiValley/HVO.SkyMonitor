@@ -8,6 +8,11 @@
 @rendermode InteractiveServer
 
 <PageTitle>Archive</PageTitle>
+@if (ArchiveCalendarPage.SelectedDayReturn(DayReturn) is { } selectedDay)
+{
+    <a class="btn btn-outline-light" href="@selectedDay">Back to observing day</a>
+}
+
 
 @* Structure follows docs/prototypes/pipeline-operations/gallery.html element for element. Counts are of the
    loaded bounded page and are labelled as such; they are never presented as archive totals. Filters bind to

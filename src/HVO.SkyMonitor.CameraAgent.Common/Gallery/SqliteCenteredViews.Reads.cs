@@ -7,6 +7,26 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Gallery;
 
 internal sealed partial class SqliteCenteredViews
 {
+    // A standalone capture can be projected into a centered view after acquisition.
+    // Its committed manifest carries the shutter even when acquisition had no centered run.
+    internal async ValueTask<ArtifactManifestV2?> ReadCommittedRawManifestAsync(Guid captureId, CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = CreateCommand(connection, null, """
+            SELECT manifest_json, manifest_sha256 FROM raw_captures
+            WHERE capture_id = $capture AND state = 'committed';
+            """, ("$capture", captureId.ToString("N")));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        var bytes = await reader.GetFieldValueAsync<byte[]>(0, cancellationToken).ConfigureAwait(false);
+        if (CaptureContractJson.ComputeManifestSha256(bytes) != reader.GetString(1))
+            throw new InvalidDataException("The contributing raw manifest differs from its committed checksum.");
+        var result = CaptureContractJson.ParseManifest(bytes);
+        if (!result.IsValid || result.Document?.Manifest is not { } manifest || manifest.Descriptor.Capture.CaptureId != captureId)
+            throw new InvalidDataException("The committed raw manifest does not describe the contributing capture.");
+        return manifest;
+    }
+
     public async ValueTask<CenteredViewCurrent?> ReadCurrentAsync(CenteredViewStream stream, CancellationToken cancellationToken = default)
     {
         var streamId = StreamId(stream);

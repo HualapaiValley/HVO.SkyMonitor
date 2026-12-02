@@ -1,0 +1,1 @@
+- Satellite predictions retain qualified capture timing and clock evidence through archived replay when the camera supplies it. (#529)

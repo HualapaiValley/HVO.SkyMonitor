@@ -17,16 +17,18 @@ same kind of client, and `hvo-sky` follows it where the contract agrees.
 carries it for both platforms, as `hvo-sky-linux-arm64` and `hvo-sky-linux-x64` (asset kind `cli`), listed in
 `SHA256SUMS` and attested like every other file ([prereleases.md](prereleases.md)). A release-based
 `cameraagent install` or `upgrade` verifies the host platform's file against `release.json` and `SHA256SUMS` and
-installs it as `hvo-sky`, mode `0755`. It tries `~/.local/bin` first, then `/usr/local/bin` only when the runtime user
-can write there without sudo. Include the chosen folder in your shell's PATH; `--plan` lists the exact destination.
+installs it with mode `0755`. It checks `~/.local/bin/hvo-sky` first and `/usr/local/bin/hvo-sky` second when choosing
+a destination writable by the runtime user without sudo. The `--plan` output lists the exact destination. Include
+the chosen directory in your shell's PATH.
 Upgrade replaces a stale copy and keeps it as `hvo-sky.previous`. Uninstall removes the recorded client and its previous copy when no other
 installed instance uses that path. Purge also removes the installer's last-owner copies. A file changed outside the
 installer is preserved and reported rather than deleted. The same applies before replacing either the current file
 or `.previous`; an unowned recovery copy is never silently overwritten. Destination folders and ancestors must be
-owned by the runtime user or root and must not be group/world writable. Missing commands are repaired by re-running
-the matching release install, even when the instance is already completed. Program summaries live in the separate
-`install-programs.json` sidecar beside `install.json`, keeping older strict install-record readers compatible. Older
-installers do not manage those command files or that sidecar.
+owned by the runtime user or root and must not be group/world writable. For a completed Silo install, a matching
+install rerun performs read-only verification of the recorded runtime. If `hvo-sky` is missing, use the download and
+verification steps below with the asset for the client machine's architecture from the instance's release.
+Program summaries live in the separate `install-programs.json` sidecar beside `install.json`, keeping older strict
+install-record readers compatible. Older installers do not manage those command files or that sidecar.
 
 For a client-only Linux machine that can reach the instance, install it by hand:
 

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Processing;
 
 namespace HVO.SkyMonitor.CameraAgent.Services;
@@ -20,6 +21,7 @@ internal sealed class ProcessingGraphDraftModel
     public string? SourceRevisionId { get; private set; }
     private string? _initialDefinition;
     private CapturePipelineConfig? _sourcePipeline;
+    private ProcessingGraphNodeVersions? _sourceVersions;
     private Dictionary<string, string> _sourceStepTypesById = new(StringComparer.OrdinalIgnoreCase);
     private bool _reordered;
 
@@ -74,9 +76,37 @@ internal sealed class ProcessingGraphDraftModel
     public bool HasGraphChanges(CapturePipelineConfig pipeline)
         => _initialDefinition is null || _initialDefinition != JsonSerializer.Serialize(pipeline);
 
+    public bool CanConvertAll(Func<string, bool> isLegacy)
+    {
+        var legacy = Nodes.Where(node => isLegacy(node.Type)).ToArray();
+        return legacy.Length > 0 && legacy.All(static node => node.OptionsDescriptor is not null);
+    }
+
+    public CapturePipelineConfig UpgradeSceneStyle(CapturePipelineConfig pipeline)
+    {
+        if (_sourceVersions is null)
+            return SceneStyleDraftUpgrade.Upgrade(pipeline);
+
+        return pipeline with { Steps = pipeline.Steps.Select(UpgradeStep).ToArray() };
+
+        CaptureProcessingStepConfig UpgradeStep(CaptureProcessingStepConfig step)
+        {
+            if (SceneStyleDraftUpgrade.IsLegacy(step.Type))
+            {
+                var stored = _sourceVersions.Find(step);
+                var version = stored is null or ProcessingGraphNodeVersions.Disabled ? PresentationLayerProducers.SceneProducerVersion : stored;
+                if (ProcessingNodeOptionsCatalog.BuiltIn.Resolve(step.Type, version).Upgrade is not SceneStylePresentationUpgrade upgrade)
+                    throw new ArgumentException($"No scene style upgrade is available for producer '{version}'.", nameof(pipeline));
+                return step with { Type = upgrade.ToStepAlias, Options = upgrade.UpgradeOptions(step.Options ?? JsonSerializer.SerializeToElement(new { })) };
+            }
+            return step.Type.Equals("OverlayManifest", StringComparison.OrdinalIgnoreCase) || step.Type.Equals("PresentationMaterializer", StringComparison.OrdinalIgnoreCase)
+                ? step with { Options = SceneStylePresentation.OptInConsumer(step.Options) } : step;
+        }
+    }
+
     public ProcessingGraphDraftModel WithConvertedPipeline(CapturePipelineConfig pipeline)
     {
-        var converted = FromPipeline(pipeline, SourceRevisionId, Name, Revision);
+        var converted = FromPipeline(pipeline, SourceRevisionId, Name, Revision, _sourceVersions);
         converted._initialDefinition = _initialDefinition;
         converted._sourceStepTypesById = new Dictionary<string, string>(_sourceStepTypesById, StringComparer.OrdinalIgnoreCase);
 
@@ -135,7 +165,8 @@ internal sealed class ProcessingGraphDraftModel
 
     public static ProcessingGraphDraftModel Empty() => new();
 
-    public static ProcessingGraphDraftModel FromPipeline(CapturePipelineConfig pipeline, string? sourceRevisionId, string name, string revision)
+    public static ProcessingGraphDraftModel FromPipeline(CapturePipelineConfig pipeline, string? sourceRevisionId, string name, string revision,
+        ProcessingGraphNodeVersions? sourceVersions = null)
     {
         ArgumentNullException.ThrowIfNull(pipeline);
         var model = new ProcessingGraphDraftModel
@@ -144,6 +175,7 @@ internal sealed class ProcessingGraphDraftModel
             Revision = revision,
             SourceRevisionId = sourceRevisionId,
             _sourcePipeline = pipeline,
+            _sourceVersions = sourceVersions,
             SchemaVersion = pipeline.SchemaVersion,
             DependencyPolicy = pipeline.DependencyPolicy
         };
@@ -169,6 +201,7 @@ internal sealed class ProcessingGraphDraftModel
                 Options = step.Options,
                 Publication = step.Publication,
                 SourceStep = step,
+                SourceVersions = sourceVersions,
                 SystemManagedStep = ExposureMeasurementProducts.IsSystemManagedStepAlias(step.Type) ? step : null,
                 IsRetainedFromSource = true,
                 OriginalSourceNodeId = fromSource ? trimmedId : null,
@@ -197,7 +230,7 @@ internal sealed class ProcessingGraphDraftModel
         {
             id = string.Create(CultureInfo.InvariantCulture, $"{type}-{suffix}");
         }
-        var row = new NodeRow { Id = id, Type = type, Required = true, Enabled = true, DependsOn = new HashSet<string>([RawInput], StringComparer.Ordinal) };
+        var row = new NodeRow { Id = id, Type = type, Required = true, Enabled = true, DependsOn = new HashSet<string>([RawInput], StringComparer.Ordinal), SourceVersions = _sourceVersions };
         Nodes.Add(row);
         EnsureRegionalVisibilityWiring(row);
     }
@@ -358,7 +391,7 @@ internal sealed class ProcessingGraphDraftModel
                 }
             }
             else if (node.Options is { } retainedOptions &&
-                ProcessingNodeOptionsForm.DescriptorFor(node.Type, retainedOptions) is { } descriptor)
+                node.OptionsDescriptor is { } descriptor)
             {
                 // Untouched nodes retained from an existing revision may carry quoted numeric spellings
                 // accepted by runtime AllowReadingFromString; preserve them without blocking unrelated edits.
@@ -477,22 +510,28 @@ internal sealed class ProcessingGraphDraftModel
         public bool HasOptions => Options is not null;
         public bool IsSystemManaged => ExposureMeasurementProducts.IsSystemManagedStepAlias(Type);
         public CaptureProcessingStepConfig? SourceStep { get; init; }
+        public ProcessingGraphNodeVersions? SourceVersions { get; init; }
+        public string? StoredStepVersion => SourceVersions?.Find(Id, Type);
+        public ProcessingNodeOptionsDescriptor? OptionsDescriptor
+            => IsSystemManaged ? null : ProcessingNodeOptionsForm.DescriptorFor(Type, Options, StoredStepVersion);
         public CaptureProcessingStepConfig? SystemManagedStep { get; init; }
         public bool IsRetainedFromSource { get; init; }
         public string? OriginalSourceNodeId { get; internal set; }
         public string? OriginalSourceNodeType { get; internal set; }
-        public bool HasOptionEdits => _optionsForm is { HasEdits: true };
+        public bool HasOptionEdits => _optionsForm is { HasEdits: true } && _optionsForm.Descriptor == OptionsDescriptor;
         private ProcessingNodeOptionsForm? _optionsForm;
         public ProcessingNodeOptionsForm? OptionsForm
         {
             get
             {
-                var descriptor = ProcessingNodeOptionsForm.DescriptorFor(Type, Options);
+                var descriptor = OptionsDescriptor;
                 if (descriptor is null)
                 {
                     return null;
                 }
-                return _optionsForm ??= new ProcessingNodeOptionsForm(descriptor, Options);
+                if (_optionsForm?.Descriptor != descriptor)
+                    _optionsForm = new ProcessingNodeOptionsForm(descriptor, Options);
+                return _optionsForm;
             }
         }
 

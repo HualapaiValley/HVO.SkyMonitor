@@ -2,9 +2,12 @@ using HVO.SkyMonitor.Astronomy;
 using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 using HVO.SkyMonitor.CameraAgent.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
+using Microsoft.JSInterop;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
@@ -41,7 +44,6 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
     private string? _nightlyMessage;
     private bool _nightlyLoading;
     private readonly HashSet<Guid> _failedPreviews = [];
-    // Retain failures by capture identity across day navigation; another day's image never substitutes for it.
     private readonly HashSet<Guid> _failedRepresentativePreviews = [];
     // The tile whose viewer is open: a nightly product kind, or the time-lapse sample when no kind is set.
     private NightlyProductKind? _viewerKind;
@@ -74,9 +76,59 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
 
     private string TimeZoneId => _view?.Day.Day.TimeZoneFallback == false ? _view.Day.Day.TimeZoneId : TimeZoneInfo.Utc.Id;
 
-    private string CapturesUrl => _view is { } view ? ArchiveCalendarPage.CapturesUrl(view.Day.Day) : "/gallery";
+    private string CapturesUrl => _view is { } view ? ArchiveCalendarPage.WithDayReturn(ArchiveCalendarPage.CapturesUrl(view.Day.Day), view.Day.Day) : "/gallery";
 
-    private string CandidatesUrl => _view is { } view ? ArchiveCalendarPage.CandidatesUrl(view.Day.Day) : "/transients";
+    private string CandidatesUrl => _view is { } view ? ArchiveCalendarPage.ObservedCandidatesUrl(view.Day.Day) : "/transients";
+
+    private readonly HashSet<Guid> _failedEventPreviews = [];
+
+    private static string IntegrationFact(CameraAgentObservingDayView view)
+    {
+        var count = view.ExposureInstantsUtc.Count;
+        var known = view.KnownDurationCount;
+        if (known == 0 && count > 0) return $"Unavailable · all {count} durations missing";
+        var total = view.TotalIntegration is { Ticks: > 0, TotalSeconds: < 1 } exposure
+            ? FormattableString.Invariant($"{exposure.TotalMilliseconds:0.###} ms") : FormatDuration(view.TotalIntegration);
+        if (known is null && count > 0) return total + " · completeness unknown";
+        return known < count ? $"{total} · partial ({known} of {count} durations recorded)" : total;
+    }
+
+    private static string UsableFact(CameraAgentObservingDayView view)
+    {
+        var measured = view.QualitySamples.Where(sample => sample.Usable.HasValue).ToList();
+        return measured.Count == 0 ? "Unmeasured" :
+            $"{measured.Count(sample => sample.Usable == true)} of {measured.Count} measured for source detection";
+    }
+
+    private string CloudFact(CameraAgentObservingDayView view)
+    {
+        var latest = view.QualitySamples.Where(sample => sample.Cloud is not null).MaxBy(sample => sample.ExposureUtc);
+        if (latest?.Cloud is not { } cloud) return "Not assessed for this day";
+        var cover = cloud.CoverageMillionths is { } fraction && cloud.Status == "Quantified"
+            ? FormattableString.Invariant($"{fraction / 10000d:0.##}% cover") : OperationsPage.SplitWords(cloud.Status ?? "Unmeasured");
+        return $"{cover} · {cloud.Quality} · {LocalTime(latest.ExposureUtc)}";
+    }
+
+    private static string EventFact(CameraAgentObservingDayView view, bool reviews)
+    {
+        var finals = view.EventEvidence.Values.Select(item => item.Detail).Where(detail =>
+            detail.FinalEvidence.State == "Available" && (reviews ? detail.FinalEvidence.ReviewCount.HasValue :
+                detail.FinalEvidence.EventState is not null)).DistinctBy(detail => detail.Candidate.EventId).ToList();
+        if (finals.Count == 0) return "Unavailable";
+        var count = finals.Count(detail => reviews ? detail.FinalEvidence.ReviewCount > 0 : detail.FinalEvidence.EventState == "Validated");
+        return $"{count} of {finals.Count} events with retained final evidence" + (view.CandidatesTruncated ? " on this page" : "");
+    }
+
+    private static string EventDuration(CameraAgentTransientFinalEvidence? final)
+        => final is { State: "Available", FirstObservedUtc: { } first, LastObservedUtc: { } last } && last >= first
+            ? FormattableString.Invariant($"{(last - first).TotalSeconds:0.#######} s") : "Unmeasured";
+
+    private static CameraAgentTimeLapseDay? VideosForPeriod(CameraAgentTimeLapseDay? all, string identity)
+        => all is null ? null : all with
+        {
+            Jobs = all.Jobs.Where(job => job.Window.ReportingPeriod.IdentitySha256 == identity).ToArray(),
+            Products = all.Products.Where(product => product.ReportingPeriodIdentitySha256 == identity).ToArray()
+        };
 
     private string CalendarUrl
     {
@@ -257,6 +309,36 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
             : FormattableString.Invariant($"{span}: produced from {hour.Status.AdmittedCount:N0} segment products");
     }
 
+    // Daily videos compose retained hourly segments, which may include gap fillers. Only the
+    // displayed source ordinals in those segments establish an actual image count and span.
+    private (string Sources, string Span) VideoFacts(CameraAgentTimeLapseProduct? video, CameraAgentTimeLapseDay? day)
+    {
+        if (video is null || day is null) return ("Unavailable", "Unavailable");
+        var ids = video.SegmentProductIds.ToHashSet();
+        var segments = day.Products.Where(product => ids.Contains(product.ProductId)).ToArray();
+        var composition = $"{ids.Count} segment product{(ids.Count == 1 ? "" : "s")}";
+        if (segments.Length != ids.Count || segments.Any(segment => segment.Timeline is null))
+            return ($"{composition} · image count unavailable", "Unavailable");
+
+        var count = 0;
+        DateTimeOffset? first = null;
+        DateTimeOffset? last = null;
+        foreach (var segment in segments)
+        {
+            var timeline = segment.Timeline!;
+            foreach (var ordinal in timeline.Intervals.Select(interval => interval.SourceOrdinal).OfType<int>().Distinct())
+            {
+                var source = timeline.Sources[ordinal];
+                count++;
+                if (first is null || source.ObservationUtc < first) first = source.ObservationUtc;
+                var end = source.ObservationUtc + source.Exposure;
+                if (last is null || end > last) last = end;
+            }
+        }
+        return ($"{count} displayed images · {composition}", first is { } start && last is { } endUtc
+            ? LocalSpan(start, endUtc) : "Unavailable");
+    }
+
     private static string SampleCaption(CameraAgentTimeLapseSampleView sample) => FormattableString.Invariant(
         $"Sample, not generated from this night · {sample.MediaType} · declared {sample.Width} × {sample.Height}");
 
@@ -425,6 +507,35 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
         return LoadAsync();
     }
 
+    private ElementReference _heading;
+    private ElementReference _representativeLink;
+
+    private async Task RetryPreviewAsync(Guid id)
+    {
+        _failedRepresentativePreviews.Remove(id);
+        await TryFocusAsync(_representativeLink);
+    }
+
+    private async Task RetryDayAsync()
+    {
+        var date = Date;
+        var version = CalendarVersion;
+        await LoadAsync();
+        if (_view is not null && Date == date && CalendarVersion == version)
+        {
+            await TryFocusAsync(_heading);
+        }
+    }
+
+    private static async Task TryFocusAsync(ElementReference target)
+    {
+        try { await target.FocusAsync(); }
+        catch (Exception exception) when (exception is JSDisconnectedException or JSException or InvalidOperationException)
+        {
+            // The element or its circuit can disappear while the retry is completing.
+        }
+    }
+
     private async Task LoadAsync()
     {
         var generation = Interlocked.Increment(ref _generation);
@@ -438,6 +549,8 @@ public sealed partial class ObservingDayPage : ComponentBase, IAsyncDisposable
         _isLoading = true;
         _view = null;
         _errorMessage = null;
+        _failedRepresentativePreviews.Clear();
+        _failedEventPreviews.Clear();
         _viewerOpen = false;
         _viewerKind = null;
         try

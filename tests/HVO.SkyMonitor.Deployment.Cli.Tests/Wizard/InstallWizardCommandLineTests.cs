@@ -34,6 +34,7 @@ public sealed class InstallWizardCommandLineTests
     [DataRow(new[] { "--product-root", "" })]
     [DataRow(new[] { "--image-archive", "/srv/hvo/image.tar" })]
     [DataRow(new[] { "--friendly-name", "" })]
+    [DataRow(new[] { "--storage-layout", "filesystem" })]
     public async Task AnExplicitOptionTheDirectPathRefuses_ExitsTwoWithoutTheWizard(string[] given)
     {
         ArgumentNullException.ThrowIfNull(given);

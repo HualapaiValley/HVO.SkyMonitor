@@ -1,0 +1,1 @@
+- Centered CameraAgent graphs can opt in to distinguish misses covered by a qualified cloud assessment or a compatible horizon obstruction profile from ordinary undetected sources. (#526)

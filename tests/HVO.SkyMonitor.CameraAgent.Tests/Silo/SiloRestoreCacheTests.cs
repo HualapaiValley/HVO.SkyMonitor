@@ -12,6 +12,27 @@ public sealed class SiloRestoreCacheTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
+    public async Task FetchAsyncPropagatesCallerCancellationToken()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = Draft(silo, 1, SiloHarness.Start);
+        await silo.PublishAsync(draft).ConfigureAwait(false);
+        var member = draft.Members[0];
+        var locator = silo.MemberLocator(draft.GroupId, member.ArtifactId);
+        using var cache = Cache(silo);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+
+        var observed = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            cache.FetchAsync(silo.Local, locator, member.Length, member.Sha256, async transferToken =>
+            {
+                await caller.CancelAsync().ConfigureAwait(false);
+                transferToken.ThrowIfCancellationRequested();
+                return true;
+            }, caller.Token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(caller.Token, observed.CancellationToken);
+    }
+
+    [TestMethod]
     public async Task FailedTransferReleasesLeasesWhileRetentionBrowsingAndOverlappingWorkContinue()
     {
         var token = TestContext.CancellationToken;
