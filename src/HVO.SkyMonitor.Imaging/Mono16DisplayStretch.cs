@@ -93,17 +93,20 @@ public static class Mono16DisplayStretch
                 black = 0;
             }
 
-            // Evaluate the transfer once per distinct input when that costs no more than the direct path.
+            // Production callers pass full frames. On frames of 1,024 pixels or fewer, clearing and filling
+            // most of the 64 KiB table can outweigh the savings from evaluating each transfer once.
             var denominator = Math.Asinh(options.AsinhStrength);
             var range = white - black;
             if (range < output.Length)
             {
                 transfer = ArrayPool<byte>.Shared.Rent(SampleValueCount);
-                transfer.AsSpan(0, black + 1).Clear();
+                // Tiered .NET 10 x64 ClearWithoutReferences can leave upper YMM lanes dirty.
+                // Run Math.Asinh before Span.Clear() to avoid the AVX-to-SSE penalty in native libm.
                 for (var sample = black + 1; sample <= white; sample++)
                 {
                     transfer[sample] = Transfer(sample, black, white, options.AsinhStrength, denominator);
                 }
+                transfer.AsSpan(0, black + 1).Clear();
                 transfer.AsSpan(white + 1, ushort.MaxValue - white).Fill(transfer[white]);
             }
 
