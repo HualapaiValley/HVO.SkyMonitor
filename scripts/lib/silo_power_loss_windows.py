@@ -211,7 +211,7 @@ def artifact_path(value):
 def proof_reference(record):
     fields(record, "proof", ("path", "sha256"))
     path = artifact_path(record["path"])
-    if path.casefold() in (MANIFEST, "campaign.json", "checks.json", "receipts") or path.lower().startswith("receipts/"):
+    if path.split("/", 1)[0].casefold() in (MANIFEST, "campaign.json", "checks.json", "receipts"):
         raise UnsafeInput(f"reserved proof path {path!r}")
     return path, token(record["sha256"], "proof SHA-256", SHA256)
 
@@ -219,7 +219,9 @@ def proof_reference(record):
 def argument_path(path):
     # The caller selects the parent (which may be /tmp on macOS). The leaf
     # and all input entries beneath it are checked without following links.
-    path = Path(path).absolute()
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        raise UnsafeInput("path must end with a file or directory name")
     return path.parent.resolve(strict=True) / path.name
 
 
@@ -395,25 +397,31 @@ def witness_counts(window, witness, verified, cut, checkpoint):
     require(admissions and publications, "both admissions and publications must be witnessed")
     for row in admissions.values():
         require(utc(row.get("committedUtc"), "admission commit")[0] <= cut, "witnessed admission followed the cut")
-    observations = [utc(row.get("observedUtc"), "publication observation")[0] for row in publications.values()]
-    require(all(observed <= cut for observed in observations), "witnessed publication followed the cut")
+    publication_times = {
+        identity: utc(row.get("observedUtc"), "publication observation")[0]
+        for identity, row in publications.items()
+    }
+    require(all(observed <= cut for observed in publication_times.values()), "witnessed publication followed the cut")
 
     latest = fields(witness["checkpoint"], "latest checkpoint", ("boundaries", "acquisitionAttempts", "inFlight",
                                                                  "publications"))
     in_flight = index_records(latest["inFlight"], "checkpoint groups", group_identity)
     observed = {"admission"} if count(latest["acquisitionAttempts"], "acquisitionAttempts") else set()
-    for row in in_flight.values():
+    for identity, row in in_flight.items():
         require(row.get("boundary") in POWER_LOSS_WINDOWS[1:], "invalid in-flight boundary")
         require(text(row.get("state"), "in-flight state") not in ("visible", "abandoned"),
                 "checkpoint included an already visible or abandoned group")
+        require(identity not in publication_times or publication_times[identity] >= checkpoint,
+                "checkpoint included a group already witnessed as visible")
         observed.add(row["boundary"])
     boundaries = latest["boundaries"]
     require(type(boundaries) is list and all(boundary in POWER_LOSS_WINDOWS for boundary in boundaries)
             and len(boundaries) == len(observed) and set(boundaries) == observed and window in observed,
             "latest checkpoint does not substantiate the requested boundary")
     seen = count(latest["publications"], "checkpoint publications")
-    require(seen > 0 and sum(value < checkpoint for value in observations) <= seen
-            <= sum(value <= checkpoint for value in observations), "checkpoint publication count disagrees with witness")
+    require(seen > 0 and sum(value < checkpoint for value in publication_times.values()) <= seen
+            <= sum(value <= checkpoint for value in publication_times.values()),
+            "checkpoint publication count disagrees with witness")
 
     settled_admissions = index_records(verified["admissions"], "verified admissions",
                                        lambda value: token(value, "verified admission id", SAFE_ID))
@@ -428,6 +436,10 @@ def witness_counts(window, witness, verified, cut, checkpoint):
     dispositions = [row.get("disposition") for row in reconciled.values()]
     require(all(value in ("visible-complete", "hidden") for value in dispositions),
             "interrupted group was neither verified visible complete nor hidden")
+    for identity, row in in_flight.items():
+        if row["state"] == "recorded" and identity in reconciled:
+            require(reconciled[identity]["disposition"] == "visible-complete",
+                    "recorded in-flight group must reconcile as visible-complete")
     return {
         "witnessedAdmissions": len(admissions), "verifiedAdmissions": len(settled_admissions),
         "witnessedPublications": len(publications), "verifiedPublications": len(settled_publications),
@@ -475,6 +487,9 @@ def verify_window(window, row, release, authorization, mode):
     live = mode == "live"
     require(equipment["physicalCutWitnessed"] is live, "physical cut lacks independent equipment observation")
     require(utc(equipment["cutUtc"], "equipment cutUtc")[0] == cut, "equipment cut time differs from cutUtc")
+    for key in AUTHORIZATION_FIELDS:
+        text(equipment[key], f"equipment {key}")
+    require(equipment["cutMethod"] in CUT_METHODS, "equipment cutMethod must be an approved physical method")
     if authorization:
         require(all(equipment[key] == authorization[key] for key in AUTHORIZATION_FIELDS),
                 "equipment observation does not match the approved device, operator, or method")
@@ -636,10 +651,14 @@ def dry_run(sheet_path=None, output=None):
 def package(sheet_path, receipts, output):
     """Publish live evidence from an operator's sanitized local inputs."""
     source = argument_path(receipts)
-    if not stat.S_ISDIR(source.lstat().st_mode):
+    source_info = source.lstat()
+    if not stat.S_ISDIR(source_info.st_mode):
         raise UnsafeInput("--receipts must be a real directory")
     output = argument_path(output)
-    if output.is_relative_to(source):
+    # Resolved parents can still use different spellings on a case-insensitive filesystem.
+    if output.is_relative_to(source) or any(
+        os.path.samestat(source_info, ancestor.stat()) for ancestor in output.parents
+    ):
         raise UnsafeInput("output must be outside the receipts directory")
     sheet = read_campaign(sheet_path)
     return write_bundle(output, lambda files: collect(sheet, source, files, "live"))

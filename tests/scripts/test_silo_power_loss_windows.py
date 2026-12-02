@@ -191,12 +191,12 @@ class BundleTests(unittest.TestCase):
             VALIDATOR.validate(manifest)
         return manifest
 
-    def package(self, verdict=None, *, message=None, omit=()):
+    def package(self, verdict=None, *, message=None, omit=(), receipts=None):
         write_json(self.sheet_path, self.sheet)
         for name in self.windows.keys() - set(omit):
             path = self.source / "receipts" / (name + ".json")
             write_json(path, self.windows[name])
-        completed = self.run_cli("--package", "--sheet", self.sheet_path, "--receipts", self.source,
+        completed = self.run_cli("--package", "--sheet", self.sheet_path, "--receipts", receipts or self.source,
                                  "--output", self.destination)
         if verdict is None:
             self.assertEqual(completed.returncode, 2, completed)
@@ -334,6 +334,20 @@ class BundleTests(unittest.TestCase):
         self.windows["object-write"]["equipment"]["physicalCutWitnessed"] = False
         self.package("fail", message="lacks independent equipment observation")
 
+    def test_invalid_equipment_fails_while_authorization_is_pending(self):
+        del self.sheet["powerLoss"]["ownerAuthorizationRef"]
+        equipment = self.windows["object-write"]["equipment"]
+        for field, value, message in (
+            ("cutMethod", "soft-restart", "equipment cutMethod must be an approved physical method"),
+            ("cutMethodDetail", "", "equipment cutMethodDetail must be nonblank text"),
+            ("deviceId", 42, "equipment deviceId must be nonblank text"),
+        ):
+            with self.subTest(field=field), patch.dict(equipment, {field: value}):
+                self.destination = self.root / f"out-{field}"
+                manifest = self.package("fail", message=message)
+                self.assertIn("Decision 1: powerLoss missing ownerAuthorizationRef",
+                              manifest["tracks"]["powerLoss"]["note"])
+
     def test_cut_outside_authorization_and_recovery_over_budget_fail(self):
         self.sheet["powerLoss"]["authorizedUntilUtc"] = "2026-12-01T00:04:05Z"
         self.package("fail", message="cut is outside the authorized UTC interval")
@@ -412,6 +426,23 @@ class BundleTests(unittest.TestCase):
                 self.package("fail", message="does not substantiate the requested boundary")
                 checkpoint["boundaries"] = boundaries
 
+    def test_checkpoint_rejects_already_visible_in_flight_group(self):
+        receipt = self.windows["group-commit"]
+        witness = receipt["witness"]
+        witness["checkpoint"]["inFlight"][0].update(receipt["verification"]["publications"][0])
+        publication = witness["publications"][0]
+        publication["observedUtc"] = "2026-12-01T00:04:04.000000000Z"
+        self.package("fail", message="checkpoint included a group already witnessed as visible")
+        publication["observedUtc"] = receipt["checkpointUtc"]
+        self.package("pass")
+
+    def test_recorded_checkpoint_group_must_reconcile_as_visible_complete(self):
+        receipt = self.windows["group-commit"]
+        receipt["witness"]["checkpoint"]["inFlight"][0]["state"] = "recorded"
+        self.package("pass")
+        receipt["verification"]["reconciled"][0]["disposition"] = "hidden"
+        self.package("fail", message="recorded in-flight group must reconcile as visible-complete")
+
     def test_witness_independence_gap_and_post_cut_receipts(self):
         witness = self.windows["staging"]["witness"]
         witness["independent"] = False
@@ -483,6 +514,18 @@ class BundleTests(unittest.TestCase):
                 self.package(message="proof path" if name in ("manifest.json", "receipts/admission.json")
                              else "canonical relative path")
 
+    def test_nested_proofs_cannot_use_reserved_top_level_names(self):
+        reference = self.windows["admission"]["proof"]["equipment"]
+        for name in ("checks.json", "manifest.json", "CAMPAIGN.JSON", "RECEIPTS"):
+            with self.subTest(name=name):
+                self.destination = self.root / f"out-{name}"
+                reference["path"] = f"{name}/evil.json"
+                path = self.source / reference["path"]
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                write_json(path, {"testFixture": True})
+                reference["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.package(message="reserved proof path")
+
     def test_linked_and_nonregular_artifacts_are_refused(self):
         path = self.source / self.windows["admission"]["proof"]["equipment"]["path"]
         target = self.root / "outside.json"
@@ -523,6 +566,18 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result)
         self.assertIn("real directory", result.stderr)
         self.assertFalse((self.root / "new").exists())
+
+    def test_receipts_with_trailing_parent_component_are_refused(self):
+        self.destination = self.source / "out"
+        self.package(message="path must end with a file or directory name",
+                     receipts=self.source / "proof" / "..")
+
+    def test_output_inside_case_alias_of_receipts_is_refused(self):
+        alias = self.source.with_name("INPUT")
+        if not alias.exists():
+            self.skipTest("requires a case-insensitive filesystem")
+        self.destination = self.source / "proof" / "admission" / "out"
+        self.package(message="output must be outside the receipts directory", receipts=alias)
 
     def test_interrupted_output_leaves_no_partial_bundle_and_can_retry(self):
         def interrupted(files):
