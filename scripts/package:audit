@@ -6,7 +6,8 @@ if (($# > 1)); then
   exit 2
 fi
 
-script_path="$(realpath -e -- "${BASH_SOURCE[0]}")"
+script_path="$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' \
+  "${BASH_SOURCE[0]}")"
 repo_root="$(dirname -- "$(dirname -- "$script_path")")"
 output_dir="${1:-$repo_root/TestResults/package-audit}"
 if [[ "$output_dir" != /* ]]; then
@@ -53,8 +54,10 @@ dotnet run --project "$repo_root/scripts/package-audit/HVO.SkyMonitor.PackageAud
       exit 1
     fi
   done
-  mv -fT -- "$reports/vulnerable.json" "$output_dir/vulnerable.json"
-  mv -fT -- "$reports/deprecated.json" "$output_dir/deprecated.json"
+  # The directory operand makes mv rename each source over the matching leaf,
+  # even when that leaf is a symlink to a directory.
+  mv -f -- "$reports/vulnerable.json" "$output_dir/"
+  mv -f -- "$reports/deprecated.json" "$output_dir/"
 ) 9<"$output_dir"
 
 cat -- "$reports/audit.stdout"

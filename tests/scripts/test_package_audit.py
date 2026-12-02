@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from zoneinfo import ZoneInfo
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -65,7 +66,7 @@ class WrapperTests(unittest.TestCase):
     def setUp(self):
         workspace = tempfile.TemporaryDirectory(prefix="pa-wrapper-")
         self.addCleanup(workspace.cleanup)
-        self.root = Path(workspace.name)
+        self.root = Path(workspace.name).resolve()
         self.repo = self.root / "isolated repo"
         self.wrapper = self.repo / WRAPPER
         self.wrapper.parent.mkdir(parents=True)
@@ -194,20 +195,22 @@ class WrapperTests(unittest.TestCase):
         self.assert_reports(output)
 
     def test_report_publication_replaces_symlinks_without_touching_targets(self):
-        output = self.root / "reports"
-        output.mkdir()
         file_target = self.root / "existing"
         file_target.write_text("keep this", encoding="utf-8")
         directory_target = self.root / "existing directory"
         directory_target.mkdir()
-        (output / "vulnerable.json").symlink_to(file_target)
-        (output / "deprecated.json").symlink_to(directory_target, target_is_directory=True)
-        result = self.run_wrapper(output)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(file_target.read_text(encoding="utf-8"), "keep this")
-        self.assertEqual(list(directory_target.iterdir()), [])
-        self.assertFalse(any(path.is_symlink() for path in output.iterdir()))
-        self.assert_reports(output)
+        for target in (file_target, directory_target):
+            with self.subTest(target=target):
+                output = self.root / f"reports-{target.name}"
+                output.mkdir()
+                for report_name in ("vulnerable.json", "deprecated.json"):
+                    (output / report_name).symlink_to(target)
+                result = self.run_wrapper(output)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(file_target.read_text(encoding="utf-8"), "keep this")
+                self.assertEqual(list(directory_target.iterdir()), [])
+                self.assertFalse(any(path.is_symlink() for path in output.iterdir()))
+                self.assert_reports(output)
 
     def test_blocked_destination_preserves_the_previous_report_and_suppresses_success(self):
         output = self.root / "reports"
@@ -250,7 +253,8 @@ import os
 from pathlib import Path
 import sys
 
-fd = os.open(Path(sys.argv[-1]).parent, os.O_RDONLY)
+source, directory = map(Path, sys.argv[-2:])
+fd = os.open(directory, os.O_RDONLY)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -258,11 +262,14 @@ except BlockingIOError:
 else:
     sys.exit('No writer lock while publishing package reports')
 with open(os.environ['AUDIT_RENAMES'], 'a', encoding='utf-8') as log:
-    print(Path(sys.argv[-1]).name, file=log)
+    print(source.name, file=log)
 os.execv(os.environ['AUDIT_MV'], sys.argv)
 """, encoding="utf-8")
         mv.chmod(0o755)
         output = self.root / "reports"
+        output.mkdir()
+        for report_name in ("vulnerable.json", "deprecated.json"):
+            (output / report_name).write_text("previous report", encoding="utf-8")
         renames = self.root / "renames"
         result = self.run_wrapper(output, AUDIT_MV=shutil.which("mv"), AUDIT_RENAMES=str(renames))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -306,17 +313,17 @@ class AuditorTests(unittest.TestCase):
     def setUpClass(cls):
         workspace = tempfile.TemporaryDirectory(prefix="pa-build-")
         cls.addClassCleanup(workspace.cleanup)
-        root = Path(workspace.name)
+        root = Path(workspace.name).resolve()
         feed = root / "empty-feed"
         feed.mkdir()
         # Build for the SDK host so the repository's publish RIDs do not pull extra runtime packs.
         env = dict(os.environ, MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_TELEMETRY_OPTOUT="1",
                    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="true")
         result = subprocess.run([
-            "flock", "--close", "/tmp/hvo-heavy-gate.lock", "dotnet", "build", str(PROJECT),
+            "dotnet", "build", str(PROJECT),
             "-c", "Release", "--output", str(root / "out"), "--artifacts-path", str(root / "artifacts"),
             "--source", str(feed), f"-p:RestorePackagesPath={root / 'packages'}", "-p:NuGetAudit=false",
-            "-p:RuntimeIdentifier=", "-p:RuntimeIdentifiers=",
+            "-p:RuntimeIdentifier=", "-p:RuntimeIdentifiers=", "-p:UseAppHost=true",
             "--disable-build-servers", "-warnaserror",
         ], cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
         if result.returncode != 0:
@@ -326,7 +333,7 @@ class AuditorTests(unittest.TestCase):
     def setUp(self):
         workspace = tempfile.TemporaryDirectory(prefix="pa-inputs-")
         self.addCleanup(workspace.cleanup)
-        self.root = Path(workspace.name)
+        self.root = Path(workspace.name).resolve()
 
     def execute(self, args, **env):
         return subprocess.run([self.binary, *args], cwd=self.root, env=os.environ | env,
@@ -433,19 +440,24 @@ class AuditorTests(unittest.TestCase):
 
     def test_allowlist_expiry_is_inclusive_in_utc(self):
         deprecated = package_report(deprecation())
-        # Retry if the subprocess crosses midnight UTC. Put local time on a different date.
+        # Put local time on a different date and retry if either date rolls over.
         for _ in range(2):
             now = datetime.now(timezone.utc)
             today = now.date()
-            tz = "UTC+12" if now.hour < 12 else "UTC-12"
+            tz, hours = ("Etc/GMT+12", -12) if now.hour < 12 else ("Etc/GMT-12", 12)
+            zone = ZoneInfo(tz)
+            local = now.astimezone(zone)
+            self.assertEqual(local.utcoffset(), timedelta(hours=hours))
+            self.assertNotEqual(local.date(), today)
             same_day = self.audit(deprecated=deprecated, allowlist=[exception(expiresOn=today.isoformat())], TZ=tz)
             expired = (today - timedelta(days=1)).isoformat()
             past = self.audit(deprecated=deprecated, allowlist=[exception(expiresOn=expired)], TZ=tz)
-            if today == utc_today():
+            after = datetime.now(timezone.utc)
+            if after.date() == today and after.astimezone(zone).date() == local.date():
                 self.assert_outcome(same_day, 0)
                 self.assert_outcome(past, 1, f"expired on {expired}")
                 return
-        self.fail("UTC date changed during both expiry checks")
+        self.fail("UTC or local date changed during both expiry checks")
 
     def test_invalid_expiry_and_blank_review_reason_fail(self):
         for date in ("2026-02-30", "2099-1-01", "2099-01-01T00:00:00Z", ""):

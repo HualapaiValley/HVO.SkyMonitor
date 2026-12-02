@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_path="$(realpath -e -- "${BASH_SOURCE[0]}")"
+script_path="$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' \
+  "${BASH_SOURCE[0]}")"
 exec python3 -B "$(dirname -- "$script_path")/../tests/scripts/test_package_audit.py" "$@"
