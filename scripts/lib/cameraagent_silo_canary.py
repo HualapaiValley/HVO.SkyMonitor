@@ -12,11 +12,14 @@ import sys
 import tempfile
 import uuid
 
-from cameraagent_silo_runtime import Commands, QualificationError, create_file, encode, private, require, sync_directory
+from cameraagent_silo_runtime import (
+    PIN, Commands, QualificationError, create_file, encode, private, require, sync_directory,
+)
 
 
 RELEASE = "0.10.0-beta.1"
 SUMMARY = "canary-rehearsal-summary.json"
+WAVE4_MANIFEST = "wave4-silo-qualification-evidence.json"
 STEPS = (
     "identify-disposable", "stop-obsolete", "reboot-and-check", "install-held",
     "fault-before-resume", "fix-forward-held", "resume-and-fault-first-admission",
@@ -62,11 +65,21 @@ def count(record, name, minimum=0):
     return value
 
 
-def instance_id(group):
-    value = field(group, "instanceId")
-    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value)
-            and uuid.UUID(value).int != 0, "expected a canonical instance UUID")
+def positive_seconds(record, name):
+    value = record.get(name)
+    require(type(value) in (int, float) and 0 < value < float("inf"), f"{name} must be positive finite seconds")
     return value
+
+
+def uuid_field(record, name):
+    value = field(record, name)
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value)
+            and uuid.UUID(value).int != 0, f"expected a canonical nonzero UUID for {name}")
+    return value
+
+
+def instance_id(group):
+    return uuid_field(group, "instanceId")
 
 
 def timestamp(record, name):
@@ -218,7 +231,41 @@ def check_ready(row, sheet, admitted):
     matches(row, instanceId=sheet["active"]["instanceId"], release=RELEASE, authenticated=True,
             bindingVerified=True, expiryHeld=True, admissionHeld=True, admissions=admitted, writers=[],
             cameraHolders=[sheet["active"]["instanceId"]], obsoleteDisabled=True)
+    require(field(row, "anonymousStatus", int) in (401, 403), "anonymous operations request was not refused")
     require(count(row, "freeBytes") >= sheet["minFreeBytes"], "capacity stop limit reached")
+
+
+def recovery_pause_owner(pause):
+    operation = uuid_field(pause, "operationId")
+    if pause.get("ownerOperationId") in (None, str(uuid.UUID(int=0))):
+        return operation
+    return uuid_field(pause, "ownerOperationId")
+
+
+def check_recovery_pause(pause, resumed_from_version):
+    owner = recovery_pause_owner(pause)
+    matches(pause, cameraFenced=True)
+    require(field(pause, "httpStatus", int) in (200, 500), "unexpected lifecycle pause response")
+    identity = {"idempotency_key": f"lifecycle:{pause['operationId']}:pause",
+                "actor": f"installer-lifecycle:{owner}", "target_state": "paused"}
+    journal = field(pause, "journal", dict)
+    matches(journal, state="paused")
+    version = count(journal, "version", 1)
+    # The accepted resume advanced the held version once to Running. A pause
+    # receipt from that or an earlier version cannot establish recovery.
+    require(version > resumed_from_version + 1, "recovery pause must follow the accepted first resume")
+    matches(field(journal, "latestCommand", dict), **identity, status="completed",
+            result_state="paused", changed=1, result_version=version)
+    matches(field(pause, "captureControl", dict), state="Paused", isInitialized=True, version=version)
+    # A 500 can follow a committed pause request. If the first fenced read
+    # found it pending, startup must complete that same command at N+1.
+    if "pendingJournal" in pause:
+        pending = field(pause, "pendingJournal", dict)
+        matches(pending, state="pause_requested")
+        pending_version = count(pending, "version", 1)
+        require(pending_version > resumed_from_version + 1 and pending_version + 1 == version,
+                "pending pause version did not advance once after resume")
+        matches(field(pending, "latestCommand", dict), **identity, status="pending")
 
 
 def check_step(step, row, sheet, history):
@@ -231,41 +278,63 @@ def check_step(step, row, sheet, history):
         matches(row, disposable=True, oldInstance=old, newInstance=active,
                 authorizationRecord=sheet["cutoverAuthorization"]["record"], releaseProof=sheet["releaseProof"],
                 checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet))
-        field(row, "bootId")
+        uuid_field(row, "bootId")
+        minimum = positive_seconds(row, "observationMinimumSeconds")
+        if "observationMinimumSeconds" in sheet:
+            require(minimum == sheet["observationMinimumSeconds"], "observation minimum differs from the sheet")
     elif step in ("stop-obsolete", "reboot-and-check"):
         matches(row, instanceId=old, restartEnabled=False, cameraHolders=[], writers=[])
-        boot = field(row, "bootId")
+        boot = uuid_field(row, "bootId")
         require((boot == history["identify-disposable"]["bootId"]) == (step == "stop-obsolete"),
                 "unexpected boot identity at obsolete shutdown or reboot")
     elif step in ("install-held", "fix-forward-held"):
         check_ready(row, sheet, 0)
+        matches(row, galleryCaptures=0, publications=0)
+        uuid_field(row, "pauseOwnerOperationId")
+        count(row, "pauseVersion", 1)
         if step == "fix-forward-held":
             matches(row, route="fix-forward")
     elif step == "fault-before-resume":
         matches(row, instanceId=active, candidateStopped=True, obsoleteDisabled=True, cameraHolders=[],
-                writers=[], admissions=0, journalAndSpoolChecked=True)
+                writers=[], admissions=0, journalAndSpoolChecked=True, publications=0)
     elif step == "resume-and-fault-first-admission":
-        matches(row, instanceId=active, resumeAccepted=True, writersAtResume=[active], holdersAtResume=[active],
+        held = history["fix-forward-held"]
+        matches(row, instanceId=active, resumeAccepted=True, owner=sheet["owner"], expiryHeld=True,
+                resumeOwnerOperationId=held["pauseOwnerOperationId"], resumeExpectedVersion=held["pauseVersion"],
+                witnessArmedBeforeResume=True, writersAtResume=[active], holdersAtResume=[active],
                 faultAt="first-durable-admission", admissions=1, candidateStopped=True, obsoleteDisabled=True,
                 writers=[], cameraHolders=[])
-        admission(field(row, "firstAdmission", dict), sheet)
+        count(admission(field(row, "firstAdmission", dict), sheet), "sequence", 1)
     elif step == "recover-new-layout":
         check_ready(row, sheet, 1)
         matches(row, route="new-layout-recovery")
+        first_resume = history["resume-and-fault-first-admission"]
+        check_recovery_pause(field(row, "recoveryPause", dict), first_resume["resumeExpectedVersion"])
         recovered = admission(field(row, "recoveredAdmission", dict), sheet)
-        same_capture(recovered, history["resume-and-fault-first-admission"]["firstAdmission"])
+        witnessed = first_resume["firstAdmission"]
+        same_capture(recovered, witnessed)
+        matches(recovered, sequence=witnessed["sequence"])
     elif step == "resume-and-verify":
+        pause = history["recover-new-layout"]["recoveryPause"]
         matches(row, instanceId=active, resumeAccepted=True, writers=[active], cameraHolders=[active],
-                obsoleteDisabled=True, owner=sheet["owner"], expiryHeld=True, centralRequests=0)
+                resumeOwnerOperationId=recovery_pause_owner(pause), resumeExpectedVersion=pause["journal"]["version"],
+                obsoleteDisabled=True, owner=sheet["owner"], expiryHeld=True, peakWriters=1, centralRequests=0)
         archive = "disabled" if sheet["profile"] == "local-only" else "reachable"
         matches(row, archiveState=archive)
         require(count(row, "freeBytes") >= sheet["minFreeBytes"], "capacity stop limit reached")
-        require(count(row, "interruptionSeconds") <= sheet["interruptionSeconds"], "interruption budget exceeded")
+        require(positive_seconds(row, "interruptionSeconds") <= sheet["interruptionSeconds"],
+                "interruption budget exceeded")
+        require(positive_seconds(row, "observationSeconds") >= history["identify-disposable"]["observationMinimumSeconds"],
+                "observation shorter than the approved minimum")
+        positive_seconds(row, "cadenceSeconds")
         retained = publication(field(row, "retained", dict), sheet)
         same_capture(retained, history["recover-new-layout"]["recoveredAdmission"])
         fresh = publication(field(row, "settled", dict), sheet)
         require(fresh["captureId"] != retained["captureId"], "a newly settled exposure is required")
         matches(row, currentSkyCaptureId=fresh["captureId"])
+        gallery = field(row, "historyCaptureIds", list)
+        require(all(capture["captureId"] in gallery for capture in (retained, fresh)),
+                "new history must contain both verified captures")
         same_version(field(row, "recentRead", dict), fresh, sheet)
         same_version(field(row, "restoredRead", dict), retained, sheet)
         digest_field(row, "backupReceiptSha256")
@@ -288,17 +357,72 @@ def read_json(path):
     return parse_json(Path(path).read_text(encoding="utf-8"))
 
 
-def save_summary(directory, summary):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+def record_bytes(record):
+    return (encode(record) + "\n").encode("utf-8")
+
+
+def save_record(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
         try:
-            stream.write(encode(summary) + "\n")
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-            pending.replace(directory / SUMMARY)
-            sync_directory(directory)
+            pending.replace(path)
+            sync_directory(path.parent)
         finally:
             pending.unlink(missing_ok=True)
+
+
+def observed_rehearsal(sheet, observations):
+    """Project the nine accepted driver observations into Wave 4's canaryObserved row."""
+    reboot = observations["reboot-and-check"]
+    install = observations["install-held"]
+    fault = observations["fault-before-resume"]
+    fixed = observations["fix-forward-held"]
+    first = observations["resume-and-fault-first-admission"]["firstAdmission"]
+    recovered = observations["recover-new-layout"]
+    final = observations["resume-and-verify"]
+    return {
+        "stages": list(STEPS),
+        "obsoleteInactiveAfterHostRestart": not reboot["obsoleteRunning"] and not reboot["restartEnabled"],
+        "emptyHistoryAndHeldStartVerified": install["admissionHeld"] and install["galleryCaptures"] == 0,
+        "preResumeFixForwardVerified": fault["journalAndSpoolChecked"] and fixed["route"] == "fix-forward",
+        "firstAdmissionRecovered": recovered["recoveredAdmission"]["sha256"] == first["sha256"],
+        "operatorChecksVerified": final["currentSkyCaptureId"] == final["recentRead"]["captureId"],
+        "independentBackupReadVerified": final["backupRecoveryDaemonId"] != sheet["daemonId"],
+        "expiryHeld": final["expiryHeld"], "peakWriters": final["peakWriters"], "centralRequests": final["centralRequests"],
+        "verifiedCaptures": len({final["recentRead"]["captureId"], final["restoredRead"]["captureId"]}),
+        "interruptionSeconds": final["interruptionSeconds"], "interruptionLimitSeconds": sheet["interruptionSeconds"],
+        "minimumFreeBytes": min(row["freeBytes"] for row in (install, fixed, recovered, final)),
+        "freeBytesFloor": sheet["minFreeBytes"], "observationSeconds": final["observationSeconds"],
+        "observationMinimumSeconds": observations["identify-disposable"]["observationMinimumSeconds"],
+        "archiveState": final["archiveState"],
+    }
+
+
+def planning_manifest(sheet, summary, summary_digest):
+    results = {"evidence": [SUMMARY]}
+    if summary["mode"] == "simulation":
+        results.update(
+            rehearsal=summary["rehearsal"], activeOwner=summary["observations"]["resume-and-verify"]["owner"],
+            labAuthorizationRef=sheet["cutoverAuthorization"]["record"], operator=sheet["cutoverAuthorization"]["operator"],
+        )
+    proof = sheet["releaseProof"]
+    return {
+        "schemaVersion": 1, "executionMode": "synthetic-example", "verdict": "blocked",
+        "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "release": {
+            "tag": "v" + sheet["release"], "stateContract": "cameraagent-silo-state-v1", "stockSiloIndexDigest": PIN,
+            "sourceCommit": proof["commit"], "checksumsSha256": proof["checksumsSha256"],
+            "cameraAgentImageDigest": "sha256:" + proof["cameraAgentSha256"],
+        },
+        "tracks": {"canary": {
+            "verdict": "blocked", "results": results,
+            "note": "Planning evidence only. Exact-release qualification, installed rehearsal and site sign-off are pending.",
+        }},
+        "artifacts": [{"path": SUMMARY, "sha256": summary_digest}],
+    }
 
 
 def rehearse(sheet, output, mode, run=None):
@@ -309,6 +433,13 @@ def rehearse(sheet, output, mode, run=None):
     summary = {"format": 1, "mode": mode, "status": "incomplete", "steps": [], "observations": {}}
     try:
         summary["sheetSha256"] = validate_sheet(sheet)
+        require(sheet["interruptionSeconds"] <= 1800, "rehearsal interruption limit exceeds 1800 seconds")
+        if "observationMinimumSeconds" in sheet:
+            positive_seconds(sheet, "observationMinimumSeconds")
+        hyg_catalogs = {"hyg-v44-production", "hyg-v44-openngc-production"}
+        if sheet["cutoverAuthorization"]["scope"] == "disposable":
+            hyg_catalogs.update(("hyg-v44-fixture", "hyg-v44-openngc-fixture"))
+        require(any(pin["id"] in hyg_catalogs for pin in sheet["catalogs"]), "a pinned HYG 4.4 catalog is required")
         summary["steps"] = list(STEPS)
         if mode == "dry-run":
             summary["status"] = "planned"
@@ -317,7 +448,7 @@ def rehearse(sheet, output, mode, run=None):
             matches(sheet["cutoverAuthorization"], scope="disposable")
             for step in STEPS:
                 summary["pending"] = step
-                save_summary(output, summary)
+                save_record(output / SUMMARY, record_bytes(summary))
                 row = run(step, sheet, summary["observations"])
                 try:
                     check_step(step, row, sheet, summary["observations"])
@@ -326,13 +457,23 @@ def rehearse(sheet, output, mode, run=None):
                     raise
                 summary["observations"][step] = row
             del summary["pending"]
+            summary["rehearsal"] = observed_rehearsal(sheet, summary["observations"])
             summary["status"] = "passed"
+        # The final summary commits the run. An interruption during manifest
+        # publication leaves the prior checkpoint and cannot validate as a bundle.
+        final = record_bytes(summary)
+        if mode in ("dry-run", "simulation"):
+            manifest = planning_manifest(sheet, summary, hashlib.sha256(final).hexdigest())
+            save_record(output / WAVE4_MANIFEST, record_bytes(manifest))
+        save_record(output / SUMMARY, final)
     except (KeyboardInterrupt, Exception) as error:
         summary["status"] = "refused"
         summary["reason"] = str(error) or type(error).__name__
+        summary.pop("rehearsal", None)
+        if mode in ("dry-run", "simulation"):
+            (output / WAVE4_MANIFEST).unlink(missing_ok=True)
+        save_record(output / SUMMARY, record_bytes(summary))
         raise
-    finally:
-        save_summary(output, summary)
     return summary
 
 
@@ -345,12 +486,37 @@ class DisposableFixture:
         self.autostart = root / "obsolete-autostart"
         self.autostart.touch()
         self.spool = root / "first-admission"
+        self.journal = root / "admission-journal"
         self.capture = str(uuid.uuid4())
+        self.pause_owner = str(uuid.uuid4())
+        self.pause_version = 1
+        self.versions = root / "versions"
+        self.versions.mkdir()
 
     def receipt(self, path, capture, sheet):
         data = path.read_bytes()
         return {"instanceId": sheet["active"]["instanceId"], "captureId": capture,
                 "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+    def journal_receipt(self, sheet):
+        entry = read_json(self.journal)
+        return {**self.receipt(self.spool, entry["captureId"], sheet), **entry}
+
+    def recover_pause(self):
+        # Model the runbook's pending pause followed by fenced startup on the
+        # preserved state. The admission journal and spool are left in place.
+        operation = str(uuid.uuid4())
+        self.pause_owner = str(uuid.uuid4())
+        command = {"idempotency_key": f"lifecycle:{operation}:pause",
+                   "actor": f"installer-lifecycle:{self.pause_owner}", "target_state": "paused"}
+        pending = {"state": "pause_requested", "version": self.pause_version + 1,
+                   "latestCommand": dict(command, status="pending")}
+        self.pause_version = pending["version"] + 1
+        completed = dict(command, status="completed", changed=1, result_state="paused", result_version=self.pause_version)
+        return {"operationId": operation, "ownerOperationId": self.pause_owner, "httpStatus": 500,
+                "cameraFenced": True, "pendingJournal": pending,
+                "journal": {"state": "paused", "version": self.pause_version, "latestCommand": completed},
+                "captureControl": {"state": "Paused", "isInitialized": True, "version": self.pause_version}}
 
     def run(self, step, sheet, history):
         old, active = sheet["obsolete"]["instanceId"], sheet["active"]["instanceId"]
@@ -358,7 +524,8 @@ class DisposableFixture:
         if step == "identify-disposable":
             row.update(disposable=True, bootId=self.boot_id, oldInstance=old, newInstance=active,
                        authorizationRecord=sheet["cutoverAuthorization"]["record"], releaseProof=sheet["releaseProof"],
-                       checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet))
+                       checksumsVerified=True, provenanceVerified=True, sheetSha256=checksum(sheet),
+                       observationMinimumSeconds=sheet.get("observationMinimumSeconds", 1))
         elif step in ("stop-obsolete", "reboot-and-check"):
             if step == "stop-obsolete":
                 self.autostart.unlink()
@@ -371,26 +538,38 @@ class DisposableFixture:
             row.update({key: sheet[key] for key in
                         ("site", "rig", "endpoint", "authPrincipal", "catalogs", "store", "bucket", "placement",
                          "storageBindingId", "releaseProof")})
-            row.update(instanceId=active, release=RELEASE, authenticated=True, bindingVerified=True, expiryHeld=True,
-                       admissionHeld=True, admissions=int(self.spool.exists()), writers=[], cameraHolders=[active],
+            row.update(instanceId=active, release=RELEASE, authenticated=True, anonymousStatus=401,
+                       bindingVerified=True, expiryHeld=True, admissionHeld=True,
+                       admissions=int(self.journal.exists()), writers=[], cameraHolders=[active],
                        obsoleteDisabled=not self.autostart.exists(), freeBytes=sheet["minFreeBytes"])
+            if step != "recover-new-layout":
+                published = len(list(self.versions.iterdir()))
+                row.update(pauseOwnerOperationId=self.pause_owner, pauseVersion=self.pause_version,
+                           galleryCaptures=published, publications=published)
             if step == "fix-forward-held":
                 row["route"] = "fix-forward"
             if step == "recover-new-layout":
-                row.update(route="new-layout-recovery", recoveredAdmission=self.receipt(self.spool, self.capture, sheet))
+                row.update(route="new-layout-recovery", recoveryPause=self.recover_pause(),
+                           recoveredAdmission=self.journal_receipt(sheet))
         elif step == "fault-before-resume":
             row.update(instanceId=active, candidateStopped=True, obsoleteDisabled=not self.autostart.exists(),
-                       cameraHolders=[], writers=[], admissions=int(self.spool.exists()), journalAndSpoolChecked=True)
+                       cameraHolders=[], writers=[], admissions=int(self.journal.exists()),
+                       journalAndSpoolChecked=self.journal.exists() == self.spool.exists(),
+                       publications=len(list(self.versions.iterdir())))
         elif step == "resume-and-fault-first-admission":
             create_file(self.spool, str(uuid.uuid4()))
+            create_file(self.journal, encode({"instanceId": active, "captureId": self.capture, "sequence": 1}))
             row.update(instanceId=active, resumeAccepted=True, writersAtResume=[active], holdersAtResume=[active],
+                       owner=sheet["owner"], expiryHeld=True, witnessArmedBeforeResume=True,
+                       resumeOwnerOperationId=self.pause_owner, resumeExpectedVersion=self.pause_version,
                        faultAt="first-durable-admission", admissions=1, candidateStopped=True,
                        obsoleteDisabled=not self.autostart.exists(), cameraHolders=[], writers=[],
-                       firstAdmission=self.receipt(self.spool, self.capture, sheet))
+                       firstAdmission=self.journal_receipt(sheet))
+            self.pause_version += 1
         elif step == "resume-and-verify":
             def publish(path, capture):
                 version = str(uuid.uuid4())
-                (self.root / version).write_bytes(path.read_bytes())
+                (self.versions / version).write_bytes(path.read_bytes())
                 return dict(self.receipt(path, capture, sheet), store=sheet["store"], bucket=sheet["bucket"],
                             key=capture, versionId=version)
 
@@ -405,13 +584,16 @@ class DisposableFixture:
             backup = self.root / "backup"
             backup.mkdir()
             for item in (retained, settled):
-                (backup / item["versionId"]).write_bytes((self.root / item["versionId"]).read_bytes())
+                (backup / item["versionId"]).write_bytes((self.versions / item["versionId"]).read_bytes())
             row.update(instanceId=active, resumeAccepted=True, writers=[active], cameraHolders=[active],
+                       resumeExpectedVersion=self.pause_version, resumeOwnerOperationId=self.pause_owner,
                        obsoleteDisabled=not self.autostart.exists(), owner=sheet["owner"], expiryHeld=True,
                        centralRequests=0, archiveState="disabled" if sheet["profile"] == "local-only" else "reachable",
-                       freeBytes=sheet["minFreeBytes"], interruptionSeconds=0, retained=retained, settled=settled,
-                       currentSkyCaptureId=settled["captureId"], recentRead=read_version(settled, self.root),
-                       restoredRead=read_version(retained, self.root), backupReceiptSha256=checksum([retained, settled]),
+                       freeBytes=sheet["minFreeBytes"], peakWriters=1, interruptionSeconds=1, cadenceSeconds=1,
+                       observationSeconds=history["identify-disposable"]["observationMinimumSeconds"],
+                       retained=retained, settled=settled, historyCaptureIds=[retained["captureId"], settled["captureId"]],
+                       currentSkyCaptureId=settled["captureId"], recentRead=read_version(settled, self.versions),
+                       restoredRead=read_version(retained, self.versions), backupReceiptSha256=checksum([retained, settled]),
                        backupRecoveryDaemonId="simulated-recovery-" + self.boot_id,
                        backupRecoveryRead=read_version(retained, backup))
         else:
@@ -491,7 +673,30 @@ def verify_decommission(sheet, phase, observed=None, evidence=None, *, now=None)
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    rehearsal = commands.add_parser("rehearse", description="Rehearse on a disposable fixture or an approved lab driver.")
+    rehearsal = commands.add_parser(
+        "rehearse", description="Rehearse on a disposable fixture or an approved lab driver.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""Dry runs and simulations write {WAVE4_MANIFEST} beside the private summary.
+Their Wave 4 verdict is blocked. An installed, exact-release driver run supplies
+the rehearsal row for the operator's live bundle.
+
+Track 3 driver observations supplement the runbook as follows.
+  identify-disposable reads observationMinimumSeconds from the authorized window.
+    If the sheet also supplies this limit, the values must agree. The maximum
+    interruption limit on the sheet is 1800 seconds.
+  Held readiness includes anonymousStatus (401 or 403). Before first resume,
+    supply galleryCaptures, publications (both zero), pauseOwnerOperationId and
+    pauseVersion. The pre-resume fault must independently observe zero publications.
+  Both resumes report owner, expiryHeld, resumeOwnerOperationId and the accepted
+    resumeExpectedVersion. At the first fault also report witnessArmedBeforeResume
+    and the journal sequence on firstAdmission and later on recoveredAdmission.
+  recover-new-layout supplies recoveryPause with operationId, optional
+    ownerOperationId, httpStatus (200 or reconciled 500), cameraFenced (true),
+    journal (state, version, latestCommand) and captureControl (the authenticated
+    lifecycle value). Keep the SQL column names on latestCommand. Include
+    pendingJournal in the same shape if the first fenced read saw pause_requested.
+  resume-and-verify reports peakWriters over the handoff, historyCaptureIds,
+    measured cadenceSeconds, interruptionSeconds and observationSeconds.""")
     rehearsal.add_argument("--sheet", required=True, type=Path)
     rehearsal.add_argument("--output", required=True, type=Path, help="new owner-only evidence directory")
     rehearsal.add_argument("--max-seconds", type=int, default=3600, help="total deadline for the disposable driver")
