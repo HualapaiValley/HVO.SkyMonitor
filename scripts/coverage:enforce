@@ -21,7 +21,7 @@ if [[ "${1:-}" == "--skip-deployment-cli" ]]; then
 fi
 
 if [[ "${1:-}" == "--baseline" ]]; then
-  if [[ "$#" -lt 2 ]]; then
+  if (( $# < 2 )) || [[ -z "$2" || "$2" == -* ]]; then
     echo "--baseline requires a coverage baseline file." >&2
     exit 2
   fi
@@ -41,23 +41,53 @@ if [[ ! -f "$baseline" ]]; then
   exit 2
 fi
 
+already_merged=false
 if [[ "$1" == "--merged" ]]; then
-  if [[ "$#" -ne 2 ]]; then
+  if (( $# != 2 )) || [[ -z "$2" || "$2" == -* ]]; then
     echo "--merged requires exactly one canonical Cobertura report." >&2
     exit 2
   fi
-  merged_report="$2"
+  already_merged=true
+  shift
+fi
+
+for report in "$@"; do
+  case "$report" in
+    '') echo 'Expected a Cobertura report path.' >&2; exit 2 ;;
+    -*) printf 'Unexpected coverage argument: %s\n' "$report" >&2; exit 2 ;;
+  esac
+  if [[ ! -f "$report" ]]; then
+    printf 'Coverage report is missing: %s\n' "$report" >&2
+    exit 2
+  fi
+  # ReportGenerator splits the list on semicolons, trims each path and expands globs.
+  if [[ "$already_merged" == false && ( "$report" == *[';*?[]']* || "$report" == [[:space:]]* || "$report" == *[[:space:]] ) ]]; then
+    printf 'Coverage report path cannot be passed literally to ReportGenerator: %s\n' "$report" >&2
+    exit 2
+  fi
+done
+
+run_coverage_gate() {
+  dotnet run --project "$repo_root/scripts/coverage/HVO.SkyMonitor.CoverageGate.csproj" --disable-build-servers -p:UseSharedCompilation=false -- "$@"
+}
+
+if [[ "$already_merged" == true ]]; then
+  merged_report="$1"
 else
-  reports=("$@")
+  # ReportGenerator can drop a corrupt input and still exit successfully.
+  run_coverage_gate --validate-reports "$baseline" "$@"
   temporary_dir="$(mktemp -d)"
-  trap 'rm -rf "$temporary_dir"' EXIT
-  report_list="$(IFS=';'; echo "${reports[*]}")"
+  trap 'rm -rf -- "$temporary_dir"' EXIT
+  report_list="$(IFS=';'; printf '%s' "$*")"
   dotnet reportgenerator \
     "-reports:$report_list" \
     "-targetdir:$temporary_dir" \
     "-reporttypes:Cobertura"
   merged_report="$temporary_dir/Cobertura.xml"
+  if [[ ! -f "$merged_report" ]]; then
+    printf 'ReportGenerator did not produce a Cobertura report at %s.\n' "$merged_report" >&2
+    exit 1
+  fi
 fi
 
-dotnet run --project "$repo_root/scripts/coverage/HVO.SkyMonitor.CoverageGate.csproj" --disable-build-servers -p:UseSharedCompilation=false -- \
-  "${profile_args[@]}" "$baseline" "$merged_report"
+run_coverage_gate "${profile_args[@]}" "$baseline" "$merged_report"

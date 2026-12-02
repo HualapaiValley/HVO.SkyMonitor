@@ -11,11 +11,33 @@ cd "$repo_root"
 event_name="${1:-}"
 base_ref="${2:-}"
 
+usage() {
+  printf 'Usage: scripts/coverage:policy pull_request <base-branch>\n' >&2
+  printf '       scripts/coverage:policy <push|merge_group|workflow_dispatch|workflow_call> [empty-base-ref]\n' >&2
+  exit 2
+}
+
+(( $# >= 1 && $# <= 2 )) || usage
+case "$event_name" in
+  pull_request)
+    [[ -n "$base_ref" ]] || usage
+    target_ref="refs/remotes/origin/$base_ref"
+    if ! git check-ref-format "$target_ref"; then
+      printf 'Invalid merge target branch: %s\n' "$base_ref" >&2
+      exit 2
+    fi
+    ;;
+  push | merge_group | workflow_dispatch | workflow_call)
+    [[ -z "$base_ref" ]] || usage
+    ;;
+  *) usage ;;
+esac
+
 policy="scripts/coverage/policy.json"
-jq --exit-status '
+jq --exit-status --slurp '
   # Expanding the retired list requires an executable policy change and review;
   # editing policy data alone cannot turn a moved source into a new exemption.
-  (.retiredSourcePaths | sort) == ([
+  length == 1 and (.[0].retiredSourcePaths | sort) == ([
     "HVO.SkyMonitor.AgentCore/ArtifactUploadManifest.cs",
     "HVO.SkyMonitor.Deployment.Cli/DistributionCatalogAcquirer.cs",
     "HVO.SkyMonitor.Deployment.Distribution/DistributionVerifier.cs",
@@ -40,41 +62,47 @@ is_retired_source() {
 }
 
 baselines=(scripts/coverage/baseline.json)
-component_count=0
+if ! components="$(./scripts/coverage:component --list-components)"; then
+  printf 'Could not list coverage components.\n' >&2
+  exit 1
+fi
+if [[ -z "$components" ]]; then
+  printf 'No coverage component was listed; the baseline policy would validate nothing.\n' >&2
+  exit 1
+fi
 while IFS= read -r component; do
-  ((component_count += 1))
   baseline="scripts/coverage/baseline.$component.json"
   if [[ ! -f "$baseline" ]]; then
     printf 'Coverage component %s has no baseline at %s\n' "$component" "$baseline" >&2
     exit 1
   fi
   baselines+=("$baseline")
-done < <(./scripts/coverage:component --list-components)
-
-if (( component_count == 0 )); then
-  printf 'No coverage component was listed; the baseline policy would validate nothing.\n' >&2
-  exit 1
-fi
+done <<< "$components"
 
 # The only v1 local-only file is the documented catalog-dependent ReleaseTool
 # path. Adding another exclusion requires changing this executable policy.
+validate_baseline() {
+  jq --exit-status --slurp '
+    length == 1 and (.[0] |
+      (.aggregate.line | type == "number" and . > 0 and . <= 1) and
+      (.aggregate.branch | type == "number" and . > 0 and . <= 1) and
+      (.aggregate.tolerancePercentagePoints | type == "number" and . >= 0 and . <= 1) and
+      (.files | type == "object") and
+      all(.files[];
+        (.line | type == "number" and . >= 0 and . <= 1) and
+        (.branch | type == "number" and . >= 0 and . <= 1)) and
+      all(.files | to_entries[];
+        (.value | has("developmentV1LocalOnlyReason") | not) or
+        (.key == "tools/HVO.SkyMonitor.Deployment.ReleaseTool/Program.cs" and
+         (.value.developmentV1LocalOnlyReason | type == "string" and test("\\S")))))
+  ' "$1" > /dev/null
+}
+
 for baseline in "${baselines[@]}"; do
-  jq --exit-status '
-    (.aggregate.line | type == "number" and . > 0 and . <= 1) and
-    (.aggregate.branch | type == "number" and . > 0 and . <= 1) and
-    (.aggregate.tolerancePercentagePoints | type == "number" and . >= 0 and . <= 1) and
-    (.files | type == "object") and
-    all(.files[];
-      (.line | type == "number" and . >= 0 and . <= 1) and
-      (.branch | type == "number" and . >= 0 and . <= 1)) and
-    all(.files | to_entries[];
-      (.value | has("developmentV1LocalOnlyReason") | not) or
-      (.key == "tools/HVO.SkyMonitor.Deployment.ReleaseTool/Program.cs" and
-       (.value.developmentV1LocalOnlyReason | type == "string" and test("\\S"))))
-  ' "$baseline" > /dev/null || {
+  if ! validate_baseline "$baseline"; then
     printf 'Coverage baseline is malformed: %s\n' "$baseline" >&2
     exit 1
-  }
+  fi
 done
 
 # Historical retirements may lose their baseline entries only while the source
@@ -150,8 +178,7 @@ while IFS= read -r aggregate_path; do
       $candidate != null and
       ((($candidate.line >= $required.line) and ($candidate.branch >= $required.branch)) or
         ($escapeAllowed and
-         ($candidate.belowAggregateReason | type == "string") and
-         ($candidate.belowAggregateReason | length > 0)))
+         ($candidate.belowAggregateReason | type == "string" and test("\\S"))))
     ' "scripts/coverage/baseline.$owning_component.json" > /dev/null || {
     printf 'Component baseline %s must enforce the aggregate floor for %s, or the path must be listed in below_aggregate_escapes in this script with a belowAggregateReason on the entry.\n' \
       "scripts/coverage/baseline.$owning_component.json" "$aggregate_path" >&2
@@ -165,14 +192,9 @@ if [[ "$event_name" != "pull_request" ]]; then
   exit 0
 fi
 
-if [[ -z "$base_ref" ]]; then
-  printf 'A pull request coverage policy check requires a base ref.\n' >&2
-  exit 1
-fi
-
-# Fail closed when the merge target is unavailable: without it, every baseline
-# would look new and the non-regression gate would silently become a no-op.
-if ! git rev-parse --verify --quiet "origin/$base_ref^{commit}" > /dev/null; then
+# Bind every comparison to one exact remote-tracking commit.
+if ! target_object="$(git show-ref --verify --hash "$target_ref" 2>/dev/null)" ||
+   ! base_commit="$(git rev-parse --verify --quiet "${target_object}^{commit}")"; then
   printf 'Merge target origin/%s is unavailable; the coverage non-regression check cannot run.\n' \
     "$base_ref" >&2
   exit 1
@@ -204,12 +226,27 @@ environmental_outbox='HVO.SkyMonitor.CameraAgent.Common/Environmental/SqliteEnvi
 environmental_store='HVO.SkyMonitor.CameraAgent.Common/Environmental/SqliteEnvironmentalObservationStore.cs'
 
 for baseline in "${baselines[@]}"; do
-  if ! git cat-file -e "origin/$base_ref:$baseline" 2>/dev/null; then
+  if ! target_path="$(git ls-tree --name-only "$base_commit" -- "$baseline")"; then
+    printf 'Cannot inspect the merge-target coverage baseline %s at origin/%s.\n' "$baseline" "$base_ref" >&2
+    exit 1
+  fi
+  if [[ -z "$target_path" ]]; then
+    if [[ "$baseline" == scripts/coverage/baseline.json ]]; then
+      printf 'Merge target origin/%s has no aggregate coverage baseline at %s.\n' "$base_ref" "$baseline" >&2
+      exit 1
+    fi
     printf 'New coverage baseline introduced by this pull request: %s\n' "$baseline"
     continue
   fi
 
-  git show "origin/$base_ref:$baseline" > "$comparison_dir/base.json"
+  if ! git show "$base_commit:$baseline" > "$comparison_dir/base.json"; then
+    printf 'Cannot read the merge-target coverage baseline %s at origin/%s.\n' "$baseline" "$base_ref" >&2
+    exit 1
+  fi
+  if ! validate_baseline "$comparison_dir/base.json"; then
+    printf 'Merge-target coverage baseline is malformed: %s at origin/%s.\n' "$baseline" "$base_ref" >&2
+    exit 1
+  fi
   component_retirements="$retired_floors_json"
   renamed_environmental=''
   if [[ "$baseline" == scripts/coverage/baseline.cameraagent.json ]]; then
