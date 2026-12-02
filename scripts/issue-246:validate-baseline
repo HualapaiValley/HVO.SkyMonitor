@@ -7,9 +7,9 @@ if [[ $# -ne 2 || -z $1 || -z $2 || $1 == -* || $2 == -* ]]; then
 fi
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-# The repository defaults to Linux apphosts. This SDK-only tool runs on the caller's .NET runtime.
-export UseAppHost=false
+# Use the caller's .NET runtime and keep restore independent of platform packs.
 exec dotnet run \
   --project "$script_dir/issue-246-baseline/HVO.SkyMonitor.Issue246BaselineValidator.csproj" \
   --configuration Release \
+  -p:UseAppHost=false -p:RuntimeIdentifier= -p:RuntimeIdentifiers= \
   -- "$1" "$2"

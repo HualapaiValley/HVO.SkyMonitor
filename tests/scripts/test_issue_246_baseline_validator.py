@@ -177,24 +177,25 @@ class WrapperTests(unittest.TestCase):
         root = Path(workspace.name).resolve()
         (root / "decoy/scripts").mkdir(parents=True)
         self.cwd_log = root / "cwd"
-        self.host_log = root / "apphost"
         self.env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
-                        CDPATH=str(root / "decoy"), STUB_CWD=str(self.cwd_log),
-                        STUB_HOST=str(self.host_log), UseAppHost="true")
+                        CDPATH=str(root / "decoy"), STUB_CWD=str(self.cwd_log), useapphost="true")
         for command in ("dotnet", "python3"):
             stub = root / command
-            stub.write_text("#!/bin/sh\npwd -P > \"$STUB_CWD\"\nprintf '%s' \"$UseAppHost\" > \"$STUB_HOST\"\n"
-                            "printf '%s\\0' \"$@\"\nexit 37\n", encoding="utf-8")
+            stub.write_text("#!/bin/sh\npwd -P > \"$STUB_CWD\"\nprintf '%s\\0' \"$@\"\nexit 37\n", encoding="utf-8")
             stub.chmod(0o755)
 
     def test_forwards_exact_project_and_literal_arguments_under_cdpath(self):
         args = ("./-summary with spaces.json", "evidence/[trial]* manifest.json")
-        result = invoke(WRAPPER, *args, env=self.env)
-        self.assertEqual(result.returncode, 37, result.stderr)
-        self.assertEqual(result.stdout.split("\0"),
-                         ["run", "--project", str(PROJECT), "--configuration", "Release", "--", *args, ""])
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(self.cwd_log.read_text().rstrip("\n"), str(ROOT))
+        for wrapper in (WRAPPER, ROOT / WRAPPER):
+            with self.subTest(wrapper=wrapper):
+                result = invoke(wrapper, *args, env=self.env)
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertEqual(result.stdout.split("\0"), [
+                    "run", "--project", str(PROJECT), "--configuration", "Release",
+                    "-p:UseAppHost=false", "-p:RuntimeIdentifier=", "-p:RuntimeIdentifiers=", "--", *args, "",
+                ])
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(self.cwd_log.read_text().rstrip("\n"), str(ROOT))
 
     def test_usage_rejects_count_empty_and_options_before_dotnet(self):
         for args in ((), ("one",), ("a", "b", "c"), ("", "b"), ("a", ""),
@@ -205,11 +206,6 @@ class WrapperTests(unittest.TestCase):
                 self.assertIn("Usage:", result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertFalse(self.cwd_log.exists())
-
-    def test_launcher_runs_the_managed_assembly_on_the_calling_host(self):
-        result = invoke(ROOT / WRAPPER, "summary", "manifest", env=self.env)
-        self.assertEqual(result.returncode, 37, result.stderr)
-        self.assertEqual(self.host_log.read_text(), "false")
 
     def test_contract_runner_forwards_unittest_options_under_cdpath(self):
         result = invoke(RUNNER, "-v", "WrapperTests", env=self.env)
@@ -252,7 +248,12 @@ class ValidatorTests(unittest.TestCase):
 
     def assert_refusal(self, result, code, diagnostic):
         self.assertEqual(result.returncode, code, result.stderr)
-        self.assertIn(diagnostic.lower(), result.stderr.lower())
+        payload = result.stderr
+        if code == 1:
+            prefix = "Issue #246 baseline validation failed: "
+            self.assertTrue(payload.startswith(prefix), payload)
+            payload = payload.removeprefix(prefix)
+        self.assertIn(diagnostic.lower(), payload.lower())
         self.assertNotIn("Unhandled exception", result.stderr)
         self.assertEqual(result.stdout, "")
 
@@ -277,31 +278,41 @@ class ValidatorTests(unittest.TestCase):
                 other.unlink()
 
     def check_bundle(self, diagnostic):
-        self.assert_refusal(self.run_validator(self.summary, self.manifest), 1, diagnostic)
+        result = self.run_validator(self.summary, self.manifest)
+        self.assertNotIn("Reviewed baseline mismatch", result.stderr)
+        self.assertNotIn(REVIEWED_SUMMARY, result.stderr)
+        self.assert_refusal(result, 1, diagnostic)
 
     def test_complete_synthetic_bundle_stops_at_reviewed_summary_digest(self):
         make_bundle(self.root)
         # All membership, length, hash and provenance checks precede this last gate.
         # The historical summary is not distributed with the repository.
-        self.check_bundle(REVIEWED_SUMMARY)
+        self.assert_refusal(self.run_validator(self.summary, self.manifest), 1, REVIEWED_SUMMARY)
         manifest = read_json(self.manifest)
         manifest["Files"].reverse()
         for record in manifest["Files"]:
             record["Sha256"] = record["Sha256"].lower()
         write_json(self.manifest, manifest)
-        self.check_bundle(REVIEWED_SUMMARY)
+        self.assert_refusal(self.run_validator(self.summary, self.manifest), 1, REVIEWED_SUMMARY)
 
     def test_summary_schema_phase_and_identity_pins(self):
         make_bundle(self.root)
         original = read_json(self.summary)
-        for key, value in (("Schema", original["Schema"].upper()), ("Phase", "BASELINE"),
-                           ("SourceHead", "0" * 40), ("ProductionRevision", "0" * 40),
-                           ("HarnessSha256", "0" * 64), ("EnvironmentFingerprintSha256", "0" * 64),
-                           ("WorkloadSha256", None)):
-            with self.subTest(key=key):
+        for key, value, diagnostic in (
+            ("Schema", original["Schema"].upper(), "Schema"),
+            ("Issue", 247, "Baseline Issue must equal 246"),
+            ("Phase", "BASELINE", "Phase"),
+            ("SourceHead", "0" * 40, "Baseline SourceHead mismatch"),
+            ("ProductionRevision", "0" * 40, "Baseline ProductionRevision mismatch"),
+            ("HarnessSha256", "0" * 64, "Baseline HarnessSha256 mismatch"),
+            ("EnvironmentFingerprintSha256", "0" * 64, "Baseline EnvironmentFingerprintSha256 mismatch"),
+            ("WorkloadSha256", None, "Missing or invalid baseline property 'WorkloadSha256'"),
+            ("WorkloadSha256", "0" * 64, "Baseline WorkloadSha256 mismatch"),
+        ):
+            with self.subTest(key=key, value=value):
                 write_json(self.summary, dict(original, **{key: value}))
                 refresh_outer_record(self.root, self.summary)
-                self.check_bundle(key)
+                self.check_bundle(diagnostic)
 
     def test_trial_count_is_exact_integer_five(self):
         make_bundle(self.root)
@@ -407,6 +418,13 @@ class ValidatorTests(unittest.TestCase):
             with self.subTest(length=len(value)):
                 path.write_bytes(value)
                 self.check_bundle(path.name)
+        # Change only the first property's indentation to exercise the digest check alone.
+        reindented = original.replace(b"{\n  ", b"{\n\t ", 1)
+        self.assertNotEqual(reindented, original)
+        self.assertEqual(len(reindented), len(original))
+        self.assertEqual(json.loads(reindented), json.loads(original))
+        path.write_bytes(reindented)
+        self.check_bundle(f"Sha256 mismatch for trial-2/{EVIDENCE}")
 
     def test_links_at_inputs_trial_members_and_ancestors(self):
         bundle = self.root / "bundle"
@@ -452,7 +470,7 @@ class ValidatorTests(unittest.TestCase):
         original, original_receipt = read_json(path), read_json(receipt)
         for key, value, diagnostic in (
             ("Schema", "wrong", "Schema"), ("Phase", "after", "Phase"),
-            ("Issue", 247, "Issue"),
+            ("Issue", 247, "Baseline Issue must equal 246"),
             ("ProductionRevision", SOURCE_HEAD, "ProductionRevision"),
             ("HarnessSha256", "F" * 64, "HarnessSha256"),
             ("Environment", {"EnvironmentFingerprintSha256": "0" * 64}, "EnvironmentFingerprintSha256"),
@@ -460,8 +478,9 @@ class ValidatorTests(unittest.TestCase):
             ("Environment", dict(FIXTURE_ENVIRONMENT, TotalMemoryBytes=1025), "TotalMemoryBytes"),
             ("Environment", dict(FIXTURE_ENVIRONMENT, ServerGc="False"), "ServerGc"),
             ("Workload", dict(WORKLOAD_DESCRIPTION, PayloadBytes=-1), "Workload"),
-            ("Source", dict(original["Source"], Trial=2, RunId="trial-2"), "Trial"),
-            ("Source", dict(original["Source"], Trial=2**65), "Trial"),
+            ("Source", dict(original["Source"], Trial=2, RunId="trial-2"), "Source.Trial must match"),
+            ("Source", dict(original["Source"], Trial=2), "Source.Trial must match"),
+            ("Source", dict(original["Source"], Trial=2**65), "Baseline property 'Trial' must be an Int64 integer"),
             ("Source", dict(original["Source"], Head=PRODUCTION), "Head"),
             ("Source", dict(original["Source"], RequestedRevision=" "), "RequestedRevision"),
             ("Source", dict(original["Source"], Dirty=True), "Dirty"),
@@ -487,13 +506,17 @@ class ValidatorTests(unittest.TestCase):
             ("Performance", (0, "Resources", "WorkingSetEndBytes"), 99, "WorkingSetEndMinusStartBytes"),
             ("Performance", (0, "Samples", 0, "DurationMilliseconds"), "Infinity", "DurationMilliseconds"),
             ("Performance", (0, "Protocol", "ObjectStore", "UnknownResponseEntityLengths"), 2**63, "UnknownResponseEntityLengths"),
+            ("Performance", (0, "Protocol", "ObjectStore", "Deletes"), 29, "'Deletes'"),
             ("Performance", (0, "Concurrency"), 4, "Concurrency"),
             ("Performance", (0, "OperationsPerSecond"), 1.5, "OperationsPerSecond"),
             ("Performance", (0, "Samples"), [], "Samples"),
             ("DelayedDelete", (0, "BlockedWriters", 0, "TimedOut"), True, "TimedOut"),
+            ("DelayedDelete", (0, "BlockedWriters", 0, "SqlObservation", "BlockerIsAttributedRetentionSession"),
+             False, "an attributed retention session"),
             ("DelayedDelete", (0, "BlockedWriters", 0, "Ordinal"), 1, "Ordinal"),
             ("DelayedDelete", (0, "Operations", 0, "Outcome"), "Held", "Outcome"),
             ("DelayedDelete", (0, "Sql", "PeakBlockedRequests"), 0, "PeakBlockedRequests"),
+            ("DelayedDelete", (0, "Protocol", "ObjectStore", "Deletes"), 7, "'Deletes'"),
             ("DelayedDelete", (0, "Protocol", "SqlTransactions", "CommittedDurationMilliseconds"), [], "CommittedDurationMilliseconds"),
         )
         for group, keys, value, diagnostic in cases:
@@ -510,6 +533,21 @@ class ValidatorTests(unittest.TestCase):
                 refresh_outer_record(self.root, path)
                 refresh_outer_record(self.root, receipt)
                 self.check_bundle(diagnostic)
+
+    def test_every_summary_trial_field_must_match_raw_evidence(self):
+        make_bundle(self.root)
+        original = self.summary.read_bytes()
+        summary = json.loads(original)
+        for group, setting in (("Performance", "Concurrency"), ("DelayedDelete", "DelayMilliseconds")):
+            for scenario_index, scenario in enumerate(summary[group]):
+                for trial_index, row in enumerate(scenario["Trials"]):
+                    for key, value in row.items():
+                        with self.subTest(group=group, setting=scenario[setting], trial=row["Trial"], field=key):
+                            changed = json.loads(original)
+                            changed[group][scenario_index]["Trials"][trial_index][key] = value + 1
+                            write_json(self.summary, changed)
+                            refresh_outer_record(self.root, self.summary)
+                            self.check_bundle("Trial=" if key == "Trial" else f"'{key}'")
 
     def test_duplicate_missing_or_nonfinite_summary_measurements(self):
         make_bundle(self.root)
