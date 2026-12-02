@@ -1,6 +1,6 @@
 # Sky-context program closeout for #1391
 
-Snapshot read on **2026-12-02 at 01:10:04 UTC** against `origin/development/v1` at `a7e0401a8a444b69f832c8e9c3c2bbc791211952`. The core verdict is **incomplete**. Six issues are closed with verified merge history. Eight required issues are open. The fifteenth, #1396, is separately gated and may remain open at core closeout. [Program issue and discussion](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391) · [Target commit](https://github.com/HualapaiValley/HVO.SkyMonitor/commit/a7e0401a8a444b69f832c8e9c3c2bbc791211952)
+Snapshot read on **2026-12-02 at 01:10:04 UTC** against `origin/development/v1` at `a7e0401a8a444b69f832c8e9c3c2bbc791211952`. The core verdict is **fail**. The installed W1 and W2 satellite arms for #1395 each met 0 of 5 scored deadlines. Failed core acceptance takes precedence over incomplete evidence. Six issues are closed with verified merge history. Eight required issues are open. The fifteenth, #1396, is separately gated and may remain open at core closeout. [Program issue and discussion](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1391) · [Target commit](https://github.com/HualapaiValley/HVO.SkyMonitor/commit/a7e0401a8a444b69f832c8e9c3c2bbc791211952)
 
 ## Reconciliation matrix
 
@@ -19,10 +19,12 @@ Snapshot read on **2026-12-02 at 01:10:04 UTC** against `origin/development/v1` 
 | [#529](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529) Propagation and projection | `open-live-evidence-pending` | PR #2139 (`dbdaaaeb3`) delivered retained CSV/OMM and legacy JSON replay. PR #2284 (`a7e0401a8`) delivered capture timing provenance and bounded reference-population work. Qualify refreshed active-population load and the #1395 deadline. Bound age/maneuver error and physical shadow with independent references, and record the supported envelope and remaining Unknowns. [Component evidence](../validation/orbital-prediction-v1/component-resources.md) · [Physical evidence boundary](../planning/orbital-data-decision-527.md) |
 | [#530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530) Measured streak association | `open-software-pending` | PRs #2218, #2253 and #2254 landed causal association, operator review and a held-out synthetic cohort. Land the retrospective producer, prove replay/retry and preservation of the original, and verify exact exposure/clock provenance with #529. Extend held-out evidence to representative actual-sensor confusers and calibrated real-sky cases. Obtain the owner's accuracy and withholding disposition. [Held-out software evidence](../validation/causal-satellite-association-530.md) · [Producer handoff](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530#issuecomment-7319835583) |
 | [#1395](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) Integrated cadence | `open-live-evidence-pending` | PRs #2260–#2262 landed the harness, installed Silo and contention slices. Installed W1 and W2 satellite arms each missed all five scored deadlines. Resolve the W2 integration correction and representative population/confuser work on the target, and rerun sustained baseline/enabled installed workloads with #530 accuracy evidence. Record the owner's treatment of degraded inputs before scoring. Pin Pi 5 and selected physical-profile evidence for hardware claims. [Installed measurements](../validation/satellite-cadence-1395-installed.md) · [Contention limits](../validation/satellite-cadence-1395-contention.md) · [Open qualification work](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7323728523) |
-| [#1388](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1388) Independent OpenNGC | `open-live-evidence-pending` | PR #1804 (`88f00203e`) delivered independent catalogs, lifecycle and layer controls. HYG 4.4 is the release star catalog. Reconcile the approved HYG 4.4/OpenNGC asset identities and owner-ready installed lifecycle/readback evidence for the release configuration. Obtain owner closure disposition and account for #1824 follow-ups. [Catalog design and validation boundary](../catalog/openngc-independent.md) · [Issue disposition](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1388#issuecomment-7227356958) |
+| [#1388](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1388) Independent OpenNGC | `open-live-evidence-pending` | PR #1804 (`88f00203e`) delivered independent catalogs, lifecycle and layer controls. HYG 4.4 is the release star catalog. Reconcile the approved HYG 4.4/OpenNGC asset identities and owner-ready installed lifecycle/readback evidence for the release configuration. Obtain owner closure disposition for #1388 and record the closure of #1824, #1895, #1896 and #1899 against the older #1388 comment. [Catalog design and validation boundary](../catalog/openngc-independent.md) · [Older follow-up record](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1388#issuecomment-6847473922) · [Release scope](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1388#issuecomment-7227356958) |
 | [#1107](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1107) Physical calibration | `open-hardware-pending` | Operator selects and schedules camera/lens rigs, stable conditions and an independent reference. Retain raw captures and held-out tolerances for optical distortion, response, stability, uncertainty and systematic floors. Verify explicit acceptance, rejected-candidate retention and rollback on the real rig. [Virtual-to-hardware handoff](../astronomy/virtual-astrometry-qualification-v1.md) |
 | [#1171](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1171) Native Pi qualification | `open-hardware-pending` | Reserve an actual Pi 5 and execute pinned ARM64 artifacts against the applicable #1170 W1/W2/W6 workloads. Report ABI and correctness canaries, latency/tails, resource and thermal headroom, backlog and drain. Owner records the supported CPU profile and any separately qualified acceleration. [Workload manifest](../validation/issue-1170-pipeline-manifest.json) |
 | [#1396](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1396) Optional sky layers | `optional-deferred` | PR #2164 landed the source/contracts, and #2166/#2167 landed the meteor-shower and small-body fixtures. Production slices M1/S1 await explicit fixture approval. #1396 is always outside the #1391 core blocker set. [Source and delivery plan](../planning/sky-layers-source-decision-1396.md) · [Fixture gate](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1396#issuecomment-7218957602) |
+
+Two historical #1391 index items sit outside the 15 reconciliation rows. #1397 was closed as a duplicate and folded into #1396 on 2026-11-11. #1398 was closed as completed on 2026-10-21. [#1397](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1397) · [#1398](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1398)
 
 ## Evidence dependencies
 
@@ -58,18 +60,18 @@ The approved #527 checkpoint is enough for the delivered contracts. #529 may use
 1. Pin the audited `development/v1` SHA, issue states and owner decisions. Retain an issue/PR readback and verify every claimed merge against the audited commit with `git merge-base --is-ancestor`. Credit only delivery present in that history. Record the tested revision for every terminal gate and demonstrate that its evidence still applies to the audited revision.
 2. Predeclare the supported hardware, configuration, resolution, population and acceptance thresholds. Inventory the image/build/configuration, workload and reproduction commands, rig/site/clock/calibration, catalog/orbit and raw hashes, and exposure/readout provenance. Preserve the original versus later inputs and their output identities. Retain controls, failures, cancellation/restart, reversible owner actions and raw readback as applicable. Use separate evidence for configured geometry, measured calibration and independent physical truth.
 3. For #1395, measure each causal result from frame availability through durable local publication. For a five-second installed claim, use the earlier of the nominal deadline and the next actual completed image. Include admission, queue wait, preparation, detection, matching, rendering and publication. Report the baseline and enabled workload, sample counts, per-frame timing, misses, throughput/tails, CPU, allocation/working set, I/O, backlog/drain, concurrent refresh/planning/storage and overload outcomes. Report completeness separately from timely terminal status. Keep centered N+2 window closure to base/layer publication on its own clock. Seal the held-out accuracy partition and thresholds before tuning. [Cadence protocol](../validation/satellite-cadence-1395.md) · [Installed scoring](../validation/satellite-cadence-1395-installed.md)
-4. Put copied, shareable evidence files in a private, quiescent `bundle_root`. Keep the manifest and schema outside that directory. Inventory every file by its slash-separated relative path, SHA-256 of its exact bytes and `sizeBytes`. Use ordinary files and their parent directories. Use ASCII letters, digits, `_`, `-` and `.` in path components, with an initial letter, digit, `_` or `-`. Keep credentials and restricted provider/raw data in their approved custody and bundle permitted aggregates or redacted receipts. Attach artifacts to the gates and attestations they substantiate.
+4. Put copied, shareable evidence files in a private, quiescent `bundle_root`. Keep the manifest and schema outside that directory. Inventory every file by its slash-separated relative path, SHA-256 of its exact bytes and `sizeBytes`. Use regular files with a link count of one and their parent directories. Use ASCII letters, digits, `_`, `-` and `.` in path components, with an initial letter, digit, `_` or `-`. Keep credentials and restricted provider/raw data in their approved custody and bundle permitted aggregates or redacted receipts. Attach artifacts to the gates and attestations they substantiate.
 5. Build the manifest with `program-closeout-reconciliation.schema.json`. Each gate has its own `status`, `criteria` and evidence paths. A `pass` or `fail` requires an assessed commit, completion time, evidence and a verifier's attestation. A closed work package additionally requires its GitHub close time, closing or acceptance commit, all its gates passed and an attestation. For open core rows, use the first outstanding category in software, live evidence, hardware order. An owner-only gap uses `open-live-evidence-pending`. List exactly one `openBlockers` record per non-passing core gate with its accountable owner and next action. `unqualifiedScopes` records unsupported claims and limitations alongside any related blockers. Keep `[1396]` in `optionalDeferredIssues` while #1396 is deferred.
-6. Have the operator and accountable program owner independently read the live gate evidence and record approval in their respective `signOff` entries. Each approval artifact names the signer, role, audited target SHA, accepted evidence and claims. Both approvals follow the completed gate and closure attestations and precede or equal `auditedAtUtc`. A core `pass` requires a live audit, all 14 core rows `closed-verified`, and an empty `openBlockers` list. Record unresolved or missing evidence as `incomplete` and failed acceptance as `fail`. Keep #1391 open while either verdict applies. The operator uses a verified live pass for the program closeout decision.
+6. Have the operator and accountable program owner independently read the live gate evidence and record approval in their respective `signOff` entries. Each approval artifact names the signer, role, audited target SHA, accepted evidence and claims. Both approvals must be timestamped at or after the latest gate or closure attestation and at or before `auditedAtUtc`. Apply verdict precedence `fail` > `incomplete` > `pass`. Any failed core gate requires `fail`. With no failed core gate, use `incomplete` whenever a pass condition is unmet. A `pass` requires a live audit, all 14 core rows `closed-verified`, an empty `openBlockers` list and both valid approvals. Deferred #1396 work is outside the core verdict. Keep #1391 open until the operator accepts a verified live `pass`.
 
 ## Run the inline validator
 
-Run from the repository root on Linux with Python 3.11+ and `jsonschema >= 4.0` installed. The command defaults to the checked-in synthetic example. For a live audit, export `SKY_CONTEXT_MANIFEST` and `SKY_CONTEXT_BUNDLE_ROOT` with the manifest and directory paths before running the same command. Use the schema and validator from a trusted checkout. Timestamps use RFC 3339 civil times with an explicit UTC offset and up to nine fractional digits. Leap-second labels are outside the manifest format.
+Run from the repository root on Linux with Python 3.11+ and `jsonschema >= 4.0` installed. The command defaults to the checked-in synthetic example. For a live audit, export `SKY_CONTEXT_MANIFEST` and `SKY_CONTEXT_BUNDLE_ROOT` with the manifest and directory paths before running the same command. Set `SKY_CONTEXT_BUNDLE_ROOT` to an absolute path or a path relative to the current directory, with no `..` or symlinked components. Leave it unset for the synthetic example. Use the schema and validator from a trusted checkout. Timestamps use RFC 3339 civil times with an explicit UTC offset and up to nine fractional digits. Leap-second labels are outside the manifest format.
 
-The command checks structure, timestamp order, artifact references and local file integrity. The operator verifies issue/merge provenance, evidence content, signer identity and authority before accepting a live audit. The example's `closed-verified` rows are repository references with synthetic attestations. Its program sign-off entries are empty.
+The schema checks structure and verdict precedence. The inline validator also checks timestamp order across fields, artifact references and local file integrity. The operator verifies issue/merge provenance, evidence content, signer identity and authority before accepting a live audit. The example's `closed-verified` rows are repository references with synthetic attestations. Its program sign-off entries are empty.
 
 ```bash
-python3 -P - docs/sky-context/program-closeout-reconciliation.schema.json \
+python3 -P -E - docs/sky-context/program-closeout-reconciliation.schema.json \
   "${SKY_CONTEXT_MANIFEST:-docs/sky-context/program-closeout-reconciliation.example.json}" \
   "${SKY_CONTEXT_BUNDLE_ROOT:-}" <<'PY'
 import hashlib
@@ -195,13 +197,34 @@ def check_records(manifest, artifacts):
     blockers = [(row["issue"], row["gate"]) for row in manifest["openBlockers"]]
     require(len(blockers) == len(set(blockers)) and set(blockers) == expected_blockers,
             "openBlockers must list each non-passing core gate exactly once")
-    for role, sign_off in manifest["signOff"].items():
+    program_sign_off = manifest["signOff"]
+    latest_checkpoint = max(checkpoints, default=0)
+    for role, sign_off in program_sign_off.items():
         if sign_off is not None:
-            check_sign_off(sign_off, max(checkpoints, default=0), f"program {role}")
+            check_sign_off(sign_off, latest_checkpoint, f"program {role}")
+
+    core_packages = [package for package in manifest["workPackages"] if package["issue"] != 1396]
+    if any(
+        gate["status"] == "fail"
+        for package in core_packages
+        for gate in package["gates"].values()
+    ):
+        expected_verdict = "fail"
+    elif (
+        mode == "live-program-audit"
+        and all(package["status"] == "closed-verified" for package in core_packages)
+        and not blockers
+        and all(sign_off is not None for sign_off in program_sign_off.values())
+    ):
+        expected_verdict = "pass"
+    else:
+        expected_verdict = "incomplete"
+    require(manifest["verdict"] == expected_verdict, f"verdict must be {expected_verdict!r}")
 
 
 def file_stamp(info):
-    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def check_bundle(bundle_root, artifacts):
@@ -227,6 +250,7 @@ def check_bundle(bundle_root, artifacts):
                     os.close(child)
                 continue
             require(stat.S_ISREG(entry.st_mode), f"non-regular bundle entry {path!r}")
+            require(entry.st_nlink == 1, f"hardlink in bundle {path!r}")
             require(path in artifacts, f"unlisted file {path!r}")
             expected = artifacts[path]
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -271,6 +295,8 @@ def main():
     if manifest["evidenceMode"] == "live-program-audit":
         require(bool(bundle_root), "live audit requires bundle_root")
         check_bundle(bundle_root, artifacts)
+    else:
+        require(not bundle_root, "SKY_CONTEXT_BUNDLE_ROOT must not be set for synthetic-example manifests")
     print(f"Valid {manifest['evidenceMode']} manifest ({manifest['verdict']}).")
 
 

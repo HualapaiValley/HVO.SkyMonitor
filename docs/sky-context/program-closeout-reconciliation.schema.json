@@ -58,26 +58,50 @@
       "if": { "properties": { "evidenceMode": { "const": "synthetic-example" } } },
       "then": {
         "properties": {
-          "verdict": { "enum": ["fail", "incomplete"] },
           "signOff": { "const": { "operator": null, "owner": null } },
           "workPackages": { "items": { "$ref": "#/$defs/syntheticWorkPackage" } }
+        }
+      },
+      "else": {
+        "properties": {
+          "workPackages": { "items": { "$ref": "#/$defs/liveWorkPackage" } }
         }
       }
     },
     {
-      "if": { "properties": { "verdict": { "const": "pass" } } },
-      "then": {
+      "if": {
         "properties": {
-          "evidenceMode": { "const": "live-program-audit" },
-          "openBlockers": { "maxItems": 0 },
-          "signOff": { "properties": { "operator": { "type": "object" }, "owner": { "type": "object" } } },
           "workPackages": {
-            "items": {
-              "if": { "properties": { "issue": { "not": { "const": 1396 } } } },
-              "then": { "properties": { "status": { "const": "closed-verified" } } }
+            "contains": {
+              "properties": {
+                "issue": { "not": { "const": 1396 } },
+                "gates": {
+                  "not": {
+                    "patternProperties": {
+                      ".": { "properties": { "status": { "not": { "const": "fail" } } } }
+                    }
+                  }
+                }
+              }
             }
           }
         }
+      },
+      "then": { "properties": { "verdict": { "const": "fail" } } },
+      "else": {
+        "$comment": "The inline validator checks timestamp order across manifest fields.",
+        "if": {
+          "properties": {
+            "evidenceMode": { "const": "live-program-audit" },
+            "openBlockers": { "maxItems": 0 },
+            "signOff": { "properties": { "operator": { "type": "object" }, "owner": { "type": "object" } } },
+            "workPackages": {
+              "items": { "properties": { "status": { "enum": ["closed-verified", "optional-deferred"] } } }
+            }
+          }
+        },
+        "then": { "properties": { "verdict": { "const": "pass" } } },
+        "else": { "properties": { "verdict": { "const": "incomplete" } } }
       }
     },
     {
@@ -128,7 +152,7 @@
     "pendingOrLiveSignOff": {
       "anyOf": [
         { "type": "null" },
-        { "$ref": "#/$defs/attestation", "properties": { "evidenceMode": { "const": "live-program-audit" } } }
+        { "$ref": "#/$defs/liveAttestation" }
       ]
     },
     "gate": {
@@ -246,6 +270,20 @@
       }
     },
     "syntheticAttestation": { "properties": { "evidenceMode": { "const": "synthetic-example" } } },
+    "liveWorkPackage": {
+      "properties": {
+        "closure": { "properties": { "signOff": { "$ref": "#/$defs/liveAttestation" } } },
+        "gates": {
+          "patternProperties": {
+            ".": { "properties": { "signOff": { "$ref": "#/$defs/liveAttestation" } } }
+          }
+        }
+      }
+    },
+    "liveAttestation": {
+      "$ref": "#/$defs/attestation",
+      "properties": { "evidenceMode": { "const": "live-program-audit" } }
+    },
     "scope": {
       "type": "object",
       "additionalProperties": false,

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "evidenceMode": "synthetic-example",
-  "verdict": "incomplete",
+  "verdict": "fail",
   "auditedAtUtc": "2026-12-02T01:10:04Z",
   "targetBranch": "development/v1",
   "targetCommitSha": "a7e0401a8a444b69f832c8e9c3c2bbc791211952",
@@ -434,7 +434,7 @@
         },
         "owner": {
           "status": "pending",
-          "criteria": "Record owner acceptance and closure disposition with the remaining #1824 follow-up disposition.",
+          "criteria": "Record owner acceptance and closure disposition for #1388, confirming the closure of #1824, #1895, #1896 and #1899 against the older #1388 comment.",
           "evidence": []
         }
       },
@@ -647,7 +647,7 @@
       "issue": 1388,
       "gate": "owner",
       "owner": "Roy Salisbury with the catalog owner",
-      "nextAction": "Reconcile the open tracker with the accepted scope and #1824 follow-ups."
+      "nextAction": "Reconcile the accepted scope with #1388's older comment and record the closed disposition of #1824, #1895, #1896 and #1899."
     },
     {
       "issue": 1107,
