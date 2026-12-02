@@ -86,7 +86,15 @@ internal static class SiloInfrastructureFixture
             .AddInMemoryCollection(new Dictionary<string, string?> { [rootSetting] = root })
             .AddInMemoryCollection(bucket.Configuration).Build();
         services.TryAddSingleton<IConfiguration>(settings);
+        var hasCapacityOverride = services.Any(service => service.ServiceType == typeof(IStorageCapacityProvider));
         services.AddCameraAgentInfrastructure(settings);
+        if (hasCapacityOverride)
+        {
+            // Keep the raw-ingress override visible to DI. It also governs Silo admission headroom.
+            var capacity = services.Last(service => service.ServiceType == typeof(IStorageCapacityProvider));
+            if (capacity.ImplementationType == typeof(FileSystemStorageCapacityProvider))
+                services.Remove(capacity);
+        }
         services.AddSingleton(bucket.Store);
         services.AddSingleton(provider =>
         {
@@ -372,7 +380,7 @@ internal static class SiloInfrastructureFixture
             foreach (var setting in Configuration) overrides[setting.Key] = setting.Value;
         }
 
-        internal void RegisterInstalledStorage(IServiceCollection services, IStorageCapacityProvider? capacity = null)
+        internal void RegisterInstalledStorage(IServiceCollection services)
         {
             services.AddSingleton(Store);
             services.AddSingleton(provider =>
@@ -383,7 +391,7 @@ internal static class SiloInfrastructureFixture
                     provider.GetRequiredService<TimeProvider>(), provider.GetService<ISiloFaults>(),
                     provider.GetService<Func<ISiloObjectStore, ISiloObjectStore>>(),
                     new SiloInstalledStore(installed, Store, _ => ValueTask.FromResult(true)), payloadSpool: null,
-                    capacity: capacity ?? ResolveInMemoryCapacity(provider));
+                    capacity: ResolveInMemoryCapacity(provider));
             });
         }
 

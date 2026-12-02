@@ -25,6 +25,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
     internal const string ExpiryFormat = "hvo.cameraagent.silo.archive-expiry/1";
     internal const string RetentionPolicy = "archive-owner-exact-version-v1";
     internal const string Custody = "archive-owner";
+    internal const string UnreachableReason = "archive-unreachable";
     internal static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
 
     internal SiloArchiveMarker Marker { get; } = marker;
@@ -85,6 +86,8 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal static SiloArchiveException TlsFailure() => new("failed", "archive-tls-failed");
 
+    private static SiloArchiveException Unreachable() => new("blocked", UnreachableReason);
+
     internal async ValueTask VerifyAsync(CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -118,11 +121,10 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             cancellationToken.ThrowIfCancellationRequested();
             throw TlsFailure();
         }
-        catch (Exception exception) when (exception is AmazonServiceException or AmazonClientException or HttpRequestException or
-            IOException or OperationCanceledException)
+        catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new SiloArchiveException("blocked", "archive-unreachable");
+            throw Unreachable();
         }
         catch (Exception exception) when (exception is JsonException or SiloDataException)
         {
@@ -152,7 +154,8 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
 
     internal async ValueTask<SiloJournalSegment> ReadSegmentAsync(SiloCommittedSegment segment, CancellationToken cancellationToken)
     {
-        var bytes = await SiloVerifier.ReadExactMetadataAsync(Objects, SegmentLocator(segment), cancellationToken).ConfigureAwait(false);
+        var bytes = await ReadMetadataAsync(SiloVerifier.ReadExactMetadataAsync(Objects, SegmentLocator(segment), cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         if (bytes is null)
             throw new SiloArchiveException("pending", "archive-journal-version-pending");
         if (SiloHash.Sha256(bytes) != segment.Sha256)
@@ -169,9 +172,13 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
         if (locator.StoreId != Marker.StoreId || locator.Bucket != Marker.Bucket ||
             captureBytes && identity.Length > SiloJson.MaximumMetadataObjectBytes || identity.Length > SiloS3ObjectStore.MaximumPutBytes)
             throw new SiloArchiveException("failed", "archive-copy-identity-mismatch");
-        return await SiloVerifier.ProbeAsync(Objects, locator, identity.Length, identity.Sha256, clock, captureBytes,
+        var proof = await SiloVerifier.ProbeAsync(Objects, locator, identity.Length, identity.Sha256, clock, captureBytes,
             cancellationToken).ConfigureAwait(false);
+        return RequireConnection(proof);
     }
+
+    internal static SiloProbe RequireConnection(SiloProbe proof) =>
+        proof.Detail == UnreachableReason ? throw Unreachable() : proof;
 
     internal async ValueTask<SiloArchiveRetention> ReadRetentionAsync(SiloExactLocator locator, CancellationToken cancellationToken)
     {
@@ -208,10 +215,10 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             cancellationToken.ThrowIfCancellationRequested();
             throw TlsFailure();
         }
-        catch (Exception exception) when (exception is AmazonServiceException or AmazonClientException or HttpRequestException or
-            IOException or OperationCanceledException)
+        catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (SiloS3ObjectStore.IsConnectionFailure(exception)) throw Unreachable();
             throw new SiloArchiveException("blocked", "archive-retention-unavailable");
         }
     }
@@ -231,8 +238,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             }, deadline.Token).ConfigureAwait(false);
             return result.LegalHold?.Status == ObjectLockLegalHoldStatus.On;
         }
-        catch (Exception exception) when (exception is AmazonServiceException or AmazonClientException or HttpRequestException or
-            IOException or OperationCanceledException)
+        catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception))
         {
             cancellationToken.ThrowIfCancellationRequested();
             return false;
@@ -262,8 +268,7 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             }, deadline.Token).ConfigureAwait(false);
             return true;
         }
-        catch (Exception exception) when (exception is AmazonServiceException or AmazonClientException or HttpRequestException or
-            IOException or OperationCanceledException)
+        catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception))
         {
             cancellationToken.ThrowIfCancellationRequested();
             return false;
@@ -275,7 +280,8 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
         if (!locator.Key.StartsWith("p/", StringComparison.Ordinal)) return false;
         var identity = Encoding.UTF8.GetBytes(string.Join('\n', locator.StoreId, locator.Bucket, locator.Key, locator.VersionId));
         var key = "meta/archive-expiry/" + SiloHash.Sha256(identity) + ".json";
-        var current = await SiloVerifier.ReadCurrentAsync(Objects, key, 4096, cancellationToken).ConfigureAwait(false);
+        var current = await ReadMetadataAsync(SiloVerifier.ReadCurrentAsync(Objects, key, 4096, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         if (current is null) return false;
         SiloArchiveExpiry? record;
         try
@@ -292,6 +298,19 @@ internal sealed partial class SiloArchiveStore(IAmazonS3 client, SiloArchiveMark
             record.ObservedUtc == default)
             throw new SiloArchiveException("failed", "archive-expiry-disposition-invalid");
         return true;
+    }
+
+    private static async ValueTask<T> ReadMetadataAsync<T>(ValueTask<T> read, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await read.ConfigureAwait(false);
+        }
+        catch (SiloStoreUnavailableException exception) when (exception.Reason == UnreachableReason)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw Unreachable();
+        }
     }
 
     public void Dispose()

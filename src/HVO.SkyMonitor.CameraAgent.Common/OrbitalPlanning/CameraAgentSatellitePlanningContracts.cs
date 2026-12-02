@@ -46,6 +46,9 @@ public sealed record CameraAgentSatellitePlanningContext(
 public sealed record CameraAgentSatellitePassRow(string DisplayName, OrbitalPassSummaryV1 Pass)
 {
     public OrbitalSnapshotSource? Source { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public OrbitalPassAnchorDirections? AnchorDirections { get; init; }
 }
 
 /// <summary>

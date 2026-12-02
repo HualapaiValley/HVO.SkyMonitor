@@ -54,39 +54,39 @@ migration changes without taking over repository-wide task dispatch.
 
 ### SkyMonitor Recovery Ordering Gate
 
-Owner clarification in [#1606](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606#issuecomment-6370275612):
-when selecting affected work, check the bounded CameraAgent keep/change outcome
-from #1607. Record it before work commits to an overlapping persistent-state
-layout, recovery protocol or
-substantial forward upgrade path. Require each affected story to cite that
-decision and its supported forward inputs. An evidence-backed keep-current
-result clears the gate; neither a new backend/framework nor an implementation
-PR is required. Studies may be scheduled now or later, retain their 60–90 minute
-initial stop rule and credit delivered evidence.
+CameraAgent's clean-install state contract starts with `0.10.0-beta.1` and
+`cameraagent-silo-state-v1`. Moving from an earlier release requires a fresh
+instance on empty storage. For an image change within the baseline contract,
+the installer checkpoints the small state stores for recovery before commit.
+Operator rollback runs the retained previous image with the live state. See the
+[state contract baseline](../hvo-install-contract.md#cameraagent-state-contract-baseline)
+and [checkpoint and image recovery](../runbooks/deployment-installer.md#checkpoint-and-image-recovery).
 
-The owner-requested [#1615 recurring-cost reassessment](../validation/upgrade-recovery-cost-1615.md)
-adds the current disposition: simplify the pending-upgrade protocol on existing
-primitives first, retain a controlled snapshot alternative if integrated
-complexity/pause evidence reverses that choice. Overlapping stories cite this
-comparison alongside #1606 and their #1607 inputs. Its recorded outcome
-clears the reassessment ordering gate; it does not waive implementation
-acceptance or adopt the proposed test-policy reductions.
+The earlier ordering gate required CameraAgent #1059, #1060 and #1300 to cite
+the bounded #1607 keep/change decision and its supported forward inputs before
+committing to an overlapping persistent-state layout, recovery protocol or
+substantial forward upgrade path. An evidence-backed decision to keep the
+existing mechanism satisfied the gate. The studies kept their 60–90 minute
+initial stop rule and credited evidence already delivered. Clean-install
+preparation, release verification, strict existing-behavior #893 CLI parity and
+unrelated features remained independent. See the
+[#1606 owner clarification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1606#issuecomment-6370275612).
 
-The affected overlaps include CameraAgent #1059/#1060/#1300. Scope dependencies
-to those overlaps. Unrelated features, clean-install preparation, release
-verification and strict existing-behavior
-#893 CLI parity stay independent; this is not a portfolio-wide scheduling hold.
+The #1615 reassessment favored simplifying the pending-upgrade protocol on
+existing primitives first and retained a controlled snapshot alternative. The
+study would reverse that recommendation if a bounded implementation on one
+controlled Linux instance demonstrated fewer recovery-specific paths and tests
+after including provisioning and fallback, or if copying representative
+databases and mutable files dominated a stated pause budget. The decision
+cleared the reassessment gate. Affected stories were to cite #1615 alongside
+#1606 and #1607. Implementation acceptance and adoption of proposed test-policy
+changes remained separate. See the
+[#1615 recurring-cost reassessment](../validation/upgrade-recovery-cost-1615.md#recommendation-and-accepted-tradeoffs).
 
-Larger DB/file/schema conversions may be explicitly **forward-only**. Do not
-add reverse migrations, previous-binary readability or rollback implementation
-solely because a conversion is substantial. Declare supported source/target
-inputs, validation, interruption/resume and operator recovery/data-loss
-expectations before conversion. Preserve ordinary protected upgrade checkpoint
-recovery: restoring a paired pre-upgrade point does not reverse a migration.
-This exception neither removes protection universally nor permits silent
-destructive conversion. The [install contract](https://github.com/HualapaiValley/HVO.SkyMonitor/blob/7719263037a631fad37b4edcbf6aaffb3d7aa2a5/docs/hvo-install-contract.md#skymonitor-qualification-and-adoption)
-and [implementation map](skymonitor-upgrade-recovery.md#ordering-and-forward-only-conversions)
-own the detailed boundary; existing required gates remain in force.
+The earlier #1606 design allowed explicit forward-only DB, file and schema
+conversions with declared inputs, validation, interruption and resume, operator
+recovery and data-loss expectations. Its paired checkpoint supported failed
+protected upgrades within that lifecycle. See the [recovery implementation map](skymonitor-upgrade-recovery.md#ordering-and-forward-only-conversions).
 
 ### Issue Start Checklist
 

@@ -18,7 +18,7 @@ public static class SiloRecoveryInitializer
 
     internal static async Task<object> OpenAsync(CameraAgentHostOptions options, IConfiguration configuration,
         Guid operationId, string target, int predecessor, DateTimeOffset activationUtc, string witnessMount, string archiveMount,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SiloInstalledStore? installedStore = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -26,7 +26,7 @@ public static class SiloRecoveryInitializer
         using var root = SiloStateRoot.Acquire(Path.Combine(options.RawIngressRoot, ".silo"));
         var clock = TimeProvider.System;
         var binding = settings.Binding;
-        using var installed = new SiloInstalledStore(settings);
+        using var installed = installedStore ?? new SiloInstalledStore(settings);
         var state = new SiloPublicationState(root.PublicationDatabasePath, binding, clock);
         using var writer = new SiloJournalWriter(state, root.Spool, installed.Store, binding, clock);
         var witnessRoot = PhysicalRoot.Open(witnessMount);
@@ -106,7 +106,7 @@ public static class SiloRecoveryInitializer
                     cancellationToken).ConfigureAwait(false);
         }
         await ReconcileRetentionAsync().ConfigureAwait(false);
-        _ = await writer.AppendAsync([(policy with { ExpiryHeld = true }).ToRecord()], RetentionOperation(operationId), cancellationToken)
+        _ = await writer.AppendAsync([policy.ToRecoveryHoldRecord()], RetentionOperation(operationId), cancellationToken)
             .ConfigureAwait(false);
         var activeWriter = await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false);
         var rebuilt = await SiloCatalog.RebuildAsync(root, binding, stores, evidence, SiloNoAuthorityEvidence.Instance, clock,

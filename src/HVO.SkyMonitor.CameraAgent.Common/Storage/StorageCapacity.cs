@@ -5,6 +5,8 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Storage;
 public readonly record struct StorageCapacity(long TotalBytes, long AvailableBytes)
 {
     public double AvailablePercent => 100d * AvailableBytes / TotalBytes;
+
+    internal bool IsCriticallyLow => AvailablePercent < 5.0;
 }
 
 public interface IStorageCapacityProvider

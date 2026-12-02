@@ -25,12 +25,21 @@ and UTC reference. Retrieval age describes the snapshot source; signed element
 age describes the selected orbital record at the original search endpoints.
 Neither establishes physical orbit accuracy, sunlight, brightness or visibility.
 
-The planner credits US Space Force / Space-Track for public GP data distributed
-by CelesTrak. Search provenance identifies the retained snapshot and its format.
-Selected-pass provenance identifies the actual source dataset, retrieval instant
-and provider payload checksum from that snapshot. Legacy attribution is expanded
-for display while the retained manifest and its hash stay intact. See the
-[source and refresh policy](../runbooks/capture-satellites.md#opt-in-graph).
+The planner and Current Sky satellite diagnostics show the credit
+**US Space Force / Space-Track public GP data via CelesTrak**. Search provenance
+identifies the retained snapshot and its format. Selected-pass provenance names
+the source dataset, retrieval instant and provider payload checksum. The display
+expands older CelesTrak credit while preserving the retained manifest and its
+hash. Any bundled CelesTrak GP snapshot requires approval for the exact data and
+carries the same credit in its manifest and notice. See
+[attribution and permitted use](../planning/orbital-data-decision-527.md#attribution-and-permitted-use).
+
+The separate refresh job fetches CelesTrak GP CSV with OMM fields at most once
+per two-hour window. A non-200 response halts refresh until operator resume.
+An HTTP `5xx` also imposes a minimum 15-minute backoff. Direct Space-Track
+refresh remains deferred. The optional supplement policy limits it to the
+site operator's own account and at most one poll per hour at a randomized
+minute. See the [orbital source decisions](../planning/orbital-data-decision-527.md#decision-ledger).
 
 A valid filter with zero matching records has the explicit `NoMatches` outcome.
 Its fixed UI description states matching zero and selected zero in this snapshot,
@@ -225,6 +234,12 @@ results are recomputed on retry. The cache key binds site, rig and obstruction
 profile, snapshot, time window and input/model identities, search filter and
 policy, and work bounds. UI generations discard superseded completions.
 
+The list displays eight rows per page. Each row shows object identity, start and
+end boundary types and times, peak time and maximum elevation, element ages,
+and computation status. The selected-pass detail shows the full arc, including
+available anchor directions and geometric twilight. Adding that context to
+the rows is tracked in [#1393](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1393#issuecomment-7269355758).
+
 Selecting a row uses its original search identity and exact canonical parent
 pass hash. It never creates a narrower search, reselects an element epoch or
 substitutes a newer snapshot. Site, rig, snapshot, model and time-input changes
@@ -271,11 +286,11 @@ of these annotations.
 
 ## Acceptance boundaries
 
-Component and frozen-input examples do not establish refreshed live snapshots,
-automatic time-source adoption, measured calibration, solar/shadow or optical
-visibility qualification. Capture prediction persistence/composition must use
-the exact capture snapshot and geometry; displaying a retained layer does not
-create that evidence. The acquisition delivery remains #528, measured streak
-association remains #530, and complete hardware/resolution-specific five-second
-frame-available-to-local-publication qualification remains #1395. No main
-promotion, live deployment or automatic meteor rejection is implied.
+Orbital refresh and managed time-data adoption are available as separate opt-ins.
+The capture graph can publish exposure-specific predictions bound to the exact
+snapshot and capture geometry. Component and frozen-input examples cover
+software behavior with known inputs. Live refresh and adoption, measured
+calibration, physical orbit and illumination accuracy, and optical visibility
+require separate evidence. #530 tracks measured streak association. #1395 tracks
+the five-second frame-available-to-local-publication qualification by hardware
+and resolution.

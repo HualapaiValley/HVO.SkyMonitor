@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Processing;
@@ -89,8 +90,11 @@ public sealed class MeasuredStellarAssociationProcessingStepOptions
 {
     public bool Enabled { get; init; } = true;
 
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool UseAstrometryPrediction { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool UseQualifiedMaskEvidence { get; init; }
 
     [Required(AllowEmptyStrings = false), MaxLength(128)]
     public string OutputVariant { get; init; } = "measured-stellar-associations-v1";

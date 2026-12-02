@@ -200,10 +200,13 @@ internal static class RawCaptureDescriptorFactory
         {
             throw new InvalidOperationException("Camera module acquisition timing is not ordered before durable ingress.");
         }
-        return new CaptureTimingDescriptor(requested, exposureStarted, exposureEnded, readoutCompleted, durableIngressUtc)
+        var timing = new CaptureTimingDescriptor(requested, exposureStarted, exposureEnded, readoutCompleted, durableIngressUtc)
         {
             SetpointAppliedUtc = reported?.SetpointAppliedUtc is { } applied ? ToMilliseconds(applied) : null
         };
+        return frame.Metadata.TimingProvenance is { } provenance && provenance.IsValidFor(timing)
+            ? timing with { Provenance = provenance }
+            : timing;
     }
 
     private static CaptureCycleEvidence? NormalizeEvidence(CaptureCycleEvidence? evidence)

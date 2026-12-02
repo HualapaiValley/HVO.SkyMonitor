@@ -8,6 +8,11 @@
 @rendermode InteractiveServer
 
 <PageTitle>Time-lapse</PageTitle>
+@if (ArchiveCalendarPage.SelectedDayReturn(DayReturn) is { } selectedDay)
+{
+    <a class="btn btn-outline-light" href="@selectedDay">Back to observing day</a>
+}
+
 <main class="time-lapse-detail">
     <a href="/archive/products">Generated products</a>
     <h1>Time-lapse</h1>

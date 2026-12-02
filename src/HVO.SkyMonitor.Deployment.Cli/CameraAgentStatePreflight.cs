@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -78,14 +79,28 @@ internal static class CameraAgentStatePreflight
 {
     public const int SchemaVersion = DeploymentSchemaVersions.StatePreflightReport;
 
+    private static readonly AsyncLocal<Action?> SnapshotCopyBarrierOverride = new();
+    private static readonly Action DefaultSnapshotCopyBarrier = static () => { };
+
     /// <summary>
     /// Runs after the main database has been copied for inspection and before its recovery files are. That is
     /// the only window in which a writer this preflight cannot see can commit and leave the two halves of the
     /// copy describing different generations, and a race that narrow cannot be won reliably from outside. A
-    /// test installs a commit here to prove such a copy is discarded rather than replayed; production leaves
-    /// it empty and pays one delegate call per inspected database.
+    /// test can install a commit here to prove such a copy is discarded rather than replayed. The default callback
+    /// does nothing.
     /// </summary>
-    internal static Action SnapshotCopyBarrier { get; set; } = static () => { };
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// An override set inside an async helper or a <see cref="Task.Run(Action)"/> delegate stays in that flow.
+    /// The caller sees its previous value after awaiting the task. Capture the previous value and restore it in a
+    /// <c>finally</c> block. Assigning <see langword="null"/> or the cached default clears the override.
+    /// </remarks>
+    [AllowNull]
+    internal static Action SnapshotCopyBarrier
+    {
+        get => SnapshotCopyBarrierOverride.Value ?? DefaultSnapshotCopyBarrier;
+        set => SnapshotCopyBarrierOverride.Value = ReferenceEquals(value, DefaultSnapshotCopyBarrier) ? null : value;
+    }
 
     /// <summary>Deletes and reports nothing; every check is read-only.</summary>
     public static CameraAgentStatePreflightReport Evaluate(

@@ -14,9 +14,9 @@ existing Astronomy geometry; it does not reference host, storage, network,
 SkiaSharp or persistence adapters. #529 supplies numerical prediction.
 
 CameraAgent.Common owns its operational refresh read model and #528's concrete
-reader, job, automation, persistence and health adapters.Common for a UI/status DTO. Processing composes
-prediction/measurement products and presentation; Imaging retains algorithms
-and existing line/label payloads. HYG/OpenNGC and Catalog.Sqlite are unchanged.
+reader, job, automation, persistence and health adapters. Processing composes
+prediction and measurement products and their presentation. Imaging retains
+its algorithms and line/label payloads.
 
 Batch A publishes canonical shared types/interfaces and fixtures once. Batch B
 implements their adapters; any schema amendment is proposed to A, reviewed,
@@ -67,12 +67,12 @@ per source/dataset in a snapshot.
 ## Snapshot and validated reader
 
 The acquisition manifest binds schema/profile version, sanitized provider and
-dataset identity, underlying source lineage, source URI/query, retrieved time,
-optional provider generation/validators, original byte hash/length, normalized
-payload hash/length, record/object counts, epoch range, coverage and terms
-references. It also binds parser/normalizer identities. Credentials and
-secret-bearing query values are forbidden. Validators are evidence, not
-permission to issue conditional requests.
+dataset identity, underlying source lineage and credit, source URI/query,
+retrieval time, optional provider generation/validators, original byte
+hash/length, normalized payload hash/length, record/object counts, epoch
+range, coverage and terms references. It also binds parser/normalizer
+identities. Credentials and secret-bearing query values are forbidden.
+Validators are evidence, not permission to issue conditional requests.
 
 The normalized payload is deterministically ordered by record identity.
 Use typed canonical JSON and the existing CaptureContractJson canonical writer;
@@ -91,9 +91,17 @@ provider generation time from the HTTP Date header.
 
 The executable validated snapshot defensively copies bounded records and
 collections. It verifies hashes, counts, source bindings, duplicate record
-identity, schema and model/element ranges before becoming usable. Suggested
-initial ceilings from #527 are 128 MiB expanded / 100,000 records / 32 sources;
-do not inherit projected-scene's smaller rendering limits.
+identity, schema and model/element ranges before becoming usable. Astronomy's
+`OrbitalContract` defines the payload, manifest, record-count and source-count
+ceilings that `OrbitalSnapshot.Create` and `Parse` enforce. The canonical
+normalized payload JSON can be up to 128 MiB, and the canonical manifest JSON
+can be up to 1 MiB. A snapshot can contain up to 100,000 normalized records and
+32 source descriptors. [Snapshot validation](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalSnapshot.cs)
+requires `RawLengthBytes` to be positive and at most 32 MiB for each source
+descriptor.
+
+The [CelesTrak refresh policy](../runbooks/orbital-elements-refresh.md#provider-policy)
+describes the separate limits for wire and decoded provider responses.
 
 The host-provided reader has only these responsibilities:
 
@@ -177,8 +185,8 @@ work; cached probes add no core attempts. Initialization plus point core calls
 equal `PropagationEvaluations`. Original public result constructors preserve
 their validation and leave diagnostics null, meaning unknown. These execution
 facts do not enter canonical products, schemas or model identities, and do not
-assert population completeness. Operation boundaries and qualification are in
-[work accounting](../astronomy/orbital-work-accounting-v1.md).
+assert population completeness. The [work accounting](../astronomy/orbital-work-accounting-v1.md)
+document describes operation boundaries and qualification.
 
 Reuse `ObserverLocation`, `AltAzPoint`, `PixelPoint`, `ProjectionContext`,
 `ProjectedSceneImageTransformV1` and `AstrometricClockFacts`. Geometry facts bind
@@ -197,6 +205,33 @@ refraction and solar/shadow identity. Unknown orbit uncertainty is not zero;
 clock, calibration, physical orbit and sampling errors remain separate.
 
 ## Host refresh read model
+
+The installed host refresh implements the [#527 source policy](../planning/orbital-data-decision-527.md#decision-ledger)
+approved on 2026-11-26. It is disabled by default. Its sole live input is
+`celestrak:gp:active`, CelesTrak GP CSV with OMM fields. One durable refresh
+authority serves each installation. Allow at most one fetch per two-hour
+update window, stop and report any non-200 response, and require operator
+resume. After an HTTP `5xx`, wait until both the two-hour attempt floor and
+at least 15 minutes from the recorded response have elapsed. Coordinate the
+request budget and stop rules across installations sharing an egress.
+[Host admission and provider policy](../runbooks/orbital-elements-refresh.md#provider-policy)
+
+Record **US Space Force / Space-Track public GP data via CelesTrak** in the
+CelesTrak source lineage and show it in the app. A separately approved
+release bundle carries the same credit in its manifest and accompanying
+notice. Retained GP JSON can display expanded attribution while its original
+manifest and bytes stay immutable. [Attribution and permitted use](../planning/orbital-data-decision-527.md#attribution-and-permitted-use)
+
+Space-Track is a strictly optional future supplement using each site operator's
+own account, with at most one poll per hour at a randomized minute. Shared HVO
+logins are prohibited.
+
+As a conservative application of the Space-Track User Agreement, HVO prohibits
+redistribution and keeps direct downloads, normalized data, derived outputs and
+backups at the account holder's site. Client enablement requires qualified
+dataset selection and explicit approval of terms, precedence and redistribution.
+The shipped host refresh accepts CelesTrak GP only.
+[Optional Space-Track policy](../planning/orbital-data-decision-527.md#optional-space-track)
 
 CameraAgent.Common owns a separate operational DTO for #528/#1392. It includes
 observed UTC/revision, enabled state, current manifest identity, last attempt,
@@ -305,8 +340,9 @@ model, population and object set; materialized child collections are defensive.
 Pass window-boundary labels must coincide with the search endpoint. Product
 fact validation is not numerical or physical qualification.
 
-The immutable examples and file hashes live in
-[`tests/fixtures/orbital/contract-v1`](../../tests/fixtures/orbital/contract-v1/README.md).
+The [`contract-v1` fixture README](../../tests/fixtures/orbital/contract-v1/README.md)
+describes the immutable examples. The [fixture manifest](../../tests/fixtures/orbital/contract-v1/fixture-manifest.json)
+records each fixture file's exact UTF-8 byte length and SHA-256 hash.
 They are synthetic schema examples, including illustrative pixels, not new
 satellite truth. #528 must add reader/provider adapter conformance and #529
 independent numerical/projection/sampling validation. Both lanes record the
@@ -339,8 +375,8 @@ or hashes the entire snapshot. The arc query hash covers canonical
 `{schemaVersion: hvo-orbital-pass-arc-query-v1, searchQuerySha256,
 parentPassSha256, bounds}`. The arc product hash covers all product fields
 except `productSha256`; the canonical nested parent retains its own hash.
-Canonical byte/hash examples are in
-[`pass-arc-v1`](../../tests/fixtures/orbital/pass-arc-v1/README.md).
+The [`pass-arc-v1` fixture README](../../tests/fixtures/orbital/pass-arc-v1/README.md)
+lists canonical byte and hash examples.
 
 The dedicated `OrbitalPredictionResult<OrbitalPassArcV1>` constructor accepts
 one requested object, at most one product and one failure for that object;
@@ -388,7 +424,7 @@ probes, materialization, validation, freezing, hashing and final return.
 departure from the UTC-parameterized spherical path and adds an inflated
 odd-probe orbit remainder and UTC tick rounding. It splits at EOP interpolation
 knots. This is an empirical numerical estimator qualified on frozen independent
-inputs, not a global SGP4 proof or physical covariance. Its derivation, fixed
-`0.001` degree qualification target, `1e-6` degree independent off-phase allowance,
-`1e-8` degree same-UTC anchor allowance, and separate 20ms external event gate
-are recorded in [arc qualification](../astronomy/orbital-pass-arc-qualification-v1.md).
+inputs, not a global SGP4 proof or physical covariance. The [arc qualification](../astronomy/orbital-pass-arc-qualification-v1.md)
+document records the derivation, fixed `0.001` degree qualification target,
+`1e-6` degree independent off-phase allowance, `1e-8` degree same-UTC anchor
+allowance, and separate 20ms external event gate.

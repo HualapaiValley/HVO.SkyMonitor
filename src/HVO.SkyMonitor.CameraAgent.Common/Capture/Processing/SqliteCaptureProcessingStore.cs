@@ -60,7 +60,8 @@ internal sealed record DurableCaptureProduct(
     string? ProductSchemaVersion,
     string? ContentIdentitySha256,
     string AvailabilityState = "Available",
-    string? AvailabilityReason = null);
+    string? AvailabilityReason = null,
+    DateTimeOffset CommittedUtc = default);
 
 internal sealed record ProcessingLifecycleOperation(
     string OperationId,
@@ -775,7 +776,9 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         int maximumCount,
         CancellationToken cancellationToken,
         string? recipeName = null,
-        bool excludeExposurePrediction = false)
+        bool excludeExposurePrediction = false,
+        string? contentIdentitySha256 = null,
+        bool includeReassessments = false)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(captureId, Guid.Empty);
         if (maximumCount is < 1 or > MaximumProductQueryCount) throw new ArgumentOutOfRangeException(nameof(maximumCount));
@@ -787,9 +790,10 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.CommandText = productSchemaVersion is null ? """
              SELECT output_identity_sha256, artifact_id, capture_id, node_id, role, variant,
                     product_kind, product_schema_version, content_identity_sha256,
-                    availability_state, availability_reason
+                    availability_state, availability_reason, committed_unix_ms
             FROM processing_outputs AS output
             WHERE capture_id = $capture_id
+              AND ($content IS NULL OR (content_identity_sha256 = $content AND availability_state = 'Available'))
               AND ($recipe IS NULL OR json_extract(descriptor_json, '$.artifact.recipe.name') = $recipe)
               AND ($exclude_prediction = 0 OR NOT (node_id = $prediction_node COLLATE NOCASE AND variant = $prediction_variant))
               AND (NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
@@ -802,13 +806,14 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             """ : """
              SELECT output_identity_sha256, artifact_id, capture_id, node_id, role, variant,
                     product_kind, product_schema_version, content_identity_sha256,
-                    availability_state, availability_reason
+                    availability_state, availability_reason, committed_unix_ms
             FROM processing_outputs AS output
             WHERE capture_id = $capture_id AND product_schema_version = $schema
+              AND ($content IS NULL OR (content_identity_sha256 = $content AND availability_state = 'Available'))
               AND ($recipe IS NULL OR json_extract(descriptor_json, '$.artifact.recipe.name') = $recipe)
               AND ($exclude_prediction = 0 OR NOT (node_id = $prediction_node COLLATE NOCASE AND variant = $prediction_variant))
-              AND (NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
-                               WHERE association.output_identity_sha256 = output.output_identity_sha256)
+              AND (($allow_on_demand AND NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
+                               WHERE association.output_identity_sha256 = output.output_identity_sha256))
                    OR EXISTS (SELECT 1 FROM processing_execution_outputs association
                               WHERE association.output_identity_sha256 = output.output_identity_sha256
                                 AND association.published_flag = 1))
@@ -821,6 +826,10 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.Parameters.AddWithValue("$exclude_prediction", excludeExposurePrediction);
         command.Parameters.AddWithValue("$prediction_node", ExposureCatalogPredictionProducts.StepAlias);
         command.Parameters.AddWithValue("$prediction_variant", ExposureCatalogPredictionProducts.Variant);
+        // Original satellite inputs and results are published graph outputs. Review packets are explicitly requested on demand.
+        command.Parameters.AddWithValue("$allow_on_demand", includeReassessments ||
+            productSchemaVersion is not (CaptureSatelliteProducts.InputSchema or CaptureOrbitalPredictionJson.SchemaVersion));
+        command.Parameters.AddWithValue("$content", (object?)contentIdentitySha256 ?? DBNull.Value);
         command.Parameters.AddWithValue("$limit", maximumCount);
         var products = new List<DurableCaptureProduct>(maximumCount);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -838,7 +847,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 await reader.IsDBNullAsync(7, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(7),
                  await reader.IsDBNullAsync(8, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(8),
                  reader.GetString(9),
-                 await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(10)));
+                 await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(10),
+                 DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(11))));
         }
         return products;
     }

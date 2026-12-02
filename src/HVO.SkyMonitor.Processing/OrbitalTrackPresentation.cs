@@ -12,6 +12,7 @@ namespace HVO.SkyMonitor.Processing;
 public static class OrbitalTrackPresentation
 {
     public const string LayerKind = "PredictedSatelliteTracks";
+    public const string CenteredLayerKind = "predicted-satellites";
     public const string ProducerVersion = "predicted-satellite-tracks-v1";
     public const string Legend = "PREDICTED SATELLITES - NOT DETECTIONS";
     public const string PartialLegend = "PARTIAL - GAPS / UNCOVERED TIME OMITTED";
@@ -160,9 +161,8 @@ public static class OrbitalTrackPresentation
             {
                 var block = template with { Point = new(x, y) };
                 var bounds = Bounds(block, sourceWidth, sourceHeight);
-                if (!Inside(bounds, sourceWidth, sourceHeight) || occupied.Any(other => Overlaps(other, bounds))) continue;
+                if (!TryReserve(occupied, bounds, sourceWidth, sourceHeight)) continue;
                 texts.Add(block);
-                occupied.Add(bounds);
                 break;
             }
         }
@@ -264,6 +264,49 @@ public static class OrbitalTrackPresentation
 
     private static PresentationTextAppearanceV3 Appearance(int size) => new(new(
         PresentationFontFaceV3.MonoRegular, size, 0, Color, new(3, 8, 14), 950_000, 2_000));
+
+    // Registration, cropping and resize move anchors while the packaged lettering keeps its pixel size.
+    // Reserve space in the final preview across every selectable satellite contributor.
+    internal static HashSet<(int Layer, int Block)> SelectCenteredLabels(
+        IReadOnlyList<PresentationLayerV1> layers, IReadOnlyList<PresentationLayerPayloadV1> payloads)
+    {
+        var occupied = new List<SKRect>();
+        var candidates = new List<(int Layer, int Block)>();
+        for (var layer = 0; layer < layers.Count; layer++)
+        {
+            if (layers[layer].LayerKind != CenteredLayerKind) continue;
+            var payload = payloads[layer];
+            foreach (var marker in payload.Markers)
+            {
+                var r = marker.Radius + 2;
+                occupied.Add(new((float)marker.Center.X - r, (float)marker.Center.Y - r,
+                    (float)marker.Center.X + r, (float)marker.Center.Y + r));
+            }
+            for (var block = 0; block < payload.TextBlocks.Count; block++)
+            {
+                var text = payload.TextBlocks[block];
+                if (text.Anchor == PresentationTextAnchor.Point) candidates.Add((layer, block));
+                else occupied.Add(Bounds(text, payload.WidthPixels, payload.HeightPixels));
+            }
+        }
+        var accepted = new HashSet<(int Layer, int Block)>();
+        foreach (var candidate in candidates)
+        {
+            var payload = payloads[candidate.Layer];
+            var bounds = Bounds(payload.TextBlocks[candidate.Block], payload.WidthPixels, payload.HeightPixels);
+            if (TryReserve(occupied, bounds, payload.WidthPixels, payload.HeightPixels))
+                accepted.Add(candidate);
+            if (accepted.Count == MaximumLabels) break;
+        }
+        return accepted;
+    }
+
+    private static bool TryReserve(List<SKRect> occupied, SKRect bounds, int width, int height)
+    {
+        if (!Inside(bounds, width, height) || occupied.Any(other => Overlaps(other, bounds))) return false;
+        occupied.Add(bounds);
+        return true;
+    }
 
     private static SKRect Bounds(PresentationTextBlockV1 block, int width, int height)
     {

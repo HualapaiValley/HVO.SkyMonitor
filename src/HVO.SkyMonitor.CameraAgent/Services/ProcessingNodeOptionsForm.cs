@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 
@@ -77,10 +78,13 @@ public sealed class ProcessingNodeOptionsForm
             : null;
     }
 
-    // The descriptor is bound to the actual producer version. A future producer cannot silently reuse this panel.
-    public static ProcessingNodeOptionsDescriptor? DescriptorFor(string alias, JsonElement? options = null)
+    public static ProcessingNodeOptionsDescriptor? DescriptorFor(string alias, JsonElement? options = null, string? storedStepVersion = null)
     {
         ArgumentNullException.ThrowIfNull(alias);
+        if (storedStepVersion is not null and not ProcessingGraphNodeVersions.Disabled)
+            return ProcessingNodeOptionsCatalog.BuiltIn.Resolve(alias, storedStepVersion).Descriptor;
+
+        // New nodes and the disabled marker have no executable producer pin. Offer the configured mode's controls.
         if (string.Equals(alias, "RollingCombination", StringComparison.OrdinalIgnoreCase))
             return options is null || RollingCombinationOptionDescriptors.IsSameGain(options.Value)
                 ? RollingCombinationOptionDescriptors.Descriptor

@@ -33,14 +33,17 @@ internal sealed partial class SqliteCaptureProcessingStore
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT artifact_id, payload_relative_path, sidecar_relative_path,
-                COALESCE(node_id = $node OR product_schema_version = $source OR
+                COALESCE(node_id = $node OR node_id IN (
+                    SELECT node_id FROM processing_outputs WHERE capture_id = $capture AND product_schema_version = $input)
+                    OR product_schema_version = $source OR
                     json_extract(descriptor_json, '$.artifact.recipe.implementationVersion') = $producer, 0),
                 availability_state <> 'Available', product_schema_version, json_extract(descriptor_json, '$.artifact.recipe.name')
             FROM processing_outputs WHERE capture_id = $capture LIMIT 4097;
             """;
         command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
         command.Parameters.AddWithValue("$node", satelliteNodeId);
-        command.Parameters.AddWithValue("$source", HVO.SkyMonitor.Processing.CaptureSatelliteProducts.SourceSchema);
+        command.Parameters.AddWithValue("$input", CaptureSatelliteProducts.InputSchema);
+        command.Parameters.AddWithValue("$source", CaptureSatelliteProducts.SourceSchema);
         command.Parameters.AddWithValue("$producer", HVO.SkyMonitor.Processing.OrbitalTrackPresentation.ProducerVersion);
         var rows = new List<SatelliteConsumer>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

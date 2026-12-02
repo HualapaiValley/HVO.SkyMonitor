@@ -12,6 +12,7 @@ namespace HVO.SkyMonitor.Processing.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Processing")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 [SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "MSTest handles its async tests.")]
 public sealed class ExposureMeasurementTests
@@ -640,6 +641,115 @@ public sealed class ExposureMeasurementTests
 
         void Reject(ProcessingArtifact candidate) => Assert.ThrowsExactly<InvalidDataException>(() =>
             ExposureAssociationProducts.Associate(raw, artifact, input, candidate, ExposureAssociationProducts.Variant));
+    }
+
+    [TestMethod]
+    public async Task QualifiedMasksExplainOnlyOtherwiseUndetectedPredictions()
+    {
+        var fixture = await MeasuredStellarAssociationFixtures.StarFieldAsync(
+            ("matched", 0, 0, 2), ("cloud", 7, -1, 2), ("absent", -5, 4, 2), ("blocked", -10, 0, 2));
+        var layout = Layout(MeasuredStellarAssociationFixtures.Width, MeasuredStellarAssociationFixtures.Height);
+        var rig = new CameraRigConfig(new("mask-test", layout.Width, layout.Height, 2.4, SensorColorMode.Mono, CameraPixelFormat.Mono16),
+            new("Perspective", 0, 60, 0, LensKind.Rectilinear, FocalLengthXPixels: 400, FocalLengthYPixels: 400,
+                CalibrationVersion: fixture.Projection.CalibrationVersion),
+            new(90, 0, 0), new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), 1, 1));
+        var projection = RigProjectionContextFactory.Create(rig);
+        var scene = WithProjection(fixture, fixture.Projection with
+        {
+            AlgorithmVersion = fixture.Projection.CalibrationVersion,
+            EnforceSensorBounds = projection.EnforceSensorBounds
+        });
+        Assert.AreEqual(projection, ProjectedSceneJson.ToProjectionContext(scene.Projection));
+        var peak = MeasuredStellarAssociationFixtures.Pixel(scene, "matched");
+        var cloudy = MeasuredStellarAssociationFixtures.Pixel(scene, "cloud");
+        const int columns = 7;
+        var column = (((int)cloudy.X + 1) * columns - 1) / layout.Width;
+        var start = column * layout.Width / columns;
+        var end = (column + 1) * layout.Width / columns;
+        var samples = MeasuredStellarAssociationFixtures.Field();
+        MeasuredStellarAssociationFixtures.AddNoise(samples, 526, 2.5);
+        double ClearSignal(int x, int y) => samples[y * layout.Width + x];
+        // Attenuate the reference contrast without introducing artificial detections at the tile boundaries.
+        double CurrentSignal(int x, int y) => MeasuredStellarAssociationFixtures.Background +
+            (ClearSignal(x, y) - MeasuredStellarAssociationFixtures.Background) * (x >= start && x < end ? .25 : 1);
+        var raw = CreateRaw(layout, Generate(layout, (x, y) => (ushort)Math.Round(
+            CurrentSignal(x, y) + Gaussian(x, y, peak, 1.35, 2500))),
+            scene.Source.CaptureId) with
+        { ArtifactId = scene.Source.ArtifactId, DescriptorIdentitySha256 = scene.Source.ArtifactIdentitySha256 };
+        var clear = CreateRaw(layout, Generate(layout, (x, y) => (ushort)Math.Round(ClearSignal(x, y))));
+        var linear = await Normalize(raw);
+        var input = Bind(raw, linear) with
+        {
+            ApertureProjection = projection,
+            OpticalCalibrationVersion = scene.Projection.CalibrationVersion
+        };
+        var measurement = ProductArtifact(await Produce(ExposureMeasurementProducts.Request(input, raw, linear)), raw);
+        var prediction = ProductArtifact(await Produce(ExposureCatalogPredictionProducts.Request(raw, scene)), raw);
+        var horizonProfile = new HorizonObstructionProfile(HorizonObstructionProfile.CurrentSchemaVersion, "mask-test", 1,
+            "fixture", HorizonObstructionProfile.ComputeSiteIdentitySha256(0, 0, 0),
+            HorizonObstructionProfile.ComputeGeometryIdentitySha256(rig), HorizonObstructionSource.Synthetic, 90,
+            [new(0, 82), new(90, 82), new(180, 82), new(270, 82)]);
+        var horizon = new HorizonObstructionSceneEligibility(new(horizonProfile, rig, scene.Observer), rig, scene);
+        Assert.IsTrue(horizon.IsQualified);
+        var wrongSite = new HorizonObstructionSceneEligibility(new(horizonProfile, rig, new(1, 0, 0)), rig, scene);
+        Assert.IsFalse(wrongSite.IsQualified);
+        var qualified = await CloudAsync(includeMask: true, fresh: true);
+        var degraded = await CloudAsync(includeMask: true, fresh: false);
+        var withoutMask = await CloudAsync(includeMask: false, fresh: true);
+
+        var result = Associate(qualified, horizon);
+        var parsed = MeasuredStellarAssociationJson.Parse(result.Payload).Associations;
+        Assert.IsNotNull(parsed);
+        Assert.AreEqual("matched", Assert.ContainsSingle(parsed.Associations).CatalogId);
+        Assert.AreEqual(MeasuredStellarAssociationReasonCodes.CloudMasked, Reason(parsed, "cloud"));
+        Assert.AreEqual(MeasuredStellarAssociationReasonCodes.HorizonObstructed, Reason(parsed, "blocked"));
+        Assert.AreEqual(MeasuredStellarAssociationReasonCodes.NoMeasuredSource, Reason(parsed, "absent"));
+        Assert.AreEqual(qualified.ArtifactId, parsed.Method.Masks!.CloudAssessmentArtifactId);
+        Assert.AreEqual(horizon.IdentitySha256, parsed.Method.Masks.HorizonEligibilityIdentitySha256);
+        Assert.IsFalse(MeasuredStellarAssociationJson.Validate(parsed with { Method = parsed.Method with { Masks = null } }).IsValid);
+        ExposureAssociationProducts.VerifyMeasurement(ProductArtifact(result, raw), raw, measurement,
+            ExposureMeasurementProducts.Read(measurement, input), prediction);
+        var repeated = Associate(qualified, horizon);
+        Assert.AreEqual(result.OutputIdentitySha256, repeated.OutputIdentitySha256);
+        CollectionAssert.AreEqual(result.Payload.ToArray(), repeated.Payload.ToArray());
+
+        foreach (var unusable in new[] { degraded, withoutMask, qualified with { CaptureId = clear.CaptureId },
+                     qualified with { ContentIdentitySha256 = new string('0', 64) } })
+        {
+            var generic = MeasuredStellarAssociationJson.Parse(Associate(unusable, wrongSite).Payload).Associations!;
+            Assert.IsNull(generic.Method.Masks);
+            Assert.IsTrue(generic.UnmatchedPredictions.All(static item =>
+                item.ReasonCode == MeasuredStellarAssociationReasonCodes.NoMeasuredSource));
+        }
+
+        static string Reason(MeasuredStellarAssociationsV1 evidence, string id) =>
+            evidence.UnmatchedPredictions.Single(item => item.CatalogId == id).ReasonCode;
+
+        ProcessingProduct Associate(ProcessingArtifact cloud, HorizonObstructionSceneEligibility obstruction)
+        {
+            var outcome = ExposureAssociationProducts.Associate(raw, measurement, input, prediction,
+                ExposureAssociationProducts.Variant, null, cloud, obstruction, CancellationToken.None);
+            Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status, outcome.ReasonCode);
+            return Assert.ContainsSingle(outcome.Products);
+        }
+
+        async Task<ProcessingArtifact> CloudAsync(bool includeMask, bool fresh)
+        {
+            var environment = new CloudAssessmentEnvironmentV1(CloudAssessmentEnvironmentV1.CurrentSchemaVersion,
+                CaptureSolarRegime.Night, fresh ? EnvironmentalObservationMatchStatus.Fresh : EnvironmentalObservationMatchStatus.Missing,
+                fresh ? clear.ArtifactId : null, fresh ? new string('A', 64) : null, false, new string('B', 64));
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(CaptureContractJson.Canonicalize(CaptureContractJson.SerializeToElement(environment)));
+            var product = await Produce(new(BuiltInProcessingRecipes.CloudAssessment,
+                JsonSerializer.SerializeToElement(new CloudAssessmentOptions(GridColumns: columns, GridRows: 1, IncludeMask: includeMask)),
+                ProcessingInputSelector.Raw(raw.Variant), [raw, clear], "cloud",
+                AuxiliaryInputs:
+                [
+                    new("clear-reference", ProcessingAuxiliaryInputKind.Artifact, ProcessingInputSelector.Raw(clear.Variant), ArtifactId: clear.ArtifactId),
+                    new("environment", ProcessingAuxiliaryInputKind.CanonicalJson, SchemaVersion: environment.SchemaVersion,
+                        IdentitySha256: ProcessingIdentity.ComputePayloadSha256(bytes), Payload: bytes)
+                ], InputArtifactId: raw.ArtifactId));
+            return ProductArtifact(product, raw);
+        }
     }
 
     [TestMethod]
