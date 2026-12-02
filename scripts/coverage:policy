@@ -37,7 +37,7 @@ policy="scripts/coverage/policy.json"
 jq --exit-status --slurp '
   # Expanding the retired list requires an executable policy change and review;
   # editing policy data alone cannot turn a moved source into a new exemption.
-  length == 1 and (.[0].retiredSourcePaths | sort) == ([
+  length == 1 and (.[0] | (.retiredSourcePaths | sort) == ([
     "HVO.SkyMonitor.AgentCore/ArtifactUploadManifest.cs",
     "HVO.SkyMonitor.Deployment.Cli/DistributionCatalogAcquirer.cs",
     "HVO.SkyMonitor.Deployment.Distribution/DistributionVerifier.cs",
@@ -47,7 +47,7 @@ jq --exit-status --slurp '
     "HVO.SkyMonitor.Storage.FileSystem/HardLinkPublisher.cs",
     "HVO.SkyMonitor.Storage.FileSystem/LinuxOpenFlags.cs",
     "HVO.SkyMonitor.Storage.FileSystem/PhysicalRoot.cs"
-  ] | sort)
+  ] | sort))
 ' "$policy" > /dev/null || {
   printf 'Malformed retired-source coverage policy: %s\n' "$policy" >&2
   exit 1

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,33 +32,60 @@ with Path(os.environ["FIXTURE_DOTNET_CALLS"]).open("a", encoding="utf-8") as cal
     calls.write(json.dumps(args) + "\n")
 
 if args[0] == "reportgenerator":
+    if "-verbosity:Verbose" not in args:
+        sys.exit("The pinned merger only emits parse receipts in verbose mode")
     status = int(os.environ.get("FIXTURE_MERGE_STATUS", "0"))
-    if status == 0 and "FIXTURE_OMIT_MERGED" not in os.environ:
+    if status:
+        sys.exit(status)
+    reports = next(arg.removeprefix("-reports:") for arg in args if arg.startswith("-reports:")).split(";")
+    receipts = []
+    for report in reports:
+        try:
+            ET.parse(report)
+        except (OSError, ET.ParseError) as error:
+            print(f"2026-12-02T11:20:31: Error during reading report '{report}': {error}")
+        else:
+            receipts.append(str(Path(report).absolute()))
+    if "FIXTURE_PARSE_RECEIPTS" in os.environ:
+        receipts = json.loads(os.environ["FIXTURE_PARSE_RECEIPTS"])
+    for index, report in enumerate(receipts, start=1):
+        print(f"2026-12-02T11:20:31: Finished parsing '{report}' {index}/{len(reports)}")
+    if "FIXTURE_MERGE_LOG" in os.environ:
+        print(os.environ["FIXTURE_MERGE_LOG"])
+    if "FIXTURE_OMIT_MERGED" not in os.environ:
         target = next(arg.removeprefix("-targetdir:") for arg in args if arg.startswith("-targetdir:"))
         # The pinned merger can write an output even when it skipped an input.
-        (Path(target) / "Cobertura.xml").write_text("<coverage><packages /></coverage>", encoding="utf-8")
-    sys.exit(status)
+        content = os.environ.get("FIXTURE_MERGED_CONTENT", "<coverage><packages /></coverage>")
+        (Path(target) / "Cobertura.xml").write_text(content, encoding="utf-8")
+    sys.exit(0)
 
 if args[0] != "run":
     sys.exit("Unexpected dotnet command")
 
 def read(path, parser):
     try:
-        parser(Path(path))
+        return parser(Path(path))
     except (OSError, ValueError, ET.ParseError) as error:
         print(f"Fixture parser rejected {path}: {error}", file=sys.stderr)
         sys.exit(7)
 
 payload = args[args.index("--") + 1:]
-if payload[0] == "--validate-reports":
+validate_reports = payload[0] == "--validate-reports"
+if validate_reports:
     baseline, *reports = payload[1:]
 else:
     baseline, report = payload[-2:]
     reports = [report]
 read(baseline, lambda path: json.loads(path.read_text(encoding="utf-8")))
 for report in reports:
-    read(report, ET.parse)
-if payload[0] != "--validate-reports":
+    document = read(report, ET.parse)
+    if validate_reports:
+        src = Path(baseline).resolve().parents[2] / "src"
+        roots = {src, *(src / package.attrib["name"] for package in document.findall("./packages/package"))}
+        if any(Path(source.text) not in roots for source in document.findall("./sources/source")):
+            print(f"Fixture parser rejected {report}: invalid coverage source roots", file=sys.stderr)
+            sys.exit(7)
+if not validate_reports:
     sys.exit(int(os.environ.get("FIXTURE_GATE_STATUS", "0")))
 '''
 
@@ -83,7 +111,7 @@ class ScriptFixture(unittest.TestCase):
         self.caller.mkdir()
         self.bin = self.scratch / "bin"
         self.bin.mkdir()
-        for name in ("bash", "dirname", "git", "jq", "mktemp", "python3", "rm"):
+        for name in ("bash", "dirname", "git", "jq", "mktemp", "python3", "rm", "tee"):
             binary = shutil.which(name)
             self.assertIsNotNone(binary, f"The coverage contract suite requires {name}")
             (self.bin / name).symlink_to(Path(binary).resolve())
@@ -353,7 +381,7 @@ class EnforceTests(ScriptFixture):
         self.write_json(baseline_name(), baseline_for(SHARED_FILE))
         self.baseline = str(self.repo / baseline_name())
         self.report = self.write_report("./-canonical ; [report].xml")
-        self.raw = self.write_report("raw first.xml")
+        self.raw = self.write_coverlet_report("raw first.xml")
         self.calls_file = self.scratch / "dotnet.jsonl"
         self.env["FIXTURE_DOTNET_CALLS"] = str(self.calls_file)
         shim = self.bin / "dotnet"
@@ -363,6 +391,22 @@ class EnforceTests(ScriptFixture):
     def write_report(self, path, content=COBERTURA):
         (self.caller / path).write_text(content, encoding="utf-8")
         return path
+
+    def write_coverlet_report(self, path, *, include_tools=False):
+        coverage = ET.Element("coverage")
+        sources = ET.SubElement(coverage, "sources")
+        packages = ET.SubElement(coverage, "packages")
+        roots = (".", "src", "tools") if include_tools else ("src",)
+        filenames = (f"src/{SHARED_FILE}", RELEASE_TOOL) if include_tools else (SHARED_FILE,)
+        for root in roots:
+            ET.SubElement(sources, "source").text = f"{self.repo / root}/"
+        for filename in filenames:
+            assembly = Path(filename).parent.name
+            package = ET.SubElement(packages, "package", name=assembly)
+            entry = ET.SubElement(ET.SubElement(package, "classes"), "class", name=f"{assembly}.Fixture", filename=filename)
+            ET.SubElement(entry, "methods")
+            ET.SubElement(ET.SubElement(entry, "lines"), "line", number="1", hits="1", branch="false")
+        return self.write_report(path, ET.tostring(coverage, encoding="unicode"))
 
     def enforce(self, *args, **overrides):
         self.calls_file.unlink(missing_ok=True)
@@ -444,13 +488,19 @@ class EnforceTests(ScriptFixture):
                            f"Fixture parser rejected {self.report}")
         self.assertEqual(self.calls(), [self.gate_call("--development-v1", self.baseline, self.report)])
 
-    def test_corrupt_raw_report_stops_before_the_merger_can_drop_it(self):
+    def test_corrupt_raw_report_fails_even_when_the_merger_produces_output(self):
         corrupt = self.write_report("corrupt.xml", "<coverage>")
-        self.assert_result(self.enforce(self.raw, corrupt), 7, f"Fixture parser rejected {corrupt}")
-        self.assertEqual(self.calls(), [self.gate_call("--validate-reports", self.baseline, self.raw, corrupt)])
+        result = self.enforce(self.raw, corrupt)
+        self.assert_result(result, 1, "ReportGenerator input integrity failed")
+        self.assertIn(f"Error during reading report '{corrupt}'", result.stdout)
+        self.assertIn(f"missing={[str(self.caller / corrupt)]}", result.stderr)
+        merge, = self.calls()
+        self.assertFalse(self.merge_directory(merge).exists())
 
     def test_ambiguous_raw_report_paths_are_rejected_before_dotnet(self):
-        for name in ("report;other.xml", "report*.xml", "report?.xml", "report[1].xml", " report.xml", "report.xml "):
+        for name in ('report;other.xml', 'report,other.xml', 'report"quoted".xml', 'report*.xml', 'report?.xml',
+                     'report[.xml', 'report].xml', 'report{.xml', 'report}.xml', ' report.xml', 'report.xml ',
+                     'report\nextra.xml', 'report\tpart.xml', 'report\x01part.xml'):
             with self.subTest(name=name):
                 report = self.write_report(name)
                 self.assert_result(self.enforce(self.raw, report), 2, "cannot be passed literally to ReportGenerator")
@@ -465,33 +515,67 @@ class EnforceTests(ScriptFixture):
         return target
 
     def test_raw_merge_validates_each_report_and_preserves_quoting(self):
-        second = self.write_report("second 'report'.xml")
+        second = self.write_coverlet_report("second 'report'.xml")
         self.assert_result(self.enforce("--development-v1", self.raw, second), 0)
         validation, merge, gate = self.calls()
         target = self.merge_directory(merge)
         self.assertEqual(validation, self.gate_call("--validate-reports", self.baseline, self.raw, second))
         self.assertEqual(merge, ["reportgenerator", f"-reports:{self.raw};{second}", f"-targetdir:{target}",
-                                 "-reporttypes:Cobertura"])
+                                 "-reporttypes:Cobertura", "-verbosity:Verbose"])
         self.assertEqual(gate, self.gate_call("--development-v1", self.baseline, str(target / "Cobertura.xml")))
         self.assertFalse(target.exists())
 
-    def test_reportgenerator_failure_propagates_and_cleans_up_without_enforcing(self):
-        self.assert_result(self.enforce(self.raw, FIXTURE_MERGE_STATUS="19"), 19)
-        validation, merge = self.calls()
-        self.assertEqual(validation, self.gate_call("--validate-reports", self.baseline, self.raw))
+    def test_full_raw_merge_accepts_repository_src_and_tools_roots(self):
+        mixed = self.write_coverlet_report("mixed roots.xml", include_tools=True)
+        self.assert_result(self.enforce(self.raw, mixed), 0, "parsed all 2 expected reports")
+        merge, gate = self.calls()
+        target = self.merge_directory(merge)
+        self.assertEqual(gate, self.gate_call(self.baseline, str(target / "Cobertura.xml")))
+        self.assertFalse(target.exists())
+
+    def test_v1_raw_merge_still_rejects_source_roots_outside_src(self):
+        mixed = self.write_coverlet_report("mixed roots.xml", include_tools=True)
+        self.assert_result(self.enforce("--development-v1", self.raw, mixed), 7, "invalid coverage source roots")
+        self.assertEqual(self.calls(), [self.gate_call("--validate-reports", self.baseline, self.raw, mixed)])
+
+    def test_raw_receipts_must_match_every_path_and_count_exactly(self):
+        second = self.write_report("second.xml")
+        first_path = str(self.caller / self.raw)
+        second_path = str(self.caller / second)
+        other_path = str(self.scratch / second)
+        for receipts in ([first_path], [first_path, other_path], [first_path, first_path],
+                         [first_path, second_path, second_path], []):
+            with self.subTest(receipts=receipts):
+                result = self.enforce(self.raw, second, FIXTURE_PARSE_RECEIPTS=json.dumps(receipts))
+                self.assert_result(result, 1, "ReportGenerator input integrity failed")
+                merge, = self.calls()
+                self.assertFalse(self.merge_directory(merge).exists())
+
+    def test_raw_merge_rejects_logged_errors_even_with_all_receipts(self):
+        error = "2026-12-02T11:20:31: Error during reading report"
+        result = self.enforce(self.raw, FIXTURE_MERGE_LOG=error)
+        self.assert_result(result, 1, "ReportGenerator input integrity failed")
+        self.assertIn(f"errors={[error]}; missing=[]; unexpected=[]", result.stderr)
+        merge, = self.calls()
         self.assertFalse(self.merge_directory(merge).exists())
 
-    def test_successful_merge_without_cobertura_output_fails_closed(self):
-        self.assert_result(self.enforce(self.raw, FIXTURE_OMIT_MERGED="1"), 1, "ReportGenerator did not produce")
-        validation, merge = self.calls()
-        self.assertEqual(validation, self.gate_call("--validate-reports", self.baseline, self.raw))
+    def test_reportgenerator_failure_propagates_and_cleans_up_without_enforcing(self):
+        self.assert_result(self.enforce(self.raw, FIXTURE_MERGE_STATUS="19"), 19)
+        merge, = self.calls()
         self.assertFalse(self.merge_directory(merge).exists())
+
+    def test_successful_merge_requires_non_empty_cobertura_output(self):
+        for overrides in ({"FIXTURE_OMIT_MERGED": "1"}, {"FIXTURE_MERGED_CONTENT": ""}):
+            with self.subTest(overrides=overrides):
+                result = self.enforce(self.raw, **overrides)
+                self.assert_result(result, 1, "ReportGenerator did not produce a non-empty Cobertura report")
+                merge, = self.calls()
+                self.assertFalse(self.merge_directory(merge).exists())
 
     def test_enforcement_failure_propagates_and_cleans_up_after_merge(self):
         self.assert_result(self.enforce(self.raw, FIXTURE_GATE_STATUS="23"), 23)
-        validation, merge, gate = self.calls()
+        merge, gate = self.calls()
         target = self.merge_directory(merge)
-        self.assertEqual(validation, self.gate_call("--validate-reports", self.baseline, self.raw))
         self.assertEqual(gate, self.gate_call(self.baseline, str(target / "Cobertura.xml")))
         self.assertFalse(target.exists())
 

@@ -60,8 +60,11 @@ for report in "$@"; do
     printf 'Coverage report is missing: %s\n' "$report" >&2
     exit 2
   fi
-  # ReportGenerator splits the list on semicolons, trims each path and expands globs.
-  if [[ "$already_merged" == false && ( "$report" == *[';*?[]']* || "$report" == [[:space:]]* || "$report" == *[[:space:]] ) ]]; then
+  # ReportGenerator splits on semicolons and commas, strips double quotes,
+  # expands globs and braces, and trims paths. Control characters also break receipts.
+  if [[ "$already_merged" == false &&
+        ( "$report" == *[';,*?[]"{}']* || "$report" == *[[:cntrl:]]* ||
+          "$report" == [[:space:]]* || "$report" == *[[:space:]] ) ]]; then
     printf 'Coverage report path cannot be passed literally to ReportGenerator: %s\n' "$report" >&2
     exit 2
   fi
@@ -74,18 +77,40 @@ run_coverage_gate() {
 if [[ "$already_merged" == true ]]; then
   merged_report="$1"
 else
-  # ReportGenerator can drop a corrupt input and still exit successfully.
-  run_coverage_gate --validate-reports "$baseline" "$@"
-  temporary_dir="$(mktemp -d)"
+  if [[ "$development_v1" == true ]]; then
+    # This validator requires source roots under src/.
+    run_coverage_gate --validate-reports "$baseline" "$@"
+  fi
+  temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")"
   trap 'rm -rf -- "$temporary_dir"' EXIT
   report_list="$(IFS=';'; printf '%s' "$*")"
   dotnet reportgenerator \
     "-reports:$report_list" \
     "-targetdir:$temporary_dir" \
-    "-reporttypes:Cobertura"
+    '-reporttypes:Cobertura' '-verbosity:Verbose' 2>&1 | tee "$temporary_dir/merge.log"
+
+  # As in coverage:development-v1, a successful merge can omit a corrupt input.
+  python3 - "$temporary_dir/merge.log" "$@" <<'PYMERGE'
+from collections import Counter
+import pathlib
+import re
+import sys
+
+log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+errors = [line for line in log.splitlines() if re.search(r"^(?:\S+:\s+)?(?:error|fatal)\b", line, re.IGNORECASE)]
+parsed = re.findall(r"^(?:\S+:[ \t]+)?Finished parsing '(.*)' \d+/\d+[ \t]*$", log, re.MULTILINE)
+expected = Counter(str(pathlib.Path(path).resolve()) for path in sys.argv[2:])
+actual = Counter(str(pathlib.Path(path).resolve()) for path in parsed)
+if errors or actual != expected:
+    raise SystemExit("ReportGenerator input integrity failed: " +
+                     f"errors={errors}; missing={list((expected-actual).elements())}; " +
+                     f"unexpected={list((actual-expected).elements())}. Restore intact reports; every input must be read.")
+print(f"Verified ReportGenerator parsed all {sum(expected.values())} expected reports without read errors.")
+PYMERGE
+
   merged_report="$temporary_dir/Cobertura.xml"
-  if [[ ! -f "$merged_report" ]]; then
-    printf 'ReportGenerator did not produce a Cobertura report at %s.\n' "$merged_report" >&2
+  if [[ ! -f "$merged_report" || ! -s "$merged_report" ]]; then
+    printf 'ReportGenerator did not produce a non-empty Cobertura report at %s.\n' "$merged_report" >&2
     exit 1
   fi
 fi
