@@ -12,7 +12,12 @@ public sealed record FrameMetadata(
     string? SourceId = null,
     IReadOnlyDictionary<string, string>? Extra = null,
     double? Offset = null,
-    SceneProvenance? Scene = null);
+    SceneProvenance? Scene = null)
+{
+    /// <summary>Optional qualified timing and clock evidence for this frame.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CaptureTimingProvenance? TimingProvenance { get; init; }
+}
 
 /// <summary>
 /// Immutable identifiers needed to reproduce a catalog-backed frame or derivative.

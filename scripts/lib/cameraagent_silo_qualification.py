@@ -23,27 +23,40 @@ import time
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-from cameraagent_silo_evidence import (BUDGETS, FORMAT, HASH, Ledger, Witness, admissions, fixture, in_flight, percentile,
-                                      publications, read_sql, report, verify_publication)
+from cameraagent_silo_evidence import (BUDGETS, CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, STATE, VERSION,
+                                      Ledger, Witness, admissions, aggregate_reports, export_populated, fixture,
+                                      in_flight, normalize_admission_sha256,
+                                      percentile, publications, read_sql, report, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
 REPO = Path(__file__).resolve().parents[2]
 PROJECT = "HualapaiValley/HVO.SkyMonitor"
-VERSION = "0.10.0-beta.1"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 APP = "HVO.SkyMonitor.CameraAgent"
 LIFECYCLE = "/api/internal/deployment/lifecycle"
-STATE = "cameraagent-silo-state-v1"
 SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 INSTALLER_CAMERA_PATH = "/app/cameraagent.deploy.json"
 FIXTURE_CAMERA_PATH = "/app/data/raw/qualification-camera.json"
 FIXTURE_CAMERA_FILE = "state/raw/qualification-camera.json"
 WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
+CHECKPOINT_HEARTBEAT_SECONDS = 1
+# Allow another second for observation, delivery and clock skew.
+MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
 
 
 def utc():
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def parse_utc_timestamp(value, message):
+    require(isinstance(value, str), message)
+    try:
+        timestamp = dt.datetime.fromisoformat(value)
+    except ValueError as error:
+        raise QualificationError(message) from error
+    require(timestamp.utcoffset() == dt.timedelta(0), message)
+    return timestamp
 
 
 def unix_ms():
@@ -72,14 +85,18 @@ def check_root(path, runner, *, fresh):
     return root
 
 
-def require_nvme(root, runner):
+def nvme_backed(root, runner):
     device = runner.run(["findmnt", "--noheadings", "--output", "SOURCE", "--target", str(root.parent)]).strip()
-    require(device.startswith("/dev/") and not any(ch.isspace() for ch in device),
-            "physical power-loss qualification must use a local NVMe-backed ext4 filesystem")
+    if not device.startswith("/dev/") or any(ch.isspace() for ch in device):
+        return False
     graph = json.loads(runner.run(["lsblk", "--inverse", "--json", "--output", "NAME,TRAN", device]))
     def nvme(node):
         return node["tran"] == "nvme" or any(nvme(child) for child in node.get("children", []))
-    require(any(nvme(node) for node in graph["blockdevices"]),
+    return any(nvme(node) for node in graph["blockdevices"])
+
+
+def require_nvme(root, runner):
+    require(nvme_backed(root, runner),
             "physical power-loss qualification must use a local NVMe-backed ext4 filesystem")
 
 
@@ -212,7 +229,10 @@ def local_store(docker, root, arch, name, *, compression="off"):
         "--env", "MINIO_SECRET_KEY_FILE=/run/hvo-silo/root-password",
         IMAGE, "server", "/data", "--address", ":9000")
     docker.run("container", "start", identity)
-    info, edge = check_silo(docker.inspect("container", identity), arch)
+    item = docker.inspect("container", identity)
+    info, edge = check_silo(item, arch)
+    require([v for v in item["Config"]["Env"] if v.startswith("MINIO_COMPRESSION_ENABLE=")] ==
+            [f"MINIO_COMPRESSION_ENABLE={compression}"], "stock Silo compression setting differs from the probe")
     require(docker.inspect("network", network)["Internal"] and edge["NetworkID"] == network,
             "Silo network is not the private invocation network")
     host = edge["IPAddress"]
@@ -416,7 +436,7 @@ class ResourceSamples:
 
 
 def restore_selection(agent, selection, *, after_page=None, sample=None, allow_reuse=False,
-                      page_size=16, max_seconds=10800):
+                      page_size=16, max_seconds=10800, local_only=False):
     start = time.monotonic()
     cursor = None
     seen_pages = set()
@@ -448,6 +468,7 @@ def restore_selection(agent, selection, *, after_page=None, sample=None, allow_r
         for item in result["objects"]:
             if not item.get("reused") and item.get("version"):
                 amount += item["bytes"] or 0
+                require(not local_only or item["version"]["tier"] == "local", "degraded playback used a non-local copy")
                 if item["version"]["tier"] == "archive":
                     remote += item["bytes"] or 0
         page_count += 1
@@ -541,25 +562,33 @@ def local_restores(agent, cadence, count, first, resources, evidence, after_page
 
     if count <= 10:
         return measure_capture_window(agent, cadence, resources, "local-restore", restore_single)
-    latest = read_sql(agent.admissions, "SELECT MAX(exposure_started_unix_ms) AS ended FROM raw_captures")[0]["ended"]
+    latest = read_sql(agent.admissions, """
+        SELECT MAX(exposure_started_unix_ms) AS ended FROM raw_captures WHERE state = 'committed'
+        """)[0]["ended"]
     upper = dt.datetime.fromtimestamp((latest + 1) / 1000, dt.timezone.utc)
     selections = {window: {"fromUtc": (upper - dt.timedelta(hours=hours)).isoformat(), "toUtc": upper.isoformat()}
                   for window, hours in WINDOWS}
 
+    window_metrics = {}
+
     def restore_windows():
         rates = {}
         for window, selection in selections.items():
+            start_ms = unix_ms()
             restored = restore_selection(agent, selection, sample=sample)
-            evidence.write({"kind": "restore", "window": window, **restored})
+            window_metrics[window] = capture_metrics(agent, cadence, start_ms, unix_ms(), include_edges=True)
+            evidence.write({"kind": "restore", "window": window, **restored, "capture": window_metrics[window]})
             rates[f"localRestore{window.title()}Mbps"] = restored["mbps"]
         return rates
 
     rates, capture_window = measure_capture_window(agent, cadence, resources, "local-restore", restore_windows)
+    capture_window["byWindow"] = window_metrics
     if after_page is not None:
         # Prove cursor resumption on the same hour selection after closing the active-writer window.
         resumed = restore_selection(agent, selections["hour"], after_page=after_page, allow_reuse=True,
                                     sample=lambda **options: resources.sample("local-restore-restart", **options))
         require(resumed["pages"] > 1, "restore cursor drill did not cross a page boundary")
+        capture_window["cursorDrillPages"] = resumed["pages"]
         evidence.write({"kind": "restore", "check": "resumable-cursor", "window": "hour", **resumed})
     return rates, capture_window
 
@@ -589,6 +618,13 @@ def measure_trial(agent, docker, container, started, evidence, count, cadence, r
     total = sum(verify_publication(agent.s3, row) for row in (first, last))
     metrics["localRoleVerificationMbps"] = round(total * 8e-6 / (time.monotonic() - read_start), 3)
     metrics.update(capture_metrics(agent, cadence, 0, unix_ms()))
+    captures = {row["groupId"] for row in samples}
+    committed = read_sql(agent.admissions, """
+        SELECT COUNT(DISTINCT capture_id) AS count FROM raw_captures
+        WHERE state = 'committed' AND replace(capture_id, '-', '') IN (SELECT value FROM json_each(?))
+        """, (encode(sorted(captures)),))[0]["count"]
+    require(committed == len(captures) == count, "raw publications did not match distinct committed captures")
+    metrics["committedCaptures"] = committed
     scenarios["clean-local"] = "pass"
     evidence.write({"kind": "check", "check": "clean-local", "result": "pass",
                     "rawPublications": len(samples), "sampledExactBytes": total})
@@ -630,12 +666,13 @@ def silo_outage(agent, docker, container, witness, evidence):
     return {"siloProcessOutageSeconds": elapsed, "siloOutageCaptureGapSeconds": gap}
 
 
-def compare_compression(docker, root, arch, invocation, agent, group, evidence):
+def compare_compression(docker, root, arch, invocation, agent, group, evidence, metrics):
     largest = max(group["objects"][1:], key=lambda obj: obj["length"])
     require(0 < largest["length"] <= 2**26, "sample exceeds the bounded compression corpus")
     raw, version = agent.s3.request("GET", largest["key"], version=largest["versionId"], limit=largest["length"])
     require(version == largest["versionId"] and hashlib.sha256(raw).hexdigest() == largest["sha256"],
             "compression fixture did not read the captured raw bytes")
+    comparison = {}
     for mode in ("off", "on"):
         directory = root / ("compression-" + mode)
         container, host, access, secret, _ = local_store(
@@ -652,21 +689,24 @@ def compare_compression(docker, root, arch, invocation, agent, group, evidence):
             store.verify({"bucket": store.bucket, "key": key, "versionId": version,
                           "length": len(raw), "sha256": largest["sha256"]})
         elapsed = time.monotonic() - started
-        evidence.write({"kind": "compression", "stockCompression": mode, "counts": 4,
-                        "logicalBytes": len(raw) * 4, "physicalBytes": allocated_bytes(directory / "silo") - before,
-                        "putAndExactGetMbps": round(len(raw) * 4 * 8e-6 / elapsed, 3)})
+        comparison[mode] = {"counts": 4, "sampleSha256": largest["sha256"], "logicalBytes": len(raw) * 4,
+                            "physicalBytes": allocated_bytes(directory / "silo") - before,
+                            "putAndExactGetMbps": round(len(raw) * 4 * 8e-6 / elapsed, 3)}
+        evidence.write({"kind": "compression", "stockCompression": mode, **comparison[mode]})
         require(docker.owns("container", docker.inspect("container", container)), "comparison store ownership changed")
         docker.run("container", "stop", container)
+    metrics["stockCompression"] = comparison
 
 
 def full_fixture(path, scale):
+    """Record the reference UTC schedule. CameraAgent uses its installed configuration for capture."""
     hasher = hashlib.sha256()
     with path.open("x", encoding="utf-8") as output:
         for count, row in enumerate(fixture(scale), 1):
             line = encode(row) + "\n"
             output.write(line)
             hasher.update(line.encode())
-    return {"rows": count, "cadenceSeconds": 20, "sha256": hasher.hexdigest()}
+    return {"role": "reference-schedule", "rows": count, "cadenceSeconds": 20, "sha256": hasher.hexdigest()}
 
 
 def verified_release(path, runner, arch, work):
@@ -780,6 +820,41 @@ def installed_application(docker):
     return apps[0]
 
 
+def campaign_installation(release, install, source, docker, app, container, silo, arch):
+    manifest = json.loads((release / "release.json").read_text())
+    platform = "linux/" + arch
+    stock = manifest["images"]["silo"]
+    native_silo = [row for row in stock["platforms"] if row["platform"] == platform]
+    require(stock["repository"] == "docker.io/pgsty/silo" and stock["digest"] == silo["indexDigest"] == PIN and
+            len(native_silo) == 1 and all(native_silo[0][key] == silo[key] for key in ("manifestDigest", "configDigest"))
+            and silo["osync"] == "on", "installed Silo differs from its exact release platform or sync setting")
+    require(docker.inspect("container", container)["HostConfig"]["ReadonlyRootfs"] is True,
+            "installed Silo root filesystem is not read-only")
+
+    camera = manifest["images"]["cameraAgent"]
+    native = [row for row in camera["offlineArchives"] if row["platform"] == platform]
+    require(len(native) == 1 and native[0]["sha256"] == source["assetsSha256"].get(native[0]["name"]) and
+            isinstance(manifest["stateContracts"]["cameraAgent"], dict), "missing native CameraAgent release inventory")
+    child, config = native[0]["manifestDigest"], native[0]["configDigest"]
+    require(all(re.fullmatch("sha256:[0-9a-f]{64}", value) for value in (child, config)),
+            "invalid native CameraAgent digest")
+    running = docker.inspect("container", app)
+    image_id = running["Image"]
+    descriptor = running.get("ImageManifestDescriptor")
+    if descriptor:
+        require(descriptor["digest"] == child and descriptor["platform"]["architecture"] == arch and
+                descriptor["platform"]["os"] == "linux" and image_id in (camera["digest"], child, config),
+                "running CameraAgent differs from its attested release child")
+    else:
+        require(image_id in (child, config), "running CameraAgent has no matching native release identity")
+    label = docker.run("image", "inspect", "--format",
+                       '{{index .Config.Labels "io.hvo.skymonitor.state-contract"}}', image_id).strip()
+    require(label == STATE, "installed CameraAgent image has a different state contract")
+    return {"installerSha256": source["assetsSha256"][install.name], "stateContract": label,
+            "cameraAgentManifestDigest": child, "cameraAgentConfigDigest": config, "cameraAgentImageId": image_id,
+            "silo": silo, "siloReadOnlyRoot": True, "filesystem": "ext4"}
+
+
 def installed_camera_setting(instance_root, expected_path):
     setting = private(canonical(instance_root / "config/secrets/CameraAgent__ConfigFilePath"), directory=False)
     require(setting.read_text().strip() == expected_path, "unexpected installed camera configuration path")
@@ -804,7 +879,7 @@ def installed_camera_fixture(config_path, instance_root, docker, app):
     require(profiles and all(profile["captureInterval"] == "00:00:20" for profile in profiles),
             "release campaign requires a 20-second cadence for every scheduled profile")
     pixel = config["rig"]["sensor"]["pixelFormat"]
-    require(pixel in ("Mono16", "BayerRggb16"), "release fixture must use mono or Bayer input")
+    require(pixel in CAMERA_PIXEL_FORMATS, "release fixture must use mono or Bayer input")
     private(canonical(instance_root / "config/camera-module.json"), directory=False)
     setting = installed_camera_setting(instance_root, INSTALLER_CAMERA_PATH)
     require(docker.owns("container", docker.inspect("container", app)), "CameraAgent ownership changed before configure")
@@ -880,15 +955,18 @@ class Archive:
         return result.get("receipt") if result["state"] == "reachable" else None
 
     def exact_windows(self, agent, evidence, resources, *, max_seconds=10800):
-        latest = read_sql(agent.admissions, "SELECT MAX(exposure_started_unix_ms) AS at FROM raw_captures")[0]["at"] + 1
-        rates, lag = {}, []
+        latest = read_sql(agent.admissions, """
+            SELECT MAX(exposure_started_unix_ms) AS at FROM raw_captures WHERE state = 'committed'
+            """)[0]["at"] + 1
+        rates, lag, windows = {}, [], {}
         archive_bytes = None
         for window, hours in WINDOWS:
+            start_ms = unix_ms()
             start = time.monotonic()
             preceding = latest - hours * 3600_000
             headers = read_sql(agent.admissions, """
                 SELECT replace(capture_id, '-', '') AS groupId, exposure_started_unix_ms AS started
-                FROM raw_captures WHERE exposure_started_unix_ms >= ? AND exposure_started_unix_ms < ?
+                FROM raw_captures WHERE state='committed' AND exposure_started_unix_ms >= ? AND exposure_started_unix_ms < ?
                 ORDER BY exposure_started_unix_ms
                 """, (preceding, latest))
             require(headers, "archive window did not select any captures")
@@ -913,13 +991,15 @@ class Archive:
                     require(len(visible) == 1, "archive receipt does not name a locally settled group")
                     lag.append(max(0, dt.datetime.fromisoformat(receipt["verifiedUtc"]).timestamp() - visible[0]["at"] / 1000))
             elapsed = time.monotonic() - start
+            windows[window] = capture_metrics(agent, CADENCE, start_ms, unix_ms(), include_edges=True)
             rate = round(total * 8e-6 / elapsed, 3)
             rates[f"restore{window.title()}Mbps"] = rate
             evidence.write({"kind": "restore", "source": "archive", "window": window, "verifiedBytes": total,
-                            "seconds": round(elapsed, 3), "mbps": rate})
+                            "seconds": round(elapsed, 3), "mbps": rate, "capture": windows[window]})
             archive_bytes = total
         rates["archiveReceiptP99Seconds"] = percentile(lag, .99)
         rates["archiveWeekVerifiedBytes"] = archive_bytes
+        rates["archiveRestoreWindows"] = windows
         return rates
 
     def cold_boot(self, agent, docker, app, evidence, first, resources, cadence):
@@ -935,19 +1015,20 @@ class Archive:
         retry(agent.ready, 60, "archive outage prevented local startup")
         retry(lambda: self.status(agent)["state"] in ("blocked", "pending"), 120,
               "archive outage was not observed")
-        local = retry(lambda: admissions(agent.admissions, prior), 90, "archive outage stopped local capture")
+        local = retry(lambda: admissions(agent.admissions, prior, committed_only=True), 90, "archive outage stopped local capture")
         verify_publication(agent.s3, first)
         retry(lambda: self.status(agent)["state"] == "blocked", 120, "archive outage did not surface a degraded state")
         resources.sample("degraded-restore", force=True)
         restored = restore_selection(agent, {"captureId": str(uuid.UUID(first["groupId"])), "roles": ["raw"]},
-                                     sample=lambda **options: resources.sample("degraded-restore", **options))
+                                     sample=lambda **options: resources.sample("degraded-restore", **options),
+                                     local_only=True)
         resources.sample("degraded-restore", force=True)
-        evidence.write({"kind": "check", "check": "degraded-cold-boot", "result": "pass",
-                        "localAdmissions": len(local), "localRestoredBytes": restored["verifiedBytes"]})
+        degraded = {"state": "blocked", "localAdmissions": len(local), "localRestoredBytes": restored["verifiedBytes"]}
+        evidence.write({"kind": "check", "check": "degraded-cold-boot", "result": "pass", **degraded})
         resources.sample("archive-catch-up", force=True)
         create_file(self.control / "reconnect-request", "")
         reconnected = self.wait("reconnected").stat().st_mtime_ns // 1_000_000
-        return self.finish_catch_up(agent, evidence, resources, cadence, reconnected)
+        return {"degradedArchive": degraded, **self.finish_catch_up(agent, evidence, resources, cadence, reconnected)}
 
     def finish_catch_up(self, agent, evidence, resources, cadence, reconnected_ms):
         def caught_up():
@@ -965,7 +1046,8 @@ class Archive:
         evidence.write({"kind": "check", "check": "archive-catch-up", "result": "pass",
                         "secondsUntilReachableUpperBound": upper_bound, "remainingBacklog": final["backlogCount"],
                         **window})
-        return {"archiveCatchUpSecondsUpperBound": upper_bound, "archiveCatchUpWindow": window}
+        return {"archiveCatchUpSecondsUpperBound": upper_bound, "archiveCatchUpSeconds": upper_bound,
+                "archiveBacklogRemaining": final["backlogCount"], "archiveCatchUpWindow": window}
 
 
 def install_release(args, runner, docker, root, arch, instance, invocation):
@@ -986,13 +1068,20 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     state["appImageId"] = image
     require(not agent.sample(), "installed CameraAgent published before authorized resume")
     app = installed_application(docker)
+    if args.phase == "campaign":
+        source["installation"] = campaign_installation(release, install, source, docker, app, container, silo, arch)
+        if arch == "arm64":
+            source["installation"]["nvme"] = nvme_backed(root, runner)
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app))
     if archive:
         archive.configure(instance_root)
     started = time.monotonic()
     docker.run("container", "start", app)
-    retry(agent.ready, 120, "installed CameraAgent did not become ready with the campaign fixture")
+    lifecycle = retry(agent.ready, 120, "installed CameraAgent did not become ready with the campaign fixture")
+    if args.phase == "campaign":
+        require(lifecycle["inForce"] and not lifecycle["resumed"],
+                "installed CameraAgent did not retain its first-boot pause")
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive
@@ -1036,14 +1125,23 @@ def last_committed_admission(agent):
 
 
 def spooled_admission(agent, boundary, scenario, stop_started_ms):
-    rows = retry(lambda: read_sql(agent.admissions, """
-        SELECT raw.raw_capture_row_id AS cursor, replace(raw.capture_id, '-', '') AS capture,
-               raw.committed_unix_ms AS committedMs
-        FROM silo_raw_admissions pending JOIN raw_captures raw USING(raw_capture_row_id)
-        WHERE raw.state = 'committed' AND raw.raw_capture_row_id > ? AND raw.committed_unix_ms >= ?
-        ORDER BY raw.raw_capture_row_id LIMIT 1
-        """, (boundary["cursor"], stop_started_ms)), 60, f"no new committed spool admission during {scenario}")
-    return rows[0]
+    def unpublished():
+        rows = read_sql(agent.admissions, """
+            SELECT raw.raw_capture_row_id AS cursor, replace(raw.capture_id, '-', '') AS capture,
+                   raw.committed_unix_ms AS committedMs
+            FROM silo_raw_admissions pending JOIN raw_captures raw USING(raw_capture_row_id)
+            WHERE raw.state = 'committed' AND raw.raw_capture_row_id > ? AND raw.committed_unix_ms >= ?
+            ORDER BY raw.raw_capture_row_id
+            """, (boundary["cursor"], stop_started_ms))
+        for row in rows:
+            # A publication can become visible during a graceful stop before its spool row is cleared.
+            if not read_sql(agent.catalog, """
+                SELECT 1 FROM publications WHERE group_id = ? AND revision_id = 'raw-1' AND state = 'visible'
+                """, (row["capture"],)):
+                return row
+        return None
+
+    return retry(unpublished, 60, f"no new committed spool admission during {scenario}")
 
 
 def verify_capture_continuity(agent, boundary, cursor, scenario, *, admitted=None):
@@ -1155,8 +1253,8 @@ def replace_silo(agent, docker, container, root, state, arch, witness, evidence,
     restarted, new_id, _, _ = installed_agent(root, docker, arch, state)
     require(new_id != container, "Silo replacement did not create a different container")
     wait_store(restarted.s3.host, restarted.s3.port)
-    outage = time.monotonic() - started
     verify_publication(restarted.s3, witness)
+    outage = time.monotonic() - started
     gap = verify_capture_continuity(restarted, boundary, cursor, "Silo replacement", admitted=spooled)
     metrics = {"replacementSeconds": round(outage - spool_wait, 3),
                "replacementSpoolAdmissionWaitSeconds": round(spool_wait, 3), "replacementCaptureGapSeconds": gap}
@@ -1464,7 +1562,7 @@ def arm(agent, state, root, args, started, runtime):
                 ledger.write({"kind": "admission", **row})
             for row in agent.sample(seen):
                 seen = (row["generation"], row["sequence"], row["ordinal"])
-                ledger.write({"kind": "publication", **row})
+                ledger.write({"kind": "publication", **row, "utc": utc()})
                 acknowledged += 1
             if acknowledged:
                 pending = in_flight(agent.publisher)
@@ -1482,7 +1580,7 @@ def arm(agent, state, root, args, started, runtime):
                                   "publications": acknowledged, "inFlight": pending,
                                   "acquisitionAttempts": len(activity), "boundaries": sorted(observed)})
                     checkpoint = snapshot
-                    next_heartbeat = now + 1
+                    next_heartbeat = now + CHECKPOINT_HEARTBEAT_SECONDS
             time.sleep(0.05)
         raise QualificationError("arm deadline expired with no external interruption")
     finally:
@@ -1527,9 +1625,13 @@ def verify(agent, state, args, evidence, started, runtime):
             "witness does not name this installation, release, and previous boot")
     require(header["runtime"] == runtime and runtime["osync"] == "on",
             "runtime changed since arm or witness lacked MINIO_FS_OSYNC=on")
-    fault_time = dt.datetime.fromisoformat(args.fault_utc)
-    require(fault_time.utcoffset() == dt.timedelta(0) and fault_time < dt.datetime.now(dt.timezone.utc),
-            "fault time must be an observed UTC timestamp in the past")
+    fault_window = header.get("faultWindow")
+    require(fault_window in POWER_LOSS_WINDOWS, "witness names an invalid fault window")
+    fault_time_error = "fault time must be an observed UTC timestamp in the past"
+    fault_time = parse_utc_timestamp(args.fault_utc, fault_time_error)
+    require(fault_time < dt.datetime.now(dt.timezone.utc), fault_time_error)
+    since_epoch = fault_time - dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+    fault_ms = since_epoch // dt.timedelta(milliseconds=1)
     publications_verified = total = admissions_verified = 0
     seen = set()
     seen_admissions = {}
@@ -1539,11 +1641,15 @@ def verify(agent, state, args, evidence, started, runtime):
                    SELECT group_id AS groupId, revision_id AS revisionId, state FROM staged_groups
                    """)}
     last_checkpoint = None
-    fault_checkpoint = None
+    last_checkpoint_time = None
     for row in records:
         require(time.monotonic() - started < args.max_seconds, "power-loss verification deadline elapsed")
         kind = row.pop("kind")
         if kind == "publication":
+            # Earlier witnesses recorded the publication without an observation time.
+            if "utc" in row:
+                observed = parse_utc_timestamp(row["utc"], "publication observation time must be a UTC timestamp")
+                require(observed <= fault_time, "witness contains a publication observed after the reported cut")
             identity = (row["groupId"], row["revisionId"])
             require(identity not in seen, "duplicate publication in witness")
             seen.add(identity)
@@ -1552,21 +1658,33 @@ def verify(agent, state, args, evidence, started, runtime):
             require(recovered == [{"state": "visible"}], "exact witnessed revision is not visible after restart")
             publications_verified += 1
         elif kind == "admission":
+            committed_ms = row.get("committedMs")
+            require(type(committed_ms) is int, "witness admission lacks a valid commit time")
+            require(committed_ms <= fault_ms, "witness contains an admission committed after the reported cut")
             require(row["capture"] not in seen_admissions, "duplicate capture in witness")
-            seen_admissions[row["capture"]] = (row["sha256"], row["length"])
+            checksum = normalize_admission_sha256(row.get("sha256"))
             prior = read_sql(agent.admissions, """
                 SELECT payload_sha256 AS sha256, payload_length AS length, state
                 FROM raw_captures WHERE replace(capture_id, '-', '')=? AND capture_sequence=?
                 """, (row["capture"], row["sequence"]))
-            require(prior == [{"sha256": row["sha256"], "length": row["length"], "state": "committed"}],
+            if len(prior) == 1:
+                prior[0]["sha256"] = normalize_admission_sha256(prior[0]["sha256"])
+            require(prior == [{"sha256": checksum, "length": row["length"], "state": "committed"}],
                     "witnessed admission did not survive")
+            seen_admissions[row["capture"]] = (checksum, row["length"])
             admissions_verified += 1
         elif kind == "checkpoint":
+            checkpoint_time = parse_utc_timestamp(row.get("utc"), "checkpoint time must be a UTC timestamp")
+            require(checkpoint_time <= fault_time, "witness contains a checkpoint after the reported cut")
+            require(last_checkpoint_time is None or last_checkpoint_time <= checkpoint_time,
+                    "witness checkpoint timestamps went backwards")
+            boundaries = row.get("boundaries")
+            require(isinstance(boundaries, list) and all(boundary in POWER_LOSS_WINDOWS for boundary in boundaries),
+                    "witness checkpoint has invalid fault-window boundaries")
             require(row["publications"] == publications_verified,
                     "witness publication count disagrees with its checkpoint")
+            last_checkpoint_time = checkpoint_time
             last_checkpoint = row
-            if header["faultWindow"] in row["boundaries"] and dt.datetime.fromisoformat(row["utc"]) <= fault_time:
-                fault_checkpoint = row
             for item in row["inFlight"]:
                 identity = item["groupId"], item["revisionId"]
                 pending[identity] = pending.get(identity, False) or item["state"] == "recorded"
@@ -1574,9 +1692,10 @@ def verify(agent, state, args, evidence, started, runtime):
             raise QualificationError("unknown witness record")
     require(publications_verified > 0 and admissions_verified > 0 and last_checkpoint is not None,
             "witness must include admissions, acknowledged groups and a checkpoint")
-    require(fault_checkpoint is not None, "the requested fault window was never observed before the reported cut")
-    delay = (fault_time - dt.datetime.fromisoformat(fault_checkpoint["utc"])).total_seconds()
-    require(delay >= 0, "the reported cut preceded the sampled fault window")
+    require(fault_window in last_checkpoint["boundaries"], "latest checkpoint does not show the requested fault window")
+    sample_age = fault_time - last_checkpoint_time
+    require(sample_age <= MAX_FAULT_SAMPLE_AGE, "latest fault-window checkpoint is too old for the reported cut")
+    delay = sample_age.total_seconds()
     for capture, (checksum, length) in seen_admissions.items():
         role = retry(lambda: read_sql(agent.catalog, """
             SELECT m.sha256, m.length, m.store_id, m.bucket, m.key, m.version_id AS versionId
@@ -1602,19 +1721,20 @@ def verify(agent, state, args, evidence, started, runtime):
         else:
             settled["hidden"] += 1
     elapsed = time.monotonic() - started
-    evidence.write({"kind": "power-loss", "recordedFaultWindow": header["faultWindow"],
+    evidence.write({"kind": "power-loss", "recordedFaultWindow": fault_window,
                     "lastWitnessUtc": last_checkpoint["utc"], "observedFaultUtc": fault_time.isoformat(),
                     "secondsFromSampleToFault": delay, "truncatedTailIgnored": truncated_tail,
                     "publicationsVerified": publications_verified,
                     "admissionsVerified": admissions_verified, "verifiedBytes": total,
                     "secondsFromVerificationStart": round(elapsed, 3), "reconciliation": dict(settled), "osync": "on"})
     return {"powerLossVerifySeconds": round(elapsed, 3), "powerLossVerificationMbps": round(total * 8e-6 / elapsed, 3),
-            "boundaryGapSeconds": delay, "truncatedTailIgnored": truncated_tail,
+            "recordedFaultWindow": fault_window, "boundaryGapSeconds": delay, "truncatedTailIgnored": truncated_tail,
             "powerLossElapsedFromCutSeconds": round((dt.datetime.now(dt.timezone.utc) - fault_time).total_seconds(), 3)}
 
 
 def arguments(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="See 'aggregate --help' to combine release reports "
+                                     "or 'export-populated --help' for a Wave 4 Track 1 evidence bundle.")
     parser.add_argument("--root", required=True, help="fresh disposable directory under an owner-only ext4 parent")
     parser.add_argument("--output", required=True, help="fresh owner-only evidence directory outside the run root")
     parser.add_argument("--docker-socket", default="/var/run/docker.sock")
@@ -1629,10 +1749,10 @@ def arguments(argv):
                         help="run a bounded pressure trial on a dedicated disposable ext4 filesystem")
     parser.add_argument("--max-fill-mib", type=int, help="maximum number of MiB allocated for the pressure trial")
     parser.add_argument("--replacement-restore", action="store_true", help="seal, retire and restore onto a second disposable root")
-    parser.add_argument("--scale", type=float, default=None, help="smoke fixture fraction of a seven-day UTC selection")
+    parser.add_argument("--scale", type=float, default=None, help="fraction of the seven-day reference schedule recorded for smoke")
     parser.add_argument("--phase", choices=("campaign", "arm", "verify"), default="campaign")
     parser.add_argument("--witness", help="off-device witness file or - for an external collector during arm")
-    parser.add_argument("--fault-window", choices=("admission", "staging", "object-write", "group-commit"))
+    parser.add_argument("--fault-window", choices=POWER_LOSS_WINDOWS)
     parser.add_argument("--fault-utc", help="UTC time of the independently observed interruption")
     parser.add_argument("--max-seconds", type=int)
     args = parser.parse_args(argv)
@@ -1697,6 +1817,25 @@ def check_python():
 def main(argv):
     check_python()
     os.umask(0o077)
+    if argv[:1] in (["aggregate"], ["export-populated"]):
+        exporting = argv[0] == "export-populated"
+        parser = argparse.ArgumentParser(prog="qualify:cameraagent-silo " + argv[0],
+                                         description="Export a Wave 4 populated-track manifest and hashed native reports."
+                                         if exporting else "Combine retained evidence for one attested release.",
+                                         epilog="Supply native report.json files, including independently measured cases. "
+                                                "The Wave 4 export writes a blocked or failed manifest. The Wave 4 plan "
+                                                "describes the evidence and approval records needed to complete the bundle.")
+        parser.add_argument("--output", required=True, help="fresh evidence directory under an owner-only parent")
+        parser.add_argument("reports", nargs="+", help="absolute paths to owner-only native release report.json files")
+        args = parser.parse_args(argv[1:])
+        output = canonical(args.output, exists=False)
+        private(output.parent)
+        paths = [private(canonical(path), directory=False) for path in args.reports]
+        if exporting:
+            export_populated(output, paths)
+        else:
+            aggregate_reports(output, paths)
+        return 0
     args = arguments(argv)
     runner = Commands(args.max_seconds)
     fresh = args.phase != "verify"
@@ -1745,7 +1884,8 @@ def main(argv):
         metrics, scenarios = {}, {}
         evidence.write({"kind": "platform", "architecture": arch, "filesystem": "ext4", "mode": args.phase})
         if args.phase == "campaign":
-            evidence.write({"kind": "fixture", **full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1))})
+            reference = full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1))
+            evidence.write({"kind": "fixture", **reference})
         if args.smoke:
             publish = root / "publish"
             with (root / "build.log").open("x") as log:
@@ -1766,7 +1906,7 @@ def main(argv):
                         if scenarios.get(name, "pass") == "pass":
                             scenarios[name] = result
                     if camera == "mono":
-                        compare_compression(docker, root, arch, invocation, agent, first, evidence)
+                        compare_compression(docker, root, arch, invocation, agent, first, evidence, camera_metrics)
                         scenarios["compression-comparison"] = "smoke-pass"
             metrics["admissionMisses"] = sum(metrics[camera]["admissionMisses"] for camera in ("mono", "color"))
         elif fresh:
@@ -1777,6 +1917,8 @@ def main(argv):
             if args.phase == "arm":
                 arm(agent, state, root, args, time.monotonic(), silo)
             else:
+                source["referenceFixture"] = reference
+                source["toolingCommit"] = runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip()
                 resources = ResourceSamples(agent, evidence)
                 metrics, scenarios, first = measure_trial(
                     agent, docker, container, started, evidence, 8 if args.pressure else 30240, 20, resources,
@@ -1784,11 +1926,12 @@ def main(argv):
                     after_history=(lambda group: archive.cold_boot(agent, docker, application, evidence, group, resources, 20))
                     if archive and not args.pressure else None)
                 if args.pressure:
+                    scenarios.pop("clean-local", None)
                     pressure_result, pressure_metrics = pressure_trial(
                         agent, docker, application, container, root, state, archive, args, evidence, first)
                     scenarios["pressure-" + args.pressure] = pressure_result
                     metrics.update(pressure_metrics)
-                compare_compression(docker, root, arch, invocation, agent, first, evidence)
+                compare_compression(docker, root, arch, invocation, agent, first, evidence, metrics)
                 scenarios["compression-comparison"] = "pass"
                 if archive and not args.pressure:
                     rates, window = measure_capture_window(agent, 20, resources, "archive-restore",

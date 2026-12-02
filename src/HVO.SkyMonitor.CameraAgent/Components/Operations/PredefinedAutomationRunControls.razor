@@ -3,7 +3,7 @@
 <details class="automation-run-control" @key="(Definition.Version, Run?.RunKey)">
     <summary>@ActionLabel</summary>
     <fieldset disabled="@_busy">
-        <legend class="visually-hidden">@ActionLabel for @Definition.Definition.Name</legend>
+        <legend class="visually-hidden">@ActionLabel for @(Run?.Occurrence?.Definition.Name ?? Definition.Definition.Name)</legend>
         @if (Backfill)
         {
             <label class="ops-field">Product report date

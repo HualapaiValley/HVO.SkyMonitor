@@ -1,0 +1,1 @@
+- CameraAgent backs off and reports persistent causal satellite journal failures, retries temporary exact-snapshot read faults, and publishes association metrics under `HVO.SkyMonitor.CameraAgent.CausalSatellite`. (#2155)

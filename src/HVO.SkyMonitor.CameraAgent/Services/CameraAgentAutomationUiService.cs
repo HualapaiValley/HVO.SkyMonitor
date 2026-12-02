@@ -121,16 +121,23 @@ internal sealed class CameraAgentAutomationUiService(
             }
             var now = ReadAt();
             var definition = DraftDefinition(request, current?.Definition.TriggerEpochUtc ?? now);
-            if (definition.TriggerKind is not (LocalAutomationTriggerKind.Periodic or LocalAutomationTriggerKind.CaptureRelative) ||
-                definition.TaskKind == LocalAutomationTaskKind.CustomScript)
+            if (definition.TriggerKind is not (LocalAutomationTriggerKind.Periodic or LocalAutomationTriggerKind.CaptureRelative))
             {
                 return OperatorUiResult<CameraAgentAutomationSchedulePreview>.Failure(OperatorUiResultKind.Invalid,
                     "This task uses a different schedule preview.");
             }
             if (Validate(definition) is { } rejection)
             {
-                return OperatorUiResult<CameraAgentAutomationSchedulePreview>.Failure(
-                    OperatorUiResultKind.Invalid, DescribeRejection(rejection));
+                var message = DescribeRejection(rejection);
+                if (definition.TaskKind == LocalAutomationTaskKind.CustomScript)
+                {
+                    var script = registry.Describe().FirstOrDefault(static item => item.TaskKind == LocalAutomationTaskKind.CustomScript);
+                    if (script is not { Available: true })
+                    {
+                        message = DescribeScriptUnavailable(script?.UnavailableReason);
+                    }
+                }
+                return OperatorUiResult<CameraAgentAutomationSchedulePreview>.Failure(OperatorUiResultKind.Invalid, message);
             }
             if (current is null)
             {
@@ -468,6 +475,18 @@ internal sealed class CameraAgentAutomationUiService(
         ArgumentNullException.ThrowIfNull(result);
         return DescribeRejection(new(result.ReasonCode ?? string.Empty, result.FieldPath ?? string.Empty));
     }
+
+    internal static string DescribeScriptUnavailable(string? reason) => reason switch
+    {
+        "script.disabled" => "Custom scripts are disabled in this CameraAgent's startup configuration.",
+        "script.owner-authorization-required" => "The host owner must authorize custom scripts in startup configuration.",
+        "script.binding-invalid" or "script.registration-invalid" or "script.registration-duplicate" =>
+            "The custom script registrations are invalid. Ask the host owner to review startup configuration.",
+        "script.sandbox-tools-required" => "Custom scripts require sandbox tools that are not installed on this host.",
+        "script.sandbox-architecture-unqualified" => "Custom scripts are unavailable on this host architecture.",
+        null => "No owner-registered custom script is available. Ask the host owner to review startup configuration.",
+        _ => "The custom script sandbox is unavailable. Ask the host owner to check its prerequisites and availability diagnostics."
+    };
 
     internal static string DescribeRejection(LocalAutomationRegistryRejection rejection)
     {

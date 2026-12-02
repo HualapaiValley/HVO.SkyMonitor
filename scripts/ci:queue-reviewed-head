@@ -19,6 +19,16 @@ TRUSTED_SETTERS = {"RoySalisbury": 12501943}
 OID = r"[0-9a-f]{40}"
 VERSION = "hvo-diff-v1"
 STAMP = re.compile(rf"{VERSION}:({OID}):({OID}):([A-Za-z0-9_-]{{43}})")
+QUEUE_ENTRIES = """query($owner: String!, $name: String!, $branch: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    mergeQueue(branch: $branch) {
+      entries(first: 100, after: $endCursor) {
+        nodes { headCommit { oid } pullRequest { number } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}"""
 
 
 class VerificationError(Exception):
@@ -192,10 +202,32 @@ class GitHub:
         require(pull["state"] in ("open", "closed"), f"invalid state for pull request #{pr}")
         return pull
 
-    def matches(self, head):
+    def earlier_pr(self, group_commit, head):
         records = self.records(f"commits/{head}/pulls", paginated=True)
-        return {pr_number(pull["number"]) for pull in records
-                if pull["state"] == "open" and self.targets_base(pull) and pull["head"]["sha"] == head}
+        matches = {pr_number(pull["number"]) for pull in records
+                   if pull["state"] == "open" and self.targets_base(pull) and pull["head"]["sha"] == head}
+        if len(matches) <= 1:
+            return next(iter(matches), None)
+
+        # A fork can share the PR head. GitHub's queue entry identifies which
+        # PR contributed this synthetic merge commit, even for a legacy stamp.
+        owner, name = self.repo.split("/")
+        pages = self.api("graphql", "--paginate", "--slurp", "-f", f"query={QUEUE_ENTRIES}",
+                         "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"branch={BASE_BRANCH}")
+        require(isinstance(pages, list) and pages, "missing merge queue response")
+        queued = []
+        for index, page in enumerate(pages):
+            require(not page.get("errors"), "incomplete merge queue response")
+            entries = page["data"]["repository"]["mergeQueue"]["entries"]
+            require(isinstance(entries["nodes"], list) and
+                    entries["pageInfo"]["hasNextPage"] is (index + 1 < len(pages)),
+                    "incomplete merge queue entries")
+            for entry in entries["nodes"]:
+                commit = entry["headCommit"]  # Null until GitHub builds this entry.
+                if commit is not None and oid(commit["oid"], "queue entry commit") == group_commit:
+                    queued.append(pr_number(entry["pullRequest"]["number"]))
+        require(len(queued) <= 1, f"ambiguous merge queue entries for {group_commit}")
+        return queued[0] if queued and queued[0] in matches else None
 
     def is_authorized(self, actor):
         return (isinstance(actor, dict) and isinstance(actor.get("login"), str)
@@ -358,31 +390,34 @@ def verify_queue():
         require(git.merge_base(checkout, tip) == checkout, "protected base moved off trusted history")
         return tip
 
-    current, count = group, 0
-    while current != (tip := trusted_tip()):
+    current = group
+    # An authenticated tip can advance past the current entry during the
+    # walk. Record only first parents reached through fully verified merges.
+    distance_from_group = {group: 0}
+    while (tip := trusted_tip()) not in distance_from_group:
+        count = distance_from_group[current]
         require(count < 100, "merge group exceeds 100 entries or does not reach the protected base")
         parents = git.parents(current)
         require(len(parents) == 2 and parents[0] != parents[1],
                 f"unsupported queue topology at {current}; only the merge-commit method is supported")
         parent, head = parents
         if count:
-            matches = api.matches(head)
-            if not matches and current == trusted_tip():
-                break  # An earlier entry merged while its PR was being resolved.
-            require(len(matches) == 1, f"expected one open PR for queued head {head}, found {len(matches)}")
-            pr = matches.pop()
-        pull = api.pull(pr)
-        if count and pull["state"] == "closed" and current == trusted_tip():
-            break
+            pr = api.earlier_pr(current, head)
+        pull = api.pull(pr) if pr is not None else None
+        if count and (tip := trusted_tip()) in distance_from_group:
+            break  # Earlier entries can land while their PR identity is being resolved.
+        require(pull is not None, f"cannot resolve an open PR for queued head {head} at {current}")
         require(pull["state"] == "open", f"pull request #{pr} is closed")
         require(pull["head"]["sha"] == head, f"pull request #{pr} head is not its queued second parent")
         git.require_merge_tree(current, parent, head)
         reviewed, _ = verify_approval(git, api, pr, head, tip)
         print(f"#{pr} queued head {head} verified against approval on {reviewed}")
-        current, count = parent, count + 1
+        distance_from_group[parent] = count + 1
+        current = parent
 
+    count = distance_from_group[tip]
     require(count > 0, "merge group contains no queued PRs")
-    print(f"Verified {count} entries to protected base {current} for merge group {group}")
+    print(f"Verified {count} entries to protected base {tip} for merge group {group}")
 
 
 def publish_approval(args):

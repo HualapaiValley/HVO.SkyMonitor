@@ -8,6 +8,9 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Pages;
 
 public sealed partial class CurrentSkyPage
 {
+    private static string SatelliteUtc(DateTimeOffset utc) =>
+        utc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF 'UTC'", System.Globalization.CultureInfo.InvariantCulture);
+
     private enum CenteredUpdateAction
     {
         NoOp,
@@ -1286,12 +1289,9 @@ public sealed partial class CurrentSkyPage
         string readinessLabel)
     {
         var baseDescription = LayerDescription(layer.Key.Kind);
-        var satelliteDetail = SatelliteDescription(presentationLayer?.Satellite);
-        if (!string.IsNullOrWhiteSpace(satelliteDetail))
-            baseDescription = $"{baseDescription} {satelliteDetail}";
         var reasonDetail = FormatCenteredLayerReason(layer.Reason);
 
-        return layer.Readiness switch
+        var description = layer.Readiness switch
         {
             CenteredViewReadiness.Ready => baseDescription,
             CenteredViewReadiness.Partial => string.IsNullOrWhiteSpace(reasonDetail)
@@ -1308,6 +1308,8 @@ public sealed partial class CurrentSkyPage
             CenteredViewReadiness.NotConfigured => "Disabled · not configured for this profile",
             _ => readinessLabel
         };
+        var satelliteDetail = SatelliteDescription(layer.Satellite ?? presentationLayer?.Satellite);
+        return string.IsNullOrEmpty(satelliteDetail) ? description : $"{description} {satelliteDetail}";
     }
 
     private static string FormatCenteredLayerReason(string? reason)
@@ -1322,6 +1324,7 @@ public sealed partial class CurrentSkyPage
             "centered.layer-not-configured" => "not configured for this profile",
             "centered.registration-map-unavailable" => "registration map unavailable for this contributor",
             "centered.segments-outside-registration" => "segments outside registered domain",
+            "centered.satellite-exposure-mismatch" => "prediction interval differs from the retained shutter interval",
             "centered.rich-text-preview-too-small" => "preview too small for corner text",
             "centered.trail-geometry-unavailable" => "trail geometry unavailable",
             MeasuredAssociationPresentation.EmptyMeasuredReason => "no measured sources on this reference exposure",

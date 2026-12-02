@@ -1,4 +1,3 @@
-using Amazon.Runtime;
 using Amazon.S3.Model;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
@@ -38,10 +37,10 @@ internal sealed class SiloS3ResponseStream(GetObjectResponse response, SiloStore
             cancellationToken.ThrowIfCancellationRequested();
             throw SiloArchiveStore.TlsFailure();
         }
-        catch (Exception exception) when (exception is IOException or HttpRequestException or OperationCanceledException or AmazonClientException)
+        catch (Exception exception) when (SiloS3ObjectStore.IsRequestFailure(exception))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new SiloStoreUnavailableException(store.StoreId, "read exact version body", writeMayHaveLanded: false);
+            throw SiloS3ObjectStore.RequestUnavailable(store, "read exact version body", writeMayHaveLanded: false, exception);
         }
     }
 

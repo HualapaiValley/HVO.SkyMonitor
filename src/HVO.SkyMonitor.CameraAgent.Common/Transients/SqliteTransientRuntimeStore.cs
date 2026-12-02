@@ -271,6 +271,13 @@ internal sealed record TransientRuntimeTotals(long Frames, long Candidates, long
 
 internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement, IDisposable
 {
+    // These two finished causal frames provide the predecessor window for another dispatch.
+    // Count older history left by an interrupted retirement, and keep all held bytes in custody accounting.
+    internal const string RecentCausalHistorySql = """
+        SELECT raw_capture_row_id FROM transient_worker_frames
+        WHERE state = 'history' ORDER BY raw_capture_row_id DESC LIMIT 2
+        """;
+
     private static readonly JsonSerializerOptions CaptureContextJson = new(JsonSerializerDefaults.Web);
     private readonly SiloArtifactStorage _silo;
 
@@ -739,6 +746,43 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             }
         }
         return output;
+    }
+
+    // The candidate owns one extraction receipt; the other slots contribute only their reserved identities.
+    internal static async ValueTask<(TransientCandidateExtractionDescriptorV1? Extraction, List<CausalReviewSlot> Slots)>
+        ReadCausalReviewAllocationAsync(SqliteConnection connection, Guid candidateId, Guid captureId, Guid artifactId,
+            CancellationToken cancellationToken)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT w.slot_ordinal, w.candidate_id, w.event_id, w.observation_id, w.causal_extraction_sha256,
+                   CASE WHEN w.candidate_id = $candidate AND length(w.causal_extraction_json) BETWEEN 1 AND 1048576
+                        THEN w.causal_extraction_json END
+            FROM raw_captures raw JOIN transient_worker_candidates w ON w.target_raw_capture_row_id = raw.raw_capture_row_id
+            WHERE raw.capture_id = $capture AND raw.raw_artifact_id = $artifact
+            ORDER BY w.slot_ordinal LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$candidate", candidateId.ToString("N"));
+        command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
+        command.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
+        command.Parameters.AddWithValue("$limit", CausalSatelliteAssociation.MaximumCandidates + 1);
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var slots = new List<CausalReviewSlot>();
+        TransientCandidateExtractionDescriptorV1? extraction = null;
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var slot = new CausalReviewSlot(reader.GetInt32(0), Guid.ParseExact(reader.GetString(1), "N"),
+                Guid.ParseExact(reader.GetString(2), "N"), Guid.ParseExact(reader.GetString(3), "N"),
+                await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(4));
+            slots.Add(slot);
+            if (slot.CandidateId != candidateId || slot.ReceiptSha256 is null) continue;
+            if (await reader.IsDBNullAsync(5, cancellationToken).ConfigureAwait(false)) throw new InvalidDataException("Missing or oversized causal extraction receipt.");
+            var bytes = await reader.GetFieldValueAsync<byte[]>(5, cancellationToken).ConfigureAwait(false);
+            if (ProcessingIdentity.ComputePayloadSha256(bytes) != slot.ReceiptSha256)
+                throw new InvalidDataException("Causal extraction checksum mismatch.");
+            extraction = TransientCandidateExtractionJson.Parse(bytes);
+        }
+        return (extraction, slots);
     }
 
     internal async ValueTask<IReadOnlyList<TransientRuntimeCandidate>> ReadAllocationsAsync(
@@ -1476,25 +1520,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     {
         using var totals = connection.CreateCommand();
         totals.Transaction = transaction;
-        totals.CommandText = """
-            SELECT
-                (SELECT COUNT(*) FROM transient_capture_work WHERE state IN ('pending', 'quarantined')) +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0),
-                (SELECT COALESCE(SUM(payload_length), 0) FROM raw_captures WHERE raw_capture_row_id IN (
-                    SELECT raw_capture_row_id FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                    UNION
-                    SELECT s.raw_capture_row_id FROM transient_candidate_sources s
-                    JOIN transient_candidates c ON c.candidate_id = s.candidate_id
-                    WHERE c.source_hold_released = 0)),
-                (SELECT MIN(created_unix_ms) FROM (
-                    SELECT created_unix_ms FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                    UNION ALL
-                    SELECT created_unix_ms FROM transient_candidates WHERE source_hold_released = 0)),
-                (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined') +
-                    (SELECT COUNT(*) FROM transient_candidates WHERE phase = 'quarantined') +
-                    (SELECT COUNT(*) FROM transient_candidate_conflicts),
-                (SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient');
-            """;
+        TransientLanePressure.WithHistory.Configure(totals, _required);
         using var reader = await totals.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {

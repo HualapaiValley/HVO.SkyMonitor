@@ -2,7 +2,7 @@
 @namespace HVO.SkyMonitor.CameraAgent.Components.Presentation
 @using HVO.SkyMonitor.CameraAgent.Common.TimeLapses
 
-<article class="time-lapse-day" data-product-kind="time-lapse" aria-label="Generated time-lapses">
+<article class="time-lapse-day" aria-live="polite" aria-label="Generated time-lapses">
     <h3>Time-lapses</h3>
     @if (Day.Jobs.Count == 0)
     {
@@ -17,7 +17,7 @@
                 <strong>@(job.Window.Policy.Kind == Common.Automation.LocalAutomationSourceWindowKind.SunriseDay ? "Daily" : "Hourly")</strong>
                 @if (job.ProductId is { } id)
                 {
-                    <a href="@TimeLapseLinks.Detail(id)">Open video and details</a>
+                    <a href="@DetailUrl(id)">Open video and details</a>
                 }
                 <span>@StateLabel(job.State)</span>
                 <small>@WindowLabel(job) @job.ReasonCode</small>
@@ -34,7 +34,7 @@
                 @foreach (var job in Day.Jobs.Where(job => job.ParentJobId.HasValue).OrderBy(job => job.Window.StartUtc))
                 {
                     <p><span>@WindowLabel(job) · @StateLabel(job.State)</span>
-                        @if (job.ProductId is { } id) { <a href="@TimeLapseLinks.Detail(id)">Open hour</a> }
+                        @if (job.ProductId is { } id) { <a href="@DetailUrl(id)">Open hour</a> }
                     </p>
                 }
             </details>

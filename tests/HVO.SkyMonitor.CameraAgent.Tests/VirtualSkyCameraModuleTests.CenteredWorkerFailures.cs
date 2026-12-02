@@ -1,10 +1,13 @@
-using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using System.Diagnostics;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
-using HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -23,8 +26,10 @@ public sealed partial class VirtualSkyCameraModuleTests
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-centered-registration-failure");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        // Seeding the private fixture still queues behind other tests on the process-wide SQLite configuration gate.
+        timeout.CancelAfter(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
+        var fixtureStarted = Stopwatch.GetTimestamp();
         var clock = new CenteredClock();
         try
         {
@@ -49,6 +54,10 @@ public sealed partial class VirtualSkyCameraModuleTests
             using var worker = new CenteredWindowRegistrationWorker(store, provider.GetRequiredService<CaptureProcessingPersistence>(),
                 provider.GetRequiredService<ICenteredWindowJournal>(), source, clock, logger, ingress);
             using var host = new HostBuilder().ConfigureServices(services => services.AddSingleton<IHostedService>(worker)).Build();
+            token.ThrowIfCancellationRequested();
+            TestContext.WriteLine($"Centered registration fixture setup took {Stopwatch.GetElapsedTime(fixtureStarted)}.");
+            var workerStarted = Stopwatch.GetTimestamp();
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
             await host.StartAsync(token).ConfigureAwait(false);
             try
             {
@@ -70,6 +79,7 @@ public sealed partial class VirtualSkyCameraModuleTests
                 Assert.AreEqual(invalidEvidence, failed.IsTerminal);
                 if (!invalidEvidence)
                     Assert.IsTrue(await ReadCenteredTestHoldCountAsync(root, first.ReferenceCaptureId, token).ConfigureAwait(false) > 0);
+                TestContext.WriteLine($"Hosted registration verified failure isolation in {Stopwatch.GetElapsedTime(workerStarted)}.");
             }
             finally
             {
@@ -248,8 +258,13 @@ public sealed partial class VirtualSkyCameraModuleTests
     {
         var start = clock.UtcNow;
         var profile = CenteredRuntimeProfile(root, start, CameraPixelFormat.Mono16);
-        var active = await StoragePolicyRawIngressIntegrationTests.InitializeAsync(provider, profile).ConfigureAwait(false);
         var ingress = provider.GetRequiredService<RawCaptureIngress>();
+        await ingress.InitializeAsync(token).ConfigureAwait(false);
+        await provider.GetRequiredService<CaptureAdmissionCoordinator>().InitializeAsync(token).ConfigureAwait(false);
+        var runtime = provider.GetRequiredService<CaptureScheduleRuntimeCoordinator>();
+        var active = (await runtime.InitializeAsync(profile, token).ConfigureAwait(false)).Configuration;
+        provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(active);
+        await provider.GetRequiredService<ProcessingGraphOperationsCoordinator>().EnsureConfiguredBasicAsync(active, token).ConfigureAwait(false);
         var deviceClock = new ExposureTestTimeProvider(start, autoAdvance: true);
         var module = new VirtualSkyCameraModule(deviceClock, CenteredRuntimeCatalog(start), new ProjectedSceneStore(),
             stagingStore: provider.GetRequiredService<IProjectedSceneStagingStore>());

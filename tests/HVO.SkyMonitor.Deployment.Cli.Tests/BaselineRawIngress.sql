@@ -181,6 +181,8 @@ CREATE TABLE IF NOT EXISTS transient_candidates (
     created_unix_ms INTEGER NOT NULL,
     updated_unix_ms INTEGER NOT NULL,
     candidate_state TEXT CHECK (candidate_state IS NULL OR candidate_state IN ('PendingContext', 'Provisional', 'Complete', 'Rejected')),
+    first_observed_utc_ticks INTEGER,
+    last_observed_utc_ticks INTEGER,
     FOREIGN KEY (event_id) REFERENCES transient_event_identities(event_id)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS transient_candidate_sources (
@@ -238,6 +240,99 @@ CREATE INDEX IF NOT EXISTS ix_transient_candidate_conflicts_observed
     ON transient_candidate_conflicts(observed_unix_ms, conflict_id);
 CREATE INDEX IF NOT EXISTS ix_transient_candidate_conflicts_candidate
     ON transient_candidate_conflicts(candidate_id, conflict_id);
+
+CREATE VIEW transient_observation_bounds AS
+WITH documents AS (
+    SELECT candidate_id,
+        CASE WHEN json_valid(CAST(candidate_payload AS TEXT)) THEN CAST(candidate_payload AS TEXT) END AS candidate_json,
+        CASE WHEN json_valid(CAST(finalization_payload AS TEXT)) THEN CAST(finalization_payload AS TEXT) END AS final_json
+    FROM transient_candidates
+), evidence AS (
+    SELECT c.candidate_id, json_extract(c.final_json, '$.event.firstObservedUtc') AS final_start,
+        json_extract(c.final_json, '$.event.lastObservedUtc') AS final_end,
+        s.observation_started_utc_ticks AS source_start, s.observation_ended_utc_ticks AS source_end,
+        (SELECT src.value FROM json_each(c.candidate_json, '$.contextSources') src
+            WHERE CASE WHEN src.type = 'object' THEN json_extract(src.value, '$.evidenceId') END
+                = json_extract(c.candidate_json, '$.centerEvidenceId') LIMIT 1) AS center_json
+    FROM documents c LEFT JOIN transient_candidate_sources s ON s.candidate_id = c.candidate_id
+        AND s.evidence_id = replace(json_extract(c.candidate_json, '$.centerEvidenceId'), '-', '')
+), stamps AS (
+    SELECT *, json_extract(center_json, '$.observationStartedUtc') AS center_start,
+        json_extract(center_json, '$.observationEndedUtc') AS center_end FROM evidence
+)
+SELECT candidate_id, coalesce(CASE WHEN final_start GLOB '????-??-??[T ]??:??:??*'
+    AND substr(final_start, 1, 4) BETWEEN '0001' AND '9999'
+    AND date(substr(final_start, 1, 10), '+0 days') = substr(final_start, 1, 10)
+    AND substr(final_start, 12, 2) < '24'
+    AND (substr(final_start, 20, 1) IN ('', 'Z', '+', '-') OR
+        (substr(final_start, 20, 2) GLOB '.[0-9]' AND instr(substr(final_start, 21), '.') = 0)) THEN
+    (SELECT (whole_second + 62135596800) * 10000000
+        + CASE WHEN substr(final_start, 20, 1) = '.' THEN CAST(round(CAST(substr(final_start, 20) AS REAL) * 10000000) AS INTEGER) ELSE 0 END
+     FROM (SELECT unixepoch(substr(final_start, 1, 19) || ltrim(substr(final_start, 20), '.0123456789')) AS whole_second)
+     WHERE whole_second BETWEEN -62135596800 AND 253402300799)
+END, source_start, CASE WHEN center_start GLOB '????-??-??[T ]??:??:??*'
+    AND substr(center_start, 1, 4) BETWEEN '0001' AND '9999'
+    AND date(substr(center_start, 1, 10), '+0 days') = substr(center_start, 1, 10)
+    AND substr(center_start, 12, 2) < '24'
+    AND (substr(center_start, 20, 1) IN ('', 'Z', '+', '-') OR
+        (substr(center_start, 20, 2) GLOB '.[0-9]' AND instr(substr(center_start, 21), '.') = 0)) THEN
+    (SELECT (whole_second + 62135596800) * 10000000
+        + CASE WHEN substr(center_start, 20, 1) = '.' THEN CAST(round(CAST(substr(center_start, 20) AS REAL) * 10000000) AS INTEGER) ELSE 0 END
+     FROM (SELECT unixepoch(substr(center_start, 1, 19) || ltrim(substr(center_start, 20), '.0123456789')) AS whole_second)
+     WHERE whole_second BETWEEN -62135596800 AND 253402300799)
+END) AS first_tick,
+    coalesce(CASE WHEN final_end GLOB '????-??-??[T ]??:??:??*'
+    AND substr(final_end, 1, 4) BETWEEN '0001' AND '9999'
+    AND date(substr(final_end, 1, 10), '+0 days') = substr(final_end, 1, 10)
+    AND substr(final_end, 12, 2) < '24'
+    AND (substr(final_end, 20, 1) IN ('', 'Z', '+', '-') OR
+        (substr(final_end, 20, 2) GLOB '.[0-9]' AND instr(substr(final_end, 21), '.') = 0)) THEN
+    (SELECT (whole_second + 62135596800) * 10000000
+        + CASE WHEN substr(final_end, 20, 1) = '.' THEN CAST(round(CAST(substr(final_end, 20) AS REAL) * 10000000) AS INTEGER) ELSE 0 END
+     FROM (SELECT unixepoch(substr(final_end, 1, 19) || ltrim(substr(final_end, 20), '.0123456789')) AS whole_second)
+     WHERE whole_second BETWEEN -62135596800 AND 253402300799)
+END, source_end, CASE WHEN center_end GLOB '????-??-??[T ]??:??:??*'
+    AND substr(center_end, 1, 4) BETWEEN '0001' AND '9999'
+    AND date(substr(center_end, 1, 10), '+0 days') = substr(center_end, 1, 10)
+    AND substr(center_end, 12, 2) < '24'
+    AND (substr(center_end, 20, 1) IN ('', 'Z', '+', '-') OR
+        (substr(center_end, 20, 2) GLOB '.[0-9]' AND instr(substr(center_end, 21), '.') = 0)) THEN
+    (SELECT (whole_second + 62135596800) * 10000000
+        + CASE WHEN substr(center_end, 20, 1) = '.' THEN CAST(round(CAST(substr(center_end, 20) AS REAL) * 10000000) AS INTEGER) ELSE 0 END
+     FROM (SELECT unixepoch(substr(center_end, 1, 19) || ltrim(substr(center_end, 20), '.0123456789')) AS whole_second)
+     WHERE whole_second BETWEEN -62135596800 AND 253402300799)
+END) AS last_tick FROM stamps;
+
+CREATE TRIGGER tr_observation_candidate_insert AFTER INSERT ON transient_candidates
+WHEN NEW.candidate_payload IS NOT NULL OR NEW.finalization_payload IS NOT NULL BEGIN
+    UPDATE transient_candidates SET (first_observed_utc_ticks, last_observed_utc_ticks) =
+    (SELECT first_tick, last_tick FROM transient_observation_bounds b WHERE b.candidate_id = transient_candidates.candidate_id)
+WHERE candidate_id IN (NEW.candidate_id);
+END;
+CREATE TRIGGER tr_observation_candidate_update AFTER UPDATE OF candidate_payload, finalization_payload ON transient_candidates BEGIN
+    UPDATE transient_candidates SET (first_observed_utc_ticks, last_observed_utc_ticks) =
+    (SELECT first_tick, last_tick FROM transient_observation_bounds b WHERE b.candidate_id = transient_candidates.candidate_id)
+WHERE candidate_id IN (NEW.candidate_id);
+END;
+CREATE TRIGGER tr_observation_source_insert AFTER INSERT ON transient_candidate_sources BEGIN
+    UPDATE transient_candidates SET (first_observed_utc_ticks, last_observed_utc_ticks) =
+    (SELECT first_tick, last_tick FROM transient_observation_bounds b WHERE b.candidate_id = transient_candidates.candidate_id)
+WHERE candidate_id IN (NEW.candidate_id) AND candidate_payload IS NOT NULL;
+END;
+CREATE TRIGGER tr_observation_source_delete AFTER DELETE ON transient_candidate_sources BEGIN
+    UPDATE transient_candidates SET (first_observed_utc_ticks, last_observed_utc_ticks) =
+    (SELECT first_tick, last_tick FROM transient_observation_bounds b WHERE b.candidate_id = transient_candidates.candidate_id)
+WHERE candidate_id IN (OLD.candidate_id) AND candidate_payload IS NOT NULL;
+END;
+CREATE TRIGGER tr_observation_source_update AFTER UPDATE OF candidate_id, evidence_id, observation_started_utc_ticks, observation_ended_utc_ticks
+ON transient_candidate_sources BEGIN
+    UPDATE transient_candidates SET (first_observed_utc_ticks, last_observed_utc_ticks) =
+    (SELECT first_tick, last_tick FROM transient_observation_bounds b WHERE b.candidate_id = transient_candidates.candidate_id)
+WHERE candidate_id IN (OLD.candidate_id, NEW.candidate_id) AND candidate_payload IS NOT NULL;
+END;
+CREATE INDEX ix_transient_observation_position ON transient_candidates(coalesce(first_observed_utc_ticks, created_unix_ms * 10000 + 621355968000000000), candidate_id);
+CREATE INDEX ix_transient_observation_long_end ON transient_candidates(last_observed_utc_ticks, first_observed_utc_ticks)
+    WHERE last_observed_utc_ticks - first_observed_utc_ticks > 864000000000;
 
 CREATE TABLE IF NOT EXISTS transient_runtime_operations (
     operation_id INTEGER PRIMARY KEY,

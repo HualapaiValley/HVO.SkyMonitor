@@ -176,7 +176,8 @@ internal sealed record CameraAgentProcessingGraphRevisionDetail(
     ProcessingGraphRevisionState State,
     CapturePipelineConfig Pipeline,
     CaptureProcessingPlanPreview? Plan,
-    string? PlanFailure);
+    string? PlanFailure,
+    ProcessingGraphNodeVersions? NodeVersions = null);
 
 internal static class CameraAgentProcessingExecutionProjection
 {
@@ -342,15 +343,13 @@ internal sealed class CameraAgentProcessingGraphUiService(
         CancellationToken cancellationToken)
         => ReadAsync(async token =>
         {
-            var registry = await operations.GetRegistryAsync(token).ConfigureAwait(false);
-            var state = registry.Revisions.FirstOrDefault(revision => string.Equals(revision.RevisionId, revisionId, StringComparison.Ordinal));
-            var pipeline = state is null ? null : await operations.ReadRevisionPipelineAsync(revisionId, token).ConfigureAwait(false);
-            if (state is null || pipeline is null)
+            var source = await operations.ReadRevisionSourceAsync(revisionId, token).ConfigureAwait(false);
+            if (source is null)
             {
                 return null;
             }
-            var (plan, failure) = await CompileAsync(pipeline, authoredDraft: false, sourceRevisionId: revisionId, token).ConfigureAwait(false);
-            return new CameraAgentProcessingGraphRevisionDetail(state, pipeline, plan, failure);
+            var (plan, failure) = await CompileAsync(source.Pipeline, null, token, inspecting: source).ConfigureAwait(false);
+            return new CameraAgentProcessingGraphRevisionDetail(source.State, source.Pipeline, plan, failure, source.NodeVersions);
         }, "The graph revision could not be read.", cancellationToken, "The graph revision was not found.");
 
     public ValueTask<OperatorUiResult<CaptureProcessingPlanPreview>> PreviewAsync(
@@ -368,7 +367,7 @@ internal sealed class CameraAgentProcessingGraphUiService(
         {
             return Denied<CaptureProcessingPlanPreview>();
         }
-        var (plan, failure) = await CompileAsync(pipeline, authoredDraft: true, sourceRevisionId, cancellationToken).ConfigureAwait(false);
+        var (plan, failure) = await CompileAsync(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false);
         return plan is null
             ? OperatorUiResult<CaptureProcessingPlanPreview>.Failure(OperatorUiResultKind.Invalid, failure ?? "The graph definition is invalid.")
             : OperatorUiResult<CaptureProcessingPlanPreview>.Success(plan);
@@ -380,23 +379,28 @@ internal sealed class CameraAgentProcessingGraphUiService(
         Justification = "Compilation failures are mapped to a sanitized message for the operator.")]
     private async ValueTask<(CaptureProcessingPlanPreview? Plan, string? Failure)> CompileAsync(
         CapturePipelineConfig pipeline,
-        bool authoredDraft,
         string? sourceRevisionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProcessingGraphRevisionSource? inspecting = null)
     {
         try
         {
             // Inspect the raw options so duplicate members retain their exact spelling and path.
-            if (await ValidateOptionsAsync(pipeline, authoredDraft ? sourceRevisionId : null, treatAllAsRetained: !authoredDraft, cancellationToken)
-                .ConfigureAwait(false) is { } optionsFailure)
+            var source = inspecting ?? await ReadSourceAsync(sourceRevisionId, cancellationToken).ConfigureAwait(false);
+            if (ValidateOptions(pipeline, source, inspecting is not null) is { } optionsFailure)
             {
                 return (null, optionsFailure);
             }
             var configuration = await ReadConfigurationAsync(cancellationToken).ConfigureAwait(false);
             var candidate = configuration with { Pipeline = pipeline };
-            if (authoredDraft) candidate = IProcessingGraphOperations.PrepareAuthoredDraft(candidate);
+            if (inspecting is null) candidate = IProcessingGraphOperations.PrepareAuthoredDraft(candidate);
             CaptureStoragePolicy.EnsureMatchesProfile(candidate.Pipeline, configuration.Pipeline);
-            return (authoredDraft ? pipelineFactory.PreviewPlan(candidate) : pipelineFactory.PreviewRetainedPlan(candidate), null);
+            if (inspecting is not null)
+                return (pipelineFactory.PreviewRetainedPlan(candidate), null);
+            var plan = pipelineFactory.PreviewPlan(candidate);
+            source?.NodeVersions.EnsureRetainedProducers(plan.NodeVersions
+                ?? throw new InvalidOperationException("Source-based drafts require a versioned graph."));
+            return (plan, null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -434,41 +438,26 @@ internal sealed class CameraAgentProcessingGraphUiService(
     public ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> CreateRevisionAsync(
         string name, string revision, CapturePipelineConfig pipeline, string idempotencyKey, string? reason,
         string? sourceRevisionId, CancellationToken cancellationToken)
-        => MutateAsync((actor, draft, token) => operations.CreateRevisionAsync(name, revision, draft!, idempotencyKey, actor, reason, token),
-            pipeline, sourceRevisionId, cancellationToken);
+        => RunMutationAsync<ProcessingGraphRevisionState>(async (actor, token) =>
+        {
+            var source = await ReadSourceAsync(sourceRevisionId, token).ConfigureAwait(false);
+            if (ValidateOptions(pipeline, source, inspecting: false) is { } failure)
+                return OperatorUiResult<ProcessingGraphRevisionState>.Failure(OperatorUiResultKind.Invalid, failure);
+            var configuration = await ReadConfigurationAsync(token).ConfigureAwait(false);
+            var draft = IProcessingGraphOperations.PrepareAuthoredDraft(configuration with { Pipeline = pipeline }).Pipeline;
+            var saved = source is null
+                ? await operations.CreateRevisionAsync(name, revision, draft, idempotencyKey, actor, reason, token).ConfigureAwait(false)
+                : await operations.CreateRevisionFromSourceAsync(name, revision, draft, source.NodeVersions, idempotencyKey, actor, reason, token).ConfigureAwait(false);
+            return OperatorUiResult<ProcessingGraphRevisionState>.Success(saved);
+        }, cancellationToken);
 
     private ValueTask<CameraModuleConfig> ReadConfigurationAsync(CancellationToken token)
         => scheduleRuntime?.Snapshot?.Configuration is { } configuration
             ? ValueTask.FromResult(configuration) : configurationAccessor.WaitForConfigurationAsync(token);
 
-    private async ValueTask<string?> ValidateOptionsAsync(
-        CapturePipelineConfig pipeline,
-        string? sourceRevisionId,
-        bool treatAllAsRetained,
-        CancellationToken cancellationToken)
-    {
-        var strictFailure = ValidateOptions(pipeline, allowRetainedStep: null, allowRetainedLegacyDeepSkyFont: false);
-        if (strictFailure is null)
-        {
-            return null;
-        }
-        if (treatAllAsRetained)
-        {
-            return ValidateOptions(pipeline, static _ => true, allowRetainedLegacyDeepSkyFont: true);
-        }
-        if (string.IsNullOrWhiteSpace(sourceRevisionId) ||
-            ValidateOptions(pipeline, static _ => true, allowRetainedLegacyDeepSkyFont: false) is not null)
-        {
-            return strictFailure;
-        }
-        var sourcePipeline = await operations.ReadRevisionPipelineAsync(sourceRevisionId, cancellationToken).ConfigureAwait(false);
-        if (sourcePipeline is null)
-        {
-            return strictFailure;
-        }
-        var retained = sourcePipeline.Steps.Select(RetainedStepSignature).ToHashSet();
-        return ValidateOptions(pipeline, step => retained.Contains(RetainedStepSignature(step)), allowRetainedLegacyDeepSkyFont: false);
-    }
+    private async ValueTask<ProcessingGraphRevisionSource?> ReadSourceAsync(string? sourceRevisionId, CancellationToken cancellationToken)
+        => sourceRevisionId is null ? null : await operations.ReadRevisionSourceAsync(sourceRevisionId, cancellationToken).ConfigureAwait(false)
+            ?? throw new KeyNotFoundException("The source graph revision was not found.");
 
     private static (string Type, string Id, string? RawOptions) RetainedStepSignature(CaptureProcessingStepConfig step)
         => (step.Type.Trim().ToUpperInvariant(),
@@ -477,17 +466,18 @@ internal sealed class CameraAgentProcessingGraphUiService(
 
     private static string? ValidateOptions(
         CapturePipelineConfig pipeline,
-        Func<CaptureProcessingStepConfig, bool>? allowRetainedStep,
-        bool allowRetainedLegacyDeepSkyFont)
+        ProcessingGraphRevisionSource? source,
+        bool inspecting)
     {
+        var retained = inspecting ? null : source?.Pipeline.Steps.Select(RetainedStepSignature).ToHashSet();
         var diagnostics = pipeline.Steps.SelectMany((step, index) =>
-            ProcessingNodeOptionsForm.DescriptorFor(step.Type, step.Options) is { } descriptor
+            ProcessingNodeOptionsForm.DescriptorFor(step.Type, step.Options, source?.NodeVersions.Find(step)) is { } descriptor
                 ? ProcessingNodeOptionsCodec.Decode(
                     descriptor,
                     step.Options ?? System.Text.Json.JsonSerializer.SerializeToElement(new { }),
                     $"steps[{index}].options",
-                    allowQuotedNumbers: allowRetainedStep?.Invoke(step) == true,
-                    allowRetainedLegacyDeepSkyFont: allowRetainedLegacyDeepSkyFont).Diagnostics
+                    allowQuotedNumbers: inspecting || retained?.Contains(RetainedStepSignature(step)) == true,
+                    allowRetainedLegacyDeepSkyFont: inspecting).Diagnostics
                 : System.Collections.Immutable.ImmutableArray<ProcessingGraphDiagnostic>.Empty).ToArray();
         return diagnostics.Length == 0 ? null : string.Join(' ', diagnostics.Select(static item => $"{item.Code} {item.Path}: {item.Message}"));
     }
@@ -498,8 +488,12 @@ internal sealed class CameraAgentProcessingGraphUiService(
             : null;
 
     private static string? LocalPolicyFailure(Exception exception)
-        => exception is ValidationException && exception.Message == CaptureStoragePolicy.RejectionMessage
-            ? CaptureStoragePolicy.DescribeMismatch((ValidationException)exception) : EnvironmentalPolicyFailure(exception);
+        => exception switch
+        {
+            ProcessingGraphProducerChangeException change => change.Message,
+            ValidationException { Message: CaptureStoragePolicy.RejectionMessage } mismatch => CaptureStoragePolicy.DescribeMismatch(mismatch),
+            _ => EnvironmentalPolicyFailure(exception)
+        };
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The operator service logs internal failures and returns fixed sanitized states.")]
@@ -535,14 +529,13 @@ internal sealed class CameraAgentProcessingGraphUiService(
     private ValueTask<OperatorUiResult<T>> MutateAsync<T>(
         Func<string, CancellationToken, ValueTask<T>> mutation, CancellationToken cancellationToken)
         where T : class
-        => MutateAsync((actor, _, token) => mutation(actor, token), null, null, cancellationToken);
+        => RunMutationAsync<T>(async (actor, token) =>
+            OperatorUiResult<T>.Success(await mutation(actor, token).ConfigureAwait(false)), cancellationToken);
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The operator service logs internal failures and returns fixed sanitized states.")]
-    private async ValueTask<OperatorUiResult<T>> MutateAsync<T>(
-        Func<string, CapturePipelineConfig?, CancellationToken, ValueTask<T>> mutation,
-        CapturePipelineConfig? draft,
-        string? sourceRevisionId,
+    private async ValueTask<OperatorUiResult<T>> RunMutationAsync<T>(
+        Func<string, CancellationToken, ValueTask<OperatorUiResult<T>>> mutation,
         CancellationToken cancellationToken)
         where T : class
     {
@@ -554,14 +547,7 @@ internal sealed class CameraAgentProcessingGraphUiService(
         }
         try
         {
-            if (draft is not null)
-            {
-                if (await ValidateOptionsAsync(draft, sourceRevisionId, treatAllAsRetained: false, cancellationToken).ConfigureAwait(false) is { } optionsFailure)
-                    return OperatorUiResult<T>.Failure(OperatorUiResultKind.Invalid, optionsFailure);
-                var configuration = await ReadConfigurationAsync(cancellationToken).ConfigureAwait(false);
-                draft = IProcessingGraphOperations.PrepareAuthoredDraft(configuration with { Pipeline = draft }).Pipeline;
-            }
-            return OperatorUiResult<T>.Success(await mutation(actor, draft, cancellationToken).ConfigureAwait(false));
+            return await mutation(actor, cancellationToken).ConfigureAwait(false);
         }
         catch (ProcessingGraphRevisionSupersededException)
         {

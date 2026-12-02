@@ -1,0 +1,1 @@
+- Current Sky shows the exposure, source freshness and configured geometry behind each retained satellite prediction, together with capture-time cloud assessment when available. (#1393)

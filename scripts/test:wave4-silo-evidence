@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+exec env -u PYTHONPATH python3 -P -B "$repo/tests/scripts/test_wave4_silo_evidence_verifier.py" "$@"

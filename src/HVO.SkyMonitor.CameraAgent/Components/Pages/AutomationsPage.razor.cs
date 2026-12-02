@@ -171,19 +171,25 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
 
     /// <summary>The first registered task that can actually be scheduled here.</summary>
     private LocalAutomationTaskDescriptor? AvailableTask => _automation?.Registry
-        .FirstOrDefault(static descriptor => descriptor.Available && descriptor.Targets.Count > 0);
+        .FirstOrDefault(static descriptor => descriptor.Available && descriptor.Targets.Count > 0 && IsEditorTask(descriptor));
 
     private IReadOnlyList<LocalAutomationTaskDescriptor> EditorTasks => _automation?.Registry
-        .Where(static descriptor => descriptor.TaskKind != LocalAutomationTaskKind.CustomScript ||
-            descriptor.Available && descriptor.Targets.Count > 0 && descriptor.ScriptInvocations.Count > 0)
+        .Where(IsEditorTask)
         .Where(static descriptor => descriptor.CompatibleTriggers.Any(static trigger =>
             trigger is LocalAutomationTriggerKind.Periodic or LocalAutomationTriggerKind.CaptureRelative or
                 LocalAutomationTriggerKind.SourceWindowClosed)).ToArray() ?? [];
 
+    private static bool IsEditorTask(LocalAutomationTaskDescriptor descriptor)
+        => descriptor.TaskKind != LocalAutomationTaskKind.CustomScript ||
+            descriptor is { Available: true, Targets.Count: > 0, ScriptInvocations.Count: > 0 };
+
     private bool WindowTask => _triggerKindInput == LocalAutomationTriggerKind.SourceWindowClosed;
     private bool ScriptTask => _taskKindInput == LocalAutomationTaskKind.CustomScript;
-    private LocalAutomationScriptInvocation? SelectedScript => Descriptor(LocalAutomationTaskKind.CustomScript)?
-        .ScriptInvocations.FirstOrDefault(item => item.Target == _targetInput);
+    private LocalAutomationTaskDescriptor? ScriptDescriptor => Descriptor(LocalAutomationTaskKind.CustomScript);
+    private IReadOnlyList<LocalAutomationScriptInvocation> ScriptInvocations => ScriptDescriptor is { } descriptor && IsEditorTask(descriptor)
+        ? descriptor.ScriptInvocations : [];
+    private LocalAutomationScriptInvocation? SelectedScript => ScriptInvocations.FirstOrDefault(item => item.Target == _targetInput);
+    private string ScriptUnavailableReason => CameraAgentAutomationUiService.DescribeScriptUnavailable(ScriptDescriptor?.UnavailableReason);
     private IReadOnlyList<LocalAutomationRun> DisplayRuns => _automation is null ? [] : _automation.Runs
         .Concat(_automation.ActiveRuns).DistinctBy(static run => run.RunKey).OrderByDescending(static run => run.Sequence).ToArray();
 
@@ -318,6 +324,10 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             {
                 _automation = state;
                 _error = null;
+                if (_scriptStep && ScriptInvocations.Count == 0)
+                {
+                    _scriptStep = false;
+                }
                 // A conflict re-read is only useful if the next attempt carries the version it just read.
                 // A failed read tells us nothing about the version, so it leaves the edit alone rather than
                 // silently demoting it to a create that can never succeed. A definition that is no longer
@@ -586,46 +596,50 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             SetCommandMessage(RemovedEditMessage, error: true);
             return;
         }
-        if (ScriptTask && !_scriptStep)
+        if (ScriptTask)
         {
-            if (Descriptor(LocalAutomationTaskKind.CustomScript) is not { Available: true, ScriptInvocations.Count: > 0 })
+            if (ScriptInvocations.Count == 0)
             {
-                SetCommandMessage("This script registration is unavailable. Refresh and select an owner-registered invocation.", error: true);
+                SetCommandMessage(ScriptUnavailableReason, error: true);
                 return;
             }
-            // A retired digest can be repaired only in the registration step. Never silently
-            // replace it, and validate the explicit selection before review or durable save.
+            if (!_scriptStep)
+            {
+                // Repair requires an explicit replacement for a retired digest.
+                if (SelectedScript is null)
+                {
+                    _targetInput = string.Empty;
+                    SetCommandMessage("The recorded invocation is no longer registered. Select its approved replacement before review.", error: true);
+                }
+                _scriptStep = true;
+                _focusTargetId = "automation-script-target";
+                return;
+            }
             if (SelectedScript is null)
             {
-                _targetInput = string.Empty;
-                SetCommandMessage("The recorded invocation is no longer registered. Select its approved replacement before review.", error: true);
+                SetCommandMessage("Select an owner-registered script invocation.", error: true);
+                return;
             }
-            _scriptStep = true;
-            _focusTargetId = "automation-script-target";
-            return;
         }
         if (!TryValidateForm() || !TryParseInterval(out var interval))
         {
             return;
         }
-        if (!ScriptTask)
+        _busy = true;
+        try
         {
-            _busy = true;
-            try
-            {
-                if (!await PrepareDefinitionPreviewAsync(interval))
-                {
-                    return;
-                }
-            }
-            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+            if (!await PrepareDefinitionPreviewAsync(interval))
             {
                 return;
             }
-            finally
-            {
-                _busy = false;
-            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+            return;
+        }
+        finally
+        {
+            _busy = false;
         }
         _pendingKind = PendingCommandKind.Save;
         _pendingDefinition = null;
@@ -1137,20 +1151,9 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         => _automation?.Registry.FirstOrDefault(descriptor => descriptor.TaskKind == kind);
 
     private static string? OperatorUnavailableReason(LocalAutomationTaskDescriptor? descriptor)
-        => descriptor is { TaskKind: LocalAutomationTaskKind.CustomScript, Available: false }
-            ? ScriptUnavailableSentence(descriptor.UnavailableReason)
+        => descriptor is { TaskKind: LocalAutomationTaskKind.CustomScript } script && !IsEditorTask(script)
+            ? CameraAgentAutomationUiService.DescribeScriptUnavailable(script.UnavailableReason)
             : descriptor?.UnavailableReason;
-
-    private static string ScriptUnavailableSentence(string? reason) => reason switch
-    {
-        "script.disabled" => "Custom scripts are disabled in this CameraAgent's startup configuration.",
-        "script.owner-authorization-required" => "The host owner must authorize custom scripts in startup configuration.",
-        "script.binding-invalid" or "script.registration-invalid" or "script.registration-duplicate" =>
-            "The custom script registrations are invalid. Ask the host owner to review startup configuration.",
-        "script.sandbox-tools-required" => "Custom scripts require sandbox tools that are not installed on this host.",
-        "script.sandbox-architecture-unqualified" => "Custom scripts are unavailable on this host architecture.",
-        _ => "The custom script sandbox is unavailable. Ask the host owner to check its prerequisites and availability diagnostics."
-    };
 
     private string? DefinitionUnavailableReason(LocalAutomationDefinitionState state)
     {

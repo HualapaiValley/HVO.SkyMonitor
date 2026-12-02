@@ -43,8 +43,9 @@ internal sealed class SiloRestoreCache(PhysicalRoot root, long maximumBytes, Tim
             {
                 return await FetchLockedAsync(store, locator, length, sha, remainsEligible, deadline.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 return new(SiloDisposition.TemporarilyUnavailable);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

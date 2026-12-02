@@ -10,6 +10,11 @@
 @rendermode InteractiveServer
 
 <PageTitle>@(IsRetainedView ? "Retained outputs" : "Generated products")</PageTitle>
+@if (ArchiveCalendarPage.SelectedDayReturn(DayReturn) is { } selectedDay)
+{
+    <a class="btn btn-outline-light" href="@selectedDay">Back to observing day</a>
+}
+
 
 <div class="products-page">
     <nav class="product-views" aria-label="Product views">

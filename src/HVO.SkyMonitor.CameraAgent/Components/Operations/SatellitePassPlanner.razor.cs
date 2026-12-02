@@ -32,6 +32,7 @@ public sealed partial class SatellitePassPlanner : ComponentBase, IAsyncDisposab
     private string? _message;
     private string? _arcMessage;
     private CameraAgentSatellitePassSearchView? _search;
+    private readonly Dictionary<(ObserverLocation Observer, DateTimeOffset Utc), SolarAltitudeClassification?> _anchorSolar = [];
     private CameraAgentSatellitePassRow? _selected;
     private CameraAgentSatellitePassArcView? _arc;
     private int _page;
@@ -78,6 +79,7 @@ public sealed partial class SatellitePassPlanner : ComponentBase, IAsyncDisposab
         _searching = false;
         _loadingArc = false;
         _search = null;
+        _anchorSolar.Clear();
         _selected = null;
         _arc = null;
         _page = 0;
@@ -220,6 +222,22 @@ public sealed partial class SatellitePassPlanner : ComponentBase, IAsyncDisposab
 
     private void PreviousPage() => _page = Math.Max(0, _page - 1);
     private void NextPage() => _page = Math.Min(Pages - 1, _page + 1);
+
+    private string AnchorSolar(ObserverLocation observer, DateTimeOffset utc, AltAzPoint? direction)
+    {
+        if (direction is null) return SatellitePassSolarContext.Format(null);
+        var key = (observer, utc);
+        if (!_anchorSolar.TryGetValue(key, out var solar))
+        {
+            solar = SatellitePassSolarContext.At(Services.GetService<IPlanetEphemeris>(), observer, utc);
+            _anchorSolar.Add(key, solar);
+        }
+        return SatellitePassSolarContext.Format(solar);
+    }
+
+    private static string AnchorDirection(AltAzPoint? direction) => direction is { } point
+        ? FormattableString.Invariant($"Azimuth {point.AzimuthDegrees:0.###}° · Altitude {point.AltitudeDegrees:0.###}°")
+        : "Azimuth Unknown · Altitude Unknown";
 
     private string Timestamp(DateTimeOffset value) => $"{Clock.Format(value)} · {value.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture)}";
     private static string Number(double value) => value.ToString("0.##", CultureInfo.InvariantCulture);

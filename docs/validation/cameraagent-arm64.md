@@ -222,9 +222,8 @@ capacity 932 GB, 18 GB used, 914 GB available
 No image, container, or volume was created. Native fio 3.39 wrote only to a
 run-specific directory beneath `/var/lib/docker`, unlinked every generated
 file, and removed the empty directory afterward. The local Docker context
-remained `default`. Normalized environment, executable workload, latency, and
-cleanup evidence is retained in
-[`allsky01-nvme-preflight-20260721.json`](allsky01-nvme-preflight-20260721.json).
+remained `default`. The [retained NVMe preflight evidence](allsky01-nvme-preflight-20260721.json)
+records the normalized environment, executable workload, latency, and cleanup.
 
 Every storage-only workload used one process and one open file at a time. The
 first 64 KiB media control used direct I/O (`O_DIRECT`); the conservative and
@@ -283,3 +282,46 @@ so the Pi result can be compared directly with the development-host evidence.
 Do not treat a cadence-limited elapsed time as pipeline throughput, and do not
 accept the hardware baseline after a reboot unless `get_throttled=0x0` remains
 clean throughout the measured window.
+
+## 2026-11 ARM64 Advisory Campaign Status
+
+[Issue #381](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/381) remains
+open as of 2026-11-29. The table covers the latest scheduled
+`CameraAgent ARM64 Advisory` runs on `development/v1` from November 22 through 29
+(UTC).
+
+| Date | Run | Result |
+| --- | --- | --- |
+| 2026-11-22 | [45034649269](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/45034649269) | Passed |
+| 2026-11-23 | [45239948905](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/45239948905) | Passed |
+| 2026-11-24 | [45455578000](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/45455578000) | Failed |
+| 2026-11-25 | [45665248449](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/45665248449) | Failed |
+| 2026-11-26 | [45865529201](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/45865529201) | Failed |
+| 2026-11-27 | [46037378939](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/46037378939) | Failed |
+| 2026-11-28 | [46161434494](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/46161434494) | Failed |
+| 2026-11-29 | [46280237420](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/46280237420) | Failed |
+
+The November 24–27 runs hit Deployment CLI Silo fixture failures, including
+retained-manifest validation in first-resume tests. The November 28 run recorded
+644 host-disk headroom-related failures across 13 test classes, including 12 in
+`SiloRawEvidenceRecoveryTests`. On November 29, the failures narrowed to the 12
+`SiloRawEvidenceRecoveryTests` cases that hit the capture-admission headroom check.
+[PR #2216](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2216) merged as
+`af91f571` on November 29, giving the affected in-memory Silo unit-test fixtures
+a fixed capacity by default. [PR #2217](https://github.com/HualapaiValley/HVO.SkyMonitor/pull/2217)
+corrected the deployment fixtures' architecture and temporary-filesystem
+assumptions the same day. The next scheduled run containing both merges will
+test those changes on native Linux ARM64.
+
+The [remaining qualification scope](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/381#issuecomment-6298540326)
+requires a cohort of **20 successful scheduled runs spanning at least 14 days**
+with retained native build, test, publish, container, catalog, and VirtualSky
+smoke evidence tied to each run and commit. The
+[ARM64 CI promotion criteria](../runbooks/cameraagent-arm64-ci.md#promotion-decision)
+also require stable queue and execution times, documented memory, storage and
+thermal headroom, and demonstrated update and reboot recovery.
+The cohort must be free of test or smoke flakes, throttle or power flags,
+SQLite integrity failures, leaked resources, runner disconnects, and
+unexplained reboots. The owner then records an explicit decision to keep the
+workflow advisory or promote a bounded subset. The intended-host preflight
+criteria above govern physical-camera qualification.
