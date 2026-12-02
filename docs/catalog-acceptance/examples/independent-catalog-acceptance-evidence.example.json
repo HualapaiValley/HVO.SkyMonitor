@@ -46,7 +46,7 @@
     {
       "role": "schema-fixture",
       "path": "independent-catalog-acceptance-evidence.schema.json",
-      "sha256": "d2eea49d9cea9f9890655de3c8bcad2490df244a49c8914da3ebca9c95946a69"
+      "sha256": "33d9700e8623217bec5e520f1bbfc530bd9808c59a98bdc0880a7fd7609cd924"
     }
   ]
 }

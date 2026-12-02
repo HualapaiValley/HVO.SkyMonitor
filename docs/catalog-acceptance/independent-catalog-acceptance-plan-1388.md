@@ -42,11 +42,14 @@ component versions on that release before changing state.
    [Fresh Silo installation](../runbooks/cameraagent-silo-runtime.md#install)
 2. Obtain the approved release assets and their provenance before extraction. Provision a second
    approved same-lineage HYG revision for a real star rollback and a never-selected collectible revision
-   for each family. The shipped `r1` revisions alone cannot exercise those cases. Use authentic verified
-   bundles accepted by the running image. Missing revisions, unavailable hardware, absent qualifying sky
-   targets, or unavailable evidence make the affected checks `blocked`. A refusal on a first-install
-   rollback still earns its own observation.
-   [Catalog lifecycle contract](../runbooks/deployment-installer.md#catalog-lifecycle)
+   for each family. Use authentic verified bundles accepted by the running image. The current HYG and
+   OpenNGC build scripts hardcode `r1`. Record `star-transition` and `protected-and-unreferenced-gc` as
+   `blocked` in the Phase 1 notes until the required approved revisions are available or the owner records
+   a scope decision. Unavailable hardware, absent qualifying sky targets, or unavailable evidence also
+   block the affected checks. A refusal on a first-install rollback still earns its own observation.
+   [Catalog lifecycle contract](../runbooks/deployment-installer.md#catalog-lifecycle) ·
+   [HYG version pin](../../scripts/catalog/hyg-v44-common.sh) ·
+   [OpenNGC build](../../scripts/catalog/build-openngc.sh)
 3. Before `startedAt`, record the performance workload and per-stage limits described in Phase 4.
    Reserve retention for a committed capture, its raw input, projected scene, presentation, and replay
    plan for the entire run. Use the ordinary archive/retention controls on the canary and keep the
@@ -76,16 +79,17 @@ this same release before using them.
 [Integration prerelease workflow](../../.github/workflows/prerelease.yml) ·
 [Release asset builder](../../scripts/release:assets)
 
-Run in Bash with `tag`, `commit`, `workflow`, and `release_dir` set to those verified inputs. Use a
-private new release directory containing the downloaded files only. Save the output and exit status
-outside that directory.
+Run in Bash with `tag`, `commit`, `workflow`, and `release_dir` set to those verified inputs. Download
+the full release file set to a new private directory, including `SHA256SUMS` and every file it lists.
+The strict checksum check expects all listed assets. `--ignore-missing` would skip absent entries.
+Save the output and exit status outside that directory.
 
 ```bash
-set -euo pipefail
-repo=HualapaiValley/HVO.SkyMonitor
-ref="refs/tags/$tag"
-signer="https://github.com/$repo/.github/workflows/$workflow@$ref"
 (
+  set -euo pipefail
+  repo=HualapaiValley/HVO.SkyMonitor
+  ref="refs/tags/$tag"
+  signer="https://github.com/$repo/.github/workflows/$workflow@$ref"
   cd "$release_dir"
   sha256sum --check --strict SHA256SUMS
   jq -e --arg tag "$tag" --arg commit "$commit" \
@@ -187,18 +191,21 @@ installer's record. [Install and activate](../catalog/production-install.md#inst
    an interrupted operation, follow the journal and same-request `--resume` contract before further
    mutation. Mark `refusal-and-recovery` when refusal and recovery are demonstrated.
    [Installer lifecycle and replay boundary](../runbooks/deployment-installer.md#archived-replay-across-a-lifecycle-transition)
-4. Exercise collection with one verified never-selected revision from each family. Enter the known
-   eligible package versions as `star_gc_version` and `deep_gc_version`. Compare the global plan to
-   per-version plans for the selected, previous, and historical revisions. Verify the protected
-   revisions are absent from candidates and survive. Verify any actual retained backup or
-   interrupted-operation references on the canary the same way. Run mutation for the two eligible
-   explicit versions only. Check the candidate is listed in each completed result, its version directory
+4. Exercise collection with one verified never-selected revision from each family. Set `star_gc_bundle`
+   and `deep_gc_bundle` to the absolute paths of these `.bundle` directories and `star_gc_version` and
+   `deep_gc_version` to their verified package versions. Install both without selecting them before
+   planning collection. Compare the global plan to per-version plans for the selected, previous, and
+   historical revisions. Verify the protected revisions are absent from candidates and survive. Check
+   any retained backup or interrupted-operation references the same way. Collect only the two eligible
+   explicit versions. Check the candidate is listed in each completed result, its version directory
    has disappeared, and the other slot and all referenced inputs still resolve. Mark
    `protected-and-unreferenced-gc` only after both actual collections. An exit of zero with an empty
    removal list does not prove collection.
    [Catalog GC and recovery](../runbooks/deployment-installer.md#catalog-lifecycle)
 
    ```bash
+   hvo-sky-install catalog install --catalog-bundle "$star_gc_bundle" --product-root "$product_root" --json
+   hvo-sky-install catalog install --catalog-bundle "$deep_gc_bundle" --product-root "$product_root" --json
    hvo-sky-install catalog gc --plan --product-root "$product_root" --json
    for version in "$star_gc_version" "$deep_gc_version"; do
      hvo-sky-install catalog gc --plan --catalog-version "$version" --product-root "$product_root" --json
@@ -229,13 +236,20 @@ installer's record. [Install and activate](../catalog/production-install.md#inst
 
 Keep the release files and attestation transcript as `release-manifest`, `release-checksums`,
 `release-attestations`, `star-bundle`, and `deep-sky-bundle`. Use the `lifecycle` artifact for the
-before/after matrix, refusal and drain evidence, and GC plan and completion results. Strip local paths
-and other private details from exported CLI and browser evidence.
+before/after matrix, refusal and drain evidence, and GC plan and completion results. Record the
+provenance of the alternate HYG rollback input and each never-selected GC input in that artifact.
+For each revision include the family, catalog ID, lineage, package version, full source commit, release
+tag or approved build record, and archive, manifest, and SQLite SHA-256. Retain evidence of bundle
+approval, payload verification, and installer admission. Identify the two installed but never-selected
+inputs in the GC results by their exact package versions. Strip local paths and other private details
+from exported CLI and browser evidence.
 
 ## Phase 2 — OpenNGC query and filtering
 
-Use the **Projected scene query** panel of a supported named graph. From Current Sky (`/`), **Edit
-deep-sky catalog query** opens `/operations/pipeline/graphs/new?section=projected-scene#projected-scene`.
+Use the **Projected scene query** panel of a supported named graph. In non-centered mode, Current Sky
+(`/`) shows **Edit deep-sky catalog query**, which opens
+`/operations/pipeline/graphs/new?section=projected-scene#projected-scene`. On a centered-profile Silo
+canary, open **Operations → Pipeline → Named graphs** (`/operations/pipeline/graphs`).
 Use the draft and activation sequence in Phase 3 for every query variation. Leave the star settings
 fixed and set **Maximum OpenNGC contours** (`deepSkyMaximumOutlines`) to `0`. Use the actual time,
 calibrated field and horizon to choose visible cases. Schedule additional capture windows if the target
@@ -289,8 +303,9 @@ and record why each compared witness stayed in view.
 
 1. In **Operations → Pipeline → Named graphs** (`/operations/pipeline/graphs`), open the canary revision
    and choose **Draft a new revision from this one**. Use a named graph with a supported editable
-   **Projected scene query**, **Scene overlay**, and **Overlay manifest** chain. The Current Sky **Edit
-   deep-sky overlay style and labels** link opens
+   **Projected scene query**, **Scene overlay**, and **Overlay manifest** chain. On a centered-profile
+   Silo canary, use this Named graphs route. In non-centered mode, Current Sky also shows **Edit
+   deep-sky overlay style and labels**, which opens
    `/operations/pipeline/graphs/new?section=deep-sky#deep-sky`. Keep the saved `CuratedAnnotations`
    value disabled or absent. Leave **Assess measured deep sky on centered stacks** unchanged.
    [Graph editor](../../src/HVO.SkyMonitor.CameraAgent/Components/Pages/ProcessingGraphEditorPage.razor)
@@ -365,7 +380,8 @@ and record why each compared witness stayed in view.
    independent deep-sky ID, package version, and digest from `deepSky.catalogIdentity`. The software
    selection and retained frame `SceneProvenance`, where emitted, also record the exact star package
    version. `projected-scene-v1` can be the node's output variant even when the retained document has
-   the v3 schema.
+   the v3 schema. Verify the physical scene is `Predicted` or `ImageRegistered` and records the enabled
+   OpenNGC designation query with a zero contour limit and an empty outline list.
    [Scene and catalog identity contract](../../src/HVO.SkyMonitor.Astronomy/ProjectedSceneContracts.cs)
    · [Frame scene provenance](../../src/HVO.SkyMonitor.AgentCore/FrameMetadata.cs)
 4. Activate the star-only graph and disable the OpenNGC slot as in Phase 1. Reopen the old capture from
@@ -392,23 +408,35 @@ and record why each compared witness stayed in view.
 
 ## Package and validate the evidence
 
-Write the manifest alongside an owner-controlled, quiescent bundle of regular files. Use bundle-relative
-paths and lowercase hex digests without the `sha256:` prefix. List every retained evidence file except
-the manifest itself, including supporting files under the `evidence` role. The release, phase, and
-capture artifacts named above have one entry per role on a pass. Use machine receipts where available
-and capture the before/after IDs, command outcomes, and reviewable observations behind each named check.
-For each phase use `checks` for successfully observed IDs only and `notes` to identify missing or failed
-cases. Select `fail` for a behavioral failure or exceeded budget, `blocked` when a prerequisite or
-required observation is unavailable, and `not-run` for an unattempted phase. Use `null` for an
-unavailable catalog slot, release ID, timing series object, or replay summary as permitted by the
-schema.
+Write the manifest inside or alongside an owner-controlled, quiescent bundle of regular files. Use
+bundle-relative paths and lowercase hex digests without the `sha256:` prefix. List every retained
+evidence file except the manifest itself, including supporting files under the `evidence` role. Live
+validation compares that list against the full bundle and rejects symlinks and special files. The
+release, phase, and capture artifacts named above have one entry per role on a run pass. Use machine
+receipts where available and capture the before/after IDs, command outcomes, and reviewable observations
+behind each named check.
 
-Only a native physical run with every phase passing can claim `pass`. The schema pins distinct family
-identities and SQLite digests to the approved registry above. The validator also checks the file hashes,
-distinct release archive and catalog manifest digests, retained scene lineage, raw identity, SVG parity,
-and declared timing limits. Attestation verification and the operator's review of each observed check
-remain required. The [synthetic example](examples/independent-catalog-acceptance-evidence.example.json)
-exercises the schema and file hashing using the schema file itself. It reports `not-run`.
+For each phase use `checks` for successfully observed IDs and `notes` for missing or failed cases.
+A phase marked `pass` lists all of its check IDs. Use `fail` for a behavioral failure or exceeded
+budget, `blocked` when a prerequisite or required observation is unavailable, and `not-run` with an empty
+`checks` array for an unattempted phase. At run level, any failed phase requires `fail` and `not-run`
+requires all phases to be unattempted. Use `null` for unavailable catalog, release, timing, or replay
+information as permitted by the schema.
+
+Set `hyg42Required` to `false` for the independent HYG 4.4 baseline and `true` if the run depends on
+HYG 4.2. Record `captureSource` as `physical` for a hardware camera, `virtual` for a virtual camera,
+or `unknown` when no source was observed. Copy `replay.graphRevisionId` as displayed in the UI,
+preserving its hex case.
+
+A run pass requires native hardware, physical capture, and every phase passing. The schema pins the
+passing run's family identities and SQLite digests to the approved registry above. Whenever Phase 4
+passes, include both catalog identities, the timing and replay summaries, and one artifact each for the
+captured and replayed scenes and the captured and reopened SVGs. The validator checks retained scene
+scope and lineage, raw identity, exact replay and SVG parity, and timing limits for that phase. Any
+recorded timing budget must predate or coincide with the run start. Attestation verification and the
+operator's review of each observed check remain required. The synthetic example reports `not-run` and
+exercises schema validation and file hashing using the schema file itself.
+[Synthetic example](examples/independent-catalog-acceptance-evidence.example.json)
 
 Use a trusted Python environment with Python 3.11 or later (for `-P`) and the `jsonschema` package with
 Draft 2020-12 support. Clear `PYTHONPATH` and use the trusted checkout's schema, even when running the
@@ -510,27 +538,64 @@ def p95(samples):
     return sorted(samples)[(95 * len(samples) + 99) // 100 - 1]
 
 
+def bundle_files(directory_fd, manifest_relative, manifest_identity, prefix=""):
+    with os.scandir(directory_fd) as entries:
+        for entry in entries:
+            path = prefix + entry.name
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child_fd = os.open(entry.name, dir_flags, dir_fd=directory_fd)
+                try:
+                    yield from bundle_files(child_fd, manifest_relative, manifest_identity, path + "/")
+                finally:
+                    os.close(child_fd)
+                continue
+            require(stat.S_ISREG(info.st_mode), f"Not a regular file or directory: {path}")
+            if path == manifest_relative and (info.st_dev, info.st_ino) == manifest_identity:
+                continue
+            yield path
+
+
 schema_path, manifest_path, root = map(Path, sys.argv[1:])
 schema = strict_json(schema_path.read_bytes())
-manifest = strict_json(manifest_path.read_bytes())
 Draft202012Validator.check_schema(schema)
-Draft202012Validator(schema, format_checker=formats).validate(manifest)
-require(instant(manifest["startedAt"]) <= instant(manifest["finishedAt"]),
-        "finishedAt precedes startedAt")
 
-passing = manifest["verdict"] == "pass"
 by_role = {}
 documents = {}
 seen_paths = set()
+folded_paths = set()
 dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 with ExitStack() as bundle:
+    manifest_stream = bundle.enter_context(os.fdopen(os.open(manifest_path, file_flags), "rb"))
+    info = os.fstat(manifest_stream.fileno())
+    require(stat.S_ISREG(info.st_mode), "Manifest is not a regular file")
+    manifest_identity = (info.st_dev, info.st_ino)
+    manifest = strict_json(manifest_stream.read())
+    Draft202012Validator(schema, format_checker=formats).validate(manifest)
+    require(instant(manifest["startedAt"]) <= instant(manifest["finishedAt"]),
+            "finishedAt precedes startedAt")
+    performance = manifest["performance"]
+    if performance is not None:
+        require(instant(performance["budgetSetAt"]) <= instant(manifest["startedAt"]),
+                "Timing budget set after run start")
+
+    passing = manifest["verdict"] == "pass"
+    performance_passes = manifest["phases"]["performanceAndReplay"]["verdict"] == "pass"
+    document_roles = set()
+    if passing:
+        document_roles.update(("release-manifest", "release-checksums"))
+    if performance_passes:
+        document_roles.add("captured-scene")
+
     root_fd = os.open(root, dir_flags)
     bundle.callback(os.close, root_fd)
     for artifact in manifest["artifacts"]:
         path, role = artifact["path"], artifact["role"]
-        require(path.casefold() not in seen_paths, f"Duplicate artifact path: {path}")
-        seen_paths.add(path.casefold())
+        folded = path.casefold()
+        require(folded not in folded_paths, f"Duplicate artifact path: {path}")
+        folded_paths.add(folded)
+        seen_paths.add(path)
         *directories, name = path.split("/")
         with ExitStack() as opened:
             directory_fd = root_fd
@@ -539,9 +604,11 @@ with ExitStack() as bundle:
                 opened.callback(os.close, directory_fd)
             fd = os.open(name, file_flags, dir_fd=directory_fd)
             with os.fdopen(fd, "rb") as stream:
-                require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), f"Not a regular file: {path}")
+                info = os.fstat(stream.fileno())
+                require(stat.S_ISREG(info.st_mode), f"Not a regular file: {path}")
+                require((info.st_dev, info.st_ino) != manifest_identity, f"Artifact aliases the manifest: {path}")
                 digest = hashlib.sha256()
-                if passing and role in {"release-manifest", "release-checksums", "captured-scene"}:
+                if role in document_roles:
                     payload = stream.read()
                     digest.update(payload)
                     documents[role] = payload
@@ -551,6 +618,14 @@ with ExitStack() as bundle:
                 require(digest.hexdigest() == artifact["sha256"], f"SHA-256 mismatch: {path}")
         by_role[role] = artifact
 
+    if manifest["executionMode"] == "live-canary":
+        manifest_relative = os.path.relpath(manifest_path.resolve(), root.resolve())
+        discovered_paths = set(bundle_files(root_fd, manifest_relative, manifest_identity))
+        require(discovered_paths == seen_paths,
+                f"Bundle inventory mismatch: unlisted={sorted(discovered_paths - seen_paths)}, "
+                f"missing={sorted(seen_paths - discovered_paths)}")
+
+star, deep_sky = manifest["catalogs"]["star"], manifest["catalogs"]["deepSky"]
 if passing:
     release = strict_json(documents["release-manifest"])
     require((release["tag"], release["commit"], release["images"]["cameraAgent"]["digest"]) ==
@@ -566,7 +641,6 @@ if passing:
             sums.get("release.json") == by_role["release-manifest"]["sha256"],
             "Missing or incorrect release.json checksum")
 
-    star, deep_sky = manifest["catalogs"]["star"], manifest["catalogs"]["deepSky"]
     for field in ("archiveSha256", "manifestSha256"):
         require(star[field] != deep_sky[field], f"Catalogs share {field}")
     assets = [item for item in release["assets"] if item["kind"] == "catalog"]
@@ -587,6 +661,7 @@ if passing:
                 files["manifest.json"] == catalog["manifestSha256"] and files[database] == catalog["databaseSha256"],
                 f"Incorrect release asset identity: {name}")
 
+if performance_passes:
     replay = manifest["replay"]
     for first, second in (("captured-scene", "replayed-scene"), ("captured-svg", "reopened-svg")):
         require(by_role[first]["sha256"] == by_role[second]["sha256"], f"{second} changed bytes")
@@ -595,15 +670,23 @@ if passing:
     require(scene["schemaVersion"] == "projected-scene-v3" and
             scene["sceneIdentitySha256"].lower() == replay["sceneIdentitySha256"] and
             scene["source"]["captureId"].lower() == replay["captureId"], "Incorrect replay source or scene identity")
+    require(scene["kind"] in {"Predicted", "ImageRegistered"}, "Captured scene must come from a physical capture")
+    selection = scene["selection"]["deepSky"]
+    require(selection["presetVersion"] == "openngc-designation-query-v1" and
+            selection["query"]["enabled"] is True, "Captured scene must use the enabled OpenNGC designation query")
+    section = scene["deepSky"]
+    require(section["algorithmVersion"] == "openngc-designation-bounds-preselect-v1",
+            "Incorrect OpenNGC query algorithm")
+    maximum_outlines = selection["maximumOutlines"]
+    require(type(maximum_outlines) is int and maximum_outlines == 0 and section["outlines"] == [],
+            "Captured scene must have a zero contour limit and an empty outline list")
     require(scene["catalog"]["catalogId"] == star["catalogId"] and
             scene["catalog"]["checksumSha256"].lower() == star["databaseSha256"], "Incorrect archived star identity")
-    identity = scene["deepSky"]["catalogIdentity"]
+    identity = section["catalogIdentity"]
     require(identity["catalogId"] == deep_sky["catalogId"] and
             identity["packageVersion"] == deep_sky["packageVersion"] and
             identity["databaseSha256"].lower() == deep_sky["databaseSha256"], "Incorrect archived deep-sky identity")
 
-    performance = manifest["performance"]
-    require(instant(performance["budgetSetAt"]) <= instant(manifest["startedAt"]), "Timing budget set after run start")
     for stage in ("projectedScene", "svgOverlay"):
         timing = performance[stage]
         enabled_p95 = p95(timing["enabledMs"])
