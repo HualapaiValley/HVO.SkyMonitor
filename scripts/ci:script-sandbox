@@ -2,21 +2,53 @@
 set -euo pipefail
 
 # Only the disposable Linux Integration runner uses --provision. Runtime/installer profiles are unchanged.
-case "${1:---verify}" in
-  --provision)
-    sudo apt-get update -qq
-    sudo apt-get install -y --no-install-recommends bubblewrap busybox-static gcc
-    sudo systemctl start "user@$(id -u).service"
-    ;;
-  --verify) ;;
-  *) printf 'Usage: scripts/ci:script-sandbox [--verify|--provision]\n' >&2; exit 2 ;;
+usage() {
+  printf 'Usage: scripts/ci:script-sandbox --verify|--provision\n' >&2
+  exit 2
+}
+
+(($# == 1)) || usage
+case "$1" in
+  --verify|--provision) ;;
+  *) usage ;;
 esac
-[[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]] || { echo 'Script qualification requires non-root Linux.' >&2; exit 1; }
+
+kernel="$(uname -s)"
+user_id="$(id -u)"
+if [[ "$kernel" != Linux || -z "$user_id" || "$user_id" == 0 ]]; then
+  printf 'Script qualification requires non-root Linux.\n' >&2
+  exit 1
+fi
+
+if [[ "$1" == --provision ]]; then
+  # The package database distinguishes busybox-static from other BusyBox builds.
+  packages=(bubblewrap busybox-static gcc)
+  for package in "${packages[@]}"; do
+    if ! status="$(dpkg-query -W -f="\${db:Status-Status}" "$package" 2>/dev/null)" || [[ "$status" != installed ]]; then
+      sudo apt-get update -qq
+      sudo apt-get install -y --no-install-recommends "${packages[@]}"
+      break
+    fi
+  done
+fi
+
 for executable in bwrap busybox prlimit gcc systemd-run; do
-  command -v "$executable" >/dev/null || { printf 'Script qualification prerequisite missing: %s\n' "$executable" >&2; exit 1; }
+  if ! path="$(command -v "$executable")" || [[ ! -f "$path" || ! -x "$path" ]]; then
+    printf 'Script qualification prerequisite missing or not executable: %s\n' "$executable" >&2
+    exit 1
+  fi
 done
-XDG_RUNTIME_DIR="/run/user/$(id -u)"
-export XDG_RUNTIME_DIR
-systemctl --user show-environment >/dev/null
+
+probe_user_manager() {
+  XDG_RUNTIME_DIR="/run/user/$user_id" systemctl --user show-environment >/dev/null
+}
+
+if [[ "$1" == --verify ]]; then
+  probe_user_manager
+elif ! probe_user_manager 2>/dev/null; then
+  sudo systemctl start "user@$user_id.service"
+  probe_user_manager
+fi
+
 findmnt -n -t cgroup2 -o FS-OPTIONS --target /sys/fs/cgroup | tr ',' '\n' | grep -qx nsdelegate
 printf 'Script sandbox qualification prerequisites present; Integration setup must also execute the complete kernel-policy probe.\n'
