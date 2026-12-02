@@ -1,6 +1,8 @@
 """Off-host contract checks for the qualification tool."""
 
+from contextlib import closing
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ from unittest.mock import Mock, call, patch
 
 import cameraagent_silo_qualification as qualification
 from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WINDOWS, SCENARIOS, Ledger, WEEK,
-                                      Witness, fixture, report, verify_publication, witness_lines)
+                                      Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
 from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
 
@@ -765,7 +767,8 @@ class RecoveryTests(unittest.TestCase):
             chain = Witness(Ledger(path))
             chain.write({"kind": "header", "format": FORMAT, **state, "runtime": runtime, "faultWindow": "staging"})
             chain.write({"kind": "publication", "groupId": "prior", "revisionId": "raw-1"})
-            chain.write({"kind": "admission", "capture": "prior", "sequence": 1, "sha256": "b" * 64, "length": 9})
+            chain.write({"kind": "admission", "capture": "prior", "sequence": 1, "sha256": "b" * 64,
+                         "length": 9, "committedMs": 1767225600000})
             chain.write({"kind": "checkpoint", "publications": 1, "boundaries": ["staging"],
                          "utc": "2026-01-01T00:00:00+00:00", "inFlight": []})
             chain.close()
@@ -787,6 +790,186 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(0.25, observations["boundaryGapSeconds"])
             self.assertIs(True, observations["truncatedTailIgnored"])
             self.assertEqual({"hidden": 1}, evidence.write.call_args.args[0]["reconciliation"])
+
+
+class PowerLossWitnessTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = root / "witness.jsonl"
+        self.runtime = {"osync": "on"}
+        self.state = {"source": {"commit": "a" * 40}, "instance": "instance", "bootId": "pre-cut"}
+        self.args = SimpleNamespace(witness=self.path, fault_utc="2026-01-01T00:00:00.250+00:00",
+                                    fault_window="staging", max_seconds=60)
+        database = root / "cameraagent.db"
+        self.agent = Mock(admissions=database, catalog=database, publisher=database)
+        self.payload = b"Wave 4 raw capture"
+        checksum = hashlib.sha256(self.payload).hexdigest()
+        capture = "b" * 32
+        self.admission = {"kind": "admission", "capture": capture, "sequence": 1, "sha256": checksum,
+                          "length": len(self.payload), "committedMs": 1767225600000, "startedMs": 1767225599750}
+        self.publication = {"kind": "publication", "groupId": capture, "revisionId": "raw-1",
+                            "generation": 1, "sequence": 2, "ordinal": 0}
+        self.checkpoint = {"kind": "checkpoint", "utc": "2026-01-01T00:00:00+00:00",
+                           "publications": 1, "boundaries": ["staging"], "inFlight": []}
+        self.db = self.enterContext(closing(sqlite3.connect(database)))
+        self.db.executescript("""
+            CREATE TABLE raw_captures(raw_capture_row_id INTEGER PRIMARY KEY, capture_id TEXT,
+                capture_sequence INTEGER, payload_sha256, payload_length INTEGER, state TEXT,
+                committed_unix_ms INTEGER, exposure_started_unix_ms INTEGER);
+            CREATE TABLE centered_exposure_attempts(attempt_id TEXT, status TEXT, ordinal INTEGER);
+            CREATE TABLE staged_groups(group_id TEXT, revision_id TEXT, state TEXT);
+            CREATE TABLE publications(group_id TEXT, revision_id TEXT, state TEXT);
+            CREATE TABLE publication_members(group_id TEXT, revision_id TEXT, role TEXT, sha256 TEXT,
+                length INTEGER, store_id TEXT, bucket TEXT, key TEXT, version_id TEXT);
+            """)
+        with self.db:
+            self.db.execute("INSERT INTO raw_captures VALUES (1, ?, 1, ?, ?, 'committed', ?, ?)",
+                            (capture, checksum, len(self.payload),
+                             self.admission["committedMs"], self.admission["startedMs"]))
+            self.db.execute("INSERT INTO publications VALUES (?, 'raw-1', 'visible')", (capture,))
+            self.db.execute("""
+                INSERT INTO publication_members VALUES (?, 'raw-1', 'raw', ?, ?, 'store', 'bucket', 'p/raw', 'version')
+                """, (capture, checksum, len(self.payload)))
+
+    def write_witness(self, *events):
+        self.path.unlink(missing_ok=True)
+        chain = Witness(Ledger(self.path))
+        try:
+            chain.write({"kind": "header", "format": FORMAT, **self.state, "runtime": self.runtime,
+                         "faultWindow": self.args.fault_window})
+            for event in events:
+                chain.write(event)
+        finally:
+            chain.close()
+
+    def verify(self):
+        self.path.chmod(0o600)
+        self.evidence = Mock()
+        with patch.object(qualification, "verify_publication", return_value=len(self.payload)), \
+                patch.object(qualification.time, "monotonic", return_value=1):
+            return qualification.verify(self.agent, self.state, self.args, self.evidence, 0, self.runtime)
+
+    def test_arm_and_verify_accept_uppercase_digest_from_the_raw_journal(self):
+        with self.db:
+            self.db.execute("UPDATE raw_captures SET payload_sha256=?", (self.admission["sha256"].upper(),))
+        self.agent.sample.return_value = [{key: value for key, value in self.publication.items() if key != "kind"}]
+        pending = [{"groupId": self.admission["capture"], "revisionId": "raw-1", "state": "staged", "boundary": "staging"}]
+        with patch.multiple(qualification, witness_output=Mock(return_value=Ledger(self.path)),
+                            in_flight=Mock(return_value=pending), utc=Mock(return_value=self.checkpoint["utc"])), \
+                patch.object(qualification.time, "monotonic", side_effect=[0, 0, 60]), \
+                patch.object(qualification.time, "sleep"), \
+                self.assertRaisesRegex(QualificationError, "arm deadline expired"):
+            qualification.arm(self.agent, self.state, self.path.parent, self.args, 0, self.runtime)
+
+        _, admitted, published, _ = Witness.events(self.path)
+        self.assertEqual(self.admission, admitted)
+        self.assertEqual(self.checkpoint["utc"], published["utc"])
+        stored = self.db.execute("SELECT payload_sha256 FROM raw_captures").fetchone()[0]
+        self.assertEqual(self.admission["sha256"].upper(), stored)
+        self.assertEqual(0.25, self.verify()["boundaryGapSeconds"])
+        self.assertEqual(1, self.evidence.write.call_args.args[0]["admissionsVerified"])
+
+    def test_arm_reader_rejects_invalid_sha256_values(self):
+        for checksum in ("G" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n", "Ａ" * 64, b"a" * 64, None):
+            with self.subTest(checksum=checksum):
+                with self.db:
+                    self.db.execute("UPDATE raw_captures SET payload_sha256=?", (checksum,))
+                with self.assertRaisesRegex(QualificationError, "invalid.*SHA-256"):
+                    admissions(self.agent.admissions)
+
+    def test_verify_rejects_invalid_sha256_in_witness_or_recovered_journal(self):
+        for checksum in ("G" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n", None):
+            with self.subTest(checksum=checksum):
+                self.write_witness({**self.admission, "sha256": checksum}, self.publication, self.checkpoint)
+                with self.assertRaisesRegex(QualificationError, "invalid.*SHA-256"):
+                    self.verify()
+                self.write_witness(self.admission, self.publication, self.checkpoint)
+                with self.db:
+                    self.db.execute("UPDATE raw_captures SET payload_sha256=?", (checksum,))
+                with self.assertRaisesRegex(QualificationError, "invalid.*SHA-256"):
+                    self.verify()
+                self.evidence.write.assert_not_called()
+
+    def test_verify_rejects_a_different_well_formed_sha256(self):
+        with self.db:
+            different = hashlib.sha256(b"different raw capture").hexdigest().upper()
+            self.db.execute("UPDATE raw_captures SET payload_sha256=?", (different,))
+        self.write_witness(self.admission, self.publication, self.checkpoint)
+        with self.assertRaisesRegex(QualificationError, "witnessed admission did not survive"):
+            self.verify()
+
+    def test_verify_accepts_cut_at_checkpoint_and_at_freshness_limit(self):
+        for cut_utc, gap in (("2026-01-01T00:00:00Z", 0), ("2026-01-01T00:00:02+00:00", 2)):
+            with self.subTest(cut_utc=cut_utc):
+                self.args.fault_utc = cut_utc
+                self.write_witness({**self.admission, "sha256": self.admission["sha256"].upper()},
+                                   self.publication, self.checkpoint)
+                self.assertEqual(gap, self.verify()["boundaryGapSeconds"])
+
+    def test_verify_rejects_admission_committed_after_cut(self):
+        committed_ms = 1767225600251
+        with self.db:
+            self.db.execute("UPDATE raw_captures SET committed_unix_ms=?", (committed_ms,))
+        self.write_witness(self.publication, self.checkpoint, {**self.admission, "committedMs": committed_ms})
+        with self.assertRaisesRegex(QualificationError, "admission committed after the reported cut"):
+            self.verify()
+        self.evidence.write.assert_not_called()
+
+    def test_verify_rejects_checkpoint_after_cut_despite_earlier_valid_window(self):
+        self.write_witness(self.admission, self.publication, self.checkpoint,
+                           {**self.checkpoint, "utc": "2026-01-01T00:00:00.250001+00:00", "boundaries": []})
+        with self.assertRaisesRegex(QualificationError, "checkpoint.*after the reported cut"):
+            self.verify()
+        self.evidence.write.assert_not_called()
+
+    def test_verify_rejects_publication_observed_after_cut(self):
+        self.write_witness(self.admission, {**self.publication, "utc": "2026-01-01T00:00:00.251+00:00"},
+                           self.checkpoint)
+        with self.assertRaisesRegex(QualificationError, "publication observed after the reported cut"):
+            self.verify()
+        self.evidence.write.assert_not_called()
+
+    def test_verify_rejects_stale_fault_window(self):
+        self.write_witness(self.admission, self.publication, self.checkpoint)
+        for cut_utc in ("2026-01-01T00:00:02.000001+00:00", "2026-01-01T00:00:10+00:00"):
+            with self.subTest(cut_utc=cut_utc):
+                self.args.fault_utc = cut_utc
+                with self.assertRaisesRegex(QualificationError, "fault-window checkpoint is too old"):
+                    self.verify()
+                self.evidence.write.assert_not_called()
+
+    def test_verify_rejects_window_superseded_by_a_different_boundary(self):
+        self.write_witness(self.admission, self.publication, self.checkpoint,
+                           {**self.checkpoint, "utc": "2026-01-01T00:00:00.125+00:00", "boundaries": ["object-write"]})
+        with self.assertRaisesRegex(QualificationError, "latest checkpoint does not show the requested fault window"):
+            self.verify()
+        self.evidence.write.assert_not_called()
+
+    def test_verify_rejects_malformed_admission_commit_times(self):
+        for committed_ms in (None, "1767225600000", True):
+            with self.subTest(committed_ms=committed_ms):
+                self.write_witness({**self.admission, "committedMs": committed_ms}, self.publication, self.checkpoint)
+                with self.assertRaisesRegex(QualificationError, "admission lacks a valid commit time"):
+                    self.verify()
+
+    def test_verify_requires_checkpoint_utc_and_nondecreasing_sample_order(self):
+        for sample_utc, error in (
+            ("2026-01-01T00:00:00", "checkpoint time must be a UTC timestamp"),
+            ("2025-12-31T23:59:59+00:00", "checkpoint timestamps went backwards"),
+        ):
+            with self.subTest(sample_utc=sample_utc):
+                self.write_witness(self.admission, self.publication, self.checkpoint,
+                                   {**self.checkpoint, "utc": sample_utc})
+                with self.assertRaisesRegex(QualificationError, error):
+                    self.verify()
+
+    def test_verify_requires_an_independent_cut_time_in_past_utc(self):
+        self.write_witness(self.admission, self.publication, self.checkpoint)
+        for cut_utc in ("invalid", "2026-01-01T00:00:00.250", "2026-01-01T01:00:00.250+01:00", "9999-01-01T00:00:00Z"):
+            with self.subTest(cut_utc=cut_utc):
+                self.args.fault_utc = cut_utc
+                with self.assertRaisesRegex(QualificationError, "fault time must be an observed UTC timestamp in the past"):
+                    self.verify()
 
 
 class CaptureContinuityTests(unittest.TestCase):

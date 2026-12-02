@@ -60,6 +60,10 @@
                     {
                         var index = _model.Nodes.IndexOf(node);
                         <li class="node-row" id="@RowId(node)" data-node-alias="@node.Type" tabindex="-1" @key="node">
+                            @if (node.StoredStepVersion is { } version)
+                            {
+                                <p class="editor-note">Pinned version <code>@version</code></p>
+                            }
                             @if (node.IsSystemManaged)
                             {
                                 var builtIn = ProcessingNodeSectionRegistry.DescribeBuiltInStage(node.Type);
@@ -133,7 +137,7 @@
                                         }
                                     </section>
                                 }
-                                else if (node.HasOptions) { <p class="editor-note">Carries opaque options from the source revision. This step has no supported option editor; no version upgrade is applied.</p> }
+                                else if (node.HasOptions || node.StoredStepVersion is not null) { <p class="editor-note">Carries opaque options from the source revision. This step has no supported option editor; no version upgrade is applied.</p> }
                             }
                         </li>
                     }
@@ -152,7 +156,7 @@
                     <button type="button" class="btn btn-outline-light" disabled="@_busy" @ref="_conversionTrigger" @onclick="ReviewConversionAsync">Review whole-draft Frame Facts conversion</button>
                 </section>
             }
-            @if (_model.Nodes.Any(node => SceneStyleDraftUpgrade.IsLegacy(node.Type)))
+            @if (_model.CanConvertAll(SceneStyleDraftUpgrade.IsLegacy))
             {
                 <section class="editor-group" aria-label="Scene style upgrade">
                     <h2>Versioned scene style</h2>

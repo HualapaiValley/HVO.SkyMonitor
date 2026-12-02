@@ -40,6 +40,14 @@ evidence and reported clock. Explicit local replay can supply a newer retained
 prediction or measured solution and append a separately identified assessment.
 The capture's original result and corrections remain available.
 
+#530 uses the millisecond-rounded command/status capture window for exact
+exposure comparison. An orbital prediction whose camera-supplied timing differs
+from that window by sub-millisecond ticks returns `ExposureNotCovered`, even
+when both prediction bounds fall within the observed window. Association fails
+closed and withholds satellite matches until a #530 follow-up aligns it with
+`CaptureTimingProvenance`.
+[Capture timing contract](capture-orbital-prediction-v1.md)
+
 The shared comparison maps the measured detector polyline to the raw pixel grid
 using its validated transform. It projects retained topocentric samples through
 the accepted capture-specific astrometry. It compares bidirectional path
@@ -54,7 +62,10 @@ independent fit verification residuals, available pose covariance, the clock
 bound applied to projected sample speed, and the estimated numerical sampling
 residual. Roll and focal-scale uncertainty grow with distance from the optical
 axis. If shared calibration covariance is withheld, the envelope uses the
-conditional fit and systematic components. A withheld frame pose covariance,
+conditional fit and systematic components. Compatibility version 2 multiplies the
+pixel radius by the fractional focal-scale standard error, using the scale of
+the covariance estimate. Earlier assessments retain their version and identity.
+A withheld frame pose covariance,
 including for exposures longer than one second under the current estimator
 policy, produces an unqualified astrometry result. The existing SGP4 track
 contract retains physical orbit error as
@@ -80,7 +91,9 @@ default. Association uses only a fit for the same capture. A cadence skip
 finishes immediately with missing measured geometry.
 The worker uses locally retained input products and never requests orbital
 data from a provider. Original work waits at most 15 seconds for those products
-and allows two seconds per execution attempt. A pending job resumes after
+and allows two seconds per execution attempt. A temporary exact-snapshot storage
+failure can retry within that deadline. An absent or unusable snapshot ends the
+wait as `MissingSnapshot`. A pending job resumes after
 restart within its original deadline. Pending capacity is 16 captures. A full
 queue records a durable drop for the new extraction and leaves its raw/candidate
 evidence in the existing journals. Unreadable jobs are durably marked failed so
@@ -96,5 +109,9 @@ caller-supplied IDs and bind the immutable assessment and exact candidate, with
 an optional alternative reference and previously recorded correction. Identical
 retries are idempotent. Differing bytes under a correction ID fail closed.
 The service exposes local read, correction and explicit reassessment contracts.
-The caller supplies the authenticated operator identity. Metrics cover queue
-drops, completion reasons, disposition, score, processing latency and replay.
+The caller supplies the authenticated operator identity. The
+`HVO.SkyMonitor.CameraAgent.CausalSatellite` meter covers queue drops, completion
+reasons, disposition, score, processing latency and replay. Journal retries
+back off from half a second to four seconds. The
+`causal_satellite.journal.degraded` gauge rises to 1 after three consecutive
+journal failures and returns to 0 after recovery.

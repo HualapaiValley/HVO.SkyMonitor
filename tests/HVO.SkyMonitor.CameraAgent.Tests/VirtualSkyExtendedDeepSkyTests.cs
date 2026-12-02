@@ -1009,6 +1009,119 @@ public sealed class VirtualSkyExtendedDeepSkyTests
     }
 
     [TestMethod]
+    public async Task ActiveGraphSelectsBoundedContoursAndRollbackPreservesRetainedCaptureEvidence()
+    {
+        var tempRoot = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-dso-outline-graph");
+        try
+        {
+            var token = CancellationToken.None;
+            var catalog = CreateFixtureCatalog(includeHygStar: true, includeAdditionalOutlines: true);
+            var catalogIdentity = catalog.DeepSky!.Semantics.SnapshotIdentity;
+            Assert.IsNotNull(catalogIdentity);
+            var retainedCatalogIdentity = catalogIdentity with { DatabaseSha256 = catalogIdentity.DatabaseSha256.ToUpperInvariant() };
+            var config = CreateModuleConfig(CameraPixelFormat.Mono16, 128, 128, renderDeepSky: true,
+                enableDeepSkyAnnotations: false) with
+            {
+                AgentId = "dso-v3-sqlite-agent",
+                Pipeline = new CapturePipelineConfig([
+                    new("ProjectedScene", "scene", DependsOn: ["$raw"],
+                        Options: JsonSerializer.SerializeToElement(new { DeepSkyEnabled = true }, WebJsonOptions))
+                ])
+            };
+            using var provider = CreateAgentProvider(tempRoot, catalog);
+            var ingress = provider.GetRequiredService<RawCaptureIngress>();
+            await ingress.InitializeAsync(token).ConfigureAwait(false);
+            var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
+            var initial = await operations.EnsureConfiguredBasicAsync(config, token).ConfigureAwait(false);
+            var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
+            var lane = provider.GetRequiredService<CaptureLanePolicy>().Definitions.Single(static definition => definition.Name == "standard");
+            var module = new VirtualSkyCameraModule(ExposureTestTimeProvider.ForRendering(), catalog,
+                provider.GetRequiredService<IProjectedSceneStore>(),
+                stagingStore: provider.GetRequiredService<IProjectedSceneStagingStore>(),
+                graphSelection: new VirtualSkyGraphSelectionProvider(operations, enabled: true));
+            await using var lifetime = module.ConfigureAwait(false);
+            await module.InitializeAsync(config, token).ConfigureAwait(false);
+
+            var prior = await CaptureAndPersistAsync(initial.ActiveRevisionId, 0).ConfigureAwait(false);
+            Assert.IsEmpty(prior.Scene.DeepSky!.Outlines);
+            Assert.AreEqual(0, prior.Scene.Selection.DeepSky!.MaximumOutlines);
+            Assert.AreEqual(DeepSkyOutline.WidestLevel, prior.Scene.Selection.DeepSky.PreferredOutlineLevel);
+
+            var step = config.Pipeline.Steps.Single();
+            var edited = ProcessingNodeOptionsCodec.Encode(ProjectedSceneOptionDescriptors.Descriptor, step.Options!.Value,
+                new Dictionary<string, ProcessingOptionValue>
+                {
+                    ["deepSkyMaximumOutlines"] = ProcessingOptionValue.FromWholeNumber(1),
+                    ["deepSkyPreferredOutlineLevel"] = ProcessingOptionValue.FromNullableWholeNumber(DeepSkyOutline.NarrowestLevel)
+                });
+            Assert.IsTrue(edited.IsValid);
+            var pipeline = config.Pipeline with { Steps = [step with { Options = edited.Options }] };
+            var draft = await operations.CreateRevisionAsync("Contour query", "2", pipeline, "create-contours", "test", null, token).ConfigureAwait(false);
+            await operations.ValidateRevisionAsync(draft.RevisionId, "validate-contours", "test", null, token).ConfigureAwait(false);
+            Assert.AreEqual(initial.ActiveRevisionId, (await operations.GetRegistryAsync(token).ConfigureAwait(false)).ActiveRevisionId);
+            var active = await operations.ActivateRevisionAsync(draft.RevisionId, initial.StateVersion, "activate-contours", "test", null, token).ConfigureAwait(false);
+
+            var selected = await CaptureAndPersistAsync(draft.RevisionId, 1).ConfigureAwait(false);
+            Assert.AreEqual(1, selected.Scene.Selection.DeepSky!.MaximumOutlines);
+            Assert.AreEqual(DeepSkyOutline.NarrowestLevel, selected.Scene.Selection.DeepSky.PreferredOutlineLevel);
+            var contour = Assert.ContainsSingle(selected.Scene.DeepSky!.Outlines);
+            Assert.AreEqual(DeepSkyOutline.NarrowestLevel, contour.Level);
+            Assert.IsNotEmpty(contour.Parts);
+            Assert.IsTrue(selected.Scene.DeepSky.Objects.Any(static item => item.Degradation == DeepSkyDegradation.OutlineLimit),
+                "A second eligible contour must hit the cap.");
+
+            await operations.RollbackRevisionAsync(initial.ActiveRevisionId, active.StateVersion, "rollback-contours", "test", null, token).ConfigureAwait(false);
+            var rolledBack = await CaptureAndPersistAsync(initial.ActiveRevisionId, 2).ConfigureAwait(false);
+            Assert.IsEmpty(rolledBack.Scene.DeepSky!.Outlines);
+            Assert.AreEqual(prior.Scene.Selection.DeepSky, rolledBack.Scene.Selection.DeepSky);
+            Assert.AreEqual(prior.Scene.Catalog, selected.Scene.Catalog);
+            Assert.AreEqual(prior.Scene.Catalog, rolledBack.Scene.Catalog);
+            CollectionAssert.AreEqual(prior.RawBytes, selected.RawBytes);
+            CollectionAssert.AreEqual(prior.RawBytes, rolledBack.RawBytes);
+            CollectionAssert.AreEqual(prior.RawBytes,
+                await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, prior.RawArtifactId, token).ConfigureAwait(false));
+            CollectionAssert.AreEqual(prior.SceneBytes,
+                await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, prior.SceneArtifactId, token).ConfigureAwait(false));
+
+            async Task<(ProjectedSceneV1 Scene, Guid SceneArtifactId, byte[] SceneBytes, Guid RawArtifactId, byte[] RawBytes)> CaptureAndPersistAsync(
+                string revisionId, int sequence)
+            {
+                var request = new CaptureRequest(FixtureUtc.AddSeconds(sequence), TimeSpan.FromSeconds(1), CaptureMode.Still,
+                    new CaptureSetpoint(TimeSpan.FromSeconds(1), 1, null, null));
+                var capture = await module.CaptureAsync(request, token).ConfigureAwait(false);
+                Assert.AreEqual(revisionId, capture.Frame!.Metadata.Scene!.CaptureGraphRevisionId);
+                Assert.AreEqual(catalogIdentity, capture.Frame.Metadata.Scene.DeepSkyCatalog);
+                var submission = new CaptureLoopSubmission(request, capture, request.RequestedStartUtc, request.TargetInterval, TimeSpan.Zero);
+                var accepted = await ingress.AcceptAndSettleAsync(config, submission, token).ConfigureAwait(false);
+                Assert.IsNotNull(accepted);
+                var lease = await ingress.ClaimAsync(lane, "contour-query-test", config, token).ConfigureAwait(false);
+                Assert.IsNotNull(lease);
+                var processed = await provider.GetRequiredService<StandardCaptureLaneHandler>()
+                    .HandleAsync(lease.Context, token).ConfigureAwait(false);
+                Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, processed.Outcome, processed.Reason);
+                await ingress.CompleteAsync(lease, token).ConfigureAwait(false);
+
+                var node = await store.ReadNodeAsync(accepted.Manifest.Descriptor.Capture.CaptureId, "scene", token).ConfigureAwait(false);
+                Assert.IsNotNull(node);
+                var sceneArtifactId = node.Outputs.Single().ArtifactId;
+                var sceneBytes = await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, sceneArtifactId, token).ConfigureAwait(false);
+                var parsed = ProjectedSceneJson.Parse(sceneBytes);
+                Assert.IsTrue(parsed.IsValid);
+                Assert.AreEqual(ProjectedSceneV1.DeepSkySchemaVersion, parsed.Scene!.SchemaVersion);
+                Assert.AreEqual(retainedCatalogIdentity, parsed.Scene.DeepSky!.CatalogIdentity);
+                var rawArtifactId = accepted.Manifest.Descriptor.Artifact.ArtifactId;
+                var rawBytes = await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, rawArtifactId, token).ConfigureAwait(false);
+                CollectionAssert.AreEqual(capture.Frame.PixelData.ToArray(), rawBytes);
+                return (parsed.Scene, sceneArtifactId, sceneBytes, rawArtifactId, rawBytes);
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task FullResolutionAsi174DeepSkyCaptureMeasuresBoundedLatencyCpuAllocationsAndCounts()
     {
         var catalog = CreateFixtureCatalog(includeHygStar: true);
@@ -1354,7 +1467,7 @@ public sealed class VirtualSkyExtendedDeepSkyTests
         return services.BuildServiceProvider();
     }
 
-    private static CombinedVirtualCatalog CreateFixtureCatalog(bool includeHygStar)
+    private static CombinedVirtualCatalog CreateFixtureCatalog(bool includeHygStar, bool includeAdditionalOutlines = false)
     {
         var midpoint = FixtureUtc.AddSeconds(1);
         var p1 = AltAzToJ2000(new AltAzPoint(60.0, 180.0), midpoint);
@@ -1387,7 +1500,12 @@ public sealed class VirtualSkyExtendedDeepSkyTests
         }
 
         var m42Outline = CreateSquareOutline("NGC1976", p2.RaHours, p2.DecDegrees, 0.30);
-        var dsoCatalog = new DeepSkyCatalog(OpenNgcSemantics, objects, aliases, [], [m42Outline]);
+        DeepSkyOutline[] outlines = includeAdditionalOutlines
+            ? [m42Outline, CreateSquareOutline(m42.Id, p2.RaHours, p2.DecDegrees, 0.18) with { Level = DeepSkyOutline.NarrowestLevel },
+                CreateSquareOutline(m31.Id, p1.RaHours, p1.DecDegrees, 0.32),
+                CreateSquareOutline(m31.Id, p1.RaHours, p1.DecDegrees, 0.20) with { Level = DeepSkyOutline.NarrowestLevel }]
+            : [m42Outline];
+        var dsoCatalog = new DeepSkyCatalog(OpenNgcSemantics, objects, aliases, [], outlines);
 
         var stars = includeHygStar
             ? new[] { new CelestialCatalogObject("HIP 17702", "Alcyone", p3.RaHours, p3.DecDegrees, 4.2, -0.09) }

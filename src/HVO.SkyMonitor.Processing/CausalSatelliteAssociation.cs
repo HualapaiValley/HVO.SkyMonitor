@@ -36,7 +36,8 @@ public sealed class CausalSatellitePredictionEvidence
             return new(new(hash, null, snapshot.ManifestSha256, null, null), null, CausalSatelliteReason.PredictionUnavailable);
         if (evidence.SnapshotRecords is null && exactSnapshot?.Snapshot is null)
             return new(new(hash, ProcessingIdentity.ComputePayloadSha256(predictionBytes.Value), snapshot.ManifestSha256, null, null),
-                null, CausalSatelliteReason.MissingSnapshot);
+                null, exactSnapshot?.UnavailableReason == OrbitalSnapshotUnavailableReason.StorageUnavailable
+                    ? CausalSatelliteReason.PredictionUnavailable : CausalSatelliteReason.MissingSnapshot);
         var exact = CaptureSatelliteProducts.Restore(evidence, exactSnapshot);
         var product = CaptureOrbitalPredictionJson.Parse(predictionBytes.Value.Span, exact);
         var pin = new CausalSatellitePredictionPinV1(hash, ProcessingIdentity.ComputePayloadSha256(predictionBytes.Value),
@@ -49,7 +50,8 @@ public sealed class CausalSatellitePredictionEvidence
 public static class CausalSatelliteAssociation
 {
     public const string AlgorithmVersion = "causal-satellite-polyline-v1";
-    public const string ThresholdVersion = "causal-satellite-compatibility-v1";
+    public const string ThresholdVersion = "causal-satellite-compatibility-v2";
+    internal const string PreviousThresholdVersion = "causal-satellite-compatibility-v1";
     public const int MaximumCandidates = 32;
     public const int MaximumTracks = 32;
     public const int MaximumSamplesPerTrack = 256;
@@ -300,7 +302,10 @@ public static class CausalSatelliteAssociation
             roll = double.Hypot(roll, uncertainty.Systematic.RollStandardErrorDegrees!.Value);
             focal = double.Hypot(focal, uncertainty.Systematic.FocalScaleStandardError!.Value);
         }
-        return 3 * (direction * pixelsPerDegree + radius * (double.DegreesToRadians(roll) + focal));
+        // The estimator reports sigma(scale) at its conditional refit. Pixel radius responds to
+        // a fractional change in scale, so d(radius)/d(log scale) is radius, in pixels.
+        var fractionalFocalError = focal / uncertainty.Estimate!.FocalScale;
+        return 3 * (direction * pixelsPerDegree + radius * (double.DegreesToRadians(roll) + fractionalFocalError));
     }
 
     internal static CausalSatelliteCandidateV1 Compare(Guid eventId, Guid candidateId, Guid observationId,

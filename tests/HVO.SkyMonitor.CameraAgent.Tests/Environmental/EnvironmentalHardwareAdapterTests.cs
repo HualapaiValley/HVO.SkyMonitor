@@ -165,13 +165,37 @@ public sealed class EnvironmentalHardwareAdapterTests
     }
 
     [TestMethod]
-    public async Task EveryHardwareFamilyHonorsTimeoutCancellation()
+    [DataRow("LocalWeatherStation")]
+    [DataRow("InfraredSky")]
+    [DataRow("SkyQualityMeter")]
+    public async Task EveryHardwareFamilyHonorsTimeoutCancellation(string type)
     {
-        foreach (var type in new[] { "LocalWeatherStation", "InfraredSky", "SkyQualityMeter" })
-        {
-            using var cancellation = new CancellationTokenSource(20);
-            await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await Source(type, mode: SimulatedEnvironmentalDeviceMode.Timeout).AcquireAsync(Context(), cancellation.Token).ConfigureAwait(false)).ConfigureAwait(false);
-        }
+        var source = Source(type, SimulatedEnvironmentalDeviceMode.Timeout);
+        using var cancellation = new CancellationTokenSource();
+        var acquisition = source.AcquireAsync(Context(), cancellation.Token).AsTask();
+        Assert.IsFalse(acquisition.IsCompleted, "A timeout-mode acquisition must wait for cancellation.");
+
+        await cancellation.CancelAsync().ConfigureAwait(false);
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => acquisition.WaitAsync(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+    }
+
+    [TestMethod]
+    [DataRow("LocalWeatherStation")]
+    [DataRow("InfraredSky")]
+    [DataRow("SkyQualityMeter")]
+    public async Task EveryHardwareFamilyHonorsPreCanceledTokenInTimeoutMode(string type)
+    {
+        var source = Source(type, SimulatedEnvironmentalDeviceMode.Timeout);
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync().ConfigureAwait(false);
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => source.AcquireAsync(Context(), cancellation.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(10)))
+            .ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
     }
 
     [TestMethod]

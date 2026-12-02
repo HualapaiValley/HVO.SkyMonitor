@@ -79,7 +79,8 @@ public sealed partial class SatellitePassArc : ComponentBase
                 Arc.Segments.Any(segment => i >= segment.StartSampleIndex && (long)i < (long)segment.StartSampleIndex + segment.SampleCount)
                 ? Arc.Samples[i] : null;
             var point = sample is null ? null : ProjectValid(FullSky, sample);
-            return new(name, sample, point, null, SolarAt(ephemeris, sample), MoonAt(sample), index);
+            var solar = sample is null ? null : SatellitePassSolarContext.At(ephemeris, Arc.Pass.Observer, sample.Utc);
+            return new(name, sample, point, null, solar, MoonAt(sample), index);
         }
     }
 
@@ -103,25 +104,7 @@ public sealed partial class SatellitePassArc : ComponentBase
         _anchors = placed;
     }
 
-    private SolarAltitudeClassification? SolarAt(IPlanetEphemeris? ephemeris, OrbitalTrackSample? sample)
-    {
-        if (ephemeris is null || sample is null) return null;
-        try
-        {
-            // Use the original pass observer and exact declared anchor time, independently of orbital illumination.
-            var solar = SolarAltitudeClassifier.Classify(ephemeris, sample.Utc,
-                Arc.Pass.Observer.LatitudeDegrees, Arc.Pass.Observer.LongitudeDegrees, 0, -18);
-            return double.IsFinite(solar.AltitudeDegrees) ? solar : null;
-        }
-        catch (Exception exception) when (exception is KeyNotFoundException or ArgumentException or InvalidOperationException or ArithmeticException)
-        {
-            return null;
-        }
-    }
-
-    private static string SolarContext(Anchor anchor) => anchor.Solar is { } solar
-        ? $"Sun geometric altitude {Number(solar.AltitudeDegrees)}°; sky context {solar.Regime}."
-        : "Sun geometric altitude Unknown; sky context Unknown.";
+    private static string SolarContext(Anchor anchor) => SatellitePassSolarContext.Format(anchor.Solar);
 
     private SolarDiskAppearance? MoonAt(OrbitalTrackSample? sample)
     {

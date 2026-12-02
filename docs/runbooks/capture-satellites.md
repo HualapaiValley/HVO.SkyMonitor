@@ -10,8 +10,9 @@ cadence/accuracy gate; #530 owns measured satellite association.
 
 ## Opt-in graph
 
-Use the existing version 2 layered graph. Add this node, selecting the exact
-bounded population intended for this camera:
+Use the existing version 2 layered graph. It supports one
+`CaptureSatelliteTracks` producer. Set `catalogNumbers` to the exact bounded
+population intended for this camera.
 
 ```json
 {
@@ -37,9 +38,10 @@ and set its options `satelliteVariant` to `capture-satellites-v1-layer` and
 `satelliteStatusVariant` to `capture-satellites-v1-status`. Preserve its existing
 scene, environment and base-image dependencies. Existing `Storage` dependencies
 may include both new nodes. Durable-local publication writes their canonical
-Silo versions. Current Sky and the archive
-view consume the canonical retained products. Retention also protects copies in
-recorded historical archive roots made through existing publication primitives.
+versions to the installed Silo bucket. Current Sky and the archive view consume
+the retained products. When a Silo archive is configured, the Silo catalog
+tracks its retained copies and capture references for
+[capture and product retention](cameraagent-retention.md#capture-and-product-retention) decisions.
 
 Installed orbital storage and the existing local time source supply the inputs.
 Capture and replay accept normalized CelesTrak CSV/OMM snapshots and retained
@@ -75,23 +77,27 @@ reassessment is silently substituted.
 A capture whose automatic exposure and gain are not host-metered records no
 solar regime and no metering sample. Those omitted facts stay null. They are
 not treated as measured night, day, or a zero level, and they do not fail the
-prediction input. With no active orbital snapshot the node retains the
-unavailable status and empty geometry.
+prediction input. Without a pin, a missing active orbital snapshot produces
+an unavailable status and empty geometry.
 
 If a processing failure still quarantines the required standard lane, the raw
 capture stays committed and is absent from raw-evidence recovery. Acknowledge
 that lane quarantine from **Quarantine → Processing lane quarantine**
-(`/operations/quarantine?kind=ProcessingLane`), as described in the
-[deployment installer](deployment-installer.md). Acknowledgement abandons the
-lane row and records the owner, reason and time. It leaves the raw bytes and
-the failed execution history unchanged.
+(`/operations/quarantine?kind=ProcessingLane`). The
+[deployment installer runbook](deployment-installer.md) describes the procedure.
+Acknowledgement abandons the lane row and records the owner, reason and time.
+It preserves the raw bytes and the failed execution history.
 
 The capture must retain its actual readout and protected deployment-location
 identity. The capture-time location history and frozen rig/optics determine
 observer/projection; current settings never supply replacement coordinates.
 The projection uses readout-view coordinates and the identity image transform,
-so crop/bin/flip are not applied twice. Timing is reported command/status
-evidence; clock and physical uncertainty remain unknown when not supplied.
+so crop/bin/flip are not applied twice. Prediction uses optional camera-supplied
+exposure, readout and clock provenance. When exposure or readout evidence is
+absent, the millisecond-rounded command/status observations supply the fallback
+where they establish the required timing. The clock bound stays unknown without
+a synchronized maximum error.
+[Capture timing contract](../contracts/capture-orbital-prediction-v1.md)
 
 ### Named VirtualSky pass inputs
 
@@ -112,7 +118,8 @@ image assessment.
   the manifest file named by `snapshotManifest.path` (also retained on the
   capture as `namedPassPredictionV1.inputs.snapshotManifestSha256`), or any
   explicit `pinnedInputs.snapshotManifestSha256`, with `currentManifestSha256`
-  in [orbital status](orbital-elements-refresh.md#status-refresh-and-resume).
+  from the [orbital status](orbital-elements-refresh.md#status-refresh-and-resume)
+  response.
   `currentManifestSha256` identifies only the currently active snapshot, so a
   mismatch does not by itself indicate failure: an older manifest remains usable
   while retained in the local store, whereas a missing, retired, or unreadable
@@ -194,31 +201,33 @@ acquisition/removal is idempotent.
 
 Archived replay submission pins the original committed input/result artifacts
 in the existing replay transaction. Replay reconstructs the products from those
-bytes, without a current-pointer/time/site lookup. The node records in-process
-execution, including when other archived nodes use the optional local runner.
+bytes, without a current-pointer/time/site lookup. CameraAgent runs archived
+replay in-process with Silo.
 Missing/corrupt/ambiguous original evidence fails closed. A changed assessment
 requires an explicit future reassessment path; replay preserves original inputs.
 
-Existing capture/artifact retention owns cleanup. While another canonical node
-or a retained archive artifact needs the prediction, all satellite support
-products remain held. Independent canonical projected-scene support is excluded
-from that consumer test: its existing guard waits for raw, and counting it here
-would form a scene/raw/satellite hold cycle. Raw is held while prediction products remain. Once other
-products expire, a later sweep expires support products; raw then becomes
-eligible under its other holds, followed by independent scene support. Only after raw and all canonical/archive
-consumers are absent does reconciliation release the orbital reference and
-remove the intent. The orbital store protects the original provider bytes,
-normalized records and manifest while referenced. Uncertain archive history,
-unsafe paths, storage faults or discovery bounds postpone reclamation.
+Silo retention holds satellite support products while another canonical node or
+a retained Silo archive reference needs them. Raw is held while prediction
+products remain or the Silo archive references the capture. The consumer check
+excludes independent projected-scene support, which already waits for raw.
+After the other consumers release their holds, the satellite support products
+and then raw can become eligible under Silo policy. Reconciliation releases the
+orbital reference and removes the intent only after checking that raw and all
+canonical and archive consumers are absent. The orbital store protects the
+original provider bytes, normalized records and manifest while referenced.
+Uncertain Silo catalog history, unsafe evidence, storage faults or discovery
+bounds postpone reclamation.
 All deletion runs through the existing maintenance/lifecycle barriers; a pause
 keeps reconstruction inputs. Do not manually remove the intent or its reference.
 
-This adds versioned immutable files and typed products under current roots;
-there is no SQLite schema conversion. It follows the keep-current primitives
-decision in [#1607](../validation/cameraagent-filesystem-decision-1607.md) and
-the simplify-on-existing-primitives disposition in
-[#1615](../validation/upgrade-recovery-cost-1615.md). Supported inputs are
-current manifest v2 capture evidence and the #1640 recipe contract. Unsupported
+This adds versioned immutable files and typed products under current roots and
+requires no SQLite schema conversion. The node follows the recovery approach
+recorded in [#1607](../validation/cameraagent-filesystem-decision-1607.md#decision)
+and [#1615](../validation/upgrade-recovery-cost-1615.md#recommendation-and-accepted-tradeoffs).
+#1607 kept the then-current filesystem layout and selected-SQLite checkpoint
+machinery. #1615 recommended simplifying recovery on those primitives.
+Supported inputs are current manifest v2
+capture evidence and the #1640 recipe contract. Unsupported
 or corrupt evidence is refused; prior binaries are not promised to understand
 this explicitly selected new graph node.
 
@@ -238,21 +247,18 @@ preserves canonical numerical output and marks presentation withheld.
 
 New work is admitted under the storage lifecycle barrier only while fewer than
 262,144 intent directories exist, including interrupted preparations. This is
-45.51 days at one capture every 15 seconds (172,800 captures in the default
-30-day retention window), for one satellite node per capture. Multiple nodes,
-faster captures or longer retention consume the same capacity. At capacity,
-the ordinary durable lane retries new work without creating another directory
-or acquiring a source reference. Existing intent/input retries still run.
+45.51 days at one capture every 15 seconds with one satellite node per capture.
+Faster captures or longer retention leave fewer free slots.
+At capacity, the ordinary durable lane retries new work without creating another
+directory or acquiring a source reference. Existing intent/input retries still run.
 Retention reclaims slots; no operator journal deletion is needed.
 
 Hold discovery streams the complete inventory, including an oversized inventory
 created before admission was bounded. It never returns a truncated hold set or
-uses the admission limit to stop retention. Small headers, 4,096 products per
-capture and the existing archive byte/entry/date bounds still apply. Cumulative
-archive discovery budgets renew between captures; the current capture is
-rechecked from scratch. A capture that cannot fit a fresh budget, corrupt or
-unsafe evidence, missing storage or uncertain archive history still fails
-closed. A large inventory can take longer to scan and remains cancellable.
+uses the admission limit to stop retention. Header reads are bounded to 16 KiB,
+and discovery is limited to 4,096 processing outputs per capture. Archive checks
+use Silo catalog references. An exceeded bound or unavailable evidence postpones
+reclamation. A large inventory can take longer to scan and remains cancellable.
 
 Reconciliation removes empty interrupted directories and reclaims completed
 intents only after proving raw and every canonical/archive consumer absent.
@@ -278,19 +284,18 @@ measures actual admission, producer+persistence, retained-consumer rendering
 composition and export boundaries at 640x640, alongside disabled, unavailable
 and missed-deadline outcomes; it provides no full-resolution or physical claim.
 
-After a Release build, reproduce the resource run on the shared worker with:
+The [#1641 validation record](../validation/capture-satellites-1641.md#reproduction-and-measured-scope)
+documents the shared worker setup, measured results and acceptance mapping. After
+a Release build, set `HVO_HEAVY_GATE_LOCK` to the shared lock file shown there
+and export `HVO_CAPTURE_SATELLITE_EVIDENCE_DIR` before running the resource test.
 
 ```bash
-HVO_CAPTURE_SATELLITE_EVIDENCE_DIR=<registered-issue-scratch> \
-flock -o /tmp/hvo-heavy-gate.lock timeout 900 \
+flock -o "${HVO_HEAVY_GATE_LOCK:?set the shared heavy-gate lock file}" timeout 900 \
   dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj \
   --no-build --configuration Release \
   --filter FullyQualifiedName~CaptureSatelliteResourceTests \
   -nodeReuse:false -p:UseSharedCompilation=false
 ```
-
-The bounded baseline/after results and acceptance mapping are retained in the
-[#1641 validation record](../validation/capture-satellites-1641.md).
 
 ## Causal transient association
 

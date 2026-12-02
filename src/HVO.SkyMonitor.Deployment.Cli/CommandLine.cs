@@ -658,7 +658,7 @@ internal static class CommandLine
             GeneratePassword = flags.Contains("--generate-password") || request.GeneratePassword,
             NoDownload = flags.Contains("--no-download") || request.NoDownload
         };
-        request.Validate();
+        request.ValidateForNewInstallation();
         return request;
     }
 
@@ -770,8 +770,7 @@ internal static class CommandLine
         => value switch
         {
             null or "silo" => CameraAgentStorageLayout.Silo,
-            "filesystem" => CameraAgentStorageLayout.Filesystem,
-            _ => throw new InstallUsageException("--storage-layout must be filesystem or silo.")
+            _ => throw new InstallUsageException(InstallRequest.SiloStorageLayoutRequired)
         };
 
     internal static CameraAgentReplayProfile ParseReplayProfile(string? value)

@@ -57,7 +57,7 @@ internal sealed record CalendarDayPreviewObservation(
     CalendarDayPreviewProbe? Probe,
     IReadOnlyList<string> PageErrorSignals,
     bool ImageVisibleAtFailure,
-    long? ImageVisibleAfterSettleMilliseconds,
+    long? ImageReadyAfterSettleMilliseconds,
     bool DayLoadingAfterSettle,
     bool AssertionMismatch);
 
@@ -82,7 +82,7 @@ internal static class CalendarDayPreviewClassifier
         }
         if (categories.Count == 0 && reachedDay)
         {
-            var imageSeen = observation.ImageVisibleAtFailure || observation.ImageVisibleAfterSettleMilliseconds is not null;
+            var imageSeen = observation.ImageVisibleAtFailure || observation.ImageReadyAfterSettleMilliseconds is not null;
             if (observation.AssertionMismatch && imageSeen)
             {
                 categories.Add(CalendarDayPreviewFailureCategory.ProductStateMismatch);
@@ -457,6 +457,46 @@ internal static partial class CalendarEvidenceVocabulary
     private static partial Regex TypeNamePattern();
 }
 
+internal sealed class CalendarDayPreviewRequestLog
+{
+    internal const int Capacity = 256;
+    private readonly Lock gate = new();
+    private readonly Queue<CalendarDayPreviewRequest> requests = new();
+    private readonly Dictionary<object, string> pendingRoutes = new(ReferenceEqualityComparer.Instance);
+
+    internal void Record(CalendarDayPreviewRequest entry, object? pendingRequest = null)
+    {
+        lock (gate)
+        {
+            // Keep the oldest outstanding requests until they finish, and the latest outcomes in the history.
+            if (pendingRequest is not null && pendingRoutes.Count < Capacity)
+            {
+                pendingRoutes.TryAdd(pendingRequest, entry.Route);
+            }
+            if (requests.Count == Capacity)
+            {
+                requests.Dequeue();
+            }
+            requests.Enqueue(entry);
+        }
+    }
+
+    internal void Complete(object request)
+    {
+        lock (gate) pendingRoutes.Remove(request);
+    }
+
+    internal CalendarDayPreviewRequest[] SnapshotRequests()
+    {
+        lock (gate) return requests.ToArray();
+    }
+
+    internal string[] SnapshotPendingRoutes()
+    {
+        lock (gate) return pendingRoutes.Values.Order(StringComparer.Ordinal).ToArray();
+    }
+}
+
 /// <summary>
 /// Retains credential-free evidence when the Calendar day link does not lead to the Daily Summary preview (#1916):
 /// the selected day, known route shapes, allowlisted markup of the Calendar cell and Daily Summary tile, bounded
@@ -466,7 +506,7 @@ internal static partial class CalendarEvidenceVocabulary
 internal sealed partial class CalendarDayPreviewEvidence : IDisposable
 {
     internal const string EvidenceDirectoryName = "calendar-preview-failures";
-    internal const string Schema = "hvo-calendar-day-preview-failure-v2";
+    internal const string Schema = "hvo-calendar-day-preview-failure-v3";
     private const int TimelineCapacity = 256;
     private static readonly TimeSpan BrowserCallTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DefaultBudget = TimeSpan.FromSeconds(60);
@@ -485,8 +525,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
     private readonly ConcurrentQueue<TimelineEntry> timeline = new();
-    private readonly ConcurrentQueue<CalendarDayPreviewRequest> previewRequests = new();
-    private readonly ConcurrentDictionary<IRequest, string> pendingPreviewRoutes = new();
+    private readonly CalendarDayPreviewRequestLog previewRequests = new();
     private readonly ConcurrentQueue<string> eventSignals = new();
     private readonly ConcurrentDictionary<string, int> consoleLabels = new(StringComparer.Ordinal);
     private int timelineCount;
@@ -576,7 +615,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
             var navigation = entries.Any(static entry => entry.Kind == "document-request") ? "document"
                 : entries.Any(static entry => entry.Kind == "enhanced-fetch") ? "enhanced"
                 : entries.Any(static entry => entry.Kind == "navigated") ? "in-circuit" : "none-observed";
-            var previews = previewRequests.ToArray();
+            var previews = previewRequests.SnapshotRequests();
             store.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"Calendar day preview passed ({rowLabel}): assertions complete {Elapsed()} ms after the click; interactiveAtClick={interactiveAtClick}; navigation={navigation}; previewResponses={previews.Count(static request => request.Outcome == "response")}; previewFailures={previews.Count(static request => request.Outcome == "failed")}"));
         }
@@ -684,15 +723,15 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         var urlAtFailure = page.Url;
         var routeAtFailure = Route(urlAtFailure);
         var onDayAtFailure = IsSelectedDay(urlAtFailure);
-        var pendingAtFailure = pendingPreviewRoutes.Values.Order(StringComparer.Ordinal).ToArray();
+        var pendingAtFailure = previewRequests.SnapshotPendingRoutes();
         Record("failure", $"step={step} type={CalendarEvidenceVocabulary.TypeName(failure.GetType())}");
         var atFailure = await SnapshotAsync(token).ConfigureAwait(false);
         var probe = await ProbeAsync(token).ConfigureAwait(false);
 
-        long? visibleAfterSettle = null;
+        long? readyAfterSettle = null;
         var settle = Stopwatch.StartNew();
         var waitingForLoad = step == DailySummaryCalendarScenario.PreviewLoadStep;
-        var previewCondition = waitingForLoad ? "decoded preview" : "visible preview image";
+        var previewCondition = waitingForLoad ? "loaded preview image" : "visible preview image";
         var settleTimeout = (float)settleWindow.TotalMilliseconds;
         try
         {
@@ -701,8 +740,8 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
                 : page.Locator(DailySummaryCalendarScenario.PreviewImageSelector)
                     .WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = settleTimeout });
             await Bounded(wait, settleWindow + TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
-            visibleAfterSettle = settle.ElapsedMilliseconds;
-            Record("settle", FormattableString.Invariant($"{previewCondition} after {visibleAfterSettle.Value} ms"));
+            readyAfterSettle = settle.ElapsedMilliseconds;
+            Record("settle", FormattableString.Invariant($"{previewCondition} after {readyAfterSettle.Value} ms"));
         }
         catch (Exception exception) when (exception is TimeoutException or PlaywrightException ||
                                           (exception is OperationCanceledException && !token.IsCancellationRequested))
@@ -718,12 +757,12 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
             onDayAtFailure,
             onDayAfterSettle,
             (onDayAtFailure && atFailure.PreviewFailedMarker) || (onDayAfterSettle && afterSettle.PreviewFailedMarker),
-            previewRequests.ToArray(),
+            previewRequests.SnapshotRequests(),
             probe,
             ComposePageErrorSignals(eventSignals, atFailure, afterSettle),
             onDayAtFailure && atFailure.Image.Visible &&
                 (!waitingForLoad || atFailure.Image is { Complete: true, NaturalWidth: > 0 }),
-            onDayAfterSettle ? visibleAfterSettle : null,
+            onDayAfterSettle ? readyAfterSettle : null,
             onDayAfterSettle && afterSettle.DayLoading,
             failure is AssertFailedException);
         return new CalendarDayPreviewReport(
@@ -882,8 +921,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
             if (IsPreviewRequest(request))
             {
                 var entry = SanitizePreviewRequest(Elapsed(), "requested", request.Url, expectedProduct, appBaseAddress);
-                pendingPreviewRoutes.TryAdd(request, entry.Route);
-                previewRequests.Enqueue(entry);
+                previewRequests.Record(entry, request);
                 Record("preview-request", "method=" + BoundedMethod(request.Method));
             }
             else if (request.IsNavigationRequest && request.Frame == page.MainFrame)
@@ -918,7 +956,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
                 var redirected = response.Status is 301 or 302 or 303 or 307 or 308 && response.Headers.ContainsKey("location");
                 var entry = SanitizePreviewRequest(Elapsed(), redirected ? "redirected" : "response", response.Url,
                     expectedProduct, appBaseAddress, response.Status, contentType);
-                previewRequests.Enqueue(entry);
+                previewRequests.Record(entry);
                 Record(redirected ? "preview-redirect" : "preview-response",
                     string.Create(CultureInfo.InvariantCulture, $"status={response.Status} type={entry.ContentType}"));
             }
@@ -934,19 +972,25 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
     }
 
     // A response can have arrived while its image body is still being transferred.
-    private void OnRequestFinished(object? sender, IRequest request) => pendingPreviewRoutes.TryRemove(request, out _);
+    private void OnRequestFinished(object? sender, IRequest request) => CompleteRequest(request, failed: false);
+
+    private void OnRequestFailed(object? sender, IRequest request) => CompleteRequest(request, failed: true);
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Playwright event handlers must not throw into the driver connection.")]
-    private void OnRequestFailed(object? sender, IRequest request)
+    private void CompleteRequest(IRequest request, bool failed)
     {
         try
         {
-            pendingPreviewRoutes.TryRemove(request, out _);
+            previewRequests.Complete(request);
+            if (!failed)
+            {
+                return;
+            }
             if (IsPreviewRequest(request))
             {
                 var entry = SanitizePreviewRequest(Elapsed(), "failed", request.Url, expectedProduct, appBaseAddress, failure: request.Failure);
-                previewRequests.Enqueue(entry);
+                previewRequests.Record(entry);
                 Record("preview-failed", entry.Failure!);
             }
             else if (request.IsNavigationRequest && request.Frame == page.MainFrame)
@@ -956,7 +1000,7 @@ internal sealed partial class CalendarDayPreviewEvidence : IDisposable
         }
         catch (Exception)
         {
-            Record("request-failed", "unreadable");
+            Record(failed ? "request-failed" : "request-finished", "unreadable");
         }
     }
 
@@ -1335,6 +1379,8 @@ internal sealed record CalendarDayPreviewReport(
     IReadOnlyList<string> PendingPreviewRoutesAtFailure,
     string? EvidencePath)
 {
+    private bool WaitedForPreviewLoad => FailedStep == DailySummaryCalendarScenario.PreviewLoadStep;
+
     internal string Summary(string fileName)
     {
         var previews = Observation.PreviewRequests.Count == 0
@@ -1351,9 +1397,10 @@ internal sealed record CalendarDayPreviewReport(
         var image = AtFailure.Image.Present
             ? FormattableString.Invariant($"present visible={AtFailure.Image.Visible} complete={AtFailure.Image.Complete} natural={AtFailure.Image.NaturalWidth}x{AtFailure.Image.NaturalHeight}")
             : "absent";
-        var settled = Observation.ImageVisibleAfterSettleMilliseconds is { } after
-            ? FormattableString.Invariant($"visible after {after} ms")
-            : FormattableString.Invariant($"not visible within {SettleWindowMilliseconds} ms");
+        var settledState = WaitedForPreviewLoad ? "loaded" : "visible";
+        var settled = Observation.ImageReadyAfterSettleMilliseconds is { } after
+            ? FormattableString.Invariant($"{settledState} after {after} ms")
+            : FormattableString.Invariant($"not {settledState} within {SettleWindowMilliseconds} ms");
         return string.Join("; ",
             $"Calendar day preview failure evidence ({Row}): categories={string.Join(',', Categories)}",
             $"day={SelectedDay}",
@@ -1431,7 +1478,10 @@ internal sealed record CalendarDayPreviewReport(
                 writer.WriteEndObject();
             }
             writer.WriteBoolean("tileFailureMarker", Observation.PreviewFailedMarker);
-            if (Observation.ImageVisibleAfterSettleMilliseconds is { } visible) writer.WriteNumber("imageVisibleAfterSettleMs", visible);
+            if (Observation.ImageReadyAfterSettleMilliseconds is { } ready)
+            {
+                writer.WriteNumber(WaitedForPreviewLoad ? "imageLoadedAfterSettleMs" : "imageVisibleAfterSettleMs", ready);
+            }
             writer.WriteNumber("settleWindowMs", SettleWindowMilliseconds);
             writer.WriteEndObject();
             WriteSnapshot(writer, "atFailure", AtFailure);

@@ -1338,7 +1338,9 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
         }
     }
 
-    private sealed class BlockingFaultInjector(CalibrationPublicationFaultPoint target)
+    private sealed class BlockingFaultInjector(
+        CalibrationPublicationFaultPoint target,
+        CancellationToken releaseCancellationToken = default)
         : ICalibrationPublicationFaultInjector
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1351,7 +1353,8 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
                 return;
             }
             Entered.SetResult();
-            Release.Wait(TimeSpan.FromSeconds(10));
+            var timeout = releaseCancellationToken.CanBeCanceled ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(10);
+            Release.Wait(timeout, releaseCancellationToken);
         }
     }
 

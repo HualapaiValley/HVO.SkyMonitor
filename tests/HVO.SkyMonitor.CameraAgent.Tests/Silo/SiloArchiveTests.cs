@@ -92,6 +92,35 @@ public sealed class SiloArchiveTests
     }
 
     [TestMethod]
+    public async Task LegalHoldIsIndependentOfFiniteRetentionAndRequiresCustodyCredentialsToPlace()
+    {
+        var token = TestContext.CancellationToken;
+        var fixture = await SiloArchiveFixture.StartAsync(new string('a', 64), token).ConfigureAwait(false);
+        await using var lease = fixture.ConfigureAwait(false);
+        var clock = new SiloTestClock(SiloHarness.Start);
+        using var store = SiloArchiveStore.Create(fixture.Settings, clock);
+        var locator = new SiloExactLocator(store.Marker.StoreId, store.Marker.Bucket, "p/payload", "version-1");
+        var otherVersion = locator with { VersionId = "version-2" };
+        fixture.Put(locator.Key, locator.VersionId, SiloArchiveFixture.Payload);
+        fixture.Put(otherVersion.Key, otherVersion.VersionId, SiloArchiveFixture.Payload);
+        var retainUntil = clock.GetUtcNow().AddDays(1);
+        fixture.SetRetention(locator, retainUntil);
+
+        var retained = await store.ReadRetentionAsync(locator, token).ConfigureAwait(false);
+        Assert.AreEqual(retainUntil, retained.RetainUntilUtc);
+        Assert.IsFalse(retained.LegalHold);
+        Assert.IsFalse(await store.HasLegalHoldAsync(locator, token).ConfigureAwait(false));
+        Assert.IsFalse(await store.TryPlaceLegalHoldAsync(fixture.Settings, locator, token).ConfigureAwait(false));
+        Assert.AreEqual(0, fixture.LegalHoldWrites);
+
+        fixture.ConfigureCustodyCredentials();
+        Assert.IsTrue(await store.TryPlaceLegalHoldAsync(fixture.Settings, locator, token).ConfigureAwait(false));
+        Assert.AreEqual(1, fixture.LegalHoldWrites);
+        Assert.IsTrue(await store.HasLegalHoldAsync(locator, token).ConfigureAwait(false));
+        Assert.IsFalse(await store.HasLegalHoldAsync(otherVersion, token).ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task ExpiryAcceptsMaintenanceClockSkewButRefusesATamperedVersion()
     {
         var token = TestContext.CancellationToken;

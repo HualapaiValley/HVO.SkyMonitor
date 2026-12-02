@@ -125,6 +125,7 @@ public class Program
             var builder = WebApplication.CreateBuilder(args);
             DeploymentLocalSettings.AddConfiguredFile(builder.Configuration, builder.Environment.ContentRootPath);
             DeploymentKeyPerFile.AddConfiguredDirectory(builder.Configuration);
+            builder.Configuration.ValidateCameraAgentStorageConfiguration();
             var options = builder.Configuration.GetSection("CameraAgent").Get<HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions>() ?? new HVO.SkyMonitor.CameraAgent.Common.Options.CameraAgentHostOptions();
             var seed = options.FirstBootPause.Identity
                 ?? throw new InvalidOperationException("No first-boot pause is configured.");

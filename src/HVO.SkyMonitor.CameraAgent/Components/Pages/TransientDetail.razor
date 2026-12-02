@@ -9,7 +9,7 @@
 <PageTitle>Event evidence</PageTitle>
 
 <div class="transient-detail archive-main">
-    <nav class="breadcrumb" aria-label="Breadcrumb"><a href="@BackUrl">Detected events</a><span>/</span><span aria-current="page">Candidate evidence</span></nav>
+    <nav class="breadcrumb" aria-label="Breadcrumb"><a href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "Detected events" : "Back to observing day")</a><span>/</span><span aria-current="page">Candidate evidence</span></nav>
     @if (_isLoading)
     {
         <header class="event-detail-heading"><h1>Event evidence</h1></header>
@@ -18,12 +18,12 @@
     else if (_errorMessage is not null || _detail is null || _evidence is null)
     {
         <header class="event-detail-heading"><h1>Event evidence</h1></header>
-        <section class="detail-state detail-state--error" role="alert"><div><strong>Candidate unavailable</strong><p>@(_errorMessage ?? "The requested transient candidate was not found.")</p></div><a class="btn btn-outline-light" href="@BackUrl">Return to events</a></section>
+        <section class="detail-state detail-state--error" role="alert"><div><strong>Candidate unavailable</strong><p>@(_errorMessage ?? "The requested transient candidate was not found.")</p></div><a class="btn btn-outline-light" href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "Return to events" : "Back to observing day")</a></section>
     }
     else
     {
         <header class="event-detail-heading">
-            <div><p class="eyebrow">Events / Local evidence / Local camera</p><h1>@CameraAgentEventFacts.Title(_detail.AssessmentEvidence)</h1><p>@FormatTime(_evidence.RecordedUtc) · @(_evidence.Reference?.Source is null ? "Candidate recorded time; observation time unavailable" : "Source observation time")<br />Causal evidence: @_detail.CausalEvidence.State · Centered context: @(_detail.CenteredEvidence.CenteredContextConverged == true ? "Converged receipt" : "Incomplete or unavailable") · Owner review unavailable</p></div>
+            <div><p class="eyebrow">Events / Local evidence / Local camera</p><h1>@CameraAgentEventFacts.Title(_detail.AssessmentEvidence)</h1><p>@FormatTime(_evidence.RecordedUtc) · @(_evidence.Reference?.Source is null ? "Candidate recorded time; observation time unavailable" : "Source observation time")<br />Causal evidence: @_detail.CausalEvidence.State · Centered context: @(_detail.CenteredEvidence.CenteredContextConverged == true ? "Converged receipt" : "Incomplete or unavailable")</p></div>
             <div class="event-detail-status"><span class="classification-chip @CameraAgentEventFacts.ClassificationKey(_detail.AssessmentEvidence)">@CameraAgentEventFacts.Classification(_detail.AssessmentEvidence)</span><span>Local candidate</span></div>
         </header>
         <div class="event-media-tabs" role="tablist" aria-label="Event evidence media" aria-describedby="event-media-reason">
@@ -69,14 +69,14 @@
                     {
                         <span>Retained assessment. Local detector authority: @(_detail.AssessmentEvidence.Authority ?? "not recorded"). Method: @FormatList(_detail.AssessmentEvidence.Methods). The score is not a calibrated probability or owner review. Uncertainty is not recorded.</span>
                     }
-                    else { <span>Local assessment: @_detail.AssessmentEvidence.State. Classification, method and detector authority are unavailable. Owner review is unavailable.</span> }
+                    else { <span>Local assessment: @_detail.AssessmentEvidence.State. Classification, method and detector authority are unavailable.</span> }
                 </dd></div>
             </dl></article>
             <article class="science-panel"><header><h2>Physical trajectory</h2><span>Single-camera limitation</span></header><div class="trajectory-unresolved">No correlated physical trajectory</div><dl class="science-facts">
                 @foreach (var quantity in new[] { "Physical speed", "Event altitude", "Ground track", "Impact location" }) { <div><dt>@quantity <i class="science-value-kind unresolved">Unresolved</i></dt><dd>Requires genuine correlation</dd></div> }
             </dl></article>
         </section>
-        <section class="satellite-assessment archive-panel" aria-labelledby="orbital-heading"><header><div><h2 id="orbital-heading">Orbital match evidence</h2><p>Unavailable. No exact orbital-correlation assessment is retained for this candidate.</p></div><span class="hvo-chip">Not produced</span></header><p>Predicted geometry alone cannot establish optical visibility or reject a local candidate.</p><button class="btn btn-outline-light" type="button" disabled aria-describedby="orbital-reason">Inspect orbital assessment</button><p id="orbital-reason">Orbital assessment is not available on this camera.</p></section>
+        <TransientSatelliteReview @key="CandidateId" CandidateId="CandidateId" Preview="CausalPreview" />
         <section class="event-review-grid">
             <article class="archive-panel"><header><div><h2>Evidence provenance</h2><p>Technical identity remains secondary.</p></div><span>Retained local record</span></header><ul class="evidence-list"><li><strong>Candidate ID</strong><span><code>@_detail.Candidate.CandidateId</code></span></li><li><strong>Event ID</strong><span><code>@_detail.Candidate.EventId</code></span></li><li><strong>Assessment ID</strong><span><code>@FormatGuid(_detail.AssessmentEvidence.AssessmentId)</code></span></li><li><strong>Detector methods</strong><span>@FormatList(_detail.CausalEvidence.Methods)</span></li><li><strong>Extraction identity</strong><span><code>@(_detail.CenteredEvidence.IdentitySha256 ?? _detail.CausalEvidence.IdentitySha256 ?? "Not recorded")</code></span></li>
                 @if (_evidence.Reference?.Capture is { } reference)

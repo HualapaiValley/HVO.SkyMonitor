@@ -73,6 +73,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     {
         get
         {
+            if (ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is { } day) return day;
             var value = ReturnUrlHelper.NormalizeReturnUrl(ReturnUrl);
             return string.Equals(value, "/gallery", StringComparison.Ordinal) ||
                 value.StartsWith("/gallery?", StringComparison.Ordinal)
@@ -160,7 +161,14 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     private async Task LoadCaptureNavigationAsync(Guid captureId, long generation, CancellationToken cancellationToken)
     {
-        if (!TryBuildArchiveQuery(BackUrl, out var query))
+        var rangeUrl = BackUrl;
+        if (ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is { } selected)
+        {
+            var calendar = SiteServices.GetService<IObservingDayCalendarProvider>()?.Current ?? ObservingDayCalendar.ForDeployment(null);
+            if (ArchiveCalendarPage.ResolveDayReturn(selected, calendar) is not { } day) return;
+            rangeUrl = ArchiveCalendarPage.CapturesUrl(day);
+        }
+        if (!TryBuildArchiveQuery(rangeUrl, out var query))
         {
             return;
         }

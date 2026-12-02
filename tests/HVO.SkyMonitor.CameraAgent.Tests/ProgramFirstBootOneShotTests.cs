@@ -1,6 +1,7 @@
 using System.Text.Json;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests;
 
@@ -24,8 +25,7 @@ public sealed class ProgramFirstBootOneShotTests
         {
             var pause = Guid.NewGuid();
             // A web host would try to listen on port 1 and fail; the one-shot mode returns before any is built.
-            string[] args = [FirstBootStateInitializer.Argument, $"--CameraAgent:RawIngressRoot={root.FullName}",
-                $"--CameraAgent:FirstBootPause:Id={pause:D}", "--urls=http://127.0.0.1:1"];
+            string[] args = [.. FirstBootArguments(root.FullName), $"--CameraAgent:FirstBootPause:Id={pause:D}"];
 
             var (exit, output) = await RunMainAsync(args).ConfigureAwait(false);
             var (again, repeated) = await RunMainAsync(args).ConfigureAwait(false);
@@ -55,12 +55,33 @@ public sealed class ProgramFirstBootOneShotTests
         var root = Directory.CreateTempSubdirectory("hvo-first-boot-one-shot-");
         try
         {
-            var (exit, output) = await RunMainAsync(
-                [FirstBootStateInitializer.Argument, $"--CameraAgent:RawIngressRoot={root.FullName}", "--urls=http://127.0.0.1:1"]).ConfigureAwait(false);
+            var (exit, output) = await RunMainAsync(FirstBootArguments(root.FullName)).ConfigureAwait(false);
 
             Assert.AreEqual(2, exit, output);
             Assert.AreEqual("{\"outcome\":\"refused\",\"reason\":\"first-boot-state-unavailable\"}", output.Trim());
             Assert.IsFalse(File.Exists(Path.Combine(root.FullName, "journal", "raw-ingress.db")), "Nothing is persisted.");
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = "The installer runs CameraAgent's one-shot mode on Linux hosts only.")]
+    public async Task TheOneShotArgument_RefusesRetiredStorageSettingsBeforeWritingState()
+    {
+        var root = Directory.CreateTempSubdirectory("hvo-first-boot-one-shot-");
+        try
+        {
+            string[] args = [.. FirstBootArguments(root.FullName), $"--CameraAgent:FirstBootPause:Id={Guid.NewGuid():D}",
+                "--CameraAgent:DerivedProductLifecycle:Enabled=true"];
+
+            var (exit, output) = await RunMainAsync(args).ConfigureAwait(false);
+
+            Assert.AreEqual(2, exit, output);
+            Assert.AreEqual("{\"outcome\":\"refused\",\"reason\":\"first-boot-state-unavailable\"}", output.Trim());
+            Assert.IsFalse(Directory.Exists(Path.Combine(root.FullName, "journal")));
         }
         finally
         {
@@ -85,6 +106,12 @@ public sealed class ProgramFirstBootOneShotTests
         Assert.AreEqual("io-failure", Program.SiloRecoveryRefusalReason(new IOException("private")));
         Assert.AreEqual("recovery-failed", Program.SiloRecoveryRefusalReason(new InvalidOperationException("private")));
     }
+
+    private static string[] FirstBootArguments(string rawRoot) =>
+    [
+        FirstBootStateInitializer.Argument, $"--CameraAgent:RawIngressRoot={rawRoot}", "--urls=http://127.0.0.1:1",
+        .. new SiloInfrastructureFixture.Bucket().Configuration.Select(static setting => $"--{setting.Key}={setting.Value}")
+    ];
 
     private static async Task<(int ExitCode, string Output)> RunMainAsync(string[] args)
     {

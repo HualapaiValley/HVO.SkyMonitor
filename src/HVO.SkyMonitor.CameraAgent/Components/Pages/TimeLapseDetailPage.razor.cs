@@ -11,6 +11,9 @@ public sealed partial class TimeLapseDetailPage : SiteTimeComponent, IDisposable
     private string? _message;
     private bool _loading = true;
     [Inject] internal ICameraAgentNightlyProductUiService Products { get; set; } = default!;
+    [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
+    public string? DayReturn { get; set; }
+
     [Parameter] public Guid ProductId { get; set; }
 
     protected override async Task OnParametersSetAsync()

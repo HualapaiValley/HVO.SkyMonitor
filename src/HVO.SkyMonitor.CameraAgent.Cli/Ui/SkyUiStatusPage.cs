@@ -240,7 +240,7 @@ internal sealed class SkyUiStatusPage : SkyUiPage
             var total = SkyJson.Integer(store, "totalBytes");
             var pressure = SkyJson.Boolean(store, "isUnderPressure") == true;
             var percent = free is { } f && total is { } t && t > 0 ? $" ({SkyCliFormat.Number(100.0 * f / t, "0")}% free)" : string.Empty;
-            var retention = SkyJson.Integer(store, "effectiveRetentionDays") is { } days ? $", kept {days} d" : string.Empty;
+            var retention = SkyJson.Integer(store, "effectiveRetentionDays") is > 0 and var days ? $", kept {days} d" : string.Empty;
             return new SkyUiField(SkyJson.Text(store, "alias") ?? "storage",
                 $"{SkyCliFormat.Bytes(free)} free of {SkyCliFormat.Bytes(total)}{percent}{retention}{(pressure ? ", UNDER PRESSURE" : string.Empty)}",
                 pressure ? HvoTone.Danger : HvoTone.Text);

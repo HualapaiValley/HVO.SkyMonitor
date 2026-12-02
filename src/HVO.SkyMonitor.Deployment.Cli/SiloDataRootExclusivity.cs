@@ -25,9 +25,14 @@ internal sealed class SiloDataRootExclusivity
     private static readonly Func<string, string> DefaultMountTableReader = static process => File.ReadAllText($"/proc/{process}/mountinfo");
 
     /// <summary>
-    /// Reads the mount table <c>/proc/&lt;process&gt;/mountinfo</c> of <c>self</c> or of a process ID; throws when it cannot
-    /// be read. Tests can override the reader for the current async flow. Assign <see langword="null"/> to restore it.
+    /// Reads <c>/proc/&lt;process&gt;/mountinfo</c> for <c>self</c> or a process ID and throws if it cannot read the mount table.
+    /// Tests can override the reader.
     /// </summary>
+    /// <remarks>
+    /// <see cref="AsyncLocal{T}"/> isolates override changes across sibling async flows. Child tasks started within the
+    /// override scope inherit its value through normal <see cref="ExecutionContext"/> flow. Reset the override to
+    /// <see langword="null"/> in a <c>finally</c> block to restore the default.
+    /// </remarks>
     [AllowNull]
     internal static Func<string, string> ReadMountTable
     {

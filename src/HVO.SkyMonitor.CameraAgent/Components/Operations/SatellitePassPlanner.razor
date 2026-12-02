@@ -7,7 +7,7 @@
         <span class="state-chip pending">Planning only</span>
     </header>
     <p class="satellite-note">Orbital data credit: @CelesTrakGpSource.UnderlyingLineage.</p>
-    <p class="satellite-note">Pass times use the geometric horizon and your minimum elevation. Selected passes show Sun and Moon context separately from satellite illumination. Satellite brightness, optical visibility, cloud conditions and physical orbit uncertainty are unknown here.</p>
+    <p class="satellite-note">Pass times use the geometric horizon and your minimum elevation. Geometric Sun altitude marks day at 0° and above, night at −18° and below, and twilight between. Selected passes also show Moon context. Satellite illumination, brightness, optical visibility, cloud conditions and physical orbit uncertainty are unknown here.</p>
     @if (ContextLoading)
     {
         <p role="status">Waiting for the selected site, rig and UTC instant.</p>
@@ -63,11 +63,24 @@
                         @foreach (var row in Rows)
                         {
                             var pass = row.Pass;
+                            var directions = row.AnchorDirections;
                             <tr @key="pass.ProductSha256" class="@(_selected?.Pass.ProductSha256 == pass.ProductSha256 ? "selected" : null)">
                                 <td><button type="button" class="text-button satellite-select" aria-pressed="@(_selected?.Pass.ProductSha256 == pass.ProductSha256 ? "true" : "false")" @onclick="() => SelectAsync(row)">@row.DisplayName / NORAD @pass.Lineage.ObjectIdentity.CatalogNumber</button></td>
-                                <td><strong>@Boundary(pass.StartBoundary, true)</strong><br />@Timestamp(pass.PassInterval.StartUtc)</td>
-                                <td>@Timestamp(pass.PeakUtc)<br /><strong>@Number(pass.MaximumElevationDegrees)°</strong></td>
-                                <td><strong>@Boundary(pass.EndBoundary, false)</strong><br />@Timestamp(pass.PassInterval.EndUtc)</td>
+                                <td>
+                                    <strong>@Boundary(pass.StartBoundary, true)</strong><br />@Timestamp(pass.PassInterval.StartUtc)
+                                    <br /><span class="pass-anchor-direction">@AnchorDirection(directions?.Start)</span>
+                                    <br /><span class="pass-anchor-solar-context">@AnchorSolar(pass.Observer, pass.PassInterval.StartUtc, directions?.Start)</span>
+                                </td>
+                                <td>
+                                    @Timestamp(pass.PeakUtc)<br /><strong>@Number(pass.MaximumElevationDegrees)°</strong>
+                                    <br /><span class="pass-anchor-direction">@AnchorDirection(directions?.Peak)</span>
+                                    <br /><span class="pass-anchor-solar-context">@AnchorSolar(pass.Observer, pass.PeakUtc, directions?.Peak)</span>
+                                </td>
+                                <td>
+                                    <strong>@Boundary(pass.EndBoundary, false)</strong><br />@Timestamp(pass.PassInterval.EndUtc)
+                                    <br /><span class="pass-anchor-direction">@AnchorDirection(directions?.End)</span>
+                                    <br /><span class="pass-anchor-solar-context">@AnchorSolar(pass.Observer, pass.PassInterval.EndUtc, directions?.End)</span>
+                                </td>
                                 <td>Original start @SignedHours(pass.Lineage.StartEpochAgeHours)<br />Original end @SignedHours(pass.Lineage.EndEpochAgeHours)<br />@pass.Lineage.Freshness / @pass.Lineage.SourceValidity<br />@pass.Status / @pass.Reason</td>
                             </tr>
                         }

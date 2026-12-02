@@ -52,9 +52,11 @@ public sealed class CustomScriptRegistration
         OutputBytes is >= 256 and <= 1_048_576;
 
     /// <summary>Opaque identity only. No script text, command, path or argument is stored in TaskTarget.</summary>
-    public string Target => string.Concat(Id, ".", CaptureContractJson.ComputeCanonicalJsonSha256(new
+    public string Target => TargetFor(CustomScriptSyscallPolicy.Native);
+
+    internal string TargetFor(CustomScriptSyscallPolicy policy) => string.Concat(Id, ".", CaptureContractJson.ComputeCanonicalJsonSha256(new
     {
-        Policy = "hvo-custom-script-linux-x64-v4",
+        Policy = policy.Identity,
         Id,
         Interpreter,
         Content,

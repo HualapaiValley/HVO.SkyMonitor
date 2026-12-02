@@ -382,11 +382,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
             services, archive, satelliteWork, fixture.Time, logger);
         if (diverged)
         {
-            using var connection = await storage.Index.OpenConnectionAsync(token).ConfigureAwait(false);
-            using var command = connection.CreateCommand();
-            command.CommandText = "UPDATE catalog_cursor SET generation = MAX(generation, 1), sequence = sequence + 1, sha256 = $sha WHERE cursor_key = 1;";
-            command.Parameters.AddWithValue("$sha", SiloHash.Sha256("diverged-cursor"u8));
-            Assert.AreEqual(1, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
+            await DivergeRetentionCatalogAsync(storage, sequenceAdvance: 1, token).ConfigureAwait(false);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             await worker.StartAsync(deadline.Token).ConfigureAwait(false);
             try
@@ -407,6 +403,62 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         }
         Assert.IsFalse(File.Exists(expired));
         Assert.IsTrue(File.Exists(fresh));
+    }
+
+    [TestMethod]
+    public async Task ArchiveReconciliationLogsCatalogDivergenceAndRetainsThePendingRelease()
+    {
+        using var fixture = CreateFixture(new());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        var bucket = new SiloInfrastructureFixture.Bucket();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(bucket.Configuration)
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["CameraAgent:RawIngressRoot"] = fixture.Root }).Build();
+        var logger = new RetentionDivergenceLogger();
+        var services = new ServiceCollection().AddLogging().AddCameraAgentInfrastructure(configuration)
+            .AddSingleton<ILogger<SiloRetentionWorker>>(logger);
+        bucket.RegisterInstalledStorage(services);
+        using var provider = services.BuildServiceProvider();
+        var storage = provider.GetRequiredService<SiloInstalledStorage>();
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        await storage.Retention.SetPolicyAsync(new(true, []), token).ConfigureAwait(false);
+
+        var survivor = new SiloReserveSurvivorRecord("archive-reservation",
+            new(SiloIdentityKind.Member, "capture", "revision", SiloHash.Sha256("data"u8), 4),
+            new("archive", "archive-bucket", "key", "version"), fixture.Time.GetUtcNow());
+        var pending = new SiloPendingSurvivorRelease("settled-attempt", [survivor], RequiresVerification: false);
+        await new SiloRetentionState([], PendingSurvivorReleases: [pending]).WriteAsync(storage.PhysicalState, token).ConfigureAwait(false);
+        // The release appends one segment before checking the catalog, so leave the cursor ahead of that segment.
+        await DivergeRetentionCatalogAsync(storage, sequenceAdvance: 2, token).ConfigureAwait(false);
+
+        // Raw admissions remain uninitialized so the local sweep cannot reach catalog reconciliation.
+        Assert.IsFalse(provider.GetRequiredService<RawCaptureIngress>().SiloAdmissionsReady);
+        var worker = provider.GetRequiredService<SiloRetentionWorker>();
+        await worker.StartAsync(token).ConfigureAwait(false);
+        try
+        {
+            Assert.IsNull(await logger.Divergence.Task.WaitAsync(token).ConfigureAwait(false));
+            Assert.IsFalse(worker.ExecuteTask!.IsCompleted);
+            Assert.IsNotNull(await storage.State.ReadOperationAsync("retention-release:" + pending.AttemptId, token).ConfigureAwait(false));
+            var retained = Assert.ContainsSingle(SiloRetentionState.Read(storage.PhysicalState).SurvivorReleases);
+            Assert.AreEqual(pending.AttemptId, retained.AttemptId);
+            Assert.AreEqual(survivor, Assert.ContainsSingle(retained.Survivors));
+        }
+        finally
+        {
+            await worker.StopAsync(token).ConfigureAwait(false);
+        }
+        Assert.IsTrue(worker.ExecuteTask.IsCompletedSuccessfully);
+    }
+
+    private static async Task DivergeRetentionCatalogAsync(SiloInstalledStorage storage, int sequenceAdvance, CancellationToken token)
+    {
+        using var connection = await storage.Index.OpenConnectionAsync(token).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE catalog_cursor SET generation = MAX(generation, 1), sequence = sequence + $advance, sha256 = $sha WHERE cursor_key = 1;";
+        command.Parameters.AddWithValue("$advance", sequenceAdvance);
+        command.Parameters.AddWithValue("$sha", SiloHash.Sha256("diverged-cursor"u8));
+        Assert.AreEqual(1, await command.ExecuteNonQueryAsync(token).ConfigureAwait(false));
     }
 
     private sealed class RetentionDivergenceLogger : ILogger<SiloRetentionWorker>
