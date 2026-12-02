@@ -13,8 +13,20 @@
     },
     "populationAudit": {
       "verdict": "blocked",
-      "note": "Illustrative selection constants only.",
+      "note": "Illustrative cohort references and selection constants. No comparisons were measured.",
       "results": {
+        "coverage": {
+          "geo": {
+            "reference": "Active-group GEO orbit-class derivation (illustrative only).",
+            "objects": null,
+            "missingFromActive": null
+          },
+          "celestrakGeoGroup": {
+            "reference": "CelesTrak Active Geosynchronous (GROUP=geo, illustrative only).",
+            "objects": null,
+            "missingFromActive": null
+          }
+        },
         "selectionWindow": {
           "minimumEpochOffsetHours": -24,
           "maximumEpochOffsetHours": 168,

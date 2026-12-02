@@ -38,8 +38,11 @@ six hours and uses a stable per-installation phase offset of less than 30 minute
    [Fetch client](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/CelesTrakGpClient.cs)
 2. **Observe stop and recovery behavior.** Stop on any non-200, including
    `403` and `429` on the shared egress. Stop also when the status is invalid
-   or a possibly dispatched request has no durable outcome. Record the
-   status when known, halt, investigation and explicit operator resume.
+   or a possibly dispatched request has no durable outcome. For an
+   `Interrupted` attempt without a recorded HTTP status, set `providerHalted`
+   to `true`. Use `providerHalted: false` on an `Interrupted` attempt only
+   after durably recording a valid HTTP 200. Record the status when known,
+   halt, investigation and explicit operator resume.
    Respect the two-hour floor after resume. For `5xx`, also wait at least
    **900 seconds from the recorded response**. Both time limits survive
    restart and apply to manual attempts. A durably recorded transport failure
@@ -56,12 +59,15 @@ six hours and uses a stable per-installation phase offset of less than 30 minute
    Preserve parser and normalizer identity, sanitized source metadata, and
    the credit **US Space Force / Space-Track public GP data via CelesTrak**.
    Leave an unavailable provider generation time unknown. Mark unavailable
-   wire sizes with `null` and explain instrumentation gaps. Record no
-   content encoding as `identity`, and unobserved coding as `null`. Report
-   sample counts and ranges by coding. The client allows up to
-   30 seconds and 32 MiB each for wire and decoded body, with identity or
-   one checked gzip member. A snapshot is bounded to 100,000 records,
-   128 MiB of normalized payload and 1 MiB of manifest.
+   wire sizes with `null` and explain instrumentation gaps. When a completed
+   HTTP 200 response has no `Content-Encoding` header,
+   `OrbitalFetchResult.ContentEncoding` is `null`. Record `"identity"` in the
+   manifest's `contentCoding` field. Use JSON `null` for unobserved coding,
+   such as on a transport failure or a `5xx` halt. Report sample counts and
+   ranges by coding. The client allows up to 30 seconds and 32 MiB each for
+   wire and decoded body, with identity or one checked gzip member. A snapshot
+   is bounded to 100,000 records, 128 MiB of normalized payload and 1 MiB of
+   manifest.
    [Fetch evidence](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/OrbitalFetchResult.cs) ·
    [Candidate construction](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/CelesTrakGpNormalizer.cs) ·
    [Snapshot and reader contract](../contracts/orbital-elements-v1.md#snapshot-and-validated-reader)
@@ -111,9 +117,12 @@ six hours and uses a stable per-installation phase offset of less than 30 minute
 **Pass** `liveCsv` after the three valid publications, recorded parse and
 candidate timings and size/count checks, a reconciled egress ledger with
 zero conditional requests or retries, and the offline check. In the manifest,
-`attempts` orders the combined egress ledger by durable start. Use the recorded
-response time for a halt's `settledAt` and include its `operatorResumedAt` if
-resumed. Attach `csv` only to measured publications from the chosen installation.
+`attempts` orders the combined egress ledger by durable start. Use the
+recorded HTTP response time for a halt's `settledAt`. For an `Interrupted`
+attempt halted without a recorded response, use the UTC timestamp when the
+attempt was durably settled with the provider halted. Include
+`operatorResumedAt` if the operator resumed. Attach `csv` only to measured
+publications from the chosen installation.
 `minimumAttemptGapSeconds` is the smallest adjacent start gap rounded down to
 whole seconds. Keep supporting windows, change tables, load/size measurements,
 request evidence and the offline result in `live-csv.json`.
@@ -131,7 +140,8 @@ provider-compliant request budget. Keep the installed scope on `active`.
 | --- | --- |
 | `active` | Distinct-object denominator, record count, ISS and Starlink representation, and known population exclusions |
 | `visualBright` and `starlink` | The provider's `visual` “100 (or so) Brightest” list and its Starlink group. Retain intersection and missing-from-active counts. The brightness listing is a population reference only. |
-| `leo`, `meo`, `geo` and `heo` | LEO, MEO, GEO and highly elliptical orbit cohorts. Cite the retained catalog's classification or the versioned derivation and its thresholds. Identify any overlap and unclassified objects. The provider's `geo` group is Active Geosynchronous and has its own coverage. |
+| `leo`, `meo`, `geo` and `heo` | LEO, MEO, GEO and highly elliptical orbit breakdowns of `active`. Cite the retained catalog's classification or the versioned derivation and its thresholds. Identify any overlap and unclassified objects. |
+| `celestrakGeoGroup` (optional) | CelesTrak's Active Geosynchronous provider group (`GROUP=geo`). Record its coverage and missing-from-active count at the common cutoff. |
 | `inactivePayloads`, `rocketBodies`, `debris` and `analyst` | Assess access, terms, identifiers, overlap and gaps, including named debris groups and the Analyst Satellites list where eligible. Track attached and unattached rocket bodies. Account for analyst number reuse and missing aliases before equating identities. |
 
 For each cohort report unique objects, records, intersection and both set
@@ -166,12 +176,15 @@ and resources, and #1166 owns on-sky and target-hardware qualification,
 including architecture/publish-mode claims such as Native AOT on the intended
 target. [Qualification owners and evidence](../planning/orbital-data-decision-527.md#remaining-research-and-qualification)
 
-**Pass** `populationAudit` when all listed cohorts have evidence or documented
-access/coverage gaps, at least one wider comparison has measured counts, and
-there are zero GP boundary violations. Record the owner's resolved **Additional
-population coverage** decision, with approved scope/exclusions, actor, date
-and evidence reference. Put source tables, set differences and replay results in
-`population-audit.json`. The decision may decline broader adoption.
+**Pass** `populationAudit` when each required cohort has evidence or a
+documented access or coverage gap, at least one external comparison has
+measured counts, and there are zero GP boundary violations. The eligible
+external cohorts are `visualBright`, `starlink`, `celestrakGeoGroup`,
+`inactivePayloads`, `rocketBodies`, `debris` and `analyst`. Record the owner's
+resolved **Additional population coverage** decision, with approved
+scope/exclusions, actor, date and evidence reference. Put source tables,
+set differences and replay results in `population-audit.json`. The decision
+may decline broader adoption.
 
 ## Phase 3 · Supplemental source and policy approval gate
 
@@ -180,7 +193,8 @@ current GP, historical GP or catalog metadata is eligible. Record data origin,
 format/model, freshness, auth, outage behavior, rate limits, exact dated
 terms and attribution. Use only each site's operator-owned account and
 keep its credentials local. If separately enabled after approval, poll at
-most once per hour at a randomized minute away from the hour boundaries.
+most once per hour at a randomized minute away from the top and bottom of the
+hour (:00 and :30).
 Shared HVO credentials are prohibited. As a conservative application of
 the Space-Track User Agreement, keep direct downloads, normalized data,
 derived outputs and backups at the account holder's site. **Redistribution
@@ -240,8 +254,9 @@ approval references in the decision record before sealing it.
 and both operator and owner sign-offs are recorded. A passing phase requires
 its named bundle member. Enter a non-blank `note` for a phase without `results`.
 Use `fail` for a measured violation and `blocked` for missing evidence or approval.
-The run passes exactly when all phases pass. A run marked `fail` requires at
-least one failed phase. The [Draft 2020-12 schema](live-orbital-qualification-evidence.schema.json)
+Set the run verdict to `fail` if any phase fails, `blocked` if no phase fails
+and at least one is blocked, and `pass` if all phases pass.
+The [Draft 2020-12 schema](live-orbital-qualification-evidence.schema.json)
 enforces the phase gates even in partial runs. The [synthetic example](examples/live-orbital-qualification-evidence.example.json)
 illustrates a blocked manifest with an empty inventory. Keep #527 open
 until the live evidence and signed decision are recorded.

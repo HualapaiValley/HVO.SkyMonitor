@@ -59,35 +59,20 @@
       "else": {"properties": {"verdict": {"enum": ["fail", "blocked"]}}}
     },
     {
-      "if": {"properties": {"verdict": {"const": "fail"}}},
-      "then": {
-        "anyOf": [
-          {
-            "properties": {
-              "phases": {"properties": {"liveCsv": {"properties": {"verdict": {"const": "fail"}}}}}
-            }
-          },
-          {
-            "properties": {
-              "phases": {
-                "properties": {"populationAudit": {"properties": {"verdict": {"const": "fail"}}}}
-              }
-            }
-          },
-          {
-            "properties": {
-              "phases": {
-                "properties": {"supplementalPolicy": {"properties": {"verdict": {"const": "fail"}}}}
-              }
-            }
-          },
-          {
-            "properties": {
-              "phases": {"properties": {"integrity": {"properties": {"verdict": {"const": "fail"}}}}}
-            }
+      "if": {
+        "properties": {
+          "phases": {
+            "anyOf": [
+              {"properties": {"liveCsv": {"properties": {"verdict": {"const": "fail"}}}}},
+              {"properties": {"populationAudit": {"properties": {"verdict": {"const": "fail"}}}}},
+              {"properties": {"supplementalPolicy": {"properties": {"verdict": {"const": "fail"}}}}},
+              {"properties": {"integrity": {"properties": {"verdict": {"const": "fail"}}}}}
+            ]
           }
-        ]
-      }
+        }
+      },
+      "then": {"properties": {"verdict": {"const": "fail"}}},
+      "else": {"properties": {"verdict": {"enum": ["pass", "blocked"]}}}
     },
     {
       "if": {"properties": {"executionMode": {"const": "synthetic-example"}}},
@@ -226,6 +211,12 @@
           }
         },
         {
+          "if": {
+            "properties": {"outcome": {"const": "Interrupted"}, "providerHalted": {"const": false}}
+          },
+          "then": {"properties": {"httpStatus": {"const": 200}}}
+        },
+        {
           "if": {"required": ["operatorResumedAt"]},
           "then": {"properties": {"providerHalted": {"const": true}}}
         },
@@ -330,7 +321,10 @@
                       {
                         "properties": {"starlink": {"properties": {"objects": {"type": "integer"}}}}
                       },
-                      {"properties": {"geo": {"properties": {"objects": {"type": "integer"}}}}},
+                      {
+                        "required": ["celestrakGeoGroup"],
+                        "properties": {"celestrakGeoGroup": {"properties": {"objects": {"type": "integer"}}}}
+                      },
                       {
                         "properties": {"inactivePayloads": {"properties": {"objects": {"type": "integer"}}}}
                       },
@@ -378,6 +372,7 @@
             "meo": {"$ref": "#/$defs/groupAudit"},
             "geo": {"$ref": "#/$defs/groupAudit"},
             "heo": {"$ref": "#/$defs/groupAudit"},
+            "celestrakGeoGroup": {"$ref": "#/$defs/groupAudit"},
             "inactivePayloads": {"$ref": "#/$defs/groupAudit"},
             "rocketBodies": {"$ref": "#/$defs/groupAudit"},
             "debris": {"$ref": "#/$defs/groupAudit"},
