@@ -170,12 +170,22 @@ jobs:
           rpds-py==0.30.0 --hash=sha256:47f236970bccb2233267d89173d3ad2703cd36a0e2a6e92d0560d333871a3d23
           typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548
           WAVE4_REQUIREMENTS
+          python3 -I - <<'WAVE4_PYTHON'
+          from importlib.metadata import version
+
+          import jsonschema
+
+          installed_version = version("jsonschema")
+          if installed_version != "4.26.0":
+              raise SystemExit(f"Wave 4 requires jsonschema 4.26.0, found {installed_version}")
+          WAVE4_PYTHON
           ./scripts/test:wave4-silo-evidence
           ./scripts/test:wave4-release-verifier
           ./scripts/test:wave4-evidence-packager
           ./scripts/test:wave4-restore-campaign
           ./scripts/test:wave4-plan-verifier-parity
           ./scripts/test:wave4-adoption-report
+          ./scripts/test:silo-power-loss-windows
       - name: Validate changelog fragments
         run: |
           ./scripts/release:changelog --check

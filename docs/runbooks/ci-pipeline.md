@@ -436,7 +436,7 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 | **Change Classification** | Fail-closed selection of the full matrix for pushes and behavior-affecting pull requests or reduced mode for explicitly allowlisted documentation/developer-environment pull requests. |
 | **Catalog Contracts** | Full-mode hosted build and smoke validation of the exact HYG 4.4 production catalog contracts, retained as a one-day workflow artifact, followed by the offline HYG 4.4 reproducibility regression on the input that build fetched and verified (see [Catalog Reproducibility](#catalog-reproducibility)). Skipped in classified reduced mode. |
 | **Catalog Reproducibility** | Full-mode hosted rebuild of the two catalog test fixtures and of the approved HYG 4.4 and OpenNGC catalogs from their pinned, verified inputs, under both SQLite `secure_delete` connection defaults. Runs when the classifier's `catalog_recipe` output selects it. Other plans require a `skipped` result. |
-| **Quality** | The full-history [secret scan](#secret-scan), workflow lint, syntax and documentation audits, the Unit-selection completeness control, lightweight environment/classification contracts, and Compose validation run in every selected Quality job. Full mode also enforces formatting, package vulnerability and deprecation policy, and pinned .NET tools. The 45-minute qualification job budget covers formatting, the control contracts, and the package audit. |
+| **Quality** | The full-history [secret scan](#secret-scan), workflow lint, syntax and documentation audits, the Unit-selection completeness control, lightweight environment/classification contracts, and Compose validation run in every selected Quality job. The classifier selects the [Wave 4 offline contract tests](#wave-4-offline-contract-tests) for affected inputs. Full mode also enforces formatting, package vulnerability and deprecation policy, and pinned .NET tools. The 45-minute qualification job budget covers formatting, the control contracts, and the package audit. |
 | **Deployment Contracts** | The installer qualification checks and Silo qualifier containment fixture run whenever the classifier selects deployment. The classifier also selects the exhaustive catalog and disposable offline installer suites for affected paths. Pushes, merge groups and manual full qualification run both suites. |
 | **Build** | Warning-clean solution Debug and Release builds plus complete, disjoint behavioral category discovery. The discovery audit checks Unit project membership against `tests/unit-test-projects.json` across the solution, including for component plans. Skipped only in classified reduced mode. |
 | **Unit Tests** | Unit cases in the active assemblies with an intentionally invalid Docker endpoint. Two [supplemental Unit selections](#supplemental-unit-selections) write TRX only. The complete solution plan runs this job. Component plans run the selections in their active lanes. A 45-minute full-qualification job budget covers restore/build, the serial test/coverage selections and evidence upload. |
@@ -487,6 +487,22 @@ output selects it. On a PR that output is `true` when the change touches `script
 `scripts/ci:classify`). Deleting one of those paths selects it too. Pushes, missing commits, empty ranges, failed or
 malformed diffs, missing or non-regular tree entries, missing outputs and classifier-step failures all run it: only a
 successful, explicit `false` skips it. It takes a few seconds.
+
+## Wave 4 Offline Contract Tests
+
+The six `scripts/test:wave4-*` suites cover Silo evidence, release verification,
+evidence packaging, the restore campaign, plan-verifier parity, and adoption
+reporting. `scripts/test:silo-power-loss-windows` checks the power-loss evidence
+contract. Both workflows verify that the isolated, hash-pinned Python environment
+can import `jsonschema` 4.26.0 before running any suite.
+
+Development v1 runs the suites in the hosted **Wave 4 Contracts** job with a
+five-minute budget, including on draft pull requests. Preflight requires that
+job to succeed. Full qualification runs the same suites in **Quality**. For PRs,
+`scripts/ci:classify` selects them for changes to Wave 4 tooling, qualification
+documents and schemas, Silo power-loss tooling, or CI wiring. Pushes, merge
+groups, and manual full qualification select the suites by default. A
+successful classification with an explicit `wave4_contracts=false` omits them.
 
 ## Catalog Reproducibility
 

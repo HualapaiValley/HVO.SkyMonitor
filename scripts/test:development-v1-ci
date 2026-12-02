@@ -153,21 +153,23 @@ classifier_run_line = (
 )
 
 
+preflight_checkout_condition = "steps.checkout.outcome == 'success'"
+preflight_contract_prefix = "if: ${{ !cancelled() && " + preflight_checkout_condition + " && "
 contract_condition = (
-    "if: ${{ !cancelled() && (steps.classify.outcome != 'success' || "
+    preflight_contract_prefix + "(steps.classify.outcome != 'success' || "
     "steps.classify.outputs.secret_scan_contract != 'false') }}"
 )
 
 
 release_scripts_condition = (
-    "if: ${{ !cancelled() && (steps.classify.outcome != 'success' || "
+    preflight_contract_prefix + "(steps.classify.outcome != 'success' || "
     "steps.classify.outputs.release_scripts != 'false') }}"
 )
 
 wave4_title = "Test Wave 4 offline contracts"
 wave4_required_step = "Require Wave 4 contract validation"
 wave4_required_command = 'test "$WAVE4_RESULT" = success'
-wave4_required_condition = "${{ !cancelled() }}"
+wave4_required_condition = "always()"
 wave4_conditions = {
     "wave4-contracts": ("${{ !cancelled() && (steps.classify.outcome != 'success' || "
                         "steps.classify.outputs.wave4_contracts != 'false') }}"),
@@ -180,6 +182,7 @@ wave4_suites = [
     "./scripts/test:wave4-restore-campaign",
     "./scripts/test:wave4-plan-verifier-parity",
     "./scripts/test:wave4-adoption-report",
+    "./scripts/test:silo-power-loss-windows",
 ]
 wave4_bootstrap = [
     'python3 -I -m venv "$RUNNER_TEMP/hvo-wave4-python"',
@@ -189,6 +192,17 @@ wave4_bootstrap = [
     "--no-deps -r /dev/stdin <<'WAVE4_REQUIREMENTS'",
 ]
 wave4_dependencies = ("attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py", "typing-extensions")
+wave4_readiness = """\
+python3 -I - <<'WAVE4_PYTHON'
+from importlib.metadata import version
+
+import jsonschema
+
+installed_version = version("jsonschema")
+if installed_version != "4.26.0":
+    raise SystemExit(f"Wave 4 requires jsonschema 4.26.0, found {installed_version}")
+WAVE4_PYTHON
+"""
 
 
 def job_fields(workflow, job_id):
@@ -217,6 +231,8 @@ def wave4_run(workflow, job_id):
         raise ValueError(f"{job_id} must contain one {wave4_title} step")
     index = matches[0]
     if job_id == "wave4-contracts":
+        if "timeout-minutes" not in properties or scalar(properties["timeout-minutes"][1], "Wave 4 timeout") != "5":
+            raise ValueError("Wave 4 must keep its five-minute job budget")
         if "needs" in properties or index != 2:
             raise ValueError("Wave 4 must check out and classify before running the suites")
         checkout = step_settings(steps[0])
@@ -247,11 +263,11 @@ def wave4_run(workflow, job_id):
     pins_end = len(wave4_bootstrap) + len(wave4_dependencies)
     lock = lines[len(wave4_bootstrap):pins_end]
     if (lines[:len(wave4_bootstrap)] != wave4_bootstrap or
-            lines[pins_end:] != ["WAVE4_REQUIREMENTS", *wave4_suites] or
+            lines[pins_end:] != ["WAVE4_REQUIREMENTS", *wave4_readiness.splitlines(), *wave4_suites] or
             len(lock) != len(wave4_dependencies) or
             any(not re.fullmatch(rf"{package}==[0-9]+(?:\.[0-9]+)+ --hash=sha256:[0-9a-f]{{64}}", line)
                 for package, line in zip(wave4_dependencies, lock))):
-        raise ValueError(f"{job_id} must install hash-pinned jsonschema and run all six suites")
+        raise ValueError(f"{job_id} must install and verify hash-pinned jsonschema before running all seven suites")
     return lines
 
 
@@ -574,13 +590,13 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     require(preflight.find("Scan history for secrets") <
             preflight.find("Classify secret scanner contract inputs"),
             "history scan precedes fallible classification")
-    require(contract_condition in contract and "./scripts/test:ci-secret-scan" in contract,
-            "contract skips only successful explicit false, including after classification failure")
+    require(f"        {contract_condition}" in contract.splitlines() and "./scripts/test:ci-secret-scan" in contract,
+            "secret scanner contract requires checkout and runs after classifier failure")
     # Issue #1309: the pre-release scripts' tests share that classification and its fail-open rule.
     release_scripts = step(preflight, "Test release scripts")
-    require(release_scripts_condition in release_scripts and
+    require(f"        {release_scripts_condition}" in release_scripts.splitlines() and
             "          ./scripts/test:release-scripts\n" in release_scripts,
-            "release script tests skip only successful explicit false, including after classification failure")
+            "release script tests require checkout and run after classifier failure")
     require(0 <= preflight.find("Classify secret scanner contract inputs") <
             preflight.find("- name: Test release scripts"),
             "release script tests follow the classification they read")
@@ -594,13 +610,18 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
         preflight_fields = job_fields(short, "preflight")
         require(scalar(preflight_fields["needs"][1], "Preflight dependency") == "wave4-contracts" and
                 scalar(preflight_fields["if"][1], "Preflight condition") == wave4_required_condition,
-                "Preflight must report even when Wave 4 fails")
-        first_step = step_settings(unique_mapping(preflight_fields["steps"][1].value[0], "first Preflight step"))
+                "Preflight must report even when Wave 4 fails or is cancelled")
+        preflight_steps = preflight_fields["steps"][1].value
+        first_step = step_settings(unique_mapping(preflight_steps[0], "first Preflight step"))
         require(first_step == {
             "name": wave4_required_step,
             "env": {"WAVE4_RESULT": "${{ needs.wave4-contracts.result }}"},
             "run": wave4_required_command,
         }, "Preflight requires a successful Wave 4 job before running its controls")
+        checkout = step_settings(unique_mapping(preflight_steps[1], "Preflight checkout"))
+        require(checkout.get("id") == "checkout" and
+                re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) is not None and
+                "if" not in checkout, "Preflight binds the checkout outcome after the Wave 4 gate")
     except (KeyError, ValueError, yaml.YAMLError) as error:
         require(False, f"Wave 4 workflow wiring: {error}")
     require(
@@ -1032,7 +1053,7 @@ mutations = (
     ("lint destination removed", short, full.replace("./scripts/ci:shellcheck", ":")),
     ("control guard removed", short.replace("./scripts/test:ci-classification", ":"), full),
     ("full fragment validation removed", short, full.replace("./scripts/release:changelog --check", ":")),
-    ("evidence lost on failure", short.replace("if: always()", "if: success()"), full),
+    ("evidence lost on failure", short.replace("        if: always()\n", "        if: success()\n"), full),
     ("qualification job on general pool", short, full.replace(
         "x64, hvo-skymonitor, hvo-qualification]", "x64, hvo-skymonitor]", 1)),
     ("qualification selector in mapping form", short, full.replace(
@@ -1060,6 +1081,8 @@ mutations = (
     ("v1 missing output skips contract", short.replace(
         "secret_scan_contract != 'false'", "secret_scan_contract == 'true'"), full),
     ("v1 failed-step fallback suppressed", short.replace("!cancelled() && ", ""), full),
+    ("v1 secret scanner contract runs without a checkout", short.replace(
+        contract_condition, contract_condition.replace(preflight_checkout_condition + " && ", "")), full),
     ("full secret scan removed", short, full.replace("./scripts/ci:secret-scan", ":")),
     ("v1 release script tests removed", short.replace("./scripts/test:release-scripts", ":"), full),
     ("v1 classifier failure skips release script tests", short.replace(
@@ -1068,8 +1091,9 @@ mutations = (
     ("v1 missing output skips release script tests", short.replace(
         "release_scripts != 'false'", "release_scripts == 'true'"), full),
     ("v1 release script tests suppressed after a failed step", short.replace(
-        "${{ !cancelled() && (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts",
-        "${{ (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts"), full),
+        release_scripts_condition, release_scripts_condition.replace("!cancelled() && ", "")), full),
+    ("v1 release script tests run without a checkout", short.replace(
+        release_scripts_condition, release_scripts_condition.replace(preflight_checkout_condition + " && ", "")), full),
     ("full release script tests removed", short, full.replace("./scripts/test:release-scripts", ":")),
     ("Wave 4 classification output removed", short, full.replace(
         "      wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}\n", "")),
@@ -1078,11 +1102,16 @@ mutations = (
         "wave4_contracts: ${{ steps.classify.outputs.deployment }}")),
     ("v1 Wave 4 skips on unsuccessful classification", short.replace(
         wave4_conditions["wave4-contracts"], "${{ !cancelled() && steps.classify.outputs.wave4_contracts != 'false' }}"), full),
+    ("Wave 4 budget removed", short.replace("    timeout-minutes: 5\n", "", 1), full),
+    ("Wave 4 budget changed", short.replace("    timeout-minutes: 5\n", "    timeout-minutes: 10\n", 1), full),
     ("Preflight is skipped when Wave 4 fails", short.replace(
-        f"    if: {wave4_required_condition}\n", ""), full),
+        f"    if: {wave4_required_condition}\n", "", 1), full),
+    ("Preflight is skipped when Wave 4 is cancelled", short.replace(
+        f"    if: {wave4_required_condition}\n", "    if: ${{ !cancelled() }}\n", 1), full),
     ("Preflight drops the Wave 4 dependency", short.replace("    needs: wave4-contracts\n", ""), full),
     ("Preflight tolerates Wave 4 failure", short.replace(wave4_required_command, "true"), full),
     ("Preflight reads a constant Wave 4 result", short.replace("${{ needs.wave4-contracts.result }}", "success"), full),
+    ("Preflight checkout outcome unbound", short.replace("        id: checkout\n", ""), full),
     ("Wave 4 checks a different revision", short.replace(
         "          fetch-depth: 0\n", "          fetch-depth: 0\n          ref: development/v1\n", 1), full),
     ("Wave 4 classifies an unrelated SHA", short.replace(
@@ -1090,6 +1119,7 @@ mutations = (
     ("v1 shallow checkout", short.replace("fetch-depth: 0", "fetch-depth: 1"), full),
     ("full shallow checkout", short, full.replace("fetch-depth: 0", "fetch-depth: 1")),
 )
+readiness_block = textwrap.indent(wave4_readiness, "          ")
 for job_id, source in (("wave4-contracts", short), ("quality", full)):
     condition = wave4_conditions[job_id]
     step_header = f"      - name: {wave4_title}\n"
@@ -1101,6 +1131,11 @@ for job_id, source in (("wave4-contracts", short), ("quality", full)):
         ("Wave 4 step errors tolerated", step_header, step_header + "        continue-on-error: true\n"),
         ("Wave 4 wheel hashes omitted", "          " + wave4_bootstrap[-1],
          "          " + wave4_bootstrap[-1].replace("--require-hashes ", "")),
+        ("Wave 4 jsonschema readiness removed", readiness_block, ""),
+        ("Wave 4 jsonschema version check changed", readiness_block,
+         readiness_block.replace('!= "4.26.0"', '!= "4.25.1"')),
+        ("Wave 4 jsonschema readiness failure masked", readiness_block,
+         readiness_block.replace("<<'WAVE4_PYTHON'", "<<'WAVE4_PYTHON' || true")),
     ]
     for suite in wave4_suites:
         line = f"          {suite}\n"

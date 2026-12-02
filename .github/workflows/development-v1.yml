@@ -59,18 +59,29 @@ jobs:
           rpds-py==0.30.0 --hash=sha256:47f236970bccb2233267d89173d3ad2703cd36a0e2a6e92d0560d333871a3d23
           typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548
           WAVE4_REQUIREMENTS
+          python3 -I - <<'WAVE4_PYTHON'
+          from importlib.metadata import version
+
+          import jsonschema
+
+          installed_version = version("jsonschema")
+          if installed_version != "4.26.0":
+              raise SystemExit(f"Wave 4 requires jsonschema 4.26.0, found {installed_version}")
+          WAVE4_PYTHON
           ./scripts/test:wave4-silo-evidence
           ./scripts/test:wave4-release-verifier
           ./scripts/test:wave4-evidence-packager
           ./scripts/test:wave4-restore-campaign
           ./scripts/test:wave4-plan-verifier-parity
           ./scripts/test:wave4-adoption-report
+          ./scripts/test:silo-power-loss-windows
 
   preflight:
     name: Development v1 / Preflight
     # Keep the Wave 4 runtime outside the Preflight job budget.
     needs: wave4-contracts
-    if: ${{ !cancelled() }}
+    # Report a failed required check when Wave 4 is cancelled.
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     permissions:
@@ -85,6 +96,7 @@ jobs:
         run: test "$WAVE4_RESULT" = success
 
       - name: Checkout exact commit
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -182,10 +194,10 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: GITHUB_STEP_SUMMARY='' ./scripts/ci:classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
-      # Only a successful, explicit false may skip the contract. Missing outputs
-      # or classifier failures still run it, and a failed classifier stays red.
+      # After checkout, missing outputs or classifier failures still run the
+      # contract, and a failed classifier stays red.
       - name: Test secret scanner contract
-        if: ${{ !cancelled() && (steps.classify.outcome != 'success' || steps.classify.outputs.secret_scan_contract != 'false') }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (steps.classify.outcome != 'success' || steps.classify.outputs.secret_scan_contract != 'false') }}
         env:
           HVO_GITLEAKS_CACHE_DIR: ${{ runner.temp }}/gitleaks
         run: |
@@ -195,7 +207,7 @@ jobs:
       # scripts, the pre-release workflow, the release tool or this wiring. As
       # above, only a successful, explicit false skips them.
       - name: Test release scripts
-        if: ${{ !cancelled() && (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts != 'false') }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts != 'false') }}
         run: |
           ./scripts/test:release-scripts
 
