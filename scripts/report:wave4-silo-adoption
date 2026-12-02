@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+scripts="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec env -u PYTHONPATH python3 -P -B "$scripts/lib/wave4_adoption_report.py" "$@"
