@@ -63,7 +63,8 @@ cohorts, and count unplanned misses in the scored window.
    graphs and config digests for baseline and enabled arms, physical rig and
    readout, actual exposure and gain, the five-second minimum start interval,
    arrival-jitter tolerance, warm-up, measured duration/count, initial backlog,
-   sample intervals, fault durations and resource stop limits. Record active
+   sample intervals, fault durations and resource stop limits. Declare the W1
+   and/or W2 profiles and bind each to its physical receipts. Record active
    calibration/clock/horizon and cloud-mask evidence, catalog/time inputs, the
    declared object population and the query, detector and renderer bounds.
    Predeclare the held-out selection, truth sources, thresholds and
@@ -162,6 +163,8 @@ Use `OrbitalElementsRefreshJob` and the durable store receipts to diagnose a
 failed attempt. Retain `skymonitor.cameraagent.orbital_elements.attempts` and
 `skymonitor.cameraagent.orbital_elements.newest_element_age` if available.
 Compare attempts and digests against the receipt before marking the phase pass.
+The first-to-last retrieval span must accommodate at least one recorded
+minimum attempt gap between each pair of successive successful fetches.
 [Refresh job](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/OrbitalElementsRefreshJob.cs)
 · [Orbital telemetry](../../src/HVO.SkyMonitor.CameraAgent.Common/Orbital/OrbitalElementsTelemetry.cs)
 
@@ -196,13 +199,16 @@ Compare attempts and digests against the receipt before marking the phase pass.
    · [Numerical engine](../../src/HVO.SkyMonitor.Astronomy/Orbital/OrbitalPredictionEngine.cs)
 3. In the separate fault window, withhold a covering time pair for a new real
    exposure. Use the supported disabled time-source configuration if needed
-   and preserve its raw version. Confirm `Unavailable` and
-   `TimeInputsUnavailable:Disabled` or the applicable
-   `TimeInputsUnavailable:<reason>`, zero tracks and zero drawable segments in
-   both capture and centered presentations. Reopen raw and verify the missing
-   contributor cannot borrow another contributor's layer. Restore verified
-   inputs and verify a new exact capture recovers. The retained original
-   status must survive reopen. [Product reasons](../../src/HVO.SkyMonitor.Processing/CaptureSatelliteProducts.cs)
+   and preserve its raw version. Confirm `Unavailable`, zero tracks and zero
+   drawable segments in both capture and centered presentations. Record the
+   observed `withheldTimeReason` from the eligible CameraAgent codes
+   `TimeInputsUnavailable:Disabled`, `TimeInputsUnavailable:OverrideIncomplete`,
+   `TimeInputsUnavailable:OverrideInvalid`, `TimeInputsUnavailable:BundledInvalid`,
+   `TimeCoverageUnavailable`, `PinnedTimeInputsUnavailable` or
+   `TimeNotOriginallyAvailable`. Reopen raw and verify the missing contributor
+   cannot borrow another contributor's layer. Restore verified inputs and verify
+   a new exact capture recovers. The retained original status must survive
+   reopen. [Product reasons](../../src/HVO.SkyMonitor.Processing/CaptureSatelliteProducts.cs)
    · [Installed withheld-time checks](../../tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/Silo/SiloStockStoreTests.SatelliteCadence.cs)
 4. Include near-zenith and horizon/sensor-clipped passes, ISS and crowded
    constellation alternatives. `CaptureSatelliteTracksOptions` requires an
@@ -241,16 +247,20 @@ Compare attempts and digests against the receipt before marking the phase pass.
    · [Disposition and evidence types](../../src/HVO.SkyMonitor.Processing/CausalSatelliteAssociationContracts.cs)
 2. Retain the original assessment's canonical bytes and SHA, and its exact
    decision IDs, payloads and predecessors before submitting reassessment. In
-   the merged Slice 4 workflow, explicitly select a retained snapshot or
+   the staged Slice 4 workflow, explicitly select a retained snapshot or
    newer accepted fit for the same capture and event. Verify the new packet is
    `RetrospectiveReassessment` and binds both the original knowledge cutoff
    and the later selected availability. Open the appended assessment and the
    original by their individual SHA-256 identities and re-read both decision
-   histories. Keep the original decision bytes and references intact. Save
-   `originalRevision`, `reopenedOriginalRevision` and `retrospectiveRevision`
-   as canonical assessment bytes without a reserialization by the witness.
+   histories. Keep the original decision bytes and references intact.
+   `GET .../assessments/{sha256}` returns a re-serialized view model. The
+   canonical assessment bytes are the stored payload in
+   `journal/causal-satellite-v1.db`. Use an approved read-only export route
+   for those bytes when saving `originalRevision`, `reopenedOriginalRevision`
+   and `retrospectiveRevision`. Keep this phase `blocked` until that export
+   route is available.
    [Operator workflow and API](../runbooks/causal-satellite-review.md#operations-api)
-   · [Review validation](../../src/HVO.SkyMonitor.CameraAgent.Common/Transients/CausalSatelliteReviewService.cs)
+   · [Assessment storage](../../src/HVO.SkyMonitor.CameraAgent.Common/Transients/CausalSatelliteJournal.cs)
 3. Interrupt publication at a declared boundary in the authorized fault
    instance, then repeat the same selection after recovery. Verify an exact
    retry returns the same retained revision identity with one new assessment
@@ -278,7 +288,7 @@ Compare attempts and digests against the receipt before marking the phase pass.
 
 ## Phase 4 — Measured source association and replay integrity (#526)
 
-1. Capture clear and masked reference fields in both native formats.
+1. Capture clear and masked reference fields in each declared native format.
    `ExposureMeasurement` retains catalog-independent sources from the linear
    Mono16 or CFA-derived luminance. Compare them with
    `ExposureCatalogPrediction` in `ExposureStellarAssociations` for that
@@ -302,36 +312,45 @@ Compare attempts and digests against the receipt before marking the phase pass.
    [Matching implementation](../../src/HVO.SkyMonitor.Processing/MeasuredStellarAssociator.cs)
    · [Base reason and signal contracts](../../src/HVO.SkyMonitor.Processing/MeasuredStellarAssociationContracts.cs)
    · [#526 closeout](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/526#issuecomment-7319782184)
-3. For each format, score held-out match/miss/false counts, centroid radial
+3. For each declared format, score held-out match/miss/false counts, centroid radial
    RMS in pixels against independent references and the measured
    signal-to-noise distribution. Retain sample counts, local background/noise
    estimates, median SNR and SNR error where the reference supports it.
    Compute centroid RMS as the square root of the mean of squared radial
    pixel errors on the declared matched subset and retain misses separately.
    Freeze the physical limits from the approved workload and calibration.
-   Report the larger of the two per-format RMS values and the smaller median
-   SNR in the manifest, with the applied thresholds, and record each per-format
-   assessment in the artifact.
-4. For each format retain the published SVG of the same selected layer,
+   Report the highest centroid RMS and lowest median SNR across the declared
+   formats in the manifest, with the applied thresholds, and retain each
+   format's assessment in the artifact.
+4. For each declared format retain the published SVG of the same selected layer,
    exact Silo archive reopen of that base/revision and a separate replay of
    immutable inputs. Wait for normal staging reclamation and retain raw
    store/key/version and hash so the archive read comes from the committed
    version. Use the installed Silo in-process replay path. Check original,
    reopened and replayed SVG bytes without normalizing them. Compare the
    association output identity, content identity and payload as well. List the
-   three independent SVG reads per format under the corresponding `w1*Svg`
-   and `w2*Svg` artifact keys. Altered or missing inputs are a failed replay
+   three independent SVG reads under the `w1*Svg` or `w2*Svg` artifact keys
+   for that format. Altered or missing inputs are a failed replay
    check, and the retained original must still reopen.
    [Silo runtime and replay](../runbooks/cameraagent-silo-runtime.md#install)
    · [Presentation reader](../../src/HVO.SkyMonitor.CameraAgent.Common/Gallery/CenteredViewPresentationReader.cs)
 
 ## Phase 5 — Configured cadence, Silo durability and resource budgets (#1395)
 
-Run baseline and satellite-enabled arms for each real full-frame profile.
-Keep sustained, predeclared dark capture blocks with ordinary storage and
-background load. A profile the canary cannot run remains unqualified. For Pi 5
-ARM64 or a W6 claim use separately observed native hardware and the declared
-workload. Record any separately authorized coverage with the exact rig.
+Set `phases.configuredCadence.declaredProfiles` to `["w1"]`, `["w2"]` or
+both. List every other profile in `unqualifiedProfiles` and use an empty list
+there for a dual-profile claim. A #1975 receipt covers one camera and rig.
+For a dual-profile claim, retain applicable receipts for both rigs, indexing
+the extra receipts in `additionalFiles` and mapping them to their profiles in
+`workloadPlan`. Run sequential baseline and satellite-enabled arms within
+the run window for every declared profile. Keep sustained, predeclared dark
+capture blocks with ordinary storage and background load. Phase 5 passes
+when every declared profile meets the gates in both arms. Include one
+workload summary per declared profile in `results`. If an arm summary is
+unavailable, retain its partial traces in the evidence and explain the gap
+in the phase note. For Pi 5 ARM64 or a W6 claim use separately observed
+native hardware and the declared workload. Record any separately authorized
+coverage with the exact rig.
 [Performance workloads](../planning/performance-validation.md#2-canonical-workloads)
 
 | Profile | Native bin-1 raw | Start schedule |
@@ -344,7 +363,12 @@ workload. Record any separately authorized coverage with the exact rig.
    30 scored captures per arm and actual successor buffers after the scored
    interval. Keep enough trailing slots to observe N+2 for the last scored
    centered reference. Apply the longer sustained window frozen in the
-   workload. Record commanded and actual shutter, readout, scheduling jitter,
+   workload. Record `observedSeconds` as monotonic elapsed time for that
+   arm's capture block, including the counted warm-up and successor captures.
+   Record the drain separately. In a passing arm the scheduled and completed
+   counts both lie between `floor(observedSeconds / targetIntervalSeconds)`
+   and that value plus one, allowing for slots at both window endpoints.
+   Record commanded and actual shutter, readout, scheduling jitter,
    completed-buffer gaps, throughput, and every expected, completed and
    reopened capture. Reconcile scheduled minus completed as dropped captures.
    A queue stall, hidden skip, cadence change or scope reduction is a
@@ -363,8 +387,9 @@ workload. Record any separately authorized coverage with the exact rig.
    arrival cutoff. Require zero misses and `T_complete < min(T_next_buffer,
    T_buffer + 5 s)`. Report per-arm nearest-rank p50, p95 and maximum on
    complete observations with explicit counts for all missing/incomplete
-   observations. The manifest's Phase 2 p95 is the larger enabled-arm p95.
-   Its ceiling is `<= 5.0 s`. A result at the exact per-frame cutoff is late.
+   observations. The manifest's Phase 2 p95 is the highest enabled-arm p95
+   among declared profiles. Its ceiling is `<= 5.0 s`. A result at the exact
+   per-frame cutoff is late.
    [Causal timing](../validation/satellite-cadence-1395.md#timing-and-evidence)
    · [Installed scoring](../validation/satellite-cadence-1395-installed.md#measurements)
 3. Follow the committed centered closure for each declared reference across
@@ -426,14 +451,21 @@ poll timings to infer an exact frame deadline. [Capture telemetry](../../src/HVO
 ## Seal and review the evidence
 
 Create one private evidence bundle per claim. Put the release identifiers and
-five phase outcomes in the manifest. File paths are slash-separated relative
-to the bundle root, with ASCII letters, digits, dots, underscores and hyphens
-in each segment and an alphanumeric first character. Use separate paths for
-each independently recorded artifact, including equal-byte SVG copies.
-The manifest is an index. Retain the exact artifacts it indexes and put
-representative raw/derived images, logs and other supporting files under
-`additionalFiles`. Compute SHA-256 over bytes as stored, without
-canonicalizing exported files or replacing exact Silo versions.
+five phase outcomes in the manifest. Set `executionMode` to `live-sky-canary`
+for installed observations and `synthetic-example` for a fixture. Use the
+schema's fixed `disclaimer` for a synthetic example. Record the actual
+`virtualization` as `none` for bare metal, `kvm`, `other` or `unknown`.
+Use `window.startedUtc` and `window.endedUtc` to bracket the run in UTC,
+including the successful refreshes and all recorded arm blocks.
+
+File paths are slash-separated relative to the bundle root, with ASCII
+letters, digits, dots, underscores and hyphens in each segment and an
+alphanumeric first character. Use separate paths for each independently
+recorded artifact, including equal-byte SVG copies. The manifest is an index.
+Retain the exact artifacts it indexes and put representative raw/derived
+images, logs and other supporting files under `additionalFiles`. Compute
+SHA-256 over bytes as stored, without canonicalizing exported files or
+replacing exact Silo versions.
 
 - The three prerequisite roles and `softwareCloseout` identify the exact
   signed or operator-verified receipts. `workloadPlan` holds the sealed plan
@@ -442,36 +474,47 @@ canonicalizing exported files or replacing exact Silo versions.
   expected and observed outcomes, thresholds and reproduction commands. In
   `configuredCadence` include the per-capture and per-window monotonic traces,
   object-version receipts, resource series, scheduled/observed dispositions and
-  the per-arm summaries from which the manifest was calculated. Record time
-  alongside the UTC lineage on all receipts.
+  the per-arm summaries from which the manifest was calculated. Retain
+  monotonic ticks, frequency and clock domain for elapsed times alongside
+  UTC lineage. Compare ticks only within the same host and uninterrupted
+  clock domain. The sum of the sequential arm durations must fit within
+  the run window.
 - Match all phase results to the collected artifacts. Record both a phase
-  verdict and the run verdict. Where a phase stopped before summary measurements
-  could be made, omit its `results` object and explain the gap. Summarize
-  missing evidence or the failed gate in `note` for a blocked or failed run.
+  verdict and the run verdict. A passing phase requires `results` that meet
+  its gates even when the run is blocked or failed. Where a phase stopped
+  before summary measurements could be made, omit `results` and explain the
+  gap in that phase's `note`. A passing run requires five passing phases,
+  `live-sky-canary`, bare metal, `software` and the full artifact set for
+  the declared profiles. A failed run requires at least one failed phase.
+  Summarize missing evidence or the failed gate in the run's `note` for a
+  blocked or failed run.
   The authorized operator and independent evidence reviewer record their
   identities, decision, scope and UTC in the private bundle. They verify
   real-hardware identity, attested release, receipt applicability, coverage,
   scientific results, traces and the derived summaries before signing off.
 
 Validate with the [Draft 2020-12 schema](installed-sky-context-evidence.schema.json)
-and the following Python 3.9+ validator on Linux. Install the base `jsonschema`
-package in the validation environment. The checker accepts the CameraAgent
-RFC 3339 profile with offsets and zero or 1–9 fractional digits. It checks
-calendar validity with Python's datetime. Record leap-second provenance in the
-time inputs, since the timestamp profile uses ordinary seconds 00–59. Exit
-`0` means that the bundle is structurally valid and internally consistent. The
-printed `verdict` gives its recorded outcome. The
-[synthetic example](examples/installed-sky-context-evidence.example.json)
-uses the schema file itself to demonstrate digest verification. Use this
-directory as the example's bundle root.
+and the following Python 3.9+ validator on Linux. Install
+`jsonschema >= 4.0` in the validation environment. The checker accepts the
+CameraAgent RFC 3339 profile with offsets and zero or 1–9 fractional digits.
+It checks calendar validity with Python's datetime. Record leap-second
+provenance in the time inputs, since the timestamp profile uses ordinary
+seconds 00–59. Use finite floating-point values in double range. The validator
+keeps their decimal values for exact comparisons. Exit `0` means that the
+bundle is structurally valid and internally consistent, and the printed
+`verdict` gives its recorded outcome. The synthetic example hashes the schema
+file to demonstrate digest verification. Use this directory as the example's
+bundle root. [Synthetic example](examples/installed-sky-context-evidence.example.json)
 
 ```python
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
+from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -486,6 +529,16 @@ def reject_constant(token):
     raise ValueError(f"Invalid JSON numeric constant {token}")
 
 
+def parse_finite_decimal(token):
+    approximate = float(token)
+    if not math.isfinite(approximate):
+        raise ValueError(f"JSON number exceeds finite double range: {token}")
+    value = Decimal(token)
+    if approximate == 0 and value != 0:
+        raise ValueError(f"JSON number underflows double range: {token}")
+    return value
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -498,7 +551,7 @@ def unique_object(pairs):
 def load_json(path):
     return json.loads(Path(path).read_bytes().decode("utf-8"),
                       parse_constant=reject_constant, object_pairs_hook=unique_object,
-                      parse_float=Decimal)
+                      parse_float=parse_finite_decimal)
 
 
 def is_integer(checker, value):
@@ -582,33 +635,46 @@ def verify_artifacts(artifacts, bundle_root):
         os.close(root_fd)
 
 
-def verify_cadence(cadence, passing):
+def verify_cadence(cadence, profiles, passing, run_seconds):
     drops = 0
+    total_observed_seconds = 0
     enabled_p95 = []
-    for profile in ("w1", "w2"):
+    for profile in profiles:
         workload = cadence[profile]
+        baseline_config = workload["baselineConfigurationSha256"].lower()
+        enabled_config = workload["enabledConfigurationSha256"].lower()
+        require(baseline_config != enabled_config, f"Baseline and enabled configurations must differ for {profile}")
+        target_interval = Fraction(workload["targetIntervalSeconds"])
         budgets = workload["budgets"]
         for name in ("baseline", "enabled"):
             arm = workload[name]
             label = f"{profile} {name}"
-            require(arm["exactRawReopenCount"] <= arm["completedCaptureCount"] <= arm["scheduledCaptureCount"],
+            observed_seconds = Fraction(arm["observedSeconds"])
+            require(observed_seconds <= run_seconds, f"Observed duration exceeds the run window for {label}")
+            total_observed_seconds += observed_seconds
+            completed = int(arm["completedCaptureCount"])
+            scheduled = int(arm["scheduledCaptureCount"])
+            scored = int(arm["scoredCaptureCount"])
+            require(arm["exactRawReopenCount"] <= completed <= scheduled,
                     f"Inconsistent capture totals for {label}")
-            require(arm["deadlineMissCount"] <= arm["scoredCaptureCount"] <= arm["completedCaptureCount"],
+            require(arm["deadlineMissCount"] <= scored <= completed,
                     f"Inconsistent scored counts for {label}")
+            require(arm["scoredCenteredWindowCount"] <= completed,
+                    f"Scored centered windows exceed completed captures for {label}")
             require(arm["arrivalToPublicationP50Seconds"] <= arm["arrivalToPublicationP95Seconds"]
                     <= arm["arrivalToPublicationMaxSeconds"], f"Unordered latency statistics for {label}")
             require(arm["initialRssBytes"] <= arm["peakRssBytes"], f"Unordered RSS observations for {label}")
-            drops += arm["scheduledCaptureCount"] - arm["completedCaptureCount"]
+            drops += scheduled - completed
             if not passing:
                 continue
-            require(arm["exactRawReopenCount"] == arm["completedCaptureCount"],
-                    f"Missing exact raw readback for {label}")
-            require(arm["scoredCaptureCount"] >= budgets["minimumMeasuredCaptures"]
-                    and arm["completedCaptureCount"] >= arm["scoredCaptureCount"] + 3
-                    and arm["observedSeconds"] >= budgets["minimumWindowSeconds"],
+            require(arm["exactRawReopenCount"] == completed, f"Missing exact raw readback for {label}")
+            slots = observed_seconds // target_interval
+            require(slots <= scheduled <= slots + 1, f"Capture count disagrees with the target cadence for {label}")
+            require(scored >= budgets["minimumMeasuredCaptures"] and completed >= scored + 3
+                    and observed_seconds >= budgets["minimumWindowSeconds"],
                     f"Missing scored exposure, warm-up, successor or soak coverage for {label}")
-            require(arm["peakRssBytes"] - arm["initialRssBytes"] <= budgets["maxRssGrowthBytes"],
-                    f"RSS growth exceeded its budget for {label}")
+            rss_growth = int(arm["peakRssBytes"]) - int(arm["initialRssBytes"])
+            require(rss_growth <= budgets["maxRssGrowthBytes"], f"RSS growth exceeded its budget for {label}")
             for observed, limit in (
                 ("drainSeconds", "maxDrainSeconds"),
                 ("peakSpoolBytes", "maxSpoolBytes"),
@@ -620,37 +686,13 @@ def verify_cadence(cadence, passing):
             for key in ("minAvailableRamBytes", "minFreeDiskBytes"):
                 require(arm[key] >= budgets[key], f"{key} fell below its floor for {label}")
         enabled_p95.append(workload["enabled"]["arrivalToPublicationP95Seconds"])
+    require(total_observed_seconds <= run_seconds, "Combined arm durations exceed the run window")
     require(drops == cadence["droppedCaptureCount"], "Dropped capture count disagrees with the workload totals")
     require(not passing or drops == 0, "Passing verdict requires zero dropped captures")
     return max(enabled_p95)
 
 
-def verify_semantics(manifest):
-    passing = manifest["verdict"] == "pass"
-    phases = manifest["phases"]
-    start = instant_ns(manifest["window"]["startedUtc"])
-    end = instant_ns(manifest["window"]["endedUtc"])
-    require(start <= end, "The run window ends before it starts")
-    orbital = phases["orbitalCatalog"].get("results")
-    if orbital is not None:
-        first, last = (instant_ns(orbital[key]) for key in ("firstRetrievedUtc", "lastRetrievedUtc"))
-        require(first <= last, "The retrieval observations are out of order")
-        if passing:
-            require(start <= first < last <= end, "Passing refresh evidence requires two acquisitions within the window")
-    cadence = phases["configuredCadence"].get("results")
-    worst_p95 = verify_cadence(cadence, passing) if cadence is not None else None
-    if not passing:
-        return
-
-    prediction = phases["propagationTiming"]["results"]
-    require(prediction["arrivalToPublicationP95Seconds"] == worst_p95 and worst_p95 <= 5,
-            "The Phase 2 p95 must equal the worst enabled-arm p95 and meet the five-second ceiling")
-    require(prediction["fabricatedTrackOnMissingTimeCount"] == 0
-            and prediction["drawableOverlayOnMissingTimeCount"] == 0,
-            "Withheld time produced a track or drawable overlay")
-
-    artifacts = manifest["artifacts"]
-    transient = phases["transientCorrelation"]["results"]
+def verify_assessment_revisions(transient, artifacts):
     original, reopened, retrospective, retried = (transient[key].lower() for key in (
         "originalRevisionSha256", "reopenedOriginalRevisionSha256",
         "retrospectiveRevisionSha256", "retriedRevisionSha256",
@@ -662,16 +704,53 @@ def verify_semantics(manifest):
                            ("retrospectiveRevision", retrospective)):
         require(artifacts[role]["sha256"].lower() == identity, f"Assessment digest disagrees with {role}")
 
-    association = phases["measuredAssociation"]["results"]
+
+def verify_measured_association(association, profiles, artifacts):
     require(association["centroidRmsPixels"] <= association["maxCentroidRmsPixels"]
             and association["medianMeasuredSnr"] >= association["minMedianMeasuredSnr"],
             "Measured centroid RMS or SNR failed its declared limit")
     require(association["replaySvgByteIdentical"] and association["replaySvgMismatchCount"] == 0,
             "SVG replay did not preserve bytes")
-    for profile in ("w1", "w2"):
+    for profile in profiles:
         hashes = {artifacts[f"{profile}{state}Svg"]["sha256"].lower()
                   for state in ("Published", "Reopened", "Replayed")}
         require(len(hashes) == 1, f"Published, reopened and replayed SVG differ for {profile}")
+
+
+def verify_semantics(manifest):
+    phases = manifest["phases"]
+    start = instant_ns(manifest["window"]["startedUtc"])
+    end = instant_ns(manifest["window"]["endedUtc"])
+    require(start <= end, "The run window ends before it starts")
+    run_seconds = Fraction(end - start, 1_000_000_000)
+
+    orbital = phases["orbitalCatalog"]
+    if "results" in orbital:
+        results = orbital["results"]
+        first, last = (instant_ns(results[key]) for key in ("firstRetrievedUtc", "lastRetrievedUtc"))
+        require(first <= last, "The retrieval observations are out of order")
+        fetch_gaps = int(results["successfulFetchCount"]) - 1
+        require(Fraction(last - first, 1_000_000_000) >= fetch_gaps * Fraction(results["minimumAttemptGapSeconds"]),
+                "The refresh span is shorter than the successful fetch count and minimum attempt gap allow")
+        if orbital["verdict"] == "pass":
+            require(start <= first < last <= end, "Passing refresh evidence requires two acquisitions within the window")
+
+    cadence = phases["configuredCadence"]
+    profiles = cadence["declaredProfiles"]
+    propagation = phases["propagationTiming"]
+    if "results" in cadence:
+        worst_p95 = verify_cadence(cadence["results"], profiles, cadence["verdict"] == "pass", run_seconds)
+        if propagation["verdict"] == "pass":
+            require(propagation["results"]["arrivalToPublicationP95Seconds"] == worst_p95,
+                    "The Phase 2 p95 must equal the highest declared enabled-arm p95")
+
+    artifacts = manifest["artifacts"]
+    transient = phases["transientCorrelation"]
+    if transient["verdict"] == "pass":
+        verify_assessment_revisions(transient["results"], artifacts)
+    association = phases["measuredAssociation"]
+    if association["verdict"] == "pass":
+        verify_measured_association(association["results"], profiles, artifacts)
 
 
 def validate(schema_path, manifest_path, bundle_root):
@@ -701,7 +780,10 @@ if __name__ == "__main__":
     main()
 ```
 
-With the validator saved outside the checkout at `VALIDATOR`, run the example
+Save the validator as `$VALIDATOR` in a private directory with mode `0700`.
+On Python 3.11+, `python3 -P` can also prevent the script directory from
+being prepended to the import path. Use `python3 -I` where the isolated
+interpreter can import the installed `jsonschema` package. Run the example
 from the repository root.
 
 ```bash

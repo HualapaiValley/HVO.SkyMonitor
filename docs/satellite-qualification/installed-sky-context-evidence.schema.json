@@ -15,9 +15,7 @@
     "executionMode": {
       "enum": ["live-sky-canary", "synthetic-example"]
     },
-    "verdict": {
-      "enum": ["pass", "fail", "blocked"]
-    },
+    "verdict": { "$ref": "#/$defs/verdict" },
     "virtualization": {
       "enum": ["none", "kvm", "other", "unknown"]
     },
@@ -30,11 +28,7 @@
         "endedUtc": { "$ref": "#/$defs/timestamp" }
       }
     },
-    "note": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 4096
-    },
+    "note": { "$ref": "#/$defs/note" },
     "disclaimer": {
       "type": "string",
       "minLength": 1,
@@ -70,83 +64,173 @@
       "required": ["orbitalCatalog", "propagationTiming", "transientCorrelation", "measuredAssociation", "configuredCadence"],
       "properties": {
         "orbitalCatalog": {
+          "$ref": "#/$defs/phaseEvidence",
           "type": "object",
           "additionalProperties": false,
-          "required": ["verdict"],
           "properties": {
-            "verdict": {
-              "enum": ["pass", "fail", "blocked"]
-            },
-            "note": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
+            "verdict": { "$ref": "#/$defs/verdict" },
+            "note": { "$ref": "#/$defs/note" },
             "results": { "$ref": "#/$defs/orbitalResults" }
+          },
+          "if": { "$ref": "#/$defs/passingPhase" },
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "properties": {
+                  "successfulFetchCount": { "minimum": 2 },
+                  "minimumAttemptGapSeconds": { "minimum": 7200 },
+                  "nonCompliantFetchCount": { "const": 0 },
+                  "providerHaltAndBackoffVerified": { "const": true },
+                  "staleAndExpiredWithheld": { "const": true },
+                  "offlineCacheVerified": { "const": true }
+                }
+              }
+            }
           }
         },
         "propagationTiming": {
+          "$ref": "#/$defs/phaseEvidence",
           "type": "object",
           "additionalProperties": false,
-          "required": ["verdict"],
           "properties": {
-            "verdict": {
-              "enum": ["pass", "fail", "blocked"]
-            },
-            "note": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
+            "verdict": { "$ref": "#/$defs/verdict" },
+            "note": { "$ref": "#/$defs/note" },
             "results": { "$ref": "#/$defs/propagationResults" }
+          },
+          "if": { "$ref": "#/$defs/passingPhase" },
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "properties": {
+                  "arrivalToPublicationP95Seconds": { "maximum": 5 },
+                  "withheldTimeCaptureCount": { "minimum": 1 },
+                  "fabricatedTrackOnMissingTimeCount": { "const": 0 },
+                  "drawableOverlayOnMissingTimeCount": { "const": 0 },
+                  "withheldRawReopened": { "const": true },
+                  "recoveryExactCaptureObserved": { "const": true },
+                  "trackReplayByteIdentical": { "const": true }
+                }
+              }
+            }
           }
         },
         "transientCorrelation": {
+          "$ref": "#/$defs/phaseEvidence",
           "type": "object",
           "additionalProperties": false,
-          "required": ["verdict"],
           "properties": {
-            "verdict": {
-              "enum": ["pass", "fail", "blocked"]
-            },
-            "note": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
+            "verdict": { "$ref": "#/$defs/verdict" },
+            "note": { "$ref": "#/$defs/note" },
             "results": { "$ref": "#/$defs/transientResults" }
+          },
+          "if": { "$ref": "#/$defs/passingPhase" },
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "properties": {
+                  "comparedLocalCandidateCount": { "minimum": 1 },
+                  "originalRevisionShaPreserved": { "const": true },
+                  "originalRevisionOverwrittenCount": { "const": 0 },
+                  "originalDecisionHistoryPreserved": { "const": true },
+                  "interruptedRetryIdempotent": { "const": true }
+                }
+              }
+            }
           }
         },
         "measuredAssociation": {
+          "$ref": "#/$defs/phaseEvidence",
           "type": "object",
           "additionalProperties": false,
-          "required": ["verdict"],
           "properties": {
-            "verdict": {
-              "enum": ["pass", "fail", "blocked"]
-            },
-            "note": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
+            "verdict": { "$ref": "#/$defs/verdict" },
+            "note": { "$ref": "#/$defs/note" },
             "results": { "$ref": "#/$defs/associationResults" }
+          },
+          "if": { "$ref": "#/$defs/passingPhase" },
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "properties": {
+                  "measuredMatchCount": { "minimum": 1 },
+                  "cloudMaskedCount": { "minimum": 1 },
+                  "horizonObstructedCount": { "minimum": 1 },
+                  "noMeasuredSourceCount": { "minimum": 1 },
+                  "replaySvgByteIdentical": { "const": true },
+                  "replaySvgMismatchCount": { "const": 0 },
+                  "associationReplayIdentityPreserved": { "const": true }
+                }
+              }
+            }
           }
         },
         "configuredCadence": {
+          "$ref": "#/$defs/phaseEvidence",
           "type": "object",
           "additionalProperties": false,
-          "required": ["verdict"],
+          "required": ["declaredProfiles", "unqualifiedProfiles"],
           "properties": {
-            "verdict": {
-              "enum": ["pass", "fail", "blocked"]
+            "verdict": { "$ref": "#/$defs/verdict" },
+            "note": { "$ref": "#/$defs/note" },
+            "declaredProfiles": {
+              "$ref": "#/$defs/profileList",
+              "minItems": 1
             },
-            "note": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
+            "unqualifiedProfiles": { "$ref": "#/$defs/profileList" },
             "results": { "$ref": "#/$defs/cadenceResults" }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "declaredProfiles": { "contains": { "const": "w1" } } }
+              },
+              "then": {
+                "properties": {
+                  "unqualifiedProfiles": { "not": { "contains": { "const": "w1" } } },
+                  "results": { "required": ["w1"] }
+                }
+              },
+              "else": {
+                "properties": {
+                  "unqualifiedProfiles": { "contains": { "const": "w1" } },
+                  "results": { "properties": { "w1": false } }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": { "declaredProfiles": { "contains": { "const": "w2" } } }
+              },
+              "then": {
+                "properties": {
+                  "unqualifiedProfiles": { "not": { "contains": { "const": "w2" } } },
+                  "results": { "required": ["w2"] }
+                }
+              },
+              "else": {
+                "properties": {
+                  "unqualifiedProfiles": { "contains": { "const": "w2" } },
+                  "results": { "properties": { "w2": false } }
+                }
+              }
+            }
+          ],
+          "if": { "$ref": "#/$defs/passingPhase" },
+          "then": {
+            "required": ["results"],
+            "properties": {
+              "results": {
+                "properties": {
+                  "droppedCaptureCount": { "const": 0 },
+                  "w1": { "$ref": "#/$defs/passingCadenceWorkload" },
+                  "w2": { "$ref": "#/$defs/passingCadenceWorkload" }
+                }
+              }
+            }
           }
         }
       }
@@ -221,109 +305,29 @@
               "propagationTiming",
               "transientCorrelation",
               "measuredAssociation",
-              "configuredCadence",
-              "originalRevision",
-              "reopenedOriginalRevision",
-              "retrospectiveRevision",
-              "w1PublishedSvg",
-              "w1ReopenedSvg",
-              "w1ReplayedSvg",
-              "w2PublishedSvg",
-              "w2ReopenedSvg",
-              "w2ReplayedSvg"
+              "configuredCadence"
             ]
           },
           "phases": {
-            "properties": {
-              "orbitalCatalog": {
-                "required": ["results"],
-                "properties": {
-                  "verdict": { "const": "pass" },
-                  "results": {
-                    "properties": {
-                      "successfulFetchCount": { "minimum": 2 },
-                      "minimumAttemptGapSeconds": { "minimum": 7200 },
-                      "nonCompliantFetchCount": { "const": 0 },
-                      "providerHaltAndBackoffVerified": { "const": true },
-                      "staleAndExpiredWithheld": { "const": true },
-                      "offlineCacheVerified": { "const": true }
-                    }
-                  }
-                }
-              },
-              "propagationTiming": {
-                "required": ["results"],
-                "properties": {
-                  "verdict": { "const": "pass" },
-                  "results": {
-                    "properties": {
-                      "arrivalToPublicationP95Seconds": { "maximum": 5 },
-                      "withheldTimeCaptureCount": { "minimum": 1 },
-                      "fabricatedTrackOnMissingTimeCount": { "const": 0 },
-                      "drawableOverlayOnMissingTimeCount": { "const": 0 },
-                      "withheldRawReopened": { "const": true },
-                      "recoveryExactCaptureObserved": { "const": true },
-                      "trackReplayByteIdentical": { "const": true }
-                    }
-                  }
-                }
-              },
-              "transientCorrelation": {
-                "required": ["results"],
-                "properties": {
-                  "verdict": { "const": "pass" },
-                  "results": {
-                    "properties": {
-                      "comparedLocalCandidateCount": { "minimum": 1 },
-                      "originalRevisionShaPreserved": { "const": true },
-                      "originalRevisionOverwrittenCount": { "const": 0 },
-                      "originalDecisionHistoryPreserved": { "const": true },
-                      "interruptedRetryIdempotent": { "const": true }
-                    }
-                  }
-                }
-              },
-              "measuredAssociation": {
-                "required": ["results"],
-                "properties": {
-                  "verdict": { "const": "pass" },
-                  "results": {
-                    "properties": {
-                      "measuredMatchCount": { "minimum": 1 },
-                      "cloudMaskedCount": { "minimum": 1 },
-                      "horizonObstructedCount": { "minimum": 1 },
-                      "noMeasuredSourceCount": { "minimum": 1 },
-                      "replaySvgByteIdentical": { "const": true },
-                      "replaySvgMismatchCount": { "const": 0 },
-                      "associationReplayIdentityPreserved": { "const": true }
-                    }
-                  }
-                }
-              },
-              "configuredCadence": {
-                "required": ["results"],
-                "properties": {
-                  "verdict": { "const": "pass" },
-                  "results": {
-                    "properties": {
-                      "droppedCaptureCount": { "const": 0 },
-                      "w1": {
-                        "properties": {
-                          "targetIntervalSeconds": { "const": 5 },
-                          "baseline": { "$ref": "#/$defs/passingCadenceArm" },
-                          "enabled": { "$ref": "#/$defs/passingEnabledCadenceArm" }
-                        }
-                      },
-                      "w2": {
-                        "properties": {
-                          "targetIntervalSeconds": { "const": 5 },
-                          "baseline": { "$ref": "#/$defs/passingCadenceArm" },
-                          "enabled": { "$ref": "#/$defs/passingEnabledCadenceArm" }
-                        }
-                      }
-                    }
-                  }
-                }
+            "$comment": "The phase keys are defined separately, so this applies to every phase.",
+            "additionalProperties": { "$ref": "#/$defs/passingPhase" }
+          }
+        }
+      },
+      "else": {
+        "required": ["note"]
+      }
+    },
+    {
+      "if": {
+        "properties": { "verdict": { "const": "fail" } }
+      },
+      "then": {
+        "properties": {
+          "phases": {
+            "not": {
+              "additionalProperties": {
+                "properties": { "verdict": { "enum": ["pass", "blocked"] } }
               }
             }
           }
@@ -332,19 +336,112 @@
     },
     {
       "if": {
-        "required": ["verdict"],
         "properties": {
-          "verdict": {
-            "enum": ["fail", "blocked"]
+          "phases": {
+            "properties": {
+              "transientCorrelation": { "$ref": "#/$defs/passingPhase" }
+            }
           }
         }
       },
       "then": {
-        "required": ["note"]
+        "properties": {
+          "artifacts": {
+            "required": ["originalRevision", "reopenedOriginalRevision", "retrospectiveRevision"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "phases": {
+            "properties": {
+              "configuredCadence": {
+                "properties": { "declaredProfiles": { "contains": { "const": "w1" } } }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "if": { "$ref": "#/$defs/passingMeasuredAssociation" },
+        "then": {
+          "properties": {
+            "artifacts": { "required": ["w1PublishedSvg", "w1ReopenedSvg", "w1ReplayedSvg"] }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "artifacts": {
+            "properties": { "w1PublishedSvg": false, "w1ReopenedSvg": false, "w1ReplayedSvg": false }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "phases": {
+            "properties": {
+              "configuredCadence": {
+                "properties": { "declaredProfiles": { "contains": { "const": "w2" } } }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "if": { "$ref": "#/$defs/passingMeasuredAssociation" },
+        "then": {
+          "properties": {
+            "artifacts": { "required": ["w2PublishedSvg", "w2ReopenedSvg", "w2ReplayedSvg"] }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "artifacts": {
+            "properties": { "w2PublishedSvg": false, "w2ReopenedSvg": false, "w2ReplayedSvg": false }
+          }
+        }
       }
     }
   ],
   "$defs": {
+    "verdict": { "enum": ["pass", "fail", "blocked"] },
+    "note": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "\\S"
+    },
+    "phaseEvidence": {
+      "required": ["verdict"],
+      "anyOf": [
+        { "required": ["results"] },
+        { "required": ["note"] }
+      ]
+    },
+    "passingPhase": {
+      "required": ["verdict"],
+      "properties": { "verdict": { "const": "pass" } }
+    },
+    "passingMeasuredAssociation": {
+      "properties": {
+        "phases": {
+          "properties": {
+            "measuredAssociation": { "$ref": "#/$defs/passingPhase" }
+          }
+        }
+      }
+    },
+    "profileList": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["w1", "w2"] }
+    },
     "commitSha": {
       "type": "string",
       "minLength": 40,
@@ -433,7 +530,17 @@
       ],
       "properties": {
         "arrivalToPublicationP95Seconds": { "$ref": "#/$defs/nonnegative" },
-        "withheldTimeReason": { "type": "string", "pattern": "^TimeInputsUnavailable:[A-Za-z][A-Za-z0-9]*(?![\\s\\S])" },
+        "withheldTimeReason": {
+          "enum": [
+            "TimeInputsUnavailable:Disabled",
+            "TimeInputsUnavailable:OverrideIncomplete",
+            "TimeInputsUnavailable:OverrideInvalid",
+            "TimeInputsUnavailable:BundledInvalid",
+            "TimeCoverageUnavailable",
+            "PinnedTimeInputsUnavailable",
+            "TimeNotOriginallyAvailable"
+          ]
+        },
         "withheldTimeCaptureCount": { "$ref": "#/$defs/count" },
         "fabricatedTrackOnMissingTimeCount": { "$ref": "#/$defs/count" },
         "drawableOverlayOnMissingTimeCount": { "$ref": "#/$defs/count" },
@@ -501,7 +608,7 @@
     "cadenceResults": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["droppedCaptureCount", "w1", "w2"],
+      "required": ["droppedCaptureCount"],
       "properties": {
         "droppedCaptureCount": { "$ref": "#/$defs/count" },
         "w1": { "$ref": "#/$defs/cadenceWorkload" },
@@ -629,6 +736,13 @@
         "minAvailableRamBytes": { "$ref": "#/$defs/count" },
         "minFreeDiskBytes": { "$ref": "#/$defs/count" },
         "pendingWorkAtDrain": { "$ref": "#/$defs/count" }
+      }
+    },
+    "passingCadenceWorkload": {
+      "properties": {
+        "targetIntervalSeconds": { "const": 5 },
+        "baseline": { "$ref": "#/$defs/passingCadenceArm" },
+        "enabled": { "$ref": "#/$defs/passingEnabledCadenceArm" }
       }
     },
     "passingEnabledCadenceArm": {

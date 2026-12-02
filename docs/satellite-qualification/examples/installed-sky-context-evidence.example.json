@@ -82,6 +82,8 @@
     },
     "configuredCadence": {
       "verdict": "blocked",
+      "declaredProfiles": ["w1", "w2"],
+      "unqualifiedProfiles": [],
       "results": {
         "droppedCaptureCount": 0,
         "w1": {
@@ -237,7 +239,7 @@
     "additionalFiles": [
       {
         "path": "installed-sky-context-evidence.schema.json",
-        "sha256": "5b6839736c2e343bc80f916e4a42ddbc7e9d204b91bd42e4ee7a76669a15a727"
+        "sha256": "db4deeac9ec8108a141a96b97447db224536e9f68b0a0664367354ff6d3bc089"
       }
     ]
   }
