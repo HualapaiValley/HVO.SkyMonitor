@@ -127,14 +127,23 @@ def inspect_r2r(path, rid):
             'r2rVersion': f'{major}.{minor}', 'flags': flags}
 
 
-def reject_symlink_path(path, kind):
-    for part in (*reversed(path.parents), path):
-        if part.is_symlink():
-            raise ValueError(f'Unexpected {kind} symlink: {part}')
+def resolve_leaf(path, kind):
+    if '..' in path.parts:
+        raise ValueError(f'Unexpected ".." in {kind}: {path}')
+    try:
+        path = path.parent.resolve() / path.name
+    except RuntimeError as error:
+        raise ValueError(str(error)) from None
+    if path.is_symlink():
+        raise ValueError(f'Unexpected {kind} symlink: {path}')
+    return path
 
 
 def inventory(root):
-    reject_symlink_path(root.absolute(), 'publish path')
+    return inventory_files(resolve_leaf(root, 'publish path'))
+
+
+def inventory_files(root):
     if not root.is_dir():
         raise ValueError(f'Publish directory is missing or not a directory: {root}')
     pending = [root]
@@ -215,7 +224,8 @@ def check_time_data(root, files):
 
 
 def check(root, rid, created=None):
-    records = inventory(root)
+    root = resolve_leaf(root, 'publish path')
+    records = inventory_files(root)
     files = {record['path']: record for record in records}
     blazor = 'wwwroot/_framework/blazor.web.js'
     if blazor not in files or files[blazor]['bytes'] <= 10000 or b'window.Blazor' not in (root / blazor).read_bytes():
@@ -283,14 +293,16 @@ def check(root, rid, created=None):
 
 
 def evidence_path(path, root):
-    path = path.absolute()
-    reject_symlink_path(path, 'evidence')
+    path = resolve_leaf(path, 'evidence')
     if not path.parent.is_dir():
         raise ValueError(f'Evidence parent is missing or not a directory: {path.parent}')
-    path = path.resolve()
     if path.is_relative_to(root):
         raise ValueError(f'Evidence path is inside the publish directory: {path}')
-    if path.exists() and not path.is_file():
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISREG(mode):
         raise ValueError(f'Evidence path is not a regular file: {path}')
     return path
 
@@ -326,8 +338,9 @@ def main():
     parser.add_argument('--report', required=True, type=Path)
     args = parser.parse_args()
     try:
-        records, report = check(args.publish, args.rid, args.created)
-        write_evidence(args.publish, args.manifest, args.report, records, report)
+        root = resolve_leaf(args.publish, 'publish path')
+        records, report = check(root, args.rid, args.created)
+        write_evidence(root, args.manifest, args.report, records, report)
         print(json.dumps(report))
     except (ValueError, OSError, KeyError, struct.error) as error:
         print(f'CameraAgent publish check failed: {error}', file=sys.stderr)

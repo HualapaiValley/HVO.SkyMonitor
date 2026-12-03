@@ -39,7 +39,7 @@ fail() {
 
 # The workflow runs each script by its path, so each must be executable as committed.
 for script in release:assets release:check-image-labels release:version release:push-image release:prerelease-gate release:prerelease-check \
-    release:publish-prerelease test:release-install test:release-scripts test:install-sh; do
+    release:publish-prerelease test:release-install test:release-scripts test:install-sh test:release-check-cameraagent; do
     [[ -x "$repo_root/scripts/$script" ]] || fail "scripts/$script is not executable."
 done
 
@@ -1506,5 +1506,7 @@ PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:cameraagent-r2r" || fail "t
 PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:install-sh" || fail "the install.sh tests failed."
 
 PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:cameraagent-image-reproducibility" || fail "the CameraAgent image reproducibility tests failed."
+
+PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:release-check-cameraagent" || fail "the CameraAgent release checker tests failed."
 
 printf 'Release script tests passed.\n'

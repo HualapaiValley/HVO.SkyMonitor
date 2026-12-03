@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build CameraAgent twice without cache; compare image config/manifest digests AND complete OCI archives, retaining diagnostics."""
 import argparse
+import bz2
+import gzip
 import hashlib
 import json
 import lzma
@@ -25,6 +27,14 @@ def require_archive_file(path):
         raise ValueError(f'OCI archive is not a regular file: {path}')
 
 
+def require_absent(path, message):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError(f'{message}: {path}')
+
+
 def json_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -46,10 +56,16 @@ def finite_float(value):
 def inspect(path):
     require_archive_file(path)
     with path.open('rb') as stream:
+        archive = None
         try:
             with tarfile.open(fileobj=stream) as archive:
                 manifest_digest, config_digest, config, layers, entries = inspect_members(archive)
-        except (tarfile.TarError, EOFError, OverflowError, RecursionError, lzma.LZMAError, zlib.error):
+        except (tarfile.TarError, EOFError, OverflowError, RecursionError, gzip.BadGzipFile, lzma.LZMAError, zlib.error):
+            raise ValueError(f'{path.name}: corrupt OCI tar archive') from None
+        except OSError as error:
+            # bz2 reports corrupt stream data as a plain OSError without an errno.
+            if error.errno is not None or archive is None or not isinstance(archive.fileobj, bz2.BZ2File):
+                raise
             raise ValueError(f'{path.name}: corrupt OCI tar archive') from None
         stream.seek(0)
         archive_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -174,6 +190,7 @@ def write_report(path, value):
         content = json.dumps(value, indent=2) + '\n'
     except RecursionError:
         raise ValueError(f'{path.name}: OCI report JSON is too deeply nested') from None
+    require_absent(path, 'OCI report already exists')
     with path.open('x', encoding='utf-8') as stream:
         stream.write(content)
 
@@ -190,15 +207,18 @@ def main():
     native = subprocess.check_output(['uname', '-m'], stdin=subprocess.DEVNULL, encoding='utf-8').strip()
     if (args.platform, native) not in (('linux/amd64', 'x86_64'), ('linux/arm64', 'aarch64'), ('linux/arm64', 'arm64')):
         parser.error('Run on the native platform; this check does not qualify emulation')
-    evidence = args.evidence.absolute()
-    for path in (*reversed(evidence.parents), evidence):
-        if path.is_symlink():
-            raise ValueError(f'Unexpected evidence symlink: {path}')
-    evidence = evidence.resolve()
+    if '..' in args.evidence.parts:
+        raise ValueError(f'Evidence path must not contain "..": {args.evidence}')
+    try:
+        evidence = args.evidence.parent.resolve() / args.evidence.name
+    except RuntimeError as error:
+        raise ValueError(str(error)) from None
+    if evidence.is_symlink():
+        raise ValueError(f'Unexpected evidence symlink: {evidence}')
     output = evidence / 'image.oci.tar'
     if any(character in str(output) for character in ',"\r\n'):
         raise ValueError('Evidence path contains a character unsafe for the OCI exporter')
-    args.evidence.mkdir(parents=True, exist_ok=False)
+    evidence.mkdir(parents=True, exist_ok=False)
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
                                      stdin=subprocess.DEVNULL, encoding='utf-8').strip()
     epoch = subprocess.check_output(['git', 'show', '-s', '--format=%ct', commit], cwd=ROOT,
@@ -216,13 +236,11 @@ def main():
     write_report(evidence / 'inputs.json', {'commit': commit, 'sourceDateEpoch': epoch, 'command': command})
     trials = []
     for trial in (1, 2):
-        if output.is_symlink() or output.exists():
-            raise ValueError(f'OCI build output already exists: {output}')
+        require_absent(output, 'OCI build output already exists')
         subprocess.run(command, cwd=ROOT, check=True, stdin=subprocess.DEVNULL, encoding='utf-8')
         require_archive_file(output)
         archive = evidence / f'trial-{trial}.oci.tar'
-        if archive.is_symlink() or archive.exists():
-            raise ValueError(f'OCI trial archive already exists: {archive}')
+        require_absent(archive, 'OCI trial archive already exists')
         output.rename(archive)
         report = inspect(archive)
         write_report(evidence / f'trial-{trial}.json', report)

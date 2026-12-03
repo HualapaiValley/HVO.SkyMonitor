@@ -1,4 +1,5 @@
 """Offline contracts for the CameraAgent release image and publish checks."""
+import bz2
 import errno
 import gzip
 import hashlib
@@ -132,8 +133,14 @@ if tool == 'uname':
 elif tool == 'git':
     phase = args[0]
     print(os.environ['FIXTURE_REVISION' if phase == 'rev-parse' else 'FIXTURE_EPOCH'])
-    if phase == 'show' and action == 'existing-exporter-link':
-        (root / 'image evidence' / 'image.oci.tar').symlink_to(sentinel)
+    if phase == 'show':
+        evidence = root / 'image evidence'
+        if action == 'existing-exporter-link':
+            (evidence / 'image.oci.tar').symlink_to(sentinel)
+        elif action == 'existing-exporter-dangling-link':
+            (evidence / 'image.oci.tar').symlink_to(root / 'missing')
+        elif action == 'inputs-link':
+            (evidence / 'inputs.json').symlink_to(sentinel)
 else:
     phase = f'build-{trial}'
     print(f'builder trial {trial}')
@@ -142,12 +149,16 @@ else:
     fixture = root / f'fixture-{trial}.tar'
     if action == 'archive-link':
         output.symlink_to(sentinel)
+    elif action == 'archive-dangling-link':
+        output.symlink_to(root / 'missing')
     elif action == 'archive-fifo':
         os.mkfifo(output)
     elif fixture.exists():
         shutil.copyfile(fixture, output)
     if action == 'trial-archive-exists':
         (output.parent / f'trial-{trial}.oci.tar').write_bytes(b'do not overwrite')
+    if action == 'trial-archive-link':
+        (output.parent / f'trial-{trial}.oci.tar').symlink_to(sentinel)
     if action == 'trial-report-link':
         (output.parent / f'trial-{trial}.json').symlink_to(sentinel)
 
@@ -169,7 +180,8 @@ class ScratchTest(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        self.scratch = Path(tempfile.mkdtemp(prefix='camera agent ')).resolve()
+        self.scratch = Path(tempfile.mkdtemp(prefix='camera agent '))
+        self.canonical_scratch = self.scratch.resolve()
         self.addCleanup(self.remove_scratch)
 
     def remove_scratch(self):
@@ -200,7 +212,7 @@ class ImageContracts(ScratchTest):
         scripts.mkdir(parents=True)
         self.checker = scripts / IMAGE.name
         shutil.copy2(IMAGE, self.checker)
-        self.builder = scripts / BUILD
+        self.builder = self.canonical_scratch / self.checkout.name / 'scripts' / BUILD
         fake_bin = self.scratch / 'bin'
         fake_bin.mkdir()
         (fake_bin / 'python3').symlink_to(sys.executable)
@@ -225,7 +237,13 @@ class ImageContracts(ScratchTest):
 
     def assert_children_reaped(self):
         for call in self.child_calls():
-            self.assertFalse(Path(f'/proc/{call["pid"]}').exists(), f'{call["tool"]} process still exists')
+            pid = call['pid']
+            message = f'{call["tool"]} process {pid} still exists'
+            if sys.platform == 'linux' and Path('/proc/self').is_dir():
+                self.assertFalse(Path(f'/proc/{pid}').exists(), message)
+            else:
+                with self.assertRaises(ProcessLookupError, msg=message):
+                    os.kill(pid, 0)
 
     def reset_build(self):
         self.assert_children_reaped()
@@ -241,7 +259,7 @@ class ImageContracts(ScratchTest):
     def expected_command(self, platform='linux/amd64', *flags):
         return [str(self.builder), '--commit', REVISION, '--platform', platform, '--no-cache',
                 '--tag', 'hvo-cameraagent:reproducibility', '--output',
-                f'type=oci,dest={self.evidence / "image.oci.tar"}', *flags]
+                f'type=oci,dest={self.evidence.resolve() / "image.oci.tar"}', *flags]
 
     def trial_line(self, trial, report):
         return (f'Trial {trial}: config {report["configDigest"]}, manifest {report["manifestDigest"]}, '
@@ -273,8 +291,21 @@ class ImageContracts(ScratchTest):
                           ('git', ['show', '-s', '--format=%ct', REVISION], self.checkout),
                           (BUILD, command[1:], self.checkout), (BUILD, command[1:], self.checkout)]
         self.assertEqual([(c['tool'], c['args'], c['cwd'], c['devnull']) for c in self.child_calls()],
-                         [(name, args, str(cwd), True) for name, args, cwd in expected_calls])
+                         [(name, args, str(cwd.resolve()), True) for name, args, cwd in expected_calls])
         self.assert_inputs_and_trials(command, [(self.fixture, expected), (self.second, expected)])
+
+    def test_accepts_new_evidence_below_a_symlinked_tmpdir(self):
+        linked_tmpdir = self.scratch / 'linked tmpdir'
+        linked_tmpdir.symlink_to(self.scratch, target_is_directory=True)
+        self.evidence = self.scratch / 'new parent' / 'image evidence'
+        expected = OciLayout().write(self.fixture)
+        shutil.copyfile(self.fixture, self.second)
+        result = self.run_image(evidence=linked_tmpdir / self.evidence.relative_to(self.scratch),
+                                TMPDIR=str(linked_tmpdir))
+        stdout = ('builder trial 1\n' + self.trial_line(1, expected) + 'builder trial 2\n' + self.trial_line(2, expected)
+                  + 'PASS: both clean builds have identical image config/manifest digests and OCI archive bytes\n')
+        self.assert_result(result, 0, stdout)
+        self.assert_inputs_and_trials(self.expected_command(), [(self.fixture, expected), (self.second, expected)])
 
     def test_accepts_both_native_arm64_uname_spellings_and_empty_layers(self):
         expected = OciLayout(config={'architecture': 'arm64'}, layers=()).write(self.fixture)
@@ -368,7 +399,7 @@ class ImageContracts(ScratchTest):
     def test_missing_executable_and_missing_or_corrupt_builder_output(self):
         with self.subTest(case='missing archive'):
             self.assert_result(self.run_image(), 1, 'builder trial 1\n',
-                               IMAGE_FAILURE + f'OCI archive is missing: {self.evidence / "image.oci.tar"}\n')
+                               IMAGE_FAILURE + f'OCI archive is missing: {self.evidence.resolve() / "image.oci.tar"}\n')
             self.assertEqual({p.name for p in self.evidence.iterdir()}, {'inputs.json'})
         self.reset_build()
         self.fixture.write_bytes(b'not a tar file')
@@ -386,36 +417,40 @@ class ImageContracts(ScratchTest):
     def test_rejects_unsafe_or_existing_evidence_paths(self):
         decoy = self.scratch / 'real parent'
         decoy.mkdir()
-        link = self.scratch / 'linked parent'
-        link.symlink_to(decoy, target_is_directory=True)
-        dangling = self.scratch / 'linked leaf'
+        linked = self.scratch / 'linked leaf'
+        linked.symlink_to(decoy, target_is_directory=True)
+        dangling = self.scratch / 'dangling leaf'
         dangling.symlink_to(self.scratch / 'uncreated')
-        cases = [(link / 'evidence', f'Unexpected evidence symlink: {link}'),
-                 (link / '..' / 'escaped', f'Unexpected evidence symlink: {link}'),
-                 (dangling, f'Unexpected evidence symlink: {dangling}'),
-                 (decoy, f"[Errno {errno.EEXIST}] File exists: {str(decoy)!r}")]
+        traversals = (linked / '..' / 'escaped', self.scratch / 'ghost' / '..' / 'target')
+        cases = [(path, f'Evidence path must not contain "..": {path}') for path in traversals]
+        cases.extend([(path, f'Unexpected evidence symlink: {self.canonical_scratch / path.name}')
+                      for path in (linked, dangling)])
+        cases.append((decoy, f"[Errno {errno.EEXIST}] File exists: {str(decoy.resolve())!r}"))
         cases.extend((self.scratch / f'bad{character}export',
                       'Evidence path contains a character unsafe for the OCI exporter') for character in ',"\r\n')
         for path, message in cases:
             with self.subTest(path=path):
                 self.assert_result(self.run_image(evidence=path), 1, stderr=IMAGE_FAILURE + message + '\n')
         self.assertEqual(list(decoy.iterdir()), [])
-        self.assertFalse((self.scratch / 'uncreated').exists())
-        self.assertFalse((self.scratch / 'escaped').exists())
+        for name in ('uncreated', 'escaped', 'ghost', 'target'):
+            self.assertFalse((self.scratch / name).exists(), name)
         self.assertEqual([call['tool'] for call in self.child_calls()], ['uname'] * len(cases))
 
     def test_refuses_linked_or_conflicting_builder_outputs(self):
         OciLayout().write(self.fixture)
         sentinel = self.scratch / 'sentinel'
         sentinel.write_bytes(b'untouched')
-        output = self.evidence / 'image.oci.tar'
-        archive = self.evidence / 'trial-1.oci.tar'
-        report = self.evidence / 'trial-1.json'
+        evidence = self.evidence.resolve()
+        output = evidence / 'image.oci.tar'
+        archive = evidence / 'trial-1.oci.tar'
+        report = evidence / 'trial-1.json'
         for action, message, names in [
                 ('archive-link', f'OCI archive is not a regular file: {output}', {output.name}),
+                ('archive-dangling-link', f'OCI archive is not a regular file: {output}', {output.name}),
                 ('archive-fifo', f'OCI archive is not a regular file: {output}', {output.name}),
                 ('trial-archive-exists', f'OCI trial archive already exists: {archive}', {output.name, archive.name}),
-                ('trial-report-link', f"[Errno {errno.EEXIST}] File exists: {str(report)!r}", {archive.name, report.name})]:
+                ('trial-archive-link', f'OCI trial archive already exists: {archive}', {output.name, archive.name}),
+                ('trial-report-link', f'OCI report already exists: {report}', {archive.name, report.name})]:
             with self.subTest(action=action):
                 self.assert_result(self.run_image(FIXTURE_ACTION=action), 1, 'builder trial 1\n',
                                    IMAGE_FAILURE + message + '\n')
@@ -424,10 +459,23 @@ class ImageContracts(ScratchTest):
                 if action == 'trial-archive-exists':
                     self.assertEqual(archive.read_bytes(), b'do not overwrite')
             self.reset_build()
-        self.assert_result(self.run_image(FIXTURE_ACTION='existing-exporter-link'), 1,
-                           stderr=IMAGE_FAILURE + f'OCI build output already exists: {output}\n')
+        for action in ('existing-exporter-link', 'existing-exporter-dangling-link'):
+            with self.subTest(action=action):
+                self.assert_result(self.run_image(FIXTURE_ACTION=action), 1,
+                                   stderr=IMAGE_FAILURE + f'OCI build output already exists: {output}\n')
+                self.assertEqual([call['tool'] for call in self.child_calls()], ['uname', 'git', 'git'])
+                self.assertEqual({p.name for p in self.evidence.iterdir()}, {'inputs.json', output.name})
+                self.assertTrue(output.is_symlink())
+                self.assertEqual(sentinel.read_bytes(), b'untouched')
+                self.assertFalse((self.scratch / 'missing').exists())
+            self.reset_build()
+
+        inputs = evidence / 'inputs.json'
+        self.assert_result(self.run_image(FIXTURE_ACTION='inputs-link'), 1,
+                           stderr=IMAGE_FAILURE + f'OCI report already exists: {inputs}\n')
         self.assertEqual([call['tool'] for call in self.child_calls()], ['uname', 'git', 'git'])
-        self.assertEqual({p.name for p in self.evidence.iterdir()}, {'inputs.json', output.name})
+        self.assertEqual(list(evidence.iterdir()), [inputs])
+        self.assertTrue(inputs.is_symlink())
         self.assertEqual(sentinel.read_bytes(), b'untouched')
 
     def test_tar_members_must_be_unique_safe_and_readable(self):
@@ -480,9 +528,16 @@ class ImageContracts(ScratchTest):
         compressed = gzip.compress(data, mtime=0)
         self.fixture.write_bytes(compressed)
         self.assertEqual(self.inspect(self.fixture), dict(expected, archiveSha256=sha256(compressed)))
-        for truncated in (compressed[:len(compressed) // 2], compressed[:-4]):
-            self.fixture.write_bytes(truncated)
-            self.assert_invalid('fixture-1.tar: corrupt OCI tar archive', self.inspect, self.fixture)
+        bad_gzip_crc = bytearray(compressed)
+        bad_gzip_crc[-8] ^= 1
+        bad_bzip2_crc = bytearray(bz2.compress(data + b'\0' * tarfile.RECORDSIZE))
+        bad_bzip2_crc[-3] ^= 1
+        for case, corrupt in [('truncated gzip data', compressed[:len(compressed) // 2]),
+                              ('truncated gzip trailer', compressed[:-4]), ('gzip trailer CRC', bad_gzip_crc),
+                              ('bzip2 trailer CRC', bad_bzip2_crc)]:
+            with self.subTest(case=case):
+                self.fixture.write_bytes(corrupt)
+                self.assert_invalid('fixture-1.tar: corrupt OCI tar archive', self.inspect, self.fixture)
 
     def test_oci_json_and_index_shapes(self):
         for data, message in [
@@ -683,6 +738,19 @@ class PublishContracts(ScratchTest):
                 self.assert_publish_success(data, rid, root=Path('publish dir'),
                                             manifest=Path('files.json'), report=Path('report.json'))
 
+    def test_accepts_publish_and_evidence_below_a_symlinked_tmpdir(self):
+        linked_tmpdir = self.scratch / 'linked tmpdir'
+        linked_tmpdir.symlink_to(self.scratch, target_is_directory=True)
+        self.assert_publish_success(self.layout(), root=linked_tmpdir / self.publish.name,
+                                    manifest=linked_tmpdir / self.manifest.name, report=linked_tmpdir / self.report.name)
+
+    def test_inventories_nested_satellite_assemblies(self):
+        data = self.layout()
+        name = 'fr/HVO.SkyMonitor.CameraAgent.resources.dll'
+        data[name] = b'satellite resources'
+        self.write_file(name, data[name])
+        self.assert_publish_success(data)
+
     def test_hashes_same_size_content_changes_and_tracks_added_or_removed_files(self):
         data = self.layout()
         self.assert_publish_success(data)
@@ -699,7 +767,7 @@ class PublishContracts(ScratchTest):
         self.assert_publish_success(data)
 
     def test_detects_missing_or_unexpected_artifacts(self):
-        self.assert_publish_failure(f'Publish directory is missing or not a directory: {self.publish}')
+        self.assert_publish_failure(f'Publish directory is missing or not a directory: {self.publish.resolve()}')
         self.publish.mkdir()
         self.assert_publish_failure('The published-file inventory is empty')
         data = self.layout()
@@ -818,9 +886,10 @@ class PublishContracts(ScratchTest):
         data = self.layout()
         linked_root = self.scratch / 'linked publish'
         linked_root.symlink_to(self.publish, target_is_directory=True)
-        self.assert_publish_failure(f'Unexpected publish path symlink: {linked_root}', root=linked_root)
-        self.assert_publish_failure(f'Unexpected publish path symlink: {linked_root}',
-                                    root=linked_root / '..' / self.publish.name)
+        self.assert_publish_failure(f'Unexpected publish path symlink: {self.canonical_scratch / linked_root.name}',
+                                    root=linked_root)
+        traversal = linked_root / '..' / self.publish.name
+        self.assert_publish_failure(f'Unexpected ".." in publish path: {traversal}', root=traversal)
         external = self.scratch / 'external'
         external.write_bytes(data[BLAZOR])
         blazor = self.publish / BLAZOR
@@ -947,14 +1016,18 @@ class PublishContracts(ScratchTest):
         linked = self.scratch / 'linked evidence'
         linked.symlink_to(self.publish, target_is_directory=True)
         missing = self.scratch / 'absent'
+        traversal = linked / '..' / 'output.json'
+        leaf_message = f'Unexpected evidence symlink: {self.canonical_scratch / self.report.name}'
+        traversal_message = f'Unexpected ".." in evidence: {traversal}'
+        self.assert_publish_failure(leaf_message, manifest=self.report)
+        self.assert_publish_failure(traversal_message, manifest=traversal)
         for path, message in [
-                (self.report, f'Unexpected evidence symlink: {self.report}'),
-                (linked / 'report.json', f'Unexpected evidence symlink: {linked}'),
-                (linked / '..' / 'output.json', f'Unexpected evidence symlink: {linked}'),
-                (fifo, f'Evidence path is not a regular file: {fifo}'),
-                (missing / 'report.json', f'Evidence parent is missing or not a directory: {missing}'),
-                (self.publish / CONFIG, f'Evidence path is inside the publish directory: {self.publish / CONFIG}'),
-                (self.publish / '..' / self.manifest.name, '--manifest and --report must name different files'),
+                (self.report, leaf_message),
+                (linked / 'report.json', f'Evidence path is inside the publish directory: {self.publish.resolve() / "report.json"}'),
+                (traversal, traversal_message),
+                (fifo, f'Evidence path is not a regular file: {fifo.resolve()}'),
+                (missing / 'report.json', f'Evidence parent is missing or not a directory: {missing.resolve()}'),
+                (self.manifest, '--manifest and --report must name different files'),
         ]:
             with self.subTest(path=path):
                 self.assert_publish_failure(message, report=path)
@@ -963,6 +1036,18 @@ class PublishContracts(ScratchTest):
                 self.assertEqual({p.name for p in self.scratch.iterdir()},
                                  {self.publish.name, self.manifest.name, target.name, self.report.name,
                                   fifo.name, linked.name})
+
+    def test_rejects_evidence_inside_a_relative_publish_directory(self):
+        data = self.layout()
+        relative_root = Path(self.publish.name)
+        for kind in ('manifest', 'report'):
+            with self.subTest(kind=kind):
+                self.assert_publish_failure(
+                    f'Evidence path is inside the publish directory: {self.publish.resolve() / CONFIG}',
+                    root=relative_root, **{kind: relative_root / CONFIG})
+                self.assertEqual((self.publish / CONFIG).read_bytes(), data[CONFIG])
+                self.assertFalse(self.manifest.exists())
+                self.assertFalse(self.report.exists())
 
     def test_replaces_existing_output_without_rewriting_its_other_hardlinks(self):
         data = self.layout()

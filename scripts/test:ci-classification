@@ -2176,6 +2176,8 @@ release_scripts_paths=(
   "scripts/release:check-cameraagent-publish"
   "scripts/cameraagent-release.targets"
   "scripts/test:cameraagent-r2r"
+  "scripts/test:release-check-cameraagent"
+  "tests/scripts/test_release_check_cameraagent.py"
   "scripts/time-data:update"
   "scripts/release:assets"
   "scripts/release:combine-images"
