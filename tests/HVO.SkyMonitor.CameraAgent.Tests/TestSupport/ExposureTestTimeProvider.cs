@@ -13,6 +13,7 @@ internal sealed class ExposureTestTimeProvider(DateTimeOffset startUtc, bool aut
     private long _ticks = startUtc.UtcTicks;
     private long _utcOffset;
     private int _failNextUtcRead;
+    private int _timersCreated;
     private readonly long _realStartTimestamp = Stopwatch.GetTimestamp();
     private long CurrentTicks => _ticks + (elapseRealTime ? Stopwatch.GetElapsedTime(_realStartTimestamp).Ticks : 0);
     internal TaskCompletionSource TimerCreated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -27,6 +28,7 @@ internal sealed class ExposureTestTimeProvider(DateTimeOffset startUtc, bool aut
     internal void FailNextUtcRead() => Interlocked.Exchange(ref _failNextUtcRead, 1);
     public override long GetTimestamp() { lock (_sync) return CurrentTicks; }
     internal int ActiveTimers { get { lock (_sync) return _timers.Count; } }
+    internal int TimersCreated { get { lock (_sync) return _timersCreated; } }
 
     // Skip only exposure time in rendering fixtures; retain real render/stage timing for performance evidence.
     internal static ExposureTestTimeProvider ForRendering() => new(new(2000, 1, 1, 0, 0, 0, TimeSpan.Zero), true, true);
@@ -39,6 +41,7 @@ internal sealed class ExposureTestTimeProvider(DateTimeOffset startUtc, bool aut
         {
             timer = new(this, callback, state, CurrentTicks + dueTime.Ticks);
             _timers.Add(timer);
+            _timersCreated++;
         }
         TimerCreated.TrySetResult();
         if (autoAdvance) Advance(dueTime);

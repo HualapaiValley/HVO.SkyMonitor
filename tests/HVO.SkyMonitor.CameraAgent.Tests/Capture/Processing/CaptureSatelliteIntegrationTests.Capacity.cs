@@ -23,7 +23,6 @@ public sealed partial class CaptureSatelliteIntegrationTests
             var clock = new Clock(f.Descriptor.Timing.DurableIngressUtc);
             using var provider = CreateProvider(root, f, clock);
             var worker = provider.GetRequiredService<SiloRetentionWorker>();
-            var work = provider.GetRequiredService<CaptureSatelliteWorkStore>();
             var config = Configuration(root, f);
             var raw = await CaptureAsync(provider, config, f).ConfigureAwait(false);
             await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
@@ -40,18 +39,21 @@ public sealed partial class CaptureSatelliteIntegrationTests
             await admission.InitializeAsync(token).ConfigureAwait(false);
             Assert.AreEqual(CaptureAdmissionState.Running, admission.Snapshot.State);
 
-            Task<string>? sweepDuringPreparation = null;
-            work.BeforeHeaderPublicationForTest = () =>
+            var lifecycle = StorageLifecycleLock.ForRoot(root);
+            await lifecycle.WaitAsync(token).ConfigureAwait(false);
+            try
             {
-                sweepDuringPreparation = worker.RunAsync(token).AsTask();
-                Assert.AreEqual(0, RawIngressLifecycleLock.ForRoot(root).CurrentCount,
-                    "Retention must acquire raw ingress before waiting for the storage lock held by preparation.");
-                Assert.IsFalse(sweepDuringPreparation.IsCompleted);
-                Assert.IsTrue(Directory.Exists(orphan), "Retention must wait for intent publication before reclaiming directories.");
-            };
+                using var sweepDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                sweepDeadline.CancelAfter(TimeSpan.FromSeconds(3));
+                await worker.RunAsync(sweepDeadline.Token).ConfigureAwait(false);
+                Assert.AreEqual(1, RawIngressLifecycleLock.ForRoot(root).CurrentCount,
+                    "A busy storage producer must not make satellite maintenance hold raw ingress.");
+                Assert.IsTrue(Directory.Exists(orphan), "The sweep must defer reclamation while a producer owns the storage gate.");
+            }
+            finally { lifecycle.Release(); }
+
             Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, (await ProcessAsync(provider, config).ConfigureAwait(false)).Outcome);
-            Assert.IsNotNull(sweepDuringPreparation);
-            await sweepDuringPreparation.ConfigureAwait(false);
+            await worker.RunAsync(token).ConfigureAwait(false);
             Assert.IsFalse(Directory.Exists(orphan));
             var intent = Assert.ContainsSingle(Directory.EnumerateDirectories(directory));
             Assert.IsTrue(File.Exists(Path.Combine(intent, "header.json")));

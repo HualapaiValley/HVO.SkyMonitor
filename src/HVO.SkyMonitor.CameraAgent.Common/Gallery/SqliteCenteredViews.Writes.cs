@@ -55,6 +55,7 @@ internal sealed partial class SqliteCenteredViews
         }
         cancellationToken.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        silo?.PublicationWakeup.Signal();
         Notify(definition.Stream);
         return new(viewBase, revision);
     }
@@ -115,6 +116,7 @@ internal sealed partial class SqliteCenteredViews
 
         cancellationToken.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        silo?.PublicationWakeup.Signal();
         Notify(definition.Stream);
         return previous with { Revision = revision };
     }
@@ -188,6 +190,7 @@ internal sealed partial class SqliteCenteredViews
 
         cancellationToken.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        silo?.PublicationWakeup.Signal();
         Notify(stream);
         return new(candidate, interval);
     }

@@ -354,6 +354,7 @@ internal sealed partial class RawCaptureIngress :
             if (lifecycleAcquired)
             {
                 lifecycleGate!.Release();
+                if (SiloAdmissionsReady) _silo?.PublicationWakeup.Signal();
             }
             _initializeGate.Release();
         }
@@ -758,6 +759,7 @@ internal sealed partial class RawCaptureIngress :
                     CancellationToken.None).ConfigureAwait(false);
                 if (outcome == RawIngressOutcome.Committed)
                 {
+                    _silo?.PublicationWakeup.Signal();
                     _graphOperations?.NotifyLiveWorkAccepted();
                 }
                 if (outcome == RawIngressOutcome.Committed && _laneTelemetry is not null)

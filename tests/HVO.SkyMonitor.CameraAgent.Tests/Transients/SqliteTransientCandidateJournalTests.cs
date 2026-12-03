@@ -230,6 +230,38 @@ public sealed class SqliteTransientCandidateJournalTests
     }
 
     [TestMethod]
+    public async Task RuntimeStore_SteadyStatePollsReadCommittedWorkWhileAnotherConnectionWrites()
+    {
+        using var fixture = await Fixture.CreateAsync().ConfigureAwait(false);
+        var context = await fixture.CreateLaneContextAsync(1, 100).ConfigureAwait(false);
+        var handler = new TransientCaptureLaneHandler(fixture.Journal);
+        Assert.AreEqual(CaptureLaneHandlerOutcome.Completed,
+            (await handler.HandleAsync(context, CancellationToken.None).ConfigureAwait(false)).Outcome);
+        using var runtime = fixture.CreateRuntimeStore();
+        await runtime.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
+        var discovered = await runtime.ReadNextAsync(CancellationToken.None).ConfigureAwait(false);
+        Assert.IsNotNull(discovered);
+
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(fixture.Root, "journal", "raw-ingress.db"),
+            Pooling = false
+        }.ToString();
+        using var writer = new SqliteConnection(connectionString);
+        await writer.OpenAsync().ConfigureAwait(false);
+        using var transaction = (SqliteTransaction)await writer.BeginTransactionAsync().ConfigureAwait(false);
+        using var update = writer.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = "UPDATE transient_worker_frames SET state = 'history';";
+        Assert.AreEqual(1, await update.ExecuteNonQueryAsync().ConfigureAwait(false));
+
+        Assert.AreEqual(discovered, await runtime.ReadNextAsync(CancellationToken.None).ConfigureAwait(false));
+        Assert.IsEmpty(await runtime.ReadPendingCandidatesAsync(CancellationToken.None).ConfigureAwait(false));
+        await transaction.RollbackAsync().ConfigureAwait(false);
+        Assert.AreEqual(discovered, await runtime.ReadNextAsync(CancellationToken.None).ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task RuntimeStore_MissingImmutableEvidenceFailsWithoutLosingDurableWork()
     {
         using var fixture = await Fixture.CreateAsync().ConfigureAwait(false);

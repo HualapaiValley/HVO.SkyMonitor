@@ -93,6 +93,8 @@ internal sealed class SiloInstalledStorage : ICameraAgentSiloVerification, IDisp
 
     public SiloPublisher Publisher { get; }
 
+    internal SiloPublicationWakeup PublicationWakeup { get; } = new();
+
     internal SiloRetention Retention { get; }
 
     internal SiloDiskBudget DiskBudget { get; }

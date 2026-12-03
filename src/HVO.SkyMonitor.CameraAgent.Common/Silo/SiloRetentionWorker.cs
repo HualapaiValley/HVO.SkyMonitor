@@ -139,7 +139,7 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
                 // A presentation-only capture can release several versions per exposure.
                 // Each pass reevaluates holds, fenced operations and the physical reclaim budget.
                 for (var sweep = 1; sweep < MaximumSweepsPerTick && status is "deleted" or "already-absent"; sweep++)
-                    status = await RunAsync(stoppingToken).ConfigureAwait(false);
+                    status = await RunAsync(stoppingToken, reclaimSatelliteWork: false).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -204,7 +204,7 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
         }
     }
 
-    internal ValueTask<string> RunAsync(CancellationToken cancellationToken)
+    internal ValueTask<string> RunAsync(CancellationToken cancellationToken, bool reclaimSatelliteWork = true)
     {
         var (headroom, statePressureCapacity, admissionHeld) = storage.DiskBudget.ReadCapacity();
         Volatile.Write(ref _capacity, headroom);
@@ -225,19 +225,20 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             canIssue: () => controls?.AdmissionHeld != true,
             lifecycle: RawIngressLifecycleLock.ForRoot(root),
             enterMaintenance: maintenance.TryEnterIfInitialized,
-            reclaimAuxiliary: token => ReclaimSatelliteWorkAsync(root, controls, token),
+            reclaimAuxiliary: reclaimSatelliteWork ? token => ReclaimSatelliteWorkAsync(root, controls, token) : null,
             storageLifecycle: StorageLifecycleLock.ForRoot(root));
     }
 
     private async ValueTask ReclaimSatelliteWorkAsync(string root, CameraAgentControlStore? controls, CancellationToken cancellationToken)
     {
         var rawLifecycle = RawIngressLifecycleLock.ForRoot(root);
-        await rawLifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!await rawLifecycle.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return;
         try
         {
-            // Preparation holds the storage lock through intent publication. Acquire it under raw ingress.
+            // Preparation owns the storage lock through intent publication. Retry maintenance on the next tick
+            // rather than queue behind it while holding raw ingress and blocking admissions.
             var storageLifecycle = StorageLifecycleLock.ForRoot(root);
-            await storageLifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (!await storageLifecycle.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return;
             try
             {
                 if (!Ready || controls?.AdmissionHeld == true) return;

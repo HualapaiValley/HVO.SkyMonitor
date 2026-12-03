@@ -16,13 +16,14 @@ internal sealed partial class SqliteCenteredViews
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Each failed change is retained for retry while the scan advances to independent changes.")]
-    internal async ValueTask<(bool More, string? Status)> PublishSiloChangesAsync(int limit, CancellationToken cancellationToken)
+    internal async ValueTask<(bool More, string? Status)> PublishSiloChangesAsync(int limit, CancellationToken cancellationToken,
+        bool retryDeferred = true)
     {
         if (silo is null) return (false, null);
         var cursor = await silo.ReadViewCursorAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         string? status = null;
-        var deferred = ReadDeferredSiloViews(limit);
+        var deferred = retryDeferred ? ReadDeferredSiloViews(limit) : [];
         foreach (var order in deferred)
         {
             try
@@ -43,7 +44,7 @@ internal sealed partial class SqliteCenteredViews
             }
             _deferredSiloViewCursor = order;
         }
-        if (deferred.Length < limit) _deferredSiloViewCursor = 0;
+        if (retryDeferred && deferred.Length < limit) _deferredSiloViewCursor = 0;
 
         var changes = await ReadSiloViewChangesAsync(cursor, limit, cancellationToken).ConfigureAwait(false);
         foreach (var (order, change) in changes)
