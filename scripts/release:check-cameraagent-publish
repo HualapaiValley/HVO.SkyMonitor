@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Check CameraAgent's release FDD/R2R layout and bundled time data, and retain every published-file hash."""
 import argparse
+from contextlib import ExitStack
 from datetime import datetime
 from email.utils import format_datetime
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import stat
 import struct
 import sys
+import tempfile
 
 # CoreCLR v10.0.0 pedecoder.h: native-image machine = PE machine XOR Linux (0x7b79).
 # https://github.com/dotnet/runtime/blob/v10.0.0/src/coreclr/inc/pedecoder.h
@@ -17,47 +22,62 @@ MACHINES = {'linux-x64': 0x8664 ^ 0x7B79, 'linux-arm64': 0xAA64 ^ 0x7B79}
 # https://github.com/dotnet/runtime/blob/v10.0.13/src/coreclr/pal/inc/pal.h
 # https://github.com/dotnet/runtime/blob/v10.0.13/src/coreclr/tools/aot/ILCompiler.ReadyToRun/Compiler/DependencyAnalysis/ReadyToRun/RuntimeFunctionsTableNode.cs
 RUNTIME_FUNCTION_SIZES = {'linux-x64': 12, 'linux-arm64': 8}
+APP = 'HVO.SkyMonitor.CameraAgent'
 
 
 def inspect_r2r(path, rid):
     data = path.read_bytes()
+    function_size = RUNTIME_FUNCTION_SIZES[rid]
+
+    def require_bytes(offset, size):
+        if offset < 0 or offset + size > len(data):
+            raise ValueError(f'{path.name}: truncated PE/R2R header')
 
     def unpack(fmt, offset):
-        if offset < 0 or offset + struct.calcsize(fmt) > len(data):
-            raise ValueError(f'{path.name}: truncated PE/R2R header')
+        require_bytes(offset, struct.calcsize(fmt))
         return struct.unpack_from(fmt, data, offset)
 
     if data[:2] != b'MZ':
         raise ValueError(f'{path.name}: missing PE header')
     pe, = unpack('<I', 0x3c)
-    if data[pe:pe + 4] != b'PE\0\0':
+    if pe < 0x40 or data[pe:pe + 4] != b'PE\0\0':
         raise ValueError(f'{path.name}: missing PE signature')
+    require_bytes(pe, 24)
     machine, section_count = unpack('<HH', pe + 4)
     if machine != MACHINES[rid]:
         raise ValueError(f'{path.name}: machine 0x{machine:04x} is not {rid} R2R')
     optional_size, = unpack('<H', pe + 20)
     optional = pe + 24
-    magic, = unpack('<H', optional)
-    if magic != 0x20b or optional_size < 240:
+    require_bytes(optional, optional_size)
+    if optional_size < 240 or unpack('<H', optional)[0] != 0x20b:
         raise ValueError(f'{path.name}: expected PE32+ header')
     directories, = unpack('<I', optional + 108)
     if directories < 15:
         raise ValueError(f'{path.name}: no CLI directory')
-    sections = [unpack('<IIII', optional + optional_size + i * 40 + 8)
+    if directories > (optional_size - 112) // 8:
+        raise ValueError(f'{path.name}: invalid PE data directory count')
+    section_table = optional + optional_size
+    section_end = section_table + section_count * 40
+    require_bytes(section_table, section_count * 40)
+    sections = [unpack('<IIII', section_table + i * 40 + 8)
                 for i in range(section_count)]
+    outside = f'{path.name}: CLI/R2R RVA outside file sections'
+    if any(size and (offset < section_end or offset + size > len(data)) for _, _, size, offset in sections):
+        raise ValueError(outside)
 
     def rva_offset(rva, size):
-        for _, address, raw_size, raw_offset in sections:
-            if address <= rva and rva + size <= address + raw_size:
-                offset = raw_offset + rva - address
-                if offset + size <= len(data):
-                    return offset
-        raise ValueError(f'{path.name}: CLI/R2R RVA outside file sections')
+        for virtual_size, address, raw_size, raw_offset in sections:
+            if rva and raw_size and address <= rva and rva + size <= address + min(raw_size, virtual_size):
+                return raw_offset + rva - address
+        raise ValueError(outside)
 
     cli_rva, cli_size = unpack('<II', optional + 112 + 14 * 8)
-    if cli_size < 72:
+    if not cli_rva or cli_size < 72:
         raise ValueError(f'{path.name}: missing CLI header')
-    cli = rva_offset(cli_rva, 72)
+    cli = rva_offset(cli_rva, cli_size)
+    header_size, = unpack('<I', cli)
+    if not 72 <= header_size <= cli_size:
+        raise ValueError(f'{path.name}: missing CLI header')
     cli_flags, = unpack('<I', cli + 16)
     native_rva, native_size = unpack('<II', cli + 64)
     if not cli_flags & 4 or not native_rva or native_size < 16:
@@ -71,115 +91,230 @@ def inspect_r2r(path, rid):
         raise ValueError(f'{path.name}: missing or composite ReadyToRun header')
     if not count or 16 + count * 12 > native_size:
         raise ValueError(f'{path.name}: invalid ReadyToRun section table')
-    section_types = []
+    previous_type = 0
+    runtime_functions = None
     for i in range(count):
         section_type, address, size = unpack('<III', native + 16 + i * 12)
-        if section_type == 102 and (not size or size % RUNTIME_FUNCTION_SIZES[rid]):
-            raise ValueError(f'{path.name}: invalid ReadyToRun runtime functions size for {rid}')
-        rva_offset(address, size)
-        section_types.append(section_type)
-    if 115 in section_types or 116 in section_types:
-        raise ValueError(f'{path.name}: composite ReadyToRun section')
-    if 102 not in section_types:  # RuntimeFunctions proves native method bodies are present.
+        if section_type <= previous_type:
+            raise ValueError(f'{path.name}: invalid ReadyToRun section order')
+        previous_type = section_type
+        if section_type == 102:
+            if not size or size % function_size:
+                raise ValueError(f'{path.name}: invalid ReadyToRun runtime functions size for {rid}')
+            runtime_functions = (rva_offset(address, size), size)
+        else:
+            rva_offset(address, size)
+            if section_type in (115, 116):
+                raise ValueError(f'{path.name}: composite ReadyToRun section')
+    if runtime_functions is None:
         raise ValueError(f'{path.name}: no ReadyToRun runtime functions')
+
+    offset, size = runtime_functions
+    previous_begin = 0
+    for position in range(offset, offset + size, function_size):
+        if rid == 'linux-x64':
+            begin, end, unwind = unpack('<III', position)
+        else:
+            begin, unwind = unpack('<II', position)
+            end = begin + 4  # The ARM64 record omits EndAddress. Require the first instruction.
+        # Crossgen2 emits ordered code addresses and 4-byte-aligned unwind info RVAs for both RIDs.
+        if begin <= previous_begin or end <= begin or not unwind or unwind % 4 or (rid == 'linux-arm64' and begin % 4):
+            raise ValueError(f'{path.name}: invalid ReadyToRun runtime function for {rid}')
+        rva_offset(begin, end - begin)
+        rva_offset(unwind, 4)
+        previous_begin = begin
     return {'assembly': path.name, 'rid': rid, 'machine': f'0x{machine:04x}',
             'r2rVersion': f'{major}.{minor}', 'flags': flags}
 
 
+def reject_symlink_path(path, kind):
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            raise ValueError(f'Unexpected {kind} symlink: {part}')
+
+
 def inventory(root):
-    records = []
-    for path in sorted(root.rglob('*')):
-        if path.is_symlink():
-            raise ValueError(f'Unexpected published symlink: {path.relative_to(root)}')
-        if path.is_file():
-            with path.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            records.append({'path': path.relative_to(root).as_posix(),
-                            'bytes': path.stat().st_size, 'sha256': digest})
-    if not records:
+    reject_symlink_path(root.absolute(), 'publish path')
+    if not root.is_dir():
+        raise ValueError(f'Publish directory is missing or not a directory: {root}')
+    pending = [root]
+    files = []
+    while pending:
+        for path in pending.pop().iterdir():
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                files.append(path)
+            elif stat.S_ISLNK(mode):
+                raise ValueError(f'Unexpected published symlink: {path.relative_to(root)}')
+            else:
+                raise ValueError(f'Unexpected non-regular published file: {path.relative_to(root)}')
+    if not files:
         raise ValueError('The published-file inventory is empty')
+    records = []
+    for path in sorted(files):
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            records.append({'path': path.relative_to(root).as_posix(),
+                            'bytes': os.fstat(stream.fileno()).st_size, 'sha256': digest})
     return records
 
 
 TIME_DATA_SCHEMA = 'hvo-bundled-time-data-v1'
 
 
-def check_time_data(root):
-    """The bundled time-data pair (#1474): provenance.json must be present and list both files with their SHA-256."""
-    directory = root / 'time-data'
+def json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate JSON member')
+    return result
+
+
+def invalid_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
+
+
+def read_object(root, name):
     try:
-        provenance = json.loads((directory / 'provenance.json').read_bytes())
-    except FileNotFoundError:
-        raise ValueError('time-data/provenance.json is missing') from None
-    except json.JSONDecodeError:
-        raise ValueError('time-data/provenance.json is not valid JSON') from None
-    if not isinstance(provenance, dict) or provenance.get('schema') != TIME_DATA_SCHEMA:
+        value = json.loads((root / name).read_text(encoding='utf-8'),
+                           object_pairs_hook=json_object, parse_constant=invalid_constant)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        raise ValueError(f'{name} is missing') from None
+    except (ValueError, RecursionError):
+        raise ValueError(f'{name} is not valid JSON') from None
+    if not isinstance(value, dict):
+        raise ValueError(f'{name} must contain a JSON object')
+    return value
+
+
+def check_time_data(root, files):
+    """Check the bundled time-data pair against the inventory's SHA-256 values."""
+    provenance = read_object(root, 'time-data/provenance.json')
+    if provenance.get('schema') != TIME_DATA_SCHEMA:
         raise ValueError(f'time-data/provenance.json is not {TIME_DATA_SCHEMA}')
-    files = []
+    pair = []
     for name in ('earthOrientation', 'leapSeconds'):
         entry = provenance.get(name)
         file = entry.get('file') if isinstance(entry, dict) else None
         expected = entry.get('sha256') if isinstance(entry, dict) else None
-        if not isinstance(file, str) or not file or file in ('.', '..') or '/' in file or '\\' in file:
+        if (not isinstance(file, str) or not file or file in ('.', '..')
+                or any(character in file for character in '/\\\0')):
             raise ValueError(f'time-data/provenance.json does not name a file for {name}')
-        if not isinstance(expected, str) or len(expected) != 64:
+        if not isinstance(expected, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
             raise ValueError(f'time-data/provenance.json does not give a SHA-256 for {name}')
-        path = directory / file
-        if not path.is_file() or path.is_symlink():
+        if file in pair:
+            raise ValueError('time-data/provenance.json must name two distinct files')
+        record = files.get(f'time-data/{file}')
+        if record is None:
             raise ValueError(f'time-data/{file} is missing')
-        with path.open('rb') as stream:
-            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        if digest != expected.lower():
+        if record['sha256'] != expected.lower():
             raise ValueError(f'time-data/{file} does not match its provenance SHA-256')
-        files.append(file)
-    return files
+        pair.append(file)
+    return pair
 
 
 def check(root, rid, created=None):
-    blazor = (root / 'wwwroot/_framework/blazor.web.js').read_bytes()
-    if len(blazor) <= 10000 or b'window.Blazor' not in blazor:
+    records = inventory(root)
+    files = {record['path']: record for record in records}
+    blazor = 'wwwroot/_framework/blazor.web.js'
+    if blazor not in files or files[blazor]['bytes'] <= 10000 or b'window.Blazor' not in (root / blazor).read_bytes():
         raise ValueError('blazor.web.js is missing or incomplete')
-    config = json.loads((root / 'HVO.SkyMonitor.CameraAgent.runtimeconfig.json').read_text())['runtimeOptions']
-    if not config.get('frameworks') or config.get('includedFrameworks'):
+    config = read_object(root, f'{APP}.runtimeconfig.json').get('runtimeOptions')
+    frameworks = config.get('frameworks') if isinstance(config, dict) else None
+    if (not isinstance(frameworks, list) or not frameworks or config.get('includedFrameworks', []) != []
+            or any(not isinstance(framework, dict) or not isinstance(framework.get('name'), str) or not framework['name']
+                   for framework in frameworks)):
         raise ValueError('CameraAgent must be framework-dependent')
-    deps = json.loads((root / 'HVO.SkyMonitor.CameraAgent.deps.json').read_text())
-    if not deps['runtimeTarget']['name'].endswith('/' + rid):
+    deps = read_object(root, f'{APP}.deps.json')
+    target = deps.get('runtimeTarget')
+    target_name = target.get('name') if isinstance(target, dict) else None
+    if not isinstance(target_name, str) or not target_name.endswith('/' + rid):
         raise ValueError('CameraAgent dependency manifest has the wrong RID')
+    libraries = deps.get('libraries')
+    if not isinstance(libraries, dict):
+        raise ValueError('CameraAgent dependency manifest libraries must be an object')
     forbidden = ('HVO.SkyMonitor.LogicHost', 'HVO.SkyMonitor.ProcessingRunner',
                  'HVO.SkyMonitor.CameraAgent.ReplayRunner', 'HVO.SkyMonitor.TestSupport',
                  'testhost', 'Microsoft.TestPlatform', 'MSTest', 'Microsoft.VisualStudio.TestPlatform')
-    records = inventory(root)
-    for name in [record['path'] for record in records] + list(deps['libraries']):
+    for name in (*files, *libraries):
         if any(part.lower() in name.lower() for part in forbidden) or '.tests' in name.lower():
             raise ValueError(f'Forbidden published artifact: {name}')
     native_count = 0
     for record in records:
         path = root / record['path']
+        if path.name.lower() in ('libcoreclr.so', 'libhostfxr.so', 'libhostpolicy.so', 'system.private.corelib.dll'):
+            raise ValueError(f'Forbidden published artifact: {record["path"]}')
         with path.open('rb') as stream:
             header = stream.read(20)
-        if header[:4] == b'\x7fELF':
+        if header.startswith(b'\x7fELF') or re.search(r'\.so(?:\.[0-9]+)*$', path.name):
             expected = 62 if rid == 'linux-x64' else 183
-            if len(header) < 20 or header[4:6] != b'\x02\x01' or struct.unpack_from('<H', header, 18)[0] != expected:
+            if len(header) < 20 or header[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', header, 18)[0] != expected:
                 raise ValueError(f'{record["path"]}: native-library architecture mismatch for {rid}')
             native_count += 1
     endpoint_count = 0
     if created is not None:
-        expected = format_datetime(datetime.fromisoformat(created.replace('Z', '+00:00')), usegmt=True)
-        endpoints = json.loads((root / 'HVO.SkyMonitor.CameraAgent.staticwebassets.endpoints.json').read_text())['Endpoints']
-        if not endpoints:
+        try:
+            expected = format_datetime(datetime.fromisoformat(created.replace('Z', '+00:00')), usegmt=True)
+        except ValueError:
+            raise ValueError('--created must be a valid UTC ISO 8601 timestamp') from None
+        endpoints = read_object(root, f'{APP}.staticwebassets.endpoints.json').get('Endpoints')
+        if not isinstance(endpoints, list) or not endpoints:
             raise ValueError('CameraAgent static endpoints are missing')
         for endpoint in endpoints:
-            modified = [header['Value'] for header in endpoint['ResponseHeaders'] if header['Name'] == 'Last-Modified']
+            if not isinstance(endpoint, dict) or not isinstance(endpoint.get('Route'), str):
+                raise ValueError('Invalid CameraAgent static endpoint')
+            headers = endpoint.get('ResponseHeaders')
+            if not isinstance(headers, list) or any(
+                    not isinstance(header, dict) or not isinstance(header.get('Name'), str)
+                    or not isinstance(header.get('Value'), str) for header in headers):
+                raise ValueError(f'{endpoint["Route"]}: invalid static endpoint response headers')
+            modified = [header['Value'] for header in headers if header['Name'] == 'Last-Modified']
             if modified != [expected]:
                 raise ValueError(f'{endpoint["Route"]}: Last-Modified is not the immutable release time')
         endpoint_count = len(endpoints)
-    time_data = check_time_data(root)
-    assemblies = sorted(root.glob('HVO.*.dll'))
-    if not (root / 'HVO.SkyMonitor.CameraAgent.dll').is_file() or not assemblies or not native_count:
+    time_data = check_time_data(root, files)
+    assemblies = [root / name for name in files if '/' not in name and name.startswith('HVO.') and name.endswith('.dll')]
+    if f'{APP}.dll' not in files or not native_count:
         raise ValueError('CameraAgent assemblies or native dependencies are missing')
     return records, {'rid': rid, 'files': len(records), 'bytes': sum(r['bytes'] for r in records),
                      'nativeFiles': native_count, 'staticEndpoints': endpoint_count, 'timeDataFiles': time_data,
                      'assemblies': [inspect_r2r(p, rid) for p in assemblies]}
+
+
+def evidence_path(path, root):
+    path = path.absolute()
+    reject_symlink_path(path, 'evidence')
+    if not path.parent.is_dir():
+        raise ValueError(f'Evidence parent is missing or not a directory: {path.parent}')
+    path = path.resolve()
+    if path.is_relative_to(root):
+        raise ValueError(f'Evidence path is inside the publish directory: {path}')
+    if path.exists() and not path.is_file():
+        raise ValueError(f'Evidence path is not a regular file: {path}')
+    return path
+
+
+def write_evidence(root, manifest, report, records, summary):
+    root = root.resolve()
+    manifest = evidence_path(manifest, root)
+    report = evidence_path(report, root)
+    if manifest == report:
+        raise ValueError('--manifest and --report must name different files')
+    # Stage both JSON files before replacing either destination. Replacing a file
+    # also leaves other hardlinks to its old contents untouched.
+    with ExitStack() as cleanup:
+        staged = []
+        for path, value in ((manifest, records), (report, summary)):
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                             prefix='.cameraagent-', delete=False) as stream:
+                temporary = Path(stream.name)
+                cleanup.callback(temporary.unlink, missing_ok=True)
+                json.dump(value, stream, indent=2)
+                stream.write('\n')
+            staged.append((temporary, path))
+        for temporary, path in staged:
+            temporary.replace(path)
 
 
 def main():
@@ -192,8 +327,7 @@ def main():
     args = parser.parse_args()
     try:
         records, report = check(args.publish, args.rid, args.created)
-        args.manifest.write_text(json.dumps(records, indent=2) + '\n')
-        args.report.write_text(json.dumps(report, indent=2) + '\n')
+        write_evidence(args.publish, args.manifest, args.report, records, report)
         print(json.dumps(report))
     except (ValueError, OSError, KeyError, struct.error) as error:
         print(f'CameraAgent publish check failed: {error}', file=sys.stderr)

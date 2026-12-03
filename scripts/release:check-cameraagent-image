@@ -3,54 +3,161 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+import lzma
+import math
+from pathlib import Path, PurePosixPath
+import re
+import stat
 import subprocess
 import sys
 import tarfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def require_archive_file(path):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        raise ValueError(f'OCI archive is missing: {path}') from None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f'OCI archive is not a regular file: {path}')
+
+
+def json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate JSON member')
+    return result
+
+
+def invalid_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
+
+
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('JSON number is out of range')
+    return number
+
+
 def inspect(path):
-    with tarfile.open(path) as archive:
-        def read(name):
-            return archive.extractfile(name).read()
-
-        def blob(digest):
-            algorithm, value = digest.split(':')
-            if algorithm != 'sha256' or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
-                raise ValueError('Invalid OCI blob digest')
-            data = read(f'blobs/sha256/{value}')
-            if hashlib.sha256(data).hexdigest() != value:
-                raise ValueError('OCI blob digest mismatch')
-            return data
-
-        manifest = json.loads(read('index.json'))
-        manifest_digest = None
-        while 'manifests' in manifest:
-            if len(manifest['manifests']) != 1:
-                raise ValueError('Expected one platform and no attestations')
-            manifest_digest = manifest['manifests'][0]['digest']
-            manifest = json.loads(blob(manifest_digest))
-        config_digest = manifest['config']['digest']
-        config = json.loads(blob(config_digest))
-        entries = {}
-        for entry in archive:
-            digest = hashlib.sha256(read(entry.name)).hexdigest() if entry.isfile() else None
-            entries[entry.name] = [digest, entry.size, entry.mtime, entry.mode, entry.uid, entry.gid,
-                                   entry.uname, entry.gname, entry.linkname, entry.pax_headers]
+    require_archive_file(path)
     with path.open('rb') as stream:
+        try:
+            with tarfile.open(fileobj=stream) as archive:
+                manifest_digest, config_digest, config, layers, entries = inspect_members(archive)
+        except (tarfile.TarError, EOFError, OverflowError, RecursionError, lzma.LZMAError, zlib.error):
+            raise ValueError(f'{path.name}: corrupt OCI tar archive') from None
+        stream.seek(0)
         archive_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    return {'configDigest': config_digest, 'manifestDigest': manifest_digest, 'config': config, 'layers': manifest['layers'],
+    return {'configDigest': config_digest, 'manifestDigest': manifest_digest, 'config': config, 'layers': layers,
             'archiveSha256': archive_digest, 'entries': entries}
+
+
+def inspect_members(archive):
+    def open_member(member):
+        source = archive.extractfile(member)
+        if source is None:
+            raise ValueError(f'Cannot read OCI archive member: {member.name}')
+        return source
+
+    members = {}
+    entries = {}
+    end_offset = 0
+    for member in archive:
+        end_offset = archive.offset
+        path = PurePosixPath(member.name)
+        if (not member.name or path.is_absolute() or '..' in path.parts
+                or any(character in member.name for character in '\\\0') or (not path.parts and not member.isdir())):
+            raise ValueError(f'Unsafe OCI archive member name: {member.name!r}')
+        if path in members:
+            raise ValueError(f'Duplicate OCI archive member: {path}')
+        if not (member.isfile() or member.isdir()) or member.size < 0:
+            raise ValueError(f'Invalid OCI archive member: {member.name}')
+        if not math.isfinite(member.mtime):
+            raise ValueError(f'Invalid OCI archive member timestamp: {member.name}')
+        members[path] = member
+        digest = None
+        if member.isfile():
+            with open_member(member) as source:
+                digest = hashlib.file_digest(source, 'sha256').hexdigest()
+        entries[member.name] = [digest, member.size, member.mtime, member.mode, member.uid, member.gid,
+                                member.uname, member.gname, member.linkname, member.pax_headers]
+
+    # tarfile can stop silently at a corrupt or truncated header after the first member.
+    archive.fileobj.seek(end_offset)
+    end_size = 2 * tarfile.BLOCKSIZE
+    if archive.fileobj.read(end_size) != b'\0' * end_size:
+        raise ValueError('Missing OCI tar end markers')
+    # A compressed input can have a damaged stream trailer beyond the tar end.
+    while archive.fileobj.read(1024 * 1024):
+        pass
+
+    def regular_member(name):
+        member = members.get(PurePosixPath(name))
+        if member is None:
+            raise ValueError(f'Missing OCI archive member: {name}')
+        if not member.isfile():
+            raise ValueError(f'OCI archive member is not a regular file: {name}')
+        return member
+
+    def read_object(member):
+        with open_member(member) as source:
+            data = source.read()
+        try:
+            value = json.loads(data.decode('utf-8'), object_pairs_hook=json_object, parse_constant=invalid_constant,
+                               parse_float=finite_float)
+        except (ValueError, RecursionError):
+            raise ValueError(f'{member.name}: invalid OCI JSON') from None
+        if not isinstance(value, dict):
+            raise ValueError(f'{member.name}: expected an OCI JSON object')
+        return value
+
+    def blob(descriptor):
+        digest = descriptor.get('digest') if isinstance(descriptor, dict) else None
+        if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            raise ValueError('Invalid OCI blob digest')
+        value = digest[7:]
+        member = regular_member(f'blobs/sha256/{value}')
+        if entries[member.name][0] != value:
+            raise ValueError('OCI blob digest mismatch')
+        if 'size' in descriptor and (type(descriptor['size']) is not int or descriptor['size'] != member.size):
+            raise ValueError(f'OCI blob size mismatch: {digest}')
+        return member, digest
+
+    manifest = read_object(regular_member('index.json'))
+    if 'manifests' not in manifest:
+        raise ValueError('OCI index is missing manifests')
+    while 'manifests' in manifest:
+        descriptors = manifest['manifests']
+        if not isinstance(descriptors, list):
+            raise ValueError('OCI manifests must be a list')
+        if len(descriptors) != 1:
+            raise ValueError('Expected one platform and no attestations')
+        member, manifest_digest = blob(descriptors[0])
+        manifest = read_object(member)
+    if 'config' not in manifest:
+        raise ValueError('OCI image manifest is missing config')
+    layers = manifest.get('layers')
+    if not isinstance(layers, list):
+        raise ValueError('OCI image manifest layers must be a list')
+    member, config_digest = blob(manifest['config'])
+    config = read_object(member)
+    for layer in layers:
+        blob(layer)
+    return manifest_digest, config_digest, config, layers, entries
 
 
 def differences(first, second):
     messages = []
     if first['configDigest'] != second['configDigest']:
-        keys = sorted(set(first['config']) | set(second['config']))
+        before, after = first['config'], second['config']
+        missing = object()
         messages.append('image config differs: ' + ', '.join(
-            key for key in keys if first['config'].get(key) != second['config'].get(key)))
+            key for key in sorted(before.keys() | after.keys()) if before.get(key, missing) != after.get(key, missing)))
     if first['manifestDigest'] != second['manifestDigest']:
         messages.append('image manifest digest differs')
     if first['layers'] != second['layers']:
@@ -62,6 +169,15 @@ def differences(first, second):
     return messages
 
 
+def write_report(path, value):
+    try:
+        content = json.dumps(value, indent=2) + '\n'
+    except RecursionError:
+        raise ValueError(f'{path.name}: OCI report JSON is too deeply nested') from None
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(content)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--platform', required=True, choices=('linux/amd64', 'linux/arm64'))
@@ -71,13 +187,22 @@ def main():
     parser.add_argument('--created')
     parser.add_argument('--version')
     args = parser.parse_args()
-    native = subprocess.check_output(['uname', '-m'], text=True).strip()
+    native = subprocess.check_output(['uname', '-m'], stdin=subprocess.DEVNULL, encoding='utf-8').strip()
     if (args.platform, native) not in (('linux/amd64', 'x86_64'), ('linux/arm64', 'aarch64'), ('linux/arm64', 'arm64')):
         parser.error('Run on the native platform; this check does not qualify emulation')
+    evidence = args.evidence.absolute()
+    for path in (*reversed(evidence.parents), evidence):
+        if path.is_symlink():
+            raise ValueError(f'Unexpected evidence symlink: {path}')
+    evidence = evidence.resolve()
+    output = evidence / 'image.oci.tar'
+    if any(character in str(output) for character in ',"\r\n'):
+        raise ValueError('Evidence path contains a character unsafe for the OCI exporter')
     args.evidence.mkdir(parents=True, exist_ok=False)
-    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    epoch = subprocess.check_output(['git', 'show', '-s', '--format=%ct', commit], cwd=ROOT, text=True).strip()
-    output = args.evidence.resolve() / 'image.oci.tar'
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
+                                     stdin=subprocess.DEVNULL, encoding='utf-8').strip()
+    epoch = subprocess.check_output(['git', 'show', '-s', '--format=%ct', commit], cwd=ROOT,
+                                    stdin=subprocess.DEVNULL, encoding='utf-8').strip()
     command = [str(ROOT / 'scripts/build:cameraagent-image'), '--commit', commit,
                '--platform', args.platform, '--no-cache', '--tag', 'hvo-cameraagent:reproducibility',
                '--output', f'type=oci,dest={output}']
@@ -88,15 +213,19 @@ def main():
     for key, value in [('HVO_CREATED', args.created), ('HVO_VERSION', args.version)]:
         if value is not None:
             command += ['--build-arg', f'{key}={value}']
-    (args.evidence / 'inputs.json').write_text(json.dumps(
-        {'commit': commit, 'sourceDateEpoch': epoch, 'command': command}, indent=2) + '\n')
+    write_report(evidence / 'inputs.json', {'commit': commit, 'sourceDateEpoch': epoch, 'command': command})
     trials = []
     for trial in (1, 2):
-        subprocess.run(command, cwd=ROOT, check=True)
-        archive = args.evidence / f'trial-{trial}.oci.tar'
+        if output.is_symlink() or output.exists():
+            raise ValueError(f'OCI build output already exists: {output}')
+        subprocess.run(command, cwd=ROOT, check=True, stdin=subprocess.DEVNULL, encoding='utf-8')
+        require_archive_file(output)
+        archive = evidence / f'trial-{trial}.oci.tar'
+        if archive.is_symlink() or archive.exists():
+            raise ValueError(f'OCI trial archive already exists: {archive}')
         output.rename(archive)
         report = inspect(archive)
-        (args.evidence / f'trial-{trial}.json').write_text(json.dumps(report, indent=2) + '\n')
+        write_report(evidence / f'trial-{trial}.json', report)
         trials.append(report)
         print(f'Trial {trial}: config {report["configDigest"]}, manifest {report["manifestDigest"]}, OCI SHA-256 {report["archiveSha256"]}', flush=True)
     messages = differences(*trials)
@@ -110,6 +239,9 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except subprocess.CalledProcessError as error:
+        print(f'CameraAgent image repeatability check failed: {error}', file=sys.stderr)
+        sys.exit(error.returncode if error.returncode > 0 else 128 - error.returncode)
+    except (OSError, ValueError) as error:
         print(f'CameraAgent image repeatability check failed: {error}', file=sys.stderr)
         sys.exit(1)

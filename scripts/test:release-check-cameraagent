@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Run the offline CameraAgent release checker contracts.
+set -euo pipefail
+root="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+exec python3 -B "$root/tests/scripts/test_release_check_cameraagent.py" "$@"
