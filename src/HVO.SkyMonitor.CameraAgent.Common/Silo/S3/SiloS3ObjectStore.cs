@@ -1,4 +1,7 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Mime;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using Amazon.Runtime;
@@ -69,6 +72,7 @@ internal sealed class SiloS3ObjectStore(
         {
             BucketName = Descriptor.Bucket,
             Key = request.Key,
+            ContentType = GetContentType(request),
             IfNoneMatch = "*",
             ChecksumAlgorithm = ChecksumAlgorithm.SHA256,
             ChecksumSHA256 = Convert.ToBase64String(Convert.FromHexString(request.Sha256)),
@@ -99,6 +103,21 @@ internal sealed class SiloS3ObjectStore(
                 throw new SiloChecksumRejectedException(request.Key);
             }
         }, cancellationToken, writeMayHaveLanded: true).ConfigureAwait(false);
+    }
+
+    private static string GetContentType(SiloPutRequest request)
+    {
+        // Silo records have .json keys. Payload keys encode retention class and digest, regardless of media type.
+        if (request.PayloadMediaType is null)
+        {
+            return request.Key.EndsWith(".json", StringComparison.Ordinal)
+                ? MediaTypeNames.Application.Json : MediaTypeNames.Application.Octet;
+        }
+
+        var isJson = MediaTypeHeaderValue.TryParse(request.PayloadMediaType, out var header) && header.MediaType is { } mediaType &&
+            (mediaType.Equals(MediaTypeNames.Application.Json, StringComparison.OrdinalIgnoreCase) ||
+             mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+        return isJson ? MediaTypeNames.Application.Json : MediaTypeNames.Application.Octet;
     }
 
     public async ValueTask<SiloOpenResult> OpenVersionAsync(string key, string versionId, CancellationToken cancellationToken)
@@ -276,24 +295,45 @@ internal sealed class SiloS3ObjectStore(
             cancellationToken.ThrowIfCancellationRequested();
             throw SiloArchiveStore.TlsFailure();
         }
-        catch (Exception exception) when (exception is AmazonServiceException or AmazonClientException or HttpRequestException or
-            OperationCanceledException or IOException and not (SiloChecksumRejectedException or SiloStoreUnavailableException))
+        catch (Exception exception) when (exception is not (SiloChecksumRejectedException or SiloStoreUnavailableException) &&
+            IsRequestFailure(exception))
         {
             cancellationToken.ThrowIfCancellationRequested();
             // Provider errors can contain endpoint details or untrusted response data.
-            throw Unavailable(operation, writeMayHaveLanded);
+            throw RequestUnavailable(Descriptor, operation, writeMayHaveLanded, exception);
         }
     }
 
     private SiloStoreUnavailableException Unavailable(string operation, bool writeMayHaveLanded) =>
         new(Descriptor.StoreId, operation, writeMayHaveLanded);
 
-    internal static bool IsTlsFailure(Exception? exception)
+    internal static SiloStoreUnavailableException RequestUnavailable(SiloStoreDescriptor store, string operation,
+        bool writeMayHaveLanded, Exception exception) => new(store.StoreId, operation, writeMayHaveLanded)
+        {
+            Reason = store.StoreClass == SiloStoreClass.Archive && IsConnectionFailure(exception) ? SiloArchiveStore.UnreachableReason : null
+        };
+
+    internal static bool IsRequestFailure(Exception exception) =>
+        exception is AmazonServiceException or AmazonClientException or HttpRequestException or IOException ||
+        IsConnectionFailure(exception);
+
+    internal static bool IsConnectionFailure(Exception? exception)
     {
         for (; exception is not null; exception = exception.InnerException)
         {
-            if (exception is AuthenticationException or HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError })
+            if (exception is TimeoutException or SocketException or OperationCanceledException or
+                HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError })
                 return true;
+        }
+        return false;
+    }
+
+    internal static bool IsTlsFailure(Exception? exception)
+    {
+        for (var cause = exception; cause is not null; cause = cause.InnerException)
+        {
+            if (cause is AuthenticationException or HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError })
+                return !IsConnectionFailure(exception);
         }
         return false;
     }

@@ -46,6 +46,7 @@ public sealed record CausalSatelliteTrackV1(string TrackSha256, string RecordSha
     DateTimeOffset EpochUtc, string SourceDataset, double StartEpochAgeHours, double EndEpochAgeHours, OrbitalElementFreshness Freshness, OrbitalSourceValidity SourceValidity,
     OrbitalUtcInterval CoveredInterval, OrbitalPredictionUncertainty Uncertainty, CausalSatelliteReason Reason);
 
+/// <summary>Saturation comes from the measured streak and illumination changes from the predicted track. Neither contributes to the score.</summary>
 public sealed record CausalSatelliteResidualV1(double MaximumPathPixels, double MaximumEndpointPixels, double RelativeLengthError,
     double DetectorPixels, double VerificationRmsPixels, double? PosePixels, double ClockPixels, double SamplingPixels,
     double? OrbitPixels, double EnvelopePixels, bool Saturated, bool IlluminationChanges);
@@ -71,18 +72,23 @@ public static class CausalSatelliteAssociationJson
 {
     public const string AssessmentSchema = "causal-satellite-assessment-v1";
     public const string CorrectionSchema = "causal-satellite-correction-v1";
-    public const int MaximumAssessmentBytes = 512 * 1024;
+    // A fully populated assessment can now carry 32 × 32 sets of component residuals.
+    public const int MaximumAssessmentBytes = 1024 * 1024;
+    private const int PreviousMaximumAssessmentBytes = 512 * 1024;
+    private const int PreviousMaximumAlternatives = 4;
     public const int MaximumCorrectionBytes = 4096;
 
     public static byte[] Serialize(CausalSatelliteAssessmentV1 value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        var legacy = value.AlgorithmVersion == CausalSatelliteAssociation.PreviousAlgorithmVersion;
         Require(value.SchemaVersion == AssessmentSchema &&
             value.Capture is { } capture && capture.CaptureId != Guid.Empty && capture.RawArtifactId != Guid.Empty &&
             Sha(capture.DescriptorSha256) && Sha(capture.RawSha256) && OptionalSha(capture.ReadoutSha256) && Sha(capture.MeasuredLayoutSha256) &&
             capture.Width > 0 && capture.Height > 0 && Sha(value.ExtractionIdentitySha256) &&
-            value.AlgorithmVersion == CausalSatelliteAssociation.AlgorithmVersion &&
-            (value.ThresholdVersion is CausalSatelliteAssociation.ThresholdVersion or CausalSatelliteAssociation.PreviousThresholdVersion) &&
+            (legacy || value.AlgorithmVersion == CausalSatelliteAssociation.AlgorithmVersion) &&
+            (value.ThresholdVersion == CausalSatelliteAssociation.ThresholdVersion ||
+                legacy && value.ThresholdVersion == CausalSatelliteAssociation.PreviousThresholdVersion) &&
             value.Prediction is { } pin && OptionalSha(pin.EvidenceSha256) && OptionalSha(pin.PredictionSha256) && OptionalSha(pin.SnapshotId) &&
             (value.Astrometry is null || Sha(value.Astrometry.SolutionSha256) && Sha(value.Astrometry.AssessmentSha256) &&
                 Sha(value.Astrometry.CalibrationSha256) && OptionalSha(value.Astrometry.UncertaintySha256)) &&
@@ -102,14 +108,17 @@ public static class CausalSatelliteAssociationJson
                 !candidate.DirectionKnown && !candidate.AngularSpeedKnown && Enum.IsDefined(candidate.Disposition) &&
                 Enum.IsDefined(candidate.Reason) && candidate.PlausibleTrackCount >= 0 &&
                 candidate.PlausibleTrackCount <= value.Tracks.Count && candidate.ScoreSeparationMillionths is null or >= 0 and <= 1_000_000 &&
-                candidate.Alternatives is { Count: <= CausalSatelliteAssociation.MaximumAlternatives } &&
+                candidate.Alternatives is not null && candidate.Alternatives.Count <=
+                    (legacy ? PreviousMaximumAlternatives : CausalSatelliteAssociation.MaximumAlternatives) &&
                 candidate.Alternatives.Select(static alternative => alternative?.TrackSha256).Distinct(StringComparer.Ordinal).Count() ==
                     candidate.Alternatives.Count, "association-candidate-binding");
             foreach (var alternative in candidate.Alternatives)
                 Require(alternative is not null && tracks.Contains(alternative.TrackSha256) &&
                     alternative.ScoreMillionths is >= 0 and <= 1_000_000 && alternative.Residuals is not null, "association-alternative-binding");
+            Require(legacy || candidate.PlausibleTrackCount == candidate.Alternatives.Count(static a => a.Plausible),
+                "association-plausible-track-count");
         }
-        return SerializeBounded(value, MaximumAssessmentBytes);
+        return SerializeBounded(value, legacy ? PreviousMaximumAssessmentBytes : MaximumAssessmentBytes);
     }
 
     public static byte[] Serialize(CausalSatelliteCorrectionV1 value)

@@ -404,7 +404,7 @@ internal sealed class SiloPublisher(
         await state.MarkMemberPutUnresolvedAsync(group.Draft.GroupId, group.Draft.RevisionId, member.Ordinal, cancellationToken).ConfigureAwait(false);
         var created = await SiloCreateOnly.PutVerifiedAsync(Local, SiloObjectNamespace.PayloadKey(draft.RetentionClass, draft.Sha256), draft.Length,
             draft.Sha256, token => payloads.OpenAsync(draft.SourceToken, token), null, binding.BindingId, clock,
-            () => faults?.Hit(SiloFaultPoint.AfterPayloadPut), cancellationToken).ConfigureAwait(false);
+            () => faults?.Hit(SiloFaultPoint.AfterPayloadPut), cancellationToken, payloadMediaType: draft.MediaType).ConfigureAwait(false);
         fresh.Verified(PayloadLocator(Local, draft, created.VersionId), draft.Length, draft.Sha256, created.VerifiedUtc);
         return created;
     }

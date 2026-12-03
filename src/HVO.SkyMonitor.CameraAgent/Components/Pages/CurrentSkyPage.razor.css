@@ -102,6 +102,9 @@
 .fullscreen-layer-list { display: flex; flex-wrap: wrap; gap: .4rem .8rem; margin-top: .45rem; }
 .fullscreen-layer-list label { display: flex; align-items: center; gap: .4rem; min-height: 2.2rem; font-size: .65rem; }
 .fullscreen-layer-list label small { display: none; }
+.fullscreen-layer-list > label:has(+ .satellite-capture-facts),
+.fullscreen-layer-list > .satellite-capture-facts { flex-basis: 100%; padding-inline: .55rem; }
+.fullscreen-layer-list > .satellite-capture-facts { margin-inline: 0; }
 .sky-figure:fullscreen .sky-image-stage { width: 100%; height: 100%; }
 .technical-evidence-error { margin: 0; padding: .65rem .8rem; color: var(--hvo-danger-fg); background: var(--hvo-surface); }
 .sky-figure:fullscreen ::deep .capture-image { width: 100%; height: 100%; min-height: 0; max-height: none; }

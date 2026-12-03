@@ -34,6 +34,8 @@ namespace HVO.SkyMonitor.CameraAgent.Tests;
 /// Issue #1170 S2-S4: the shipped CameraAgent graph composed exactly as the host composes it (module capture,
 /// projected-scene staging, raw ingress, standard lane), one isolated process per trial. The same source runs
 /// against baseline and candidate revisions; the runner in docs/validation selects the scenario and workload.
+/// Set HVO_PIPELINE_CLOCK_MODE to accelerated-cpu to skip the VirtualSky exposure wait. The default
+/// real-exposure mode waits for the same logical exposure that both modes render.
 /// </summary>
 [TestClass]
 [TestCategory("Manual")]
@@ -69,6 +71,9 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
         var scenario = Required("HVO_PIPELINE_SCENARIO");
         Assert.IsTrue(scenario is "steady" or "cold" or "saturation", scenario);
         var workload = Workload.Find(Required("HVO_PIPELINE_WORKLOAD"));
+        var clockMode = Environment.GetEnvironmentVariable("HVO_PIPELINE_CLOCK_MODE") ?? "real-exposure";
+        Assert.IsTrue(clockMode is "accelerated-cpu" or "real-exposure",
+            "HVO_PIPELINE_CLOCK_MODE must be accelerated-cpu or real-exposure.");
         var label = Required("HVO_PIPELINE_LABEL");
         var trial = int.Parse(Required("HVO_PIPELINE_TRIAL"), CultureInfo.InvariantCulture);
         var runtimeProfile = Required("HVO_PIPELINE_RUNTIME_PROFILE");
@@ -100,14 +105,16 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
         var failures = new List<string>();
         var captureIds = new List<Guid>();
         object? saturation = null;
+        object? queueDrain = null;
         object? outputs = null;
         CameraModuleConfig? config = null;
+        CatalogSnapshotResult? snapshot = null;
         var start = Probe.Take(process);
         Directory.CreateDirectory(root);
         try
         {
             var phase = Probe.Take(process);
-            var snapshot = CatalogSnapshotResolver.Resolve(new(catalogRoot, "hyg-v44-production"));
+            snapshot = CatalogSnapshotResolver.Resolve(new(catalogRoot, "hyg-v44-production"));
             Assert.AreEqual(119613L, snapshot.RowCount);
             Assert.AreEqual(CatalogSha256, snapshot.DatabaseSha256);
             setup["catalogResolve"] = Probe.Take(process).Since(phase);
@@ -136,7 +143,10 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
             setup["configurationAndGraph"] = Probe.Take(process).Since(phase);
 
             phase = Probe.Take(process);
-            var module = provider.GetRequiredService<ICameraModuleFactory>().Create(config.ModuleType);
+            // The device clock override leaves raw ingress and lane leases on the host clock.
+            var module = clockMode == "accelerated-cpu"
+                ? ActivatorUtilities.CreateInstance<VirtualSkyCameraModule>(provider, ExposureTestTimeProvider.ForRendering())
+                : provider.GetRequiredService<ICameraModuleFactory>().Create(config.ModuleType);
             await using var moduleLifetime = module.ConfigureAwait(false);
             await module.InitializeAsync(config, CancellationToken.None).ConfigureAwait(false);
             setup["moduleInitialize"] = Probe.Take(process).Since(phase);
@@ -180,6 +190,11 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
                 }
                 else saturation = await RunSaturationAsync(pipeline, process, meters, samples, captureIds).ConfigureAwait(false);
             }
+            var backlogs = await pipeline.LaneStore.ReadBacklogsAsync(CancellationToken.None).ConfigureAwait(false);
+            var standard = backlogs.Single(backlog => backlog.Lane == pipeline.Standard.Name);
+            queueDrain = new { standard.Lane, standard.PendingCount, standard.LeasedCount, standard.RetryCount, standard.QuarantineCount };
+            Assert.IsTrue(standard is { PendingCount: 0, LeasedCount: 0, RetryCount: 0, QuarantineCount: 0 },
+                "The standard lane must have no unfinished work after the trial.");
             outputs = await ReadOutputsAsync(provider.GetRequiredService<SqliteCaptureProcessingStore>(), config, captureIds, failures)
                 .ConfigureAwait(false);
         }
@@ -207,8 +222,9 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
                 binaryRevision,
                 assemblySha256,
                 runtimeProfile,
+                clockMode,
                 collectorAttached = !string.IsNullOrWhiteSpace(attachDirectory),
-                productionLatency = runtimeProfile == "production-defaults",
+                productionLatency = runtimeProfile == "production-defaults" && clockMode == "real-exposure",
                 environment = new
                 {
                     dotnetVariables,
@@ -224,7 +240,10 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
                     avx2 = System.Runtime.Intrinsics.X86.Avx2.IsSupported,
                     advSimd = System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported
                 },
-                catalogSha256 = CatalogSha256,
+                catalogId = snapshot?.CatalogId,
+                catalogVersion = snapshot?.CatalogVersion,
+                catalogPackageVersion = snapshot?.SnapshotVersion,
+                catalogSha256 = snapshot?.DatabaseSha256,
                 configurationSha256 = config is null ? null : CaptureContractJson.ComputeCanonicalJsonSha256(config),
                 steps = config?.Pipeline.Steps.Select(static step => new { step.Id, step.Type }).ToArray(),
                 protocol = new
@@ -235,6 +254,7 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
                     foreground = "module capture + projected-scene staging + raw ingress accept (CaptureHostContext.PublishAsync)",
                     processing = "standard lane claim + handle + complete",
                     instrumentation = "symmetric per-stage process probes; meter listener on the processing-graph meter; no collectors",
+                    exposureSeconds = config is null ? (double?)null : workload.GetExposure(config).TotalSeconds,
                     cadenceIntervalSeconds = config?.Rig.Pipeline.CaptureInterval.TotalSeconds
                 },
                 setup,
@@ -248,6 +268,7 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
                     allocatedBytesPerRawByte = Describe(measured.Select(static sample => (double)sample.AllocatedBytes / sample.RawBytes))
                 },
                 saturation,
+                queueDrain,
                 totals = finish.Since(start),
                 jit = new
                 {
@@ -388,7 +409,7 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
     private static async Task<CameraModuleConfig> LoadConfigurationAsync(Workload workload, string root)
     {
         // The shipped graph is the sample's complete pipeline; canonical W1/W2/W6 contribute rig and module
-        // options only. Storage roots move under the trial root; sample annotation inputs are added when absent.
+        // options only. The Silo fixture provides isolated storage; sample annotation inputs are added when absent.
         var sample = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "cameraagent.sample.json"))
             .ConfigureAwait(false))!.AsObject();
         var source = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, workload.ConfigFile))
@@ -402,8 +423,6 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
                 step["options"]!["widthPixels"] = source["rig"]!["sensor"]!["widthPixels"]!.DeepClone();
                 step["options"]!["heightPixels"] = source["rig"]!["sensor"]!["heightPixels"]!.DeepClone();
             }
-            if (step["type"]!.GetValue<string>() != "Storage") continue;
-            step["options"]!["storageRoot"] = Path.Combine(root, step["id"]!.GetValue<string>() == "LocalStorage" ? "agent" : "archive");
         }
         source["pipeline"] = pipeline;
         var options = source["module"]!["options"]!.AsObject();
@@ -426,11 +445,10 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
     {
         public CaptureRequest Request(int ordinal)
         {
-            var exposure = Workload.ExposureSeconds ?? (Workload.Day ? Configuration.Rig.Pipeline.DayExposure : Configuration.Rig.Pipeline.NightExposure).TotalSeconds;
             var gain = Workload.Day ? Configuration.Rig.Pipeline.DayGain : Configuration.Rig.Pipeline.NightGain;
             var interval = Configuration.Rig.Pipeline.CaptureInterval;
             return new CaptureRequest((Workload.Day ? DayUtc : NightUtc) + (interval * ordinal), interval, CaptureMode.Still,
-                new CaptureSetpoint(TimeSpan.FromSeconds(exposure), gain, null, null));
+                new CaptureSetpoint(Workload.GetExposure(Configuration), gain, null, null));
         }
 
         // Saturation passes no meter probe: the concurrent drain owns graph meters, which are reported as totals.
@@ -445,6 +463,7 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
             await Host.PublishAsync(new CaptureLoopSubmission(request, result, request.RequestedStartUtc, request.TargetInterval,
                 p1.Elapsed(p0)), CancellationToken.None).ConfigureAwait(false);
             var p2 = Probe.Take(process);
+            Assert.AreEqual(request.RequestedSetpoint!.Exposure, frame.Metadata.Exposure);
             return new OperationSample(ordinal, true, Guid.Empty, frame.PixelData.Length,
                 PayloadChecksumHex(frame.PixelData.Span),
                 p2.Elapsed(p0).TotalMilliseconds, 0, p2.Allocated - p0.Allocated,
@@ -492,6 +511,10 @@ public sealed class Issue1170ComposedPipelineEvidenceTests
 
     private sealed record Workload(string Id, string ConfigFile, bool Day, double? ExposureSeconds, double? MaximumMagnitude)
     {
+        public TimeSpan GetExposure(CameraModuleConfig config) => ExposureSeconds is { } seconds
+            ? TimeSpan.FromSeconds(seconds)
+            : Day ? config.Rig.Pipeline.DayExposure : config.Rig.Pipeline.NightExposure;
+
         public static Workload Find(string id) => id switch
         {
             "sample-night" => new(id, "cameraagent.sample.json", false, null, null),

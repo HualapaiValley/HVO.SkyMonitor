@@ -72,7 +72,7 @@ public sealed class CausalSatelliteAssociationTests
     }
 
     [TestMethod]
-    public void FrozenCrossingAndParallelAlternativesUseStableOrderingAndCap()
+    public void FrozenCrossingAndParallelAlternativesUseStableOrdering()
     {
         foreach (var competing in new[]
         {
@@ -85,11 +85,11 @@ public sealed class CausalSatelliteAssociationTests
             CollectionAssert.AreEqual(new[] { Hash('A'), Hash('B') }, result.Alternatives.Select(a => a.TrackSha256).ToArray());
             Assert.IsNotNull(result.ScoreSeparationMillionths);
         }
-        var cap = Evaluate(Line, [Track('E', Line), Track('D', Line), Track('C', Line), Track('B', Line), Track('A', Line)]);
-        Assert.AreEqual(5, cap.PlausibleTrackCount);
-        Assert.AreEqual(0, cap.ScoreSeparationMillionths);
-        Assert.HasCount(MaximumAlternatives, cap.Alternatives);
-        Assert.AreEqual(Hash('A'), cap.Alternatives[0].TrackSha256);
+        var tied = Evaluate(Line, [Track('E', Line), Track('D', Line), Track('C', Line), Track('B', Line), Track('A', Line)]);
+        Assert.AreEqual(5, tied.PlausibleTrackCount);
+        Assert.AreEqual(0, tied.ScoreSeparationMillionths);
+        Assert.HasCount(5, tied.Alternatives);
+        Assert.AreEqual(Hash('A'), tied.Alternatives[0].TrackSha256);
     }
 
     [TestMethod]
@@ -144,8 +144,15 @@ public sealed class CausalSatelliteAssociationTests
             new ReadOnlyMemory<byte>([.. bytes, (byte)' ']), predicted.Payload, null));
     }
 
-    [TestMethod]
-    public async Task ProductionAssessmentUsesMeasuredFitExactShutterAndOrdinaryCausalExtraction()
+    internal sealed record MeasuredScene(MeasuredAstrometryFixture Stars, CausalSatelliteExtractionV1 Input,
+        MeasuredAstrometrySolutionV1 Solution, AstrometricMapping Mapping, CaptureOrbitalPredictionV1 Product, string SnapshotId)
+    {
+        internal CausalSatellitePredictionEvidence Prediction(CaptureOrbitalPredictionV1 product) => new(
+            new(Hash('B'), ProcessingIdentity.ComputePayloadSha256(OrbitalContract.SerializeCanonical(product)),
+                SnapshotId, product.Input.Availability, product.Input.Model), product, CausalSatelliteReason.Compared);
+    }
+
+    internal static async Task<MeasuredScene> CreateMeasuredScene()
     {
         const int first = 244;
         const int last = 266;
@@ -178,7 +185,8 @@ public sealed class CausalSatelliteAssociationTests
         var background = TransientTemporalBackgroundFactory.Create(new(TransientTemporalBackgroundKind.CausalProvisional,
             sources[2], [sources[0], sources[1]], [], TimeSpan.FromSeconds(30)));
         Assert.AreEqual(TransientTemporalBackgroundStatus.Produced, background.Status, background.ReasonCode);
-        var identities = Enumerable.Range(0, MaximumCandidates).Select(_ => new TransientCandidateIdentitySlot(Guid.NewGuid(), Guid.NewGuid())).ToArray();
+        var identities = Enumerable.Range(0, MaximumCandidates).Select(i => new TransientCandidateIdentitySlot(
+            new Guid(i + 1, 1, 530, new byte[8]), new Guid(i + 1, 2, 530, new byte[8]))).ToArray();
         var extracted = TransientCandidateExtractionFactory.Create(new("agent", end.AddSeconds(1), sources[2],
             background.Product!, sources, identities, TransientCandidateExtractionProfiles.EdgeV1));
         Assert.AreEqual(TransientCandidateExtractionStatus.Produced, extracted.Status, extracted.ReasonCode);
@@ -192,10 +200,20 @@ public sealed class CausalSatelliteAssociationTests
         var (_, output) = await nominal.Run().ConfigureAwait(false);
         var basis = output.Input.Geometry with { ReadoutIdentitySha256 = capture.ReadoutSha256! };
         var timing = output.Input.Timing with { Exposure = interval, ExposureBasis = OrbitalTimingBasis.Reported };
-        var plan = output.Input with { DescriptorSha256 = capture.DescriptorSha256, Observer = good.Frame.Observer, Geometry = basis, Timing = timing };
-        PixelPoint[] points = [new(first + .5, row + .5), new((first + last) / 2d + .5, row + .5), new(last + .5, row + .5)];
-        var track = nominal.Track with
+        var model = output.Input.Model with
         {
+            EarthOrientationCoverage = new(start.AddDays(-1), end.AddDays(1)),
+            EarthOrientationSha256 = Hash('D'),
+            SolarShadowModelSha256 = Hash('E')
+        };
+        var plan = output.Input with { DescriptorSha256 = capture.DescriptorSha256, Observer = good.Frame.Observer, Geometry = basis, Timing = timing, Model = model };
+        PixelPoint[] points = [new(first + .5, row + .5), new((first + last) / 2d + .5, row + .5), new(last + .5, row + .5)];
+        var epoch = start.AddHours(-1);
+        var track = OrbitalPredictionJson.CreateTrack(nominal.Track with
+        {
+            Model = model,
+            Lineage = nominal.Track.Lineage with { EpochUtc = epoch, StartEpochAgeHours = 1, EndEpochAgeHours = (end - epoch).TotalHours },
+            Uncertainty = nominal.Track.Uncertainty with { Sampling = new(.1, "pixels", "fixture sampling") },
             Geometry = basis,
             Observer = good.Frame.Observer,
             Timing = timing,
@@ -207,11 +225,49 @@ public sealed class CausalSatelliteAssociationTests
             Segments = [new(0, 3, OrbitalClipReason.WindowBoundary, OrbitalClipReason.WindowBoundary)],
             Sampling = new(1, .1, .5, .1),
             Status = OrbitalExecutionStatus.Complete
-        };
-        CausalSatellitePredictionEvidence Prediction(CaptureOrbitalPredictionV1 result) => new(
-            new(Hash('B'), Hash('C'), nominal.Snapshot.Manifest.ManifestSha256, result.Input.Availability, result.Input.Model),
-            result, CausalSatelliteReason.Compared);
-        output = output with { Input = plan, Tracks = [track], Status = OrbitalExecutionStatus.Complete };
+        });
+        return new(f, input, solution, mapping, output with { Input = plan, Tracks = [track], Status = OrbitalExecutionStatus.Complete },
+            nominal.Snapshot.Manifest.ManifestSha256);
+
+        TransientTemporalSource Source(int offset)
+        {
+            var raw = f.Raw with
+            {
+                Payload = offset == 0 ? f.Raw.Payload : priorPixels,
+                Layout = f.Raw.Layout! with { BlackLevel = 0 },
+                ArtifactId = offset == 0 ? f.Raw.ArtifactId : new Guid(-offset, 3, 530, new byte[8]),
+                CaptureSequence = 3 + offset,
+                ObservationStartedUtc = start.AddSeconds(5 * offset),
+                ObservationEndedUtc = end.AddSeconds(5 * offset)
+            };
+            var evidence = new TransientSourceEvidenceReferenceV1(TransientSourceEvidenceReferenceV1.CurrentSchemaVersion, raw.ArtifactId,
+                new(TransientWholeArtifactLocatorV1.CurrentSchemaVersion, TransientSourceLocatorKind.WholeArtifact,
+                    new(raw.ArtifactId, FrameArtifactRole.Raw, raw.Variant, raw.RecipeIdentitySha256, ProcessingIdentity.ComputePayloadSha256(raw.Payload))),
+                raw.ObservationStartedUtc.Value, raw.ObservationEndedUtc.Value, TransientTimingQuality.Reported, new("fixture", "1"));
+            var detector = TransientDetectorInputFactory.Create(raw, evidence, new(0, ushort.MaxValue, ushort.MaxValue));
+            Assert.IsTrue(detector.Validation.IsValid, detector.Validation.ReasonCode);
+            var masks = Enum.GetValues<TransientDetectorMaskKind>()
+                .Where(kind => kind is TransientDetectorMaskKind.Sky or TransientDetectorMaskKind.ImageCircle or TransientDetectorMaskKind.Horizon
+                    or TransientDetectorMaskKind.Obstruction or TransientDetectorMaskKind.BadPixel or TransientDetectorMaskKind.Star)
+                .Select(kind => TransientDetectorMask.Create(kind, new("fixture-mask", "1"), Linear16MaskOperations.Empty(width, width))).ToArray();
+            return new((TransientTemporalPosition)offset, 3 + offset, detector.Input!, new("fixture", 1, 1), masks);
+        }
+    }
+
+    [TestMethod]
+    public async Task ProductionAssessmentUsesMeasuredFitExactShutterAndOrdinaryCausalExtraction()
+    {
+        var scene = await CreateMeasuredScene().ConfigureAwait(false);
+        var (f, input, solution, mapping, output, _) = scene;
+        var capture = input.Capture;
+        var width = capture.Width;
+        var (start, end) = capture.Exposure;
+        var receipt = input.Extraction;
+        var plan = output.Input;
+        var timing = plan.Timing;
+        var track = output.Tracks.Single();
+        var points = track.Samples.Select(s => s.Pixel!.Value).ToArray();
+        CausalSatellitePredictionEvidence Prediction(CaptureOrbitalPredictionV1 product) => scene.Prediction(product);
         CausalSatelliteAssessmentV1 Run(CaptureOrbitalPredictionV1 value) => Assess(input, Prediction(value), solution, mapping);
 
         var assessed = Run(output);
@@ -219,7 +275,7 @@ public sealed class CausalSatelliteAssociationTests
         Assert.AreEqual("causal-satellite-compatibility-v2", assessed.ThresholdVersion);
         var match = assessed.Candidates.Single();
         Assert.AreEqual(CausalSatelliteDisposition.LikelySatellite, match.Disposition);
-        Assert.IsNull(solution.Uncertainty.Total.Covariance);
+        Assert.IsNull(solution.Uncertainty!.Total.Covariance);
         var scale = mapping.LocalPixelScale(points[1]);
         var radius = points.Max(point => double.Hypot(point.X - mapping.PrincipalPoint.X, point.Y - mapping.PrincipalPoint.Y));
         Assert.AreEqual(PoseEnvelopePixels(solution.Uncertainty,
@@ -266,7 +322,7 @@ public sealed class CausalSatelliteAssociationTests
         outside[0] = track.Samples[0];
         Assert.AreEqual(CausalSatelliteReason.ClippedTrack, Run(output with { Tracks = [track with { Samples = outside }] }).Reason);
         var obstruction = new HorizonObstructionPredictionProduct(
-            new("fixture", Hash('A'), Hash('B'), Hash('C'), "fixture", "fixture", basis.ImageTransform), Hash('D'),
+            new("fixture", Hash('A'), Hash('B'), Hash('C'), "fixture", "fixture", plan.Geometry.ImageTransform), Hash('D'),
             [HorizonObstructionEligibility.Obstructed], [false]);
         Assert.AreEqual(CausalSatelliteReason.ObstructionUnqualified, Run(output with { Obstruction = [obstruction] }).Reason);
         Assert.AreEqual(CausalSatelliteReason.ObstructionUnqualified, Run(output with
@@ -284,11 +340,11 @@ public sealed class CausalSatelliteAssociationTests
             Candidates = Enumerable.Range(0, expandedOptions.MaximumCandidates).Select(_ =>
             {
                 var candidateId = Guid.NewGuid();
-                return extracted.Candidates[0] with
+                return receipt.Candidates[0] with
                 {
                     CandidateId = candidateId,
                     EventId = Guid.NewGuid(),
-                    Extraction = extracted.Candidates[0].Extraction with
+                    Extraction = receipt.Candidates[0].Extraction with
                     { RecipeIdentitySha256 = expandedRecipeIdentity, OriginatingCandidateId = candidateId }
                 };
             }).ToArray()
@@ -301,7 +357,7 @@ public sealed class CausalSatelliteAssociationTests
         empty = empty with { ExtractionIdentitySha256 = TransientCandidateExtractionFactory.ComputeExtractionIdentitySha256(empty) };
         Assert.AreEqual(CausalSatelliteReason.NoCandidates,
             Assess(input with { Extraction = empty, ObservationIds = [] }, null, null, null).Reason);
-        var validCandidate = extracted.Candidates[0];
+        var validCandidate = receipt.Candidates[0];
         var many = receipt with
         {
             Candidates = [validCandidate with
@@ -347,37 +403,13 @@ public sealed class CausalSatelliteAssociationTests
         var poor = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request()).ConfigureAwait(false);
         var poorClock = MeasuredAstrometryJson.Parse(poor.Products.Single().Payload);
         Assert.AreEqual(CausalSatelliteReason.ClockUnqualified, Assess(input, Prediction(output), poorClock, mapping).Reason);
-        var withheldOutcome = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request(good, options: options with
+        var withheldOutcome = await new ProcessingRecipeExecutor().ExecuteAsync(f.Request(f.Context with { Clock = solution.Uncertainty!.Clock }, options: MeasuredAstrometryFixture.Options with
         { Uncertainty = new(MinimumFittingStars: 200) })).ConfigureAwait(false);
         var withheld = MeasuredAstrometryJson.Parse(withheldOutcome.Products.Single().Payload);
         Assert.IsFalse(withheld.Uncertainty!.IsAvailable);
         var unqualified = Assess(input, Prediction(output), withheld, mapping);
         Assert.AreEqual(CausalSatelliteReason.UnqualifiedAstrometry, unqualified.Reason);
         Assert.IsEmpty(unqualified.Candidates.Single().Alternatives);
-
-        TransientTemporalSource Source(int offset)
-        {
-            var raw = f.Raw with
-            {
-                Payload = offset == 0 ? f.Raw.Payload : priorPixels,
-                Layout = f.Raw.Layout! with { BlackLevel = 0 },
-                ArtifactId = offset == 0 ? f.Raw.ArtifactId : Guid.NewGuid(),
-                CaptureSequence = 3 + offset,
-                ObservationStartedUtc = start.AddSeconds(5 * offset),
-                ObservationEndedUtc = end.AddSeconds(5 * offset)
-            };
-            var evidence = new TransientSourceEvidenceReferenceV1(TransientSourceEvidenceReferenceV1.CurrentSchemaVersion, raw.ArtifactId,
-                new(TransientWholeArtifactLocatorV1.CurrentSchemaVersion, TransientSourceLocatorKind.WholeArtifact,
-                    new(raw.ArtifactId, FrameArtifactRole.Raw, raw.Variant, raw.RecipeIdentitySha256, ProcessingIdentity.ComputePayloadSha256(raw.Payload))),
-                raw.ObservationStartedUtc.Value, raw.ObservationEndedUtc.Value, TransientTimingQuality.Reported, new("fixture", "1"));
-            var detector = TransientDetectorInputFactory.Create(raw, evidence, new(0, ushort.MaxValue, ushort.MaxValue));
-            Assert.IsTrue(detector.Validation.IsValid, detector.Validation.ReasonCode);
-            var masks = Enum.GetValues<TransientDetectorMaskKind>()
-                .Where(kind => kind is TransientDetectorMaskKind.Sky or TransientDetectorMaskKind.ImageCircle or TransientDetectorMaskKind.Horizon
-                    or TransientDetectorMaskKind.Obstruction or TransientDetectorMaskKind.BadPixel or TransientDetectorMaskKind.Star)
-                .Select(kind => TransientDetectorMask.Create(kind, new("fixture-mask", "1"), Linear16MaskOperations.Empty(width, width))).ToArray();
-            return new((TransientTemporalPosition)offset, 3 + offset, detector.Input!, new("fixture", 1, 1), masks);
-        }
     }
 
     [TestMethod]
@@ -421,7 +453,8 @@ public sealed class CausalSatelliteAssociationTests
             CausalSatelliteReason.Compared, 1, 1, [track], [candidate]);
         var bytes = CausalSatelliteAssociationJson.Serialize(assessment);
         CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(CausalSatelliteAssociationJson.ParseAssessment(bytes)));
-        var previous = CausalSatelliteAssociationJson.Serialize(assessment with { ThresholdVersion = "causal-satellite-compatibility-v1" });
+        var previous = CausalSatelliteAssociationJson.Serialize(assessment with
+        { AlgorithmVersion = "causal-satellite-polyline-v1", ThresholdVersion = "causal-satellite-compatibility-v1" });
         CollectionAssert.AreEqual(previous, CausalSatelliteAssociationJson.Serialize(CausalSatelliteAssociationJson.ParseAssessment(previous)));
         Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment([.. bytes, (byte)'\n']));
         Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.Serialize(assessment with

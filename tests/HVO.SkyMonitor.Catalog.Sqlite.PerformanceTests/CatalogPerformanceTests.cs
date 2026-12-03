@@ -18,7 +18,8 @@ public sealed partial class CatalogPerformanceTests
 {
     private const int WarmupOperations = 5;
     private const int MeasuredOperations = 100;
-    private const string ExpectedVisibleSceneChecksum = "46B477061F419CCBEC5B35D42C26C2414119A99E0A63728C31999A3D4384BBBC";
+    // The HYG 4.4 cutover (#2181) changed the ordered visible object and segment identities.
+    private const string ExpectedVisibleSceneChecksum = "E35F3CF4395EBC17C876C0126D96467A11EA76F4B6A0EA60E5ECB7FBC6E6555E";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
     [TestMethod]
@@ -95,9 +96,15 @@ public sealed partial class CatalogPerformanceTests
         var uncappedBuilder = new VisibleSceneBuilder(new UncappedCatalog(snapshot.Catalog), topology);
         var capped = await builder.BuildAsync(request).ConfigureAwait(false);
         var uncapped = await uncappedBuilder.BuildAsync(request).ConfigureAwait(false);
-        var expectedChecksum = ComputeSceneChecksum(capped);
+        Assert.HasCount(2_000, capped.Objects);
+        Assert.HasCount(164, capped.Segments);
+        CollectionAssert.AreEqual(uncapped.Objects.ToArray(), capped.Objects.ToArray(),
+            "The catalog prefilter changed the ordered visible objects or their geometry.");
+        CollectionAssert.AreEqual(uncapped.Segments.ToArray(), capped.Segments.ToArray(),
+            "The catalog prefilter changed the segment order or clipped endpoints.");
+        var expectedChecksum = ComputeSceneChecksum(uncapped);
         Assert.AreEqual(ExpectedVisibleSceneChecksum, expectedChecksum);
-        Assert.AreEqual(expectedChecksum, ComputeSceneChecksum(uncapped));
+        Assert.AreEqual(expectedChecksum, ComputeSceneChecksum(capped));
 
         for (var warmup = 0; warmup < WarmupOperations; warmup++)
         {

@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.Astronomy;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -15,6 +17,7 @@ public static class StellarDetector
     public const string AlgorithmVersion = "linear-stellar-moments-v1";
     public const int MaximumSupportedPixels = 16_000_000;
     public const int MaximumSupportedCandidates = 4096;
+    private const int ScanBlockSize = 1024;
 
     /// <exception cref="ArgumentException">The layout, thresholds, samples, or representable dynamic range are invalid.</exception>
     /// <exception cref="InvalidOperationException">The candidate budget is exceeded; no partial successful result is returned.</exception>
@@ -33,46 +36,53 @@ public static class StellarDetector
         LinearStellarInput.Validate(pixels, validMask, width, height, 13, options.MaximumPixelCount, cancellationToken);
 
         var validCount = 0;
-        for (var index = 0; index < validMask.Length; index++)
+        for (var start = 0; start < validMask.Length; start += ScanBlockSize)
         {
-            if ((index & 1023) == 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-            if (validMask[index])
-            {
-                validCount++;
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var block = validMask.Slice(start, Math.Min(ScanBlockSize, validMask.Length - start));
+            validCount += block.Length - block.Count(false);
         }
         if (validCount == 0)
         {
             return new([], 0, 0, 0);
         }
 
-        var samples = new double[validCount];
-        var sampleIndex = 0;
-        for (var index = 0; index < pixels.Length; index++)
+        double background, medianAbsoluteDeviation;
+        var rented = ArrayPool<double>.Shared.Rent(validCount);
+        try
         {
-            if ((index & 1023) == 0)
+            var samples = rented.AsSpan(0, validCount);
+            var hasNegativeZero = CopyValidSamples(pixels, validMask, samples, cancellationToken);
+            if (hasNegativeZero && HasMixedZeroMedian(samples, cancellationToken))
             {
+                // Array.Sort compares the zero signs as equal but can permute them. Only this
+                // observable tie needs its O(N log N) ordering on the original valid samples.
                 cancellationToken.ThrowIfCancellationRequested();
+                samples.Sort();
+                cancellationToken.ThrowIfCancellationRequested();
+                background = samples[samples.Length / 2];
+                medianAbsoluteDeviation = SortedMedianAbsoluteDeviation(samples, background, cancellationToken);
             }
-            if (validMask[index])
+            else
             {
-                samples[sampleIndex++] = pixels[index];
+                background = Median(samples, cancellationToken);
+                for (var index = 0; index < samples.Length; index++)
+                {
+                    if ((index & (ScanBlockSize - 1)) == 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    samples[index] = Math.Abs(samples[index] - background);
+                    EnsureFinite(samples[index]);
+                }
+                medianAbsoluteDeviation = Median(samples, cancellationToken);
             }
         }
-        var background = Median(samples, cancellationToken);
-        for (var index = 0; index < samples.Length; index++)
+        finally
         {
-            if ((index & 1023) == 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-            samples[index] = Math.Abs(samples[index] - background);
-            EnsureFinite(samples[index]);
+            ArrayPool<double>.Shared.Return(rented, clearArray: false);
         }
-        var noiseSigma = 1.4826 * Median(samples, cancellationToken);
+        var noiseSigma = 1.4826 * medianAbsoluteDeviation;
         var threshold = Math.Max(options.MinimumPeakAboveBackground, options.NoiseThresholdMultiplier * noiseSigma);
         EnsureFinite(noiseSigma);
         EnsureFinite(threshold);
@@ -213,13 +223,189 @@ public static class StellarDetector
             majorSigma, minorSigma, background, noiseSigma);
     }
 
-    private static double Median(double[] samples, CancellationToken cancellationToken)
+    private static bool CopyValidSamples(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> validMask,
+        Span<double> samples, CancellationToken cancellationToken)
     {
+        var written = 0;
+        var hasNegativeZero = false;
+        for (var start = 0; start < pixels.Length; start += ScanBlockSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var first = written;
+            var block = pixels.Slice(start, Math.Min(ScanBlockSize, pixels.Length - start));
+            if (samples.Length == pixels.Length)
+            {
+                block.CopyTo(samples[start..]);
+                written += block.Length;
+            }
+            else
+            {
+                for (var i = 0; i < block.Length; i++)
+                {
+                    if (validMask[start + i])
+                    {
+                        samples[written++] = block[i];
+                    }
+                }
+            }
+            // Test the bits while this block is hot. Ordinary luminance frames can skip the zero-rank count.
+            hasNegativeZero = hasNegativeZero || MemoryMarshal.Cast<double, long>(samples[first..written]).Contains(long.MinValue);
+        }
+        return hasNegativeZero;
+    }
+
+    private static double Median(Span<double> samples, CancellationToken cancellationToken) =>
+        SelectNth(samples, samples.Length / 2, 4 * samples.Length, cancellationToken);
+
+    private static bool HasMixedZeroMedian(ReadOnlySpan<double> samples, CancellationToken cancellationToken)
+    {
+        // The copy found a negative zero. Resolve its rank before selection can disturb v1's input order.
+        var rank = samples.Length / 2;
+        int below = 0, above = 0;
+        var hasPositiveZero = false;
+        for (var start = 0; start < samples.Length; start += ScanBlockSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var value in samples.Slice(start, Math.Min(ScanBlockSize, samples.Length - start)))
+            {
+                below += value < 0 ? 1 : 0;
+                above += value > 0 ? 1 : 0;
+                hasPositiveZero |= BitConverter.DoubleToInt64Bits(value) == 0;
+            }
+            if (below > rank || above >= samples.Length - rank)
+            {
+                return false;
+            }
+        }
+        return hasPositiveZero;
+    }
+
+    private static double SortedMedianAbsoluteDeviation(ReadOnlySpan<double> samples, double background,
+        CancellationToken cancellationToken)
+    {
+        int left = 0, right = samples.Length - 1;
+        var leftDeviation = Math.Abs(samples[left] - background);
+        var rightDeviation = Math.Abs(samples[right] - background);
+        EnsureFinite(leftDeviation);
+        EnsureFinite(rightDeviation);
+
+        // The largest deviation in a sorted interval is at one of its ends. Discard
+        // the (N - 1) / 2 largest deviations to leave the upper median at an end.
+        for (var discarded = 0; discarded < (samples.Length - 1) / 2; discarded++)
+        {
+            if ((discarded & (ScanBlockSize - 1)) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            if (leftDeviation > rightDeviation)
+            {
+                leftDeviation = Math.Abs(samples[++left] - background);
+            }
+            else
+            {
+                rightDeviation = Math.Abs(samples[--right] - background);
+            }
+        }
+        return Math.Max(leftDeviation, rightDeviation);
+    }
+
+    private static double SelectNth(Span<double> samples, int rank, int workBudget, CancellationToken cancellationToken)
+    {
+        // Charge the full partition length. A depth limit alone can spend O(N log N)
+        // on skewed partitions before switching to a guaranteed-linear pivot.
+        while (samples.Length > 16)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var pivot = samples.Length <= workBudget
+                ? SamplePivot(samples)
+                : MedianOfMedians(samples, cancellationToken);
+            workBudget = Math.Max(0, workBudget - samples.Length);
+
+            // [0, less) < pivot; [less, scan) == pivot; [greater, end) > pivot.
+            int less = 0, scan = 0, greater = samples.Length;
+            while (scan < greater)
+            {
+                if (((greater - scan) & (ScanBlockSize - 1)) == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                var value = samples[scan];
+                if (value < pivot)
+                {
+                    samples[scan++] = samples[less];
+                    samples[less++] = value;
+                }
+                else if (value > pivot)
+                {
+                    samples[scan] = samples[--greater];
+                    samples[greater] = value;
+                }
+                else
+                {
+                    scan++;
+                }
+            }
+            if (rank < less)
+            {
+                samples = samples[..less];
+            }
+            else if (rank >= greater)
+            {
+                samples = samples[greater..];
+                rank -= greater;
+            }
+            else
+            {
+                return pivot;
+            }
+        }
         cancellationToken.ThrowIfCancellationRequested();
-        Array.Sort(samples);
-        cancellationToken.ThrowIfCancellationRequested();
-        // Preserve the reference detector's upper median convention for even sample counts.
-        return samples[samples.Length / 2];
+        samples.Sort();
+        return samples[rank];
+    }
+
+    private static double SamplePivot(ReadOnlySpan<double> samples)
+    {
+        var middle = samples.Length / 2;
+        if (samples.Length < 64)
+        {
+            return MedianOfThree(samples[0], samples[middle], samples[^1]);
+        }
+
+        // Tukey's ninther samples three points in each third, spanning both ends of a gradient.
+        var last = samples.Length - 1;
+        var step = samples.Length / 9;
+        return MedianOfThree(
+            MedianOfThree(samples[0], samples[step], samples[2 * step]),
+            MedianOfThree(samples[middle - step], samples[middle], samples[middle + step]),
+            MedianOfThree(samples[last - 2 * step], samples[last - step], samples[last]));
+    }
+
+    private static double MedianOfThree(double a, double b, double c)
+    {
+        if (a > b)
+        {
+            (a, b) = (b, a);
+        }
+        return c < a ? a : Math.Min(b, c);
+    }
+
+    private static double MedianOfMedians(Span<double> samples, CancellationToken cancellationToken)
+    {
+        // Each complete group contributes at least three elements on its median's side.
+        // Selecting the pivot from the compacted medians discards at least 3N/10 - O(1).
+        var groups = samples.Length / 5;
+        for (var i = 0; i < groups; i++)
+        {
+            if ((i & (ScanBlockSize - 1)) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            var group = samples.Slice(5 * i, 5);
+            group.Sort();
+            (samples[i], group[2]) = (group[2], samples[i]);
+        }
+        return SelectNth(samples[..groups], groups / 2, 0, cancellationToken);
     }
 
     private static void EnsureFinite(double value)

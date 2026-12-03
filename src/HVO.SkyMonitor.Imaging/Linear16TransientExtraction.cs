@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -89,7 +93,7 @@ public static class Linear16TransientExtraction
         {
             throw new ArgumentException("Effective, saturation, and persistent masks must be compatible.");
         }
-        var persistent = Linear16MaskOperations.Combine(persistentMasks, cancellationToken);
+        var persistent = CombinePersistentMasks(persistentMasks, cancellationToken);
         if (persistent.Width != effectiveMask.Width || persistent.Height != effectiveMask.Height)
         {
             throw new ArgumentException("Persistent masks must match the effective mask.", nameof(persistentMasks));
@@ -111,6 +115,18 @@ public static class Linear16TransientExtraction
         return new Linear16PixelMask(effectiveMask.Width, effectiveMask.Height, output);
     }
 
+    private static Linear16PixelMask CombinePersistentMasks(IReadOnlyList<Linear16PixelMask> masks, CancellationToken cancellationToken)
+    {
+        // The hard mask owns its output, so a singleton needs no intermediate union buffer.
+        if (masks.Count == 1 && masks[0] is { } single)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Linear16MaskOperations.Validate(single, nameof(masks));
+            return single;
+        }
+        return Linear16MaskOperations.Combine(masks, cancellationToken);
+    }
+
     public static Linear16TransientExtractionResult Extract(
         Linear16Frame target,
         Linear16Frame background,
@@ -127,87 +143,156 @@ public static class Linear16TransientExtraction
         Validate(target, background, hardExclusionMask, saturationMask, options);
         cancellationToken.ThrowIfCancellationRequested();
 
+        var pixelCount = checked(target.Width * target.Height);
+        var state = ArrayPool<byte>.Shared.Rent(pixelCount);
+        int[]? queue = null;
+        try
+        {
+            var detectorState = state.AsSpan(0, pixelCount);
+            detectorState.Clear();
+            var (foreground, hardMasked, saturated) = ClassifyPixels(
+                target, background, hardExclusionMask, saturationMask, detectorState, options, cancellationToken);
+
+            Linear16TransientComponent[] components = [];
+            Linear16TransientExtractionLimit? limit = null;
+            if (foreground > options.MaximumForegroundPixels)
+            {
+                limit = Linear16TransientExtractionLimit.ForegroundPixels;
+            }
+            else if (foreground == 0)
+            {
+                // Only foreground can seed a component. Preserve the post-scan cancellation checkpoint.
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            else
+            {
+                // Both flood fills enqueue each eligible pixel at most once.
+                queue = ArrayPool<int>.Shared.Rent(foreground + saturated);
+                if (saturated > 0 && options.MaximumSaturationBridgePixels > 0)
+                {
+                    MarkBoundedSaturationBridges(detectorState, queue, target.Width, target.Height,
+                        options.MaximumSaturationBridgePixels, cancellationToken);
+                }
+                (components, limit) = ExtractComponents(state, queue, target, background, options, cancellationToken);
+            }
+
+            return new Linear16TransientExtractionResult(
+                components, foreground, hardMasked, saturated, limit.HasValue, limit,
+                checked(target.PixelData.Length + background.PixelData.Length +
+                    hardExclusionMask.Bits.Length + saturationMask.Bits.Length),
+                AlgorithmVersion);
+        }
+        finally
+        {
+            if (queue is not null)
+            {
+                ArrayPool<int>.Shared.Return(queue);
+            }
+            ArrayPool<byte>.Shared.Return(state);
+        }
+    }
+
+    private static (int Foreground, int HardMasked, int Saturated) ClassifyPixels(
+        Linear16Frame target,
+        Linear16Frame background,
+        Linear16PixelMask hardExclusionMask,
+        Linear16PixelMask saturationMask,
+        Span<byte> state,
+        Linear16TransientExtractionOptions options,
+        CancellationToken cancellationToken)
+    {
         var width = target.Width;
-        var height = target.Height;
-        var pixelCount = checked(width * height);
-        var state = new byte[pixelCount];
-        var queue = new int[pixelCount];
-        var targetPixels = target.PixelData.Span;
-        var backgroundPixels = background.PixelData.Span;
         var hardBits = hardExclusionMask.Bits.Span;
         var saturationBits = saturationMask.Bits.Span;
-        var foregroundPixels = 0;
-        var hardMaskedPixels = 0;
-        var saturatedPixels = 0;
-
-        for (var y = 0; y < height; y++)
+        var threshold = options.MinimumResidualAdu;
+        var thresholds = Vector128.Create(threshold);
+        var foreground = 0;
+        var hardMasked = 0;
+        var saturated = 0;
+        for (var y = 0; y < target.Height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var targetRow = y * target.StrideBytes;
-            var backgroundRow = y * background.StrideBytes;
-            for (var x = 0; x < width; x++)
+            var targetRow = MemoryMarshal.Cast<byte, ushort>(target.PixelData.Span.Slice(y * target.StrideBytes, width * 2));
+            var backgroundRow = MemoryMarshal.Cast<byte, ushort>(background.PixelData.Span.Slice(y * background.StrideBytes, width * 2));
+            for (var x = 0; x < width;)
             {
                 var index = y * width + x;
                 if ((index & 4095) == 0)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                 }
-                if (Contains(hardBits, index))
+                // Mask bytes span row boundaries, while each sample row has its own byte stride.
+                var bit = index & 7;
+                var count = Math.Min(8 - bit, width - x);
+                var hard = hardBits[index >> 3] >> bit;
+                var sat = saturationBits[index >> 3] >> bit;
+                if ((hard | sat) == 0 && count == 8 && BitConverter.IsLittleEndian && Vector128.IsHardwareAccelerated)
                 {
-                    hardMaskedPixels++;
-                    continue;
-                }
-                if (Contains(saturationBits, index))
-                {
-                    state[index] = Saturated;
-                    saturatedPixels++;
-                    continue;
-                }
-
-                var targetValue = Read(targetPixels, targetRow + x * 2);
-                var backgroundValue = Read(backgroundPixels, backgroundRow + x * 2);
-                var residual = targetValue > backgroundValue ? targetValue - backgroundValue : 0;
-                if (residual >= options.MinimumResidualAdu)
-                {
-                    state[index] = Foreground;
-                    foregroundPixels++;
-                    if (foregroundPixels > options.MaximumForegroundPixels)
+                    var values = Vector128.Create(targetRow.Slice(x, count));
+                    var references = Vector128.Create(backgroundRow.Slice(x, count));
+                    if (Vector128.LessThanAll(Vector128.SubtractSaturate(values, references), thresholds))
                     {
-                        return LimitExceeded(
-                            foregroundPixels,
-                            hardMaskedPixels,
-                            saturatedPixels,
-                            target,
-                            background,
-                            hardExclusionMask,
-                            saturationMask,
-                            Linear16TransientExtractionLimit.ForegroundPixels);
+                        x += count;
+                        continue;
                     }
                 }
+
+                for (var lane = 0; lane < count; lane++)
+                {
+                    if ((hard & (1 << lane)) != 0)
+                    {
+                        hardMasked++;
+                    }
+                    else if ((sat & (1 << lane)) != 0)
+                    {
+                        state[index + lane] = Saturated;
+                        saturated++;
+                    }
+                    else
+                    {
+                        var value = targetRow[x + lane];
+                        var reference = backgroundRow[x + lane];
+                        if (!BitConverter.IsLittleEndian)
+                        {
+                            value = BinaryPrimitives.ReverseEndianness(value);
+                            reference = BinaryPrimitives.ReverseEndianness(reference);
+                        }
+                        if (value - reference >= threshold)
+                        {
+                            state[index + lane] = Foreground;
+                            if (++foreground > options.MaximumForegroundPixels)
+                            {
+                                return (foreground, hardMasked, saturated);
+                            }
+                        }
+                    }
+                }
+                x += count;
             }
         }
+        return (foreground, hardMasked, saturated);
+    }
 
-        MarkBoundedSaturationBridges(
-            state,
-            queue,
-            width,
-            height,
-            options.MaximumSaturationBridgePixels,
-            cancellationToken);
-
+    private static (Linear16TransientComponent[] Components, Linear16TransientExtractionLimit? Limit) ExtractComponents(
+        byte[] state,
+        int[] queue,
+        Linear16Frame target,
+        Linear16Frame background,
+        Linear16TransientExtractionOptions options,
+        CancellationToken cancellationToken)
+    {
+        var width = target.Width;
+        var height = target.Height;
+        var detectorState = state.AsSpan(0, width * height);
         var preliminary = new List<RawComponent>();
         var rawComponentLimitExceeded = false;
-        for (var seed = 0; seed < pixelCount; seed++)
+        for (var seed = 0; seed < detectorState.Length; seed++)
         {
-            if ((seed & 4095) == 0)
+            seed = FindNextSeed(detectorState, seed, Foreground, cancellationToken);
+            if (seed == detectorState.Length)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                break;
             }
-            if ((state[seed] & Foreground) == 0 || (state[seed] & Visited) != 0)
-            {
-                continue;
-            }
-            cancellationToken.ThrowIfCancellationRequested();
             var count = CollectComponent(state, queue, seed, width, height, cancellationToken);
             var supportCount = 0;
             long integratedSignal = 0;
@@ -244,15 +329,7 @@ public static class Linear16TransientExtraction
 
         if (rawComponentLimitExceeded)
         {
-            return LimitExceeded(
-                foregroundPixels,
-                hardMaskedPixels,
-                saturatedPixels,
-                target,
-                background,
-                hardExclusionMask,
-                saturationMask,
-                Linear16TransientExtractionLimit.RawComponents);
+            return ([], Linear16TransientExtractionLimit.RawComponents);
         }
 
         var grouped = GroupFragments(
@@ -265,40 +342,27 @@ public static class Linear16TransientExtraction
             options.MaximumFragmentGapPixels,
             options.MinimumFragmentAlignmentCosine,
             cancellationToken);
-        var candidateLimitExceeded = grouped.Length > options.MaximumCandidates;
-        var components = candidateLimitExceeded ? [] : grouped;
-
-        return new Linear16TransientExtractionResult(
-            components,
-            foregroundPixels,
-            hardMaskedPixels,
-            saturatedPixels,
-            candidateLimitExceeded,
-            candidateLimitExceeded ? Linear16TransientExtractionLimit.Candidates : null,
-            checked(target.PixelData.Length + background.PixelData.Length +
-                hardExclusionMask.Bits.Length + saturationMask.Bits.Length),
-            AlgorithmVersion);
+        return grouped.Length > options.MaximumCandidates
+            ? ([], Linear16TransientExtractionLimit.Candidates)
+            : (grouped, null);
     }
 
-    private static Linear16TransientExtractionResult LimitExceeded(
-        int foregroundPixels,
-        int hardMaskedPixels,
-        int saturatedPixels,
-        Linear16Frame target,
-        Linear16Frame background,
-        Linear16PixelMask hardExclusionMask,
-        Linear16PixelMask saturationMask,
-        Linear16TransientExtractionLimit limit)
-        => new(
-            [],
-            foregroundPixels,
-            hardMaskedPixels,
-            saturatedPixels,
-            true,
-            limit,
-            checked(target.PixelData.Length + background.PixelData.Length +
-                hardExclusionMask.Bits.Length + saturationMask.Bits.Length),
-            AlgorithmVersion);
+    // A visited seed carries an extra state bit. IndexOf can skip whole runs of quiet or visited pixels.
+    private static int FindNextSeed(ReadOnlySpan<byte> state, int start, byte seed, CancellationToken cancellationToken)
+    {
+        while (start < state.Length)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var count = Math.Min(4096 - (start & 4095), state.Length - start);
+            var offset = state.Slice(start, count).IndexOf(seed);
+            if (offset >= 0)
+            {
+                return start + offset;
+            }
+            start += count;
+        }
+        return state.Length;
+    }
 
     private static Linear16TransientComponent[] GroupFragments(
         List<RawComponent> components,
@@ -412,7 +476,7 @@ public static class Linear16TransientExtraction
     }
 
     private static void MarkBoundedSaturationBridges(
-        byte[] state,
+        Span<byte> state,
         int[] queue,
         int width,
         int height,
@@ -421,11 +485,11 @@ public static class Linear16TransientExtraction
     {
         for (var seed = 0; seed < state.Length; seed++)
         {
-            if ((state[seed] & Saturated) == 0 || (state[seed] & SaturationVisited) != 0)
+            seed = FindNextSeed(state, seed, Saturated, cancellationToken);
+            if (seed == state.Length)
             {
-                continue;
+                break;
             }
-            cancellationToken.ThrowIfCancellationRequested();
             var read = 0;
             var write = 1;
             var adjacentToForeground = false;
@@ -440,15 +504,13 @@ public static class Linear16TransientExtraction
                 var pixel = queue[read++];
                 var x = pixel % width;
                 var y = pixel / width;
+                var left = Math.Max(0, x - 1);
+                var right = Math.Min(width - 1, x + 1);
                 for (var neighborY = Math.Max(0, y - 1); neighborY <= Math.Min(height - 1, y + 1); neighborY++)
                 {
-                    for (var neighborX = Math.Max(0, x - 1); neighborX <= Math.Min(width - 1, x + 1); neighborX++)
+                    var row = neighborY * width;
+                    for (var neighbor = row + left; neighbor <= row + right; neighbor++)
                     {
-                        if (neighborX == x && neighborY == y)
-                        {
-                            continue;
-                        }
-                        var neighbor = neighborY * width + neighborX;
                         adjacentToForeground |= (state[neighbor] & Foreground) != 0;
                         if ((state[neighbor] & Saturated) != 0 && (state[neighbor] & SaturationVisited) == 0)
                         {
@@ -489,15 +551,13 @@ public static class Linear16TransientExtraction
             var pixel = queue[read++];
             var x = pixel % width;
             var y = pixel / width;
+            var left = Math.Max(0, x - 1);
+            var right = Math.Min(width - 1, x + 1);
             for (var neighborY = Math.Max(0, y - 1); neighborY <= Math.Min(height - 1, y + 1); neighborY++)
             {
-                for (var neighborX = Math.Max(0, x - 1); neighborX <= Math.Min(width - 1, x + 1); neighborX++)
+                var row = neighborY * width;
+                for (var neighbor = row + left; neighbor <= row + right; neighbor++)
                 {
-                    if (neighborX == x && neighborY == y)
-                    {
-                        continue;
-                    }
-                    var neighbor = neighborY * width + neighborX;
                     if ((state[neighbor] & (Foreground | SaturationBridge)) != 0 &&
                         (state[neighbor] & Visited) == 0)
                     {
@@ -626,7 +686,7 @@ public static class Linear16TransientExtraction
             integratedSignal,
             peakSignal,
             saturationCount,
-            CountFragments(state, support, width, cancellationToken),
+            CountFragments(state, support, width, target.Height, cancellationToken),
             widthProfile,
             brightnessProfile);
     }
@@ -635,7 +695,7 @@ public static class Linear16TransientExtraction
         IReadOnlyList<Linear16TransientProfileSample> Brightness) CreateProfiles(
         Linear16Frame target,
         Linear16Frame background,
-        IReadOnlyList<int> support,
+        List<int> support,
         int width,
         double centerX,
         double centerY,
@@ -645,9 +705,13 @@ public static class Linear16TransientExtraction
         double projectionRange,
         int sampleCount)
     {
-        var brightness = new long[sampleCount];
-        var minimumWidth = Enumerable.Repeat(double.PositiveInfinity, sampleCount).ToArray();
-        var maximumWidth = Enumerable.Repeat(double.NegativeInfinity, sampleCount).ToArray();
+        // Validation caps each profile at 64 bins.
+        Span<long> brightness = stackalloc long[sampleCount];
+        Span<double> minimumWidth = stackalloc double[sampleCount];
+        Span<double> maximumWidth = stackalloc double[sampleCount];
+        brightness.Clear();
+        minimumWidth.Fill(double.PositiveInfinity);
+        maximumWidth.Fill(double.NegativeInfinity);
         var perpendicularX = -axisY;
         var perpendicularY = axisX;
         foreach (var pixel in support)
@@ -678,8 +742,9 @@ public static class Linear16TransientExtraction
 
     private static int CountFragments(
         byte[] state,
-        IReadOnlyList<int> support,
+        List<int> support,
         int width,
+        int height,
         CancellationToken cancellationToken)
     {
         var remaining = support.ToHashSet();
@@ -702,7 +767,6 @@ public static class Linear16TransientExtraction
                 }
                 var x = pixel % width;
                 var y = pixel / width;
-                var height = state.Length / width;
                 for (var neighborY = Math.Max(0, y - 1); neighborY <= Math.Min(height - 1, y + 1); neighborY++)
                 {
                     for (var neighborX = Math.Max(0, x - 1); neighborX <= Math.Min(width - 1, x + 1); neighborX++)
@@ -799,9 +863,6 @@ public static class Linear16TransientExtraction
             throw new ArgumentException("Frame layout is invalid.", parameterName, exception);
         }
     }
-
-    private static bool Contains(ReadOnlySpan<byte> bits, int index)
-        => (bits[index >> 3] & 1 << (index & 7)) != 0;
 
     private static ushort Read(ReadOnlySpan<byte> source, int offset)
         => (ushort)(source[offset] | source[offset + 1] << 8);

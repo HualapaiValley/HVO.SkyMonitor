@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PYTHONDONTWRITEBYTECODE=1
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHONPATH="$repo/scripts/lib" exec python3 -B "$repo/tests/scripts/test_cameraagent_silo_qualification.py" "$@"
+PYTHONPATH='' exec python3 -B -P "$repo/tests/scripts/test_cameraagent_silo_qualification.py" "$@"

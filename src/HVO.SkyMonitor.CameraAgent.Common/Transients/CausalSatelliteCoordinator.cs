@@ -145,19 +145,22 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
     internal bool IsEnabled => hostOptions.Value.TransientDetection.CausalSatelliteAssociationEnabled &&
         hostOptions.Value.TransientDetection.Mode == TransientOperatingMode.Edge;
 
-    internal async ValueTask AdmitAsync(CausalSatelliteExtractionV1 input, CancellationToken cancellationToken)
+    internal async ValueTask<bool> AdmitAsync(CausalSatelliteExtractionV1 input, CancellationToken cancellationToken,
+        DateTimeOffset? expiresUtc = null)
     {
         var now = clock.GetUtcNow();
         try
         {
-            var (state, inserted) = await journal.AdmitAsync(input, now, now + WorkLifetime, cancellationToken).ConfigureAwait(false);
+            var (state, inserted) = await journal.AdmitAsync(input, now, expiresUtc ?? now + WorkLifetime, cancellationToken).ConfigureAwait(false);
             if (inserted && state == CausalSatelliteWorkState.Dropped)
                 Work.Add(1, new KeyValuePair<string, object?>("outcome", "queue-full"));
+            return true;
         }
         catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
         {
             Work.Add(1, new KeyValuePair<string, object?>("outcome", "admission-failed"));
             Failed(logger, error);
+            return false;
         }
     }
 
@@ -193,7 +196,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
                 }
                 catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
                 {
-                    // Retry at the normal poll interval.
+                    RetryAfterForeignCancellation(logger);
                 }
                 catch (Exception error) when (!stoppingToken.IsCancellationRequested)
                 {
@@ -354,4 +357,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
 
     [LoggerMessage(EventId = 5755, Level = LogLevel.Information, Message = "The causal satellite journal recovered.")]
     private static partial void JournalRecovered(ILogger logger);
+
+    [LoggerMessage(EventId = 5756, Level = LogLevel.Debug, Message = "A causal satellite operation was canceled independently of worker shutdown. Retrying at the normal poll interval.")]
+    private static partial void RetryAfterForeignCancellation(ILogger logger);
 }

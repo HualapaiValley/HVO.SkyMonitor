@@ -20,6 +20,7 @@ cameraagent="true"
 delivery="true"
 secret_scan_contract="true"
 release_scripts="true"
+wave4_contracts="true"
 catalog_recipe="true"
 path_count=0
 docs_fast_path="false"
@@ -39,11 +40,11 @@ write_summary_path() {
 
 finish() {
   if [[ -n "$summary_file" && "${classification_scope:-}" != "docs-fast-only" ]]; then
-    printf '\nMode: **%s**  \nMode reason: %s  \nDeployment contracts: **%s**  \nDeployment reason: %s  \nExhaustive catalog: **%s**  \nExhaustive installer: **%s**  \nComplete matrix: **%s**  \nComplete reason: %s  \nShared libraries: **%s**  \nCameraAgent: **%s**  \nDelivery: **%s**  \nSecret scan contract: **%s**  \nRelease scripts: **%s**  \nCatalog recipe: **%s**  \nPath count: %s\n' \
+    printf '\nMode: **%s**  \nMode reason: %s  \nDeployment contracts: **%s**  \nDeployment reason: %s  \nExhaustive catalog: **%s**  \nExhaustive installer: **%s**  \nComplete matrix: **%s**  \nComplete reason: %s  \nShared libraries: **%s**  \nCameraAgent: **%s**  \nDelivery: **%s**  \nSecret scan contract: **%s**  \nRelease scripts: **%s**  \nWave 4 contracts: **%s**  \nCatalog recipe: **%s**  \nPath count: %s\n' \
       "$mode" "$reason" "$deployment" "$deployment_reason" "$deployment_catalog" \
       "$deployment_installer" "$complete" "$complete_reason" \
       "$shared" "$cameraagent" "$delivery" "$secret_scan_contract" "$release_scripts" \
-      "$catalog_recipe" "$path_count" >> "$summary_file"
+      "$wave4_contracts" "$catalog_recipe" "$path_count" >> "$summary_file"
   fi
 
   printf 'Docs fast path: %s; reason: %s\n' "$docs_fast_path" "$docs_fast_path_reason" >&2
@@ -52,14 +53,14 @@ finish() {
     printf 'docs_fast_path=%s\ndocs_fast_path_reason=%s\n' "$docs_fast_path" "$docs_fast_path_reason"
     return
   fi
-  printf 'CI classification: mode=%s deployment=%s complete=%s shared=%s cameraagent=%s delivery=%s secret_scan_contract=%s release_scripts=%s catalog_recipe=%s reason=%s deployment-reason=%s complete-reason=%s paths=%s\n' \
+  printf 'CI classification: mode=%s deployment=%s complete=%s shared=%s cameraagent=%s delivery=%s secret_scan_contract=%s release_scripts=%s wave4_contracts=%s catalog_recipe=%s reason=%s deployment-reason=%s complete-reason=%s paths=%s\n' \
     "$mode" "$deployment" "$complete" "$shared" "$cameraagent" \
-    "$delivery" "$secret_scan_contract" "$release_scripts" "$catalog_recipe" "$reason" "$deployment_reason" \
+    "$delivery" "$secret_scan_contract" "$release_scripts" "$wave4_contracts" "$catalog_recipe" "$reason" "$deployment_reason" \
     "$complete_reason" "$path_count" >&2
-  printf 'mode=%s\ndeployment=%s\ndeployment_catalog=%s\ndeployment_installer=%s\ncomplete=%s\nshared=%s\ncameraagent=%s\ndelivery=%s\nsecret_scan_contract=%s\nrelease_scripts=%s\ncatalog_recipe=%s\n' \
+  printf 'mode=%s\ndeployment=%s\ndeployment_catalog=%s\ndeployment_installer=%s\ncomplete=%s\nshared=%s\ncameraagent=%s\ndelivery=%s\nsecret_scan_contract=%s\nrelease_scripts=%s\nwave4_contracts=%s\ncatalog_recipe=%s\n' \
     "$mode" "$deployment" "$deployment_catalog" "$deployment_installer" \
     "$complete" "$shared" "$cameraagent" "$delivery" "$secret_scan_contract" \
-    "$release_scripts" "$catalog_recipe"
+    "$release_scripts" "$wave4_contracts" "$catalog_recipe"
   printf 'docs_fast_path=%s\ndocs_fast_path_reason=%s\n' "$docs_fast_path" "$docs_fast_path_reason"
 }
 
@@ -99,6 +100,23 @@ is_release_scripts_path() {
       ;;
   esac
   return 1
+}
+
+is_wave4_contract_path() {
+  # The release verifier imports the runtime pins, and its test checks the installer pins.
+  # silo_power_loss_windows.py imports cameraagent_silo_evidence.py at runtime.
+  case "$1" in
+    docs/silo-qualification/* | scripts/lib/cameraagent_silo_runtime.py | src/HVO.SkyMonitor.Deployment.Cli/SiloImagePin.cs | \
+    scripts/package:silo-power-loss-evidence | scripts/test:silo-power-loss-windows | \
+    scripts/lib/silo_power_loss_windows.py | scripts/lib/cameraagent_silo_evidence.py | tests/scripts/test_silo_power_loss_windows.py | \
+    .github/workflows/ci.yml | .github/workflows/development-v1.yml | scripts/ci:classify | \
+    scripts/test:ci-classification | scripts/test:development-v1-ci)
+      return 0
+      ;;
+  esac
+  [[ "$1" =~ ^scripts/[^/:]+:wave4-[^/]*$ ||
+     "$1" =~ ^scripts/lib/wave4_[^/]*\.py$ ||
+     "$1" =~ ^tests/scripts/test_wave4_[^/]*\.py$ ]]
 }
 
 is_catalog_recipe_path() {
@@ -154,6 +172,10 @@ is_reduced_path() {
 }
 
 is_fast_doc_path() {
+  # The qualification plan contains executable validator code and fixture inputs.
+  if is_wave4_contract_path "$1"; then
+    return 1
+  fi
   case "$1" in
     docs/catalog/* | docs/contracts/* | docs/validation/* | docs/evidence/* | docs/*/evidence/* | docs/generated/* | docs/*/generated/* | docs/images/* | docs/upgrade-notes/* | docs/runbooks/development-v1-merge-queue-drill/* | docs/runbooks/cameraagent-silo-runtime.md) return 1 ;;
     docs/*.md | docs/*.markdown | docs/*.txt | README.md | AGENTS.md | CLAUDE.md) return 0 ;;
@@ -527,6 +549,10 @@ is_deployment_path() {
       return 0
       ;;
     scripts/qualify:silo-runtime | scripts/test:silo-runtime-qualification | scripts/qualify:cameraagent-silo | scripts/test:cameraagent-silo-qualification | tests/scripts/test_cameraagent_silo_qualification.py | scripts/test:deployment-installer | scripts/test:deployment-installer-qualification | scripts/catalog/* | scripts/infra:operation-lock)
+      return 0
+      ;;
+    docs/silo-qualification/* | scripts/rehearse:cameraagent-silo-canary | scripts/verify:cameraagent-silo-decommission | \
+      scripts/test:cameraagent-silo-canary | tests/scripts/test_cameraagent_silo_canary.py)
       return 0
       ;;
     deploy/*)
@@ -932,6 +958,7 @@ fi
 # coverage; missing commits, failed/malformed diffs and empty ranges keep it too.
 secret_scan_contract="false"
 release_scripts="false"
+wave4_contracts="false"
 catalog_recipe="false"
 mode="reduced"
 write_summary_header
@@ -940,6 +967,7 @@ while IFS= read -r -d '' status || [[ -n "$status" ]]; do
   if ! IFS= read -r -d '' path || [[ -z "$path" ]]; then
     secret_scan_contract="true"
     release_scripts="true"
+    wave4_contracts="true"
     catalog_recipe="true"
     mode="full"
     deployment="true"
@@ -961,6 +989,9 @@ while IFS= read -r -d '' status || [[ -n "$status" ]]; do
   if is_release_scripts_path "$path"; then
     release_scripts="true"
   fi
+  if is_wave4_contract_path "$path"; then
+    wave4_contracts="true"
+  fi
   if is_catalog_recipe_path "$path"; then
     catalog_recipe="true"
   fi
@@ -977,6 +1008,7 @@ while IFS= read -r -d '' status || [[ -n "$status" ]]; do
     || [[ "${tree_entry%% *}" != "100644" && "${tree_entry%% *}" != "100755" ]]; then
     secret_scan_contract="true"
     release_scripts="true"
+    wave4_contracts="true"
     catalog_recipe="true"
     mode="full"
     deployment="true"
@@ -1009,6 +1041,7 @@ if [[ "$path_count" -eq 0 ]]; then
   docs_fast_path_reason="empty component diff"
   secret_scan_contract="true"
   release_scripts="true"
+  wave4_contracts="true"
   catalog_recipe="true"
   mode="full"
   deployment="true"

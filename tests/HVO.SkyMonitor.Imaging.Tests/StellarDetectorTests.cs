@@ -1,3 +1,5 @@
+using System.Diagnostics.Tracing;
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.Imaging;
 
 namespace HVO.SkyMonitor.Imaging.Tests;
@@ -152,6 +154,211 @@ public sealed class StellarDetectorTests
     }
 
     [TestMethod]
+    [DataRow("constant")]
+    [DataRow("single outlier")]
+    [DataRow("ascending")]
+    [DataRow("descending")]
+    [DataRow("organ pipe")]
+    [DataRow("sawtooth")]
+    [DataRow("bimodal")]
+    [DataRow("quantized sensor")]
+    [DataRow("mixed exponents")]
+    [DataRow("negative zeros")]
+    [DataRow("mixed signed zeros")]
+    [DataRow("zero ties below the median")]
+    [DataRow("zero ties above the median")]
+    public void BackgroundAndMad_MatchSortedUpperMediansBitForBit(string distribution)
+    {
+        // Cover small partitions, odd/even ranks, and large duplicate runs on a sparse mask.
+        foreach (var count in new[] { 1, 2, 15, 16, 17, 32, 32767, 32768 })
+        {
+            const int width = 63;
+            var height = Math.Max(13, (count * 2 + width - 1) / width);
+            var pixels = Field(width, height);
+            var mask = new bool[pixels.Length];
+            var reference = new double[count];
+            for (var i = 0; i < count; i++)
+            {
+                reference[i] = distribution switch
+                {
+                    "constant" => -17.5,
+                    "single outlier" => i == count / 2 ? 65535 : 17,
+                    "ascending" => i - count / 2,
+                    "descending" => count / 2 - i,
+                    "organ pipe" => Math.Min(i, count - 1 - i),
+                    "sawtooth" => i % 193 - 96,
+                    "bimodal" => i < count / 2 ? -32768 : 32767,
+                    "quantized sensor" => (i * 7919 % 31) switch { 0 => 0, 1 => 65535, var bin => 512 + bin / 4 },
+                    "mixed exponents" => Math.ScaleB((i % 2 == 0 ? 1d : -1d) * (i + 1), i % 200 - 100),
+                    "negative zeros" => -0.0,
+                    "mixed signed zeros" => (i % 7) switch { 0 => -3, 1 => 7, 2 or 3 => -0.0, _ => +0.0 },
+                    "zero ties below the median" => i >= count / 2 ? 7 : (i % 2 == 0 ? -0.0 : +0.0),
+                    "zero ties above the median" => i <= count / 2 ? -7 : (i % 2 == 0 ? -0.0 : +0.0),
+                    _ => throw new ArgumentOutOfRangeException(nameof(distribution))
+                };
+                mask[2 * i] = true;
+                pixels[2 * i] = reference[i];
+            }
+            var original = pixels.ToArray();
+            var originalMask = mask.ToArray();
+            var (background, noise) = SortedStatistics(reference);
+
+            var result = StellarDetector.Detect(pixels, mask, width, height,
+                new(MinimumPeakAboveBackground: double.MaxValue, NoiseThresholdMultiplier: 0));
+
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(background), BitConverter.DoubleToInt64Bits(result.Background), $"Background, {count} valid");
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(noise), BitConverter.DoubleToInt64Bits(result.NoiseSigma), $"MAD, {count} valid");
+            Assert.IsEmpty(result.Detections);
+            Assert.IsTrue(MemoryMarshal.AsBytes(original.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(pixels.AsSpan())));
+            CollectionAssert.AreEqual(originalMask, mask);
+        }
+    }
+
+    [TestMethod]
+    public void MixedZeroTies_RetainTheSignSelectedByTheRuntimeSort()
+    {
+        const int width = 13, height = 13, count = 32;
+        var pixels = new double[width * height];
+        var mask = new bool[pixels.Length];
+        Array.Fill(mask, true, 0, count);
+        using var source = new CancellationTokenSource();
+        for (var negative = 0; negative < count; negative++)
+        {
+            Array.Clear(pixels);
+            pixels[negative] = -0.0;
+            var reference = pixels[..count];
+            Array.Sort(reference);
+            var expected = BitConverter.DoubleToInt64Bits(reference[count / 2]);
+            foreach (var token in new[] { CancellationToken.None, source.Token })
+            {
+                var result = StellarDetector.Detect(pixels, mask, width, height, cancellationToken: token);
+                Assert.AreEqual(expected, BitConverter.DoubleToInt64Bits(result.Background));
+                Assert.AreEqual(0L, BitConverter.DoubleToInt64Bits(result.NoiseSigma));
+            }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(0, 2, 0)]
+    [DataRow(0, 4, 3)]
+    [DataRow(4, 4, 0)]
+    [DataRow(4, 5, 0)]
+    [DataRow(2, 3, 3)]
+    [DataRow(4, 2, 3)]
+    [DataRow(32765, 5, 32767)]
+    [DataRow(32768, 4, 32764)]
+    public void MixedZeroMad_MatchesSortedDeviationsWithAsymmetricTails(int negatives, int zeros, int positives)
+    {
+        var count = negatives + zeros + positives;
+        var samples = new double[count];
+        for (var i = 0; i < negatives; i++)
+        {
+            samples[i] = i == 0 ? -double.MaxValue : -3.0 * i;
+        }
+        for (var i = 0; i < zeros; i++)
+        {
+            samples[negatives + i] = i % 2 == 0 ? -0.0 : +0.0;
+        }
+        for (var i = 0; i < positives; i++)
+        {
+            samples[negatives + zeros + i] = i == 0 ? double.MaxValue : i * 0.5;
+        }
+        const int width = 64;
+        var height = Math.Max(13, (2 * count + width - 1) / width);
+        var pixels = new double[width * height];
+        var mask = new bool[pixels.Length];
+        for (var i = 0; i < count; i++)
+        {
+            pixels[2 * i] = samples[i];
+            mask[2 * i] = true;
+        }
+        var (background, noise) = SortedStatistics(samples);
+        Assert.AreEqual(0d, background);
+        using var source = new CancellationTokenSource();
+        foreach (var token in new[] { CancellationToken.None, source.Token })
+        {
+            var result = StellarDetector.Detect(pixels, mask, width, height, cancellationToken: token);
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(background), BitConverter.DoubleToInt64Bits(result.Background));
+            Assert.AreEqual(BitConverter.DoubleToInt64Bits(noise), BitConverter.DoubleToInt64Bits(result.NoiseSigma));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(1.0, 0.0)] // Scaling the MAD overflows.
+    [DataRow(0.5, 2.0)] // Sigma is finite but the threshold overflows.
+    public void MixedZeroMad_RejectsOverflowingNoiseOrThreshold(double magnitude, double multiplier)
+    {
+        var tail = magnitude * double.MaxValue;
+        var pixels = new double[169];
+        double[] samples = [-tail, -0.0, tail, +0.0, tail];
+        samples.CopyTo(pixels, 0);
+        var mask = new bool[pixels.Length];
+        Array.Fill(mask, true, 0, samples.Length);
+        Assert.ThrowsExactly<ArgumentException>(() => StellarDetector.Detect(pixels, mask, 13, 13,
+            new(NoiseThresholdMultiplier: multiplier)));
+    }
+
+    [TestMethod]
+    public void WarmDetection_ReusesFrameScratch()
+    {
+        const int width = 256;
+        var pixels = Field(width, width);
+        var mask = Valid(pixels.Length);
+        var options = new StellarDetectionOptions();
+        _ = StellarDetector.Detect(pixels, mask, width, width, options);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 4; i++)
+        {
+            _ = StellarDetector.Detect(pixels, mask, width, width, options);
+        }
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Allow small result objects. One fresh double frame would already cost 512 KiB.
+        Assert.IsLessThan(4 * 4096L, allocated);
+    }
+
+    [TestMethod]
+    public void QuantizedStarField_MatchesSortingDetectorMeasurementsAndThreshold()
+    {
+        const int width = 257, height = 131;
+        var pixels = Enumerable.Range(0, width * height).Select(i => (double)(292 + (i * 37 + i / width * 13) % 17)).ToArray();
+        var mask = Valid(pixels.Length);
+        int[] horizontal = [1, 4, 6, 4, 1], vertical = [1, 3, 5, 3, 1];
+        foreach (var (x, y, scale) in new[] { (37, 28, 19), (144, 79, 27), (210, 50, 17) })
+        {
+            for (var dy = -2; dy <= 2; dy++)
+            {
+                for (var dx = -2; dx <= 2; dx++)
+                {
+                    pixels[(y + dy) * width + x + dx] += scale * horizontal[dx + 2] * vertical[dy + 2];
+                }
+            }
+        }
+        mask[52 * width + 212] = false;
+        // These isolated hot pixels bracket the noise threshold of 59.304 above background.
+        pixels[90 * width + 42] = 359;
+        pixels[90 * width + 83] = 360;
+        var result = StellarDetector.Detect(pixels, mask, width, height,
+            new(MinimumPeakAboveBackground: 3, NoiseThresholdMultiplier: 10));
+
+        // Frozen with the v1 Array.Sort detector. The integer fixture is independent of libm.
+        Assert.AreEqual("linear-stellar-moments-v1", result.AlgorithmVersion);
+        Assert.AreEqual(300d, result.Background);
+        Assert.AreEqual(0x4017B8BAC710CB29L, BitConverter.DoubleToInt64Bits(result.NoiseSigma));
+        Assert.AreEqual(3, result.CandidateCount);
+        Assert.HasCount(2, result.Detections);
+        AssertStar(0, 0x4062100B6955461E, 0x4053DF5A88AB874A, 5743, 1114, 0x3FF202F36047A050, 0x3FF1420DCB2FB981);
+        AssertStar(1, 0x4042BE75C9516501, 0x403C7FAF8C59C105, 4073, 876, 0x3FF29109ECC2FC3D, 0x3FF19D8444708DB2);
+
+        void AssertStar(int index, long x, long y, double flux, double peak, long major, long minor)
+        {
+            var expected = new StellarDetection(index, new(BitConverter.Int64BitsToDouble(x), BitConverter.Int64BitsToDouble(y)),
+                flux, peak, BitConverter.Int64BitsToDouble(major), BitConverter.Int64BitsToDouble(minor), result.Background, result.NoiseSigma);
+            Assert.AreEqual(expected, result.Detections[index]);
+        }
+    }
+
+    [TestMethod]
     public void FluxOrderingAndIndices_AreStableAndCollectionIsReadOnly()
     {
         const int width = 85, height = 31;
@@ -222,6 +429,67 @@ public sealed class StellarDetectorTests
         cancellation.Cancel();
         Assert.ThrowsExactly<OperationCanceledException>(() => StellarDetector.Detect(new double[169], new bool[169], 13, 13,
             cancellationToken: cancellation.Token));
+    }
+
+    [TestMethod]
+    public void Cancellation_AfterValidationPropagatesTheTokenAndReturnsScratch()
+    {
+        const int width = 256;
+        var pixels = Field(width, width);
+        var mask = Valid(pixels.Length);
+        using var cancellation = new CancellationTokenSource();
+        using var listener = new CancelOnScratchRent(pixels.Length, cancellation);
+        var error = Assert.ThrowsExactly<OperationCanceledException>(() =>
+            StellarDetector.Detect(pixels, mask, width, width, cancellationToken: cancellation.Token));
+        Assert.AreEqual(cancellation.Token, error.CancellationToken);
+        Assert.IsTrue(listener.ScratchReturned);
+    }
+
+    // Pool events are synchronous. Cancel on the detector thread after validation and before
+    // it fills the rented scratch, then observe the same buffer being returned during unwinding.
+    private sealed class CancelOnScratchRent(int length, CancellationTokenSource source) : EventListener
+    {
+        private readonly int _threadId = Environment.CurrentManagedThreadId;
+        private int? _rentedId;
+        public bool ScratchReturned { get; private set; }
+
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "System.Buffers.ArrayPoolEventSource")
+            {
+                EnableEvents(eventSource, EventLevel.Verbose);
+            }
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (Environment.CurrentManagedThreadId != _threadId ||
+                eventData.Payload is not [int id, int size, ..] || size != length)
+            {
+                return;
+            }
+            if (eventData.EventName == "BufferRented" && _rentedId is null)
+            {
+                _rentedId = id;
+                source.Cancel();
+            }
+            else if (eventData.EventName == "BufferReturned" && id == _rentedId)
+            {
+                ScratchReturned = true;
+            }
+        }
+    }
+
+    private static (double Background, double NoiseSigma) SortedStatistics(double[] samples)
+    {
+        Array.Sort(samples);
+        var background = samples[samples.Length / 2];
+        for (var i = 0; i < samples.Length; i++)
+        {
+            samples[i] = Math.Abs(samples[i] - background);
+        }
+        Array.Sort(samples);
+        return (background, 1.4826 * samples[samples.Length / 2]);
     }
 
     private static double[] Field(int width, int height) => Enumerable.Repeat(100.0, width * height).ToArray();

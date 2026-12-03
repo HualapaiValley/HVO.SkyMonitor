@@ -1,0 +1,1 @@
+- Operators can package and validate owner-only Wave 4 Silo qualification evidence for any declared track using one command. (#1964)

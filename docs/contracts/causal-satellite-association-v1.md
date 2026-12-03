@@ -80,6 +80,14 @@ accepted epoch window, partial timing coverage, clipping or uncertain
 obstruction withhold an assertion. All results preserve
 the original transient.
 
+A measured streak shortened by a shadow transition or a brief flare can fail
+the geometric limits against an otherwise qualified full-shutter track. With no
+plausible alternative, the result is `Unidentified / NoPlausibleTrack` and the
+ranked alternative retains the predicted `IlluminationChanges` flag. Withholding
+as `Unknown` on an endpoint or length failure solely because of that flag
+requires a separate policy decision. `causal-satellite-polyline-v2` retains this
+boundary.
+
 ## CameraAgent operation and durable history
 
 Set `CameraAgent:TransientDetection:CausalSatelliteAssociationEnabled=true`
@@ -98,8 +106,11 @@ restart within its original deadline. Pending capacity is 16 captures. A full
 queue records a durable drop for the new extraction and leaves its raw/candidate
 evidence in the existing journals. Unreadable jobs are durably marked failed so
 later captures can proceed. An assessment evaluates at most 32 candidates,
-32 tracks, 256 samples per track and 64 measured points per candidate and retains
-up to four alternatives per candidate plus bounded track diagnostics.
+32 tracks, 256 samples per track and 64 measured points per candidate.
+`causal-satellite-polyline-v2` retains every compared track as a ranked alternative,
+up to 32 per candidate, within a 1 MiB assessment limit. Historical
+`causal-satellite-polyline-v1` records retain their limits of four ranked
+alternatives per candidate and 512 KiB per assessment.
 
 The separate `journal/causal-satellite-v1.db` uses full SQLite synchronization
 and the CameraAgent install-contract SQLite baseline.
@@ -108,6 +119,10 @@ is content-addressed by SHA-256 of canonical UTF-8 JSON. Corrections have
 caller-supplied IDs and bind the immutable assessment and exact candidate, with
 an optional alternative reference and previously recorded correction. Identical
 retries are idempotent. Differing bytes under a correction ID fail closed.
+Rolling back to a pre-polyline-v2 build makes newly written polyline-v2
+assessments unverifiable (`association-assessment-binding` within the old byte
+limit, `association-byte-bound` above it). The assessments remain in the journal
+and become readable again after roll-forward. Raw evidence is preserved.
 The service exposes local read, correction and explicit reassessment contracts.
 The caller supplies the authenticated operator identity. The
 `HVO.SkyMonitor.CameraAgent.CausalSatellite` meter covers queue drops, completion

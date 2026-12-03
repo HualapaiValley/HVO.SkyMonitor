@@ -80,11 +80,36 @@ public sealed class OrbitalExposureQuery
 
 public sealed record OrbitalPassQuery(OrbitalPredictionRequest Request, double MinimumElevationDegrees)
 {
+    public const string IdentityVersion = "hvo-orbital-pass-search-identity-v1";
+
     public void Validate()
     {
         ArgumentNullException.ThrowIfNull(Request);
+        OrbitalContract.Require(Request.Interval.StartUtc < Request.Interval.EndUtc, "pass-search-window");
         OrbitalContract.Require(double.IsFinite(MinimumElevationDegrees) && MinimumElevationDegrees is >= 0 and < 90, "pass-elevation");
     }
+
+    /// <summary>Canonical identity of the angular search, available even when no pass is returned.</summary>
+    public string ComputeIdentitySha256()
+    {
+        Validate();
+        return OrbitalContract.Hash(IdentityContent());
+    }
+
+    internal object IdentityContent() => new
+    {
+        SchemaVersion = IdentityVersion,
+        Request.Use,
+        SnapshotManifestSha256 = Request.Snapshot.Manifest.ManifestSha256,
+        Request.Snapshot.Manifest.NormalizedPayloadSha256,
+        SelectionPolicySha256 = Request.SelectionPolicy.IdentitySha256,
+        Request.Interval,
+        Request.Objects,
+        Request.Observer,
+        Request.Model,
+        Request.Bounds,
+        MinimumElevationDegrees
+    };
 }
 
 public enum OrbitalIllumination { Unknown, Sunlit, Penumbra, Umbra }

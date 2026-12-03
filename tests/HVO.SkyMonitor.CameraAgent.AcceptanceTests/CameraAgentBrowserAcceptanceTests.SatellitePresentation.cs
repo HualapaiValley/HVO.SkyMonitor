@@ -98,9 +98,12 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await page.Locator(".site-instant button[type=submit]").ClickAsync().ConfigureAwait(false);
         await Assertions.Expect(planner.Locator(".satellite-arc, tbody tr")).ToHaveCountAsync(0).ConfigureAwait(false);
         var window = planner.Locator(".satellite-window");
+        var zoneId = site == "seattle" ? "UTC" : location.TimeZoneId;
+        var localOffset = TimeZoneInfo.ConvertTime(instant, TimeZoneInfo.FindSystemTimeZoneById(zoneId))
+            .ToString("zzz", CultureInfo.InvariantCulture);
         var utcTimestamp = instant.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
-        await Assertions.Expect(window).ToContainTextAsync(site == "seattle" ? $"+00:00 (UTC) · {utcTimestamp}" : utcTimestamp)
-            .ConfigureAwait(false);
+        await Assertions.Expect(planner.GetByRole(AriaRole.Button, new() { Name = "Search passes" })).ToBeEnabledAsync().ConfigureAwait(false);
+        await Assertions.Expect(window).ToContainTextAsync($"{localOffset} ({zoneId}) · {utcTimestamp}").ConfigureAwait(false);
         if (site == "seattle")
         {
             // Seattle's ISS pass sets at 13:09 UTC. With a zero-degree threshold the next hour is below the horizon.
@@ -169,14 +172,15 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         var workspace = page.Locator(".sky-layer-workspace");
         await Assertions.Expect(workspace).ToHaveAttributeAsync("data-centered-revision", view.Revision.RevisionId).ConfigureAwait(false);
         var controls = page.Locator(".centered-layer-controls");
-        var row = controls.Locator("[data-layer-kind='predicted-satellites'][data-layer-readiness='Ready']");
+        const string readySatellite = "[data-layer-kind='predicted-satellites'][data-layer-readiness='Ready']";
+        var row = controls.Locator(readySatellite);
         var satellite = row.Locator("input");
         var measured = controls.Locator("[data-layer-kind='measured-source-markers'] input");
         await Assertions.Expect(measured).ToBeEnabledAsync().ConfigureAwait(false);
         await Assertions.Expect(satellite).ToBeEnabledAsync().ConfigureAwait(false);
         await Assertions.Expect(row).ToContainTextAsync("#105").ConfigureAwait(false);
         await Assertions.Expect(row).ToContainTextAsync("population Unknown").ConfigureAwait(false);
-        var evidence = controls.Locator("[data-layer-kind='predicted-satellites'][data-layer-readiness='Ready'] + details");
+        var evidence = controls.Locator($"{readySatellite} + details");
         await evidence.Locator("summary").ClickAsync().ConfigureAwait(false);
         await Assertions.Expect(evidence).ToContainTextAsync(
             reference.ExposureStartedUtc.UtcDateTime.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture)).ConfigureAwait(false);
@@ -194,6 +198,29 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await Assertions.Expect(measuredGroup).ToBeHiddenAsync().ConfigureAwait(false);
         await Assertions.Expect(predictionLine).ToBeVisibleAsync().ConfigureAwait(false);
         await RetainSatelliteScreenshotAsync(page.Locator(".sky-image-stage"), "capture-segment").ConfigureAwait(false);
+
+        var normalInterval = evidence.Locator("dd").First;
+        var summaryColor = await evidence.Locator("summary").EvaluateAsync<string>("element => getComputedStyle(element).color").ConfigureAwait(false);
+        var intervalColor = await normalInterval.EvaluateAsync<string>("element => getComputedStyle(element).color").ConfigureAwait(false);
+        await page.GetByRole(AriaRole.Button, new() { Name = "Open full screen image" }).ClickAsync().ConfigureAwait(false);
+        var fullscreen = page.Locator("figure.sky-figure:fullscreen");
+        var fullscreenEvidence = fullscreen.Locator($".fullscreen-layer-list {readySatellite} + details");
+        var fullscreenSummary = fullscreenEvidence.Locator("summary");
+        await fullscreenSummary.ClickAsync().ConfigureAwait(false);
+        var fullscreenInterval = fullscreenEvidence.Locator("dd").First;
+        await Assertions.Expect(fullscreenInterval).ToBeVisibleAsync().ConfigureAwait(false);
+        await Assertions.Expect(fullscreenInterval).ToHaveTextAsync(await normalInterval.InnerTextAsync().ConfigureAwait(false)).ConfigureAwait(false);
+        await Assertions.Expect(fullscreenSummary).ToHaveCSSAsync("color", summaryColor).ConfigureAwait(false);
+        await Assertions.Expect(fullscreenInterval).ToHaveCSSAsync("color", intervalColor).ConfigureAwait(false);
+        Assert.IsTrue(await fullscreenEvidence.EvaluateAsync<bool>(
+            """
+            details => details.getBoundingClientRect().top >= details.previousElementSibling.getBoundingClientRect().bottom
+                && details.scrollWidth <= details.clientWidth
+            """).ConfigureAwait(false), "Fullscreen prediction evidence must fit beneath its satellite control.");
+        await fullscreen.GetByRole(AriaRole.Button, new() { Name = "Close image" }).ClickAsync().ConfigureAwait(false);
+        await Assertions.Expect(fullscreen).ToHaveCountAsync(0).ConfigureAwait(false);
+        await Assertions.Expect(predictionLine).ToBeVisibleAsync().ConfigureAwait(false);
+
         await satellite.UncheckAsync().ConfigureAwait(false);
         await measured.CheckAsync().ConfigureAwait(false);
         await Assertions.Expect(measuredGroup).ToBeVisibleAsync().ConfigureAwait(false);

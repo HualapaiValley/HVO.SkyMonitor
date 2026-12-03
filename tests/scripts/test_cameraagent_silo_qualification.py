@@ -1,22 +1,33 @@
 """Off-host contract checks for the qualification tool."""
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "scripts" / "lib"))
+
+import cameraagent_silo_evidence as evidence
 import cameraagent_silo_qualification as qualification
 from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WINDOWS, SCENARIOS, Ledger, WEEK,
                                       Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
 from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
+
+
+def setUpModule():
+    # The qualifier accepts canonical paths only. TMPDIR can name a symlink on macOS.
+    unittest.enterModuleContext(patch.object(tempfile, "tempdir", str(Path(tempfile.gettempdir()).resolve())))
 
 
 class FixtureTests(unittest.TestCase):
@@ -186,6 +197,20 @@ class AggregateEvidenceTests(unittest.TestCase):
         output = self.root / name
         self.assertEqual(0, qualification.main(["aggregate", "--output", str(output), *map(str, paths)]))
         return json.loads((output / "report.json").read_text())
+
+    def test_offline_help_distinguishes_supplemental_reports_from_wave4_exports(self):
+        help_text = {}
+        for subcommand in ("aggregate", "export-populated"):
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+                qualification.main([subcommand, "--help"])
+            self.assertEqual(0, stopped.exception.code)
+            help_text[subcommand] = " ".join(output.getvalue().split())
+        self.assertIn("Use the same report.json format for independently measured cases.", help_text["aggregate"])
+        self.assertIn("matching release source, native architecture, observations, scenarios", help_text["aggregate"])
+        self.assertNotIn("blocked or failed manifest", help_text["aggregate"])
+        self.assertIn("blocked or failed manifest", help_text["export-populated"])
+        self.assertNotIn("independently measured cases", help_text["export-populated"])
 
     def test_aggregate_reaches_owner_review_with_matching_reports_and_all_fault_windows(self):
         reports = self.complete_reports()
@@ -780,7 +805,7 @@ class RecoveryTests(unittest.TestCase):
                      [{"sha256": "b" * 64, "length": 9, "state": "committed"}], [{"sha256": "b" * 64, "length": 9}]]
             agent, evidence, reconcile = Mock(), Mock(), Mock(return_value=None)
             with patch.multiple(qualification, read_sql=Mock(side_effect=reads), verify_publication=Mock(return_value=9),
-                                reconciled_publication=reconcile), \
+                                reconciled_publication=reconcile, BOOT_ID=Mock(read_text=Mock(return_value="post-cut\n"))), \
                     patch.object(qualification.time, "monotonic", return_value=1):
                 metrics = qualification.verify(agent, state, args, evidence, 0, runtime)
             reconcile.assert_called_once_with(agent, ("unwitnessed", "raw-1"), committed=False)
@@ -795,6 +820,9 @@ class RecoveryTests(unittest.TestCase):
 class PowerLossWitnessTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        boot_id = root / "boot-id"
+        boot_id.write_text("post-cut\n")
+        self.enterContext(patch.object(qualification, "BOOT_ID", boot_id))
         self.path = root / "witness.jsonl"
         self.runtime = {"osync": "on"}
         self.state = {"source": {"commit": "a" * 40}, "instance": "instance", "bootId": "pre-cut"}
@@ -979,10 +1007,10 @@ class CaptureContinuityTests(unittest.TestCase):
 
     def spool_agent(self, root):
         agent = Mock(admissions=root / "raw.db", catalog=root / "catalog.db")
-        with sqlite3.connect(agent.admissions) as db:
+        with closing(sqlite3.connect(agent.admissions)) as db, db:
             db.execute("CREATE TABLE raw_captures(raw_capture_row_id, capture_id, committed_unix_ms, state)")
             db.execute("CREATE TABLE silo_raw_admissions(raw_capture_row_id)")
-        with sqlite3.connect(agent.catalog) as db:
+        with closing(sqlite3.connect(agent.catalog)) as db, db:
             db.execute("CREATE TABLE publications(group_id, revision_id, state)")
         return agent
 
@@ -1051,7 +1079,7 @@ class CaptureContinuityTests(unittest.TestCase):
     def test_spooled_admission_requires_commit_at_or_after_stop_start(self):
         with tempfile.TemporaryDirectory() as parent:
             agent = self.spool_agent(Path(parent))
-            with sqlite3.connect(agent.admissions) as db:
+            with closing(sqlite3.connect(agent.admissions)) as db, db:
                 db.executemany("INSERT INTO raw_captures VALUES (?, ?, ?, 'committed')",
                                [(1, "boundary", 10000), (2, "before", 27999), (3, "at-stop", 28000)])
                 db.executemany("INSERT INTO silo_raw_admissions VALUES (?)", [(1,), (2,), (3,)])
@@ -1062,11 +1090,11 @@ class CaptureContinuityTests(unittest.TestCase):
     def test_spooled_admission_skips_visible_raw_even_if_the_queue_row_remains(self):
         with tempfile.TemporaryDirectory() as parent:
             agent = self.spool_agent(Path(parent))
-            with sqlite3.connect(agent.catalog) as db:
+            with closing(sqlite3.connect(agent.catalog)) as db, db:
                 db.executemany("INSERT INTO publications VALUES (?, ?, ?)",
                                [("settled", "raw-1", "visible"), ("spooled", "raw-1", "pending"),
                                 ("spooled", "single-1", "visible")])
-            with sqlite3.connect(agent.admissions) as db:
+            with closing(sqlite3.connect(agent.admissions)) as db, db:
                 db.execute("INSERT INTO raw_captures VALUES (2, 'settled', 29999, 'committed')")
                 db.execute("INSERT INTO silo_raw_admissions VALUES (2)")
                 db.commit()
@@ -1091,7 +1119,7 @@ class CaptureContinuityTests(unittest.TestCase):
                 agent = self.spool_agent(root)
                 docker, evidence = Mock(), Mock()
                 now = 28000
-                with sqlite3.connect(agent.admissions) as db:
+                with closing(sqlite3.connect(agent.admissions)) as db, db:
                     db.execute("INSERT INTO raw_captures VALUES (1, 'old', 10000, 'committed')")
                     db.commit()
 
@@ -1137,7 +1165,7 @@ class CaptureContinuityTests(unittest.TestCase):
                 agent.api.side_effect = [(200, '{"version": 8}'), (200, "{}")]
                 docker = Mock()
                 docker.inspect.return_value = {"State": {"Running": False}}
-                with sqlite3.connect(agent.admissions) as db:
+                with closing(sqlite3.connect(agent.admissions)) as db, db:
                     db.execute("CREATE TABLE raw_captures(raw_capture_row_id, committed_unix_ms, state)")
                     db.execute("INSERT INTO raw_captures VALUES (1, 10000, 'committed')")
                     db.commit()
@@ -1160,6 +1188,76 @@ class CaptureContinuityTests(unittest.TestCase):
                             continuity.assert_called_once()
 
 
+class CampaignTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.socket = self.parent / "docker.sock"
+        self.socket.touch()
+        self.runner = Mock(deadline=qualification.time.monotonic() + 60)
+        self.runner.run.return_value = "3" * 40 + "\n"
+        self.docker = Mock()
+        self.docker.native_arch.return_value = "amd64"
+
+    def arguments(self, root, output):
+        return ["--root", str(root), "--output", str(output), "--docker-socket", str(self.socket),
+                "--release-dir", "release", "--camera-config", "fixture"]
+
+    def test_tooling_commit_failure_precedes_installation(self):
+        root, output = self.parent / "run", self.parent / "evidence"
+        self.runner.run.side_effect = QualificationError("git command failed (exit 128)")
+        check_root = Mock(return_value=root)
+        install = Mock(side_effect=AssertionError("installer reached before tooling commit check"))
+        docker = Mock(return_value=self.docker)
+        with patch.multiple(qualification, Commands=Mock(return_value=self.runner), check_root=check_root,
+                            Docker=docker, install_release=install, full_fixture=Mock(), cleanup_run=Mock()), \
+                self.assertRaisesRegex(QualificationError, "git command failed"):
+            qualification.main(self.arguments(root, output))
+        self.runner.run.assert_called_once_with(["git", "rev-parse", "HEAD"], cwd=REPO)
+        check_root.assert_not_called()
+        docker.assert_not_called()
+        install.assert_not_called()
+        self.assertFalse(root.exists())
+        self.assertFalse(output.exists())
+
+    def test_archive_campaign_checks_each_restore_window_and_catch_up(self):
+        good = {"admissionsObserved": 1, "publicationsObserved": 1, "admissionMisses": 0,
+                "publicationP95Seconds": 2, "publicationP99Seconds": 3}
+        no_overlap = {**good, "publicationsObserved": 0, "publicationP95Seconds": None, "publicationP99Seconds": None}
+        missed = {**good, "admissionMisses": 1}
+        for case, (local, archive_window, catch_up, expected) in enumerate((
+                (good, good, good, "pass"),
+                (no_overlap, good, good, "insufficient-overlap"),
+                (good, no_overlap, good, "insufficient-overlap"),
+                (good, good, no_overlap, "insufficient-overlap"),
+                (good, missed, good, "outside-budget"),
+                (good, good, missed, "outside-budget"),
+                (no_overlap, missed, good, "outside-budget"))):
+            with self.subTest(case=case, expected=expected):
+                root, output = self.parent / f"run-{case}", self.parent / f"evidence-{case}"
+                archive = Mock()
+                archive.exact_windows.return_value = {"archiveRestoreWindows": {"hour": good, "day": archive_window,
+                                                                               "week": good}}
+                local_window = {**good, "byWindow": {"hour": local, "day": good, "week": good}}
+                measured = {"admissionMisses": 0, "restoreWindow": local_window, "archiveCatchUpWindow": catch_up}
+                scenarios = {"concurrent-restores": qualification.restore_concurrency(local_window)}
+                install = Mock(return_value=(None, "silo", 0, {}, {}, {"source": {}}, "app", archive))
+                with patch.multiple(qualification, Commands=Mock(return_value=self.runner),
+                                    check_root=Mock(return_value=root), Docker=Mock(return_value=self.docker),
+                                    install_release=install, full_fixture=Mock(return_value={}),
+                                    measure_trial=Mock(return_value=(measured, scenarios, {})),
+                                    measure_capture_window=lambda _agent, _cadence, _resources, _name, action: (action(), good),
+                                    compare_compression=Mock(),
+                                    ResourceSamples=Mock(return_value=Mock(metrics=Mock(return_value={}))),
+                                    switchover=Mock(return_value={}), semantic_readiness=Mock(),
+                                    replace_silo=Mock(return_value=(None, "replacement", {})), cleanup_run=Mock()):
+                    self.assertEqual(0, qualification.main([*self.arguments(root, output), "--archive-profile", "archive"]))
+                result = json.loads((output / "report.json").read_text())
+                self.assertEqual(expected, result["scenarios"]["concurrent-restores"])
+                self.assertEqual(archive_window, result["observations"]["archiveRestoreWindows"]["day"])
+                self.assertEqual(catch_up, result["observations"]["archiveCatchUpWindow"])
+
+
 class PressureTests(unittest.TestCase):
     def test_pressure_campaign_does_not_report_clean_local(self):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -1178,7 +1276,10 @@ class PressureTests(unittest.TestCase):
                         "--max-fill-mib", "1"]
                 if archive:
                     args += ["--archive-profile", "archive"]
+                runner = Mock(deadline=qualification.time.monotonic() + 60)
+                runner.run.return_value = "3" * 40 + "\n"
                 with patch.multiple(qualification, check_root=Mock(return_value=root), Docker=Mock(return_value=docker),
+                                    Commands=Mock(return_value=runner),
                                     pressure_mount=Mock(), full_fixture=Mock(return_value={}), measure_trial=measure,
                                     install_release=Mock(return_value=(None, "silo", 0, {}, {}, {"source": {}}, "app", archive)),
                                     pressure_trial=Mock(return_value=("pass", {})), compare_compression=Mock(),
@@ -1187,7 +1288,10 @@ class PressureTests(unittest.TestCase):
                                     replace_silo=Mock(return_value=(None, "replacement", {})), cleanup_run=Mock()):
                     self.assertEqual(0, qualification.main(args))
                 self.assertEqual(8, measure.call_args.args[5])
-                scenarios = json.loads((output / "report.json").read_text())["scenarios"]
+                report_data = json.loads((output / "report.json").read_text())
+                runner.run.assert_called_once_with(["git", "rev-parse", "HEAD"], cwd=REPO)
+                self.assertEqual("3" * 40, report_data["source"]["toolingCommit"])
+                scenarios = report_data["scenarios"]
                 self.assertEqual("pass", scenarios[f"pressure-{mode}"])
                 self.assertEqual("missing", scenarios["clean-local"])
 
@@ -1258,7 +1362,7 @@ class PressureTests(unittest.TestCase):
             with patch.multiple(qualification, read_sql=Mock(side_effect=sql),
                                 admissions=Mock(return_value=[{}]), pressure_reclamation=Mock(side_effect=reclaim),
                                 verify_publication=Mock()), patch.object(qualification.shutil, "disk_usage", side_effect=usage), \
-                    patch.object(qualification.os, "posix_fallocate"), patch.object(qualification.time, "sleep"):
+                    patch.object(qualification.os, "posix_fallocate", create=True), patch.object(qualification.time, "sleep"):
                 result, metrics = qualification.pressure_trial(
                     agent, docker, "app", "silo", root, {"instance": "instance"}, archive,
                     SimpleNamespace(pressure="unreachable", max_fill_mib=1), evidence,
@@ -1309,11 +1413,26 @@ class PressureTests(unittest.TestCase):
 class RestoreTests(unittest.TestCase):
     def metrics_agent(self, root):
         agent = SimpleNamespace(raw=root, admissions=root / "admissions.db", publisher=root / "publisher.db")
-        with sqlite3.connect(agent.admissions) as db:
+        with closing(sqlite3.connect(agent.admissions)) as db, db:
             db.execute("CREATE TABLE raw_captures(exposure_started_unix_ms, committed_unix_ms, state)")
-        with sqlite3.connect(agent.publisher) as db:
+        with closing(sqlite3.connect(agent.publisher)) as db, db:
             db.execute("CREATE TABLE staged_groups(staged_unix_ms, updated_unix_ms, state)")
         return agent
+
+    def test_concurrency_checks_each_local_window_even_if_the_outer_window_passes(self):
+        good = {"admissionsObserved": 2, "publicationsObserved": 2, "admissionMisses": 0,
+                "publicationP95Seconds": 3, "publicationP99Seconds": 4}
+        self.assertEqual("pass", qualification.restore_concurrency(
+            {**good, "byWindow": dict.fromkeys(evidence.RESTORE_WINDOWS, good)}))
+        for window in evidence.RESTORE_WINDOWS:
+            for field, value, expected in (("admissionsObserved", 0, "insufficient-overlap"),
+                                           ("publicationsObserved", 0, "insufficient-overlap"),
+                                           ("admissionMisses", 1, "outside-budget"),
+                                           ("publicationP99Seconds", 11, "outside-budget")):
+                with self.subTest(window=window, field=field):
+                    windows = dict.fromkeys(evidence.RESTORE_WINDOWS, good)
+                    windows[window] = {**good, field: value}
+                    self.assertEqual(expected, qualification.restore_concurrency({**good, "byWindow": windows}))
 
     def test_restore_restart_gap_is_excluded_but_active_page_gap_fails(self):
         for missed_page, drill_pages in ((False, 2), (True, 2), (False, 1)):
@@ -1323,9 +1442,9 @@ class RestoreTests(unittest.TestCase):
 
                 def capture(start, publication_delay=1000):
                     committed = start + 15000
-                    with sqlite3.connect(agent.admissions) as db:
+                    with closing(sqlite3.connect(agent.admissions)) as db, db:
                         db.execute("INSERT INTO raw_captures VALUES (?, ?, 'committed')", (start, committed))
-                    with sqlite3.connect(agent.publisher) as db:
+                    with closing(sqlite3.connect(agent.publisher)) as db, db:
                         db.execute("INSERT INTO staged_groups VALUES (?, ?, 'visible')",
                                    (committed, committed + publication_delay))
 
@@ -1375,7 +1494,7 @@ class RestoreTests(unittest.TestCase):
     def test_capture_window_edges_use_commit_time_for_long_exposures(self):
         with tempfile.TemporaryDirectory() as parent:
             agent = self.metrics_agent(Path(parent))
-            with sqlite3.connect(agent.admissions) as db:
+            with closing(sqlite3.connect(agent.admissions)) as db, db:
                 db.executemany("INSERT INTO raw_captures VALUES (?, ?, 'committed')",
                                [(0, 15000), (20000, 35000), (40000, 55000)])
             for start, end, count, misses in (
@@ -1389,7 +1508,7 @@ class RestoreTests(unittest.TestCase):
                 with self.subTest(start=start, end=end):
                     window = qualification.capture_metrics(agent, CADENCE, start, end, include_edges=True)
                     self.assertEqual((count, misses), (window["admissionsObserved"], window["admissionMisses"]))
-            with sqlite3.connect(agent.admissions) as db:
+            with closing(sqlite3.connect(agent.admissions)) as db, db:
                 db.execute("INSERT INTO raw_captures VALUES (80000, 95000, 'committed')")
             window = qualification.capture_metrics(agent, CADENCE, 55001, 95001, include_edges=True)
             self.assertEqual((1, 1), (window["admissionsObserved"], window["admissionMisses"]))
@@ -1402,7 +1521,7 @@ class RestoreTests(unittest.TestCase):
                 ("in-window exposure commits at end", [(90000, 99000), (120000, 146000)], 146000, (0, 1))):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as parent:
                 agent = self.metrics_agent(Path(parent))
-                with sqlite3.connect(agent.admissions) as db:
+                with closing(sqlite3.connect(agent.admissions)) as db, db:
                     db.executemany("INSERT INTO raw_captures VALUES (?, ?, 'committed')", rows)
                 window = qualification.capture_metrics(agent, CADENCE, 100000, end, include_edges=True)
                 self.assertEqual(expected, (window["admissionsObserved"], window["admissionMisses"]))
@@ -1411,11 +1530,11 @@ class RestoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as parent:
             raw = Path(parent)
             agent = self.metrics_agent(raw)
-            with sqlite3.connect(agent.admissions) as db:
+            with closing(sqlite3.connect(agent.admissions)) as db, db:
                 db.executemany("INSERT INTO raw_captures VALUES (?, ?, ?)",
                                [(t, t + latency, "committed") for t, latency in (
                                    (0, 9000), (20000, 100), (60000, 400), (80000, 17000))])
-            with sqlite3.connect(agent.publisher) as db:
+            with closing(sqlite3.connect(agent.publisher)) as db, db:
                 db.executemany("INSERT INTO staged_groups VALUES (?, ?, 'visible')",
                                [(1, 19000), (20000, 21000), (60000, 63000), (78000, 96000)])
             cache = raw / ".silo/restore-cache"
@@ -1500,6 +1619,336 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(QualificationError, "SHA-256 mismatch"):
                 verified_release(release, runner, "amd64", scratch)
             runner.run.assert_not_called()
+
+
+class Wave4EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        self.root = Path(parent.name)
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.source = {"version": evidence.VERSION, "commit": "a" * 40, "checksumsSha256": "b" * 64,
+                       "githubProvenance": "verified", "imageIndexDigest": "sha256:" + "c" * 64}
+
+    def installed_source(self, arch, pixel):
+        manifest, config = CHILDREN[arch]
+        rid = "linux-x64" if arch == "amd64" else "linux-arm64"
+        return {
+            "cameraPixelFormat": pixel, "cameraFixtureSha256": "a" * 64 if pixel == "Mono16" else "f" * 64,
+            "referenceFixture": {"rows": 2 * WEEK, "cadenceSeconds": CADENCE, "sha256": "d" * 64},
+            "assetsSha256": {"hvo-sky-install-" + rid: "e" * 64},
+            "installation": {
+                "filesystem": "ext4", "nvme": arch == "arm64", "installerSha256": "e" * 64,
+                "stateContract": evidence.STATE, "cameraAgentImageId": self.source["imageIndexDigest"],
+                "cameraAgentManifestDigest": "sha256:" + "1" * 64,
+                "cameraAgentConfigDigest": "sha256:" + "2" * 64,
+                "silo": {"indexDigest": PIN, "manifestDigest": manifest, "configDigest": config, "osync": "on"},
+                "siloReadOnlyRoot": True,
+            },
+        }
+
+    def native_report(self, arch, observations, scenarios, *, pixel=None, mode="release", **overrides):
+        destination = Path(tempfile.mkdtemp(dir=self.root))
+        source = {**self.source, **(self.installed_source(arch, pixel) if pixel else {})}
+        evidence.report(destination, mode, arch, {**source, **overrides}, observations, scenarios)
+        return destination / "report.json"
+
+    def export(self, paths, *, name="bundle"):
+        output = self.root / name
+        with patch.object(qualification, "Docker") as docker:
+            self.assertEqual(0, qualification.main(["export-populated", "--output", str(output), *map(str, paths)]))
+        docker.assert_not_called()
+        bundle = json.loads((output / "manifest.json").read_text())
+        self.assertEqual({"manifest.json", *(entry["path"] for entry in bundle["artifacts"])},
+                         {p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()})
+        self.assertEqual([digest(path) for path in paths], [entry["sha256"] for entry in bundle["artifacts"]])
+        for path, artifact in zip(paths, bundle["artifacts"], strict=True):
+            copy = output / artifact["path"]
+            self.assertEqual(path.read_bytes(), copy.read_bytes())
+            self.assertEqual(0o600, copy.stat().st_mode & 0o777)
+        return bundle
+
+    def assert_export_refused(self, paths, message):
+        name = "refused-" + paths[0].parent.name
+        with self.assertRaisesRegex(QualificationError, message):
+            self.export(paths, name=name)
+        self.assertFalse((self.root / name).exists())
+
+    def test_export_binds_pins_capture_counts_and_platform_specific_budgets(self):
+        overlap = {"admissionsObserved": 1, "publicationsObserved": 1, "publicationP95Seconds": 3,
+                   "publicationP99Seconds": 4}
+        windows = dict.fromkeys(evidence.RESTORE_WINDOWS, overlap)
+        paths = []
+        for arch in CHILDREN:
+            for index, ((pixel, scenario), _) in enumerate(evidence.POPULATED_PROFILES.items()):
+                archive = scenario == "clean-archive"
+                metrics = {"committedCaptures": evidence.WEEK + index, "admissionMisses": 0,
+                           "restoreWindow": {"byWindow": windows, "cursorDrillPages": 5}}
+                if archive:
+                    metrics.update(archiveRestoreWindows=windows, archiveCatchUpWindow=overlap,
+                                   archiveBacklogRemaining=0, archiveCatchUpSecondsUpperBound=90 + index,
+                                   degradedArchive={"state": "blocked", "localAdmissions": 1, "localRestoredBytes": 200},
+                                   restoreWeekMbps=810 - index if arch == "amd64" else 690 - index)
+                scenarios = {scenario: "pass", "replacement-restore": "same-daemon-pass"}
+                if archive:
+                    scenarios["degraded-cold-boot"] = "pass"
+                paths.append(self.native_report(arch, metrics, scenarios, pixel=pixel))
+        paths.extend(self.native_report("amd64", {"reclaimedFractionWithin600Seconds": fraction}, {case: "pass"})
+                     for case, fraction in zip(evidence.PRESSURE_CASES, (.98, .97, .96), strict=True))
+        paths.append(self.native_report("arm64", {"recordedFaultWindow": "group-commit", "startupSeconds": 120},
+                                        {"power-loss": "pass"}))
+        bundle = self.export(paths)
+        track = bundle["tracks"]["populated"]
+        self.assertEqual(("live", "blocked", "blocked"), (bundle["executionMode"], bundle["verdict"], track["verdict"]))
+        self.assertTrue(bundle["recordedAt"].endswith("Z"))
+        self.assertEqual(self.source["imageIndexDigest"], bundle["release"]["cameraAgentImageDigest"])
+        self.assertEqual(PIN, bundle["release"]["stockSiloIndexDigest"])
+        self.assertEqual(self.source["checksumsSha256"], bundle["release"]["checksumsSha256"])
+        self.assertEqual([entry["path"] for entry in bundle["artifacts"]], track["results"]["evidence"])
+        self.assertNotIn("cleanInstallsVerified", track["note"])
+        self.assertNotIn("concurrentRestoreAndCatchUpVerified", track["note"])
+        amd, arm = (track["results"]["platforms"]["linux/" + arch] for arch in CHILDREN)
+        for arch, row in zip(CHILDREN, (amd, arm), strict=True):
+            self.assertEqual(CHILDREN[arch][0], row["siloManifestDigest"])
+            self.assertEqual(("ext4", "on", 7, 20), tuple(row[key] for key in ("filesystem", "osync", "fixtureDays", "cadenceSeconds")))
+            self.assertEqual({name: evidence.WEEK + i for i, name in enumerate(evidence.POPULATED_PROFILES.values())},
+                             row["capturesPerCamera"])
+            self.assertTrue(row["concurrentRestoreAndCatchUpVerified"])
+            self.assertTrue(row["archiveDegradedLocalServiceVerified"])
+            self.assertTrue(row["stablePaginationAndRestartVerified"])
+            self.assertEqual(93, row["budgets"]["archiveCatchUpSeconds"])
+            self.assertEqual(0, row["budgets"]["archiveBacklogRemaining"])
+            self.assertNotIn("independentReplacementVerified", row)
+        self.assertEqual((807, 687), (amd["budgets"]["restoreWeekMbps"], arm["budgets"]["restoreWeekMbps"]))
+        self.assertEqual(.96, amd["budgets"]["reclaimedFractionWithin600Seconds"])
+        self.assertTrue(amd["pressureStatesAndPinsVerified"])
+        self.assertNotIn("pressureStatesAndPinsVerified", arm)
+        self.assertNotIn("reclaimedFractionWithin600Seconds", arm["budgets"])
+
+    def test_outside_budget_values_and_inconsistent_pairs_cannot_hide_in_platform_summary(self):
+        full = self.native_report("amd64", {"reclaimedFractionWithin600Seconds": .94, "archiveBacklogRemaining": 1,
+                                            "archiveCatchUpSeconds": 301,
+                                            "restoreWindow": {"byWindow": {"day": {"publicationP95Seconds": 4,
+                                                                                  "publicationP99Seconds": 3}}}},
+                                  {"pressure-full": "below-reclamation-budget"})
+        local = self.native_report("amd64", {"publicationP95Seconds": 3, "publicationP99Seconds": 7}, {})
+        bundle = self.export([full, local])
+        track = bundle["tracks"]["populated"]
+        self.assertEqual(("fail", "fail"), (bundle["verdict"], track["verdict"]))
+        for failed in ("publication percentiles", "reclaimedFractionWithin600Seconds", "archiveBacklogRemaining",
+                       "archiveCatchUpSeconds", "pressure-full"):
+            self.assertIn(failed, track["note"])
+        self.assertEqual(7, track["results"]["platforms"]["linux/amd64"]["budgets"]["publicationP99Seconds"])
+
+    def test_legacy_unmeasured_proofs_stay_missing(self):
+        bundle = self.export([self.native_report("arm64", {"admissionsObserved": 30240}, {"clean-local": "pass"})])
+        track = bundle["tracks"]["populated"]
+        platform = track["results"]["platforms"]["linux/arm64"]
+        self.assertEqual("blocked", bundle["verdict"])
+        self.assertEqual({"budgets": {}}, platform)
+        for missing in ("linux/amd64 is missing a native populated report", "linux/arm64", "installation evidence",
+                        "NVMe evidence", "monoLocal", "bayerLocal", "monoArchive", "bayerArchive",
+                        "independentReplacementVerified", "fixtureRolesAndDependenciesVerified", "restoreWeekMbps",
+                        "release verification", "target authorization", "group-commit power-loss", "adoption decision"):
+            self.assertIn(missing, track["note"])
+        overlap = {"admissionsObserved": 1, "publicationsObserved": 1}
+        windows = dict.fromkeys(evidence.RESTORE_WINDOWS, overlap)
+        self.assertFalse(evidence.observed_restore_overlap({"restoreWindow": {"byWindow": {"week": overlap}}}, False))
+        self.assertFalse(evidence.observed_restore_overlap(
+            {"restoreWindow": {"byWindow": windows}, "archiveRestoreWindows": windows, "archiveBacklogRemaining": 0},
+            True))
+
+    def test_archive_catch_up_rejects_booleans_before_matching_numeric_aliases(self):
+        names = ("archiveCatchUpSeconds", "archiveCatchUpSecondsUpperBound")
+        for boolean in (False, True):
+            for field, other in (names, names[::-1]):
+                with self.subTest(field=field, value=boolean):
+                    path = self.native_report("amd64", {field: boolean, other: int(boolean)}, {})
+                    self.assert_export_refused([path], f"invalid budget observation for {field}")
+
+    def test_restore_and_catch_up_proof_requires_integer_zero_backlog(self):
+        overlap = {"admissionsObserved": 1, "publicationsObserved": 1, "admissionMisses": 0}
+        windows = dict.fromkeys(evidence.RESTORE_WINDOWS, overlap)
+        metrics = {"restoreWindow": {"byWindow": windows}, "archiveRestoreWindows": windows,
+                   "archiveCatchUpWindow": overlap}
+        self.assertTrue(evidence.observed_restore_overlap({**metrics, "archiveBacklogRemaining": 0}, True))
+        for value in (False, True, 0.0, "0", None, 1):
+            with self.subTest(value=value):
+                self.assertFalse(evidence.observed_restore_overlap({**metrics, "archiveBacklogRemaining": value}, True))
+
+    def test_restore_and_catch_up_proof_excludes_missed_admissions_in_any_window(self):
+        overlap = {"admissionsObserved": 1, "publicationsObserved": 1, "admissionMisses": 0}
+        windows = dict.fromkeys(evidence.RESTORE_WINDOWS, overlap)
+        missed = {**overlap, "admissionMisses": 1}
+        metrics = {"restoreWindow": {"byWindow": windows}, "archiveRestoreWindows": windows,
+                   "archiveCatchUpWindow": overlap, "archiveBacklogRemaining": 0}
+        for field, affected in (("restoreWindow", {"byWindow": {**windows, "day": missed}}),
+                                ("archiveRestoreWindows", {**windows, "hour": missed}),
+                                ("archiveCatchUpWindow", missed)):
+            with self.subTest(field=field):
+                self.assertFalse(evidence.observed_restore_overlap({**metrics, field: affected}, True))
+
+    def test_reported_installation_requires_installer_hash_image_identity_and_read_only_root(self):
+        for field, value, message in (
+                ("installerSha256", "8" * 64, "reported installer differs"),
+                ("cameraAgentImageId", "sha256:" + "7" * 64, "reported CameraAgent image"),
+                ("siloReadOnlyRoot", False, "reported Silo root filesystem"),
+                ("siloReadOnlyRoot", 1, "reported Silo root filesystem"),
+                ("siloReadOnlyRoot", "true", "reported Silo root filesystem"),
+                ("siloReadOnlyRoot", None, "reported Silo root filesystem")):
+            with self.subTest(field=field, value=value):
+                source = self.installed_source("amd64", "Mono16")
+                source["installation"][field] = value
+                path = self.native_report("amd64", {}, {}, **source)
+                self.assert_export_refused([path], message)
+
+    def test_legacy_installation_without_read_only_flag_still_binds_committed_captures(self):
+        source = self.installed_source("amd64", "Mono16")
+        del source["installation"]["siloReadOnlyRoot"]
+        scenarios = {"clean-local": "pass"}
+        legacy = self.native_report("amd64", {"committedCaptures": WEEK}, scenarios, **source)
+        unmeasured = self.native_report("amd64", {"committedCaptures": None}, scenarios, **source)
+        track = self.export([legacy, unmeasured])["tracks"]["populated"]
+        self.assertEqual("blocked", track["verdict"])
+        self.assertEqual({"monoLocal": WEEK}, track["results"]["platforms"]["linux/amd64"]["capturesPerCamera"])
+
+    def test_arm64_non_nvme_fails_even_with_an_nvme_sibling(self):
+        source = self.installed_source("arm64", "Mono16")
+        source["installation"]["nvme"] = False
+        reports = [self.native_report("arm64", {}, {}, **source), self.native_report("arm64", {}, {}, pixel="Mono16")]
+        track = self.export(reports)["tracks"]["populated"]
+        self.assertEqual("fail", track["verdict"])
+        self.assertIn("linux/arm64 NVMe", track["note"])
+        self.assertIs(False, track["results"]["platforms"]["linux/arm64"]["nvme"])
+
+    def test_short_committed_count_fails_even_with_a_full_capture_sibling(self):
+        observed = {"clean-local": "pass"}
+        good = self.native_report("amd64", {"committedCaptures": WEEK}, observed, pixel="Mono16")
+        for count in (0, WEEK - 1):
+            with self.subTest(count=count):
+                short = self.native_report("amd64", {"committedCaptures": count}, observed, pixel="Mono16")
+                track = self.export([short, good], name=f"bundle-{count}")["tracks"]["populated"]
+                self.assertEqual("fail", track["verdict"])
+                self.assertIn("linux/amd64 committed captures", track["note"])
+                self.assertEqual({"monoLocal": count}, track["results"]["platforms"]["linux/amd64"]["capturesPerCamera"])
+
+    def test_corrupted_committed_count_is_refused_even_with_a_valid_sibling(self):
+        scenarios = {"clean-local": "pass"}
+        good = self.native_report("amd64", {"committedCaptures": WEEK}, scenarios, pixel="Mono16")
+        for count in (True, False, -1, float(WEEK), str(WEEK)):
+            with self.subTest(count=count):
+                corrupt = self.native_report("amd64", {"committedCaptures": count}, scenarios, pixel="Mono16")
+                self.assert_export_refused([corrupt, good], "invalid committedCaptures observation")
+
+    def test_clean_profiles_require_installed_and_bound_fixtures(self):
+        for field, value in (("installation", None), ("cameraFixtureSha256", None),
+                             ("cameraFixtureSha256", "z" * 64), ("referenceFixture", None),
+                             ("rows", 2 * WEEK - 1), ("cadenceSeconds", CADENCE + 1), ("sha256", "z" * 64)):
+            with self.subTest(field=field, value=value):
+                source = self.installed_source("amd64", "Mono16")
+                if field in source["referenceFixture"]:
+                    source["referenceFixture"][field] = value
+                else:
+                    source[field] = value
+                path = self.native_report("amd64", {"committedCaptures": WEEK}, {"clean-local": "pass"}, **source)
+                track = self.export([path], name=path.parent.name + "-bundle")["tracks"]["populated"]
+                row = track["results"]["platforms"]["linux/amd64"]
+                self.assertNotIn("capturesPerCamera", row)
+                self.assertNotIn("cleanInstallsVerified", row)
+                self.assertEqual("blocked", track["verdict"])
+
+    def test_pressure_proof_requires_all_three_passing_cases(self):
+        reports = {case: self.native_report("amd64", {}, {case: "pass"}) for case in evidence.PRESSURE_CASES}
+        for missing in reports:
+            with self.subTest(missing=missing):
+                paths = [path for case, path in reports.items() if case != missing]
+                track = self.export(paths, name=missing)["tracks"]["populated"]
+                self.assertNotIn("pressureStatesAndPinsVerified", track["results"]["platforms"]["linux/amd64"])
+                self.assertIn("pressureStatesAndPinsVerified", track["note"])
+                self.assertEqual("blocked", track["verdict"])
+
+    def test_budget_constraints_apply_to_each_input_before_aggregation(self):
+        budgets = {"admissionMisses": 0, "sealedBackupIntervalSeconds": 10, "spoolBacklogP99": 2,
+                   "headroomReserveBytes": 0, "reclaimedFractionWithin600Seconds": .95, "archiveCatchUpSeconds": .5}
+        good = self.native_report("amd64", budgets, {})
+        passing = self.export([good])["tracks"]["populated"]
+        self.assertEqual("blocked", passing["verdict"])
+        self.assertEqual(budgets, passing["results"]["platforms"]["linux/amd64"]["budgets"])
+        for field, value in (("admissionMisses", -1), ("sealedBackupIntervalSeconds", 0),
+                             ("spoolBacklogP99", 1.5), ("headroomReserveBytes", 4.5),
+                             ("reclaimedFractionWithin600Seconds", 1.001)):
+            with self.subTest(field=field, value=value):
+                bad = self.native_report("amd64", {field: value}, {})
+                track = self.export([bad, good], name=field)["tracks"]["populated"]
+                self.assertEqual("fail", track["verdict"])
+                self.assertIn(f"linux/amd64 {field}", track["note"])
+                self.assertEqual(budgets, track["results"]["platforms"]["linux/amd64"]["budgets"])
+
+    def test_refuses_wrong_release_mixed_identity_wrong_runtime_and_smoke(self):
+        good = self.native_report("amd64", {}, {})
+        wrong_runtime = self.native_report("arm64", {}, {}, pixel="Mono16")
+        payload = json.loads(wrong_runtime.read_text())
+        payload["source"]["installation"]["silo"]["manifestDigest"] = CHILDREN["amd64"][0]
+        wrong_runtime.write_text(json.dumps(payload))
+        for paths, message in (
+                ([self.native_report("amd64", {}, {}, version="0.10.0-beta.2")], "expected Wave 4"),
+                ([good, self.native_report("arm64", {}, {}, checksumsSha256="8" * 64)], "different releases"),
+                ([good, good], "duplicate report"),
+                ([wrong_runtime], "reported Silo runtime"),
+                ([self.native_report("amd64", {}, {}, mode="smoke")], "native release reports"),
+                ([self.native_report("amd64", {"archiveCatchUpSecondsUpperBound": 5, "archiveCatchUpSeconds": 3}, {})],
+                 "conflicting archive catch-up")):
+            with self.subTest(message=message), self.assertRaisesRegex(QualificationError, message):
+                self.export(paths)
+            self.assertFalse((self.root / "bundle").exists())
+
+    def test_export_cleans_owned_output_after_failed_write(self):
+        path = self.native_report("amd64", {}, {})
+        with patch.object(evidence, "create_file", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            self.export([path])
+        self.assertFalse((self.root / "bundle").exists())
+        self.assertTrue(path.is_file())
+
+    def test_populated_schema_budget_and_proof_names_match_projection(self):
+        schema = REPO / "docs/silo-qualification/wave4-silo-qualification-evidence.schema.json"
+        definitions = json.loads(schema.read_text())["$defs"]
+        platform = definitions["populatedPlatform"]
+        proofs = {name for name in platform["required"] if platform["properties"][name].get("const") is True}
+        self.assertEqual(proofs, set(evidence.POPULATED_PROOFS))
+        self.assertEqual(set(definitions["populatedBudgets"]["required"]), set(evidence.POPULATED_BUDGETS))
+        self.assertEqual(set(platform["properties"]["capturesPerCamera"]["required"]), set(evidence.POPULATED_PROFILES.values()))
+
+    def test_installation_checks_native_camera_manifest_and_state_label(self):
+        platform = "linux/amd64"
+        silo_manifest, silo_config = CHILDREN["amd64"]
+        silo = {"indexDigest": PIN, "manifestDigest": silo_manifest, "configDigest": silo_config, "osync": "on"}
+        child, config, archive = "sha256:" + "1" * 64, "sha256:" + "2" * 64, "agent.oci"
+        install = self.root / "hvo-sky-install-linux-x64"
+        source = {**self.source, "assetsSha256": {install.name: "f" * 64, archive: "9" * 64}}
+        release = {"stateContracts": {"cameraAgent": {}}, "images": {
+            "silo": {"repository": "docker.io/pgsty/silo", "digest": PIN,
+                     "platforms": [{"platform": platform, "manifestDigest": silo_manifest, "configDigest": silo_config}]},
+            "cameraAgent": {"digest": source["imageIndexDigest"], "offlineArchives": [
+                {"platform": platform, "name": archive, "sha256": "9" * 64, "manifestDigest": child,
+                 "configDigest": config}]},
+        }}
+        (self.root / "release.json").write_text(json.dumps(release))
+        docker = Mock()
+        docker.run.return_value = evidence.STATE
+        running = {"Image": source["imageIndexDigest"], "ImageManifestDescriptor": {
+            "digest": child, "platform": {"architecture": "amd64", "os": "linux"}}}
+        docker.inspect.side_effect = lambda _kind, container: (
+            running if container == "app" else {"HostConfig": {"ReadonlyRootfs": True}})
+        observed = qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
+        self.assertEqual("f" * 64, observed["installerSha256"])
+        self.assertEqual(child, observed["cameraAgentManifestDigest"])
+        running["ImageManifestDescriptor"]["digest"] = "sha256:" + "4" * 64
+        with self.assertRaisesRegex(QualificationError, "attested release child"):
+            qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
+        running = {"Image": config}
+        docker.run.return_value = "different"
+        with self.assertRaisesRegex(QualificationError, "different state contract"):
+            qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
 
 
 if __name__ == "__main__":

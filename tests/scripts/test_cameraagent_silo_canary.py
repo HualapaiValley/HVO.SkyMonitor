@@ -3,6 +3,7 @@
 import copy
 import datetime as dt
 import hashlib
+from itertools import product
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -121,6 +122,40 @@ class CanaryTests(unittest.TestCase):
             return row
 
         return self.root / str(uuid.uuid4()), runner, called
+
+    def test_timestamp_accepts_rfc3339_utc_forms(self):
+        expected = dt.datetime(2024, 2, 29, 23, 59, 59, tzinfo=dt.timezone.utc)
+        fractions = (0, 100000, 120000, 123000, 123400, 123450, 123456, 123456, 123456, 123456)
+        for digits, microseconds in enumerate(fractions):
+            fraction = "." + "123456789"[:digits] if digits else ""
+            for separator, zone in product("Tt", ("Z", "z", "+00:00", "-00:00")):
+                value = f"2024-02-29{separator}23:59:59{fraction}{zone}"
+                with self.subTest(value=value):
+                    self.assertEqual(canary.timestamp({"atUtc": value}, "atUtc"),
+                                     expected.replace(microsecond=microseconds))
+
+    def test_timestamp_rejects_invalid_calendar_and_non_rfc3339_utc_forms(self):
+        for value in (
+                "2026-02-29T00:00:00Z", "2026-12-31T24:00:00Z", "2026-12-01T00:60:00Z",
+                "2026-12-01T00:00:60Z", "2026-12-01T00:00:00.1234567890Z", "20261201T000000Z",
+                "20261201T00:00:00Z", "2026-12-01T000000Z",
+                "2026-W49-2T00:00:00Z", "2026-12-01 00:00:00Z", "2026-12-01X00:00:00Z",
+                "2026-12-01T00:00:00,125Z", "2026-12-01T00:00:00.Z", "2026-12-01T00Z", "2026-12-01T00:00Z",
+                "2026-12-01T00:00:00+00:00:00", "2026-12-01T00:00:00+0000", "2026-12-01T00:00:00+00",
+                "2026-12-01T00:00:00+00:01", "2026-12-01T00:00:00-01:00",
+                "2026-12-01T00:00:00", "2026-12-01T00:00:00Z\n"):
+            with self.subTest(value=value), self.assertRaises(canary.QualificationError):
+                canary.timestamp({"atUtc": value}, "atUtc")
+
+    def test_timestamp_rejects_non_string_values(self):
+        for value in (None, 123, 123.45, True, False, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(canary.QualificationError, "atUtc"):
+                canary.timestamp({"atUtc": value}, "atUtc")
+
+    def test_positive_seconds_rejects_invalid_values(self):
+        for value in (None, True, False, "10", 0, -1, float("inf"), float("-inf"), float("nan"), [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(canary.QualificationError, "positive finite seconds"):
+                canary.positive_seconds({"interruptionSeconds": value}, "interruptionSeconds")
 
     def test_identity_sheet_requires_every_field_and_explicit_empty_inventories(self):
         for key in self.sheet:

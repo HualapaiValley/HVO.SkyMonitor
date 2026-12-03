@@ -18,7 +18,7 @@
     else if (_errorMessage is not null || _capture is null)
     {
         <PageHeader Title="Capture detail" />
-        <section class="detail-state detail-state--error" role="alert"><div><strong>Capture unavailable</strong><p>@(_errorMessage ?? "The requested capture was not found.")</p></div><a class="btn btn-outline-light" href="@BackUrl">Return to gallery results</a></section>
+        <section class="detail-state detail-state--error" role="alert"><div><strong>Capture unavailable</strong><p>@(_errorMessage ?? "The requested capture was not found.")</p></div><a class="btn btn-outline-light" href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "Return to gallery results" : "Back to observing day")</a></section>
     }
     else
     {
@@ -33,7 +33,7 @@
                     {
                         <span class="capture-navigation__control capture-navigation__control--disabled" title="Previous capture unavailable"><i class="bi bi-chevron-left" aria-hidden="true"></i><span class="visually-hidden">Previous capture unavailable</span></span>
                     }
-                    <a class="capture-navigation__archive" href="@BackUrl">All captures</a>
+                    <a class="capture-navigation__archive" href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "All captures" : "Back to observing day")</a>
                     @if (_nextCaptureId is { } nextCaptureId)
                     {
                         <a class="capture-navigation__control" href="@CaptureUrl(nextCaptureId)" aria-label="Next capture" title="Next capture"><i class="bi bi-chevron-right" aria-hidden="true"></i></a>
@@ -201,6 +201,6 @@
                           CaptureId="@CaptureId"
                           BaseId="@_view?.CenteredArchive?.SelectedView?.Base.BaseId"
                           RevisionId="@_view?.CenteredArchive?.SelectedView?.Revision.RevisionId" />
-        <p class="back-action"><a class="btn btn-outline-light" href="@BackUrl">Back to gallery results</a></p>
+        <p class="back-action"><a class="btn btn-outline-light" href="@BackUrl">@(ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is null ? "Back to gallery results" : "Back to observing day")</a></p>
     }
 </div>

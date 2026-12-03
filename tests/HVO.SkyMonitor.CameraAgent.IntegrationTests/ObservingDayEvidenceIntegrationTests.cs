@@ -12,6 +12,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 
 [TestClass]
 [TestCategory("Integration")]
+[TestProperty("Area", "Ui")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 public sealed partial class ObservingDayEvidenceIntegrationTests
 {
@@ -88,7 +89,10 @@ public sealed partial class ObservingDayEvidenceIntegrationTests
         Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
         var match = RepresentativeLink().Match(html);
         Assert.IsTrue(match.Success, "The acquired virtual day must expose its retained representative capture.");
-        var captureId = Guid.Parse(match.Groups[1].Value);
+        var captureId = Guid.Parse(match.Groups["id"].Value);
+        var selectedDay = $"/archive/day/{day.Date:yyyy-MM-dd}?calendar={day.CalendarVersion}";
+        var link = new Uri(client.BaseAddress!, match.Groups["link"].Value);
+        Assert.AreEqual(selectedDay, Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(link.Query)["returnUrl"].ToString());
         StringAssert.Contains(html, $"/api/v1/operations/gallery/{captureId:D}/thumbnail", StringComparison.Ordinal);
         StringAssert.Contains(html, "Newest capture with a published preview", StringComparison.Ordinal);
         StringAssert.Contains(html, "timeline-bar--captures", StringComparison.Ordinal);
@@ -99,8 +103,17 @@ public sealed partial class ObservingDayEvidenceIntegrationTests
         using var image = await client.GetAsync(preview.Headers.Location).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.OK, image.StatusCode);
         Assert.IsTrue(image.Content.Headers.ContentType?.MediaType?.StartsWith("image/", StringComparison.Ordinal));
-        using var capture = await client.GetAsync(new Uri($"/gallery/{captureId:D}", UriKind.Relative)).ConfigureAwait(false);
+        using var capture = await client.GetAsync(link).ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.OK, capture.StatusCode);
+        var captureHtml = WebUtility.HtmlDecode(await capture.Content.ReadAsStringAsync().ConfigureAwait(false));
+        var back = ObservingDayReturnLink().Match(captureHtml);
+        Assert.IsTrue(back.Success, "The capture must offer a return to the selected observing day.");
+        Assert.AreEqual(selectedDay, back.Groups["link"].Value);
+        using var returned = await client.GetAsync(new Uri(back.Groups["link"].Value, UriKind.Relative)).ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.OK, returned.StatusCode);
+        var returnedHtml = WebUtility.HtmlDecode(await returned.Content.ReadAsStringAsync().ConfigureAwait(false));
+        StringAssert.Contains(returnedHtml, "Legacy noon association", StringComparison.Ordinal);
+        StringAssert.Contains(returnedHtml, day.Date.ToString("d MMMM yyyy", CultureInfo.InvariantCulture), StringComparison.Ordinal);
         using var retained = AssemblyHooks.Fixture.CreateCameraAgentScope();
         var record = await retained.ServiceProvider.GetRequiredService<ICameraAgentGallery>()
             .GetCaptureAsync(captureId, CancellationToken.None).ConfigureAwait(false);
@@ -121,6 +134,9 @@ public sealed partial class ObservingDayEvidenceIntegrationTests
         return client;
     }
 
-    [GeneratedRegex("href=\"/gallery/([0-9a-f-]{36})\" aria-label=\"Open the representative capture\"")]
+    [GeneratedRegex("href=\"(?<link>/gallery/(?<id>[0-9a-f-]{36})[^\"]*)\" aria-label=\"Open the representative capture\"")]
     private static partial Regex RepresentativeLink();
+
+    [GeneratedRegex("""<a\b[^>]*\bhref="(?<link>[^"]+)"[^>]*>Back to observing day</a>""")]
+    private static partial Regex ObservingDayReturnLink();
 }

@@ -46,6 +46,7 @@ public sealed partial class TransientDetail : SiteTimeComponent, IAsyncDisposabl
     {
         get
         {
+            if (ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is { } day) return day;
             var value = ReturnUrlHelper.NormalizeReturnUrl(ReturnUrl);
             return string.Equals(value, "/transients", StringComparison.Ordinal) ||
                 value.StartsWith("/transients?", StringComparison.Ordinal)
@@ -110,13 +111,16 @@ public sealed partial class TransientDetail : SiteTimeComponent, IAsyncDisposabl
     private static string FormatList(IReadOnlyList<string>? values) => values is null || values.Count == 0 ? "None recorded" : string.Join(", ", values);
     private static string FormatBoolean(bool? value) => value is null ? "Not recorded" : value.Value ? "Yes" : "No";
     private static string Number(double? value, string unit) => value is null || !double.IsFinite(value.Value) ? "Not recorded" : value.Value.ToString("0.##", CultureInfo.InvariantCulture) + " " + unit;
-    private string ObservingDayUrl => _evidence is not null && _calendar.TryResolve(_evidence.RecordedUtc, out var day)
+    private string ObservingDayUrl => ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) ?? DerivedDayUrl;
+    private string DerivedDayUrl => _evidence is not null && _calendar.TryResolve(_evidence.RecordedUtc, out var day)
         ? "/archive/day/" + day.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) +
           "?calendar=" + Uri.EscapeDataString(day.CalendarVersion) : "/archive/calendar";
     private string NearbyUrl
     {
         get
         {
+            if (ArchiveCalendarPage.ResolveDayReturn(ReturnUrl, _calendar) is { } selected)
+                return ArchiveCalendarPage.WithDayReturn(ArchiveCalendarPage.CapturesUrl(selected), selected);
             if (_evidence is null || !_calendar.TryResolve(_evidence.RecordedUtc, out var day))
             {
                 return "/gallery";

@@ -9,15 +9,68 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Silo;
 
 [TestClass]
 [TestProperty("Area", "Silo")]
+[TestCategory("Unit")]
 public sealed class SiloS3ObjectStoreTests
 {
     private static readonly SiloStoreDescriptor Descriptor = new("local-silo", "fixture-bucket",
         SiloStoreClass.Local, SiloRetrieval.Online, PersistenceQualified: false);
     private static readonly SiloExactLocator Locator = new(Descriptor.StoreId, Descriptor.Bucket, "p/example", "version-1");
     private static readonly byte[] Payload = [0, 1, 2, 3];
+    private static readonly byte[] Json = """{"generation":1}"""u8.ToArray();
 
     [TestMethod]
-    [TestCategory("Unit")]
+    [DataRow(nameof(SiloRetentionClass.Full), null, "application/octet-stream")]
+    [DataRow(nameof(SiloRetentionClass.Full), "unknown", "application/octet-stream")]
+    [DataRow(nameof(SiloRetentionClass.Full), "application/fits", "application/octet-stream")]
+    [DataRow(nameof(SiloRetentionClass.Display), "image/jpeg", "application/octet-stream")]
+    [DataRow(nameof(SiloRetentionClass.Metadata), "application/cbor", "application/octet-stream")]
+    [DataRow(nameof(SiloRetentionClass.Metadata), "application/json", "application/json")]
+    [DataRow(nameof(SiloRetentionClass.Metadata), "application/vnd.hvo.evidence+JSON; charset=utf-8", "application/json")]
+    public async Task PutSetsExplicitContentTypeForPayloads(string retentionClass, string? payloadMediaType, string expectedContentType)
+    {
+        var bytes = expectedContentType == "application/json" ? Json : Payload;
+        var key = SiloObjectNamespace.PayloadKey(Enum.Parse<SiloRetentionClass>(retentionClass), SiloHash.Sha256(bytes));
+        await AssertPutContentTypeAsync(key, bytes, payloadMediaType, expectedContentType).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task PutSetsJsonContentTypeForSiloRecords()
+    {
+        string[] keys =
+        [
+            SiloObjectNamespace.ManifestKey(SiloHarness.Start, "capture-1", "r1", SiloHash.Sha256(Json)),
+            SiloObjectNamespace.SegmentKey(new(1, 2)),
+            SiloObjectNamespace.CheckpointKey(new(1, 2)),
+            $"meta/recovery-witness/{Guid.Empty:N}/{SiloGenerationWitnesses.FileName(1)}"
+        ];
+        foreach (var key in keys)
+        {
+            await AssertPutContentTypeAsync(key, Json, null, "application/json").ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    public async Task CapturePublicationSuppliesMediaTypesForExtensionlessPayloads()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var capture = SiloDrafts.Capture(silo.Payloads, 1);
+        var sidecar = SiloDrafts.Member(silo.Payloads, capture.Members[0].ArtifactId, "raw-evidence", SiloRetentionClass.Metadata,
+            "application/json", Json, revision: SiloArtifactStorage.RawEvidenceRevision);
+        var draft = capture with { Members = [.. capture.Members, sidecar] };
+        var mediaTypes = new Dictionary<string, string?>(StringComparer.Ordinal);
+        silo.Local.BeforePut = request => mediaTypes[request.Key] = request.PayloadMediaType;
+
+        var outcome = await silo.PublishAsync(draft).ConfigureAwait(false);
+
+        Assert.AreEqual(SiloStagedState.Visible, outcome.State);
+        foreach (var member in draft.Members)
+        {
+            var key = SiloObjectNamespace.PayloadKey(member.RetentionClass, member.Sha256);
+            Assert.AreEqual(member.MediaType, mediaTypes[key], key);
+        }
+    }
+
+    [TestMethod]
     public async Task BodyInterruptionIsRetryableAndDistinctFromCorruptionAndAbsence()
     {
         var client = new Mock<IAmazonS3>(MockBehavior.Strict);
@@ -48,7 +101,6 @@ public sealed class SiloS3ObjectStoreTests
     }
 
     [TestMethod]
-    [TestCategory("Unit")]
     public async Task ReadTimeoutIsUnavailableAndCallerCancellationPropagates()
     {
         var client = new Mock<IAmazonS3>(MockBehavior.Strict);
@@ -66,19 +118,20 @@ public sealed class SiloS3ObjectStoreTests
     }
 
     [TestMethod]
-    [TestCategory("Unit")]
     public async Task PutUsesCreateOnlyAndSuppliedChecksumAndDistinguishesUncertainWrite()
     {
         var client = new Mock<IAmazonS3>(MockBehavior.Strict);
         var sha = SiloHash.Sha256(Payload);
         client.SetupSequence(s3 => s3.PutObjectAsync(It.Is<PutObjectRequest>(request =>
                 request.BucketName == Descriptor.Bucket && request.Key == Locator.Key && request.IfNoneMatch == "*" &&
+                request.ContentType == "application/octet-stream" &&
                 request.ChecksumSHA256 == Convert.ToBase64String(Convert.FromHexString(sha)) &&
                 request.InputStream.Length == Payload.Length && !request.UseChunkEncoding), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PutObjectResponse { VersionId = Locator.VersionId })
             .ThrowsAsync(new AmazonS3Exception("occupied") { StatusCode = HttpStatusCode.PreconditionFailed })
             .ThrowsAsync(new AmazonS3Exception("checksum") { ErrorCode = "BadDigest", StatusCode = HttpStatusCode.BadRequest })
             .ThrowsAsync(new HttpRequestException("connection refused"))
+            .ThrowsAsync(new TimeoutException("provider request timed out"))
             .ReturnsAsync(new PutObjectResponse { VersionId = "null" });
 
         var store = Store(client);
@@ -89,7 +142,7 @@ public sealed class SiloS3ObjectStoreTests
         Assert.AreEqual(new SiloPutResult(false, null), await store.PutCreateOnlyAsync(put, cancellationToken).ConfigureAwait(false));
         await Assert.ThrowsExactlyAsync<SiloChecksumRejectedException>(async () =>
             await store.PutCreateOnlyAsync(put, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
-        for (var attempt = 0; attempt < 2; attempt++)
+        for (var attempt = 0; attempt < 3; attempt++)
         {
             var error = await Assert.ThrowsExactlyAsync<SiloStoreUnavailableException>(async () =>
                 await store.PutCreateOnlyAsync(put, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
@@ -103,6 +156,21 @@ public sealed class SiloS3ObjectStoreTests
     }
 
     public TestContext TestContext { get; set; } = null!;
+
+    private async Task AssertPutContentTypeAsync(string key, byte[] bytes, string? payloadMediaType, string expectedContentType)
+    {
+        var put = new SiloPutRequest(key, bytes.Length, SiloHash.Sha256(bytes), SiloCreateOnly.FromBytes(bytes),
+            new Dictionary<string, string>(), payloadMediaType);
+        var client = new Mock<IAmazonS3>(MockBehavior.Strict);
+        client.Setup(s3 => s3.PutObjectAsync(It.IsAny<PutObjectRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<PutObjectRequest, CancellationToken>((request, _) => Assert.AreEqual(expectedContentType, request.ContentType, key))
+            .ReturnsAsync(new PutObjectResponse { VersionId = Locator.VersionId });
+
+        var result = await Store(client).PutCreateOnlyAsync(put, TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(new SiloPutResult(true, Locator.VersionId), result);
+        client.VerifyAll();
+    }
 
     private static SiloS3ObjectStore Store(Mock<IAmazonS3> client) => new(client.Object, Descriptor, TimeSpan.FromSeconds(5));
 

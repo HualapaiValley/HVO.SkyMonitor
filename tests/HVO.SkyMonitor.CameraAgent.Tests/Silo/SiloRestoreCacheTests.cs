@@ -33,6 +33,58 @@ public sealed class SiloRestoreCacheTests
     }
 
     [TestMethod]
+    public async Task FetchAsyncTimesOutAfterFourMinutesAndCanRetry()
+    {
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = Draft(silo, 1, SiloHarness.Start);
+        await silo.PublishAsync(draft).ConfigureAwait(false);
+        var member = draft.Members[0];
+        var locator = silo.MemberLocator(draft.GroupId, member.ArtifactId);
+        var transferClock = new ExposureTestTimeProvider(silo.Clock.GetUtcNow());
+        var budget = new SiloDiskBudget(() => new(100 * SiloDiskBudget.GiB, 90 * SiloDiskBudget.GiB), 1000, 1000, 1000, 1000);
+        using var cache = new SiloRestoreCache(silo.StateRoot.Root, 64 * 1024, TimeSpan.FromHours(1), budget,
+            SiloRetentionTests.OpenForFixture(silo), silo.Clock, transferClock);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        caller.CancelAfter(TimeSpan.FromSeconds(15));
+        var blocked = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        silo.Local.ReadContentOverride = selected => selected == locator ? new InterruptedStream(blocked) : null;
+
+        var transfer = FetchAsync(caller.Token).AsTask();
+        try
+        {
+            var transferToken = await blocked.Task.WaitAsync(caller.Token).ConfigureAwait(false);
+            transferClock.Advance(TimeSpan.FromMinutes(4) - TimeSpan.FromTicks(1));
+            Assert.IsFalse(transferToken.IsCancellationRequested);
+            transferClock.Advance(TimeSpan.FromTicks(1));
+            Assert.IsTrue(transferToken.IsCancellationRequested);
+
+            var timedOut = await transfer.WaitAsync(caller.Token).ConfigureAwait(false);
+            using var timedOutContent = timedOut.Content;
+            Assert.IsFalse(caller.IsCancellationRequested);
+            Assert.AreEqual(SiloDisposition.TemporarilyUnavailable, timedOut.State);
+            Assert.IsNull(timedOutContent);
+            Assert.AreEqual(0L, cache.UsedBytes);
+            Assert.IsEmpty(Directory.GetFiles(silo.StateRoot.Root.Resolve("restore-cache")));
+            Assert.IsEmpty(SiloRetentionState.Read(silo.StateRoot.Root).Leases);
+
+            silo.Local.ReadContentOverride = null;
+            var retry = await FetchAsync(caller.Token).ConfigureAwait(false);
+            using var content = retry.Content;
+            Assert.AreEqual(SiloDisposition.Verified, retry.State);
+            Assert.IsNotNull(content);
+            Assert.IsFalse(retry.Reused);
+        }
+        finally
+        {
+            await caller.CancelAsync().ConfigureAwait(false);
+            await ((Task)transfer).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        ValueTask<SiloCachedObject> FetchAsync(CancellationToken token) =>
+            cache.FetchAsync(silo.Local, locator, member.Length, member.Sha256, static _ => ValueTask.FromResult(true), token);
+    }
+
+    [TestMethod]
     public async Task FailedTransferReleasesLeasesWhileRetentionBrowsingAndOverlappingWorkContinue()
     {
         var token = TestContext.CancellationToken;
@@ -51,7 +103,7 @@ public sealed class SiloRestoreCacheTests
         var request = new CameraAgentSiloRestoreRequest(new(ArtifactId: Guid.Parse(member.ArtifactId)));
         var plan = await restore.PlanAsync(request, token).ConfigureAwait(false);
         using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         silo.Local.ReadContentOverride = selected => selected == locator ? new InterruptedStream(blocked) : null;
         var firstRestore = restore.ExecuteAsync(Batch(request, plan), cancelled.Token).AsTask();
         await blocked.Task.WaitAsync(TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
@@ -115,6 +167,45 @@ public sealed class SiloRestoreCacheTests
         Assert.IsNotNull(nextFile);
         Assert.AreEqual(lastRaw.Input.Sha256, Convert.ToHexStringLower(
             await System.Security.Cryptography.SHA256.HashDataAsync(nextFile, token).ConfigureAwait(false)));
+    }
+
+    [TestMethod]
+    public async Task CacheEvictsTheOldestUnpinnedFileToAdmitANewTransfer()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var first = Draft(silo, 1, SiloHarness.Start);
+        var second = Draft(silo, 2, SiloHarness.Start.AddSeconds(20));
+        var third = Draft(silo, 3, SiloHarness.Start.AddSeconds(40));
+        await silo.PublishAsync(first).ConfigureAwait(false);
+        await silo.PublishAsync(second).ConfigureAwait(false);
+        await silo.PublishAsync(third).ConfigureAwait(false);
+        var capacity = second.Members[0].Length + third.Members[0].Length;
+        using var cache = Cache(silo, capacity);
+
+        await AssertFetchAsync(first, reused: false).ConfigureAwait(false);
+        silo.Clock.Advance(TimeSpan.FromSeconds(1));
+        await AssertFetchAsync(second, reused: false).ConfigureAwait(false);
+        Assert.AreEqual(first.Members[0].Length + second.Members[0].Length, cache.UsedBytes);
+        silo.Clock.Advance(TimeSpan.FromSeconds(1));
+        await AssertFetchAsync(third, reused: false).ConfigureAwait(false);
+
+        Assert.AreEqual(capacity, cache.UsedBytes);
+        Assert.HasCount(2, Directory.GetFiles(silo.StateRoot.Root.Resolve("restore-cache"), "*.blob"));
+        await AssertFetchAsync(second, reused: true).ConfigureAwait(false);
+        await AssertFetchAsync(first, reused: false).ConfigureAwait(false);
+
+        async Task AssertFetchAsync(SiloGroupDraft draft, bool reused)
+        {
+            var member = draft.Members[0];
+            var locator = silo.MemberLocator(draft.GroupId, member.ArtifactId);
+            var opened = await cache.FetchAsync(silo.Local, locator, member.Length, member.Sha256,
+                static _ => ValueTask.FromResult(true), token).ConfigureAwait(false);
+            using var content = opened.Content;
+            Assert.AreEqual(SiloDisposition.Verified, opened.State);
+            Assert.IsNotNull(content);
+            Assert.AreEqual(reused, opened.Reused);
+        }
     }
 
     [TestMethod]
@@ -254,13 +345,13 @@ public sealed class SiloRestoreCacheTests
         }
     }
 
-    private sealed class InterruptedStream(TaskCompletionSource blocked) : MemoryStream(new byte[32])
+    private sealed class InterruptedStream(TaskCompletionSource<CancellationToken> blocked) : MemoryStream(new byte[32])
     {
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
             if (Position == 0)
                 return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            blocked.TrySetResult();
+            blocked.TrySetResult(cancellationToken);
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
             return 0;
         }

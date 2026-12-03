@@ -1,0 +1,1 @@
+- Operators can generate a clean-start Wave 4 Silo adoption decision report that compares verified qualification evidence with baseline budgets and lists open pipeline cases. (#1974)

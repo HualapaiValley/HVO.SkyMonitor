@@ -110,7 +110,8 @@ internal sealed record SiloPutRequest(
     long Length,
     string Sha256,
     Func<CancellationToken, ValueTask<Stream>> OpenContent,
-    IReadOnlyDictionary<string, string> Metadata);
+    IReadOnlyDictionary<string, string> Metadata,
+    string? PayloadMediaType = null);
 
 /// <summary>The store refused a write whose bytes did not match the supplied checksum; nothing was created.</summary>
 [SuppressMessage("Design", "CA1032:Implement standard exception constructors", Justification = "Internal Silo exception; every instance carries the evidence its handlers need.")]
@@ -298,9 +299,9 @@ internal static class SiloVerifier
                 Bytes = (mismatch is null ? captureBytes : captureMismatch) ? captured?.ToArray() : null
             };
         }
-        catch (SiloStoreUnavailableException)
+        catch (SiloStoreUnavailableException exception)
         {
-            return new(SiloProbeStatus.Unavailable, locator, clock.GetUtcNow(), "store-unavailable");
+            return new(SiloProbeStatus.Unavailable, locator, clock.GetUtcNow(), exception.Reason ?? "store-unavailable");
         }
     }
 

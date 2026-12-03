@@ -254,7 +254,7 @@ internal sealed class SiloArchiveVerification(SiloArchiveStore archive, TimeProv
         await RequireNotExpiredAsync(copy.Locator, cancellationToken).ConfigureAwait(false);
         var proof = await SiloVerifier.CopyVerifiedAsync(archive.Objects, copy.Locator, copy.Identity.Length, copy.Identity.Sha256,
             clock, destination, cancellationToken).ConfigureAwait(false);
-        await RequireVerifiedAsync(proof, cancellationToken).ConfigureAwait(false);
+        await RequireVerifiedAsync(SiloArchiveStore.RequireConnection(proof), cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<SiloProbe> RequireCopyAsync(SiloObjectIdentity identity, SiloExactLocator locator, bool captureBytes,
