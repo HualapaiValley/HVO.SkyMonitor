@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -62,7 +64,7 @@ public sealed record GainNormalizedMeanResult(
 /// the mean. Each sample's electrons are rounded once to a 10^-12 e⁻ grid, ties to even, and stay below 1.32 × 10^29
 /// grid units in magnitude. Up to <see cref="MaximumInputCount"/> of them sum below 8.7 × 10^33, so an <see cref="Int128"/> sum
 /// cannot overflow for any legal input, and scaled by at most <see cref="MaximumOutputScale"/> they stay below
-/// 2.3 × 10^36; the arithmetic is checked anyway. The scaled mean is rounded once to an output code, ties to even,
+/// 2.3 × 10^36. The scaled mean is rounded once to an output code, ties to even,
 /// then clamped to UInt16: a negative mean is written as 0 and one above 65535 as 65535, never wrapped, and each
 /// clamp is counted. Integer sums are exact, so the result does not
 /// depend on reduction order or working size; inputs are summed in their given order.
@@ -82,6 +84,13 @@ public static class Linear16GainNormalizedMean
     public const int MaximumInputCount = ushort.MaxValue;
     public const int DefaultWorkingPhotosites = 65_536;
     public const int MaximumOutputScale = 256;
+
+    private const int MaximumSignalMagnitude = 2 * ushort.MaxValue;
+    private const long MaximumScaledSignal = (long)FlatScale * MaximumSignalMagnitude;
+    private const long MaximumDirectCoefficient = long.MaxValue / MaximumScaledSignal;
+    private const long MaximumSplitCoefficient = long.MaxValue / MaximumSignalMagnitude;
+    // A remainder's magnitude is strictly less than its positive denominator.
+    private const long MaximumLongRoundingDenominator = long.MaxValue / 2 + 1;
 
     /// <summary>
     /// Computes the mean in working blocks of at most <paramref name="workingPhotosites"/> photosites, which bounds
@@ -122,6 +131,7 @@ public static class Linear16GainNormalizedMean
             throw new ArgumentException($"Between 1 and {MaximumInputCount} inputs are required.", nameof(inputs));
         }
         var photosites = width * height;
+        var maximumSumMagnitude = Int128.Zero;
         for (var inputIndex = 0; inputIndex < inputs.Count; inputIndex++)
         {
             var input = inputs[inputIndex]
@@ -137,67 +147,23 @@ public static class Linear16GainNormalizedMean
                     "Every input needs a positive saturation code and a valid electrons-per-ADU coefficient.",
                     nameof(inputs));
             }
+
+            // Flat responses are at least 1 when admitted. The rounded sample cannot have a greater
+            // magnitude than its integer numerator. Sum the bounds to cover every partial sum as well.
+            maximumSumMagnitude += (Int128)input.ElectronsPerAduScaled * MaximumScaledSignal;
         }
 
         var output = new byte[photosites * 2];
         var validCounts = new ushort[photosites];
         var noCoverage = new byte[photosites];
-        var noCoverageCount = 0;
-        var clippedLowCount = 0;
-        var clippedHighCount = 0;
         var blockLength = Math.Min(workingPhotosites, photosites);
-        var rented = ArrayPool<Int128>.Shared.Rent(blockLength);
-        try
-        {
-            for (var start = 0; start < photosites; start += blockLength)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var length = Math.Min(blockLength, photosites - start);
-                var sums = rented.AsSpan(0, length);
-                sums.Clear();
-                var counts = validCounts.AsSpan(start, length);
-                for (var inputIndex = 0; inputIndex < inputs.Count; inputIndex++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    Accumulate(inputs[inputIndex], start, sums, counts);
-                }
-
-                for (var index = 0; index < length; index++)
-                {
-                    var photosite = start + index;
-                    ushort code = 0;
-                    if (counts[index] == 0)
-                    {
-                        noCoverage[photosite] = 1;
-                        noCoverageCount++;
-                    }
-                    else
-                    {
-                        var mean = DivideRoundingToEven(
-                            checked(sums[index] * outputScale),
-                            checked(counts[index] * (Int128)referenceElectronsPerAduScaled));
-                        if (mean < 0)
-                        {
-                            clippedLowCount++;
-                        }
-                        else if (mean > ushort.MaxValue)
-                        {
-                            code = ushort.MaxValue;
-                            clippedHighCount++;
-                        }
-                        else
-                        {
-                            code = (ushort)mean;
-                        }
-                    }
-                    BinaryPrimitives.WriteUInt16LittleEndian(output.AsSpan(photosite * 2), code);
-                }
-            }
-        }
-        finally
-        {
-            ArrayPool<Int128>.Shared.Return(rented);
-        }
+        var useLongSums = maximumSumMagnitude <= long.MaxValue / outputScale &&
+            (Int128)inputs.Count * referenceElectronsPerAduScaled <= MaximumLongRoundingDenominator;
+        var (noCoverageCount, clippedLowCount, clippedHighCount) = useLongSums
+            ? FillOutput<long>(
+                inputs, referenceElectronsPerAduScaled, outputScale, blockLength, output, validCounts, noCoverage, cancellationToken)
+            : FillOutput<Int128>(
+                inputs, referenceElectronsPerAduScaled, outputScale, blockLength, output, validCounts, noCoverage, cancellationToken);
 
         return new GainNormalizedMeanResult(
             width,
@@ -215,7 +181,108 @@ public static class Linear16GainNormalizedMean
             AlgorithmVersion);
     }
 
-    private static void Accumulate(GainNormalizedMeanInput input, int start, Span<Int128> sums, Span<ushort> counts)
+    private static (int NoCoverageCount, int ClippedLowCount, int ClippedHighCount) FillOutput<TSum>(
+        IReadOnlyList<GainNormalizedMeanInput> inputs,
+        long referenceElectronsPerAduScaled,
+        int outputScale,
+        int blockLength,
+        Span<byte> output,
+        Span<ushort> validCounts,
+        Span<byte> noCoverage,
+        CancellationToken cancellationToken)
+        where TSum : struct, IBinaryInteger<TSum>
+    {
+        var reference = TSum.CreateChecked(referenceElectronsPerAduScaled);
+        var scale = TSum.CreateChecked(outputScale);
+        var maximumCode = TSum.CreateChecked(ushort.MaxValue);
+        var codes = BitConverter.IsLittleEndian ? MemoryMarshal.Cast<byte, ushort>(output) : default;
+        var noCoverageCount = 0;
+        var clippedLowCount = 0;
+        var clippedHighCount = 0;
+        var rented = ArrayPool<TSum>.Shared.Rent(blockLength);
+        try
+        {
+            for (var start = 0; start < validCounts.Length; start += blockLength)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var length = Math.Min(blockLength, validCounts.Length - start);
+                var sums = rented.AsSpan(0, length);
+                sums.Clear();
+                var counts = validCounts.Slice(start, length);
+                for (var inputIndex = 0; inputIndex < inputs.Count; inputIndex++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Accumulate(inputs[inputIndex], start, sums, counts);
+                }
+
+                for (var index = 0; index < length; index++)
+                {
+                    var photosite = start + index;
+                    var count = counts[index];
+                    if (count == 0)
+                    {
+                        noCoverage[photosite] = 1;
+                        noCoverageCount++;
+                        continue;
+                    }
+
+                    // The bounds used to select TSum cover both products and the rounding intermediate.
+                    var mean = RoundMean(sums[index] * scale, TSum.CreateChecked(count) * reference);
+                    ushort code = 0;
+                    if (mean < TSum.Zero)
+                    {
+                        clippedLowCount++;
+                    }
+                    else if (mean > maximumCode)
+                    {
+                        code = ushort.MaxValue;
+                        clippedHighCount++;
+                    }
+                    else
+                    {
+                        code = ushort.CreateTruncating(mean);
+                    }
+
+                    if (BitConverter.IsLittleEndian)
+                    {
+                        codes[photosite] = code;
+                    }
+                    else
+                    {
+                        BinaryPrimitives.WriteUInt16LittleEndian(output[(photosite * 2)..], code);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<TSum>.Shared.Return(rented);
+        }
+
+        return (noCoverageCount, clippedLowCount, clippedHighCount);
+    }
+
+    private static void Accumulate<TSum>(GainNormalizedMeanInput input, int start, Span<TSum> sums, Span<ushort> counts)
+        where TSum : IBinaryInteger<TSum>
+    {
+        if (input.ElectronsPerAduScaled <= MaximumDirectCoefficient)
+        {
+            Accumulate<TSum, DirectSample<TSum>>(input, start, sums, counts);
+        }
+        else if (input.ElectronsPerAduScaled <= MaximumSplitCoefficient)
+        {
+            Accumulate<TSum, SplitSample<TSum>>(input, start, sums, counts);
+        }
+        else
+        {
+            Accumulate<TSum, WideSample<TSum>>(input, start, sums, counts);
+        }
+    }
+
+    private static void Accumulate<TSum, TSample>(
+        GainNormalizedMeanInput input, int start, Span<TSum> sums, Span<ushort> counts)
+        where TSum : IBinaryInteger<TSum>
+        where TSample : struct, ISampleCalibration<TSum>
     {
         var length = sums.Length;
         var light = input.Light.Span.Slice(start, length);
@@ -223,26 +290,112 @@ public static class Linear16GainNormalizedMean
         var dark = input.Dark.Span.Slice(start, length);
         var flat = input.Flat.Span.Slice(start, length);
         var defects = input.DefectMask.IsEmpty ? default : input.DefectMask.Span.Slice(start, length);
-        var coefficient = (Int128)input.ElectronsPerAduScaled * FlatScale;
+        var coefficient = input.ElectronsPerAduScaled;
+        var saturationCode = input.SaturationCode;
+        if (defects.IsEmpty)
+        {
+            for (var index = 0; index < length; index++)
+            {
+                var darkSignal = ValidateDark(dark[index]);
+                var lightCode = light[index];
+                var flatResponse = flat[index];
+                if (lightCode < saturationCode && flatResponse is >= 1 and <= MaximumFlatScaledValue)
+                {
+                    var signal = lightCode - bias[index] - darkSignal;
+                    sums[index] += TSample.Calibrate(coefficient, signal, flatResponse);
+                    counts[index]++;
+                }
+            }
+            return;
+        }
+
         for (var index = 0; index < length; index++)
         {
-            var darkSignal = dark[index];
-            if (darkSignal is < -MaximumDarkMagnitude or > MaximumDarkMagnitude)
-            {
-                throw new InvalidDataException("A bias-subtracted dark sample is outside ±65535 stored codes.");
-            }
+            var darkSignal = ValidateDark(dark[index]);
             var lightCode = light[index];
             var flatResponse = flat[index];
-            if (lightCode >= input.SaturationCode || flatResponse is < 1 or > MaximumFlatScaledValue ||
-                !defects.IsEmpty && defects[index] != 0)
+            if (lightCode < saturationCode && flatResponse is >= 1 and <= MaximumFlatScaledValue && defects[index] == 0)
             {
-                continue;
+                var signal = lightCode - bias[index] - darkSignal;
+                sums[index] += TSample.Calibrate(coefficient, signal, flatResponse);
+                counts[index]++;
+            }
+        }
+    }
+
+    private static int ValidateDark(int darkSignal)
+    {
+        if (darkSignal is < -MaximumDarkMagnitude or > MaximumDarkMagnitude)
+        {
+            throw new InvalidDataException("A bias-subtracted dark sample is outside ±65535 stored codes.");
+        }
+        return darkSignal;
+    }
+
+    private interface ISampleCalibration<TSum>
+    {
+        static abstract TSum Calibrate(long coefficient, int signal, int flatResponse);
+    }
+
+    private readonly struct DirectSample<TSum> : ISampleCalibration<TSum> where TSum : IBinaryInteger<TSum>
+    {
+        public static TSum Calibrate(long coefficient, int signal, int flatResponse)
+        {
+            // The direct coefficient bound fits both products in long. A unity flat cancels the scale exactly.
+            var electrons = coefficient * signal;
+            return TSum.CreateChecked(flatResponse == FlatScale
+                ? electrons
+                : DivideRoundingToEven(electrons * FlatScale, flatResponse));
+        }
+    }
+
+    private readonly struct SplitSample<TSum> : ISampleCalibration<TSum> where TSum : IBinaryInteger<TSum>
+    {
+        public static TSum Calibrate(long coefficient, int signal, int flatResponse)
+        {
+            var electrons = coefficient * signal;
+            if (flatResponse == FlatScale)
+            {
+                return TSum.CreateChecked(electrons);
             }
 
-            var signal = lightCode - bias[index] - darkSignal;
-            sums[index] = checked(sums[index] + DivideRoundingToEven(checked(coefficient * signal), flatResponse));
-            counts[index]++;
+            // (q * flat + r) * FlatScale / flat = q * FlatScale + r * FlatScale / flat.
+            // The first term is even, so translation preserves ties-to-even. Only that term can need Int128:
+            // |r| < flat <= 16 * FlatScale, so |r * FlatScale| < 16 trillion and doubling the final remainder is safe.
+            var (whole, remainder) = Math.DivRem(electrons, flatResponse);
+            var fractional = DivideRoundingToEven(remainder * FlatScale, flatResponse);
+            return TSum.CreateChecked((Int128)whole * FlatScale + fractional);
         }
+    }
+
+    private readonly struct WideSample<TSum> : ISampleCalibration<TSum> where TSum : IBinaryInteger<TSum>
+    {
+        public static TSum Calibrate(long coefficient, int signal, int flatResponse)
+        {
+            var electrons = (Int128)coefficient * signal;
+            return TSum.CreateChecked(flatResponse == FlatScale
+                ? electrons
+                : DivideRoundingToEven(electrons * FlatScale, flatResponse));
+        }
+    }
+
+    private static TSum RoundMean<TSum>(TSum numerator, TSum positiveDenominator)
+        where TSum : IBinaryInteger<TSum>
+        => typeof(TSum) == typeof(long)
+            ? TSum.CreateChecked(DivideRoundingToEven(long.CreateChecked(numerator), long.CreateChecked(positiveDenominator)))
+            : TSum.CreateChecked(DivideRoundingToEven(Int128.CreateChecked(numerator), Int128.CreateChecked(positiveDenominator)));
+
+    private static long DivideRoundingToEven(long numerator, long positiveDenominator)
+    {
+        var (quotient, remainder) = Math.DivRem(numerator, positiveDenominator);
+        var twiceRemainder = Math.Abs(remainder) * 2;
+        if (twiceRemainder > positiveDenominator ||
+            twiceRemainder == positiveDenominator && (quotient & 1) != 0)
+        {
+            // An adjustment needs a nonzero remainder, hence a denominator of at least 2.
+            quotient += remainder < 0 ? -1 : 1;
+        }
+        return quotient;
     }
 
     private static Int128 DivideRoundingToEven(Int128 numerator, Int128 positiveDenominator)
