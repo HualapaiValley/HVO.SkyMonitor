@@ -1,15 +1,25 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 var categories = new[] { "Unit", "Integration", "Manual", "Soak", "External", "Hardware", "Performance" };
+const string usage = "Usage: hvo-test-category-audit [--emit-matrix | --emit-cameraagent-discovery]";
+const string solutionName = "HVO.SkyMonitor.v9.slnx";
+if (args is ["--help"])
+{
+    await Console.Out.WriteLineAsync(usage).ConfigureAwait(false);
+    return 0;
+}
+
 var emitMatrix = args is ["--emit-matrix"];
 var emitCameraAgentDiscovery = args is ["--emit-cameraagent-discovery"];
 if (args.Length != 0 && !emitMatrix && !emitCameraAgentDiscovery)
 {
-    await Console.Error.WriteLineAsync("Usage: hvo-test-category-audit [--emit-matrix | --emit-cameraagent-discovery]").ConfigureAwait(false);
+    await Console.Error.WriteLineAsync(usage).ConfigureAwait(false);
     return 2;
 }
 
@@ -90,17 +100,18 @@ try
     else
     {
         var table = BuildTable(report, categories);
-        await Console.Out.WriteAsync(table).ConfigureAwait(false);
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summaryPath)
         {
             await File.AppendAllTextAsync(summaryPath, table).ConfigureAwait(false);
         }
+
+        await Console.Out.WriteAsync(table).ConfigureAwait(false);
     }
 
     return 0;
 }
 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
-    or InvalidOperationException or KeyNotFoundException or JsonException or System.Xml.XmlException)
+    or InvalidOperationException or KeyNotFoundException or JsonException or System.Xml.XmlException or Win32Exception)
 {
     await Console.Error.WriteLineAsync($"Test category audit failed: {exception.Message}").ConfigureAwait(false);
     return 1;
@@ -128,7 +139,7 @@ static string BuildTable(SortedDictionary<string, Dictionary<string, int>> repor
 static SortedDictionary<string, string> LoadProjects(string root)
 {
     var projects = new SortedDictionary<string, string>(StringComparer.Ordinal);
-    foreach (var file in EnumerateTestFiles(root, "*.csproj"))
+    foreach (var file in EnumerateTestFiles(root, ".csproj"))
     {
         var project = Path.GetFileNameWithoutExtension(file);
         var path = Relative(root, file);
@@ -140,13 +151,13 @@ static SortedDictionary<string, string> LoadProjects(string root)
         }
     }
 
-    var solutionPaths = XDocument.Load(Path.Combine(root, "HVO.SkyMonitor.v9.slnx"))
+    var solutionPaths = XDocument.Load(Path.Combine(root, solutionName))
         .Descendants("Project").Select(static node => (string?)node.Attribute("Path"))
         .OfType<string>().Where(static path => path.StartsWith("tests/", StringComparison.Ordinal)).ToArray();
     if (projects.Count == 0 || !projects.Values.Order(StringComparer.Ordinal).SequenceEqual(solutionPaths.Order(StringComparer.Ordinal)))
     {
         var missing = projects.Values.Except(solutionPaths, StringComparer.Ordinal);
-        var extra = solutionPaths.Except(projects.Values, StringComparer.Ordinal);
+        var extra = solutionPaths.Except(projects.Values, StringComparer.Ordinal).Order(StringComparer.Ordinal);
         throw new InvalidDataException(
             $"Test projects and solution inventory differ (missing: {string.Join(", ", missing)}; extra: {string.Join(", ", extra)}).");
     }
@@ -157,7 +168,9 @@ static SortedDictionary<string, string> LoadProjects(string root)
 static HashSet<string> LoadUnitProjects(string root, SortedDictionary<string, string> projects)
 {
     const string inventory = "tests/unit-test-projects.json";
-    var entries = JsonSerializer.Deserialize<string[]>(File.ReadAllText(Path.Combine(root, inventory)));
+    var inventoryFile = new FileInfo(Path.Combine(root, inventory));
+    RejectSymbolicLink(inventoryFile);
+    var entries = JsonSerializer.Deserialize<string[]>(File.ReadAllText(inventoryFile.FullName));
     var unitProjects = new HashSet<string>(StringComparer.Ordinal);
     if (entries is not { Length: > 0 })
     {
@@ -178,10 +191,20 @@ static HashSet<string> LoadUnitProjects(string root, SortedDictionary<string, st
 static async Task<List<string>> CheckSourcesAsync(string root, string[] categories)
 {
     var failures = new List<string>();
-    foreach (var file in EnumerateTestFiles(root, "*.cs"))
+    var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true, throwOnInvalidBytes: true);
+    foreach (var file in EnumerateTestFiles(root, ".cs"))
     {
-        var text = await File.ReadAllTextAsync(file).ConfigureAwait(false);
         var path = Relative(root, file);
+        string text;
+        try
+        {
+            text = await File.ReadAllTextAsync(file, utf8).ConfigureAwait(false);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw new InvalidDataException($"Invalid source encoding in {path}.", exception);
+        }
+
         foreach (Match match in CategoryPatterns.TestCategoryExpression().Matches(text))
         {
             if (match.Groups[2].Success)
@@ -205,22 +228,64 @@ static async Task<List<string>> CheckSourcesAsync(string root, string[] categori
     return failures;
 }
 
-static IEnumerable<string> EnumerateTestFiles(string root, string pattern) =>
-    Directory.EnumerateFiles(Path.Combine(root, "tests"), pattern, SearchOption.AllDirectories)
-        .Where(static path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) &&
-            !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal));
+static IEnumerable<string> EnumerateTestFiles(string root, string extension)
+{
+    var tests = new DirectoryInfo(Path.Combine(root, "tests"));
+    RejectSymbolicLink(tests);
+    return EnumerateDirectory(tests, extension);
+}
+
+static IEnumerable<string> EnumerateDirectory(DirectoryInfo directory, string extension)
+{
+    foreach (var entry in directory.EnumerateFileSystemInfos().OrderBy(static entry => entry.Name, StringComparer.Ordinal))
+    {
+        if (entry is DirectoryInfo child)
+        {
+            if (child.Name is "bin" or "obj")
+            {
+                continue;
+            }
+
+            RejectSymbolicLink(child);
+            foreach (var file in EnumerateDirectory(child, extension))
+            {
+                yield return file;
+            }
+        }
+        else if (entry.Extension.Equals(extension, StringComparison.Ordinal))
+        {
+            RejectSymbolicLink(entry);
+            yield return entry.FullName;
+        }
+    }
+}
+
+static void RejectSymbolicLink(FileSystemInfo entry)
+{
+    if (entry.LinkTarget is not null)
+    {
+        throw new InvalidDataException($"Symbolic link in audit inputs: {entry.FullName}");
+    }
+}
 
 static string Relative(string root, string path) => Path.GetRelativePath(root, path).Replace('\\', '/');
 
 static async Task<IReadOnlyCollection<DiscoveredTest>> DiscoverAsync(string root, string project, string relativePath)
 {
-    var assembly = Path.Combine(root, Path.GetDirectoryName(relativePath)!, "bin", "Release", "net10.0", $"{project}.dll");
+    var assembly = Path.Combine(root, Path.GetDirectoryName(relativePath)!);
+    foreach (var component in new[] { "bin", "Release", "net10.0", $"{project}.dll" })
+    {
+        assembly = Path.Combine(assembly, component);
+        RejectSymbolicLink(new FileInfo(assembly));
+    }
+
     if (!File.Exists(assembly))
     {
         throw new InvalidDataException($"Release assembly missing for {project}. Build the solution in Release before discovery.");
     }
 
-    var diagnosticPath = Path.Combine(Path.GetTempPath(), $"hvo-test-discovery-{Guid.NewGuid():N}.diag");
+    var diagnosticDirectory = Directory.CreateTempSubdirectory("hvo-test-discovery-");
+    var diagnosticPath = Path.Combine(diagnosticDirectory.FullName, "discovery.diag");
     var startInfo = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
     {
         WorkingDirectory = root,
@@ -241,22 +306,18 @@ static async Task<IReadOnlyCollection<DiscoveredTest>> DiscoverAsync(string root
         var outputTask = process.StandardOutput.ReadToEndAsync();
         var errorTask = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync().ConfigureAwait(false);
+        var output = await outputTask.ConfigureAwait(false);
+        var error = await errorTask.ConfigureAwait(false);
         if (process.ExitCode != 0)
         {
-            throw new InvalidOperationException(
-                $"Test discovery failed for '{project}'.\n{await outputTask.ConfigureAwait(false)}\n{await errorTask.ConfigureAwait(false)}");
+            throw new InvalidOperationException($"Test discovery failed for '{project}'.\n{output}\n{error}");
         }
 
         return ParseDiscoveredTests(diagnosticPath, project, assembly);
     }
     finally
     {
-        var directory = Path.GetDirectoryName(diagnosticPath)!;
-        var stem = Path.GetFileNameWithoutExtension(diagnosticPath);
-        foreach (var file in Directory.EnumerateFiles(directory, $"{stem}.*.diag").Append(diagnosticPath))
-        {
-            File.Delete(file);
-        }
+        diagnosticDirectory.Delete(recursive: true);
     }
 }
 
@@ -279,6 +340,11 @@ static IReadOnlyCollection<DiscoveredTest> ParseDiscoveredTests(string diagnosti
         switch (root.GetProperty("MessageType").GetString())
         {
             case "TestDiscovery.TestFound":
+                if (total.HasValue)
+                {
+                    throw new InvalidDataException($"Incomplete or ambiguous VSTest discovery for '{project}'.");
+                }
+
                 AddTests(root.GetProperty("Payload"), tests, project, assembly);
                 break;
             case "TestDiscovery.Completed":
@@ -293,7 +359,13 @@ static IReadOnlyCollection<DiscoveredTest> ParseDiscoveredTests(string diagnosti
                     throw new InvalidDataException($"Incomplete or ambiguous VSTest discovery for '{project}'.");
                 }
 
-                total = payload.GetProperty("TotalTests").GetInt32();
+                var reportedTotal = payload.GetProperty("TotalTests");
+                if (reportedTotal.ValueKind != JsonValueKind.Number || !reportedTotal.TryGetInt32(out var count))
+                {
+                    throw new InvalidDataException($"VSTest discovery for '{project}' reported an invalid test count.");
+                }
+
+                total = count;
                 if (payload.GetProperty("LastDiscoveredTests") is { ValueKind: not JsonValueKind.Null } lastTests)
                 {
                     AddTests(lastTests, tests, project, assembly);
@@ -348,12 +420,24 @@ static void AddTests(JsonElement payload, Dictionary<Guid, DiscoveredTest> tests
 static string FindRepositoryRoot()
 {
     var directory = new DirectoryInfo(Environment.CurrentDirectory);
-    while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "HVO.SkyMonitor.v9.slnx")))
+    while (directory is not null)
     {
+        var solution = new FileInfo(Path.Combine(directory.FullName, solutionName));
+        RejectSymbolicLink(solution);
+        if (solution.Exists)
+        {
+            return directory.FullName;
+        }
+
+        if (Directory.Exists(solution.FullName))
+        {
+            throw new InvalidDataException($"Solution path is not a file: {solution.FullName}");
+        }
+
         directory = directory.Parent;
     }
 
-    return directory?.FullName ?? throw new DirectoryNotFoundException("Unable to locate the repository root.");
+    throw new DirectoryNotFoundException("Unable to locate the repository root.");
 }
 
 internal sealed record DiscoveredTest(Guid Id, string Name, string[] Categories, string[] Areas);
@@ -363,7 +447,7 @@ internal static partial class CategoryPatterns
     [GeneratedRegex(@"\A[A-Za-z0-9]+(\.[A-Za-z0-9]+)+\z", RegexOptions.CultureInvariant)]
     internal static partial Regex ProjectName();
 
-    [GeneratedRegex("(?:Microsoft\\.VisualStudio\\.TestTools\\.UnitTesting\\.)?TestCategory(?:Attribute)?\\s*\\(\\s*(?:\"([^\"]+)\"|([^\\)]*))\\s*\\)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?:Microsoft\\.VisualStudio\\.TestTools\\.UnitTesting\\.)?TestCategory(?:Attribute)?\\s*\\((?>\\s*)(?:\"([^\"]+)\"\\s*|([^)]*))\\)", RegexOptions.CultureInvariant)]
     internal static partial Regex TestCategoryExpression();
 
     [GeneratedRegex("(?:\\[|,)\\s*(?:Microsoft\\.VisualStudio\\.TestTools\\.UnitTesting\\.)?DynamicData(?:Attribute)?\\s*\\(|[:,]\\s*(?:ITestDataSource|DynamicDataAttribute)\\b", RegexOptions.CultureInvariant)]
