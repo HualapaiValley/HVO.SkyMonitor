@@ -794,26 +794,46 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
     }
 
     [TestMethod]
+    [Timeout(120_000, CooperativeCancellation = true)]
     public async Task CancelAsync_AfterCommitMarkerFinalizesPublishedBundle()
     {
         var root = CreateRoot();
         try
         {
-            var blocker = new BlockingFaultInjector(CalibrationPublicationFaultPoint.AfterProfilePublished);
+            var cancellationToken = TestContext.CancellationToken;
+            using var acquisitionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var blocker = new BlockingFaultInjector(
+                CalibrationPublicationFaultPoint.AfterProfilePublished, acquisitionCancellation.Token);
+            using var release = blocker.Release;
             using var fixture = await Fixture.CreateAsync(root, blocker).ConfigureAwait(false);
+            var request = Request("cancel-after-marker");
             var acquire = Task.Run(() =>
-                fixture.Coordinator.AcquireAsync(Request("cancel-after-marker"), CancellationToken.None));
-            await blocker.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-            var jobId = await WaitForJobIdAsync(root).ConfigureAwait(false);
-            var cancel = fixture.Coordinator.CancelAsync(jobId, CancellationToken.None);
+                fixture.Coordinator.AcquireAsync(request, acquisitionCancellation.Token), acquisitionCancellation.Token);
+            Task completion = acquire;
+            CalibrationAcquisitionJobSnapshot[] results;
+            try
+            {
+                await blocker.WaitForEntryAsync(acquire, cancellationToken).ConfigureAwait(false);
+                var jobId = await JobIdForKeyAsync(root, request.IdempotencyKey).ConfigureAwait(false);
+                var cancel = fixture.Coordinator.CancelAsync(jobId, cancellationToken);
+                var settled = Task.WhenAll(acquire, cancel);
+                completion = settled;
+                release.Set();
+                results = await settled.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await acquisitionCancellation.CancelAsync().ConfigureAwait(false);
+                release.Set();
+                // Give the coordinator time to exit while preserving the original failure.
+                await completion.WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                throw;
+            }
 
-            blocker.Release.Set();
-            var completed = await acquire.ConfigureAwait(false);
-            var cancellationResult = await cancel.ConfigureAwait(false);
-
-            Assert.AreEqual(CalibrationAcquisitionStates.Published, completed.State);
-            Assert.AreEqual(CalibrationAcquisitionStates.Published, cancellationResult.State);
-            Assert.HasCount(1, await fixture.Store.GetBundlesAsync(10, CancellationToken.None).ConfigureAwait(false));
+            Assert.AreEqual(CalibrationAcquisitionStates.Published, results[0].State);
+            Assert.AreEqual(CalibrationAcquisitionStates.Published, results[1].State);
+            Assert.HasCount(1, await fixture.Store.GetBundlesAsync(10, cancellationToken).ConfigureAwait(false));
         }
         finally
         {
@@ -1345,6 +1365,31 @@ public sealed partial class VirtualCalibrationAcquisitionCoordinatorTests
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal ManualResetEventSlim Release { get; } = new(initialState: false);
+
+        internal async Task WaitForEntryAsync(Task acquisition, CancellationToken cancellationToken)
+        {
+            const int timeoutSeconds = 30;
+            Task first;
+            try
+            {
+                first = await Task.WhenAny(Entered.Task, acquisition)
+                    .WaitAsync(TimeSpan.FromSeconds(timeoutSeconds), cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException exception)
+            {
+                throw new AssertFailedException(
+                    $"Calibration acquisition did not reach the {target} barrier within {timeoutSeconds} seconds.", exception);
+            }
+
+            if (first == acquisition)
+            {
+                var message = $"Calibration acquisition ended before reaching the {target} barrier (task status: {acquisition.Status}).";
+                var failure = acquisition.Exception?.GetBaseException();
+                throw failure is null
+                    ? new AssertFailedException(message)
+                    : new AssertFailedException($"{message} {failure.Message}", failure);
+            }
+        }
 
         public void Inject(CalibrationPublicationFaultPoint point, string relativePath)
         {
