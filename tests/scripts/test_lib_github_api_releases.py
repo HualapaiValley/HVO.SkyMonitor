@@ -59,7 +59,6 @@ fi
 if [ -f "$FIXTURE/$n.signal" ]; then
     IFS= read -r sig < "$FIXTURE/$n.signal"
     kill -s "$sig" 0
-    exit 91
 fi
 cat "$FIXTURE/$n.http"
 if [ -f "$FIXTURE/$n.err" ]; then cat "$FIXTURE/$n.err" >&2; fi
@@ -263,23 +262,37 @@ trap -p > "$FIXTURE/after"'''
         rc, out, err = self.shell("github_api_read", "tag", SHAPE, ENDPOINT)
         self.assertEqual((rc, out, err), (1, "", "::error::cannot read tag (200, but not one JSON document)\n"))
 
-    def test_invalid_temp_leaf_is_never_written_or_removed(self):
-        outside = self.root / "held"
+    def test_dash_leading_relative_tmpdir_is_used_and_cleaned(self):
+        relative = self.root / "-rel"
+        relative.mkdir(mode=0o700)
+        self.responses(http('{"id":1}'))
+        self.assertEqual(self.shell("github_api_read", "tag", SHAPE, ENDPOINT, env={"TMPDIR": relative.name}),
+                         (0, '{"id":1}', ""))
+        self.assertEqual(self.calls(), [["api", "--include", ENDPOINT]])
+        self.assertEqual(list(relative.iterdir()), [])
+
+    def test_invalid_temp_path_is_never_written_or_removed(self):
+        outside = self.root / "github-api.0123456789"
         outside.mkdir()
         canary = outside / "answer"
         canary.write_text("untouched")
         link = self.tmp / "github-api.0123456789"
         link.symlink_to(outside, target_is_directory=True)
+        wrong_leaf = self.tmp / "held"
+        wrong_leaf.mkdir()
+        missing = self.tmp / "github-api.9876543210"
         self.stub("mktemp", 'printf "%s\\n" "$CREATED"\n')
-        snapshot = [metadata(path) for path in (link, outside, canary)]
-        for path in (link, outside, self.tmp / ".." / "held"):
+        protected = (link, outside, canary, wrong_leaf)
+        snapshot = [metadata(path) for path in protected]
+        for path in (link, outside, self.tmp / ".." / outside.name, wrong_leaf, missing):
             with self.subTest(path=path):
                 self.assertEqual(self.shell("github_api_read", "tag", SHAPE, ENDPOINT,
                                             env={"CREATED": str(path)}),
                                  (1, "", "::error::mktemp did not return a private GitHub API directory\n"))
                 self.assertEqual(self.calls(), [])
-                self.assertEqual([metadata(p) for p in (link, outside, canary)], snapshot)
+                self.assertEqual([metadata(p) for p in protected], snapshot)
                 self.assertEqual(canary.read_text(), "untouched")
+                self.assertFalse(missing.exists())
 
     def test_pages_in_request_order_with_options_and_existing_query(self):
         first = list(range(100))
@@ -396,6 +409,25 @@ printf '%s\n' "$dir"
                                     script='trap ":" HUP; "$@"')[:2], (129, ""))
         self.assertEqual(self.calls(), [])
 
+    def test_signals_ignored_by_caller_allow_read_to_finish(self):
+        self.stub("mktemp", '''dir=$("$REAL_MKTEMP" "$@")
+if [ -n "${MKTEMP_SIGNAL:-}" ]; then kill -s "$MKTEMP_SIGNAL" 0; fi
+printf '%s\\n' "$dir"
+''')
+        for sig in SIGNALS:
+            name = sig.name[3:]
+            for during_mktemp in (False, True):
+                with self.subTest(sig=sig, during_mktemp=during_mktemp):
+                    body = '{"id":1}'
+                    self.responses(http(body))
+                    if not during_mktemp:
+                        (self.fixture / "1.signal").write_text(name + "\n")
+                    self.assertEqual(self.shell(name, "github_api_read", "tag", SHAPE, ENDPOINT,
+                                                script='trap "" "$1"; shift; "$@"',
+                                                env={"MKTEMP_SIGNAL": name if during_mktemp else ""}),
+                                     (0, body, ""))
+                    self.assertEqual(self.calls(), [["api", "--include", ENDPOINT]])
+
     def test_newest_final_ignores_drafts_prereleases_and_nonfinal_tags(self):
         invalid = ["1.2.3", "v1.2", "v1.2.3.4", "v01.2.3", "v1.02.3", "v1.2.03",
                    "v3.0.0-dev.1", "v3.0.0-beta.1", "v3.0.0-rc.1", "v3.0.0+build",
@@ -424,6 +456,8 @@ printf '%s\n' "$dir"
         self.assertEqual(self.shell("release_is_newer", "1.0.1", "1.0.0"), (27, "", ""))
 
     def test_version_decisions_use_canonical_exact_decimal_components(self):
+        # jq 1.6 rounds these adjacent decimals to the same floating-point
+        # number on conversion. Compare the exact digits to keep them ordered.
         high = "9" * 80
         adjacent = high[:-1] + "8"
         for prefix in ("", "0.", "0.0."):
@@ -459,7 +493,9 @@ printf '%s\n' "$dir"
         (decoy / "scripts").mkdir(parents=True)
         poison = self.root / "startup"
         poison.write_text('echo startup >> "$UNEXPECTED"\n')
-        self.stub("python3", r'''[ -z "${PYTHONPATH+x}" ]
+        self.stub("python3", "exit 1\n")
+        self.stub("python3.11", r'''if [ "$3" = "-c" ]; then exit 0; fi
+[ -z "${PYTHONPATH+x}" ]
 printf '%s\0' "$@" > "$FIXTURE/python-args"
 exit 37
 ''')
@@ -472,6 +508,14 @@ exit 37
         self.assertTrue(Path(args[2]).is_file(), f"wrapper selected {args[2]!r}")
         self.assertTrue(entry.samefile(args[2]))
         self.assertEqual(args[3:], ["a b", "*", ""])
+
+    def test_wrapper_requires_python_3_11_or_newer(self):
+        self.stub("python3", '''[ "$3" = "-c" ] && exit 1
+exit 38
+''')
+        runner = ROOT / "scripts/test:lib-github-api-releases"
+        self.assertEqual(self.invoke([str(runner)]),
+                         (2, "", "test:lib-github-api-releases requires Python 3.11 or newer on PATH.\n"))
 
 
 @unittest.skipUnless(Path("/opt/homebrew/bin/bash").is_file(), "Homebrew Bash is unavailable")

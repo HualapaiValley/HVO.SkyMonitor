@@ -468,6 +468,7 @@ formatting, and package audit only for full-mode changes.
 `dotnet` commands ([prereleases.md](prereleases.md), #1309). Its fake `gh` answers as `gh api --include` prints, and
 can fail after a complete-looking 200, so the tests prove every GitHub read (`scripts/lib/github-api.sh`) refuses a
 transport failure, a 404 that is not GitHub's, and an empty, repeated or malformed body, before and after publishing.
+It also runs `scripts/test:lib-github-api-releases` with Python 3.11 or newer to test the release libraries offline.
 It then runs `scripts/test:install-sh`, which pipes the release's `install.sh` into bash as `curl ... | bash` does,
 with fake commands (`tests/fixtures/install-sh/`), and proves its checks, `--check`, `--from DIR`, the online
 download of the release's small files, the verification of each file, the catalog, the exit codes and the hand-over ([deployment-installer.md](deployment-installer.md#installsh), #1311). Its tests run in
@@ -479,7 +480,8 @@ output selects it. On a PR that output is `true` when the change touches `script
 (`scripts/release:version`, `scripts/release:notes`, `scripts/release:changelog`,
 `scripts/release:gate`, `scripts/release:check-environment`,
 `scripts/release:publish` and `scripts/release:tag-latest`, #1310), `scripts/test:release-install`,
-`scripts/test:release-scripts`, the CameraAgent image reproducibility tests, the libraries those scripts source (`scripts/lib/deployment-installer-qualification.sh`,
+`scripts/test:release-scripts`, `scripts/test:lib-github-api-releases`, `tests/scripts/test_lib_github_api_releases.py`,
+the CameraAgent image reproducibility tests, the libraries those scripts source (`scripts/lib/deployment-installer-qualification.sh`,
 `scripts/lib/github-api.sh` and `scripts/lib/releases.sh`), `src/HVO.SkyMonitor.Deployment.Cli/install.sh`,
 `scripts/test:install-sh`, anything under `tests/fixtures/install-sh/`, `.github/workflows/prerelease.yml`,
 `.github/workflows/release.yml`, the product version (`Directory.Build.props`), anything under

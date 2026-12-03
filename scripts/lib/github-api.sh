@@ -27,13 +27,18 @@ GITHUB_API_ABSENT=3
 # Keep traps in a subshell so a sourced caller retains its own cleanup policy.
 _github_api_with_workdir() (
     local reader="$1" work cleanup pending=0 parent="${TMPDIR:-/tmp}"
+    local hup int term
     shift
     set +C  # Subsequent pages reuse the private answer, error and body files.
     [[ "$parent" == /* ]] || parent="./$parent"
+    # Keep signals the caller explicitly ignored disabled in both phases.
+    hup="$(trap -p HUP)"
+    int="$(trap -p INT)"
+    term="$(trap -p TERM)"
     # Defer cancellation until mktemp delivers the name and cleanup owns it.
-    trap 'pending=129' HUP
-    trap 'pending=130' INT
-    trap 'pending=143' TERM
+    [[ "$hup" == "trap -- '' SIGHUP" ]] || trap 'pending=129' HUP
+    [[ "$int" == "trap -- '' SIGINT" ]] || trap 'pending=130' INT
+    [[ "$term" == "trap -- '' SIGTERM" ]] || trap 'pending=143' TERM
     work="$(trap '' HUP INT TERM; exec mktemp -d "$parent/github-api.XXXXXXXXXX")" || return 1
     if [[ "${work%/*}" != "$parent" || "${work##*/}" != github-api.?????????? || ! -d "$work" || -L "$work" ]]; then
         printf '::error::mktemp did not return a private GitHub API directory\n' >&2
@@ -44,9 +49,9 @@ _github_api_with_workdir() (
     printf -v cleanup 'trap "" HUP INT TERM; rm -rf -- %q || exit 1' "$work"
     # shellcheck disable=SC2064
     trap "$cleanup" EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    [[ "$hup" == "trap -- '' SIGHUP" ]] || trap 'exit 129' HUP
+    [[ "$int" == "trap -- '' SIGINT" ]] || trap 'exit 130' INT
+    [[ "$term" == "trap -- '' SIGTERM" ]] || trap 'exit 143' TERM
     ((pending == 0)) || exit "$pending"
     "$reader" "$work" "$@"
 )

@@ -26,6 +26,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$repo_root/scripts"
 test_root="$(mktemp -d)"
 trap 'rm -rf "$test_root"' EXIT
 fake_bin="$test_root/bin"
@@ -39,7 +40,7 @@ fail() {
 
 # The workflow runs each script by its path, so each must be executable as committed.
 for script in release:assets release:check-image-labels release:version release:push-image release:prerelease-gate release:prerelease-check \
-    release:publish-prerelease test:release-install test:release-scripts test:install-sh; do
+    release:publish-prerelease test:release-install test:release-scripts test:lib-github-api-releases test:install-sh; do
     [[ -x "$repo_root/scripts/$script" ]] || fail "scripts/$script is not executable."
 done
 
@@ -1499,6 +1500,8 @@ PY
 : > "$FAKE_SKOPEO_LOG"
 PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:release-images" || fail "the native release image tests failed."
 [[ ! -s "$FAKE_SKOPEO_LOG" ]] || fail "the native image suite called the fake skopeo."
+
+PATH="${PATH#"$fake_bin:"}" "$SCRIPT_DIR/test:lib-github-api-releases" || fail "the GitHub API release tests failed."
 
 PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:cameraagent-r2r" || fail "the CameraAgent R2R tests failed."
 
