@@ -24,20 +24,31 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
 {
     internal const int CacheCapacity = 2;
     private const int MaximumCurrentAttempts = 3;
+    private static readonly TimeSpan StorageWarningInterval = TimeSpan.FromMinutes(1);
 
     private readonly SqliteOrbitalElementsStore _store;
     private readonly bool _configured;
     private readonly ILogger<OrbitalSnapshotReader> _logger;
+    private readonly TimeProvider _warningClock;
+    private readonly object _warningSync = new();
+    private (string? ManifestSha256, long Timestamp)? _lastStorageWarning;
     private readonly object _cacheSync = new();
     private readonly LinkedList<CacheEntry> _cache = new();
 
     public OrbitalSnapshotReader(SqliteOrbitalElementsStore store, bool configured, ILogger<OrbitalSnapshotReader> logger)
+        : this(store, configured, logger, TimeProvider.System)
+    {
+    }
+
+    internal OrbitalSnapshotReader(SqliteOrbitalElementsStore store, bool configured, ILogger<OrbitalSnapshotReader> logger,
+        TimeProvider warningClock)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(logger);
         _store = store;
         _configured = configured;
         _logger = logger;
+        _warningClock = warningClock;
     }
 
     /// <summary>Number of materializations from disk, for tests that prove cache hits perform no I/O.</summary>
@@ -86,12 +97,13 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
         {
             return Unavailable(OrbitalSnapshotUnavailableReason.NotConfigured);
         }
+        string? active = null;
         try
         {
             await _store.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
             for (var attempt = 0; attempt < MaximumCurrentAttempts; attempt++)
             {
-                var active = _store.ActiveManifestSha256;
+                active = _store.ActiveManifestSha256;
                 if (active is null)
                 {
                     return Unavailable(OrbitalSnapshotUnavailableReason.NoActiveSnapshot);
@@ -99,7 +111,7 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
                 var result = await ReadIdentityAsync(active, cancellationToken).ConfigureAwait(false);
                 if (result.UnavailableReason is not (OrbitalSnapshotUnavailableReason.Retired or OrbitalSnapshotUnavailableReason.UnknownIdentity))
                 {
-                    return result;
+                    return ObserveReadResult(result);
                 }
                 // The active snapshot is never retired; observing that means activation moved under this read.
             }
@@ -107,7 +119,7 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
         }
         catch (Exception exception) when (MapFault(exception, cancellationToken) is { } reason)
         {
-            ReadFailed(_logger, reason, exception);
+            ReportReadFailure(active, reason, exception);
             return Unavailable(reason);
         }
     }
@@ -127,13 +139,48 @@ public sealed partial class OrbitalSnapshotReader : IOrbitalSnapshotReader
         try
         {
             await _store.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-            return await ReadIdentityAsync(snapshotSha256, cancellationToken).ConfigureAwait(false);
+            var result = await ReadIdentityAsync(snapshotSha256, cancellationToken).ConfigureAwait(false);
+            return ObserveReadResult(result);
         }
         catch (Exception exception) when (MapFault(exception, cancellationToken) is { } reason)
         {
-            ReadFailed(_logger, reason, exception);
+            ReportReadFailure(snapshotSha256, reason, exception);
             return Unavailable(reason);
         }
+    }
+
+    private void ReportReadFailure(string? manifestSha256, OrbitalSnapshotUnavailableReason reason, Exception exception)
+    {
+        if (reason == OrbitalSnapshotUnavailableReason.StorageUnavailable)
+        {
+            lock (_warningSync)
+            {
+                var now = _warningClock.GetTimestamp();
+                if (_lastStorageWarning is { } last && _warningClock.GetElapsedTime(last.Timestamp, now) < StorageWarningInterval)
+                {
+                    return;
+                }
+                _lastStorageWarning = (manifestSha256, now);
+            }
+        }
+        ReadFailed(_logger, reason, exception);
+    }
+
+    private OrbitalSnapshotReadResult ObserveReadResult(OrbitalSnapshotReadResult result)
+    {
+        if (result.Snapshot is { } snapshot)
+        {
+            lock (_warningSync)
+            {
+                // A cached read of a different snapshot does not prove the failed snapshot recovered.
+                if (_lastStorageWarning is { } last && (last.ManifestSha256 is null ||
+                    string.Equals(last.ManifestSha256, snapshot.Manifest.ManifestSha256, StringComparison.Ordinal)))
+                {
+                    _lastStorageWarning = null;
+                }
+            }
+        }
+        return result;
     }
 
     private async ValueTask<OrbitalSnapshotReadResult> ReadIdentityAsync(string manifestSha256, CancellationToken cancellationToken)

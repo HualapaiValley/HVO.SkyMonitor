@@ -196,7 +196,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
                 }
                 catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
                 {
-                    // Retry at the normal poll interval.
+                    RetryAfterForeignCancellation(logger);
                 }
                 catch (Exception error) when (!stoppingToken.IsCancellationRequested)
                 {
@@ -357,4 +357,7 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
 
     [LoggerMessage(EventId = 5755, Level = LogLevel.Information, Message = "The causal satellite journal recovered.")]
     private static partial void JournalRecovered(ILogger logger);
+
+    [LoggerMessage(EventId = 5756, Level = LogLevel.Debug, Message = "A causal satellite operation was canceled independently of worker shutdown. Retrying at the normal poll interval.")]
+    private static partial void RetryAfterForeignCancellation(ILogger logger);
 }
