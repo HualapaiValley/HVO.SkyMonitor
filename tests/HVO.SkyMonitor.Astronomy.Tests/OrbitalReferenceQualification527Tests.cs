@@ -5,7 +5,7 @@ using HVO.SkyMonitor.Astronomy.Orbital.Propagation;
 namespace HVO.SkyMonitor.Astronomy.Tests;
 
 [TestClass]
-[TestProperty("Area", "OrbitalReferenceQualification")]
+[TestProperty("Area", "Orbital")]
 [TestCategory("Unit")]
 public sealed class OrbitalReferenceQualification527Tests
 {
@@ -162,14 +162,18 @@ public sealed class OrbitalReferenceQualification527Tests
         var declination = Math.Abs(equatorial.DeclinationDegrees - dec);
         TestContext.WriteLine(FormattableString.Invariant(
             $"OBSERVER {ut1}: {observer:R}, {position:R} km, {velocity:R} km/s, {rotation:R}, {linearGmst:R}, {azimuth:R}, {elevation:R}, {ra:R}, {declination:R} deg"));
+
+        // The omitted GMST82 quadratic term grows with distance from J2000.
+        // This bound for linear GMST and RA applies to the fixed 2000–2026 cases.
+        const double linearSiderealToleranceDegrees = 4e-5;
         Assert.IsLessThanOrEqualTo(1e-8, observer);
         Assert.IsLessThanOrEqualTo(1e-8, position);
         Assert.IsLessThanOrEqualTo(1e-8, velocity);
         Assert.IsLessThanOrEqualTo(1e-10, rotation);
-        Assert.IsLessThanOrEqualTo(4e-5, linearGmst);
+        Assert.IsLessThanOrEqualTo(linearSiderealToleranceDegrees, linearGmst);
         Assert.IsLessThanOrEqualTo(1e-9, azimuth);
         Assert.IsLessThanOrEqualTo(1e-9, elevation);
-        Assert.IsLessThanOrEqualTo(4e-5, ra);
+        Assert.IsLessThanOrEqualTo(linearSiderealToleranceDegrees, ra);
         Assert.IsLessThanOrEqualTo(1e-9, declination);
     }
 
