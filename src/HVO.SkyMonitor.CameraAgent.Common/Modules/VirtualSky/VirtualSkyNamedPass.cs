@@ -92,7 +92,7 @@ internal sealed class VirtualSkyNamedPass
         var expectedTransform = ProjectedSceneImageTransformV1.Identity(projection.WidthPixels, projection.HeightPixels);
         var rigHash = RigProjectionContextFactory.CreateProfileHashSha256(rig);
         var readoutHash = CaptureContractJson.ComputeCanonicalJsonSha256(expectedReadout);
-        var calibrationHash = new AstrometricCalibration(projection, rig.Optics.CalibrationVersion, readoutHash).IdentitySha256;
+        var calibrationHash = new AstrometricCalibration(projection, rig.Optics.CalibrationVersion, readoutHash).IdentitySha256.ToUpperInvariant();
         var opticsHash = CaptureContractJson.ComputeCanonicalJsonSha256(rig.Optics);
         var projector = ProjectorFactory.Create(projection);
         var objects = new HashSet<OrbitalObjectIdentity>();

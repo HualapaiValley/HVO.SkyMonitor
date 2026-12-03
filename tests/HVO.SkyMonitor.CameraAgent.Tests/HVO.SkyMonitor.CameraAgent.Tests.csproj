@@ -70,6 +70,13 @@
     <None Include="../fixtures/orbital-prediction-v1/time/*" Link="Fixtures/orbital-prediction-v1/time/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/snapshots/six-facts/*" Link="Fixtures/orbital-prediction-v1/virtual-camera/snapshots/six-facts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../fixtures/orbital-prediction-v1/virtual-camera/snapshots/two-starlinks/*" Link="Fixtures/orbital-prediction-v1/virtual-camera/snapshots/two-starlinks/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/settings-seattle.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/settings-sydney.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/fixture-manifest.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/historical-status-context.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/final-2000.finals2000A" Link="Fixtures/orbital-prediction-v1/virtual-camera/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/snapshots/inactive/*.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/snapshots/inactive/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/orbital-prediction-v1/virtual-camera/tracks/**/track-03.json" Link="Fixtures/orbital-prediction-v1/virtual-camera/tracks/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\fixtures\virtual-sky\cloud-scenarios-v1.json" Link="Fixtures\cloud-scenarios-v1.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
