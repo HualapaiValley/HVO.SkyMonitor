@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script=${BASH_SOURCE[0]}
+[[ "$script" == /* ]] || script="$PWD/$script"
+while [[ -L "$script" ]]; do
+  link=$(readlink "$script")
+  case "$link" in
+    /*) script=$link ;;
+    *) script="${script%/*}/$link" ;;
+  esac
+done
+ROOT=$(CDPATH='' cd -P -- "${script%/*}/.." && pwd -P)
+exec python3 -B "$ROOT/tests/scripts/test_evidence_433_435.py" "$@"

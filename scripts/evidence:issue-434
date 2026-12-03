@@ -1,78 +1,243 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=$(git rev-parse --show-toplevel)
-cd "$ROOT"
+ISSUE=434
+
+die() {
+  printf '%s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+if (( $# > 0 )); then
+  if [[ $# == 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+    cat <<'EOF'
+Usage: scripts/evidence:issue-434 [-h|--help]
+Run the Release evidence test from a clean checkout.
+Optional environment settings (empty values use defaults)
+  HVO_EVIDENCE_REVISION, HVO_EVIDENCE_TRIAL
+  HVO_ISSUE434_EVIDENCE_ROOT, HVO_ISSUE434_PRODUCT_COMMIT
+EOF
+    exit 0
+  fi
+  die "Issue #$ISSUE: expected no arguments or a single --help." 2
+fi
+
+run() {
+  local status
+  "$@" || {
+    status=$?
+    die "Issue #$ISSUE: $1${2:+ $2} failed (exit $status)." "$status"
+  }
+}
+
+script=${BASH_SOURCE[0]}
+[[ "$script" == /* ]] || script="$PWD/$script"
+while [[ -L "$script" ]]; do
+  link=$(run readlink "$script")
+  case "$link" in
+    /*) script=$link ;;
+    *) script="${script%/*}/$link" ;;
+  esac
+done
+ROOT=$(CDPATH='' cd -P -- "${script%/*}" && run git rev-parse --show-toplevel)
+CDPATH='' cd -P -- "$ROOT"
+ROOT=$PWD
 
 PROJECT="tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj"
 EVIDENCE_ROOT=${HVO_ISSUE434_EVIDENCE_ROOT:-"$ROOT/TestResults/issue-434"}
 EXPECTED_PRODUCT=${HVO_ISSUE434_PRODUCT_COMMIT:-4d065d3}
 
-command -v jq >/dev/null || { printf '%s\n' "jq is required." >&2; exit 1; }
-[[ $(git status --porcelain --untracked-files=all) == "" ]] || {
-  printf '%s\n' "Issue #434 evidence requires a completely clean worktree." >&2
-  exit 1
-}
+command -v jq >/dev/null || die "jq is required."
+status=$(run git status --porcelain --untracked-files=all)
+[[ -z "$status" ]] || die "Issue #434 evidence requires a completely clean worktree."
 
-EVIDENCE_HEAD=$(git rev-parse HEAD)
-EVIDENCE_TREE=$(git rev-parse 'HEAD^{tree}')
-PRODUCT_COMMIT=$(git rev-parse "$EXPECTED_PRODUCT^{commit}")
-PRODUCT_TREE=$(git rev-parse "$PRODUCT_COMMIT^{tree}")
+EVIDENCE_HEAD=$(run git rev-parse HEAD)
+EVIDENCE_TREE=$(run git rev-parse 'HEAD^{tree}')
+PRODUCT_COMMIT=$(run git rev-parse --verify --end-of-options "$EXPECTED_PRODUCT^{commit}")
+PRODUCT_TREE=$(run git rev-parse "$PRODUCT_COMMIT^{tree}")
 git merge-base --is-ancestor "$PRODUCT_COMMIT" "$EVIDENCE_HEAD" || {
-  printf '%s\n' "Issue #434 product commit must be an ancestor of evidence HEAD." >&2
-  exit 1
+  status=$?
+  if (( status == 1 )); then
+    die "Issue #434 product commit must be an ancestor of evidence HEAD."
+  fi
+  die "Issue #434: git merge-base failed (exit $status)." "$status"
 }
 
-EXPECTED_PATHS=(
-  "scripts/evidence:issue-434"
-)
-mapfile -t EVIDENCE_PATHS < <(git diff --name-only "$PRODUCT_COMMIT...$EVIDENCE_HEAD" | LC_ALL=C sort)
-[[ "${#EVIDENCE_PATHS[@]}" -eq "${#EXPECTED_PATHS[@]}" ]] || {
-  printf '%s\n' "Candidate-to-evidence diff must contain exactly the issue #434 runner binding." >&2
-  exit 1
-}
-for index in "${!EXPECTED_PATHS[@]}"; do
-  [[ "${EVIDENCE_PATHS[$index]}" == "${EXPECTED_PATHS[$index]}" ]] || {
-    printf '%s\n' "Unexpected candidate-to-evidence path: ${EVIDENCE_PATHS[$index]}" >&2
-    exit 1
-  }
-done
+EVIDENCE_PATHS=$(run git diff --name-only "$PRODUCT_COMMIT...$EVIDENCE_HEAD")
+case "$EVIDENCE_PATHS" in
+  scripts/evidence:issue-434) ;;
+  ''|*$'\n'*) die "Candidate-to-evidence diff must contain exactly the issue #434 runner binding." ;;
+  *) die "Unexpected candidate-to-evidence path: $EVIDENCE_PATHS" ;;
+esac
 
 REVISION=${HVO_EVIDENCE_REVISION:-$EVIDENCE_HEAD}
-[[ "$REVISION" == "$EVIDENCE_HEAD" ]] || {
-  printf '%s\n' "HVO_EVIDENCE_REVISION must equal evidence HEAD." >&2
-  exit 1
+[[ "$REVISION" == "$EVIDENCE_HEAD" ]] || die "HVO_EVIDENCE_REVISION must equal evidence HEAD."
+
+utc_now() {
+  local format=$1 stamp
+  stamp=$(run date -u "+${format}%3NZ") || return "$?"
+  case "$stamp" in
+    *[0-9][0-9][0-9]Z) printf '%s\n' "$stamp" ;;
+    # BSD date has no fractional seconds conversion.
+    *) run perl -MPOSIX=strftime -MTime::HiRes=gettimeofday -e '
+         my ($seconds, $micros) = gettimeofday();
+         printf "%s%03dZ\n", strftime($ARGV[0], gmtime($seconds)), int($micros / 1000);
+       ' "$format" ;;
+  esac
 }
-TRIAL=${HVO_EVIDENCE_TRIAL:-"$(date -u +%Y%m%dT%H%M%S%3NZ)-$$"}
-[[ "$TRIAL" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { printf '%s\n' "HVO_EVIDENCE_TRIAL is invalid." >&2; exit 1; }
+
+TRIAL=${HVO_EVIDENCE_TRIAL:-}
+if [[ -z "$TRIAL" ]]; then
+  TRIAL=$(utc_now '%Y%m%dT%H%M%S')
+  TRIAL="$TRIAL-$$"
+fi
+[[ "$TRIAL" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]{1,64}$ ]] ||
+  die "HVO_EVIDENCE_TRIAL is invalid."
+
+HASH_COMMAND=(sha256sum)
+command -v sha256sum >/dev/null || HASH_COMMAND=(shasum -a 256)
+sha256() {
+  local digest
+  digest=$(run "${HASH_COMMAND[@]}") || return "$?"
+  digest=${digest%% *}
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || die "Issue #$ISSUE: invalid SHA-256 output."
+  printf '%s\n' "$digest"
+}
+
 TRIAL_DIR="$EVIDENCE_ROOT/$EVIDENCE_HEAD/trials/$TRIAL"
 RECEIPT="$TRIAL_DIR/issue-434-build-receipt.json"
 RESULT="$TRIAL_DIR/issue-434-layered-gallery-performance.json"
-mkdir -p "$TRIAL_DIR"
-[[ ! -e "$RECEIPT" && ! -e "$RESULT" ]] || {
-  printf '%s\n' "Issue #434 evidence is create-only: $TRIAL_DIR" >&2
-  exit 1
+
+STAGE=''
+CREATED_TRIAL=false
+TEST_PENDING=false
+DOTNET_PID=''
+DEFER_SIGNAL=true
+PENDING_SIGNAL=''
+PENDING_STATUS=0
+cleanup() {
+  local status=$?
+  trap '' HUP INT TERM
+  if [[ "$TEST_PENDING" == true ]]; then
+    rm -f -- "$RESULT" || :
+  fi
+  if [[ -n "$STAGE" ]]; then
+    rm -rf -- "$STAGE" || { if (( status == 0 )); then status=1; fi; }
+  fi
+  if [[ "$CREATED_TRIAL" == true ]]; then
+    rmdir -- "$TRIAL_DIR" 2>/dev/null || :
+  fi
+  exit "$status"
 }
 
-HARNESS_DIFF="$TRIAL_DIR/.harness.diff"
-git diff --binary "$PRODUCT_COMMIT...$EVIDENCE_HEAD" > "$HARNESS_DIFF"
-HARNESS_DIFF_SHA256=$(sha256sum "$HARNESS_DIFF" | cut -d' ' -f1 | tr 'a-f' 'A-F')
-SOURCE_INVENTORY="$TRIAL_DIR/.source-inventory"
-git ls-files -- \
+interrupt() {
+  if [[ "$DEFER_SIGNAL" == true ]]; then
+    PENDING_SIGNAL=$1
+    PENDING_STATUS=$2
+    return
+  fi
+  trap '' HUP INT TERM
+  if [[ -n "$DOTNET_PID" ]]; then
+    if kill -TERM -- "-$DOTNET_PID" 2>/dev/null; then
+      sleep 1
+      kill -KILL -- "-$DOTNET_PID" 2>/dev/null || :
+    fi
+    wait "$DOTNET_PID" 2>/dev/null || :
+  fi
+  die "Issue #$ISSUE evidence interrupted by $1." "$2"
+}
+
+resume_signals() {
+  DEFER_SIGNAL=false
+  if [[ -n "$PENDING_SIGNAL" ]]; then
+    interrupt "$PENDING_SIGNAL" "$PENDING_STATUS"
+  fi
+}
+
+run_dotnet() {
+  local status=0
+  # Bash job control gives the CLI and its workers a group we can stop on cancellation.
+  DEFER_SIGNAL=true
+  set -m
+  dotnet "$@" <&0 &
+  DOTNET_PID=$!
+  set +m
+  resume_signals
+  wait "$DOTNET_PID" || status=$?
+  DOTNET_PID=''
+  (( status == 0 )) || die "Issue #$ISSUE: dotnet $1 failed (exit $status)." "$status"
+}
+
+trap cleanup EXIT
+trap 'interrupt HUP 129' HUP
+trap 'interrupt INT 130' INT
+trap 'interrupt TERM 143' TERM
+
+run mkdir -p -- "${TRIAL_DIR%/*}"
+if (trap '' HUP INT TERM; mkdir -- "$TRIAL_DIR") 2>/dev/null; then
+  CREATED_TRIAL=true
+elif [[ ! -d "$TRIAL_DIR" || -L "$TRIAL_DIR" ]]; then
+  die "Issue #$ISSUE: cannot create trial directory: $TRIAL_DIR"
+fi
+check_trial() {
+  [[ ! -e "$RECEIPT" && ! -L "$RECEIPT" && ! -e "$RESULT" && ! -L "$RESULT" ]] ||
+    die "Issue #434 evidence is create-only: $TRIAL_DIR"
+}
+check_trial
+
+stage_path="$TRIAL_DIR/.evidence-run"
+if (trap '' HUP INT TERM; mkdir -m 700 -- "$stage_path") 2>/dev/null; then
+  STAGE=$stage_path
+elif [[ -e "$stage_path" || -L "$stage_path" ]]; then
+  die "Issue #$ISSUE trial is already running: $TRIAL_DIR"
+else
+  die "Issue #$ISSUE: cannot reserve trial directory: $TRIAL_DIR"
+fi
+resume_signals
+# Check again under the trial reservation in case another run published while we waited.
+check_trial
+
+inventory_paths() {
+  local path
+  while IFS= read -r -d '' path; do
+    path=${path#./}
+    [[ "$path" != *$'\n'* && "$path" != *$'\t'* ]] || die "Unsupported inventory path."
+    printf '%s\n' "$path"
+  done | LC_ALL=C sort
+}
+
+write_inventory() {
+  local base=$1 list=$2 path file digest
+  while IFS= read -r path; do
+    file="$base/$path"
+    [[ -f "$file" ]] || die "Inventory file is missing: $file"
+    digest=$(sha256 < "$file") || return "$?"
+    printf '%s\t%s\n' "$path" "$digest" || return "$?"
+  done < "$list"
+}
+
+run git diff --binary "$PRODUCT_COMMIT...$EVIDENCE_HEAD" > "$STAGE/harness.diff"
+HARNESS_DIFF_SHA256=$(sha256 < "$STAGE/harness.diff")
+SOURCE_LIST="$STAGE/source-files"
+run git ls-files -z -- \
   src/HVO.SkyMonitor.CameraAgent.Common src/HVO.SkyMonitor.CameraAgent \
   tests/HVO.SkyMonitor.CameraAgent.Tests tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests \
-  scripts/evidence:issue-434 Directory.Build.props Directory.Packages.props global.json | \
-  LC_ALL=C sort | while IFS= read -r path; do
-    printf '%s\t%s\n' "$path" "$(sha256sum "$path" | cut -d' ' -f1 | tr 'a-f' 'A-F')"
-  done > "$SOURCE_INVENTORY"
-SOURCE_SHA256=$(sha256sum "$SOURCE_INVENTORY" | cut -d' ' -f1 | tr 'a-f' 'A-F')
-SOURCE_COUNT=$(wc -l < "$SOURCE_INVENTORY" | tr -d ' ')
+  scripts/evidence:issue-434 Directory.Build.props Directory.Packages.props global.json | inventory_paths > "$SOURCE_LIST"
+[[ -s "$SOURCE_LIST" ]] || die "Issue #434 source inventory is empty."
+write_inventory "$ROOT" "$SOURCE_LIST" > "$STAGE/source-inventory"
+SOURCE_SHA256=$(sha256 < "$STAGE/source-inventory")
+SOURCE_COUNT=$(wc -l < "$SOURCE_LIST" | tr -d '[:space:]')
 
-BUILD_STARTED_UTC=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
-dotnet build "$PROJECT" --configuration Release --no-restore --no-incremental -warnaserror
-BUILD_COMPLETED_UTC=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
-SDK_VERSION=$(dotnet --version)
-jq -n \
+BUILD_STARTED_UTC=$(utc_now '%Y-%m-%dT%H:%M:%S.')
+run_dotnet build "$PROJECT" --configuration Release --no-restore --no-incremental -warnaserror
+BUILD_COMPLETED_UTC=$(utc_now '%Y-%m-%dT%H:%M:%S.')
+run_dotnet --version > "$STAGE/sdk-version"
+SDK_VERSION=$(< "$STAGE/sdk-version")
+[[ "$SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Issue #$ISSUE: invalid .NET SDK version."
+TMP_RECEIPT="$STAGE/${RECEIPT##*/}"
+# Stage privately, then publish with a same-filesystem link that cannot replace a receipt.
+set -o noclobber
+run jq -n \
   --arg schemaVersion "issue-434-build-receipt-v1" \
   --arg evidenceHead "$EVIDENCE_HEAD" --arg evidenceTree "$EVIDENCE_TREE" \
   --arg productCommit "$PRODUCT_COMMIT" --arg productTree "$PRODUCT_TREE" \
@@ -84,23 +249,39 @@ jq -n \
     productCommit:$productCommit,productTree:$productTree,harnessDiffSha256:$harnessDiffSha256,
     sourceInventorySha256:$sourceInventorySha256,sourceInventoryFileCount:$sourceInventoryFileCount,
     sdkVersion:$sdkVersion,configuration:$configuration,project:$project,trial:$trial,
-    buildStartedUtc:$buildStartedUtc,buildCompletedUtc:$buildCompletedUtc}' > "$RECEIPT"
-rm -f -- "$HARNESS_DIFF" "$SOURCE_INVENTORY"
+    buildStartedUtc:$buildStartedUtc,buildCompletedUtc:$buildCompletedUtc}' > "$TMP_RECEIPT"
 
-[[ $(git status --porcelain --untracked-files=all) == "" ]] || {
-  printf '%s\n' "Worktree changed during the evidence build." >&2
-  exit 1
-}
+set +o noclobber
+[[ -s "$TMP_RECEIPT" ]] || die "Issue #$ISSUE: build receipt is empty."
+status=$(run git status --porcelain --untracked-files=all)
+[[ -z "$status" ]] || die "Worktree changed during the evidence build."
+check_trial
+run ln -- "$TMP_RECEIPT" "$TRIAL_DIR/"
+
 export HVO_ISSUE434_EVIDENCE=1
 export HVO_ISSUE434_EVIDENCE_ROOT="$EVIDENCE_ROOT"
 export HVO_EVIDENCE_REVISION="$EVIDENCE_HEAD"
 export HVO_EVIDENCE_TRIAL="$TRIAL"
-dotnet test "$PROJECT" --configuration Release --no-build \
+TEST_PENDING=true
+run_dotnet test "$PROJECT" --configuration Release --no-build \
   --filter "FullyQualifiedName=HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing.DurableCaptureProcessingTests.Issue434OfflineGalleryGenerationCacheConcurrencyAndMaterializationEvidence"
 
-[[ -s "$RESULT" ]] || { printf '%s\n' "Issue #434 performance result is missing." >&2; exit 1; }
-jq -e --arg revision "$EVIDENCE_HEAD" --arg trial "$TRIAL" \
-  '.schemaVersion == "issue-434-layered-gallery-performance-v1" and .revision == $revision and .trial == $trial and
-   .svg.deterministicAcrossUncachedRequests == true and .concurrency.sharedSingleFlightResult == true and
-   .materialization.replayConverged == true' "$RESULT" >/dev/null
+[[ -f "$RESULT" && ! -L "$RESULT" && -s "$RESULT" ]] || die "Issue #434 performance result is missing."
+jq -es --arg revision "$EVIDENCE_HEAD" --arg trial "$TRIAL" '
+  def nonnegative: type == "number" and (isnan | not) and isfinite and . >= 0;
+  def positive_count: nonnegative and . > 0 and floor == .;
+  def timing:
+    (.measurements | positive_count)
+    and all([.medianMilliseconds, .p95Milliseconds, .maximumMilliseconds, .allocatedBytesPerOperation][]; nonnegative)
+    and .medianMilliseconds <= .p95Milliseconds and .p95Milliseconds <= .maximumMilliseconds;
+  def valid:
+    .schemaVersion == "issue-434-layered-gallery-performance-v1" and .revision == $revision and .trial == $trial
+    and .svg.deterministicAcrossUncachedRequests == true
+    and .concurrency.sharedSingleFlightResult == true and .materialization.replayConverged == true
+    and all([.svg.bytes, .svg.elementCount, .concurrency.readers, .materialization.ByteLength][]; positive_count)
+    and all([.concurrency.milliseconds, .materialization.milliseconds, .materialization.replayMilliseconds][]; nonnegative)
+    and (.uncached | timing) and (.cached | timing);
+  length == 1 and (.[0] | try valid catch false)
+' >/dev/null 2>&1 < "$RESULT" || die "Issue #434 performance result is invalid: $RESULT" "$?"
+TEST_PENDING=false
 printf '%s\n' "$TRIAL_DIR"
