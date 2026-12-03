@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd -P)"
+exec env -u PYTHONPATH python3 -P -B "$repo_root/tests/scripts/test_lib_github_api_releases.py" "$@"

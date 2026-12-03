@@ -13,15 +13,37 @@
 # Whether the final version X.Y.Z <version> is newer than <newest>, the output of release_newest_final: true when
 # <newest> is empty.
 
+# Use the same grammar and ordering for selecting and comparing versions.
+# With no leading zeros, digit count then digit text compares each component
+# exactly, including on jq builds that store numbers as doubles.
+_release_version_jq() {
+    local filter="$1"
+    shift
+    jq "$@" '
+        def final_version: test("\\A(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){2}\\z");
+        def version_key: split(".") | map([length, .]);
+    '"$filter"
+}
+
 release_newest_final() {
-    jq -r '[.[] | select(.draft == false and .prerelease == false) | .tag_name
-            | select(test("\\Av(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z"))
-            | ltrimstr("v") | split(".") | map(tonumber)]
-           | max | if . == null then "" else map(tostring) | join(".") end' <<<"$1"
+    [[ $# == 1 ]] || return 1
+    _release_version_jq '
+        if length != 1 or (.[0] | type != "array" or any(.[];
+            type != "object" or (.tag_name | type != "string") or
+            (.draft | type != "boolean") or (.prerelease | type != "boolean")))
+        then error("expected one array of releases") else .[0] end
+        | map(select(.draft == false and .prerelease == false) | .tag_name
+              | select(startswith("v")) | ltrimstr("v") | select(final_version))
+        | max_by(version_key) // ""' -rs <<<"$1"
 }
 
 release_is_newer() {
-    [[ -z "$2" ]] && return 0
-    jq -en --arg version "$1" --arg newest "$2" \
-        '($version | split(".") | map(tonumber)) > ($newest | split(".") | map(tonumber))' >/dev/null
+    [[ $# == 2 ]] || return 1
+    # The two variables in the filter are jq's --arg bindings.
+    # shellcheck disable=SC2016
+    _release_version_jq '
+        ($version | final_version) and
+        ($newest == "" or (($newest | final_version) and
+            (($version | version_key) > ($newest | version_key))))' \
+        -en --arg version "$1" --arg newest "$2" >/dev/null
 }
