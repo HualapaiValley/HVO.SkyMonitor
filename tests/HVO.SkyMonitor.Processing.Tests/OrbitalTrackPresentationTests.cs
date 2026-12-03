@@ -489,7 +489,7 @@ public sealed class OrbitalTrackPresentationTests
     [TestMethod]
     public void MandatoryWarningsRemainFixedAndBoundedWhileAllSourceIdentitiesAndNamesAreRetained()
     {
-        var tracks = Enumerable.Range(1, OrbitalTrackPresentation.MaximumTracks).Select(index => WithQualifications(
+        var tracks = Enumerable.Range(1, 64).Select(index => WithQualifications(
             Track(index.ToString(CultureInfo.InvariantCulture), [new(640, 0)], partial: true),
             index % 2 == 0 ? OrbitalSourceValidity.PartlyKnown : OrbitalSourceValidity.Unknown, stale: index % 2 != 0)).ToArray();
         var names = tracks.ToDictionary(static t => t.Lineage.ObjectIdentity,
@@ -509,7 +509,8 @@ public sealed class OrbitalTrackPresentationTests
         CollectionAssert.AreEqual(JsonSerializer.SerializeToUtf8Bytes(minimal.TextBlocks.Single()), JsonSerializer.SerializeToUtf8Bytes(caption));
         Assert.IsTrue(caption.Lines.Count <= PresentationLayerPayloadV1.MaximumLinesPerBlock);
         Assert.IsTrue(caption.Lines.All(static line => line.Length <= PresentationLayerPayloadV1.MaximumLineCharacters));
-        Assert.AreEqual(OrbitalTrackPresentation.MaximumTracks, converted.Payload.Markers.Count);
+        Assert.AreEqual(64, converted.Payload.Markers.Count);
+        Assert.ThrowsExactly<ArgumentException>(() => Payload([.. tracks, Track("65", [new(640, 0)], partial: true)]));
         using var facts = JsonDocument.Parse(converted.SourceFactsJson);
         var retained = facts.RootElement.GetProperty("Tracks").EnumerateArray().ToArray();
         Assert.AreEqual(tracks.Length, retained.Length);
@@ -700,7 +701,7 @@ public sealed class OrbitalTrackPresentationTests
     {
         var parser = new OrbitalSoftwareIdentity("synthetic-parser", "1", Sha('A'));
         var normalizer = new OrbitalSoftwareIdentity("synthetic-normalizer", "1", Sha('B'));
-        var records = Enumerable.Range(1, 64).Select(index => OrbitalContract.CreateRecord(new("",
+        var records = Enumerable.Range(1, 65).Select(index => OrbitalContract.CreateRecord(new("",
             new("norad", index.ToString(CultureInfo.InvariantCulture)), "celestrak:gp:active", null, "Synthetic", null, null, null,
             Epoch, null, null,
             new("EARTH", "TEME", "UTC", "SGP4", OrbitalContract.GpDerivativeConvention, OrbitalContract.CelesTrakGpProfile, parser, normalizer),

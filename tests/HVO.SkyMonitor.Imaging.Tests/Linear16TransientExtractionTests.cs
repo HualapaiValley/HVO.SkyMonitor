@@ -158,6 +158,22 @@ public sealed class Linear16TransientExtractionTests
     }
 
     [TestMethod]
+    [DataRow(64, false)]
+    [DataRow(65, true)]
+    public void MaximumSupportedCandidateBudgetSucceedsOrWithholdsTheWholeResult(int count, bool exceedsLimit)
+    {
+        var width = count * 3;
+        var target = new ushort[width];
+        for (var i = 0; i < count; i++)
+            target[i * 3] = target[i * 3 + 1] = 100;
+        var mask = Linear16MaskOperations.Empty(width, 1);
+        var result = Linear16TransientExtraction.Extract(Frame(target, width, 1), Frame(new ushort[width], width, 1),
+            mask, mask, Options with { MaximumCandidates = 64 });
+        Assert.AreEqual(exceedsLimit, result.CandidateLimitExceeded);
+        Assert.HasCount(exceedsLimit ? 0 : count, result.Components);
+    }
+
+    [TestMethod]
     public void GroupsNearbyAlignedFragmentsBeforeApplyingCandidateLimit()
     {
         var target = new ushort[] { 100, 100, 0, 0, 100, 100 };

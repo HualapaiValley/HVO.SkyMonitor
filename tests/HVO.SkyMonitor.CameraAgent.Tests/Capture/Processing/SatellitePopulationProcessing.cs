@@ -47,7 +47,8 @@ internal sealed record PopulationFrameEvidence(PopulationCase Case, string Detec
     Survey? Survey, OrbitalExecutionStatus? PredictionStatus, OrbitalPredictionReason? PredictionReason, int RequestedObjects,
     int EvaluatedObjects, int Tracks, int ClippedTracks, double? PeakAltitudeDegrees, double? PeakAngularSpeedDegreesPerSecond,
     CausalSatelliteReason? AssessmentReason, IReadOnlyList<CausalSatelliteReason> TrackReasons,
-    IReadOnlyList<CausalSatelliteReason> CandidateReasons, string? FitReason, string? OverlaySha256, string Disposition, Stamp StatusRead);
+    IReadOnlyList<CausalSatelliteReason> CandidateReasons, string? FitReason, string? OverlaySha256, string? ConfiguredOverlaySha256,
+    string Disposition, Stamp StatusRead);
 
 internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture population, CameraModuleConfig configuration,
     SatelliteCadenceHarness harness, PopulationFiles files, bool enabled, TransientDetectorRuntime detector)
@@ -59,7 +60,8 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
         var capture = CausalSatelliteCaptureV1.FromDescriptor(descriptor);
         var mode = SatellitePopulationScene.Case(index);
         var prefix = FormattableString.Invariant($"frame-{index:D2}");
-        var extraction = await SatelliteCadenceDetector.RunAsync(detector, configuration, window, descriptor.Timing.DurableIngressUtc, token)
+        var extraction = await SatelliteCadenceDetector.RunAsync(detector, configuration, window, descriptor.Timing.DurableIngressUtc,
+            token, ExtractionOptions)
             .ConfigureAwait(false);
         var outcome = extraction.Outcome;
         var input = extraction.Input;
@@ -82,6 +84,7 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
         string? fitReason = null;
         string? assessmentSha = null;
         string? overlay = null;
+        string? configuredOverlay = null;
         var state = outcome.State;
         var reason = outcome.Reason;
         var published = detectorReceipt.Retrieved;
@@ -148,7 +151,15 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
 
             if (state == CausalState.Published)
             {
-                reason = IncompleteReason(prediction, assessment, mode, survey) ?? "complete";
+                var lacksFullCoverage = mode == PopulationCase.Population && (survey is null || survey.Visited != survey.Requested ||
+                    survey.IncompleteBatches.Count != 0 || survey.Tracks != prediction.Tracks.Count);
+                if (lacksFullCoverage && prediction.Status == OrbitalExecutionStatus.Complete &&
+                    prediction.Tracks.Count == targets.Length && input is not null)
+                {
+                    // The two independent layers are useful diagnostics even if the causal assessment is withheld.
+                    configuredOverlay = await RenderAsync(prefix + "-configured", capture, input, prediction, token).ConfigureAwait(false);
+                }
+                reason = lacksFullCoverage ? "population-incomplete" : IncompleteReason(prediction, assessment) ?? "complete";
                 state = reason == "complete" ? CausalState.Published : CausalState.Incomplete;
                 if (state == CausalState.Published)
                     overlay = await RenderAsync(prefix, capture, input, prediction, token).ConfigureAwait(false);
@@ -164,7 +175,8 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
                 targets,
                 state,
                 reason,
-                overlay
+                overlay,
+                configuredOverlay
             }, EvidenceJson), token).ConfigureAwait(false);
             published = harness.Now();
             var receipt = new Receipt(state, reason, ProcessingIdentity.ComputePayloadSha256(status), published, overlay,
@@ -177,17 +189,14 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
             prediction?.Input.Objects.Count ?? 0, prediction?.EvaluatedObjects ?? 0, prediction?.Tracks.Count ?? 0,
             prediction?.Tracks.Count(IsClipped) ?? 0, samples.Max(s => (double?)s.Horizontal.AltitudeDegrees),
             samples.Max(s => s.AngularSpeedDegreesPerSecond), assessment?.Reason, assessment?.Tracks.Select(t => t.Reason).ToArray() ?? [],
-            assessment?.Candidates.Select(c => c.Reason).ToArray() ?? [], fitReason, overlay, reason, published);
+            assessment?.Candidates.Select(c => c.Reason).ToArray() ?? [], fitReason, overlay, configuredOverlay, reason, published);
     }
 
-    private static string? IncompleteReason(CaptureOrbitalPredictionV1 prediction, CausalSatelliteAssessmentV1? assessment,
-        PopulationCase mode, Survey? survey)
+    private static string? IncompleteReason(CaptureOrbitalPredictionV1 prediction, CausalSatelliteAssessmentV1? assessment)
     {
         if (prediction.Input.SnapshotUnavailableReason is { } missing) return missing.ToString();
         if (prediction.Input.Selections.Any(s => s.Candidates.Any(c => c.Eligibility is OrbitalSelectionEligibility.OutsidePolicyWindow
             or OrbitalSelectionEligibility.StaleWithheld))) return CausalSatelliteReason.StaleSnapshot.ToString();
-        if (mode == PopulationCase.Population && survey is not null && (survey.Visited != survey.Requested ||
-            survey.IncompleteBatches.Count != 0 || survey.Tracks > Bounds.MaximumTracks || survey.Tracks != prediction.Tracks.Count)) return "population-incomplete";
         if (prediction.Status != OrbitalExecutionStatus.Complete) return prediction.Reason.ToString();
         if (assessment is null) return null;
         if (assessment.Reason != CausalSatelliteReason.Compared) return assessment.Reason.ToString();

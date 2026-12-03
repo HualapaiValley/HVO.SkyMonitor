@@ -16,7 +16,7 @@ public static class TransientTrailPresentation
     public const string LayerKind = "MeasuredTransientTrails";
     public const string ProducerVersion = "measured-transient-trails-v1";
     public const string CompositionSchemaVersion = "capture-trail-composition-v1";
-    public const int MaximumTrails = 32;
+    public const int MaximumTrails = TransientCandidateExtractionProfiles.MaximumCrowdedCandidates;
     public const int MaximumPointsPerTrail = 256;
     public const string PositionalUncertainty = "POSITIONAL UNCERTAINTY UNAVAILABLE";
 
