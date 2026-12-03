@@ -200,6 +200,25 @@ public sealed class CameraAgentSatellitePlannerTests
     }
 
     [TestMethod]
+    public async Task CancellationDuringContextResolutionStopsBeforePopulationSelectionAndDispatch()
+    {
+        var input = new PlanningTestInputs();
+        var request = await input.RequestAsync().ConfigureAwait(false);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        input.Sky.Transform = scene =>
+        {
+            cancellation.Cancel();
+            return scene;
+        };
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            input.Planner.SearchAsync(request, cancellation.Token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        Assert.IsNull(input.Engine.BoundTime);
+        Assert.AreEqual(0, input.Engine.Searches);
+    }
+
+    [TestMethod]
     public async Task SearchCacheDoesNotReuseWorkForAnotherWindowOrSnapshotAsync()
     {
         var input = new PlanningTestInputs();
@@ -260,7 +279,7 @@ public sealed class CameraAgentSatellitePlannerTests
                 };
                 break;
             case "rig":
-                input.Configuration.Value = configuration with { Rig = configuration.Rig with { ProfileVersion = "fixture-rig-v2" } };
+                input.Configuration.Value = configuration with { Rig = configuration.Rig with { Orientation = new(75, 25, 12) } };
                 break;
             case "horizon-profile":
                 SetHorizon(2);
@@ -757,13 +776,16 @@ public sealed class CameraAgentSatellitePlannerTests
     }
 
     [TestMethod]
-    public async Task RealPlannerBindsCompatibleRetainedSiteHorizonToClearArcs()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RealPlannerBindsObstructionEligibilityToTheProfileSite(bool sameSite)
     {
         var input = new PlanningTestInputs(realEngine: true);
         var config = input.Configuration.Value;
         var location = config.DeploymentLocation!;
         var profile = new HorizonObstructionProfile(HorizonObstructionProfile.CurrentSchemaVersion, "planner-horizon", 1, "installation",
-            HorizonObstructionProfile.ComputeSiteIdentitySha256(location.LatitudeDegrees, location.LongitudeDegrees, location.ElevationMeters, location.ToProvenance()),
+            HorizonObstructionProfile.ComputeSiteIdentitySha256(location.LatitudeDegrees, location.LongitudeDegrees,
+                sameSite ? location.ElevationMeters : location.ElevationMeters + 1, location.ToProvenance()),
             HorizonObstructionProfile.ComputeGeometryIdentitySha256(config.Rig), HorizonObstructionSource.Synthetic, 90,
             [new(0, 0), new(90, 0), new(180, 0), new(270, 0)]);
         input.Configuration.Value = config with { Rig = config.Rig with { HorizonObstruction = profile } };
@@ -771,9 +793,17 @@ public sealed class CameraAgentSatellitePlannerTests
         Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, search.Outcome, search.Message);
         var detail = await input.Planner.GetArcAsync(search.Value!.SearchIdentitySha256, search.Value.Passes[0].Pass.ProductSha256, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, detail.Outcome, detail.Message);
-        Assert.IsNotEmpty(detail.Value!.Obstruction!);
-        Assert.IsTrue(detail.Value.Obstruction!.SelectMany(p => p.Eligibility).Any(s => s == HorizonObstructionEligibility.Clear));
-        Assert.IsFalse(detail.Value.Obstruction!.SelectMany(p => p.Eligibility).Any(s => s == HorizonObstructionEligibility.Incompatible));
+        var arc = Assert.ContainsSingle(detail.Value!.Prediction.Products);
+        var obstruction = Assert.ContainsSingle(detail.Value.Obstruction!);
+        Assert.AreEqual(arc.ProductSha256, obstruction.Binding.SourceIdentitySha256);
+        Assert.AreEqual(profile.ComputeIdentitySha256(), obstruction.Binding.ProfileIdentitySha256);
+        Assert.HasCount(arc.Samples.Count, obstruction.Eligibility);
+        if (sameSite)
+        {
+            Assert.Contains(HorizonObstructionEligibility.Clear, obstruction.Eligibility);
+            Assert.DoesNotContain(HorizonObstructionEligibility.Incompatible, obstruction.Eligibility);
+        }
+        else Assert.IsTrue(obstruction.Eligibility.All(s => s == HorizonObstructionEligibility.Incompatible));
     }
 
     [TestMethod]
@@ -806,9 +836,14 @@ public sealed class CameraAgentSatellitePlannerTests
         Assert.AreEqual(input.Snapshots.Current!.Manifest.Sources.Single(), result.Value.Passes[0].Source);
         var row = result.Value.Passes[0];
         var parent = row.Pass;
+        var site = input.Configuration.Value.DeploymentLocation!;
+        Assert.AreEqual(new ObserverLocation(site.LatitudeDegrees, site.LongitudeDegrees, site.ElevationMeters), parent.Observer);
+        Assert.AreEqual(RigProjectionContextFactory.Create(input.Configuration.Value.Rig), result.Value.Context.RigProjection);
+        Assert.IsNull(result.Value.Context.ObstructionRig);
         var detail = await input.Planner.GetArcAsync(result.Value.SearchIdentitySha256, parent.ProductSha256, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual(CameraAgentSatellitePlanningOutcome.Ready, detail.Outcome, detail.Message);
         Assert.AreEqual(OrbitalExecutionStatus.Complete, detail.Value!.Prediction.Status);
+        Assert.IsNull(detail.Value.Obstruction);
         var arc = detail.Value.Prediction.Products.Single();
         Assert.AreEqual(parent.ProductSha256, arc.Pass.ProductSha256);
         Assert.AreEqual(parent.SearchInterval, arc.Pass.SearchInterval);

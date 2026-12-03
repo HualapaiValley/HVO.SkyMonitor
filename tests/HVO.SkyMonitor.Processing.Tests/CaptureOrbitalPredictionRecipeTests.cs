@@ -9,9 +9,63 @@ namespace HVO.SkyMonitor.Processing.Tests;
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Orbital")]
 public sealed class CaptureOrbitalPredictionRecipeTests
 {
     public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    public async Task FrozenIssCaptureAgreesWithTheFullGeometricPassWithoutAnObstructionProfile()
+    {
+        var f = new CaptureOrbitalPredictionFixture();
+        var input = f.Input();
+        var capture = await f.Run(input, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+        var track = Assert.ContainsSingle(capture.Output.Tracks);
+        Assert.IsNull(capture.Output.Input.ObstructionRig);
+        Assert.IsNull(capture.Output.Obstruction);
+        Assert.AreEqual(HorizonPolicy.GeometricHorizon, track.Geometry.HorizonPolicy);
+        Assert.AreEqual(OrbitalGeometryBasis.ConfiguredRig, track.Geometry.Basis);
+
+        var r = input.Query!.Request;
+        var window = new OrbitalUtcInterval(r.Interval.StartUtc.AddMinutes(-10), r.Interval.EndUtc.AddMinutes(10));
+        var search = new OrbitalPassQuery(new(r.Use, r.Snapshot, r.SelectionPolicy, window, r.Objects, r.Observer,
+            r.Model, r.Bounds with { MaximumWindowSeconds = 1800 }), 0);
+        var engine = new OrbitalPredictionEngine(f.Time);
+        var passes = await engine.FindPassesAsync(search, TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, passes.Status);
+        var pass = Assert.ContainsSingle(passes.Products);
+        Assert.AreEqual(OrbitalPassBoundary.ResolvedCrossing, pass.StartBoundary);
+        Assert.AreEqual(OrbitalPassBoundary.ResolvedCrossing, pass.EndBoundary);
+        Assert.AreEqual(track.Lineage.RecordSha256, pass.Lineage.RecordSha256);
+        Assert.AreEqual(track.Lineage.SnapshotManifestSha256, pass.Lineage.SnapshotManifestSha256);
+        Assert.AreEqual(track.Model, pass.Model);
+        Assert.AreEqual(track.Observer, pass.Observer);
+        var arcs = await engine.PredictPassArcAsync(new(search, pass, new(100000, 8192, 10000, 1, .001)),
+            TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, arcs.Status);
+        var arc = Assert.ContainsSingle(arcs.Products);
+        Assert.AreEqual(pass.PassInterval, arc.CoveredInterval);
+        Assert.AreEqual(r.Interval, track.CoveredInterval);
+        Assert.IsTrue(arc.CoveredInterval.StartUtc < r.Interval.StartUtc && r.Interval.EndUtc < arc.CoveredInterval.EndUtc);
+        Assert.HasCount(1, arc.Segments);
+        Assert.IsGreaterThan(1, track.Samples.Count);
+
+        // The captured shutter is off the arc's sampling grid. Compare directions at each actual exposure sample UTC.
+        var i = 0;
+        foreach (var sample in track.Samples)
+        {
+            while (arc.Samples[i + 1].Utc < sample.Utc) i++;
+            var left = arc.Samples[i];
+            var right = arc.Samples[i + 1];
+            var fraction = (sample.Utc - left.Utc).Ticks / (double)(right.Utc - left.Utc).Ticks;
+            var predicted = EnuVector.SphericalInterpolate(CameraBasis.FromHorizontal(left.Horizontal),
+                CameraBasis.FromHorizontal(right.Horizontal), fraction);
+            var exposureDirection = CameraBasis.FromHorizontal(sample.Horizontal);
+            var angleDegrees = Math.Atan2(EnuVector.Cross(predicted, exposureDirection).Length,
+                EnuVector.Dot(predicted, exposureDirection)) * 180 / Math.PI;
+            Assert.IsLessThanOrEqualTo(arc.Sampling.MaximumAngularErrorDegrees, angleDegrees, $"{sample.Utc:O}");
+        }
+    }
 
     [TestMethod]
     [DataRow("iss")]

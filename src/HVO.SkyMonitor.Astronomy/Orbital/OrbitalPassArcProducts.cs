@@ -14,7 +14,7 @@ public sealed record OrbitalPassArcBounds(int MaximumEvaluations, int MaximumSam
 public sealed class OrbitalPassArcQuery
 {
     public const string SchemaVersion = "hvo-orbital-pass-arc-query-v1";
-    public const string SearchIdentityVersion = "hvo-orbital-pass-search-identity-v1";
+    public const string SearchIdentityVersion = OrbitalPassQuery.IdentityVersion;
     public OrbitalPassQuery SearchQuery { get; }
     public OrbitalPassSummaryV1 Pass { get; }
     public OrbitalPassArcBounds Bounds { get; }
@@ -46,26 +46,11 @@ public sealed class OrbitalPassArcQuery
             "arc-original-record-selection");
         SelectedRecord = choice.SelectedRecord!;
         SearchQuery = searchQuery; Pass = frozen; Bounds = bounds;
-        SearchQuerySha256 = OrbitalContract.Hash(SearchIdentityContent(searchQuery));
+        SearchQuerySha256 = searchQuery.ComputeIdentitySha256();
         IdentitySha256 = OrbitalContract.Hash(new { SchemaVersion, SearchQuerySha256, ParentPassSha256 = Pass.ProductSha256, Bounds });
     }
 
     public void Validate() => Bounds.Validate(); // All other inputs were frozen/validated at construction.
-
-    internal static object SearchIdentityContent(OrbitalPassQuery query) => new
-    {
-        SchemaVersion = SearchIdentityVersion,
-        query.Request.Use,
-        SnapshotManifestSha256 = query.Request.Snapshot.Manifest.ManifestSha256,
-        query.Request.Snapshot.Manifest.NormalizedPayloadSha256,
-        SelectionPolicySha256 = query.Request.SelectionPolicy.IdentitySha256,
-        query.Request.Interval,
-        query.Request.Objects,
-        query.Request.Observer,
-        query.Request.Model,
-        query.Request.Bounds,
-        query.MinimumElevationDegrees
-    };
 }
 
 /// <summary>Only consecutive samples in the same segment have a resolved interpolation estimate.</summary>

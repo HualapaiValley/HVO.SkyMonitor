@@ -6,6 +6,7 @@ namespace HVO.SkyMonitor.Astronomy.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Orbital")]
 public sealed class OrbitalPassArcContractTests
 {
     [TestMethod]
@@ -30,7 +31,8 @@ public sealed class OrbitalPassArcContractTests
         var query = ExampleQuery();
         CollectionAssert.AreEqual(File.ReadAllBytes(Path.Combine(root, "arc.json")), OrbitalPassArcJson.Serialize(ExampleArc(query)));
         var projection = File.ReadAllBytes(Path.Combine(root, "search-identity.json"));
-        CollectionAssert.AreEqual(projection, OrbitalContract.SerializeCanonical(OrbitalPassArcQuery.SearchIdentityContent(query.SearchQuery)));
+        CollectionAssert.AreEqual(projection, OrbitalContract.SerializeCanonical(query.SearchQuery.IdentityContent()));
+        Assert.AreEqual(query.SearchQuerySha256, query.SearchQuery.ComputeIdentitySha256());
         Assert.AreEqual(query.SearchQuerySha256, Convert.ToHexString(SHA256.HashData(projection)));
         Assert.AreEqual(query.IdentitySha256, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(root, "query-identity.json")))));
         Assert.AreEqual(query.IdentitySha256, OrbitalPassArcJson.Parse(File.ReadAllBytes(Path.Combine(root, "arc.json"))).QuerySha256);
@@ -135,9 +137,36 @@ public sealed class OrbitalPassArcContractTests
         Assert.AreNotEqual(q.IdentitySha256, differentArcBounds.IdentitySha256);
         var parent = OrbitalPredictionJson.CreatePass(q.Pass with { MaximumElevationDegrees = 61 });
         Assert.AreNotEqual(q.IdentitySha256, new OrbitalPassArcQuery(q.SearchQuery, parent, q.Bounds).IdentitySha256);
-        var projection = JsonSerializer.SerializeToElement(OrbitalPassArcQuery.SearchIdentityContent(q.SearchQuery), OrbitalContract.JsonOptions);
+        var projection = JsonSerializer.SerializeToElement(q.SearchQuery.IdentityContent(), OrbitalContract.JsonOptions);
         Assert.AreEqual(OrbitalPassArcQuery.SearchIdentityVersion, projection.GetProperty("schemaVersion").GetString());
         Assert.IsFalse(projection.TryGetProperty("snapshot", out _));
+    }
+
+    [TestMethod]
+    public void PassSearchCacheIdentityBindsFrozenInputsBeforeAnyPassExists()
+    {
+        var original = ExampleQuery().SearchQuery;
+        var request = original.Request;
+        var key = original.ComputeIdentitySha256();
+        var replayed = OrbitalSnapshot.Parse(request.Snapshot.SerializeManifest(), request.Snapshot.SerializePayload()).Snapshot!;
+        var refreshed = OrbitalSnapshot.Create(replayed.Records,
+            replayed.Manifest.Sources.Select(source => source with { RetrievedUtc = source.RetrievedUtc.AddSeconds(1) }),
+            replayed.Manifest.Coverage);
+        Assert.AreEqual(key, Key(Request(request, snapshot: replayed)));
+        Assert.AreNotEqual(key, Key(Request(request, snapshot: refreshed)));
+        Assert.AreNotEqual(key, Key(Request(request, observer: request.Observer with { ElevationMeters = request.Observer.ElevationMeters + 1 })));
+        Assert.AreNotEqual(key, Key(Request(request, interval: request.Interval with { EndUtc = request.Interval.EndUtc.AddTicks(1) })));
+        Assert.AreNotEqual(key, (original with { MinimumElevationDegrees = 5 }).ComputeIdentitySha256());
+        Assert.AreNotEqual(key, Key(Request(request, model: request.Model with { ObserverHeightDatum = "wgs84-ellipsoidal-assumed" })));
+
+        var eop = OrbitalCoordinateTestData.Bytes("time", "predicted-2026.finals2000A");
+        var leaps = OrbitalCoordinateTestData.Leaps;
+        var changedEop = OrbitalTimeData.FromFinals2000A([.. eop, (byte)'\n'], leaps);
+        var changedLeaps = OrbitalTimeData.FromFinals2000A(eop, [.. leaps, (byte)'\n']);
+        Assert.AreNotEqual(key, Key(Request(request, model: OrbitalPredictionModel.Create(changedEop))));
+        Assert.AreNotEqual(key, Key(Request(request, model: OrbitalPredictionModel.Create(changedLeaps))));
+
+        string Key(OrbitalPredictionRequest inputs) => new OrbitalPassQuery(inputs, original.MinimumElevationDegrees).ComputeIdentitySha256();
     }
 
     [TestMethod]

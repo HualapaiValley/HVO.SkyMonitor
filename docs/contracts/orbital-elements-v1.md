@@ -366,6 +366,13 @@ selection once over **the original search interval**, then executes that exact
 record. It never selects against the narrower pass interval. Parent signed ages
 and freshness continue to refer to `Pass.SearchInterval`.
 
+`OrbitalPassQuery` requires a positive search duration. Its
+`ComputeIdentitySha256()` is available before execution, including for
+searches that return zero passes. The full arc uses that value for
+`SearchQuerySha256`. CameraAgent includes it alongside the configured rig,
+site, optional obstruction profile, filter and planning settings in its cache
+key. Each search session has its own expiring handle for retrieving details.
+
 `SearchQuerySha256` is SHA256 of a canonical explicitly versioned projection:
 `schemaVersion = hvo-orbital-pass-search-identity-v1`, `use`,
 `snapshotManifestSha256`, `normalizedPayloadSha256`, `selectionPolicySha256`,
