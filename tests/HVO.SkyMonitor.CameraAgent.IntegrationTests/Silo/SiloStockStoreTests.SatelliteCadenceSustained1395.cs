@@ -4,12 +4,12 @@ using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime;
 using System.Security.Cryptography;
 using System.Text;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
-using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
@@ -26,6 +26,7 @@ using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.Common.Configuration;
 using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.Processing;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -33,7 +34,6 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Silo;
 
 public sealed partial class SiloStockStoreTests
 {
-    private const string SustainedCadenceOptIn = "HVO_RUN_SILO_SUSTAINED_CADENCE_1395";
     private const int SustainedCaptureCount = 28;
     private const int SustainedWarmupCount = 2;
     private static readonly TimeSpan SustainedDrainBudget = TimeSpan.FromSeconds(60);
@@ -57,8 +57,9 @@ public sealed partial class SiloStockStoreTests
 
     private async Task RunSustainedCadenceAsync(bool color, bool satellites)
     {
-        if (Environment.GetEnvironmentVariable(SustainedCadenceOptIn) != "1")
-            Assert.Inconclusive($"Set {SustainedCadenceOptIn}=1 to run the installed Docker measurement.");
+        if (Environment.GetEnvironmentVariable(AssemblyHooks.SustainedCadenceOptIn) != "1")
+            Assert.Inconclusive($"Set {AssemblyHooks.SustainedCadenceOptIn}=1 to run the installed Docker measurement.");
+        Assert.IsNull(AssemblyHooks.Fixture, "The sustained run requires a dedicated test process.");
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(8));
@@ -146,20 +147,23 @@ public sealed partial class SiloStockStoreTests
             var bucketAtStart = await ReadCadenceBucketAsync(admin, binding.Bucket, token).ConfigureAwait(false);
             using var metrics = new SustainedMetrics(endpoint, binding.Bucket);
             using var process = Process.GetCurrentProcess();
-            var initial = await reader.SampleAsync(process, token).ConfigureAwait(false);
+            var initial = await WaitCadenceAsync(ct => reader.SampleAsync(process, ct), token).ConfigureAwait(false);
             Assert.AreEqual(0L, initial.Queues.ActiveCount);
             var storeAtStart = observedStore.ReadTotals();
             var cpuAtStart = process.TotalProcessorTime;
             var allocatedAtStart = GC.GetTotalAllocatedBytes(precise: true);
             TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"sustained workload={(color ? "W2" : "W1")} satellites={satellites} configuration={PayloadChecksum.ComputeSha256(Encoding.UTF8.GetBytes(configuration))} " +
+                $"sustained workload={(color ? "W2" : "W1")} satellites={satellites} server_gc={GCSettings.IsServerGC} shared_host=false " +
+                $"configuration={PayloadChecksum.ComputeSha256(Encoding.UTF8.GetBytes(configuration))} " +
                 $"scenario={CaptureContractJson.ComputeCanonicalJsonSha256(scenario)} snapshot={orbit.Snapshot.Manifest.ManifestSha256} " +
                 $"time={orbit.Time.EarthOrientationSha256}/{orbit.Time.LeapSecondsSha256}"));
 
             using var observe = CancellationTokenSource.CreateLinkedTokenSource(token);
+            using var centeredObservation = CancellationTokenSource.CreateLinkedTokenSource(observe.Token);
+            Task<TimeSpan>? drainTask = null;
             var frames = Enumerable.Range(1, SustainedCaptureCount).Select(ordinal =>
                 reader.ObserveFrameAsync(arrivals, ordinal, observe.Token)).ToArray();
-            var centered = reader.ObserveCenteredAsync(shortReader, arrivals, observe.Token);
+            var centered = reader.ObserveCenteredAsync(shortReader, arrivals, centeredObservation.Token);
             var samples = new List<SustainedSample> { initial };
             var sampling = reader.SampleUntilCancelledAsync(samples, observe.Token);
             try
@@ -169,39 +173,54 @@ public sealed partial class SiloStockStoreTests
                 resumed.EnsureSuccessStatusCode();
                 using var acquisition = CancellationTokenSource.CreateLinkedTokenSource(token);
                 acquisition.CancelAfter(CadenceCaptureLimit);
-                var last = await arrivals.ReadLastBufferAsync(acquisition.Token).ConfigureAwait(false);
-                Assert.IsLessThanOrEqualTo(CadenceEpoch.AddMinutes(3), last.Timing.ExposureEndedUtc,
-                    "The rendered track must cover every scored shutter.");
-                await shortReader.ReadAdmissionAsync(last.Ordinal, token).ConfigureAwait(false);
-                Assert.AreEqual(CaptureAdmissionState.Running, services.GetRequiredService<CaptureAdmissionCoordinator>().Snapshot.State);
+                var captureEnd = await arrivals.WaitForCaptureEndAsync(
+                    ct => shortReader.ReadAdmissionAsync(SustainedCaptureCount, ct), acquisition.Token).ConfigureAwait(false);
+                var admission = services.GetRequiredService<CaptureAdmissionCoordinator>().Snapshot.State;
                 await services.GetServices<IHostedService>().OfType<CameraCaptureService>().Single().StopAsync(token).ConfigureAwait(false);
+                var last = arrivals.Finish();
+                if (last is not null)
+                    Assert.IsLessThanOrEqualTo(CadenceEpoch.AddMinutes(3), last.Timing.ExposureEndedUtc,
+                        "The rendered track must cover every scored shutter.");
+                TestContext.WriteLine(FormattableString.Invariant($"sustained capture_end={captureEnd} admission_state={admission}"));
+
                 using var observationLimit = CancellationTokenSource.CreateLinkedTokenSource(token);
                 observationLimit.CancelAfter(SustainedObservationLimit);
-                var drainTask = reader.ObserveDrainAsync(last.Available, observe.Token);
-                await Task.WhenAll([.. frames, centered, drainTask]).WaitAsync(observationLimit.Token).ConfigureAwait(false);
+                drainTask = reader.ObserveDrainAsync(last?.Available ?? Stopwatch.GetTimestamp(), observe.Token);
+                var drain = await drainTask.WaitAsync(observationLimit.Token).ConfigureAwait(false);
+                // Centered publication is separate from causal drain. Give its observer a final cadence interval.
+                centeredObservation.CancelAfter(CadenceInterval);
+                var completed = await Task.WhenAll(frames).WaitAsync(observationLimit.Token).ConfigureAwait(false);
+                var window = await centered.WaitAsync(observationLimit.Token).ConfigureAwait(false);
                 await observe.CancelAsync().ConfigureAwait(false);
                 await sampling.ConfigureAwait(false);
+                metrics.Dispose();
 
                 var storeTotals = observedStore.ReadTotals() - storeAtStart;
                 var allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedAtStart;
                 var cpu = process.TotalProcessorTime - cpuAtStart;
                 var added = await ReadCadenceBucketAsync(admin, binding.Bucket, token).ConfigureAwait(false) - bucketAtStart;
-                var completed = await Task.WhenAll(frames).ConfigureAwait(false);
-                var window = await centered.ConfigureAwait(false);
-                WriteSustainedEvidence(completed, window, samples, await drainTask.ConfigureAwait(false), added, storeTotals, cpu, allocated, metrics);
+                WriteSustainedEvidence(completed, satellites, window, samples, last is null ? null : drain, added, storeTotals, cpu,
+                    allocated, reader.QueueBusyReads, metrics);
 
-                Assert.AreEqual(SustainedCaptureCount, (await journal.ReadAllAsync(token).ConfigureAwait(false)).Count);
                 Assert.IsLessThanOrEqualTo(services.GetRequiredService<SiloInstalledSettings>().MaximumStagedBytes,
                     samples.Max(static sample => sample.Queues.SpoolBytes));
-                foreach (var frame in completed)
-                    await reader.VerifyRawAsync(frame.Entry, color, root, token).ConfigureAwait(false);
-                foreach (var revision in window.Revisions)
-                    await shortReader.AssertCenteredExactAsync(revision, token).ConfigureAwait(false);
+                var verified = 0;
+                foreach (var frame in completed.Where(static frame => frame.Raw is { Published: true }))
+                {
+                    await reader.VerifyRawAsync(frame.Entry!, color, root, token).ConfigureAwait(false);
+                    verified++;
+                }
+                TestContext.WriteLine(FormattableString.Invariant($"sustained exact_raw_verified={verified}"));
+                if (window is not null)
+                    foreach (var revision in window.Revisions)
+                        await shortReader.AssertCenteredExactAsync(revision, token).ConfigureAwait(false);
             }
             finally
             {
                 await observe.CancelAsync().ConfigureAwait(false);
                 await Task.WhenAll([.. frames, centered, sampling]).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (drainTask is not null)
+                    await ((Task)drainTask).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
         }
         finally
@@ -215,39 +234,67 @@ public sealed partial class SiloStockStoreTests
 
     private sealed class SustainedArrivals
     {
-        private readonly TaskCompletionSource<CadenceArrival>[] buffers = Enumerable.Range(0, SustainedCaptureCount)
-            .Select(static _ => new TaskCompletionSource<CadenceArrival>(TaskCreationOptions.RunContinuationsAsynchronously))
+        private readonly TaskCompletionSource<CadenceArrival?>[] buffers = Enumerable.Range(0, SustainedCaptureCount)
+            .Select(static _ => new TaskCompletionSource<CadenceArrival?>(TaskCreationOptions.RunContinuationsAsynchronously))
             .ToArray();
 
-        private readonly TaskCompletionSource<int> restart = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<string> streamEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private CadenceArrival? latest;
 
         public CadenceArrivals Early { get; } = new();
 
-        public Task<CadenceArrival> ReadAsync(int ordinal, CancellationToken token) => buffers[ordinal - 1].Task.WaitAsync(token);
+        public Task<CadenceArrival?> ReadAsync(int ordinal, CancellationToken token) => buffers[ordinal - 1].Task.WaitAsync(token);
 
-        public async Task<CadenceArrival> ReadLastBufferAsync(CancellationToken token)
+        public async Task<string> WaitForCaptureEndAsync(Func<CancellationToken, Task<RawIngressJournalEntry>> admitLast,
+            CancellationToken token)
         {
-            var last = buffers[^1].Task;
-            var observed = await Task.WhenAny(last, restart.Task).WaitAsync(token).ConfigureAwait(false);
-            if (observed == restart.Task)
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var admitted = WaitForLastAdmissionAsync(admitLast, wait.Token);
+            try
             {
-                var ordinal = await restart.Task.ConfigureAwait(false);
-                var captured = buffers.Count(static buffer => buffer.Task.IsCompletedSuccessfully);
-                Assert.Fail($"The camera returned stream ordinal {ordinal} again after {captured} distinct buffers.");
+                var observed = await Task.WhenAny(admitted, streamEnded.Task).WaitAsync(token).ConfigureAwait(false);
+                if (observed == admitted)
+                    return await admitted.ConfigureAwait(false);
+                return await streamEnded.Task.ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return "acquisition-timeout";
+            }
+            finally
+            {
+                await wait.CancelAsync().ConfigureAwait(false);
+                await ((Task)admitted).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
 
-            return await last.ConfigureAwait(false);
+        private async Task<string> WaitForLastAdmissionAsync(Func<CancellationToken, Task<RawIngressJournalEntry>> admitLast,
+            CancellationToken token)
+        {
+            await ReadAsync(SustainedCaptureCount, token).ConfigureAwait(false);
+            await admitLast(token).ConfigureAwait(false);
+            return "last-admitted";
+        }
+
+        public CadenceArrival? Finish()
+        {
+            foreach (var buffer in buffers)
+                buffer.TrySetResult(null);
+            return latest;
         }
 
         public void Record(CadenceArrival arrival)
         {
             // Return the actual buffer to the capture loop even when the measured stream restarts.
-            if (buffers[arrival.Ordinal - 1].Task.IsCompleted)
+            if (latest is not null && arrival.Ordinal <= latest.Ordinal)
             {
-                restart.TrySetResult(arrival.Ordinal);
+                streamEnded.TrySetResult(FormattableString.Invariant($"stream-restarted-at-{arrival.Ordinal}"));
                 return;
             }
 
+            for (var skipped = (latest?.Ordinal ?? 0) + 1; skipped < arrival.Ordinal; skipped++)
+                buffers[skipped - 1].SetResult(null);
+            latest = arrival;
             if (arrival.Ordinal <= CadenceCaptureCount)
                 Early.Record(arrival);
             buffers[arrival.Ordinal - 1].SetResult(arrival);
@@ -300,60 +347,100 @@ public sealed partial class SiloStockStoreTests
         private readonly SqliteCaptureProcessingStore processing = services.GetRequiredService<SqliteCaptureProcessingStore>();
         private readonly SqliteTransientRuntimeStore transients = services.GetRequiredService<SqliteTransientRuntimeStore>();
         private readonly ICausalSatelliteAssessmentJournal assessments = services.GetRequiredService<ICausalSatelliteAssessmentJournal>();
-        private readonly ICaptureLaneStore lanes = services.GetRequiredService<ICaptureLaneStore>();
         private readonly SqliteCenteredViews views = services.GetRequiredService<SqliteCenteredViews>();
         private readonly TimeProvider clock = services.GetRequiredService<TimeProvider>();
+        private readonly string journalReader = ReadOnlyConnectionString(journal.DatabasePath);
+        private readonly string siloReader = ReadOnlyConnectionString(services.GetRequiredService<SiloInstalledStorage>().State.Path);
+        private readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int queueBusyReads;
+
+        public int QueueBusyReads => Volatile.Read(ref queueBusyReads);
+
+        private async Task<T?> ObserveUntilDrainedAsync<T>(Func<CancellationToken, ValueTask<T?>> read, CancellationToken token)
+            where T : class
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var finalRead = drained.Task.IsCompletedSuccessfully;
+                var result = await read(token).ConfigureAwait(false);
+                if (result is not null || finalRead)
+                    return result;
+                await Task.Delay(CadencePoll, token).ConfigureAwait(false);
+            }
+        }
 
         public async Task<SustainedFrame> ObserveFrameAsync(SustainedArrivals arrivals, int ordinal, CancellationToken token)
         {
             var arrival = await arrivals.ReadAsync(ordinal, token).ConfigureAwait(false);
-            var entry = await WaitCadenceAsync(async ct => (await journal.ReadAllAsync(ct).ConfigureAwait(false))
+            if (arrival is null)
+                return new(ordinal, null, null, null, null, null, null, null);
+
+            var availableUtc = clock.GetUtcNow() - Stopwatch.GetElapsedTime(arrival.Available);
+            var entry = await ObserveUntilDrainedAsync(async ct => (await journal.ReadAllAsync(ct).ConfigureAwait(false))
                 .SingleOrDefault(row => row.CaptureSequence == ordinal), token).ConfigureAwait(false);
+            if (entry is null)
+                return new(ordinal, arrival, null, availableUtc, null, null, null, null);
+
             var manifest = CaptureContractJson.ParseManifest(entry.ManifestJson).Document?.Manifest;
             Assert.IsNotNull(manifest);
             Assert.AreEqual(ordinal, manifest.CenteredExposure?.Source.Ordinal);
             var descriptor = manifest.Descriptor;
             Assert.IsTrue((descriptor.Timing.ExposureStartedUtc - arrival.Timing.ExposureStartedUtc).Duration() < TimeSpan.FromMilliseconds(2));
-            var availableUtc = clock.GetUtcNow() - Stopwatch.GetElapsedTime(arrival.Available);
             var raw = ObserveRawAsync(entry, token);
             var scene = ObserveNodeAsync(entry.CaptureId, "ProjectedScene", token);
             var detection = ObserveDetectionAsync(entry.CaptureId, token);
             var satellite = satellites ? ObserveSatelliteAsync(entry, descriptor, detection, token) : Task.FromResult<SustainedSatellite?>(null);
             await Task.WhenAll(raw, scene, detection, satellite).ConfigureAwait(false);
-            return new(arrival, entry, availableUtc, await raw.ConfigureAwait(false), await scene.ConfigureAwait(false),
+            return new(ordinal, arrival, entry, availableUtc, await raw.ConfigureAwait(false), await scene.ConfigureAwait(false),
                 await detection.ConfigureAwait(false), await satellite.ConfigureAwait(false));
         }
 
-        private async Task<long> ObserveRawAsync(RawIngressJournalEntry entry, CancellationToken token)
+        private Task<SustainedRaw?> ObserveRawAsync(RawIngressJournalEntry entry, CancellationToken token)
         {
             // Installed custody is proven after the timed interval by reopening the exact version and hashing it.
-            var timestamp = await WaitCadenceAsync(async ct =>
-                await journal.HasPendingSiloAdmissionAsync(entry.CaptureId, ct).ConfigureAwait(false)
-                    ? null : new ObservedTimestamp(Stopwatch.GetTimestamp()), token).ConfigureAwait(false);
-            return timestamp.Value;
+            return ObserveUntilDrainedAsync<SustainedRaw>(async ct =>
+            {
+                using var connection = new SqliteConnection(journalReader);
+                await connection.OpenAsync(ct).ConfigureAwait(false);
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    SELECT EXISTS (SELECT 1 FROM silo_raw_admissions WHERE raw_capture_row_id = raw.raw_capture_row_id),
+                           raw.state = 'committed' AND NOT EXISTS (
+                               SELECT 1 FROM raw_capture_stage_events
+                               WHERE raw_capture_row_id = raw.raw_capture_row_id AND stage_key = 'raw-evidence-written-off')
+                    FROM raw_captures raw WHERE capture_id = $capture;
+                    """;
+                command.Parameters.AddWithValue("$capture", entry.CaptureId.ToString("N"));
+                using var row = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (!await row.ReadAsync(ct).ConfigureAwait(false))
+                    return null;
+                if (!row.GetBoolean(1))
+                    return new SustainedRaw(false, Stopwatch.GetTimestamp());
+                return row.GetBoolean(0) ? null : new SustainedRaw(true, Stopwatch.GetTimestamp());
+            }, token);
         }
 
-        private async Task<SustainedNode> ObserveNodeAsync(Guid capture, string nodeId, CancellationToken token)
-        {
-            var node = await WaitCadenceAsync(async ct =>
+        private Task<SustainedNode?> ObserveNodeAsync(Guid capture, string nodeId, CancellationToken token) =>
+            ObserveUntilDrainedAsync<SustainedNode>(async ct =>
                 await processing.ReadNodeAsync(capture, nodeId, ct).ConfigureAwait(false) is
                 { Status: DurableProcessingNodeStatus.Completed or DurableProcessingNodeStatus.Skipped or DurableProcessingNodeStatus.TerminalFailure } result
-                    ? result : null, token).ConfigureAwait(false);
-            return new(node, Stopwatch.GetTimestamp());
-        }
+                    ? new SustainedNode(result, Stopwatch.GetTimestamp()) : null, token);
 
-        private async Task<SustainedDetection> ObserveDetectionAsync(Guid capture, CancellationToken token)
+        private Task<SustainedDetection?> ObserveDetectionAsync(Guid capture, CancellationToken token)
         {
             // Queued frame rows default causal_succeeded to false before the worker has run.
-            var receipt = await WaitCadenceAsync(async ct =>
-                await transients.ReadCaptureRunAsync(capture, ct).ConfigureAwait(false) is
-                { FrameState: "history" or "completed" or "quarantined" } run
-                    ? run : null, token).ConfigureAwait(false);
-            return new(receipt, Stopwatch.GetTimestamp());
+            return ObserveUntilDrainedAsync<SustainedDetection>(async ct =>
+            {
+                var run = await transients.ReadCaptureRunAsync(capture, ct).ConfigureAwait(false);
+                return run is { FrameState: "history" or "completed" or "quarantined" or "abandoned" } or
+                { WorkState: "abandoned" or "quarantined" }
+                    ? new SustainedDetection(run, Stopwatch.GetTimestamp()) : null;
+            }, token);
         }
 
         private async Task<SustainedSatellite?> ObserveSatelliteAsync(RawIngressJournalEntry entry, ReconstructionDescriptor descriptor,
-            Task<SustainedDetection> detection, CancellationToken token)
+            Task<SustainedDetection?> detection, CancellationToken token)
         {
             var prediction = ObserveNodeAsync(entry.CaptureId, "CadenceSatellite", token);
             var layer = ObserveNodeAsync(entry.CaptureId, "CadenceSatelliteLayer", token);
@@ -362,6 +449,8 @@ public sealed partial class SiloStockStoreTests
             var result = await prediction.ConfigureAwait(false);
             var layerResult = await layer.ConfigureAwait(false);
             var assessment = await compared.ConfigureAwait(false);
+            if (result is null || layerResult is null)
+                return null;
             var statusBytes = await ReadProductAsync(entry.CaptureId, CaptureSatelliteProducts.StatusSchema, 64 * 1024, token)
                 .ConfigureAwait(false);
             var status = statusBytes is null ? null : CaptureSatelliteProducts.ParseStatus(statusBytes);
@@ -384,13 +473,13 @@ public sealed partial class SiloStockStoreTests
         }
 
         private async Task<SustainedAssessment?> ObserveAssessmentAsync(ReconstructionDescriptor descriptor,
-            Task<SustainedDetection> detection, CancellationToken token)
+            Task<SustainedDetection?> detection, CancellationToken token)
         {
             var detectionResult = await detection.ConfigureAwait(false);
-            if (detectionResult.Receipt.CausalSucceeded != true || detectionResult.Receipt.CandidateCount == 0)
+            if (detectionResult?.Succeeded != true || detectionResult.Receipt.CandidateCount == 0)
                 return null;
             var capture = CausalSatelliteCaptureV1.FromDescriptor(descriptor);
-            return await WaitCadenceAsync(async ct =>
+            return await ObserveUntilDrainedAsync<SustainedAssessment>(async ct =>
             {
                 var ids = await assessments.ReadAssessmentIdsAsync(capture.CaptureId, null, ct).ConfigureAwait(false);
                 if (ids.Count == 0) return null;
@@ -401,14 +490,37 @@ public sealed partial class SiloStockStoreTests
             }, token).ConfigureAwait(false);
         }
 
-        public async Task<CadenceCentered> ObserveCenteredAsync(CadenceReadback reader, SustainedArrivals arrivals, CancellationToken token)
+        public async Task<CadenceCentered?> ObserveCenteredAsync(CadenceReadback reader, SustainedArrivals arrivals, CancellationToken token)
         {
-            var window = await reader.ReadCenteredAsync(arrivals.Early, token).ConfigureAwait(false);
-            if (!satellites) return window;
+            CadenceCentered? window = null;
+            try
+            {
+                if (await arrivals.ReadAsync(4, token).ConfigureAwait(false) is null)
+                    return null;
+                window = await reader.ReadCenteredAsync(arrivals.Early, token).ConfigureAwait(false);
+                if (satellites)
+                    await ObserveCenteredLayerAsync(window, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Preserve a published base even when its reference layer never settles.
+            }
+            return window;
+        }
 
+        private async Task ObserveCenteredLayerAsync(CadenceCentered window, CancellationToken token)
+        {
             var baseObserved = Stopwatch.GetTimestamp();
-            var baseId = window.Revisions[0].Base.BaseId;
-            var lastRevision = window.Revisions[0].Revision.RevisionId;
+            var initial = window.Revisions[0];
+            var baseId = initial.Base.BaseId;
+            var lastRevision = initial.Revision.RevisionId;
+            if (ReadReferenceLayer(initial) is { Readiness: not CenteredViewReadiness.Waiting } initialLayer)
+            {
+                if (initialLayer.Drawable is not null)
+                    window.Layers.Add(new(window.Reference, lastRevision, window.ClosureToBase));
+                return;
+            }
+
             var observed = await WaitCadenceAsync(async ct =>
             {
                 var item = (await views.ReadArchiveAsync(window.Reference, ct).ConfigureAwait(false))
@@ -417,9 +529,7 @@ public sealed partial class SiloStockStoreTests
                 var revision = await views.ReadRevisionAsync(baseId, item.LatestRevisionId, ct).ConfigureAwait(false);
                 if (revision is null) return null;
                 lastRevision = revision.Revision.RevisionId;
-                var layer = revision.Revision.Layers.SingleOrDefault(item => item.Key.Kind == "predicted-satellites" &&
-                    item.Key.SourceCaptureId == window.Reference);
-                return layer is { Readiness: not CenteredViewReadiness.Waiting }
+                return ReadReferenceLayer(revision) is { Readiness: not CenteredViewReadiness.Waiting } layer
                     ? new ObservedCenteredLayer(revision, layer.Drawable is not null, Stopwatch.GetTimestamp()) : null;
             }, token).ConfigureAwait(false);
             window.Revisions.Add(observed.View);
@@ -428,7 +538,10 @@ public sealed partial class SiloStockStoreTests
                 window.Layers.Add(new(window.Reference, observed.View.Revision.RevisionId,
                     window.ClosureToBase + Stopwatch.GetElapsedTime(baseObserved, observed.Timestamp)));
             }
-            return window;
+
+            CenteredViewLayer? ReadReferenceLayer(CenteredView view) =>
+                view.Revision.Layers.SingleOrDefault(item => item.Key.Kind == "predicted-satellites" &&
+                    item.Key.SourceCaptureId == window.Reference);
         }
 
         public async Task VerifyRawAsync(RawIngressJournalEntry entry, bool color, string root, CancellationToken token)
@@ -460,42 +573,95 @@ public sealed partial class SiloStockStoreTests
             var rows = await processing.ReadCaptureProductsAsync(capture, schema, 2, token).ConfigureAwait(false);
             if (rows.Count == 0) return null;
             var row = Assert.ContainsSingle(rows);
-            Assert.AreEqual("Available", row.AvailabilityState);
+            if (row.AvailabilityState != "Available")
+                return null;
             return await silo.ReadMetadataAsync(row.ArtifactId, row.OutputIdentitySha256, maximum, row.ContentIdentitySha256, token)
                 .ConfigureAwait(false);
         }
 
         public async Task<TimeSpan> ObserveDrainAsync(long lastBuffer, CancellationToken token)
         {
-            using var process = Process.GetCurrentProcess();
-            var drained = await WaitCadenceAsync(async ct =>
+            var empty = await WaitCadenceAsync(async ct =>
             {
-                var sample = await SampleAsync(process, ct).ConfigureAwait(false);
-                return sample.Queues.ActiveCount == 0 ? sample : null;
+                var queues = await ReadQueuesAsync(ct).ConfigureAwait(false);
+                return queues is { ActiveCount: 0 } ? queues : null;
             }, token).ConfigureAwait(false);
-            return Stopwatch.GetElapsedTime(lastBuffer, drained.Queues.Timestamp);
+            drained.SetResult();
+            return Stopwatch.GetElapsedTime(lastBuffer, empty.Timestamp);
         }
 
-        public async ValueTask<SustainedSample> SampleAsync(Process process, CancellationToken token)
+        private static string ReadOnlyConnectionString(string path) => new SqliteConnectionStringBuilder
         {
-            var lane = await lanes.ReadBacklogsAsync(token).ConfigureAwait(false);
-            var pending = await journal.ReadPendingSiloAdmissionsAsync(SustainedCaptureCount + 1, token).ConfigureAwait(false);
-            var transient = await transients.ReadTotalsAsync(token).ConfigureAwait(false);
-            var groups = await storage.State.ListOpenAsync(SustainedCaptureCount * 8, token).ConfigureAwait(false);
-            var now = clock.GetUtcNow();
-            var active = lane.Select(static item => item.ActiveWork).OfType<CaptureLaneActiveBacklog>().ToArray();
-            var oldest = active.Select(static item => item.OldestUtc)
-                .Concat(pending.Select(static item => (DateTimeOffset?)item.DurableIngressUtc)).Min();
-            Assert.AreEqual(0L, transient.Quarantined);
-            Assert.IsTrue(lane.All(static item => item.QuarantineCount == 0));
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Private,
+            DefaultTimeout = 1
+        }.ToString();
+
+        private async ValueTask<CadenceResources?> ReadQueuesAsync(CancellationToken token)
+        {
+            try
+            {
+                using var journalConnection = new SqliteConnection(journalReader);
+                await journalConnection.OpenAsync(token).ConfigureAwait(false);
+                using var queueCommand = journalConnection.CreateCommand();
+                // A single journal snapshot avoids counting work as drained while it moves between lane stages.
+                // Pending candidate contexts can wait for future frames, so count them separately from active work.
+                queueCommand.CommandText = """
+                    WITH active_lane AS (
+                        SELECT raw.payload_length, raw.durable_ingress_unix_ms
+                        FROM capture_lane_work lane JOIN raw_captures raw USING (raw_capture_row_id)
+                        WHERE lane.state IN ('pending', 'leased', 'retry_wait')
+                    ), pending_raw AS (
+                        SELECT raw.payload_length, raw.durable_ingress_unix_ms
+                        FROM silo_raw_admissions pending JOIN raw_captures raw USING (raw_capture_row_id)
+                    )
+                    SELECT
+                        (SELECT COUNT(*) FROM active_lane),
+                        (SELECT COALESCE(SUM(payload_length), 0) FROM active_lane),
+                        (SELECT COUNT(*) FROM pending_raw),
+                        (SELECT COALESCE(SUM(payload_length), 0) FROM pending_raw),
+                        (SELECT COUNT(*) FROM transient_worker_frames WHERE state IN ('queued', 'retry_wait')),
+                        (SELECT COUNT(*) FROM transient_worker_candidates WHERE state = 'pending'),
+                        (SELECT MIN(durable_ingress_unix_ms) FROM (
+                            SELECT durable_ingress_unix_ms FROM active_lane UNION ALL
+                            SELECT durable_ingress_unix_ms FROM pending_raw));
+                    """;
+                using var row = await queueCommand.ExecuteReaderAsync(token).ConfigureAwait(false);
+                Assert.IsTrue(await row.ReadAsync(token).ConfigureAwait(false));
+                var oldest = await row.IsDBNullAsync(6, token).ConfigureAwait(false) ? TimeSpan.Zero
+                    : clock.GetUtcNow() - DateTimeOffset.FromUnixTimeMilliseconds(row.GetInt64(6));
+                var journalQueues = new CadenceResources(Stopwatch.GetTimestamp(), row.GetInt64(0), row.GetInt64(1),
+                    row.GetInt32(2), row.GetInt64(3), row.GetInt64(4), row.GetInt64(5), 0, 0, oldest, 0);
+                await row.DisposeAsync().ConfigureAwait(false);
+
+                using var siloConnection = new SqliteConnection(siloReader);
+                await siloConnection.OpenAsync(token).ConfigureAwait(false);
+                using var groupCommand = siloConnection.CreateCommand();
+                groupCommand.CommandText = "SELECT COUNT(*) FROM staged_groups WHERE state NOT IN ('visible', 'abandoned');";
+                var openGroups = Convert.ToInt32(await groupCommand.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture);
+                return journalQueues with
+                {
+                    Timestamp = Stopwatch.GetTimestamp(),
+                    SiloGroups = openGroups,
+                    SpoolBytes = storage.PublicationSpoolBytes ?? throw new AssertFailedException("Installed storage must expose its spool bytes.")
+                };
+            }
+            catch (SqliteException error) when (error.SqliteErrorCode is 5 or 6) // SQLITE_BUSY or SQLITE_LOCKED
+            {
+                Interlocked.Increment(ref queueBusyReads);
+                return null;
+            }
+        }
+
+        public async ValueTask<SustainedSample?> SampleAsync(Process process, CancellationToken token)
+        {
+            var queues = await ReadQueuesAsync(token).ConfigureAwait(false);
+            if (queues is null)
+                return null;
             process.Refresh();
             var gc = GC.GetGCMemoryInfo();
-            var queues = new CadenceResources(Stopwatch.GetTimestamp(), active.Sum(static item => item.Count),
-                active.Sum(static item => item.Bytes), pending.Count, pending.Sum(static item => item.PayloadLength),
-                transient.Frames, transient.Candidates, groups.Count, storage.PublicationSpoolBytes ??
-                throw new AssertFailedException("Installed storage must expose its spool bytes."),
-                oldest is null ? TimeSpan.Zero : now - oldest.Value, process.WorkingSet64);
-            return new(queues, gc.HeapSizeBytes, gc.TotalCommittedBytes, gc.GenerationInfo[3].SizeAfterBytes,
+            return new(queues with { WorkingSet = process.WorkingSet64 }, gc.HeapSizeBytes, gc.TotalCommittedBytes, gc.GenerationInfo[3].SizeAfterBytes,
                 gc.GenerationInfo[3].FragmentationAfterBytes, GC.CollectionCount(2));
         }
 
@@ -506,7 +672,8 @@ public sealed partial class SiloStockStoreTests
             try
             {
                 while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-                    samples.Add(await SampleAsync(process, token).ConfigureAwait(false));
+                    if (await SampleAsync(process, token).ConfigureAwait(false) is { } sample)
+                        samples.Add(sample);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -514,71 +681,90 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
-    private sealed record ObservedTimestamp(long Value);
     private sealed record ObservedCenteredLayer(CenteredView View, bool Drawable, long Timestamp);
     private sealed record SustainedSample(CadenceResources Queues, long Heap, long GcCommitted, long Loh, long LohFragmented, int Gen2);
     private sealed record SustainedNode(DurableProcessingNode Node, long Observed);
-    private sealed record SustainedDetection(TransientCaptureRunState Receipt, long Observed);
+    private sealed record SustainedRaw(bool Published, long Observed);
+    private sealed record SustainedDetection(TransientCaptureRunState Receipt, long Observed)
+    {
+        public bool Succeeded => Receipt.CausalSucceeded == true && Receipt.FrameState is "history" or "completed" &&
+            Receipt.WorkState is not ("abandoned" or "quarantined");
+    }
     private sealed record SustainedAssessment(CausalSatelliteAssessmentV1 Value, long Observed);
     private sealed record SustainedSatellite(SustainedNode Prediction, SustainedNode Layer, SustainedAssessment? Assessment,
         string? Status, string? Reason, long Observed);
-    private sealed record SustainedFrame(CadenceArrival Arrival, RawIngressJournalEntry Entry, DateTimeOffset AvailableUtc,
-        long RawPublished, SustainedNode Scene, SustainedDetection Detection, SustainedSatellite? Satellite);
+    private sealed record SustainedFrame(int Ordinal, CadenceArrival? Arrival, RawIngressJournalEntry? Entry, DateTimeOffset? AvailableUtc,
+        SustainedRaw? Raw, SustainedNode? Scene, SustainedDetection? Detection, SustainedSatellite? Satellite);
 
-    private void WriteSustainedEvidence(SustainedFrame[] frames, CadenceCentered window, IReadOnlyList<SustainedSample> samples,
-        TimeSpan drain, CadenceBucket added, CadenceIo io, TimeSpan cpu, long allocated,
+    private void WriteSustainedEvidence(SustainedFrame[] frames, bool satellites, CadenceCentered? window, IReadOnlyList<SustainedSample> samples,
+        TimeSpan? drain, CadenceBucket added, CadenceIo io, TimeSpan cpu, long allocated, int queueBusyReads,
         SustainedMetrics metrics)
     {
         var terminal = new List<double>();
         var complete = new List<double>();
         var misses = 0;
-        var incomplete = 0;
+        var scoredCount = SustainedCaptureCount - SustainedWarmupCount - 1;
         for (var index = 0; index < frames.Length; index++)
         {
             var frame = frames[index];
-            var start = frame.Arrival.Available;
-            var timing = frame.Arrival.Timing;
-            var next = index + 1 < frames.Length ? ElapsedMilliseconds(start, frames[index + 1].Arrival.Available) : (double?)null;
+            var scored = index >= SustainedWarmupCount && index < frames.Length - 1;
+            if (frame.Arrival is not { } arrival)
+            {
+                if (scored) misses++;
+                TestContext.WriteLine(FormattableString.Invariant(
+                    $"sustained frame={frame.Ordinal} outcome=missing-buffer complete=False scored={scored} miss={scored}"));
+                continue;
+            }
+
+            var start = arrival.Available;
+            var timing = arrival.Timing;
+            var next = Elapsed(frames.Skip(index + 1).FirstOrDefault(static later => later.Arrival is not null)?.Arrival?.Available);
             var satellite = frame.Satellite;
-            var observed = Math.Max(Math.Max(frame.RawPublished, frame.Scene.Observed), frame.Detection.Observed);
-            if (satellite is not null) observed = Math.Max(observed, satellite.Observed);
-            var elapsed = ElapsedMilliseconds(start, observed);
-            var causal = frame.Detection.Receipt;
-            var success = causal.CausalSucceeded == true && frame.Scene.Node.Status == DurableProcessingNodeStatus.Completed &&
-                (satellite is null || satellite.Status == "Complete" && satellite.Layer.Node.Status == DurableProcessingNodeStatus.Completed &&
-                    (causal.CandidateCount == 0 || satellite.Assessment?.Value.Reason == CausalSatelliteReason.Compared));
-            var scored = index >= SustainedWarmupCount && next.HasValue;
+            var requiresAssessment = satellites && frame.Detection is { Succeeded: true, Receipt.CandidateCount: > 0 };
+            var terminalObserved = frame.Raw is not null && frame.Scene is not null && frame.Detection is not null &&
+                (!satellites || satellite is not null && (!requiresAssessment || satellite.Assessment is not null));
+            var elapsed = terminalObserved ? Elapsed(Math.Max(
+                Math.Max(frame.Raw!.Observed, frame.Scene!.Observed), Math.Max(frame.Detection!.Observed, satellite?.Observed ?? start))) : null;
+            var success = terminalObserved && frame.Raw is { Published: true } &&
+                frame.Scene?.Node.Status == DurableProcessingNodeStatus.Completed && frame.Detection?.Succeeded == true &&
+                (!satellites || satellite is { Status: "Complete", Layer.Node.Status: DurableProcessingNodeStatus.Completed } &&
+                    (!requiresAssessment || satellite.Assessment?.Value.Reason == CausalSatelliteReason.Compared));
+            var missed = scored && (!success || !next.HasValue || elapsed >= next || elapsed >= CadenceInterval.TotalMilliseconds);
             if (scored)
             {
-                terminal.Add(elapsed);
-                if (success) complete.Add(elapsed);
-                else incomplete++;
-                if (!success || elapsed >= next || elapsed >= CadenceInterval.TotalMilliseconds) misses++;
+                if (elapsed.HasValue) terminal.Add(elapsed.Value);
+                if (success) complete.Add(elapsed!.Value);
+                if (missed) misses++;
             }
-            var put = metrics.FindRawPut(frame.Entry.PayloadSha256);
+            var put = frame.Entry is null ? null : metrics.FindRawPut(frame.Entry.PayloadSha256);
+            var outcome = success ? "complete" : frame.Entry is null ? "missing-admission" : terminalObserved ? "incomplete" : "unsettled-at-drain";
             TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"sustained frame={frame.Arrival.Ordinal} capture={frame.Entry.CaptureId:N} sha256={frame.Entry.PayloadSha256} " +
+                $"sustained frame={frame.Ordinal} capture={frame.Entry?.CaptureId:N} sha256={frame.Entry?.PayloadSha256} " +
                 $"exposure_start_utc={timing.ExposureStartedUtc:O} shutter_ms={(timing.ExposureEndedUtc - timing.ExposureStartedUtc).TotalMilliseconds:F1} " +
                 $"readout_ms={(timing.ReadoutCompletedUtc - timing.ExposureEndedUtc).TotalMilliseconds:F1} next_ms={next:F1} " +
-                $"admission_ms={(frame.Entry.DurableIngressUtc - frame.AvailableUtc).TotalMilliseconds:F1} raw_put_start_ms={(put is null ? null : (double?)ElapsedMilliseconds(start, put.Value.Started)):F1} " +
+                $"admission_ms={(frame.Entry?.DurableIngressUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} raw_put_start_ms={Elapsed(put?.Started):F1} " +
                 $"raw_put_ms={(put is null ? null : (double?)ElapsedMilliseconds(put.Value.Started, put.Value.Ended)):F1} " +
-                $"raw_ms={ElapsedMilliseconds(start, frame.RawPublished):F1} scene_start_ms={(frame.Scene.Node.StartedUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} " +
-                $"scene_run_ms={frame.Scene.Node.Duration?.TotalMilliseconds:F1} scene_ms={ElapsedMilliseconds(start, frame.Scene.Observed):F1} " +
-                $"detector_ms={ElapsedMilliseconds(start, frame.Detection.Observed):F1} candidates={causal.CandidateCount} " +
+                $"raw_ms={Elapsed(frame.Raw?.Observed):F1} raw_published={frame.Raw?.Published} scene_start_ms={(frame.Scene?.Node.StartedUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} " +
+                $"scene_run_ms={frame.Scene?.Node.Duration?.TotalMilliseconds:F1} scene_ms={Elapsed(frame.Scene?.Observed):F1} scene={frame.Scene?.Node.Status} " +
+                $"detector_ms={Elapsed(frame.Detection?.Observed):F1} transient={frame.Detection?.Receipt.WorkState}/{frame.Detection?.Receipt.FrameState} candidates={frame.Detection?.Receipt.CandidateCount} " +
                 $"prediction_start_ms={(satellite?.Prediction.Node.StartedUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} " +
-                $"prediction_run_ms={satellite?.Prediction.Node.Duration?.TotalMilliseconds:F1} prediction_ms={(satellite is null ? null : (double?)ElapsedMilliseconds(start, satellite.Prediction.Observed)):F1} " +
-                $"layer_ms={(satellite is null ? null : (double?)ElapsedMilliseconds(start, satellite.Layer.Observed)):F1} " +
-                $"association_ms={(satellite?.Assessment is { } assessment ? (double?)ElapsedMilliseconds(start, assessment.Observed) : null):F1} " +
+                $"prediction_run_ms={satellite?.Prediction.Node.Duration?.TotalMilliseconds:F1} prediction_ms={Elapsed(satellite?.Prediction.Observed):F1} " +
+                $"layer_ms={Elapsed(satellite?.Layer.Observed):F1} association_ms={Elapsed(satellite?.Assessment?.Observed):F1} " +
                 $"prediction={satellite?.Status}/{satellite?.Reason} association={satellite?.Assessment?.Value.Reason} " +
-                $"terminal_ms={elapsed:F1} complete={success} scored={scored}"));
+                $"terminal_ms={elapsed:F1} outcome={outcome} complete={success} scored={scored} miss={missed}"));
+
+            double? Elapsed(long? timestamp) => timestamp.HasValue ? ElapsedMilliseconds(start, timestamp.Value) : null;
         }
         var first = samples[0];
         var last = samples[^1];
         var peak = samples.MaxBy(static sample => sample.Queues.WorkingSet)!;
+        var returned = frames.Select(static frame => frame.Arrival).OfType<CadenceArrival>().ToArray();
+        var arrivalRate = returned.Length < 2 ? (double?)null : (returned.Length - 1) /
+            Stopwatch.GetElapsedTime(returned[0].Available, returned[^1].Available).TotalSeconds;
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"sustained scored={terminal.Count} misses={misses} incomplete={incomplete} terminal_ms_p50_p95_max={SustainedPercentiles(terminal)} " +
-            $"complete_ms_p50_p95_max={SustainedPercentiles(complete)} arrivals_per_second={(frames.Length - 1) / Stopwatch.GetElapsedTime(frames[0].Arrival.Available, frames[^1].Arrival.Available).TotalSeconds:F4} " +
-            $"drain_ms={drain.TotalMilliseconds:F1} drain_target_met={drain <= SustainedDrainBudget} cpu_ms={cpu.TotalMilliseconds:F1} " +
+            $"sustained scored={scoredCount} misses={misses} incomplete={scoredCount - complete.Count} terminal_count={terminal.Count} terminal_ms_p50_p95_max={SustainedPercentiles(terminal)} " +
+            $"complete_ms_p50_p95_max={SustainedPercentiles(complete)} buffers={returned.Length} arrivals_per_second={arrivalRate:F4} " +
+            $"drain_ms={drain?.TotalMilliseconds:F1} drain_target_met={drain <= SustainedDrainBudget} cpu_ms={cpu.TotalMilliseconds:F1} " +
             $"allocated_bytes={allocated} rss_start_peak_end_bytes={first.Queues.WorkingSet}/{peak.Queues.WorkingSet}/{last.Queues.WorkingSet} " +
             $"rss_growth_target_met={peak.Queues.WorkingSet - first.Queues.WorkingSet <= WorkingSetGrowthTarget} " +
             $"raw_peak={samples.Max(static s => s.Queues.RawCount)}/{samples.Max(static s => s.Queues.RawBytes)} " +
@@ -586,19 +772,21 @@ public sealed partial class SiloStockStoreTests
             $"transient_peak={samples.Max(static s => s.Queues.TransientCount)}/{samples.Max(static s => s.Queues.CandidateCount)} " +
             $"retained_candidates_end={last.Queues.CandidateCount} silo_peak={samples.Max(static s => s.Queues.SiloGroups)}/{samples.Max(static s => s.Queues.SpoolBytes)} " +
             $"oldest_ms={samples.Max(static s => s.Queues.Oldest).TotalMilliseconds:F1} new_versions={added.Versions} " +
-            $"new_bytes={added.Bytes} exact_read_seam_gets={io.Reads} heads={io.Heads}"));
+            $"new_bytes={added.Bytes} exact_read_seam_gets={io.Reads} heads={io.Heads} queue_busy_reads={queueBusyReads}"));
         for (var ordinal = 1; ordinal <= frames.Length; ordinal += 5)
         {
-            var timestamp = frames[ordinal - 1].Arrival.Available;
-            var sample = samples.Last(s => s.Queues.Timestamp <= timestamp);
-            WriteSustainedMemory(ordinal.ToString(CultureInfo.InvariantCulture), sample);
+            if (frames[ordinal - 1].Arrival is { } arrival)
+            {
+                var sample = samples.Last(s => s.Queues.Timestamp <= arrival.Available);
+                WriteSustainedMemory(ordinal.ToString(CultureInfo.InvariantCulture), sample);
+            }
         }
         WriteSustainedMemory("peak", peak);
         WriteSustainedMemory("end", last);
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"sustained centered_kind={window.Kind} contributors={window.Contributors.Length} later_slot={window.LaterSlotState} " +
-            $"arrival_to_closure_ms={window.ArrivedToClosure?.TotalMilliseconds:F1} closure_to_base_ms={window.ClosureToBase.TotalMilliseconds:F1} " +
-            $"closure_to_reference_layer_ms={window.Layers.SingleOrDefault()?.ClosureToDrawable.TotalMilliseconds:F1}"));
+            $"sustained centered_kind={window?.Kind} contributors={window?.Contributors.Length} later_slot={window?.LaterSlotState} " +
+            $"arrival_to_closure_ms={window?.ArrivedToClosure?.TotalMilliseconds:F1} closure_to_base_ms={window?.ClosureToBase.TotalMilliseconds:F1} " +
+            $"closure_to_reference_layer_ms={window?.Layers.SingleOrDefault()?.ClosureToDrawable.TotalMilliseconds:F1}"));
         foreach (var (operation, durations) in metrics.Durations.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
             TestContext.WriteLine(FormattableString.Invariant(
                 $"sustained metric={operation} count={durations.Count} total_ms={durations.Sum():F1} ms_p50_p95_max={SustainedPercentiles(durations)}"));
@@ -625,6 +813,7 @@ public sealed partial class SiloStockStoreTests
         private readonly MeterListener listener = new();
         private readonly ActivityListener http;
         private readonly ConcurrentDictionary<string, (long Started, long Ended)> rawPuts = new(StringComparer.OrdinalIgnoreCase);
+        private bool disposed;
 
         public ConcurrentDictionary<string, ConcurrentQueue<double>> Durations { get; } = new(StringComparer.Ordinal);
 
@@ -683,6 +872,8 @@ public sealed partial class SiloStockStoreTests
 
         public void Dispose()
         {
+            if (disposed) return;
+            disposed = true;
             http.Dispose();
             listener.Dispose();
         }

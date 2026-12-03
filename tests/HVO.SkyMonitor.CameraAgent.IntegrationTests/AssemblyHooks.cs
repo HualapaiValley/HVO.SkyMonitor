@@ -1,3 +1,4 @@
+using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading.Tasks;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
@@ -14,11 +15,16 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 [TestClass]
 public sealed class AssemblyHooks
 {
+    internal const string SustainedCadenceOptIn = "HVO_RUN_SILO_SUSTAINED_CADENCE_1395";
+
     internal static CameraAgentIntegrationFixture Fixture { get; private set; } = null!;
 
     [AssemblyInitialize]
     public static async Task AssemblyInitialize(TestContext context)
     {
+        if (Environment.GetEnvironmentVariable(SustainedCadenceOptIn) == "1")
+            return;
+
         Fixture = new CameraAgentIntegrationFixture();
         await Fixture.InitializeAsync().ConfigureAwait(false);
     }
@@ -26,7 +32,7 @@ public sealed class AssemblyHooks
     [AssemblyCleanup]
     public static void AssemblyCleanup()
     {
-        try { Fixture.Dispose(); }
+        try { Fixture?.Dispose(); }
         finally { SiloInfrastructureFixture.ReleaseTemporaryRoots(); }
     }
 }
