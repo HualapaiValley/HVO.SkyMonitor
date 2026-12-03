@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -56,16 +57,13 @@ public sealed partial class SiloStockStoreTests
     [DataRow(true, true, DisplayName = "SatelliteCadenceW2Installed")]
     public async Task SatelliteCadencePublishesExactInstalledProducts(bool color, bool satellites)
     {
-        // Coverlet injects a tracker type into each product module it actually instruments.
-        var coverageInstrumented = typeof(SiloS3ObjectStore).Assembly.DefinedTypes
-            .Any(static type => type.Namespace == "Coverlet.Core.Instrumentation.Tracker");
+        var coverageInstrumented = IsCoverletInstrumented(typeof(SiloS3ObjectStore).Assembly.DefinedTypes);
         var drainLimit = GetCadenceDrainLimit(color, coverageInstrumented);
         TestContext.WriteLine(FormattableString.Invariant(
             $"cadence coverage_instrumented={(coverageInstrumented ? "true" : "false")} drain_limit_ms={drainLimit.TotalMilliseconds:F0}"));
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        // Keep a separate readback margin for full-size W2. Product timing and the
-        // post-capture drain are measured against their own limits below.
-        deadline.CancelAfter(color ? CadenceCaptureLimit + drainLimit + TimeSpan.FromMinutes(1) : CadenceCaptureLimit);
+        // The case timer starts before setup, so leave room for setup and exact readback.
+        deadline.CancelAfter(GetCadenceCaseLimit(drainLimit));
         var token = deadline.Token;
         var arrivals = new CadenceArrivals();
         var orbit = await CadenceOrbit.LoadAsync(arrivals, token).ConfigureAwait(false);
@@ -229,8 +227,41 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
+    private static TimeSpan GetCadenceCaseLimit(TimeSpan drainLimit) =>
+        CadenceCaptureLimit + drainLimit + TimeSpan.FromMinutes(1);
+
     private static TimeSpan GetCadenceDrainLimit(bool color, bool coverageInstrumented) =>
         color && coverageInstrumented ? InstrumentedW2DrainLimit : CadenceDrainLimit;
+
+    // Coverlet injects a tracker type into each product module it actually instruments.
+    private static bool IsCoverletInstrumented(IEnumerable<Type> types) =>
+        types.Any(static type => type.Namespace == "Coverlet.Core.Instrumentation.Tracker");
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [DataRow(false, false, 300)]
+    [DataRow(false, true, 300)]
+    [DataRow(true, false, 300)]
+    [DataRow(true, true, 390)]
+    public void SatelliteCadenceCaseDeadlineAllowsCaptureDrainAndReadback(bool color, bool coverageInstrumented, int seconds)
+    {
+        var caseLimit = GetCadenceCaseLimit(GetCadenceDrainLimit(color, coverageInstrumented));
+
+        Assert.IsGreaterThan(CadenceCaptureLimit, caseLimit);
+        Assert.AreEqual(TimeSpan.FromSeconds(seconds), caseLimit);
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    [DataRow("Coverlet.Core.Instrumentation.Tracker", true)]
+    [DataRow("Coverlet.Core.Instrumentation.Tracker.Other", false)]
+    public void SatelliteCadenceDetectsOnlyCoverletTrackerNamespace(string typeNamespace, bool expected) =>
+        Assert.AreEqual(expected, IsCoverletInstrumented([typeof(object), new CadenceTypeWithNamespace(typeNamespace)]));
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public void SatelliteCadenceIgnoresUninstrumentedAssembly() =>
+        Assert.IsFalse(IsCoverletInstrumented(typeof(object).Assembly.DefinedTypes));
 
     [TestMethod]
     [TestCategory("Unit")]
@@ -445,6 +476,11 @@ public sealed partial class SiloStockStoreTests
             if (await read(token).ConfigureAwait(false) is { } result) return result;
             await Task.Delay(CadencePoll, token).ConfigureAwait(false);
         }
+    }
+
+    private sealed class CadenceTypeWithNamespace(string typeNamespace) : TypeDelegator(typeof(object))
+    {
+        public override string Namespace => typeNamespace;
     }
 
     private sealed class CadenceClock : TimeProvider
