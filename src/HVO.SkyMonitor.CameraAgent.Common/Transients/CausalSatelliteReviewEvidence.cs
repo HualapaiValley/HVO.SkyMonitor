@@ -11,7 +11,7 @@ internal sealed record CausalReviewSlot(int Ordinal, Guid CandidateId, Guid Even
 
 internal sealed record CausalReviewBinding(CausalSatelliteCaptureV1 Capture, TransientCandidateExtractionDescriptorV1 Receipt,
     TransientCandidateV1 Candidate, Guid ObservationId, IReadOnlyList<Guid> OrderedObservationIds,
-    TransientDetectorInputDescriptorV1? Detector);
+    TransientDetectorInputDescriptorV1? Detector, string? FrameReason = null);
 
 internal sealed record CausalReviewFit(MeasuredAstrometrySolutionV1 Solution, AstrometricMapping Mapping, DateTimeOffset CommittedUtc);
 
@@ -54,7 +54,7 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection
             throw CausalReviewException.Unavailable("The causal raw source or its allocation is unavailable.");
         var manifest = await ReadTrailManifestAsync(connection, source.CaptureId, token).ConfigureAwait(false);
         if (manifest is null) throw CausalReviewException.Unavailable("The raw capture manifest could not be verified.");
-        var (extraction, slots) = await SqliteTransientRuntimeStore.ReadCausalReviewAllocationAsync(connection,
+        var (extraction, slots, frameReason) = await SqliteTransientRuntimeStore.ReadCausalReviewAllocationAsync(connection,
             candidateId, source.CaptureId, source.ArtifactId, token).ConfigureAwait(false);
         if (extraction is null) throw CausalReviewException.Unavailable("The causal extraction receipt is unavailable.");
         var center = extraction.OrderedSources.Single(value => value.Position == TransientTemporalPosition.N).Source;
@@ -75,15 +75,9 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection
                 s.EventId == extraction.Candidates[i].EventId && s.ReceiptSha256 == slot.ReceiptSha256 && s.ObservationId != Guid.Empty).All(valid => valid) &&
             slots.Select(s => s.ObservationId).Distinct().Count() == slots.Count
                 ? slots.Select(s => s.ObservationId).ToArray() : [];
-        var layout = manifest.Descriptor.Layout;
-        TransientDetectorInputDescriptorV1? detector = null;
-        if (layout.BlackLevel is >= 0 and <= ushort.MaxValue and { } black && black == Math.Truncate(black) &&
-            layout.WhiteLevel is >= 0 and <= ushort.MaxValue and { } white && white == Math.Truncate(white))
-            detector = TransientDetectorInputMetadata.Restore(center, layout, new((ushort)black, (ushort)white, (ushort)white),
-                CameraAgentRecipeExecutionAdapter.CreateCompatibility(manifest.Descriptor), extraction.SaturationMaskChecksumSha256,
-                extraction.TargetDetectorInputIdentitySha256);
+        var detector = TransientDetectorRuntime.RestoreInput(manifest.Descriptor, center, extraction);
         return new(CausalSatelliteCaptureV1.FromDescriptor(manifest.Descriptor), extraction, extraction.Candidates[slot.Ordinal],
-            slot.ObservationId, ordered, detector);
+            slot.ObservationId, ordered, detector, frameReason);
     }
 }
 

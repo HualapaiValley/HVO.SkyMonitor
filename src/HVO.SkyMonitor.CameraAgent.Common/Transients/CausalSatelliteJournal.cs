@@ -43,6 +43,8 @@ internal sealed partial class CausalSatelliteJournal(string rawIngressRoot) : IC
     internal async ValueTask<(CausalSatelliteWorkState State, bool Inserted)> AdmitAsync(CausalSatelliteExtractionV1 input,
         DateTimeOffset now, DateTimeOffset expires, CancellationToken cancellationToken)
     {
+        if (input.Extraction.Background.Kind != TransientTemporalBackgroundKind.CausalProvisional || input.Extraction.CenteredContextConverged)
+            throw new ArgumentException("Live satellite work requires a causal extraction.", nameof(input));
         var bytes = HVO.SkyMonitor.Astronomy.OrbitalContract.SerializeCanonical(input);
         if (bytes.Length > MaximumWorkBytes)
             throw new ArgumentException("Causal satellite job exceeds the journal byte limit.", nameof(input));

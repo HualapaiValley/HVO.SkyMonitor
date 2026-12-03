@@ -145,19 +145,22 @@ internal sealed partial class CausalSatelliteCoordinator(CausalSatelliteJournal 
     internal bool IsEnabled => hostOptions.Value.TransientDetection.CausalSatelliteAssociationEnabled &&
         hostOptions.Value.TransientDetection.Mode == TransientOperatingMode.Edge;
 
-    internal async ValueTask AdmitAsync(CausalSatelliteExtractionV1 input, CancellationToken cancellationToken)
+    internal async ValueTask<bool> AdmitAsync(CausalSatelliteExtractionV1 input, CancellationToken cancellationToken,
+        DateTimeOffset? expiresUtc = null)
     {
         var now = clock.GetUtcNow();
         try
         {
-            var (state, inserted) = await journal.AdmitAsync(input, now, now + WorkLifetime, cancellationToken).ConfigureAwait(false);
+            var (state, inserted) = await journal.AdmitAsync(input, now, expiresUtc ?? now + WorkLifetime, cancellationToken).ConfigureAwait(false);
             if (inserted && state == CausalSatelliteWorkState.Dropped)
                 Work.Add(1, new KeyValuePair<string, object?>("outcome", "queue-full"));
+            return true;
         }
         catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
         {
             Work.Add(1, new KeyValuePair<string, object?>("outcome", "admission-failed"));
             Failed(logger, error);
+            return false;
         }
     }
 
