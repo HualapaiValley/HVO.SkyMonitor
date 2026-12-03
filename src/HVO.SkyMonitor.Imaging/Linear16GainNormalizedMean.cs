@@ -153,9 +153,9 @@ public static class Linear16GainNormalizedMean
             maximumSumMagnitude += (Int128)input.ElectronsPerAduScaled * MaximumScaledSignal;
         }
 
-        var output = new byte[photosites * 2];
-        var validCounts = new ushort[photosites];
-        var noCoverage = new byte[photosites];
+        var output = GC.AllocateUninitializedArray<byte>(photosites * 2);
+        var validCounts = GC.AllocateUninitializedArray<ushort>(photosites);
+        var noCoverage = GC.AllocateUninitializedArray<byte>(photosites);
         var blockLength = Math.Min(workingPhotosites, photosites);
         var useLongSums = maximumSumMagnitude <= long.MaxValue / outputScale &&
             (Int128)inputs.Count * referenceElectronsPerAduScaled <= MaximumLongRoundingDenominator;
@@ -181,7 +181,7 @@ public static class Linear16GainNormalizedMean
             AlgorithmVersion);
     }
 
-    private static (int NoCoverageCount, int ClippedLowCount, int ClippedHighCount) FillOutput<TSum>(
+    internal static (int NoCoverageCount, int ClippedLowCount, int ClippedHighCount) FillOutput<TSum>(
         IReadOnlyList<GainNormalizedMeanInput> inputs,
         long referenceElectronsPerAduScaled,
         int outputScale,
@@ -209,6 +209,9 @@ public static class Linear16GainNormalizedMean
                 var sums = rented.AsSpan(0, length);
                 sums.Clear();
                 var counts = validCounts.Slice(start, length);
+                // Accumulation increments counts and only missing photosites set a mask byte.
+                counts.Clear();
+                noCoverage.Slice(start, length).Clear();
                 for (var inputIndex = 0; inputIndex < inputs.Count; inputIndex++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -221,6 +224,7 @@ public static class Linear16GainNormalizedMean
                     var count = counts[index];
                     if (count == 0)
                     {
+                        BinaryPrimitives.WriteUInt16LittleEndian(output[(photosite * 2)..], 0);
                         noCoverage[photosite] = 1;
                         noCoverageCount++;
                         continue;
