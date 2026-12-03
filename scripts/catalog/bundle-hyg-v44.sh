@@ -161,9 +161,9 @@ bundle_stage() {
     trap 'interrupted=130' INT
     trap 'interrupted=143' TERM
     staging="$(trap '' HUP INT TERM; mktemp -d -- "./$1.XXXXXX")" || status=$?
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'trap "" HUP INT TERM; exit 129' HUP
+    trap 'trap "" HUP INT TERM; exit 130' INT
+    trap 'trap "" HUP INT TERM; exit 143' TERM
     (( interrupted == 0 )) || exit "$interrupted"
     (( status == 0 )) || return "$status"
 }

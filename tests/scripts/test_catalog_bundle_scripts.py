@@ -280,6 +280,15 @@ fi
                 self.assert_success(self.invoke(bundle, self.database, output), bundle, output)
         self.assertEqual(set(self.work.iterdir()), {self.database, *(self.work / b.recipe for b in BUNDLES)})
 
+    def test_relative_operands_from_a_symlinked_working_directory(self):
+        work_link = self.root / "work link"
+        work_link.symlink_to(self.work, target_is_directory=True)
+        for bundle in BUNDLES:
+            with self.subTest(recipe=bundle.recipe):
+                result = self.invoke(bundle, self.database.name, bundle.recipe, cwd=work_link, PWD=str(work_link))
+                self.assert_success(result, bundle, self.work / bundle.recipe)
+        self.assertEqual(set(self.work.iterdir()), {self.database, *(self.work / b.recipe for b in BUNDLES)})
+
     def test_leading_dashes_special_characters_and_safe_parent_traversal(self):
         database = self.work / "-input [é]'\\\t\n"
         database.write_bytes(self.database_bytes)
@@ -354,6 +363,15 @@ fi
         self.assertEqual((existing / "sentinel").read_bytes(), b"retain this")
         self.assertEqual(self.database.read_bytes(), self.database_bytes)
 
+    def test_rejects_invalid_database_paths_before_normalizing(self):
+        for bundle in BUNDLES:
+            for operand in ("input.sqlite/", "absent/../input.sqlite"):
+                with self.subTest(recipe=bundle.recipe, operand=operand):
+                    status, stdout, stderr = self.invoke(bundle, operand, "new/out")
+                    self.assertEqual((status, stdout), (1, ""), stderr)
+                    self.assertIn(operand, stderr)
+                    self.assertEqual(set(self.work.iterdir()), {self.database})
+
     def test_wrong_sqlite_version_and_corrupt_topology(self):
         for bundle in BUNDLES:
             with self.subTest(recipe=bundle.recipe):
@@ -377,6 +395,13 @@ fi
                 ))
         self.assertEqual(set(self.work.iterdir()), {self.database})
 
+    def test_composed_requires_cmp_before_building(self):
+        (self.bin / "cmp").unlink()
+        self.assertEqual(self.invoke(COMPOSED, self.database, "new/out"), (
+            1, "", "catalog error: missing required command: cmp\n",
+        ))
+        self.assertEqual(set(self.work.iterdir()), {self.database})
+
     def test_bad_database_and_notices_leave_no_bundle(self):
         bad_database = self.work / "invalid.sqlite"
         bad_database.write_bytes(b"bad")
@@ -398,10 +423,30 @@ fi
                 ))
                 self.assertEqual(set(self.work.iterdir()), {self.database, bad_database})
 
+    def test_composed_rejects_corrupt_attribution_before_staging(self):
+        attribution = self.checkout / COMPOSED.notices["ATTRIBUTION-HYG-OPENNGC.md"]
+        attribution.write_bytes(b"!" + attribution.read_bytes()[1:])
+        self.assertEqual(self.invoke(COMPOSED, self.database, "new/out"), (
+            1, "", "catalog error: composed catalog attribution source SHA-256 does not match its manifest\n",
+        ))
+        self.assertEqual(set(self.work.iterdir()), {self.database})
+
     def test_subprocess_failures_discard_partial_output(self):
+        self.install_tool("stdin-path", r'''
+import fcntl
+import os
+import sys
+
+try:
+    path = os.readlink(b"/proc/self/fd/0")
+except FileNotFoundError:
+    # macOS F_GETPATH writes a NUL-terminated path into a MAXPATHLEN buffer.
+    path = fcntl.fcntl(0, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+sys.stdout.buffer.write(path + b"\n")
+''', python=True)
         self.install_tool("sha256sum", r'''
 if [[ $# == 0 ]]; then
-    path="$(realpath -- "/proc/$$/fd/0")"
+    path="$(stdin-path)"
 else
     path="${!#}"
 fi
@@ -417,8 +462,7 @@ exec "$REAL_SHA256SUM" "$@"
 ''')
         self.install_tool("wc", r'''
 "$REAL_WC" "$@"
-path="$(realpath -- "/proc/$$/fd/0")"
-if [[ "$BUNDLE_FAULT" == length || ( "$BUNDLE_FAULT" == manifest-length && "$path" == */manifest.json ) ]]; then
+if [[ "$BUNDLE_FAULT" == length || ( "$BUNDLE_FAULT" == manifest-length && "$(stdin-path)" == */manifest.json ) ]]; then
     printf 'wc: injected failure\n' >&2
     exit 74
 fi
@@ -513,37 +557,52 @@ fi
                     outputs.add(output)
                     self.assertEqual(set(self.work.iterdir()), {self.database, *outputs})
 
-    def test_parent_replaced_with_symlink_during_staging(self):
+    def test_parent_replaced_during_staging(self):
         self.install_tool("sync", r'''
 if [[ "${!#}" == */manifest.json ]]; then
     mv -T -- "$SWAP_PARENT" "$SWAP_PARENT.moved"
-    "$REAL_LN" -s -- "$BUNDLE_PARENT" "$SWAP_PARENT"
+    if [[ "$BUNDLE_FAULT" == symlink ]]; then
+        "$REAL_LN" -s -- "$BUNDLE_PARENT" "$SWAP_PARENT"
+    else
+        mkdir -- "$SWAP_PARENT"
+    fi
 fi
 ''')
         for bundle in BUNDLES:
-            with self.subTest(recipe=bundle.recipe):
-                parent = self.work / bundle.recipe
-                parent.mkdir()
-                self.assertEqual(self.invoke(
-                    bundle, self.database, parent / "output",
-                    SWAP_PARENT=str(parent),
-                ), (1, "", f"catalog error: output bundle path contains a symbolic link: {parent}\n"))
-                self.assertEqual(parent.readlink(), self.work)
-                self.assertEqual(set(parent.with_suffix(".moved").iterdir()), set())
-                self.assertFalse((self.work / "output").exists())
+            for replacement in ("symlink", "directory"):
+                with self.subTest(recipe=bundle.recipe, replacement=replacement):
+                    parent = self.work / f"{bundle.recipe}-{replacement}"
+                    parent.mkdir()
+                    result = self.invoke(
+                        bundle, self.database, parent / "output",
+                        fault=replacement, SWAP_PARENT=str(parent),
+                    )
+                    if replacement == "symlink":
+                        diagnostic = "output bundle path contains a symbolic link"
+                        self.assertEqual(parent.readlink(), self.work)
+                    else:
+                        diagnostic = "output parent is not a safe directory"
+                        self.assertEqual(set(parent.iterdir()), set())
+                    self.assertEqual(result, (1, "", f"catalog error: {diagnostic}: {parent}\n"))
+                    self.assertEqual(set(parent.with_suffix(".moved").iterdir()), set())
+                    self.assertFalse((self.work / "output").exists())
 
-    def assert_cancelled(self, bundle, sig, *, release_mktemp=False):
+    def assert_cancelled(self, bundle, sig, *, release_child=False, shell_only=False):
         self.marker.unlink(missing_ok=True)
         self.release.unlink(missing_ok=True)
         parent = self.work / f"{bundle.recipe}-{sig.name}"
         parent.mkdir()
         with self.launch(self.checkout / bundle.script, self.database, parent / "out") as child:
             self.wait_for_marker(child)
-            os.killpg(child.pid, sig)
-            if release_mktemp:
+            if shell_only:
+                child.send_signal(sig)
+            else:
+                os.killpg(child.pid, sig)
+            if release_child:
                 self.release.touch()
-            self.assertEqual(self.result(child), (128 + sig, "", ""))
+            result = self.result(child)
         self.assertEqual(set(parent.iterdir()), set())
+        self.assertEqual(result, (128 + sig, "", ""))
 
     def test_signals_clean_up_a_partially_copied_bundle(self):
         self.install_tool("cp", r'''
@@ -564,9 +623,10 @@ signal.pause()
                 with self.subTest(recipe=bundle.recipe, signal=sig.name):
                     self.assert_cancelled(bundle, sig)
 
-    def test_signals_during_temporary_directory_allocation(self):
-        self.install_tool("mktemp", r'''
-"$REAL_MKTEMP" "$@"
+    def test_shell_signals_cancel_even_when_copy_succeeds(self):
+        self.install_tool("cp", r'''
+trap '' HUP INT TERM
+"$REAL_CP" "$@"
 : > "$BUNDLE_MARKER"
 while [[ ! -e "$BUNDLE_RELEASE" ]]; do
     sleep 0.01
@@ -575,7 +635,21 @@ done
         for bundle in BUNDLES:
             for sig in sorted(SIGNALS):
                 with self.subTest(recipe=bundle.recipe, signal=sig.name):
-                    self.assert_cancelled(bundle, sig, release_mktemp=True)
+                    self.assert_cancelled(bundle, sig, release_child=True, shell_only=True)
+
+    def test_signals_during_temporary_directory_allocation(self):
+        self.install_tool("mktemp", r'''
+staging="$("$REAL_MKTEMP" "$@")"
+: > "$BUNDLE_MARKER"
+while [[ ! -e "$BUNDLE_RELEASE" ]]; do
+    sleep 0.01
+done
+printf '%s\n' "$staging"
+''')
+        for bundle in BUNDLES:
+            for sig in sorted(SIGNALS):
+                with self.subTest(recipe=bundle.recipe, signal=sig.name):
+                    self.assert_cancelled(bundle, sig, release_child=True)
 
 
 if __name__ == "__main__":
