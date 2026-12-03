@@ -1,0 +1,256 @@
+{
+  "schemaVersion": "hvo-installed-sky-context-evidence-v1",
+  "runId": "synthetic-example-v1",
+  "executionMode": "synthetic-example",
+  "verdict": "fail",
+  "virtualization": "unknown",
+  "window": {
+    "startedUtc": "2026-12-02T00:00:00.1Z",
+    "endedUtc": "2026-12-03T12:00:00.000000001Z"
+  },
+  "note": "All run identities and observations are invented. Both enabled arms scored degraded inputs within their capture blocks. One W2 enabled exposure with withheld time inputs returned an on-time incomplete status and counts as a five-second deadline miss. The hashed schema demonstrates bundle validation.",
+  "disclaimer": "Synthetic schema validation fixture only — NOT a live-sky or installed-hardware qualification run.",
+  "software": {
+    "baselineCommitSha": "1111111111111111111111111111111111111111",
+    "candidateCommitSha": "2222222222222222222222222222222222222222",
+    "releaseVersion": "synthetic-release",
+    "cameraAgentImageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "siloImageSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "releaseChecksumsSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "phases": {
+    "orbitalCatalog": {
+      "verdict": "blocked",
+      "results": {
+        "datasetKey": "celestrak:gp:active",
+        "attribution": "US Space Force / Space-Track public GP data via CelesTrak",
+        "snapshotManifestSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "rawPayloadSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "normalizedPayloadSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "firstRetrievedUtc": "2026-12-02T00:05:00.1Z",
+        "lastRetrievedUtc": "2026-12-02T06:05:00.123456789Z",
+        "successfulFetchCount": 2,
+        "minimumAttemptGapSeconds": 21600,
+        "nonCompliantFetchCount": 0,
+        "providerHaltAndBackoffVerified": true,
+        "staleAndExpiredWithheld": true,
+        "offlineCacheVerified": true
+      }
+    },
+    "propagationTiming": {
+      "verdict": "blocked",
+      "results": {
+        "arrivalToPublicationP95Seconds": 4.6,
+        "withheldTimeReason": "TimeInputsUnavailable:Disabled",
+        "withheldTimeCaptureCount": 1,
+        "fabricatedTrackOnMissingTimeCount": 0,
+        "drawableOverlayOnMissingTimeCount": 0,
+        "withheldRawReopened": true,
+        "recoveryExactCaptureObserved": true,
+        "trackReplayByteIdentical": true
+      }
+    },
+    "transientCorrelation": {
+      "verdict": "blocked",
+      "results": {
+        "comparedLocalCandidateCount": 12,
+        "originalRevisionSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reopenedOriginalRevisionSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "retrospectiveRevisionSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "retriedRevisionSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "originalRevisionShaPreserved": true,
+        "originalRevisionOverwrittenCount": 0,
+        "originalDecisionHistoryPreserved": true,
+        "interruptedRetryIdempotent": true
+      }
+    },
+    "measuredAssociation": {
+      "verdict": "blocked",
+      "results": {
+        "measuredMatchCount": 20,
+        "cloudMaskedCount": 2,
+        "horizonObstructedCount": 3,
+        "noMeasuredSourceCount": 4,
+        "centroidRmsPixels": 0.38,
+        "maxCentroidRmsPixels": 0.8,
+        "medianMeasuredSnr": 18,
+        "minMedianMeasuredSnr": 10,
+        "replaySvgByteIdentical": true,
+        "replaySvgMismatchCount": 0,
+        "associationReplayIdentityPreserved": true
+      }
+    },
+    "configuredCadence": {
+      "verdict": "fail",
+      "declaredProfiles": ["w1", "w2"],
+      "unqualifiedProfiles": [],
+      "results": {
+        "droppedCaptureCount": 0,
+        "w1": {
+          "hardwareProfile": "synthetic-w1",
+          "architecture": "amd64",
+          "targetIntervalSeconds": 5,
+          "baselineConfigurationSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+          "enabledConfigurationSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+          "budgets": {
+            "minimumMeasuredCaptures": 30,
+            "minimumWindowSeconds": 3600,
+            "maxStartIntervalSeconds": 5.5,
+            "maxDrainSeconds": 60,
+            "maxSpoolBytes": 2147483648,
+            "maxRssGrowthBytes": 1610612736,
+            "maxHostCpuPercent": 85,
+            "minAvailableRamBytes": 2147483648,
+            "minFreeDiskBytes": 10737418240,
+            "maxClosureToBaseSeconds": 1,
+            "maxClosureToDrawableSeconds": 2
+          },
+          "baseline": {
+            "observedSeconds": 3690,
+            "scheduledCaptureCount": 739,
+            "completedCaptureCount": 739,
+            "exactRawReopenCount": 739,
+            "scoredCaptureCount": 735,
+            "arrivalToPublicationP50Seconds": 2.1,
+            "arrivalToPublicationP95Seconds": 2.6,
+            "arrivalToPublicationMaxSeconds": 2.8,
+            "deadlineMissCount": 0,
+            "degradedInputCaptureCount": 0,
+            "degradedInputIncompleteCount": 0,
+            "cadenceViolationCount": 0,
+            "silentDegradationCount": 0,
+            "scoredCenteredWindowCount": 735,
+            "nPlus2EarlyClosureCount": 0,
+            "drawableLayerCount": 0,
+            "centeredBudgetMissCount": 0,
+            "maxClosureToBaseSeconds": 0.8,
+            "maxClosureToDrawableSeconds": 0,
+            "drainSeconds": 10,
+            "peakSpoolBytes": 33554432,
+            "initialRssBytes": 700000000,
+            "peakRssBytes": 1300000000,
+            "peakHostCpuPercent": 51,
+            "minAvailableRamBytes": 4500000000,
+            "minFreeDiskBytes": 20000000000,
+            "pendingWorkAtDrain": 0
+          },
+          "enabled": {
+            "observedSeconds": 3690,
+            "scheduledCaptureCount": 739,
+            "completedCaptureCount": 739,
+            "exactRawReopenCount": 739,
+            "scoredCaptureCount": 735,
+            "arrivalToPublicationP50Seconds": 2.9,
+            "arrivalToPublicationP95Seconds": 3.5,
+            "arrivalToPublicationMaxSeconds": 4.2,
+            "deadlineMissCount": 0,
+            "degradedInputCaptureCount": 13,
+            "degradedInputIncompleteCount": 0,
+            "cadenceViolationCount": 0,
+            "silentDegradationCount": 0,
+            "scoredCenteredWindowCount": 735,
+            "nPlus2EarlyClosureCount": 0,
+            "drawableLayerCount": 735,
+            "centeredBudgetMissCount": 0,
+            "maxClosureToBaseSeconds": 0.8,
+            "maxClosureToDrawableSeconds": 1.6,
+            "drainSeconds": 10,
+            "peakSpoolBytes": 33554432,
+            "initialRssBytes": 700000000,
+            "peakRssBytes": 1300000000,
+            "peakHostCpuPercent": 51,
+            "minAvailableRamBytes": 4500000000,
+            "minFreeDiskBytes": 20000000000,
+            "pendingWorkAtDrain": 0
+          }
+        },
+        "w2": {
+          "hardwareProfile": "synthetic-w2",
+          "architecture": "amd64",
+          "targetIntervalSeconds": 5,
+          "baselineConfigurationSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+          "enabledConfigurationSha256": "6666666666666666666666666666666666666666666666666666666666666666",
+          "budgets": {
+            "minimumMeasuredCaptures": 30,
+            "minimumWindowSeconds": 3600,
+            "maxStartIntervalSeconds": 5.5,
+            "maxDrainSeconds": 60,
+            "maxSpoolBytes": 2147483648,
+            "maxRssGrowthBytes": 1610612736,
+            "maxHostCpuPercent": 85,
+            "minAvailableRamBytes": 2147483648,
+            "minFreeDiskBytes": 10737418240,
+            "maxClosureToBaseSeconds": 1,
+            "maxClosureToDrawableSeconds": 2
+          },
+          "baseline": {
+            "observedSeconds": 3690,
+            "scheduledCaptureCount": 739,
+            "completedCaptureCount": 739,
+            "exactRawReopenCount": 739,
+            "scoredCaptureCount": 735,
+            "arrivalToPublicationP50Seconds": 2.5,
+            "arrivalToPublicationP95Seconds": 3.1,
+            "arrivalToPublicationMaxSeconds": 3.4,
+            "deadlineMissCount": 0,
+            "degradedInputCaptureCount": 0,
+            "degradedInputIncompleteCount": 0,
+            "cadenceViolationCount": 0,
+            "silentDegradationCount": 0,
+            "scoredCenteredWindowCount": 735,
+            "nPlus2EarlyClosureCount": 0,
+            "drawableLayerCount": 0,
+            "centeredBudgetMissCount": 0,
+            "maxClosureToBaseSeconds": 0.95,
+            "maxClosureToDrawableSeconds": 0,
+            "drainSeconds": 18,
+            "peakSpoolBytes": 67108864,
+            "initialRssBytes": 700000000,
+            "peakRssBytes": 1900000000,
+            "peakHostCpuPercent": 64,
+            "minAvailableRamBytes": 3375000000,
+            "minFreeDiskBytes": 20000000000,
+            "pendingWorkAtDrain": 0
+          },
+          "enabled": {
+            "observedSeconds": 3690,
+            "scheduledCaptureCount": 739,
+            "completedCaptureCount": 739,
+            "exactRawReopenCount": 739,
+            "scoredCaptureCount": 735,
+            "arrivalToPublicationP50Seconds": 3.7,
+            "arrivalToPublicationP95Seconds": 4.6,
+            "arrivalToPublicationMaxSeconds": 4.9,
+            "deadlineMissCount": 1,
+            "degradedInputCaptureCount": 1,
+            "degradedInputIncompleteCount": 1,
+            "cadenceViolationCount": 0,
+            "silentDegradationCount": 0,
+            "scoredCenteredWindowCount": 735,
+            "nPlus2EarlyClosureCount": 0,
+            "drawableLayerCount": 735,
+            "centeredBudgetMissCount": 0,
+            "maxClosureToBaseSeconds": 0.95,
+            "maxClosureToDrawableSeconds": 1.75,
+            "drainSeconds": 18,
+            "peakSpoolBytes": 67108864,
+            "initialRssBytes": 700000000,
+            "peakRssBytes": 1900000000,
+            "peakHostCpuPercent": 64,
+            "minAvailableRamBytes": 3375000000,
+            "minFreeDiskBytes": 20000000000,
+            "pendingWorkAtDrain": 0
+          }
+        }
+      }
+    }
+  },
+  "artifacts": {
+    "additionalFiles": [
+      {
+        "path": "installed-sky-context-evidence.schema.json",
+        "sha256": "beb98dbc10ce9b50a4e05c78968212612cae4a843c8e951795d2381aa153817d"
+      }
+    ]
+  }
+}
