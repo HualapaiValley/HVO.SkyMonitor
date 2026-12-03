@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-# The suite owns the scratch directory and calls back here to lock only the build.
+repo="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# The suite owns the scratch directory. Any heavy-gate lock is owned by the caller.
 if [[ $# == 2 && $1 == --build-audit ]]; then
     cd -- "$repo"
     umask 077
-    exec flock --close /tmp/hvo-heavy-gate.lock dotnet build \
+    exec dotnet build \
         scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj \
         --configuration Release --warnaserror --disable-build-servers \
         --artifacts-path "$2" --output "$2/tool" --source "$NUGET_PACKAGES" \

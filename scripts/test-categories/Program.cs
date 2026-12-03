@@ -139,7 +139,7 @@ static string BuildTable(SortedDictionary<string, Dictionary<string, int>> repor
 static SortedDictionary<string, string> LoadProjects(string root)
 {
     var projects = new SortedDictionary<string, string>(StringComparer.Ordinal);
-    foreach (var file in EnumerateTestFiles(root, ".csproj"))
+    foreach (var file in EnumerateTestFiles(root, ".csproj", StringComparison.Ordinal))
     {
         var project = Path.GetFileNameWithoutExtension(file);
         var path = Relative(root, file);
@@ -192,7 +192,7 @@ static async Task<List<string>> CheckSourcesAsync(string root, string[] categori
 {
     var failures = new List<string>();
     var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true, throwOnInvalidBytes: true);
-    foreach (var file in EnumerateTestFiles(root, ".cs"))
+    foreach (var file in EnumerateTestFiles(root, ".cs", StringComparison.OrdinalIgnoreCase))
     {
         var path = Relative(root, file);
         string text;
@@ -228,14 +228,14 @@ static async Task<List<string>> CheckSourcesAsync(string root, string[] categori
     return failures;
 }
 
-static IEnumerable<string> EnumerateTestFiles(string root, string extension)
+static IEnumerable<string> EnumerateTestFiles(string root, string extension, StringComparison extensionComparison)
 {
     var tests = new DirectoryInfo(Path.Combine(root, "tests"));
     RejectSymbolicLink(tests);
-    return EnumerateDirectory(tests, extension);
+    return EnumerateDirectory(tests, extension, extensionComparison);
 }
 
-static IEnumerable<string> EnumerateDirectory(DirectoryInfo directory, string extension)
+static IEnumerable<string> EnumerateDirectory(DirectoryInfo directory, string extension, StringComparison extensionComparison)
 {
     foreach (var entry in directory.EnumerateFileSystemInfos().OrderBy(static entry => entry.Name, StringComparer.Ordinal))
     {
@@ -247,12 +247,12 @@ static IEnumerable<string> EnumerateDirectory(DirectoryInfo directory, string ex
             }
 
             RejectSymbolicLink(child);
-            foreach (var file in EnumerateDirectory(child, extension))
+            foreach (var file in EnumerateDirectory(child, extension, extensionComparison))
             {
                 yield return file;
             }
         }
-        else if (entry.Extension.Equals(extension, StringComparison.Ordinal))
+        else if (entry.Extension.Equals(extension, extensionComparison))
         {
             RejectSymbolicLink(entry);
             yield return entry.FullName;

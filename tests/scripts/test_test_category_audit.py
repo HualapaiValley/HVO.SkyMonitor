@@ -54,10 +54,21 @@ def reset_child_signals():
 
 
 def run(command, *, cwd, env, timeout=30):
-    return subprocess.run(
+    with subprocess.Popen(
         command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, encoding="utf-8",
-        preexec_fn=reset_child_signals, capture_output=True, timeout=timeout,
-    )
+        preexec_fn=reset_child_signals, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # The group may still contain VSTest children after its leader exits.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def isolated_environment(scratch):
@@ -187,8 +198,9 @@ class DiscoveryAudit(unittest.TestCase):
         self.diagnostic(project).write_text("".join(lines), encoding="utf-8")
 
     def audit(self, *args, cwd=None, **env):
-        result = run([*audit_command, *args], cwd=cwd or self.root, env=self.env | env)
-        self.assertEqual(list(Path(self.env["TMPDIR"]).glob("hvo-test-discovery-*")), [])
+        environment = self.env | env
+        result = run([*audit_command, *args], cwd=cwd or self.root, env=environment)
+        self.assertEqual(list(Path(environment["TMPDIR"]).glob("hvo-test-discovery-*")), [])
         return result
 
     def assert_failed(self, result):
@@ -304,6 +316,21 @@ class ManualFixture
         alias.symlink_to(self.root, target_is_directory=True)
         self.assert_success(self.audit("--emit-matrix", cwd=alias / "tests" / UNIT))
 
+    def test_discovery_allows_symlinked_tmpdir_and_ancestor(self):
+        parent = self.root / "physical"
+        parent.mkdir()
+        directory = parent / "tmp"
+        directory.mkdir()
+        leaf_alias = self.root / "tmp alias"
+        leaf_alias.symlink_to(directory, target_is_directory=True)
+        parent_alias = self.root / "parent alias"
+        parent_alias.symlink_to(parent, target_is_directory=True)
+
+        for path in (leaf_alias, parent_alias / directory.name):
+            with self.subTest(tmpdir=path):
+                self.assert_success(self.audit("--emit-matrix", TMPDIR=str(path)))
+                self.assertEqual(list(directory.iterdir()), [])
+
     def test_symbolic_links_in_audit_inputs_are_rejected(self):
         source = self.project_path(UNIT).with_suffix(".cs")
         source.write_text('[TestCategory("Unit")]', encoding="utf-8")
@@ -371,6 +398,24 @@ class ManualFixture
         source.write_text("[TestCategory(" + " " * 32_768 + "\n[DynamicData(", encoding="utf-8")
         self.assert_rejected("test data source that static discovery cannot expand")
 
+    def test_uppercase_cs_extension_is_scanned(self):
+        source = self.project_path(UNIT).with_suffix(".CS")
+        source.write_text('[TestCategory("Typo")]', encoding="utf-8")
+        self.assert_rejected(f"unknown test category 'Typo' in {source.relative_to(self.root)}")
+
+    def test_source_scan_walks_directories_in_ordinal_order(self):
+        project = self.project_path(UNIT).parent
+        paths = ["z-lower/B.cs", "Upper/Z.cs", "a-lower/Inner/C.cs", "Zed/A.cs", "Bigger/A.cs", "aX/B.cs", "A_/C.cs"]
+        for path in paths:
+            source = project / path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"\xff")
+
+        # Decoding fails at the first invalid source, before the final diagnostic sort.
+        for path in sorted(paths):
+            self.assert_rejected(f"Invalid source encoding in tests/{UNIT}/{path}.")
+            (project / path).unlink()
+
     def test_discovered_category_rules_and_deterministic_diagnostics(self):
         cases = [
             self.case(UNIT, "Unit", "Integration", name="Z.Multiple"),
@@ -417,6 +462,17 @@ class ManualFixture
         for project in self.projects:
             self.project_path(project).unlink()
         self.assert_rejected("Test projects and solution inventory differ")
+
+    def test_solution_inventory_mismatch_sorts_extra_paths(self):
+        extras = ["Zed.Tests", "Alpha.Tests", "Middle.Tests"]
+        self.write_solution([*self.projects, *extras])
+        result = self.audit()
+        self.assert_failed(result)
+        extra_paths = ", ".join(f"tests/{project}/{project}.csproj" for project in sorted(extras))
+        self.assertEqual(
+            result.stderr,
+            f"Test category audit failed: Test projects and solution inventory differ (missing: ; extra: {extra_paths}).\n",
+        )
 
     def test_unit_membership_inventory_is_closed_and_matches_discovery(self):
         for entries in (None, []):
@@ -555,14 +611,16 @@ class ManualFixture
         self.assert_rejected(f"Release assembly missing for {CAMERA_AGENT}.", mode)
 
 
+@unittest.skipUnless(os.environ.get("HVO_TEST_CATEGORY_AUDIT_LIVE") == "1",
+                     "Set HVO_TEST_CATEGORY_AUDIT_LIVE=1 to run discovery on a local Release build.")
 class LiveRepositoryAudit(unittest.TestCase):
     def test_existing_release_build_audits_the_live_repository(self):
         paths = [project.attrib["Path"] for project in ET.parse(ROOT / SOLUTION).iter("Project")
                  if project.attrib["Path"].startswith("tests/")]
         self.assertTrue(paths, "The live solution must contain test projects.")
-        if any(not (ROOT / Path(path).parent / "bin/Release/net10.0" / f"{Path(path).stem}.dll").is_file()
-               for path in paths):
-            self.skipTest("Build HVO.SkyMonitor.v9.slnx in Release to include real VSTest discovery.")
+        missing = [path for path in paths
+                   if not (ROOT / Path(path).parent / "bin/Release/net10.0" / f"{Path(path).stem}.dll").is_file()]
+        self.assertFalse(missing, f"Build {SOLUTION} in Release before live discovery. Missing projects: {missing}")
 
         result = run(audit_command, cwd=ROOT, env=audit_env, timeout=240)
         self.assertEqual((result.returncode, result.stderr), (0, ""), result)
@@ -572,6 +630,15 @@ class LiveRepositoryAudit(unittest.TestCase):
 
 
 class HarnessContracts(unittest.TestCase):
+    def test_runner_resolves_symlinked_scripts_directory(self):
+        alias = scratch / "scripts alias"
+        alias.symlink_to(ROOT / "scripts", target_is_directory=True)
+        result = run([alias / "test:test-category-audit", "--help"], cwd=scratch, env=audit_env)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("usage:", result.stdout)
+        self.assertIn("test_test_category_audit.py", result.stdout)
+
     def test_build_output_is_private_and_children_handle_signals(self):
         for directory in (scratch, audit_command[1].parent):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
