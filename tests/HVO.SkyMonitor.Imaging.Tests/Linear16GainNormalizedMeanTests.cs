@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Imaging;
 
@@ -132,6 +133,23 @@ public sealed class Linear16GainNormalizedMeanTests
     }
 
     [TestMethod]
+    public void FillOutput_OverwritesPrefilledDestinationsIncludingTheFinalPartialBlock()
+    {
+        var input = Input(1, [0x1234, 0, ushort.MaxValue], [0, 0, 0]);
+        var pixels = Enumerable.Repeat((byte)0xA5, 6).ToArray();
+        ushort[] counts = [7, 7, 7];
+        byte[] noCoverage = [1, 1, 1];
+
+        var totals = Linear16GainNormalizedMean.FillOutput<long>(
+            [input], 1, 1, 2, pixels, counts, noCoverage, CancellationToken.None);
+
+        CollectionAssert.AreEqual(new ushort[] { 1, 1, 0 }, counts);
+        CollectionAssert.AreEqual(new byte[] { 0x34, 0x12, 0, 0, 0, 0 }, pixels);
+        CollectionAssert.AreEqual(new byte[] { 0, 0, 1 }, noCoverage);
+        Assert.AreEqual((1, 0, 0), totals);
+    }
+
+    [TestMethod]
     public void Compute_StaysExactAtTheLargestLegalCoefficientCodeAndInputCount()
     {
         // Every input has the largest coefficient. Photosite 1 has the largest positive signal over the smallest
@@ -150,6 +168,7 @@ public sealed class Linear16GainNormalizedMeanTests
 
         var result = Linear16GainNormalizedMean.Compute(4, 1, CameraPixelFormat.Mono16, inputs, MaximumCoefficient, 1);
 
+        AssertEquivalent(ExactOracle(4, 1, CameraPixelFormat.Mono16, inputs, MaximumCoefficient, 1), result);
         CollectionAssert.AreEqual(new ushort[] { 65534, 65535, 0, 32767 }, Codes(result));
         CollectionAssert.AreEqual(Enumerable.Repeat(ushort.MaxValue, 4).ToArray(), result.ValidCounts.ToArray());
         Assert.AreEqual(1, result.ClippedHighCount);
@@ -361,12 +380,18 @@ public sealed class Linear16GainNormalizedMeanTests
     [DataRow(80_000_003L, 1)]
     [DataRow(80_000_001L, -1)]
     [DataRow(80_000_003L, -1)]
+    [DataRow(82_000_001L, 1)]
+    [DataRow(82_000_003L, 1)]
+    [DataRow(82_000_001L, -1)]
+    [DataRow(82_000_003L, -1)]
     [DataRow(80_000_000_000_001L, 1)]
     [DataRow(80_000_000_000_003L, 1)]
     [DataRow(80_000_000_000_001L, -1)]
     [DataRow(80_000_000_000_003L, -1)]
     public void Compute_RoundsSplitAndWideSampleTiesForBothSignsAndQuotientParities(long coefficient, int signal)
     {
+        // In the split path, division by 2 * Unity leaves a whole of ±40 or ±41. The fractional
+        // contribution is ±0.5 or ±1.5, and translating it by whole * Unity preserves even parity.
         // A half-integer electron sample is translated into a representable odd output code. A one-unit
         // rounding error in either direction then makes the final mean round to an adjacent even code.
         var even = ((coefficient + 1) / 4) * 2 * signal;
@@ -377,6 +402,24 @@ public sealed class Linear16GainNormalizedMeanTests
         var result = Mono(1, first, second);
 
         CollectionAssert.AreEqual(new ushort[] { 1001 }, Codes(result));
+        AssertEquivalent(ExactOracle(1, 1, CameraPixelFormat.Mono16, [first, second], 1, 1), result);
+    }
+
+    [TestMethod]
+    public void Compute_PreservesBothMeanTieBoundariesWhenExtremeGainSamplesCancel()
+    {
+        // The outer samples contribute +10^24 and -10^24 grid units. The middle sample alone
+        // decides which side of 2.5 or 3.5 the mean falls on (three inputs at reference 2).
+        ushort[] zeros = new ushort[6];
+        ushort[] ones = [1, 1, 1, 1, 1, 1];
+        var positive = Input(MaximumCoefficient, ones, zeros, flat: [1, 1, 1, 1, 1, 1]);
+        var residual = Input(1, [14, 15, 16, 20, 21, 22], zeros);
+        GainNormalizedMeanInput[] inputs = [positive, residual, positive with { Light = zeros, Bias = ones }];
+
+        var result = Mono(2, inputs);
+
+        CollectionAssert.AreEqual(new ushort[] { 2, 2, 3, 3, 4, 4 }, Codes(result));
+        AssertEquivalent(ExactOracle(6, 1, CameraPixelFormat.Mono16, inputs, 2, 1), result);
     }
 
     [TestMethod]
@@ -606,6 +649,8 @@ public sealed class Linear16GainNormalizedMeanTests
         var result = Linear16GainNormalizedMean.Compute(
             1, 1, CameraPixelFormat.Mono16, inputs, MaximumCoefficient, Linear16GainNormalizedMean.MaximumOutputScale);
 
+        AssertEquivalent(ExactOracle(
+            1, 1, CameraPixelFormat.Mono16, inputs, MaximumCoefficient, Linear16GainNormalizedMean.MaximumOutputScale), result);
         CollectionAssert.AreEqual(new ushort[] { 65535 }, Codes(result));
         Assert.AreEqual(1, result.ClippedHighCount);
     }
@@ -745,7 +790,7 @@ public sealed class Linear16GainNormalizedMeanTests
         var clippedHighCount = 0;
         for (var photosite = 0; photosite < photosites; photosite++)
         {
-            var sum = Int128.Zero;
+            var sum = BigInteger.Zero;
             var count = 0;
             foreach (var input in inputs)
             {
@@ -757,7 +802,7 @@ public sealed class Linear16GainNormalizedMeanTests
                     continue;
                 }
                 var signal = light - input.Bias.Span[photosite] - input.Dark.Span[photosite];
-                sum += RoundHalfToEven((Int128)input.ElectronsPerAduScaled * signal * Unity, flat);
+                sum += RoundHalfToEven((BigInteger)input.ElectronsPerAduScaled * signal * Unity, flat);
                 count++;
             }
             counts[photosite] = (ushort)count;
@@ -768,27 +813,25 @@ public sealed class Linear16GainNormalizedMeanTests
                 continue;
             }
 
-            var code = RoundHalfToEven(sum * outputScale, (Int128)reference * count);
+            var code = RoundHalfToEven(sum * outputScale, (BigInteger)reference * count);
             if (code < 0) clippedLowCount++;
             if (code > ushort.MaxValue) clippedHighCount++;
-            BinaryPrimitives.WriteUInt16LittleEndian(pixels.AsSpan(photosite * 2), (ushort)Int128.Clamp(code, 0, ushort.MaxValue));
+            BinaryPrimitives.WriteUInt16LittleEndian(pixels.AsSpan(photosite * 2), (ushort)BigInteger.Clamp(code, 0, ushort.MaxValue));
         }
         return new(
             width, height, width * 2, pixelFormat, pixels, counts, noCoverage, inputs.Count,
             noCoverageCount, clippedLowCount, clippedHighCount, outputScale, "linear16-gain-normalized-mean-v2");
     }
 
-    private static Int128 RoundHalfToEven(Int128 numerator, Int128 denominator)
+    private static BigInteger RoundHalfToEven(BigInteger numerator, BigInteger denominator)
     {
-        var quotient = numerator / denominator;
-        var remainderMagnitude = Int128.Abs(numerator % denominator);
-        var distanceToNext = denominator - remainderMagnitude;
-        if (remainderMagnitude > distanceToNext ||
-            remainderMagnitude == distanceToNext && !Int128.IsEvenInteger(quotient))
+        var quotient = BigInteger.DivRem(BigInteger.Abs(numerator), denominator, out var remainder);
+        var distanceToNext = denominator - remainder;
+        if (remainder > distanceToNext || remainder == distanceToNext && !quotient.IsEven)
         {
-            quotient += Int128.Sign(numerator);
+            quotient++;
         }
-        return quotient;
+        return numerator.Sign < 0 ? -quotient : quotient;
     }
 
     private static void AssertEquivalent(GainNormalizedMeanResult expected, GainNormalizedMeanResult actual)
