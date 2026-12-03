@@ -1,4 +1,7 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Imaging;
 
@@ -6,6 +9,7 @@ namespace HVO.SkyMonitor.Imaging.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Transients")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 public sealed class Linear16TransientExtractionTests
 {
@@ -205,6 +209,261 @@ public sealed class Linear16TransientExtractionTests
         Assert.IsEmpty(dense.Components);
     }
 
+    [TestMethod]
+    [DataRow(1, 1)]
+    [DataRow(7, 20)]
+    [DataRow(8, 65_535)]
+    [DataRow(9, 255)]
+    [DataRow(13, 32_768)]
+    [DataRow(16, 1)]
+    [DataRow(31, 65_535)]
+    [DataRow(65, 20)]
+    public void PaddedRowsAndBitPackedMasksMatchScalarResiduals(int width, int threshold)
+    {
+        const int height = 5;
+        var count = width * height;
+        var target = new ushort[count];
+        var background = new ushort[count];
+        var residuals = new ushort[count];
+        var hard = new List<int>();
+        var saturated = new List<int>();
+        var visibleSaturation = new List<int>();
+        for (var i = 0; i < count; i++)
+        {
+            background[i] = (ushort)((i * 40_507 + width * 317) & 0xffff);
+            target[i] = (ushort)((i * 19_001 + width * 8_719) & 0xffff);
+            if (i % 5 == 0)
+            {
+                background[i] = 0;
+                target[i] = (ushort)(threshold - (i & 1));
+            }
+            var isHard = i % 47 is 7 or 8 or 22;
+            var isSaturated = i % 47 is 8 or 15 or 16;
+            if (isHard)
+            {
+                hard.Add(i);
+            }
+            if (isSaturated)
+            {
+                saturated.Add(i);
+                if (!isHard)
+                {
+                    visibleSaturation.Add(i);
+                }
+            }
+            var difference = target[i] - background[i];
+            if (!isHard && !isSaturated && difference >= threshold)
+            {
+                residuals[i] = (ushort)difference;
+            }
+        }
+
+        var options = Options with { MinimumComponentPixels = 1, MinimumIntegratedSignalAdu = 1, MaximumCandidates = 64 };
+        var expected = Linear16TransientExtraction.Extract(
+            Frame(residuals, width, height), Frame(new ushort[count], width, height),
+            Mask(width, height), Mask(width, height, [.. visibleSaturation]), options with { MinimumResidualAdu = 1 });
+        var actual = Linear16TransientExtraction.Extract(
+            Frame(target, width, height, padding: 3), Frame(background, width, height, padding: 1),
+            Mask(width, height, [.. hard]), Mask(width, height, [.. saturated]),
+            options with { MinimumResidualAdu = (ushort)threshold });
+
+        AssertResult(expected with
+        {
+            ForegroundPixelCount = residuals.Count(static value => value > 0),
+            HardMaskedPixelCount = hard.Count,
+            SaturatedPixelCount = visibleSaturation.Count,
+            BytesScanned = (4 * width + 4) * height + 2 * ((count + 7) / 8)
+        }, actual);
+    }
+
+    [TestMethod]
+    public void SaturationBridgeAndThreeFragmentGroupsMatchTheCompleteV1Result()
+    {
+        const int width = 25;
+        const int height = 3;
+        var values = new ushort[width * height];
+        foreach (var x in new[] { 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15 })
+        {
+            values[width + x] = 100;
+        }
+
+        var actual = Linear16TransientExtraction.Extract(
+            Frame(values, width, height, padding: 1), Frame(new ushort[values.Length], width, height, padding: 3),
+            Mask(width, height, width + 7, width + 8), Mask(width, height, width + 4, width + 7, 20),
+            Options with { MaximumCandidates = 1, MaximumFragmentGapPixels = 3 });
+
+        var component = new Linear16TransientComponent(
+            27, 2, 1, 14, 1, 2.5, 1.5, 15.5, 1.5, 14, 8d / 14, 1, 800, 100, 1, 4,
+            [new(0, 1), new(333_333, 1), new(666_666, 1), new(1_000_000, 1)],
+            [new(0, 300), new(333_333, 100), new(666_666, 200), new(1_000_000, 200)]);
+        AssertResult(new([component], 8, 2, 2, false, null, 332, "linear16-transient-components-pca-v1"), actual);
+    }
+
+    [TestMethod]
+    [DataRow(30, 2, 0)]
+    [DataRow(31, 1, 31)]
+    public void SaturatedIslandCanUseTheWholeQueueBeforeItsBridgeLimitIsKnown(
+        int maximumBridge, int components, int bridgedSamples)
+    {
+        const int width = 33;
+        var values = new ushort[width];
+        values[0] = values[^1] = 100;
+        var result = Linear16TransientExtraction.Extract(
+            Frame(values, width, 1), Frame(new ushort[width], width, 1), Mask(width, 1),
+            Mask(width, 1, [.. Enumerable.Range(1, 31)]),
+            Options with { MinimumComponentPixels = 1, MaximumSaturationBridgePixels = maximumBridge });
+        Assert.HasCount(components, result.Components);
+        Assert.AreEqual(31, result.SaturatedPixelCount);
+        Assert.AreEqual(2, result.ForegroundPixelCount);
+        Assert.AreEqual(bridgedSamples, result.Components.Sum(static value => value.SaturatedSampleCount));
+        Assert.AreEqual(2, result.Components.Sum(static value => value.FragmentCount));
+        Assert.AreEqual(200, result.Components.Sum(static value => value.IntegratedSignalAdu));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void EmptyAndSaturatedFramesIgnorePreviousScratch(bool saturatedOnly)
+    {
+        const int width = 19;
+        var signal = Frame(Enumerable.Repeat((ushort)100, width).ToArray(), width, 1);
+        var dark = Frame(new ushort[width], width, 1);
+        var empty = Mask(width, 1);
+        var isolated = Mask(width, 1, 0, 7, 8, 15, 16, 18);
+        _ = Linear16TransientExtraction.Extract(signal, dark, empty, isolated, Options);
+
+        var quiet = Linear16TransientExtraction.Extract(dark, dark, Mask(width, 1, 7),
+            saturatedOnly ? isolated : empty, Options);
+        AssertResult(new([], 0, 1, saturatedOnly ? 5 : 0, false, null, 82, "linear16-transient-components-pca-v1"), quiet);
+
+        // The next nonempty call searches the same bucket, including the previous frame's saturated positions.
+        var single = new ushort[width];
+        single[18] = 100;
+        var next = Linear16TransientExtraction.Extract(Frame(single, width, 1), dark, empty, empty,
+            Options with { MinimumComponentPixels = 1 });
+        Assert.HasCount(1, next.Components);
+        Assert.AreEqual(18, next.Components[0].FirstPixelIndex);
+        Assert.AreEqual(1d, next.Components[0].BoundsWidth);
+        Assert.AreEqual(0, next.Components[0].SaturatedSampleCount);
+    }
+
+    [TestMethod]
+    public void ForegroundLimitCountsOnlyThroughTheFirstOverflowingLane()
+    {
+        const int width = 17;
+        var bright = Enumerable.Repeat((ushort)100, width * 2).ToArray();
+        var result = Linear16TransientExtraction.Extract(
+            Frame(bright, width, 2, padding: 1), Frame(new ushort[bright.Length], width, 2, padding: 3),
+            Mask(width, 2, 0, 5, 8, 16), Mask(width, 2, 0, 2, 6, 15), Options with { MaximumForegroundPixels = 2 });
+        AssertResult(new([], 3, 1, 1, true, Linear16TransientExtractionLimit.ForegroundPixels, 154,
+            "linear16-transient-components-pca-v1"), result);
+    }
+
+    [TestMethod]
+    [DataRow(16, Linear16TransientExtractionLimit.Candidates)]
+    [DataRow(17, Linear16TransientExtractionLimit.RawComponents)]
+    public void ReturnsTheExactLimitForSeparatedSeeds(int seeds, Linear16TransientExtractionLimit limit)
+    {
+        var width = 2 * seeds - 1;
+        var values = Enumerable.Range(0, width).Select(static i => (ushort)((i & 1) == 0 ? 100 : 0)).ToArray();
+        var result = Linear16TransientExtraction.Extract(
+            Frame(values, width, 1), Frame(new ushort[width], width, 1), Mask(width, 1), Mask(width, 1),
+            Options with { MinimumComponentPixels = 1, MaximumCandidates = 1 });
+        AssertResult(new([], seeds, 0, 0, true, limit, width * 4 + 2 * ((width + 7) / 8),
+            "linear16-transient-components-pca-v1"), result);
+    }
+
+    [TestMethod]
+    [DataRow(19, false)]
+    [DataRow(19, true)]
+    [DataRow(4095, false)]
+    public void CancellationDuringTheLastRowPrecedesAQuietResultOrForegroundLimit(int width, bool saturatedOnly)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var values = new ushort[2 * width];
+        if (width == 4095)
+        {
+            // A global 4096-pixel checkpoint falls inside this row, before the second foreground pixel.
+            values[width + 3] = values[width + 4] = 100;
+        }
+        var target = Frame(values, width, 2);
+        using var memory = new CancelOnSecondSpan(target.PixelData.ToArray(), cancellation);
+        var exception = Assert.ThrowsExactly<OperationCanceledException>(() => Linear16TransientExtraction.Extract(
+            target with { PixelData = memory.Rows }, Frame(new ushort[values.Length], width, 2),
+            Mask(width, 2), saturatedOnly ? Mask(width, 2, 7, 8) : Mask(width, 2),
+            Options with { MaximumForegroundPixels = 1 }, cancellation.Token));
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+    }
+
+    [TestMethod]
+    public void CancelledComponentCanBeRetriedWithCleanScratch()
+    {
+        var target = Frame([0, 100, 110, 0, 120, 130], 6, 1);
+        var background = Frame(new ushort[6], 6, 1);
+        var hard = Mask(6, 1);
+        var saturated = Mask(6, 1, 3);
+        var expected = Linear16TransientExtraction.Extract(target, background, hard, saturated, Options);
+        using var cancellation = new CancellationTokenSource();
+        // The second span is requested for component signal, after both scratch buffers have been rented.
+        using var memory = new CancelOnSecondSpan(target.PixelData.ToArray(), cancellation);
+        var exception = Assert.ThrowsExactly<OperationCanceledException>(() => Linear16TransientExtraction.Extract(
+            target with { PixelData = memory.Rows }, background, hard, saturated, Options, cancellation.Token));
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        AssertResult(expected, Linear16TransientExtraction.Extract(target, background, hard, saturated, Options));
+    }
+
+    [TestMethod]
+    public void HardMaskPreservesUnionPaddingAndInputOwnership()
+    {
+        var effective = Mask(9, 1, 0, 6, 7, 8);
+        var saturation = Mask(9, 1, 6, 7, 8);
+        var noSupport = Mask(9, 1, 8);
+        var persistent = Mask(9, 1, 7);
+        var extra = Mask(9, 1, 1);
+        var singleton = Linear16TransientExtraction.CreateHardExclusionMask(effective, saturation, noSupport, [persistent]);
+        var union = Linear16TransientExtraction.CreateHardExclusionMask(effective, saturation, noSupport, [persistent, extra]);
+        CollectionAssert.AreEqual(new byte[] { 0x81, 1 }, singleton.Bits.ToArray());
+        CollectionAssert.AreEqual(new byte[] { 0x83, 1 }, union.Bits.ToArray());
+        CollectionAssert.AreEqual(new byte[] { 0x80, 0 }, persistent.Bits.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(-1)]
+    [DataRow(0)]
+    public void RejectsNonpositiveBridgeLimitsEvenOnQuietFrames(int limit)
+    {
+        var frame = Frame([0], 1, 1);
+        var mask = Mask(1, 1);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => Linear16TransientExtraction.Extract(
+            frame, frame, mask, mask, Options with { MaximumSaturationBridgePixels = limit }));
+    }
+
+    // Record equality compares profile arrays by identity. Round-trip JSON also compares their values and signed zeros.
+    private static void AssertResult(Linear16TransientExtractionResult expected, Linear16TransientExtractionResult actual)
+        => Assert.AreEqual(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(actual));
+
+    private sealed class CancelOnSecondSpan(byte[] bytes, CancellationTokenSource cancellation) : MemoryManager<byte>
+    {
+        private int spanReads;
+
+        public ReadOnlyMemory<byte> Rows => CreateMemory(bytes.Length);
+
+        public override Span<byte> GetSpan()
+        {
+            if (++spanReads == 2)
+            {
+                cancellation.Cancel();
+            }
+            return bytes;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin() { }
+
+        protected override void Dispose(bool disposing) { }
+    }
+
     private static Linear16TransientExtractionResult Extract(
         IReadOnlyList<ushort> target,
         IReadOnlyList<ushort> background,
@@ -217,15 +476,17 @@ public sealed class Linear16TransientExtractionTests
             Linear16MaskOperations.Empty(width, height),
             Options);
 
-    private static Linear16Frame Frame(IReadOnlyList<ushort> values, int width, int height)
+    private static Linear16Frame Frame(IReadOnlyList<ushort> values, int width, int height, int padding = 0)
     {
-        var bytes = new byte[values.Count * 2];
+        var stride = width * 2 + padding;
+        var bytes = new byte[stride * height];
+        bytes.AsSpan().Fill(0xff);
         for (var index = 0; index < values.Count; index++)
         {
-            bytes[index * 2] = (byte)values[index];
-            bytes[index * 2 + 1] = (byte)(values[index] >> 8);
+            var offset = index / width * stride + index % width * 2;
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(offset), values[index]);
         }
-        return new Linear16Frame(width, height, width * 2, CameraPixelFormat.Mono16, bytes);
+        return new Linear16Frame(width, height, stride, CameraPixelFormat.Mono16, bytes);
     }
 
     private static Linear16PixelMask Mask(int width, int height, params int[] pixels)
@@ -236,5 +497,42 @@ public sealed class Linear16TransientExtractionTests
             bits[pixel >> 3] |= (byte)(1 << (pixel & 7));
         }
         return new Linear16PixelMask(width, height, bits);
+    }
+}
+
+[TestClass]
+[TestCategory("Performance")]
+[TestProperty("Area", "Transients")]
+[DoNotParallelize]
+[SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
+public sealed class Linear16TransientExtractionAllocationTests
+{
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void WarmExtractionAllocatesLessThanOneLargeObjectPerCall(bool active)
+    {
+        const int width = 1024;
+        const int height = 1024;
+        var bytes = new byte[width * height * 2];
+        if (active)
+        {
+            bytes[2] = bytes[4] = 100;
+        }
+        var target = new Linear16Frame(width, height, width * 2, CameraPixelFormat.Mono16, bytes);
+        var background = target with { PixelData = new byte[bytes.Length] };
+        var mask = Linear16MaskOperations.Empty(width, height);
+        var options = new Linear16TransientExtractionOptions(20, 2, 40, 8, 4, 8, 1_000, 0, 0.95);
+        var warm = Linear16TransientExtraction.Extract(target, background, mask, mask, options);
+        Assert.AreEqual(active ? 1 : 0, warm.Components.Count);
+
+        const int repetitions = 8;
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var call = 0; call < repetitions; call++)
+        {
+            _ = Linear16TransientExtraction.Extract(target, background, mask, mask, options);
+        }
+        var bytesPerCall = (GC.GetAllocatedBytesForCurrentThread() - before) / repetitions;
+        Assert.IsLessThan(85_000L, bytesPerCall, $"Warm extraction allocated {bytesPerCall} bytes/call.");
     }
 }
