@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using System.Xml.Linq;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
@@ -72,7 +73,7 @@ public sealed class SatellitePopulationPerformanceTests
             captureBounds = Bounds,
             surveyBatch = SurveyBatch,
             trainSize = TrainSize,
-            detector = TransientCandidateExtractionProfiles.EdgeV1,
+            detector = ExtractionOptions,
             maxAssociationTracks = CausalSatelliteAssociation.MaximumTracks,
             maxAssociationCandidates = CausalSatelliteAssociation.MaximumCandidates,
             site = Site,
@@ -95,7 +96,7 @@ public sealed class SatellitePopulationPerformanceTests
             samplerMilliseconds = 100,
             jobs = "one acquisition producer, one causal worker; no refresh, centered, or external service",
             baseline = "same executable and inputs; causal calibration and extraction; satellite work disabled",
-            enabled = "same causal detector plus capture prediction, association and local grouped SVG readback",
+            enabled = "same causal detector plus capture prediction, association and local grouped SVG readback; crowded diagnostic layers show the configured targets and measured trails",
             directorySync = DurableSync.SupportsDirectorySync,
             storageFormat = new DriveInfo(Path.GetPathRoot(output)!).DriveFormat,
             hardware = Environment.GetEnvironmentVariable("HVO_1395_HARDWARE") ?? "unspecified",
@@ -130,7 +131,7 @@ public sealed class SatellitePopulationPerformanceTests
             Assert.IsTrue(arm.Report.Summary.WorkingSetBytes.Maximum < 4L << 30);
             Assert.IsEmpty(arm.Report.Windows);
         }
-        CheckMatrix(enabled, scores);
+        CheckMatrix(output, enabled, scores);
     }
 
     private async Task<Arm> RunAsync(string output, bool enabled, SatellitePopulationFixture fixture, CameraModuleConfig cameraConfig,
@@ -238,7 +239,7 @@ public sealed class SatellitePopulationPerformanceTests
                         h.DetectorStarted(id, dropped);
                         h.DetectorRead(id, rawSha, new(CausalState.Dropped, "dispatch-full", rawSha, dropped), 0);
                         rows[index] = new(Case(index), "dispatch-full", [], null, null, null, 0, 0, 0, 0, null, null,
-                            null, [], [], null, null, "dispatch-full", dropped);
+                            null, [], [], null, null, null, "dispatch-full", dropped);
                     }
                 }
             }
@@ -290,7 +291,7 @@ public sealed class SatellitePopulationPerformanceTests
         }
     }
 
-    private static void CheckMatrix(Arm arm, PopulationScore[] scores)
+    private static void CheckMatrix(string output, Arm arm, PopulationScore[] scores)
     {
         var measured = arm.Rows.Skip(Warmup).ToArray();
         foreach (var row in measured)
@@ -298,22 +299,38 @@ public sealed class SatellitePopulationPerformanceTests
             if (row.Case is PopulationCase.Stale or PopulationCase.Missing) Assert.IsNull(row.Survey);
             else Assert.AreEqual(Population, row.Survey?.Visited);
         }
-        foreach (var row in measured.Where(r => r.Case == PopulationCase.Population))
-        {
-            Assert.AreEqual(Population, row.Survey!.Visited);
-            Assert.IsTrue(row.Survey.Tracks > Bounds.MaximumTracks);
-            Assert.AreEqual(Bounds.MaximumTracks, row.Tracks);
-            Assert.AreEqual(OrbitalPredictionReason.ResultBudget, row.PredictionReason);
-            Assert.IsNull(row.OverlaySha256);
-        }
         Assert.IsTrue(measured.Any(r => r.Case == PopulationCase.Population &&
-            r.DetectorReason == TransientCandidateExtractionReasonCodes.CandidateLimit));
+            r.Observations.Count > 32));
         foreach (var frame in arm.Report.Frames.Where(f => !f.Warmup && !f.Sentinel))
         {
             var index = checked((int)frame.Sequence - 1);
             var row = arm.Rows[index];
             Assert.AreEqual(frame.State == CausalState.Published, row.OverlaySha256 is not null);
             if (frame.State != CausalState.Published) Assert.AreEqual(Deadline.Missed, frame.Deadline);
+            if (row.Case == PopulationCase.Population)
+            {
+                Assert.IsGreaterThan(Bounds.MaximumTracks, row.Survey!.Tracks);
+                Assert.AreEqual(TrainSize, row.RequestedObjects);
+                Assert.AreEqual(TrainSize, row.EvaluatedObjects);
+                Assert.AreEqual(TrainSize, row.Tracks);
+                Assert.AreEqual(OrbitalExecutionStatus.Complete, row.PredictionStatus);
+                Assert.AreEqual("causal-candidates", row.DetectorReason);
+                Assert.AreEqual(row.Observations.Count > CausalSatelliteAssociation.MaximumCandidates
+                    ? CausalSatelliteReason.CandidateLimit : CausalSatelliteReason.TrackLimit, row.AssessmentReason);
+                Assert.IsEmpty(row.TrackReasons);
+                Assert.AreEqual("population-incomplete", row.Disposition);
+                Assert.AreEqual(Deadline.Missed, frame.Deadline);
+                Assert.IsNull(row.OverlaySha256);
+                Assert.IsNotNull(row.ConfiguredOverlaySha256);
+                Assert.IsNotNull(frame.NextArrival);
+                Assert.IsLessThan(frame.NextArrival.Value.Ticks, row.StatusRead.Ticks);
+                var overlay = Path.Combine(output, arm.Name, Name(index, "configured-combined.svg"));
+                Assert.AreEqual(row.ConfiguredOverlaySha256, HashFile(overlay));
+                var document = XDocument.Load(overlay);
+                var kinds = document.Descendants().Attributes("data-layer-kind").Select(attribute => attribute.Value).ToArray();
+                CollectionAssert.AreEquivalent(new[] { TransientTrailPresentation.LayerKind, "predicted-satellites" }, kinds);
+            }
+            else Assert.IsNull(row.ConfiguredOverlaySha256);
             if (row.Case is PopulationCase.MeteorCrossing or PopulationCase.Aircraft)
             {
                 var score = scores[index];
@@ -361,10 +378,10 @@ public sealed class SatellitePopulationPerformanceTests
         using var pgm = File.Create(Path.Combine(root, "crossing-raw.pgm"));
         await pgm.WriteAsync("P5\n1936 1216\n65535\n"u8.ToArray(), token).ConfigureAwait(false);
         await pgm.WriteAsync(raw, token).ConfigureAwait(false);
-        var combined = System.Xml.Linq.XDocument.Load(Path.Combine(root, "enabled", Name(frame, "combined.svg")));
+        var combined = XDocument.Load(Path.Combine(root, "enabled", Name(frame, "combined.svg")));
         foreach (var kind in new[] { TransientTrailPresentation.LayerKind, "predicted-satellites" })
         {
-            var view = new System.Xml.Linq.XDocument(combined);
+            var view = new XDocument(combined);
             foreach (var group in view.Descendants().Where(e => e.Attribute("data-layer-kind") is { } layer && layer.Value != kind).ToArray())
                 group.Remove();
             Assert.IsTrue(view.Descendants().Any(e => (string?)e.Attribute("data-layer-kind") == kind));

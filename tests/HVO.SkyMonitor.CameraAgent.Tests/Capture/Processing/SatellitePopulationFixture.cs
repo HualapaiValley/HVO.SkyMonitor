@@ -28,7 +28,9 @@ internal sealed class SatellitePopulationFixture
     internal static readonly OrbitalObjectIdentity Rocket = new("norad", "25160");
     internal static readonly OrbitalObjectIdentity[] Train = Enumerable.Range(0, TrainSize)
         .Select(i => new OrbitalObjectIdentity("norad", (700000 + i).ToString(CultureInfo.InvariantCulture))).ToArray();
-    internal static readonly OrbitalQueryBounds Bounds = new(256, 5, 100_000, 32, 1, 8192, 10000, 1, .1);
+    internal static readonly OrbitalQueryBounds Bounds = new(256, 5, 100_000, CaptureOrbitalPredictionInput.MaximumTracks, 1, 8192, 10000, 1, .1);
+    internal static readonly TransientCandidateExtractionOptionsV1 ExtractionOptions =
+        TransientCandidateExtractionProfiles.EdgeV1 with { MaximumCandidates = TransientCandidateExtractionProfiles.MaximumCrowdedCandidates };
     internal static readonly AstrometricClockFacts Clock = new("population-fixture", AstrometricClockSynchronization.Synchronized, .001, null);
     internal CaptureOrbitalPredictionFixture Nominal { get; } = new();
     internal OrbitalSnapshot Active { get; }

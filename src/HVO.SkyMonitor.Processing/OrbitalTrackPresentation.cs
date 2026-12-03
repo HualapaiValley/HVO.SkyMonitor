@@ -22,7 +22,7 @@ public static class OrbitalTrackPresentation
     public const string PartlyKnownSourceValidityLegend = "SOURCE VALIDITY PARTLY KNOWN";
     public const string ConfiguredGeometryLegend = "CONFIGURED GEOMETRY";
     public const string ZeroEarthOrientationLegend = "ZERO EOP - DIAGNOSTIC";
-    public const int MaximumTracks = 32;
+    public const int MaximumTracks = CaptureOrbitalPredictionInput.MaximumTracks;
     public const int MaximumSamplesPerTrack = 1024;
     public const int MaximumTotalSamples = 8192;
     public const int MaximumLabels = 16;

@@ -39,7 +39,7 @@ public sealed record CaptureOrbitalPredictionPlanV1(string SchemaVersion, Recons
 public sealed class CaptureOrbitalPredictionInput
 {
     public const string SchemaVersion = "hvo-capture-orbital-input-v1";
-    public const int MaximumObjects = 256, MaximumSelectionCandidates = 4096, MaximumTracks = 32, MaximumSamples = 8192;
+    public const int MaximumObjects = 256, MaximumSelectionCandidates = 4096, MaximumTracks = 64, MaximumSamples = 8192;
     public const int MaximumPlanBytes = 4 * 1024 * 1024;
     public CaptureOrbitalPredictionPlanV1 Plan { get; }
     public string IdentitySha256 { get; }

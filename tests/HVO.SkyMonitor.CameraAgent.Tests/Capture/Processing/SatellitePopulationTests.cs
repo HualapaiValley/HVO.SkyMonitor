@@ -35,15 +35,26 @@ public sealed class SatellitePopulationTests
         Assert.AreEqual(f.Active.Manifest.Sources.Single().RawSha256, ProcessingIdentity.ComputePayloadSha256(f.Csv));
         var geometry = f.Nominal.Track.Geometry;
         var timing = Timing(Epoch + 2 * Cadence);
-        var full = await f.PredictAsync(geometry, timing, Train, Bounds with { MaximumTracks = TrainSize }, TestContext.CancellationToken)
+        var full = await f.PredictAsync(geometry, timing, Train, Bounds, TestContext.CancellationToken).ConfigureAwait(false);
+        var capped = await f.PredictAsync(geometry, timing, Train, Bounds with { MaximumTracks = TrainSize - 1 }, TestContext.CancellationToken)
             .ConfigureAwait(false);
-        var capped = await f.PredictAsync(geometry, timing, Train, Bounds, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual(OrbitalExecutionStatus.Complete, full.Status);
         Assert.AreEqual(TrainSize, full.Products.Count);
         Assert.AreEqual(OrbitalExecutionStatus.Partial, capped.Status);
         Assert.AreEqual(OrbitalPredictionReason.ResultBudget, capped.Reason);
-        Assert.AreEqual(CausalSatelliteAssociation.MaximumTracks, capped.Products.Count);
-        Assert.IsLessThan(full.EvaluatedObjects, capped.EvaluatedObjects);
+        Assert.AreEqual(TrainSize - 1, capped.Products.Count);
+        Assert.AreEqual(TrainSize, full.EvaluatedObjects);
+    }
+
+    [TestMethod]
+    public async Task CapturePlanAccepts64TracksAndRejects65()
+    {
+        var fixture = new CaptureOrbitalPredictionFixture();
+        var accepted = fixture.Input(bounds: fixture.Bounds with { MaximumTracks = 64 });
+        var (_, output) = await fixture.Run(accepted, cancellationToken: TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(64, output.Input.Bounds.MaximumTracks);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, output.Status);
+        Assert.ThrowsExactly<ArgumentException>(() => fixture.Input(bounds: fixture.Bounds with { MaximumTracks = 65 }));
     }
 
     [TestMethod]
@@ -113,19 +124,31 @@ public sealed class SatellitePopulationTests
     }
 
     [TestMethod]
-    public async Task FortySeparatedRawStreaksExceedTheConfiguredCandidateCap()
+    [DataRow(40)]
+    [DataRow(48)]
+    [DataRow(49)]
+    public async Task CrowdedRawStreaksArePublishedThroughTheNewCandidateLimit(int count)
     {
         var f = new SatellitePopulationFixture(64);
-        var window = RawWindow(f, 2, crowded: true);
+        var window = RawWindow(f, 2, count);
         var result = await SatelliteCadenceDetector.RunAsync(new(new InMemoryCelestialCatalog([])),
-            new CaptureSatelliteFixture().Configuration, window, Epoch + 3 * Cadence, TestContext.CancellationToken).ConfigureAwait(false);
-        Assert.AreEqual(32, TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates);
-        Assert.AreEqual(TransientCandidateExtractionReasonCodes.CandidateLimit, result.Outcome.Reason);
-        Assert.AreEqual(SatelliteCadenceHarness.CausalState.Incomplete, result.Outcome.State);
-        Assert.IsNull(result.Input);
+            new CaptureSatelliteFixture().Configuration, window, Epoch + 3 * Cadence, TestContext.CancellationToken, ExtractionOptions)
+            .ConfigureAwait(false);
+        if (count == 49)
+        {
+            Assert.AreEqual(TransientCandidateExtractionReasonCodes.CandidateLimit, result.Outcome.Reason);
+            Assert.AreEqual(SatelliteCadenceHarness.CausalState.Incomplete, result.Outcome.State);
+            Assert.IsNull(result.Input);
+        }
+        else
+        {
+            Assert.AreEqual(SatelliteCadenceHarness.CausalState.Published, result.Outcome.State);
+            Assert.AreEqual(count, result.Outcome.Candidates);
+            Assert.HasCount(count, result.Input!.Extraction.Candidates);
+        }
     }
 
-    private static SatelliteCadenceStorage.Raw[] RawWindow(SatellitePopulationFixture f, int index, bool crowded = false)
+    private static SatelliteCadenceStorage.Raw[] RawWindow(SatellitePopulationFixture f, int index, int count = 1)
     {
         return Enumerable.Range(index - 2, 3).Select(Raw).ToArray();
 
@@ -137,11 +160,10 @@ public sealed class SatellitePopulationTests
             var pixels = new byte[d.Layout.StrideBytes * d.Layout.Height];
             if (i == index)
             {
-                var count = crowded ? 40 : 1;
                 for (var j = 0; j < count; j++)
                 {
-                    var x0 = crowded ? 155 + (j % 5) * 68 : 275;
-                    var y0 = crowded ? 160 + (j / 5) * 38 : 312;
+                    var x0 = count > 1 ? 125 + (j % 7) * 55 : 275;
+                    var y0 = count > 1 ? 160 + (j / 7) * 38 : 312;
                     for (var y = y0; y < y0 + 6; y++)
                         for (var x = x0; x < x0 + 32; x++)
                             pixels[y * d.Layout.StrideBytes + 2 * x + 1] = 90;

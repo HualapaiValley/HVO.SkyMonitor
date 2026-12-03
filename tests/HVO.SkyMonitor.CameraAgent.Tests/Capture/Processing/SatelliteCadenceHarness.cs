@@ -638,7 +638,8 @@ internal sealed class SatelliteCadenceStorage(string root)
 internal static class SatelliteCadenceDetector
 {
     internal static async Task<Result> RunAsync(TransientDetectorRuntime detector, CameraModuleConfig configuration,
-        SatelliteCadenceStorage.Raw[] window, DateTimeOffset detectedUtc, CancellationToken token)
+        SatelliteCadenceStorage.Raw[] window, DateTimeOffset detectedUtc, CancellationToken token,
+        TransientCandidateExtractionOptionsV1? extractionOptions = null)
     {
         var raw = window[^1].Artifact();
         var calibration = await new ProcessingRecipeExecutor().ExecuteAsync(new(BuiltInProcessingRecipes.LinearNormalization,
@@ -661,10 +662,13 @@ internal static class SatelliteCadenceDetector
 
         Guid Identity(string kind, int index) => ProcessingIdentity.CreateArtifactId(
             CaptureContractJson.ComputeCanonicalJsonSha256(new { raw.CaptureId, kind, index }));
-        var slots = Enumerable.Range(0, CausalSatelliteAssociation.MaximumCandidates)
+        var slots = Enumerable.Range(0, (extractionOptions ?? TransientCandidateExtractionProfiles.EdgeV1).MaximumCandidates)
             .Select(index => new TransientCandidateIdentitySlot(Identity("candidate", index), Identity("event", index))).ToArray();
-        var extraction = TransientDetectorRuntime.Extract(window[^1].Descriptor.Capture.AgentId,
-            detectedUtc, product, sources, slots, centered: false, token);
+        var agentId = window[^1].Descriptor.Capture.AgentId;
+        var extraction = extractionOptions is null
+            ? TransientDetectorRuntime.Extract(agentId, detectedUtc, product, sources, slots, centered: false, token)
+            : TransientCandidateExtractionFactory.Create(new(agentId, detectedUtc, sources[0], product,
+                [sources[-2], sources[-1], sources[0]], slots, extractionOptions), token);
         if (extraction.Status == TransientCandidateExtractionStatus.NoCandidate)
             return ResultFor(SatelliteCadenceHarness.CausalState.Published, TransientCandidateExtractionReasonCodes.NoCandidate);
         if (extraction.Descriptor is not { } extracted || extraction.Status != TransientCandidateExtractionStatus.Produced)

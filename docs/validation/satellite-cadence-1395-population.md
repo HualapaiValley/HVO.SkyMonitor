@@ -2,7 +2,7 @@
 
 On the M5 Max W1 run, **all 26 terminal statuses in each arm were readable before the next actual completed image**, for zero wall-clock timing misses. The baseline published **24/26 complete causal results**. The enabled arm published **12/26 complete causal results** for named targets, the workload’s completeness ceiling on any hardware with these inputs and caps.
 
-Ten enabled exposures produced the intended explicit incomplete result for deliberately degraded inputs (two each of `Stale`, `Missing`, `PoorClock`, `PoorGeometry` and `Clipping`). The four full-catalog exposures exceeded the capture recipe’s **32-track cap**. Exposures 5 and 18 also exceeded the detector’s **32-candidate cap**. The full survey found 1,379–1,403 visible tracks per active exposure.
+Ten enabled exposures produced the intended explicit incomplete result for deliberately degraded inputs (two each of `Stale`, `Missing`, `PoorClock`, `PoorGeometry` and `Clipping`). The four full-catalog exposures exceeded the capture recipe’s **32-track cap**. Exposures 5 and 18 also exceeded the detector’s **32-candidate cap**. The full survey found 1,379–1,403 visible tracks per active exposure. The [Linux x64 follow-up](#linux-x64-crowded-sky-capacity) measures the expanded shared processing bounds on the same workload.
 
 ## Workload and publication contract
 
@@ -237,5 +237,234 @@ The classifier selected `mode=full`, `cameraagent=true`, `complete=false`, `depl
 Slice 4 supplies the AC 4 representative-population comparison and the AC 5 synthetic sensor cases described here. The injected streaks have fixed brightness during their visible segments. Inactive-object and rocket-body records serve only as orbital inputs.
 
 - AC 5 still needs immutable real-sensor cases under #529/#530 with test-only truth. These include ISS, constellation alternatives, inactive objects and rocket bodies where data exists, faint, clipped and variable-brightness streaks, a meteor crossing a prediction, aircraft-like confusers and no-satellite controls. Publication of representative raw, detection, prediction and combined images with checksums and reproduction commands also remains open. The artifact table records hashes for this synthetic run. [Predicted tracks #529](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529) · [Association and held-out accuracy #530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530)
-- #1395 still needs a run of this population through installed stock Silo and a supported machine-specific five-second configuration. Should an explicit incomplete result returned on time for a deliberately degraded input count against the supported five-second claim? [Installed Silo measurements](satellite-cadence-1395-installed.md) · [Parent cadence qualification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395)
+- #1395 still needs a run of this population through installed stock Silo and a supported machine-specific five-second configuration. Roy's December 2 ruling counts every incomplete result against the gate, including an on-time response to a deliberately degraded input. [Installed Silo measurements](satellite-cadence-1395-installed.md) · [December 2 ruling](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7341962493)
 - #530 tracks the held-out accuracy evaluation, and #1171 tracks physical Pi 5 qualification. Physical on-sky sensitivity requires additional evidence. [Pi 5 qualification](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1171)
+
+## Linux x64 crowded-sky capacity
+
+The shared capture plan and predicted-track presentation accept 64 tracks.
+The W1 follow-up uses an explicit 48-candidate extraction profile and permits
+48 measured trails in its SVG. This covers the configured 48-member train
+with 16 spare track slots. The imaging extractor already supports up to
+64 candidates. At 48 candidates it can retain at most 768 preliminary
+components before fragment grouping. The 8,192 capture sample limit,
+100,000 evaluation limit, prediction byte limit, foreground pixel limit,
+and renderer primitive and geometry limits still apply. The two benchmark
+arms use the same extraction profile and paired W1 sensor inputs.
+Astronomy enforces the supplied query bounds. The full-catalog diagnostic
+survey can still process 128 objects per batch. The planner's 32-object
+future-pass search limit applies to a separate request path.
+
+The crowded diagnostic SVG publishes the configured train and measured
+streaks as independent layers. The status binds its checksum as
+`configuredOverlay` and withholds the required full-catalog `overlay`.
+The benchmark asserts the original deadline miss, checks both SVG groups,
+and verifies the configured SVG checksum and availability before the next
+actual arrival. The scorer measures optical detection and matching separately
+from pipeline publication.
+
+### Linux measurements
+
+| Measurement | Satellite work disabled | Satellite work enabled |
+| --- | ---: | ---: |
+| Terminal statuses read before next arrival | 26 / 26 | 26 / 26 |
+| Complete causal results before next arrival | 26 / 26 | 12 / 26 |
+| Causal deadline misses | 0 / 26 | 14 / 26 |
+| Complete p50 / p95 / max, ms (n) | 1,048.2643 / 1,143.0830 / 1,150.1138 (26) | 1,741.0596 / — / 2,362.9606 (12) |
+| Terminal p50 / p95 / max, ms (n) | 1,048.2643 / 1,143.0830 / 1,150.1138 (26) | 1,741.0596 / 2,362.9606 / 2,745.6690 (26) |
+| Actual interval to next completed image, ms | 4,933.8823–5,094.3544 | 4,956.3864–5,034.6575 |
+| Readout after the 1,000 ms shutter, ms | 71.0358–192.5324 | 59.6508–133.4491 |
+| Arrivals / complete publications per second during capture | 0.200177 / 0.200177 | 0.200040 / 0.092326 |
+| Complete publications per second including drain | 0.200167 | 0.092326 |
+| Process CPU, s | 35.636463 | 54.423619 |
+| Managed allocation volume, bytes | 2,006,328,088 | 33,743,237,944 |
+| Peak sampled working set, MiB (bytes) | 442.328125 (463,814,656) | 462.203125 (484,655,104) |
+| Logical read / write operations | 212 / 106 | 306 / 200 |
+| Logical read / write, bytes | 382,699,025 / 132,996,402 | 386,075,416 / 136,372,781 |
+| Waiting for raw admission, peak frames / oldest ms | 1 / 38.7067 | 1 / 11.7318 |
+| Waiting for causal worker, peak frames / oldest ms | 1 / 0.0365 | 1 / 0.0637 |
+| Admitted and unsettled, peak frames / oldest ms | 1 / 1,059.0319 | 1 / 2,698.9714 |
+| Frame available to raw admission, p50 / max ms | 15.0311 / 59.3646 | 10.9447 / 12.6008 |
+| Raw admission to worker start, p50 / max ms | 0.3850 / 0.5736 | 0.2910 / 0.3957 |
+| Drain after sentinel, ms / remaining work | 6.6733 / 0 | 0.5073 / 0 |
+
+Nearest-rank p95 requires 20 values, p99 requires 100. The Manual selection
+passed 1/1. The test command took 4:45.82 wall time with 472,860 KiB peak
+RSS from GNU time. The .NET
+runtime reported 15,622,929,408 available memory bytes.
+All 28 paired raw checksums agreed. The inventory verified 315 files. The
+enabled arm visited 368,588 objects across its 22 measured active exposures.
+One survey batch on exposure 13 reported `IncompleteInterval`. All four
+crowded surveys visited all 16,754 objects and had zero incomplete batches.
+
+| Exposure class | n | Baseline on-time complete | Enabled on-time complete | Enabled disposition |
+| --- | ---: | ---: | ---: | --- |
+| Zenith, Train, MeteorCrossing, Aircraft, Empty, Faint (2 each) | 12 | 12 | 12 | Complete causal result |
+| Crowded population | 4 | 4 | 0 | Complete configured prediction and diagnostic SVG, incomplete causal result |
+| Stale, Missing, PoorClock, Clipping, PoorGeometry (2 each) | 10 | 10 | 0 | Explicit incomplete on deliberately degraded input |
+
+| Crowded exposure | Visible survey tracks / clipped | Configured evaluated / requested | Returned tracks | Extracted candidates | Association refusal | Configured SVG and status readback, ms |
+| ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| 4 | 1,394 / 5 | 48 / 48 | 48 | 31 | `TrackLimit` | 2,006.1556 |
+| 5 | 1,389 / 2 | 48 / 48 | 48 | 35 | `CandidateLimit` | 2,745.6690 |
+| 17 | 1,394 / 0 | 48 / 48 | 48 | 24 | `TrackLimit` | 2,289.1156 |
+| 18 | 1,392 / 2 | 48 / 48 | 48 | 37 | `CandidateLimit` | 1,910.7992 |
+
+Crowded diagnostic readback p50 and maximum were 2,006.1556 and 2,745.6690 ms
+(n=4). The smallest margin before the next arrival was 2,250.1215 ms.
+Each configured SVG contained 96 predicted endpoint circles and one
+measured line per extracted candidate.
+The deliberate fault statuses had p50 and maximum of 1,710.9487 and
+2,030.1317 ms (n=10). All 14 incomplete results count as misses.
+The synthetic scorer matched 164 of 204 injected optical signals to
+extractions and measured 40 misses, 7 correct satellite IDs out of 200,
+193 missed satellite IDs, 0 false satellite IDs and 5 unassigned
+extractions. Both meteor and aircraft controls remained unidentified.
+
+| Exposure | Scene | Baseline next arrival, ms | Baseline complete, ms | Enabled next arrival, ms | Enabled terminal, ms | Enabled state |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 3 | Zenith | 4,977.1046 | 1,069.4603 | 5,034.6575 | 2,362.9606 | `complete` |
+| 4 | Population | 4,984.7570 | 1,122.3239 | 4,956.3864 | 2,006.1556 | `population-incomplete` |
+| 5 | Population | 4,979.1503 | 1,040.9108 | 4,995.7905 | 2,745.6690 | `population-incomplete` |
+| 6 | Train | 5,008.6494 | 918.6633 | 4,993.4231 | 1,924.7550 | `complete` |
+| 7 | MeteorCrossing | 4,937.6073 | 872.2229 | 5,010.1188 | 1,920.6465 | `complete` |
+| 8 | Aircraft | 4,992.4411 | 589.1215 | 5,000.2323 | 1,780.8579 | `complete` |
+| 9 | Empty | 5,094.3544 | 577.4099 | 5,009.4332 | 1,698.0975 | `complete` |
+| 10 | Stale | 4,967.6312 | 775.2530 | 4,980.7451 | 690.0407 | `StaleSnapshot` |
+| 11 | Missing | 5,012.2709 | 1,090.9056 | 4,997.5025 | 736.8655 | `NoActiveSnapshot` |
+| 12 | PoorClock | 5,000.0817 | 829.3221 | 5,017.8658 | 1,736.4077 | `ClockUnqualified` |
+| 13 | Clipping | 4,978.6182 | 800.4911 | 4,978.5806 | 1,782.2988 | `ClippedTrack` |
+| 14 | PoorGeometry | 5,018.9197 | 962.8797 | 5,000.3193 | 1,717.8348 | `UnqualifiedAstrometry` |
+| 15 | Faint | 5,020.3260 | 1,150.1138 | 5,013.1160 | 1,593.4536 | `complete` |
+| 16 | Zenith | 4,969.7969 | 1,091.0064 | 4,983.6874 | 1,716.6349 | `complete` |
+| 17 | Population | 5,000.6869 | 1,094.1559 | 5,016.8352 | 2,289.1156 | `population-incomplete` |
+| 18 | Population | 4,994.4064 | 1,089.0003 | 5,009.2007 | 1,910.7992 | `population-incomplete` |
+| 19 | Train | 5,014.9890 | 1,119.1752 | 4,972.5553 | 2,229.4780 | `complete` |
+| 20 | MeteorCrossing | 5,000.1304 | 1,143.0830 | 5,005.3767 | 1,725.0718 | `complete` |
+| 21 | Aircraft | 4,933.8823 | 1,095.2045 | 5,001.2154 | 1,744.5940 | `complete` |
+| 22 | Empty | 5,055.5006 | 1,053.9182 | 4,999.8133 | 1,741.0596 | `complete` |
+| 23 | Stale | 4,992.8564 | 1,079.9777 | 5,027.0489 | 709.3412 | `StaleSnapshot` |
+| 24 | Missing | 4,993.6998 | 1,048.2643 | 4,958.7372 | 720.1608 | `NoActiveSnapshot` |
+| 25 | PoorClock | 4,997.3098 | 733.0159 | 5,003.2455 | 2,030.1317 | `ClockUnqualified` |
+| 26 | Clipping | 5,018.3085 | 987.4046 | 4,996.3777 | 1,710.9487 | `ClippedTrack` |
+| 27 | PoorGeometry | 4,985.9914 | 834.5339 | 5,001.4488 | 1,869.9444 | `UnqualifiedAstrometry` |
+| 28 | Faint | 4,955.4508 | 1,050.3796 | 5,010.6027 | 1,688.8905 | `complete` |
+
+| Linux run artifact or input | SHA-256 |
+| --- | --- |
+| `manifest.json` | `C820D2535BEF1AE65245BAD908BC5B773FE1A2196464A58AA031804858FF4137` |
+| `results.json` | `D06976D192C60C55228AEE1D3B61FDE5D039E91BFDEA2E500325D83F3B6BD43F` |
+| `SHA256SUMS` | `142B79D5BD0B627E01E0E2D9F3D55E654746707E451290C88A84A6E14EDECE50` |
+| `crossing-raw.pgm` | `EED9773BA186DCA9515542FD3266EAB178C1931A6DF7F6569A12629AE66B352B` |
+| `crossing-MeasuredTransientTrails.svg` | `F4C08399ED4F9151855658B63E93094C0F77210D7B4DFBED8734C1B611E3787F` |
+| `crossing-predicted-satellites.svg` | `B4F7D68095B80740165792B948C6B28B388FEFF5EE63681A021D280EA87EC074` |
+| `enabled/frame-03-configured-combined.svg` | `1706F44AB1242092F70512F1692607AD779A08BBC184A37E86F7D5499CD04003` |
+| `enabled/frame-04-configured-combined.svg` | `064594BBC9FE5711E5DC99E468C6695D62BF3304829120ABEB727F3BE1847194` |
+| `enabled/frame-16-configured-combined.svg` | `C1FDC012BB4391420CC26ED81188605305526B7C98D13A512148615BE1F58EDF` |
+| `enabled/frame-17-configured-combined.svg` | `26BA8367010F1F25646A61B26CFAAFF2B2F8322C21A0841FFEEEB11C210DD764` |
+| Full generated GP CSV | `443DF54307EFFEBEC65171D0FE2A256282B9E0FF8E1A66337EE4CDD19FB9B102` |
+| W1 source profile | `970A1BAFACD4F5CB1C1C554E38B2B2D1BEF6ACC512397EBDAB3A7AB079DFFA24` |
+| Effective configuration | `84DE209703429B3F2B7C264C6F39EDEA8730E3D2145EC19D5EC3EF5B0B686D04` |
+| Optical scene | `C3050346C799E3D8F844252376B9D7598712467BA0663F449AE1E0672B2DCE51` |
+| Scoring sidecar | `B18F6488F14A2C3723310A3862D5D13F0098B0E13D78896EB3F8170BC5B7ABBD` |
+| Synthetic stellar catalog | `AD734B825610B7B1E4536D700A00781EB451D1DD14629BCF85CBA64DD6A5304E` |
+| Release test assembly | `456EFED23EA8ECA9DC11B50DCC7B3FA5437F4E1B0FA64269534105D227E450C6` |
+
+The active and historical snapshot manifests, normalized active records,
+Earth orientation and leap-second inputs match the earlier run's hashes.
+
+### Linux reproduction
+
+The Release benchmark ran on an Intel(R) Core(TM) i9-14900K with 16 logical
+CPUs exposed, Ubuntu 24.04.5 LTS, Linux 6.8.0-151-generic x86_64, ext4,
+.NET SDK 10.0.402 and .NET 10.0.15. Both arms ran source commit
+`f1e821c0c47dd55609e47c553ef57fcfd514e365` on merge base
+`b32087f29c078ac9ab2475f06832e59b99336603`. The final commit adds this
+report to the measured source. Its `src` and `tests` trees reproduce the
+measured content.
+
+```bash
+set -euo pipefail
+test "$(git rev-parse HEAD:src)" = eee61c51962f8e05a9518ac06586e7b6ad898770
+test "$(git rev-parse HEAD:tests)" = 458b8d49641aa8f843e51b05a8da4613683e009e
+export TMPDIR="$(mktemp -d /tmp/pXXXXX)"
+test "${#TMPDIR}" -le 12
+test "$(stat -c %a "$TMPDIR")" = 700
+export MSBUILDDISABLENODEREUSE=1
+unset DOCKER_HOST
+test "$(dotnet --version)" = 10.0.402
+export HVO_1395_EVIDENCE_ROOT="$(mktemp -d)"
+export HVO_1395_CANDIDATE="$(git rev-parse HEAD)"
+export HVO_1395_BASELINE=b32087f29c078ac9ab2475f06832e59b99336603
+export HVO_1395_HARDWARE='Intel(R) Core(TM) i9-14900K, 16 logical CPUs exposed, 23 GiB RAM, ext4'
+gate=/tmp/hvo-heavy-gate.lock
+solution=HVO.SkyMonitor.v9.slnx
+project=tests/HVO.SkyMonitor.CameraAgent.Tests
+flock --close "$gate" dotnet tool restore
+flock --close "$gate" dotnet restore "$solution"
+flock --close "$gate" dotnet build "$solution" --no-restore -c Release -warnaserror
+flock --close "$gate" /usr/bin/time -v -o "$HVO_1395_EVIDENCE_ROOT/w1.time" \
+  dotnet test "$project" -c Release --no-build \
+  --filter 'TestCategory=Manual&FullyQualifiedName~SatellitePopulationPerformanceTests' \
+  --results-directory "$HVO_1395_EVIDENCE_ROOT" --logger 'trx;LogFileName=population.trx'
+for run in "$HVO_1395_EVIDENCE_ROOT"/population-*; do
+  (cd "$run" && sha256sum -c SHA256SUMS)
+done
+```
+
+### Linux validation
+
+The focused Docker-disabled Unit selections passed 92 Processing, 33
+Imaging, and 17 CameraAgent cases. The tests pin capture-plan acceptance at
+64 tracks and refusal at 65, including a distinct 65th track for the
+presentation bound. A raw-pixel fixture recovers all 40 and 48 streaks and
+withholds the entire extraction at 49 under the W1 profile. The measured
+trail presentation also accepts 48 and refuses 49. The imaging extractor
+publishes 64 separated components and withholds all 65 when the configured
+budget is 64.
+
+SDK and package restore, Debug and Release warning-clean solution builds,
+whole-solution format, category audit and its six self-tests, changelog,
+package audit and all four CI-control guards passed. Category discovery
+found 19,197 cases across 14 assemblies, including 17,979 Unit cases.
+The first covered Unit selection passed 17,730 cases, including all 56
+connection-pool clear contracts, with zero failures. Of its 249 skips,
+248 required an approved catalog bundle and one required macOS. All 248
+catalog-dependent cases passed with the verified HYG and OpenNGC bundles,
+for 17,978 distinct Unit passes. The macOS-only case remained skipped.
+The covered Integration selection passed all 853 cases.
+Canonical coverage passed at 92.0865% line and 77.7513% branch coverage.
+The supplemental v1 evaluator rejected signed hit-counter wrap in the
+full-hit reports. Its protected coverage run uses separate SingleHit
+collection.
+`scripts/ci:classify` selected `mode=full complete=false shared=true
+cameraagent=true delivery=true deployment=false docs_fast_path=false`.
+The target uses **Development v1 / Preflight** and **Development v1 / Build
+and Unit**. The changed paths had zero overlap and clean merge-trees
+against the seven inspected #529 and #530 branch tips.
+
+### Remaining dependencies
+
+- `CaptureSatelliteTracksOptions.Validate` in
+  `CaptureSatelliteTracksProcessingStep.cs` rejects configured track bounds
+  above 32. The default also selects a 32-track bound. Installed adoption
+  needs the validator and the declared capture configuration to use the new
+  shared limit.
+- `TransientDetectorRuntime.Extract` selects `EdgeV1` and
+  `TransientWorkerService` creates 32 identity slots in both causal and
+  centered probe and canonical paths. Enabling the larger extraction
+  profile requires updating the profile and every slot allocation together.
+  The installed trail reader also limits capture overlays to 32 measured
+  trails in `CameraAgentCaptureTrails` and
+  `SqliteCameraAgentCaptureTrailProjection`.
+- #530 Slice 6 changes `CausalSatelliteAssociation.cs` and
+  `CausalSatelliteAssociationContracts.cs` to retain every compared
+  alternative. Its 1 MiB assessment limit was measured at 32 × 32, with
+  571,151 canonical bytes in the dense fixture. A 48-candidate × 64-track
+  assessment can carry 3,072 alternatives. Association expansion needs a
+  coordinated byte limit and maximum-size round trip after #530, including
+  the journal and review readers that consume the shared limits. [#530 Slice 6 handoff](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530#issuecomment-7349882592)
+- Full-catalog coverage requires a bounded selection or batching contract
+  for the visible population. The survey can visit every object while the
+  capture plan covers only the configured train. Installed-Silo cadence and
+  real-sensor accuracy remain part of the #1395 closeout. [Installed cadence gap](satellite-cadence-installed-gap.md) · [#529](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/529) · [#530](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530)
