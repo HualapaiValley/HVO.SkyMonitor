@@ -22,7 +22,9 @@ using System.Runtime.CompilerServices;
 [assembly: AssemblyConfiguration("Release")]
 [assembly: AssemblyInformationalVersion("1.2.3+abc")]
 
-internal sealed class Probe : UnavailableBase
+internal sealed class Probe : UnavailableBase { }
+
+internal static class Tripwire
 {
     [ModuleInitializer]
     internal static void Initialize()
@@ -58,30 +60,80 @@ byte[] Value(string? value)
 void WriteImage(string name, Guid moduleId, bool manifest, params Row[] rows)
 {
     var md = new MetadataBuilder();
+    var il = new BlobBuilder();
+    var bodies = new MethodBodyStreamEncoder(il);
     StringHandle Str(string s) => md.GetOrAddString(s);
-    md.AddModule(0, Str(name + ".dll"), md.GetOrAddGuid(moduleId), default, default);
+    var module = md.AddModule(0, Str(name + ".dll"), md.GetOrAddGuid(moduleId), default, default);
     var owner = manifest ? md.AddAssembly(Str(name), new Version(1, 0, 0, 0), default, default, 0, 0) : default;
+    var fieldList = MetadataTokens.FieldDefinitionHandle(1);
     md.AddTypeDefinition(TypeAttributes.NotPublic, default, Str("<Module>"), default,
-        MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+        fieldList, MetadataTokens.MethodDefinitionHandle(1));
 
     foreach (var scope in rows.GroupBy(r => r.Type.Assembly))
     {
         var assembly = scope.Key.GetName();
         var reference = md.AddAssemblyReference(Str(assembly.Name!), assembly.Version!, default,
             md.GetOrAddBlob(assembly.GetPublicKeyToken()!), 0, default);
-        foreach (var group in scope.GroupBy(r => (r.Type, r.Method, r.Parameter)))
+        TypeReferenceHandle attributeBase = default;
+        MemberReferenceHandle baseCtor = default;
+        foreach (var group in scope.GroupBy(r => (r.Type, r.Method, r.Signature, r.Kind, r.Namespace)))
         {
-            var (type, method, parameter) = group.Key;
-            var parent = md.AddTypeReference(reference, Str(type.Namespace!), Str(type.Name));
-            var ctor = md.AddMemberReference(parent, Str(method),
-                md.GetOrAddBlob(new byte[] { 0x20, 1, 1, parameter }));
+            var (type, method, signature, kind, ns) = group.Key;
+            var typeNamespace = Str(ns ?? type.Namespace!);
+            var typeName = Str(type.Name);
+            var ctorName = Str(method);
+            var ctorSignature = md.GetOrAddBlob(signature ?? [0x20, 1, 1, 0x0e]);
+            EntityHandle ctor;
+            if (kind is ConstructorKind.Definition or ConstructorKind.NestedDefinition)
+            {
+                if (attributeBase.IsNil)
+                {
+                    attributeBase = md.AddTypeReference(reference, Str("System"), Str("Attribute"));
+                    baseCtor = md.AddMemberReference(attributeBase, Str(".ctor"),
+                        md.GetOrAddBlob(new byte[] { 0x20, 0, 1 }));
+                }
+                var methodList = MetadataTokens.MethodDefinitionHandle(md.GetRowCount(TableIndex.MethodDef) + 1);
+                var nested = kind == ConstructorKind.NestedDefinition;
+                TypeDefinitionHandle enclosing = default;
+                if (nested)
+                {
+                    var objectType = md.AddTypeReference(reference, Str("System"), Str("Object"));
+                    enclosing = md.AddTypeDefinition(TypeAttributes.Public, typeNamespace, Str("Enclosing"),
+                        objectType, fieldList, methodList);
+                }
+                // Give nested types the target namespace to exercise the nesting check.
+                var declaringType = md.AddTypeDefinition(nested ? TypeAttributes.NestedPublic : TypeAttributes.Public,
+                    typeNamespace, typeName, attributeBase, fieldList, methodList);
+                if (nested) md.AddNestedType(declaringType, enclosing);
+
+                var instructions = new InstructionEncoder(new BlobBuilder());
+                instructions.LoadArgument(0);
+                instructions.Call(baseCtor);
+                instructions.OpCode(ILOpCode.Ret);
+                ctor = md.AddMethodDefinition(MethodAttributes.Public | MethodAttributes.SpecialName |
+                    MethodAttributes.RTSpecialName, MethodImplAttributes.IL, ctorName, ctorSignature,
+                    bodies.AddMethodBody(instructions), MetadataTokens.ParameterHandle(1));
+            }
+            else
+            {
+                EntityHandle resolutionScope = kind switch
+                {
+                    ConstructorKind.AssemblyReference => reference,
+                    ConstructorKind.NestedReference => md.AddTypeReference(reference, typeNamespace, Str("Enclosing")),
+                    ConstructorKind.CurrentModuleReference => module,
+                    ConstructorKind.OtherModuleReference => md.AddModuleReference(Str("other.netmodule")),
+                    _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+                };
+                var parent = md.AddTypeReference(resolutionScope, typeNamespace, typeName);
+                ctor = md.AddMemberReference(parent, ctorName, ctorSignature);
+            }
             foreach (var row in group)
                 md.AddCustomAttribute(owner, ctor, md.GetOrAddBlob(row.Value));
         }
     }
 
     var pe = new ManagedPEBuilder(PEHeaderBuilder.CreateLibraryHeader(), new MetadataRootBuilder(md),
-        new BlobBuilder(), deterministicIdProvider: _ => new BlobContentId(mvid, 0));
+        il, deterministicIdProvider: _ => new BlobContentId(mvid, 0));
     var image = new BlobBuilder();
     pe.Serialize(image);
     using var file = File.Create(Path.Combine(output, name + ".dll"));
@@ -102,10 +154,27 @@ Emit("spoof", new Row(typeof(Evil.AssemblyConfigurationAttribute), Value("Releas
 Emit("mixed", new Row(config, Value("Release")), new Row(info, Value("real")),
     new Row(typeof(Evil.AssemblyConfigurationAttribute), Value("Debug")),
     new Row(typeof(Evil.AssemblyInformationalVersionAttribute), Value("forged")));
+Emit("lowercase-namespace", new Row(config, Value("Release"), Namespace: "system.reflection"));
+Emit("prefixed-namespace", new Row(config, Value("Release"), Namespace: "System.Reflection.More"));
+Emit("nested-reference", new Row(config, Value("Release"), Kind: ConstructorKind.NestedReference));
+Emit("current-module-reference", new Row(config, Value("Release"), Kind: ConstructorKind.CurrentModuleReference));
+Emit("other-module-reference", new Row(config, Value("Release"), Kind: ConstructorKind.OtherModuleReference));
+Emit("definition", new Row(config, Value("Local"), Kind: ConstructorKind.Definition),
+    new Row(info, Value("1.2.3+local"), Kind: ConstructorKind.Definition));
+Emit("nested-definition", new Row(config, Value("Release"), Kind: ConstructorKind.NestedDefinition));
+Emit("definition-other-namespace", new Row(config, Value("Release"), Kind: ConstructorKind.Definition,
+    Namespace: "Evil"));
+Emit("definition-bad-prolog", new Row(config, [2, 0, 1, 65, 0, 0], Kind: ConstructorKind.Definition));
+Emit("definition-duplicate", new Row(config, Value("")), new Row(config, Value("Release"), Kind: ConstructorKind.Definition));
 Emit("dup-config", new Row(config, Value("")), new Row(config, Value("Release")));
 Emit("dup-info", new Row(info, Value(null)), new Row(info, Value(null)));
 Emit("wrong-method", new Row(config, Value("Release"), Method: "Other"));
-Emit("wrong-signature", new Row(info, Value("1.0"), Parameter: 0x08)); // int32
+Emit("wrong-signature", new Row(info, Value("1.0"), Signature: [0x20, 1, 1, 0x08])); // int32
+Emit("static-ctor", new Row(config, Value("Release"), Signature: [0, 1, 1, 0x0e]));
+// Only the declared parameter count differs from the accepted signature.
+Emit("wrong-param-count", new Row(config, Value("Release"), Signature: [0x20, 2, 1, 0x0e]));
+Emit("non-void-ctor", new Row(config, Value("Release"), Signature: [0x20, 1, 0x08, 0x0e]));
+Emit("trailing-signature", new Row(config, Value("Release"), Signature: [0x20, 1, 1, 0x0e, 0]));
 Emit("bad-prolog", new Row(config, [2, 0, 1, 65, 0, 0]));
 Emit("short-string", new Row(info, [1, 0, 4, 65]));
 Emit("bad-length", new Row(info, [1, 0, 0xfe, 0, 0]));
@@ -120,7 +189,12 @@ using var reader = new PEReader(stream);
 var metadata = reader.GetMetadataReader();
 Console.WriteLine(metadata.GetGuid(metadata.GetModuleDefinition().Mvid));
 
-record Row(Type Type, byte[] Value, string Method = ".ctor", byte Parameter = 0x0e);
+enum ConstructorKind
+{
+    AssemblyReference, NestedReference, CurrentModuleReference, OtherModuleReference, Definition, NestedDefinition
+}
+record Row(Type Type, byte[] Value, string Method = ".ctor", byte[]? Signature = null,
+    ConstructorKind Kind = ConstructorKind.AssemblyReference, string? Namespace = null);
 public class UnavailableBase { }
 namespace Evil
 {
@@ -140,19 +214,36 @@ class AssemblyIdentityTests(unittest.TestCase):
         cls.fixtures = cls.root / "assembly fixtures"
         cls.fixtures.mkdir()
         cls.marker = cls.root / "initializer-ran"
+        tmp = cls.root / "tmp"
+        xdg = cls.root / "xdg"
+        xdg_data = xdg / "data"
+        xdg_config = xdg / "config"
+        xdg_cache = xdg / "cache"
+        for directory in (tmp, xdg, xdg_data, xdg_config, xdg_cache):
+            directory.mkdir(mode=0o700)
         cls.env = {
             **os.environ,
             "DOTNET_CLI_HOME": str(cls.root / "cli"),
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            "DOTNET_CLI_USE_MSBUILD_SERVER": "0",
             "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "true",
             "DOTNET_NOLOGO": "1",
+            "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
             "MSBUILDDISABLENODEREUSE": "1",
             "NUGET_PACKAGES": str(cls.root / "packages"),
             "IDENTITY_INIT_MARKER": str(cls.marker),
+            "TMPDIR": str(tmp),
+            "TEMP": str(tmp),
+            "TMP": str(tmp),
+            "XDG_DATA_HOME": str(xdg_data),
+            "XDG_CONFIG_HOME": str(xdg_config),
+            "XDG_CACHE_HOME": str(xdg_cache),
         }
         shutil.copyfile(ROOT / "global.json", cls.root / "global.json")
         (cls.root / "NuGet.Config").write_text(
-            "<configuration><packageSources><clear/></packageSources></configuration>"
+            "<configuration><packageSources><clear/></packageSources>"
+            "<auditSources><clear/></auditSources></configuration>",
+            encoding="utf-8",
         )
         (cls.root / "Directory.Build.props").write_text("""
 <Project><PropertyGroup>
@@ -162,12 +253,13 @@ class AssemblyIdentityTests(unittest.TestCase):
   <UseAppHost>false</UseAppHost>
   <PathMap>$(MSBuildThisFileDirectory)=/fixtures/</PathMap>
 </PropertyGroup></Project>
-""")
+""", encoding="utf-8")
         writer = cls.root / "Writer"
         writer.mkdir()
         (writer / "Writer.csproj").write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
-            '</PropertyGroup></Project>'
+            '</PropertyGroup></Project>',
+            encoding="utf-8",
         )
         (writer / "Program.cs").write_text(WRITER_SOURCE, encoding="utf-8")
         project = cls.root / "ReleaseFixture"
@@ -177,7 +269,7 @@ class AssemblyIdentityTests(unittest.TestCase):
   <PropertyGroup><GenerateAssemblyInfo>false</GenerateAssemblyInfo></PropertyGroup>
   <ItemGroup><ProjectReference Include="../Writer/Writer.csproj"/></ItemGroup>
 </Project>
-""")
+""", encoding="utf-8")
         (project / "Probe.cs").write_text(RELEASE_SOURCE, encoding="utf-8")
         cls.setup_command("dotnet", "build", project / "ReleaseFixture.csproj", "-c", "Release",
                           "-m:4", "-p:UseSharedCompilation=false", "--configfile", cls.root / "NuGet.Config")
@@ -206,20 +298,20 @@ class AssemblyIdentityTests(unittest.TestCase):
 
     @classmethod
     def setup_command(cls, *args):
-        result = subprocess.run(args, cwd=cls.root, env=cls.env, capture_output=True,
-                                text=True, timeout=120)
+        result = subprocess.run(args, cwd=cls.root, env=cls.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, encoding="utf-8", timeout=120)
         if result.returncode:
             raise RuntimeError(f"{args!r}\n{result.stdout}{result.stderr}")
         return result.stdout
 
     def read(self, *args):
         return subprocess.run(
-            ["dotnet", "fsi", "--quiet", "--exec", READER, *args], cwd=self.root,
-            env=self.env, capture_output=True, text=True, timeout=30,
+            ["dotnet", "fsi", "--quiet", "--exec", READER, "--", *args], cwd=self.root,
+            env=self.env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=30,
         )
 
-    def assert_identity(self, fixture, config, version, mvid=FIXTURE_MVID):
-        result = self.read(self.fixtures / (fixture + ".dll"))
+    def assert_identity(self, path, config, version, mvid=FIXTURE_MVID):
+        result = self.read(path)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(len(result.stdout.splitlines()), 1, result.stdout)
@@ -227,8 +319,8 @@ class AssemblyIdentityTests(unittest.TestCase):
             ("mvid", mvid), ("configuration", config), ("informationalVersion", version),
         ])
 
-    def assert_refusal(self, result, diagnostic):
-        self.assertNotEqual(result.returncode, 0)
+    def assert_refusal(self, result, diagnostic, *, exit_code=1):
+        self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
         self.assertIn(diagnostic, result.stderr)
@@ -236,39 +328,73 @@ class AssemblyIdentityTests(unittest.TestCase):
     def test_release_mvid_and_metadata_only(self):
         self.assertEqual(self.release_mvid, str(uuid.UUID(self.release_mvid)))
         self.assertFalse((self.fixtures / "Writer.dll").exists())
-        self.assert_identity("ReleaseFixture", "Release", "1.2.3+abc", self.release_mvid)
+        self.assert_identity(self.fixtures / "ReleaseFixture.dll", "Release", "1.2.3+abc", self.release_mvid)
         self.assertFalse(self.marker.exists(), "the target's module initializer ran")
 
     def test_missing_attributes(self):
         for fixture, config, version in (("missing", "", ""), ("config-only", "Debug", ""),
                                          ("info-only", "", "info")):
             with self.subTest(fixture=fixture):
-                self.assert_identity(fixture, config, version)
+                self.assert_identity(self.fixtures / (fixture + ".dll"), config, version)
 
     def test_null_strings(self):
-        self.assert_identity("nulls", "", "")
+        self.assert_identity(self.fixtures / "nulls.dll", "", "")
 
     def test_json_escaping(self):
-        self.assert_identity("escaped", "", "x" * 130 + '+"quoted"\\path\n\t\u2603\0')
+        self.assert_identity(self.fixtures / "escaped.dll", "", "x" * 130 + '+"quoted"\\path\n\t\u2603\0')
 
     def test_other_namespace(self):
-        self.assert_identity("spoof", "", "")
+        for fixture in ("spoof", "lowercase-namespace", "prefixed-namespace"):
+            with self.subTest(fixture=fixture):
+                self.assert_identity(self.fixtures / (fixture + ".dll"), "", "")
 
     def test_other_namespace_beside_real_attributes(self):
-        self.assert_identity("mixed", "Release", "real")
+        self.assert_identity(self.fixtures / "mixed.dll", "Release", "real")
+
+    def test_unqualified_type_references(self):
+        for fixture in ("nested-reference", "current-module-reference", "other-module-reference"):
+            with self.subTest(fixture=fixture):
+                self.assert_identity(self.fixtures / (fixture + ".dll"), "", "")
+
+    def test_method_definition_attributes(self):
+        self.assert_identity(self.fixtures / "definition.dll", "Local", "1.2.3+local")
+
+    def test_unqualified_method_definitions(self):
+        for fixture in ("nested-definition", "definition-other-namespace"):
+            with self.subTest(fixture=fixture):
+                self.assert_identity(self.fixtures / (fixture + ".dll"), "", "")
 
     def test_duplicate_attributes(self):
         for fixture, attribute in (("dup-config", "AssemblyConfigurationAttribute"),
-                                   ("dup-info", "AssemblyInformationalVersionAttribute")):
+                                   ("dup-info", "AssemblyInformationalVersionAttribute"),
+                                   ("definition-duplicate", "AssemblyConfigurationAttribute")):
             with self.subTest(fixture=fixture):
                 self.assert_refusal(self.read(self.fixtures / (fixture + ".dll")), "Duplicate " + attribute)
 
     def test_invalid_constructors_and_blobs(self):
-        for fixture in ("wrong-method", "wrong-signature", "bad-prolog", "short-string",
-                        "bad-length", "bad-utf8", "no-named-count", "named-argument", "trailing-byte"):
+        cases = (
+            ("wrong-method", "Invalid AssemblyConfigurationAttribute constructor."),
+            ("wrong-signature", "Invalid AssemblyInformationalVersionAttribute constructor."),
+            ("static-ctor", "Invalid AssemblyConfigurationAttribute constructor."),
+            ("wrong-param-count", "Invalid AssemblyConfigurationAttribute constructor."),
+            ("non-void-ctor", "Invalid AssemblyConfigurationAttribute constructor."),
+            ("trailing-signature", "Invalid AssemblyConfigurationAttribute constructor."),
+            ("bad-prolog", "Invalid AssemblyConfigurationAttribute prolog."),
+            ("definition-bad-prolog", "Invalid AssemblyConfigurationAttribute prolog."),
+            ("short-string", "Truncated AssemblyInformationalVersionAttribute string."),
+            ("bad-length", "Invalid AssemblyInformationalVersionAttribute string length."),
+            ("bad-utf8", "Unable to translate bytes"),
+            ("no-named-count", "Read out of bounds."),
+            ("named-argument", "Invalid AssemblyConfigurationAttribute named arguments."),
+            ("trailing-byte", "Invalid AssemblyInformationalVersionAttribute named arguments."),
+        )
+        for fixture, diagnostic in cases:
             with self.subTest(fixture=fixture):
                 path = self.fixtures / (fixture + ".dll")
-                self.assert_refusal(self.read(path), str(path))
+                self.assertTrue(path.is_file(), path)
+                result = self.read(path)
+                self.assert_refusal(result, diagnostic)
+                self.assertTrue(result.stderr.startswith(f"assembly-identity: {path}: "), result.stderr)
 
     def test_invalid_files(self):
         for name in ("corrupt.dll", "empty.dll", "truncated.dll", "absent.dll", "."):
@@ -289,4 +415,10 @@ class AssemblyIdentityTests(unittest.TestCase):
         path = self.fixtures / "ReleaseFixture.dll"
         for args in ((), ("",), (path, path)):
             with self.subTest(count=len(args)):
-                self.assert_refusal(self.read(*args), "Usage:")
+                self.assert_refusal(self.read(*args), "Usage:", exit_code=2)
+
+    def test_literal_option_like_paths(self):
+        for name in ("-dash.dll", "--help", "@resp.rsp"):
+            with self.subTest(path=name):
+                shutil.copyfile(self.fixtures / "config-only.dll", self.root / name)
+                self.assert_identity(name, "Debug", "")

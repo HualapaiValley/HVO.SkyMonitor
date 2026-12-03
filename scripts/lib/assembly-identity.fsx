@@ -1,6 +1,7 @@
 // Prints one JSON object for a managed assembly: {"mvid","configuration",
 // "informationalVersion"}. Reads metadata only; the assembly is never loaded. A
 // missing or null attribute is an empty string. Duplicates are ambiguous.
+// Pass -- before a path beginning with '-' or '@' to stop FSI option processing.
 //
 // Used by assemble:cameraagent-final-head-535 for testAssemblies[]. It is a script
 // rather than a project so the identity of the reader is the hash of this file and
@@ -19,10 +20,10 @@ let informational = nameof Reflection.AssemblyInformationalVersionAttribute
 let utf8 = UTF8Encoding(false, true)
 let invalid message = raise (BadImageFormatException(message))
 
-let readValue (md: MetadataReader) name (ctor: MemberReference) (valueHandle: BlobHandle) =
+let readValue (md: MetadataReader) name (ctorName: StringHandle) (ctorSignature: BlobHandle) (valueHandle: BlobHandle) =
     // Both framework attributes have just one constructor: instance void .ctor(string).
-    let mutable signature = md.GetBlobReader(ctor.Signature)
-    if not (md.StringComparer.Equals(ctor.Name, ".ctor"))
+    let mutable signature = md.GetBlobReader(ctorSignature)
+    if not (md.StringComparer.Equals(ctorName, ".ctor"))
        || signature.ReadSignatureHeader().RawValue <> byte SignatureAttributes.Instance
        || signature.ReadCompressedInteger() <> 1
        || signature.ReadSignatureTypeCode() <> SignatureTypeCode.Void
@@ -54,18 +55,28 @@ let readIdentity path =
     let mvid = md.GetGuid(md.GetModuleDefinition().Mvid)
     if mvid = Guid.Empty then invalid "Assembly manifest has no MVID."
     let values = Dictionary<string, string>()
+    let addAttribute (declaringNamespace: StringHandle) (declaringName: StringHandle) ctorName ctorSignature valueHandle =
+        if md.StringComparer.Equals(declaringNamespace, "System.Reflection") then
+            let name = md.GetString(declaringName)
+            if name = configuration || name = informational then
+                let value = readValue md name ctorName ctorSignature valueHandle
+                if not (values.TryAdd(name, value)) then invalid $"Duplicate {name}."
+
     for handle in md.GetAssemblyDefinition().GetCustomAttributes() do
         let attribute = md.GetCustomAttribute(handle)
-        if attribute.Constructor.Kind = HandleKind.MemberReference then
+        match attribute.Constructor.Kind with
+        | HandleKind.MemberReference ->
             let ctor = md.GetMemberReference(MemberReferenceHandle.op_Explicit attribute.Constructor)
             if ctor.Parent.Kind = HandleKind.TypeReference then
                 let declaringType = md.GetTypeReference(TypeReferenceHandle.op_Explicit ctor.Parent)
-                let name = md.GetString(declaringType.Name)
-                if declaringType.ResolutionScope.Kind = HandleKind.AssemblyReference
-                   && md.StringComparer.Equals(declaringType.Namespace, "System.Reflection")
-                   && (name = configuration || name = informational) then
-                    let value = readValue md name ctor attribute.Value
-                    if not (values.TryAdd(name, value)) then invalid $"Duplicate {name}."
+                if declaringType.ResolutionScope.Kind = HandleKind.AssemblyReference then
+                    addAttribute declaringType.Namespace declaringType.Name ctor.Name ctor.Signature attribute.Value
+        | HandleKind.MethodDefinition ->
+            let ctor = md.GetMethodDefinition(MethodDefinitionHandle.op_Explicit attribute.Constructor)
+            let declaringType = md.GetTypeDefinition(ctor.GetDeclaringType())
+            if not declaringType.IsNested then
+                addAttribute declaringType.Namespace declaringType.Name ctor.Name ctor.Signature attribute.Value
+        | _ -> ()
     dict [ "mvid", mvid.ToString("D")
            "configuration", values.GetValueOrDefault(configuration, "")
            "informationalVersion", values.GetValueOrDefault(informational, "") ]
@@ -78,5 +89,5 @@ match fsi.CommandLineArgs with
         eprintfn "assembly-identity: %s: %s" path ex.Message
         exit 1
 | _ ->
-    eprintfn "Usage: assembly-identity.fsx <assembly-path>"
+    eprintfn "Usage: dotnet fsi --quiet --exec assembly-identity.fsx [--] <assembly-path>"
     exit 2
