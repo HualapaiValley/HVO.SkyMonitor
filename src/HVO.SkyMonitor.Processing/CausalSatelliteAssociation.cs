@@ -49,14 +49,15 @@ public sealed class CausalSatellitePredictionEvidence
 /// <summary>Compares exact shutter geometry. Results are geometric compatibility evidence, with no authority over the event.</summary>
 public static class CausalSatelliteAssociation
 {
-    public const string AlgorithmVersion = "causal-satellite-polyline-v1";
+    public const string AlgorithmVersion = "causal-satellite-polyline-v2";
+    internal const string PreviousAlgorithmVersion = "causal-satellite-polyline-v1";
     public const string ThresholdVersion = "causal-satellite-compatibility-v2";
     internal const string PreviousThresholdVersion = "causal-satellite-compatibility-v1";
     public const int MaximumCandidates = 32;
     public const int MaximumTracks = 32;
     public const int MaximumSamplesPerTrack = 256;
     public const int MaximumMeasuredPoints = 64;
-    public const int MaximumAlternatives = 4;
+    public const int MaximumAlternatives = MaximumTracks;
     private const int AmbiguityMargin = 125_000;
     private const double MaximumClockSeconds = .05;
     private const double MaximumEnvelopePixels = 8;
@@ -359,8 +360,7 @@ public static class CausalSatelliteAssociation
             : plausibleCount == 0 ? (CausalSatelliteDisposition.Unidentified, CausalSatelliteReason.NoPlausibleTrack)
             : plausibleCount > 1 && separation <= AmbiguityMargin ? (CausalSatelliteDisposition.Ambiguous, CausalSatelliteReason.CompetingTracks)
             : (CausalSatelliteDisposition.LikelySatellite, CausalSatelliteReason.Compared);
-        return new(eventId, candidateId, observationId, disposition, reason, false, false, plausibleCount, separation,
-            ranked.Take(MaximumAlternatives).ToArray());
+        return new(eventId, candidateId, observationId, disposition, reason, false, false, plausibleCount, separation, ranked);
     }
 
     private static CausalSatelliteCandidateV1 Unknown(TransientCandidateV1 candidate, Guid observationId, CausalSatelliteReason reason) =>
