@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec env -u PYTHONPATH python3 -P -B "$script_dir/../tests/scripts/test_catalog_bundle_scripts.py" "$@"
