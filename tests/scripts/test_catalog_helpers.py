@@ -73,7 +73,9 @@ fi
 case "$tool" in
     stat)
         owner=0
-        if [[ "$last" == "${CATALOG_TEST_UNOWNED_CLI:-}" ]]; then owner=501; fi
+        if [[ "$last" == "${CATALOG_TEST_STAT_OWNER_PATH:-}" ]]; then
+            owner="$CATALOG_TEST_STAT_OWNER_UID"
+        fi
         if [[ "$last" == "$CATALOG_TEST_ROOT" || "$last" == "$CATALOG_TEST_ROOT/"* ]]; then
             if [[ "$CATALOG_TEST_PLATFORM" == darwin ]]; then
                 mode="$(/usr/bin/stat -f '%OLp' -- "$last")"
@@ -293,6 +295,14 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
+CLEANUP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+def reset_child_signals():
+    # Bash cannot trap signals it inherits as ignored. Clear any inherited mask too.
+    for sig in CLEANUP_SIGNALS:
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, set(CLEANUP_SIGNALS))
 
 
 class CatalogFixture(unittest.TestCase):
@@ -309,12 +319,9 @@ class CatalogFixture(unittest.TestCase):
         self.tools = self.root / "tools"
         self.output = self.root / "output space"
         self.temp = self.root / "tmp"
-        self.install_root = self.root / "local" / "lib" / "hvo" / "sqlite-3.45.1"
-        self.command_link = self.root / "local" / "bin" / "sqlite3"
-        self.installed = self.install_root / "bin" / "sqlite3"
+        self.set_install_paths(self.root / "local")
         self.archive = self.root / "local archive.tar.gz"
         self.work = self.temp / "hvo-sqlite-install.ABC123"
-        self.install_staging = self.install_root.parent / ".sqlite-3.45.1.ABC123"
 
         bash = os.environ.get("HVO_CATALOG_TEST_BASH") or shutil.which("bash")
         self.tools.joinpath("bash").symlink_to(Path(bash).resolve(strict=True))
@@ -357,6 +364,12 @@ hyg_fail() {{ printf 'catalog error: %s\n' "$*" >&2; return 1; }}
 hyg44_validate_bundle() {{ hyg-validate "$@"; }}
 """)
 
+    def set_install_paths(self, prefix):
+        self.install_root = prefix / "lib" / "hvo" / "sqlite-3.45.1"
+        self.command_link = prefix / "bin" / "sqlite3"
+        self.installed = self.install_root / "bin" / "sqlite3"
+        self.install_staging = self.install_root.parent / ".sqlite-3.45.1.ABC123"
+
     def relocate_installer(self, simulated_uid):
         # Execute the production body with only the fixed destinations and UID
         # check relocated in this disposable copy. The actual script stays root-only.
@@ -389,8 +402,9 @@ hyg44_validate_bundle() {{ hyg-validate "$@"; }}
         config = config or {}
         (self.root / "config.json").write_text(json.dumps(config))
         env = self.env.copy()
-        if config.get("unowned_cli"):
-            env["CATALOG_TEST_UNOWNED_CLI"] = str(self.installed)
+        if "stat_owner" in config:
+            path, uid = config["stat_owner"]
+            env.update(CATALOG_TEST_STAT_OWNER_PATH=path, CATALOG_TEST_STAT_OWNER_UID=str(uid))
         faults = config.get("faults", {})
         if faults:
             (key, (status, stdout, stderr)), = faults.items()
@@ -399,7 +413,8 @@ hyg44_validate_bundle() {{ hyg-validate "$@"; }}
         command = str(Path("catalog") / script if relative else self.scripts / script)
         return subprocess.run(
             [str(self.tools / "bash"), command, *map(str, args)], cwd=self.root, env=env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=15,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+            start_new_session=True, preexec_fn=reset_child_signals, timeout=15,
         )
 
     def expect(self, script, args, status, stdout="", stderr="", **kwargs):
@@ -462,7 +477,7 @@ Installs the pinned SQLite 3.45.1 CLI without replacing the operating
 system SQLite library. --source performs no network I/O. --fetch explicitly
 downloads the checksum-pinned source archive over HTTPS.
 """
-        for args, status in ((["--help"], 0), (["-h"], 0), ([], 2), (["--unknown"], 2),
+        for args, status in ((["--help"], 0), (["-h"], 0), (["--help", "EXTRA"], 2), ([], 2), (["--unknown"], 2),
                              (["--source"], 2), (["--source", ""], 2), (["--source", "--fetch"], 2),
                              (["--source", "--unknown"], 2), (["--source", "-h"], 2),
                              (["--fetch", "--source", "input"], 2), (["--source", "input", "--fetch"], 2),
@@ -550,6 +565,15 @@ class TopologyTests(CatalogFixture):
         self.assertEqual(output.read_bytes(), D3_FILES["generated-topology.tsv"][1])
         self.assertEqual(self.calls("realpath"), [["-m", "--", "."]])
 
+    def test_canonical_output_parent_ending_in_newline_is_preserved(self):
+        parent = self.output / "newline\n"
+        parent.mkdir()
+        output = parent / "chart.tsv"
+        self.expect(D3, [output], 0, f"Generated 88 constellations and 743 segments: {output}\n")
+        self.assertEqual(output.read_bytes(), D3_FILES["generated-topology.tsv"][1])
+        self.assertEqual(self.calls("mktemp"), [["-d", "--", str(parent / ".d3-topology.XXXXXX")]])
+        self.assertEqual(list(parent.iterdir()), [output])
+
     def test_unsafe_destinations_are_refused_before_fetching(self):
         existing = self.output / "existing.tsv"
         existing.write_bytes(b"keep me\n")
@@ -561,10 +585,11 @@ class TopologyTests(CatalogFixture):
         for index, dest in enumerate((existing, dangling, directory)):
             link = self.output / f"link {index}"
             link.symlink_to(dest)
-            with self.subTest(link=link):
-                self.expect(D3, [link], 1, stderr=f"output is not a regular nonsymlink file: {link}\n")
-                self.assertEqual(self.tools_called(), ["realpath"])
-                self.assertEqual(link.readlink(), dest)
+            for path in (link, self.output / "nonexistent" / ".." / link.name):
+                with self.subTest(path=path):
+                    self.expect(D3, [path], 1, stderr=f"output is not a regular nonsymlink file: {link}\n")
+                    self.assertEqual(self.tools_called(), ["realpath"])
+                    self.assertEqual(link.readlink(), dest)
         self.assertEqual(existing.read_bytes(), b"keep me\n")
         self.assertFalse(dangling.exists())
 
@@ -612,13 +637,14 @@ class TopologyTests(CatalogFixture):
                 self.assertEqual(list(self.output.iterdir()), [])
 
     def test_signals_remove_topology_staging(self):
-        output = self.output / "chart.tsv"
-        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        for sig in CLEANUP_SIGNALS:
             with self.subTest(sig=sig):
-                self.expect(D3, [output], 128 + sig,
+                parent = self.output / sig.name
+                parent.mkdir()
+                self.expect(D3, [parent / "chart.tsv"], 128 + sig,
                             config={"signal_tool": "curl:constellations.lines.json", "signal": sig})
                 self.assertEqual(len(self.calls("curl")), 1)
-                self.assertEqual(list(self.output.iterdir()), [])
+                self.assertEqual(list(parent.iterdir()), [])
 
 
 class InstallerTests(CatalogFixture):
@@ -633,11 +659,7 @@ class InstallerTests(CatalogFixture):
         self.assert_no_scratch()
 
     def test_source_is_offline_and_paths_with_spaces_stay_single_arguments(self):
-        parent = self.root / "local prefix's path"
-        self.install_root = parent / "lib" / "hvo" / "sqlite-3.45.1"
-        self.command_link = parent / "bin" / "sqlite3"
-        self.installed = self.install_root / "bin" / "sqlite3"
-        self.install_staging = self.install_root.parent / ".sqlite-3.45.1.ABC123"
+        self.set_install_paths(self.root / "local prefix's path")
         self.relocate_installer(simulated_uid=0)
         (self.tools / "curl").unlink()
         self.temp = self.root / "temp space's path"
@@ -711,6 +733,15 @@ class InstallerTests(CatalogFixture):
         self.installer_error(["--fetch"], f"temporary directory is missing or unsafe: {self.archive}")
         self.assertEqual(self.tools_called(), ["realpath"])
 
+    def test_tmpdir_ending_in_newline_is_preserved(self):
+        self.temp = self.root / "tmp\n"
+        self.temp.mkdir()
+        self.env["TMPDIR"] = str(self.temp)
+        self.expect(INSTALLER, ["--fetch"], 0, f"SQLite 3.45.1 CLI installed at {self.installed}.\n")
+        self.verify_install()
+        self.assertEqual(self.calls("realpath"), [["-e", "--", str(self.temp)]])
+        self.assertEqual(self.calls("mktemp")[0], ["-d", "--", str(self.temp / "hvo-sqlite-install.XXXXXX")])
+
     def test_fetch_requires_curl(self):
         (self.tools / "curl").unlink()
         self.installer_error(["--fetch"], "missing required command: curl")
@@ -775,7 +806,8 @@ class InstallerTests(CatalogFixture):
     def test_existing_cli_is_authenticated_before_execution(self):
         self.create_existing_install()
         cases = [
-            (LAUNCHER, 0o755, SQLITE_IDENTITY, {"unowned_cli": True}, "existing SQLite CLI is not owned by root"),
+            (LAUNCHER, 0o755, SQLITE_IDENTITY, {"stat_owner": [str(self.installed), 65534]},
+             "existing SQLite CLI is not owned by root"),
             (LAUNCHER, 0o775, SQLITE_IDENTITY, {}, "existing SQLite CLI is group- or world-writable"),
             (LAUNCHER + "# different executable\n", 0o755, SQLITE_IDENTITY, {},
              "existing SQLite CLI differs from the checksum-verified source build"),
@@ -803,22 +835,53 @@ class InstallerTests(CatalogFixture):
         self.assertFalse(self.command_link.is_symlink())
         self.assert_no_scratch()
 
-    def test_rejects_existing_symlink_root_and_unsafe_install_parents(self):
-        self.install_root.parent.mkdir(parents=True)
-        self.install_root.symlink_to(self.output)
+    def test_rejects_populated_symlink_install_root(self):
+        self.create_existing_install()
+        target = self.output / "existing install"
+        self.install_root.rename(target)
+        self.install_root.symlink_to(target, target_is_directory=True)
         self.installer_error(["--fetch"], f"existing install root is not a valid physical installation: {self.install_root}")
-        self.assertEqual(self.install_root.readlink(), self.output)
-        self.install_root.unlink()
-        self.install_root.parent.rmdir()
-        self.install_root.parent.symlink_to(self.output)
-        self.installer_error(["--fetch"], f"install directory is not a physical directory: {self.install_root.parent}")
-        self.assertEqual(list(self.output.iterdir()), [])
-        self.install_root.parent.unlink()
-        self.install_root.parent.mkdir(mode=0o755)
-        self.install_root.parent.chmod(0o775)
-        self.installer_error(["--fetch"], "install directory is not root-owned or is group- or world-writable: "
-                             f"{self.install_root.parent}")
-        self.assertFalse(self.install_root.exists())
+        self.assertEqual(self.install_root.readlink(), target)
+        self.assertEqual((target / "bin" / "sqlite3").read_text(), LAUNCHER)
+        self.assertEqual((target / "source.sha256").read_text(), SQLITE_IDENTITY)
+        self.assertEqual(self.calls("ln"), [])
+
+    def test_rejects_symlinked_install_and_command_parents(self):
+        for parent in (self.install_root.parent, self.command_link.parent):
+            with self.subTest(parent=parent):
+                parent.parent.mkdir(parents=True, exist_ok=True)
+                parent.symlink_to(self.output, target_is_directory=True)
+                try:
+                    self.installer_error(["--fetch"], f"install directory is not a physical directory: {parent}")
+                    self.assertEqual(parent.readlink(), self.output)
+                    self.assertEqual(list(self.output.iterdir()), [])
+                    self.assertFalse(self.install_root.exists())
+                    self.assertEqual(self.calls("ln"), [])
+                finally:
+                    parent.unlink()
+
+    def test_rejects_unowned_or_writable_install_directories(self):
+        self.create_existing_install()
+        install_parent = self.install_root.parent
+        command_parent = self.command_link.parent
+        command_parent.mkdir()
+        for directory, mode, config in (
+            (install_parent, 0o755, {"stat_owner": [str(install_parent), 65534]}),
+            (install_parent, 0o775, {}),
+            (install_parent.parent, 0o757, {}),
+            (command_parent, 0o775, {}),
+            (command_parent, 0o757, {}),
+            (self.install_root, 0o775, {}),
+            (self.installed.parent, 0o757, {}),
+        ):
+            with self.subTest(directory=directory, mode=oct(mode)):
+                directory.chmod(mode)
+                try:
+                    self.installer_error(["--fetch"], "install directory is not root-owned or is group- or world-writable: "
+                                         f"{directory}", config=config)
+                    self.assertEqual(self.calls("ln"), [])
+                finally:
+                    directory.chmod(0o755)
 
     def test_preexisting_command_is_preserved_and_symlinks_are_replaced(self):
         self.command_link.parent.mkdir(parents=True)
@@ -865,13 +928,29 @@ class InstallerTests(CatalogFixture):
                 self.installer_error(["--fetch"], message, config={"faults": {key: [0, stdout, ""]}})
                 self.assert_no_scratch()
 
+    def test_link_verification_preserves_failure_status_with_success_shaped_output(self):
+        self.create_existing_install()
+        for tool, stdout in (("readlink", f"{self.installed}\n"), ("sqlite3:linked-version", SQLITE_VERSION)):
+            with self.subTest(tool=tool):
+                stderr = f"offline {tool} failed\n"
+                self.expect(INSTALLER, ["--fetch"], 37, stderr=stderr,
+                            config={"faults": {tool: [37, stdout, stderr]}})
+                self.verify_install()
+
     def test_signals_remove_installer_work(self):
-        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        fixture_dir = Path(self.env["TMPDIR"]).parent
+        for sig in CLEANUP_SIGNALS:
             with self.subTest(sig=sig):
+                root = self.root / sig.name
+                temp = root / "tmp"
+                temp.mkdir(parents=True)
+                self.env["TMPDIR"] = str(fixture_dir / sig.name / "tmp")
+                self.set_install_paths(root / "local")
+                self.relocate_installer(simulated_uid=0)
                 self.expect(INSTALLER, ["--fetch"], 128 + sig, config={"signal_tool": "make", "signal": sig})
                 self.assertEqual(self.calls("make"), [["-j3", "sqlite3"]])
                 self.assertFalse(self.install_root.exists())
-                self.assert_no_scratch()
+                self.assertEqual(list(temp.iterdir()), [])
 
 
 class PrepareContractsTests(CatalogFixture):
@@ -914,7 +993,8 @@ class PrepareContractsTests(CatalogFixture):
         link.symlink_to(dangling)
         directory_link = self.root / "directory link"
         directory_link.symlink_to(self.output, target_is_directory=True)
-        for path in ("/", ".", self.output, file, f"{link}///", f"{directory_link}/"):
+        for path in ("/", ".", self.output, file, f"{link}///", f"{directory_link}/",
+                     self.output / "nonexistent" / ".." / link.name):
             with self.subTest(path=path):
                 self.hyg_error([path], "contract bundle output must not already exist")
                 self.assertEqual(self.tools_called(), ["realpath"])
@@ -948,9 +1028,9 @@ class PrepareContractsTests(CatalogFixture):
         self.expect(HYG, [output], 0, f"HVO_PRODUCTION_CATALOG_BUNDLE={bundle}\n", HYG_BUILD_LOG)
 
     def test_signals_remove_partial_contracts(self):
-        output = self.output / "contracts"
-        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        for sig in CLEANUP_SIGNALS:
             with self.subTest(sig=sig):
+                output = self.output / f"contracts-{sig.name}"
                 self.expect(HYG, [output], 128 + sig, stderr=HYG_BUILD_LOG,
                             config={"signal_tool": HYG_BUILD, "signal": sig})
                 self.assertEqual(self.calls("hyg-validate"), [])
