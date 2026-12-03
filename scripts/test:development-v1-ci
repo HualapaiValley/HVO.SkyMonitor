@@ -17,6 +17,7 @@ import json
 import ast
 import concurrent.futures
 import copy
+import errno
 import unittest.mock
 import functools
 import itertools
@@ -1706,15 +1707,73 @@ exit "$FAKE_EXIT"
     fake_rm.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "Directory not empty (fixture)" >&2\nexit 1\n')
     fake_rm.chmod(0o700)
 
-    def writer_is_running(pid):
+    writer_args = [
+        os.fsencode(evidence / "base-classifier"),
+        b"--verify-docs-restore",
+        base.encode("ascii"),
+    ]
+
+    def writer_is_running(pid, expected_args):
         try:
-            stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+            if sys.platform != "linux":
+                os.kill(pid, 0)
+                return True
+            proc = pathlib.Path(f"/proc/{pid}")
+            cmdline = (proc / "cmdline").read_bytes()
+            if not cmdline:
+                return False
+            # The writer subshell inherits the restore classifier's arguments.
+            if cmdline.removesuffix(b"\0").split(b"\0")[1:] != expected_args:
+                return False
+            stat = (proc / "stat").read_text()
         except (FileNotFoundError, ProcessLookupError):
             return False
+        except PermissionError:
+            return True
         if not stat:
             return False
         state = stat.rsplit(")", 1)[1].split()[0]
         return state not in ("Z", "X")
+
+    # Stub both process probes so the cases work on every host.
+    probe_pid = 12345
+    missing_pid = ProcessLookupError(errno.ESRCH, "No such process")
+    denied = PermissionError(errno.EPERM, "Operation not permitted")
+    with unittest.mock.patch.object(sys, "platform", "darwin"), \
+         unittest.mock.patch.object(pathlib.Path, "read_bytes") as read_cmdline, \
+         unittest.mock.patch.object(pathlib.Path, "read_text") as read_stat:
+        for kill_error, expected in ((None, True), (missing_pid, False), (denied, True)):
+            with unittest.mock.patch.object(os, "kill", side_effect=kill_error) as probe:
+                if writer_is_running(probe_pid, writer_args) is not expected:
+                    raise SystemExit(f"writer_is_running failed for signal 0 with {kill_error!r}")
+                probe.assert_called_once_with(probe_pid, 0)
+        read_cmdline.assert_not_called()
+        read_stat.assert_not_called()
+
+    matching_cmdline = b"\0".join([b"bash", *writer_args, b""])
+    other_cmdline = b"\0".join([b"bash", b"other-classifier", *writer_args[1:], b""])
+    live_stat = f"{probe_pid} (bash) S"
+    with unittest.mock.patch.object(sys, "platform", "linux"), \
+         unittest.mock.patch.object(os, "kill") as probe:
+        for label, cmdline_result, stat_result, expected in (
+            ("missing cmdline", FileNotFoundError(errno.ENOENT, "No such file"), live_stat, False),
+            ("ESRCH from cmdline", missing_pid, live_stat, False),
+            ("EPERM from cmdline", denied, live_stat, True),
+            ("empty cmdline", b"", live_stat, False),
+            ("matching cmdline", matching_cmdline, live_stat, True),
+            ("non-matching cmdline", other_cmdline, live_stat, False),
+            ("ESRCH from stat", matching_cmdline, missing_pid, False),
+            ("empty stat", matching_cmdline, "", False),
+            ("zombie state", matching_cmdline, f"{probe_pid} (bash) Z", False),
+        ):
+            with unittest.mock.patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                            side_effect=[cmdline_result]) as read_cmdline, \
+                 unittest.mock.patch.object(pathlib.Path, "read_text", side_effect=[stat_result]):
+                if writer_is_running(probe_pid, writer_args) is not expected:
+                    raise SystemExit(f"writer_is_running failed for {label}")
+                read_cmdline.assert_called_once_with(pathlib.Path(f"/proc/{probe_pid}/cmdline"))
+        probe.assert_not_called()
+    print("Writer liveness regression cases passed.")
 
     output.write_text("")
     workload_env.write_text("")
@@ -1732,14 +1791,14 @@ exit "$FAKE_EXIT"
             raise SystemExit(f"Lingering writer cleanup prevented full validation: {output.read_text()} {result.stderr}")
         writer_pid = int(writer_record.read_text())
         stopped_by = time.monotonic() + 1
-        while writer_is_running(writer_pid) and time.monotonic() < stopped_by:
+        while writer_is_running(writer_pid, writer_args) and time.monotonic() < stopped_by:
             time.sleep(0.01)
-        if writer_is_running(writer_pid):
+        if writer_is_running(writer_pid, writer_args):
             raise SystemExit("A TERM-resistant proof writer survived the workflow decision")
     finally:
         if writer_record.exists():
             writer_pid = int(writer_record.read_text())
-            if writer_is_running(writer_pid):
+            if writer_is_running(writer_pid, writer_args):
                 try:
                     os.kill(writer_pid, signal.SIGKILL)
                 except ProcessLookupError:
