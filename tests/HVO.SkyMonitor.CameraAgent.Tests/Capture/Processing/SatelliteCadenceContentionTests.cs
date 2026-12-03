@@ -323,7 +323,57 @@ public sealed class SatelliteCadenceContentionTests
     }
 
     [TestMethod]
-    public async Task DefaultLimitsAdmitStageAndReserveMultipleCandidatesAfter25IdleHours()
+    public async Task QuarantinedDispatchSkipsOnlyOptionalTransientAdmission()
+    {
+        using var deadline = Deadline();
+        var token = deadline.Token;
+        var root = Directory.CreateTempSubdirectory("satellite-quarantine-");
+        try
+        {
+            var input = new CaptureSatelliteFixture();
+            var clock = new CadenceClock(Epoch);
+            var cameraClock = new ExposureTestTimeProvider(Epoch, autoAdvance: true);
+            var host = Open(root.FullName, clock, input);
+            await using var hostDisposal = host.ConfigureAwait(false);
+            await host.InitializeAsync(Profile(input, fullFrame: false, presentation: false), token).ConfigureAwait(false);
+            var camera = await host.OpenCameraAsync(cameraClock, token).ConfigureAwait(false);
+            await using var cameraDisposal = camera.ConfigureAwait(false);
+
+            clock.Advance(Shutter);
+            var first = await host.CaptureAsync(camera, Epoch, token).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(host.Services, token).ConfigureAwait(false);
+            var transient = await host.ClaimAsync("transient", token).ConfigureAwait(false);
+            Assert.IsNotNull(transient);
+            Assert.AreEqual(CaptureLaneHandlerOutcome.TerminalFailure, await host.Ingress.FailAsync(
+                transient, CaptureLaneHandlerResult.Terminal("test-dispatch-quarantine"), token).ConfigureAwait(false));
+            Assert.AreEqual(new LaneDisposition("quarantined", "test-dispatch-quarantine"),
+                await host.ReadTransientDispositionAsync(first.CaptureId, token).ConfigureAwait(false));
+            Assert.AreEqual(0, (await host.Get<ITransientCandidateJournal>().ReadBacklogAsync(token).ConfigureAwait(false)).PressureLevel);
+
+            clock.Advance(Cadence);
+            cameraClock.Advance(Cadence - Shutter);
+            var next = await host.CaptureAsync(camera, Epoch + Cadence, token).ConfigureAwait(false);
+            Assert.AreEqual(new LaneDisposition("abandoned", "optional-pressure"),
+                await host.ReadTransientDispositionAsync(next.CaptureId, token).ConfigureAwait(false));
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(host.Services, token).ConfigureAwait(false);
+            await host.AssertExactRawAsync(first, token).ConfigureAwait(false);
+            await host.AssertExactRawAsync(next, token).ConfigureAwait(false);
+            foreach (var capture in new[] { first, next })
+            {
+                var standard = await host.ClaimAsync("standard", token).ConfigureAwait(false);
+                Assert.IsNotNull(standard);
+                Assert.AreEqual(capture.CaptureId, standard.Context.RawCapture.Manifest.Descriptor.Capture.CaptureId);
+                await host.ProcessAsync(standard, token).ConfigureAwait(false);
+            }
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    [DataRow(false, 1_000L, 1_440)]
+    [DataRow(true, 10_000L, 10_080)]
+    public async Task DefaultLimitsAdmitStageAndReserveMultipleCandidatesAfterIdle(
+        bool required, long maximumCount, int maximumAgeMinutes)
     {
         using var deadline = Deadline();
         var token = deadline.Token;
@@ -333,16 +383,18 @@ public sealed class SatelliteCadenceContentionTests
             var input = new CaptureSatelliteFixture();
             var clock = new CadenceClock(Epoch);
             var cameraClock = new ExposureTestTimeProvider(Epoch, autoAdvance: true);
-            var host = Open(root.FullName, clock, input, optionalLaneLimit: new CaptureDistributionOptions().OptionalMaximumPendingCount);
+            var host = Open(root.FullName, clock, input, optionalLaneLimit: new CaptureDistributionOptions().OptionalMaximumPendingCount,
+                transientRequired: required);
             await using var hostDisposal = host.ConfigureAwait(false);
             await host.InitializeAsync(Profile(input, fullFrame: false, presentation: false), token).ConfigureAwait(false);
             var camera = await host.OpenCameraAsync(cameraClock, token).ConfigureAwait(false);
             await using var cameraDisposal = camera.ConfigureAwait(false);
             var journal = host.Get<ITransientCandidateJournal>();
             var runtime = host.Get<SqliteTransientRuntimeStore>();
+            var idleGap = TimeSpan.FromMinutes(maximumAgeMinutes + 60);
             for (var index = 0; index < 3; index++)
             {
-                var gap = index == 2 ? TimeSpan.FromHours(25) : Cadence;
+                var gap = index == 2 ? idleGap : Cadence;
                 if (index != 0) cameraClock.Advance(gap - Shutter);
                 clock.Advance(index == 0 ? Shutter : gap);
                 var frame = await host.CaptureAsync(camera, clock.GetUtcNow() - Shutter, token).ConfigureAwait(false);
@@ -353,14 +405,17 @@ public sealed class SatelliteCadenceContentionTests
                 await host.ProcessAsync(lease, token).ConfigureAwait(false);
                 if (index < 2)
                 {
+                    var standard = await host.ClaimAsync("standard", token).ConfigureAwait(false);
+                    Assert.IsNotNull(standard);
+                    await host.ProcessAsync(standard, token).ConfigureAwait(false);
                     Assert.IsTrue(await host.Get<TransientWorkerService>().ProcessFrameAsync(token).ConfigureAwait(false));
                     continue;
                 }
                 var custody = await journal.ReadBacklogAsync(token).ConfigureAwait(false);
-                Assert.AreEqual(1_000L, custody.MaximumCount);
-                Assert.AreEqual(1_440, custody.MaximumOldestAgeMinutes);
+                Assert.AreEqual(maximumCount, custody.MaximumCount);
+                Assert.AreEqual(maximumAgeMinutes, custody.MaximumOldestAgeMinutes);
                 Assert.AreEqual(3L, custody.ActiveCount);
-                Assert.IsTrue(clock.GetUtcNow() - custody.OldestCreatedUtc >= TimeSpan.FromHours(25));
+                Assert.IsTrue(clock.GetUtcNow() - custody.OldestCreatedUtc >= idleGap);
                 Assert.AreEqual(0, custody.PressureLevel);
                 var next = await runtime.ReadNextAsync(token).ConfigureAwait(false);
                 Assert.IsNotNull(next);

@@ -64,7 +64,7 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
         HttpMessageHandler? transport = null, Func<OrbitalSnapshotReader, IOrbitalSnapshotReader>? readSnapshot = null,
         SiloInfrastructureFixture.Bucket? bucket = null, ICameraAgentOrbitalPlanningEngineFactory? planning = null,
         bool enableCausal = true, int optionalLaneLimit = OptionalLaneLimit, bool supplyMeasuredPose = false,
-        bool exerciseRetention = false, HttpMessageHandler? spaceWeather = null)
+        bool exerciseRetention = false, HttpMessageHandler? spaceWeather = null, bool transientRequired = false)
     {
         bucket ??= new();
         var settings = new Dictionary<string, string?>
@@ -78,7 +78,7 @@ internal sealed class SatelliteCadenceContentionFixture(string root, SiloInfrast
             [CameraAgentSatellitePlanningOptions.SectionName + ":Enabled"] = "true",
             ["CameraAgent:CaptureDistribution:PollIntervalMilliseconds"] = "100",
             ["CameraAgent:TransientDetection:Mode"] = "Edge",
-            ["CameraAgent:TransientDetection:Required"] = "false",
+            ["CameraAgent:TransientDetection:Required"] = transientRequired ? "true" : "false",
             ["CameraAgent:TransientDetection:StarMaximumMagnitude"] = "-30",
             ["CameraAgent:TransientDetection:CausalSatelliteAssociationEnabled"] = enableCausal ? "true" : "false"
         };
