@@ -54,14 +54,21 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         // Supply a valid filter for the other ABI at the actual Bubblewrap boundary. The kernel must kill
         // the child before it can write the marker, even though the native interpreter itself is valid.
         using var process = new Process { StartInfo = LinuxCustomScriptSandbox.BuildStartInfo(script) };
-        Assert.IsTrue(process.Start());
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.StandardInput.BaseStream.WriteAsync(foreign.CreateFilter()).ConfigureAwait(false);
-        process.StandardInput.Close();
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-        Assert.AreEqual(128 + 31, process.ExitCode, await stderr.ConfigureAwait(false)); // SIGSYS on both ABIs
-        Assert.AreEqual(string.Empty, await stdout.ConfigureAwait(false));
+        try
+        {
+            Assert.IsTrue(process.Start());
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.StandardInput.BaseStream.WriteAsync(foreign.CreateFilter()).ConfigureAwait(false);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            Assert.AreEqual(128 + 31, process.ExitCode, await stderr.ConfigureAwait(false)); // SIGSYS on both ABIs
+            Assert.AreEqual(string.Empty, await stdout.ConfigureAwait(false));
+        }
+        finally
+        {
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
+        }
     }
 
     [TestMethod]
@@ -140,10 +147,11 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         script.Arguments = [new(CustomScriptArgumentKind.Text, argumentMarker)];
         using var process = new Process { StartInfo = LinuxCustomScriptSandbox.BuildStartInfo(script) };
         var unit = process.StartInfo.ArgumentList.Single(static value => value.StartsWith("--unit=", StringComparison.Ordinal))[7..] + ".scope";
-        Assert.IsTrue(process.Start());
-        var stderr = process.StandardError.ReadToEndAsync();
+        Task stderr = Task.CompletedTask;
         try
         {
+            Assert.IsTrue(process.Start());
+            stderr = process.StandardError.ReadToEndAsync();
             await process.StandardInput.BaseStream.WriteAsync(CustomScriptSyscallPolicy.Native.CreateFilter()).ConfigureAwait(false);
             process.StandardInput.Close();
             Assert.AreEqual("ready", await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
@@ -162,8 +170,7 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         }
         finally
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
             await stderr.ConfigureAwait(false);
         }
         var finalJournal = await ReadScopeToolAsync("/usr/bin/journalctl", "--user", "--user-unit=" + unit,
@@ -187,13 +194,38 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         info.Environment.Clear();
         info.Environment["XDG_RUNTIME_DIR"] = LinuxCustomScriptSandbox.BuildStartInfo(CustomScriptTaskAdapterTests.Script()).Environment["XDG_RUNTIME_DIR"];
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        using var process = Process.Start(info)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-        await stderr.ConfigureAwait(false);
-        Assert.AreEqual(0, process.ExitCode, "The scoped metadata/journal observation must execute.");
-        return await stdout.ConfigureAwait(false);
+        using var process = new Process { StartInfo = info };
+        try
+        {
+            Assert.IsTrue(process.Start());
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await stderr.ConfigureAwait(false);
+            Assert.AreEqual(0, process.ExitCode, "The scoped metadata/journal observation must execute.");
+            return await stdout.ConfigureAwait(false);
+        }
+        finally
+        {
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task StopProcessTreeAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            await process.WaitForExitAsync().ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            // The process has no association after a failed start or disposal.
+        }
     }
 
     [LibraryImport("libc", EntryPoint = "open", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
