@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
+
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 /// <summary>Where one group revision stands: its staged state, any reason the writer stopped, and its catalog state.</summary>
@@ -28,7 +30,10 @@ internal sealed class SiloPublisher(
     private const string PayloadChecksumRejected = "silo.payload-checksum-rejected";
     private const int MaximumSteps = 12;
     private const int SweepBatch = 256;
+    // Admission to the active set shares the gate with the durable retention fence. The set also serializes
+    // mutations of each revision while allowing independent revisions to perform object I/O concurrently.
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<(string GroupId, string RevisionId), TaskCompletionSource> _activeGroups = new();
 
     private ISiloObjectStore Local => journal.Store;
 
@@ -163,19 +168,11 @@ internal sealed class SiloPublisher(
         var outcome = CameraAgentWorkloadTelemetry.Outcome.Failure;
         try
         {
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var result = await AdvanceLockedAsync(groupId, revisionId, cancellationToken).ConfigureAwait(false);
-                outcome = result.State == SiloStagedState.Visible && result.BlockedCode is null
-                    ? CameraAgentWorkloadTelemetry.Outcome.Success
-                    : CameraAgentWorkloadTelemetry.Outcome.Incomplete;
-                return result;
-            }
-            finally
-            {
-                _gate.Release();
-            }
+            var result = (await PublishGroupAsync(groupId, revisionId, waitForActive: true, cancellationToken).ConfigureAwait(false))!;
+            outcome = result.State == SiloStagedState.Visible && result.BlockedCode is null
+                ? CameraAgentWorkloadTelemetry.Outcome.Success
+                : CameraAgentWorkloadTelemetry.Outcome.Incomplete;
+            return result;
         }
         catch (OperationCanceledException)
         {
@@ -188,12 +185,56 @@ internal sealed class SiloPublisher(
         }
     }
 
-    internal async ValueTask<bool> PublishLiveViewAsync(SiloLiveIssueRecord record, CancellationToken cancellationToken)
+    private async ValueTask<SiloPublicationOutcome?> PublishGroupAsync(string groupId, string revisionId, bool waitForActive,
+        CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var key = (groupId, revisionId);
+        if (!await EnterGroupAsync(key, waitForActive, cancellationToken).ConfigureAwait(false)) return null;
         try
         {
-            if (!await catalog.Index.CanPinViewAsync(record.GroupId, record.RevisionId, RetentionFence?.Invoke(), cancellationToken)
+            return await AdvanceAsync(groupId, revisionId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            LeaveGroup(key);
+        }
+    }
+
+    private async ValueTask<bool> EnterGroupAsync((string GroupId, string RevisionId) key, bool waitForActive,
+        CancellationToken cancellationToken)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        while (true)
+        {
+            TaskCompletionSource active;
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                active = _activeGroups.GetOrAdd(key, completion);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+            if (active == completion) return true;
+            if (!waitForActive) return false;
+            await active.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private void LeaveGroup((string GroupId, string RevisionId) key)
+    {
+        if (_activeGroups.TryRemove(key, out var completed)) completed.SetResult();
+    }
+
+    internal async ValueTask<bool> PublishLiveViewAsync(SiloLiveIssueRecord record, CancellationToken cancellationToken)
+    {
+        var key = (record.GroupId, record.RevisionId);
+        await EnterGroupAsync(key, waitForActive: true, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var fenced = await ReadRetentionFenceAsync(cancellationToken).ConfigureAwait(false);
+            if (!await catalog.Index.CanPinViewAsync(record.GroupId, record.RevisionId, fenced, cancellationToken)
                 .ConfigureAwait(false))
                 return false;
 
@@ -207,7 +248,7 @@ internal sealed class SiloPublisher(
         }
         finally
         {
-            _gate.Release();
+            LeaveGroup(key);
         }
     }
 
@@ -222,36 +263,47 @@ internal sealed class SiloPublisher(
     internal async ValueTask<IReadOnlyList<SiloPublicationOutcome>> ResumeAsync(
         int limit, bool skipRawAdmissions, CancellationToken cancellationToken, bool reconcileSpools = true)
     {
+        if (reconcileSpools)
+        {
+            await WithPublicationLockAsync(async () =>
+            {
+                await ReconcilePayloadSpoolLockedAsync(cancellationToken).ConfigureAwait(false);
+                return true;
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        // Reconcile pending journal writes without holding the staging/retention gate over store I/O.
+        await journal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
+        if (reconcileSpools)
+        {
+            await WithPublicationLockAsync(() => CleanupIdleSpoolLockedAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+        var end = await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), null,
+            cancellationToken).ConfigureAwait(false);
+        if (end.Reason == SiloPrefixEnd.SourceUnavailable)
+            throw new SiloStoreUnavailableException(binding.StoreId, "recover committed publication", writeMayHaveLanded: false);
+
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (reconcileSpools)
-                await payloads.ReconcileAsync(await state.ListClaimedPayloadTokensAsync(cancellationToken).ConfigureAwait(false), cancellationToken)
-                    .ConfigureAwait(false);
-            // A pending segment is reconciled before any cleanup or new commit.
-            await journal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
-            if (reconcileSpools)
-                await CleanupSpoolLockedAsync(cancellationToken).ConfigureAwait(false);
-            var end = await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), null,
-                cancellationToken).ConfigureAwait(false);
-            if (end.Reason == SiloPrefixEnd.SourceUnavailable)
-                throw new SiloStoreUnavailableException(binding.StoreId, "recover committed publication", writeMayHaveLanded: false);
             foreach (var (groupId, revisionId) in await state.ListUnreleasedAsync(SweepBatch, cancellationToken).ConfigureAwait(false))
             {
-                await ReleaseAsync((await state.ReadGroupAsync(groupId, revisionId, cancellationToken).ConfigureAwait(false))!, cancellationToken)
-                    .ConfigureAwait(false);
+                if (!_activeGroups.ContainsKey((groupId, revisionId)))
+                    await ReleaseLockedAsync((await state.ReadGroupAsync(groupId, revisionId, cancellationToken).ConfigureAwait(false))!,
+                        cancellationToken).ConfigureAwait(false);
             }
-            var outcomes = new List<SiloPublicationOutcome>();
-            foreach (var (groupId, revisionId) in await state.ListOpenAsync(limit, skipRawAdmissions, cancellationToken).ConfigureAwait(false))
-            {
-                outcomes.Add(await AdvanceLockedAsync(groupId, revisionId, cancellationToken).ConfigureAwait(false));
-            }
-            return outcomes;
         }
         finally
         {
             _gate.Release();
         }
+
+        var outcomes = new List<SiloPublicationOutcome>();
+        foreach (var (groupId, revisionId) in await state.ListOpenAsync(limit, skipRawAdmissions, cancellationToken).ConfigureAwait(false))
+        {
+            if (await PublishGroupAsync(groupId, revisionId, waitForActive: false, cancellationToken).ConfigureAwait(false) is { } outcome)
+                outcomes.Add(outcome);
+        }
+        return outcomes;
     }
 
     /// <summary>
@@ -267,7 +319,8 @@ internal sealed class SiloPublisher(
     private async ValueTask<bool> AbandonCoreAsync(string groupId, string revisionId, string reason, bool allowSettledOrUnstaged,
         CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var key = (groupId, revisionId);
+        await EnterGroupAsync(key, waitForActive: true, cancellationToken).ConfigureAwait(false);
         try
         {
             await journal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
@@ -287,13 +340,14 @@ internal sealed class SiloPublisher(
         }
         finally
         {
-            _gate.Release();
+            LeaveGroup(key);
         }
     }
 
     internal async ValueTask<SiloStagedState?> ReconcileGroupStateAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var key = (groupId, revisionId);
+        await EnterGroupAsync(key, waitForActive: true, cancellationToken).ConfigureAwait(false);
         try
         {
             await journal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
@@ -301,13 +355,16 @@ internal sealed class SiloPublisher(
         }
         finally
         {
-            _gate.Release();
+            LeaveGroup(key);
         }
     }
 
-    private async ValueTask<SiloPublicationOutcome> AdvanceLockedAsync(string groupId, string revisionId, CancellationToken cancellationToken)
+    private ValueTask<SiloExactLocator?> ReadRetentionFenceAsync(CancellationToken cancellationToken) =>
+        WithPublicationLockAsync(() => ValueTask.FromResult(RetentionFence?.Invoke()), cancellationToken);
+
+    private async ValueTask<SiloPublicationOutcome> AdvanceAsync(string groupId, string revisionId, CancellationToken cancellationToken)
     {
-        var fenced = RetentionFence?.Invoke();
+        var fenced = await ReadRetentionFenceAsync(cancellationToken).ConfigureAwait(false);
         // Proof never crosses the commit boundary or outlives its phase. P1 and P2 share the readbacks they just made; P3
         // reads every version it names again, after the manifest was written; the first P4 reads everything again after
         // the commit. After an interruption the bytes are read again.
@@ -668,8 +725,15 @@ internal sealed class SiloPublisher(
         await ReleaseAsync(group, cancellationToken).ConfigureAwait(false);
     }
 
+    private ValueTask<bool> ReleaseAsync(SiloStagedGroup group, CancellationToken cancellationToken) =>
+        WithPublicationLockAsync(async () =>
+        {
+            await ReleaseLockedAsync(group, cancellationToken).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
+
     /// <summary>Release every unreleased member and the manifest spool. Idempotent: a resume finishes an interrupted release.</summary>
-    private async ValueTask ReleaseAsync(SiloStagedGroup group, CancellationToken cancellationToken)
+    private async ValueTask ReleaseLockedAsync(SiloStagedGroup group, CancellationToken cancellationToken)
     {
         foreach (var member in group.Members.Where(static member => !member.Released))
         {
@@ -693,15 +757,21 @@ internal sealed class SiloPublisher(
         {
             using var maintenance = enterMaintenance?.Invoke();
             if (enterMaintenance is not null && maintenance is null) return false;
-            await payloads.ReconcileAsync(await state.ListClaimedPayloadTokensAsync(cancellationToken).ConfigureAwait(false), cancellationToken)
-                .ConfigureAwait(false);
-            await CleanupSpoolLockedAsync(cancellationToken, SweepBatch).ConfigureAwait(false);
+            await ReconcilePayloadSpoolLockedAsync(cancellationToken).ConfigureAwait(false);
+            await CleanupIdleSpoolLockedAsync(cancellationToken, SweepBatch).ConfigureAwait(false);
             return true;
         }, cancellationToken);
 
+    private async ValueTask ReconcilePayloadSpoolLockedAsync(CancellationToken cancellationToken) =>
+        await payloads.ReconcileAsync(await state.ListClaimedPayloadTokensAsync(cancellationToken).ConfigureAwait(false), cancellationToken)
+            .ConfigureAwait(false);
+
     /// <summary>Remove spool files no pending segment or open publication still needs, without racing an append.</summary>
-    private async ValueTask<int> CleanupSpoolLockedAsync(CancellationToken cancellationToken, int limit = int.MaxValue) =>
-        await journal.ExclusiveAsync(async () =>
+    private ValueTask<int> CleanupIdleSpoolLockedAsync(CancellationToken cancellationToken, int limit = int.MaxValue)
+    {
+        // A manifest file can exist before its durable claim (P2). Cleanup retries on the next sweep.
+        if (!_activeGroups.IsEmpty) return ValueTask.FromResult(0);
+        return journal.ExclusiveAsync(async () =>
         {
             var referenced = await state.ReferencedSpoolNamesAsync(cancellationToken).ConfigureAwait(false);
             var removed = spool.CleanupTemporaries(SweepBatch);
@@ -711,7 +781,8 @@ internal sealed class SiloPublisher(
                 removed++;
             }
             return removed;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken);
+    }
 
     private static bool CanAdvanceRawAdmission(SiloStagedGroup group, SiloExactLocator target) =>
         group.Draft.GroupKind == "raw-capture" && group.Draft.Dependencies.Count == 0 &&
@@ -726,6 +797,8 @@ internal sealed class SiloPublisher(
         if (!await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return null;
         try
         {
+            // An active revision can still gain an exact local reference. A new delete must wait for a later sweep.
+            if (!_activeGroups.IsEmpty) return null;
             return await action().ConfigureAwait(false);
         }
         finally
@@ -734,8 +807,7 @@ internal sealed class SiloPublisher(
         }
     }
 
-    // Retention takes the same gate as staging and P1–P4 so a version cannot gain a new
-    // local reference between the ownership check and the exact-version delete.
+    // Retention controls and read pins serialize with the check that installs a new delete fence.
     internal async ValueTask<T> WithPublicationLockAsync<T>(Func<ValueTask<T>> action, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
