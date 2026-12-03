@@ -36,17 +36,24 @@ if [[ "$RESULTS_ROOT" != /* ]]; then
     RESULTS_ROOT="$(pwd -P)/$RESULTS_ROOT"
 fi
 readonly RESULTS_ROOT
+if [[ "$RESULTS_ROOT/" == */../* ]]; then
+    echo "Invalid '..' path segment in STELLARIUM_RESULTS_ROOT." >&2
+    exit 2
+fi
 run_dir="$RESULTS_ROOT/$run_id"
 
-# Check every component, including a leaf hidden by a trailing slash.
-path="$RESULTS_ROOT"
-while [[ -n "$path" ]]; do
-    if [[ -L "$path" ]]; then
-        echo "Stellarium results path must be free of symlinks: $path." >&2
-        exit 2
-    fi
-    path="${path%/*}"
-done
+check_results_path() {
+    # Check every component, including a leaf hidden by a trailing slash.
+    local path="$RESULTS_ROOT"
+    while [[ -n "$path" ]]; do
+        if [[ -L "$path" ]]; then
+            echo "Stellarium results path must be free of symlinks: $path." >&2
+            return 2
+        fi
+        path="${path%/*}"
+    done
+}
+check_results_path
 
 missing=()
 wrong_versions=()
@@ -112,7 +119,10 @@ if [[ "$actual_endpoint_source_sha256" != "$expected_endpoint_source_sha256" ]];
     exit 2
 fi
 
-if ! mkdir -p -- "$RESULTS_ROOT" "$HOME" || ! mkdir -- "$run_dir"; then
+check_results_path
+if ! mkdir -p -- "$RESULTS_ROOT" "$HOME" ||
+    ! check_results_path || [[ ! -d "$RESULTS_ROOT" ]] ||
+    ! mkdir -- "$run_dir"; then
     echo "Cannot create a fresh Stellarium run directory at $run_dir." >&2
     exit 2
 fi
@@ -183,8 +193,8 @@ xvfb-run -a -s "-screen 0 1024x1024x24 -nolisten tcp" \
 status=$?
 set -e
 
-[[ ! -f "$user_dir/log.txt" ]] || cp "$user_dir/log.txt" "$run_dir/stellarium.log"
-[[ ! -f "$user_dir/stellarium-output.txt" ]] || cp "$user_dir/stellarium-output.txt" "$run_dir/stellarium-output.txt"
+[[ ! -f "$user_dir/log.txt" ]] || cp -- "$user_dir/log.txt" "$run_dir/stellarium.log"
+[[ ! -f "$user_dir/stellarium-output.txt" ]] || cp -- "$user_dir/stellarium-output.txt" "$run_dir/stellarium-output.txt"
 
 if [[ $status -eq 124 || $status -eq 137 ]]; then
     echo "Stellarium timed out after 45 seconds. Inspect $run_dir/console.log and stellarium.log." >&2

@@ -31,6 +31,16 @@ STATUS_PACKAGES = [package.split("=")[0] for package in PACKAGES[:7]]
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 SCREEN = ["-a", "-s", "-screen 0 1024x1024x24 -nolisten tcp"]
 LIMIT = ["--signal=TERM", "--kill-after=10s", "45s"]
+MANIFEST_FILTER = """
+    .schemaVersion == 1 and
+    .stellarium.packageVersion == "23.4-2build3" and
+    .stellarium.runtimeVersion == "Stellarium 24.4" and
+    .stellarium.viewportWidth == 1024 and
+    .stellarium.viewportHeight == 1024 and
+    .sensor.imageCircleRadiusPixels == (0.98 * ([.sensor.width, .sensor.height] | min) / 2) and
+    (.landmarks | length) == 5 and
+    (.stars | length) > 0
+"""
 REPORT_FILTER = "length == 1 and .[0].passed == true"
 
 # Bash functions keep the stubs fast. The renderer uses a separate process
@@ -124,7 +134,7 @@ run_stub() {
             return "${STELLARIUM_STATUS:-0}"
             ;;
         jq)
-            # The two report predicates model the shell gate. test:stellarium uses real jq.
+            # test:stellarium runs the real jq parser and validator against fixtures.
             case "$1:$2" in
                 '-r:.constellationValidation.embeddedTopologySha256') printf '%s\n' "${TOPOLOGY_HASH:-topology-checksum}" ;;
                 '-r:.constellationValidation.endpointCoordinateSource.artifactSha256') printf '%s\n' "${ENDPOINT_HASH:-endpoint-checksum}" ;;
@@ -144,7 +154,7 @@ run_stub() {
                         *) return 1 ;;
                     esac
                     ;;
-                -e:*) return "${MANIFEST_STATUS:-0}" ;;
+                "-e:$MANIFEST_FILTER") return "${MANIFEST_STATUS:-0}" ;;
                 *) return 98 ;;
             esac
             ;;
@@ -192,10 +202,10 @@ class ScriptTestCase(unittest.TestCase):
         for directory in (self.scripts, self.bin, self.runtime_tmp, self.outside):
             directory.mkdir(parents=True)
 
-        # A closed PATH makes missing-tool tests independent of the host's tools.
+        # Use the runner's Bash and keep the scripts' PATH closed for missing-tool tests.
         for command in ("bash", "awk", "cp", "cut", "date", "dirname", "grep", "id", "ln",
                         "mkdir", "mktemp", "rm", "rmdir", "sort", "tail"):
-            target = shutil.which(command, path=os.defpath)
+            target = shutil.which(command, path=None if command == "bash" else os.defpath)
             self.assertIsNotNone(target, command)
             (self.bin / command).symlink_to(target)
         stub = self.root / "stub"
@@ -211,6 +221,7 @@ class ScriptTestCase(unittest.TestCase):
             "LC_ALL": "C",
             "BASH_ENV": str(stub),
             "CALLS": str(self.log),
+            "MANIFEST_FILTER": MANIFEST_FILTER,
             "OUTSIDE": str(self.outside),
             "STELLARIUM_RUN_ID": self.run_dir.name,
             "TEST_EUID": "501",
@@ -226,12 +237,13 @@ class ScriptTestCase(unittest.TestCase):
         script.write_text(source, encoding="utf-8")
         script.chmod(0o755)
 
-    def run_script(self, name, *args, relative=False, **env):
+    def run_script(self, name, *args, relative=False, cwd=None, **env):
+        cwd = self.root if cwd is None else cwd
         script = self.scripts / name
         if relative:
-            script = script.relative_to(self.root)
+            script = script.relative_to(cwd)
         return subprocess.run(
-            [str(self.bin / "bash"), str(script), *args], cwd=self.root, env={**self.env, **env},
+            [str(self.bin / "bash"), str(script), *args], cwd=cwd, env={**self.env, **env}, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=3, preexec_fn=restore_signals,
         )
 
@@ -403,6 +415,17 @@ class ContainerTests(ScriptTestCase):
         self.assert_status(self.run_script(CONTAINER), 2, "Docker is required")
         self.assertFalse(self.results.exists())
 
+    def test_mkdir_failure_exits_two_before_docker(self):
+        for path in (self.results.parent, self.results):
+            with self.subTest(path=path.name):
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+                try:
+                    self.assert_status(self.run_script(CONTAINER), 2)
+                    self.assertEqual(self.calls("docker"), [])
+                finally:
+                    path.unlink()
+
     def test_refuses_symlinked_output_paths(self):
         for path in (self.results.parent, self.results):
             with self.subTest(path=path.name):
@@ -465,8 +488,8 @@ class ValidatorTests(ScriptTestCase):
         ])
         jq = self.calls("jq")
         self.assertEqual(len(jq), 7)
-        self.assertEqual((jq[0][0], jq[0][-1]), ("-e", self.manifest))
-        self.assertEqual(jq[1:3], [
+        self.assertEqual(jq[:3], [
+            ["-e", MANIFEST_FILTER, self.manifest],
             ["-r", ".constellationValidation.embeddedTopologySha256", self.manifest],
             ["-r", ".constellationValidation.endpointCoordinateSource.artifactSha256", self.manifest],
         ])
@@ -505,12 +528,22 @@ class ValidatorTests(ScriptTestCase):
         self.assertFalse(self.results.parent.exists())
 
     def test_results_override_can_be_relative_and_contain_spaces(self):
-        override = "-custom results"
+        override = "-custom results/..cache"
         run = self.run_script(VALIDATE, STELLARIUM_RESULTS_ROOT=override, STELLARIUM_RUN_ID="run with spaces")
         self.assert_status(run, 0)
         self.assertTrue((self.root / override / "run with spaces" / "report.json").is_file())
         self.assertFalse(self.results.exists())
         self.assert_clean_user_dir()
+
+    def test_rejects_parent_segments_in_results_root(self):
+        (self.repo / "link").symlink_to(self.outside, target_is_directory=True)
+        for root in ("missing/../link", f"{self.repo}/missing/../link/sub", "..", "../outside", "scripts/.."):
+            with self.subTest(root=root):
+                run = self.run_script(VALIDATE, cwd=self.repo, STELLARIUM_RESULTS_ROOT=root)
+                self.assert_status(run, 2, "STELLARIUM_RESULTS_ROOT")
+                self.assertEqual(list(self.outside.iterdir()), [])
+                self.assertFalse((self.repo / "missing").exists())
+        self.assertEqual(self.calls(), [])
 
     def test_rejects_linked_results_ancestors_and_dangling_results(self):
         self.results.parent.symlink_to(self.outside, target_is_directory=True)
@@ -653,7 +686,8 @@ class ValidatorTests(ScriptTestCase):
                 try:
                     process = subprocess.Popen(command, cwd=self.root, env=env, start_new_session=True,
                                                preexec_fn=restore_signals, pass_fds=(ready_write, resume_read),
-                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)
                 finally:
                     os.close(ready_write)
                     os.close(resume_read)
