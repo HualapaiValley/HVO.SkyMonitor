@@ -106,7 +106,7 @@ internal sealed partial class CaptureProcessingPersistence
     {
         foreach (var product in products) ValidateProductForPublication(product);
         var gate = StorageLifecycleLock.ForRoot(_storageRoot);
-        await StorageLifecycleLock.WaitAsync(gate, producer ?? nodeId, _logger, cancellationToken).ConfigureAwait(false);
+        await gate.WaitSharedAsync(producer ?? nodeId, _logger, cancellationToken).ConfigureAwait(false);
         try
         {
             var outputs = products.Select(product => DescribeMetadataProduct(reference, nodeId, product)).ToList();
@@ -121,7 +121,7 @@ internal sealed partial class CaptureProcessingPersistence
         }
         finally
         {
-            gate.Release();
+            gate.ReleaseShared();
         }
     }
 }

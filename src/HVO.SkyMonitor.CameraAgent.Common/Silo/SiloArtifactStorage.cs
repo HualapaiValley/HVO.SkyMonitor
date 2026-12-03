@@ -91,6 +91,11 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
     {
         if (!storage.BindingVerified)
             throw new SiloStoreUnavailableException(storage.Binding.StoreId, "verify writer binding", writeMayHaveLanded: false);
+        // Staging and P1–P4 open short-lived connections for individual operations.
+        // Keep each WAL open across the publication so their last-close checkpoints
+        // do not recur between those operations. The durable commits still sync.
+        using var writer = await storage.State.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        using var index = await storage.Index.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await storage.Publisher.StageAsync(draft, open, cancellationToken).ConfigureAwait(false);
         var outcome = await storage.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, cancellationToken).ConfigureAwait(false);
         if (outcome.BlockedCode is { } conflict && conflict is not ("silo.store-unavailable" or "silo-retention-delete-unsettled"))
@@ -439,44 +444,51 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
         };
     }
 
-    private ValueTask<SiloProbe> ReadLocalMemberAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken) =>
-        storage.Publisher.WithPublicationLockAsync(async () =>
+    private async ValueTask<SiloProbe> ReadLocalMemberAsync(SiloRoleStatus role, Stream? destination, CancellationToken cancellationToken)
+    {
+        var store = storage.Catalog.Stores.Local;
+        var (versions, fencedCopy) = await storage.Publisher.WithPublicationLockAsync(async () =>
         {
             var current = await storage.Index.ReadRoleAsync(role.Role, cancellationToken).ConfigureAwait(false);
-            var store = storage.Catalog.Stores.Local;
             var fenced = storage.Retention.ReadUnsettledTarget();
-            var hasFencedCopy = false;
             if (current?.Journaled == SiloDisposition.PolicyExpired)
                 throw new FileNotFoundException("The exact Silo member was expired by policy.");
-            foreach (var candidate in current?.Locators ?? [])
+            var eligible = (current?.Locators ?? []).Where(candidate => candidate.Eligible && candidate.CopyState == "active" &&
+                candidate.Locator.StoreId == store.Descriptor.StoreId && candidate.Locator.Bucket == store.Descriptor.Bucket)
+                .Select(static candidate => candidate.Locator).ToArray();
+            var readable = eligible.Where(locator => locator != fenced).ToArray();
+            storage.Retention.PinLocalRead(readable);
+            return (readable, eligible.Contains(fenced) ? fenced : null);
+        }, cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            foreach (var locator in versions)
             {
-                if (!candidate.Eligible || candidate.CopyState != "active" ||
-                    candidate.Locator.StoreId != store.Descriptor.StoreId || candidate.Locator.Bucket != store.Descriptor.Bucket)
-                    continue;
-                if (candidate.Locator == fenced)
-                {
-                    hasFencedCopy = true;
-                    continue;
-                }
                 var proof = destination is null
-                    ? await SiloVerifier.ProbeAsync(store, candidate.Locator, role.Length, role.Sha256, clock,
+                    ? await SiloVerifier.ProbeAsync(store, locator, role.Length, role.Sha256, clock,
                         captureBytes: true, cancellationToken).ConfigureAwait(false)
-                    : await SiloVerifier.CopyVerifiedAsync(store, candidate.Locator, role.Length, role.Sha256, clock, destination,
+                    : await SiloVerifier.CopyVerifiedAsync(store, locator, role.Length, role.Sha256, clock, destination,
                         cancellationToken).ConfigureAwait(false);
                 switch (proof.Status)
                 {
                     case SiloProbeStatus.Verified: return proof;
                     case SiloProbeStatus.Unavailable:
-                        throw new SiloStoreUnavailableException(candidate.Locator.StoreId, "read committed member", writeMayHaveLanded: false);
+                        throw new SiloStoreUnavailableException(locator.StoreId, "read committed member", writeMayHaveLanded: false);
                     case SiloProbeStatus.Damaged:
                         throw new InvalidDataException("The exact Silo member failed length or SHA-256 verification.");
                 }
             }
-            if (hasFencedCopy)
-                throw new SiloStoreUnavailableException(fenced!.StoreId, "read while a version delete is unsettled",
+            if (fencedCopy is not null)
+                throw new SiloStoreUnavailableException(fencedCopy.StoreId, "read while a version delete is unsettled",
                     writeMayHaveLanded: false);
             throw new FileNotFoundException("The exact Silo member version is missing.");
-        }, cancellationToken);
+        }
+        finally
+        {
+            storage.Retention.UnpinLocalRead(versions);
+        }
+    }
 
     private static string? LowerHex(string? sha256) => sha256 is null ? null : SiloCenteredViews.LowerHex(sha256);
 

@@ -29,7 +29,8 @@ public sealed class StorageLifecycleTelemetryTests
             observations.Add((value, caller));
         });
         listener.Start();
-        using var gate = new SemaphoreSlim(0, 1);
+        var gate = new StorageLifecycleLock();
+        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         using var activity = new Activity("storage-wait-test").Start();
         var clock = new WaitClock();
         var logger = new WaitLogger();
@@ -55,16 +56,40 @@ public sealed class StorageLifecycleTelemetryTests
     [TestMethod]
     public async Task WaitAsync_CancellationDoesNotRecordAcquisitionOrReleaseAnotherOwner()
     {
-        using var gate = new SemaphoreSlim(0, 1);
+        var gate = new StorageLifecycleLock();
+        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         using var cancellation = new CancellationTokenSource();
         using var activity = new Activity("storage-cancelled-test").Start();
         var logger = new WaitLogger();
         var waiting = StorageLifecycleLock.WaitAsync(gate, "reconciliation", logger, cancellation.Token, new WaitClock()).AsTask();
         await cancellation.CancelAsync().ConfigureAwait(false);
         await Assert.ThrowsAsync<OperationCanceledException>(() => waiting).ConfigureAwait(false);
-        Assert.AreEqual(0, gate.CurrentCount);
+        Assert.IsFalse(await gate.WaitAsync(0, CancellationToken.None).ConfigureAwait(false));
+        gate.Release();
         CollectionAssert.AreEqual(new[] { LogLevel.Debug }, logger.Levels);
         Assert.AreEqual("storage.lifecycle.lock.cancelled", activity.Events.Single().Name);
+    }
+
+    [TestMethod]
+    public async Task CancelledExclusiveWaitLetsNewPublicationsJoinActiveOwners()
+    {
+        var gate = new StorageLifecycleLock();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        await gate.WaitSharedAsync(deadline.Token).ConfigureAwait(false);
+        var exclusive = gate.WaitAsync(cancellation.Token);
+        var second = gate.WaitSharedAsync(deadline.Token).AsTask();
+        Assert.IsFalse(exclusive.IsCompleted);
+        Assert.IsFalse(second.IsCompleted);
+
+        await cancellation.CancelAsync().ConfigureAwait(false);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => exclusive).ConfigureAwait(false);
+        await second.WaitAsync(deadline.Token).ConfigureAwait(false);
+        gate.ReleaseShared();
+        Assert.IsFalse(await gate.WaitAsync(0, deadline.Token).ConfigureAwait(false));
+        gate.ReleaseShared();
+        Assert.IsTrue(await gate.WaitAsync(0, deadline.Token).ConfigureAwait(false));
+        gate.Release();
     }
 
     private sealed class WaitClock : TimeProvider

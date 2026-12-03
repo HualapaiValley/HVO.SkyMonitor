@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -226,10 +227,12 @@ public sealed partial class SiloRetentionTests
         Assert.IsTrue(await silo.Publisher.AbandonIfUncommittedAsync(pending.GroupId, pending.RevisionId, "test-cancelled", token)
             .ConfigureAwait(false));
 
-        using var committing = new SemaphoreSlim(0, 1);
+        var committing = new StorageLifecycleLock();
+        await committing.WaitSharedAsync(token).ConfigureAwait(false);
         Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, null, token,
             target => target == locator, storageLifecycle: committing).ConfigureAwait(false));
         Assert.AreEqual(0, removal.Deletes);
+        committing.ReleaseShared();
         Assert.AreEqual("deleted", await retention.SweepAsync(true, NoHolds, null, token, target => target == locator)
             .ConfigureAwait(false));
 

@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
@@ -248,6 +250,7 @@ internal sealed class ExposureMeasurementRecipe : IProcessingRecipe
         return (stars, MeasureFocus(stars, samples.Span, valid.Span, clipped, layout, policy, cancellationToken));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static (ReadOnlyMemory<double> Samples, bool[] Clipped, ReadOnlyMemory<bool> Valid) Prepare(
         ProcessingArtifact raw, ProcessingArtifact linear, ushort sensorWhite, ushort outputWhite, BayerPattern? pattern,
         ProjectionContext? aperture, CancellationToken cancellationToken)
@@ -255,7 +258,9 @@ internal sealed class ExposureMeasurementRecipe : IProcessingRecipe
         var layout = linear.Layout!;
         var rawLayout = raw.Layout!;
         var count = checked(layout.Width * layout.Height);
-        var samples = new double[count];
+        var packedBayer = pattern.HasValue && BitConverter.IsLittleEndian &&
+            layout.ByteOrder == FrameByteOrder.LittleEndian && layout.StrideBytes == layout.Width * sizeof(ushort);
+        var samples = packedBayer ? [] : new double[count];
         var mask = new bool[count];
         var valid = new bool[count];
         var rawBytes = raw.Payload.Span;
@@ -270,7 +275,7 @@ internal sealed class ExposureMeasurementRecipe : IProcessingRecipe
                 var linearCode = ExposureSampleCodes.Read16(linearRow[(x * 2)..], layout.ByteOrder);
                 var rawCode = ExposureSampleCodes.Read16(rawRow[(x * 2)..], rawLayout.ByteOrder);
                 var index = y * layout.Width + x;
-                samples[index] = linearCode;
+                if (!packedBayer) samples[index] = linearCode;
                 mask[index] = rawCode >= sensorWhite || linearCode >= outputWhite;
                 valid[index] = aperture?.ContainsSample(x + 0.5, y + 0.5) ?? true;
             }
@@ -278,8 +283,10 @@ internal sealed class ExposureMeasurementRecipe : IProcessingRecipe
         if (pattern is not { } bayer)
             return (samples, mask, valid);
 
-        var luminance = LinearBayerReconstruction.Reconstruct(samples, valid, layout.Width, layout.Height, bayer, cancellationToken)
-            .ToLuminance(cancellationToken);
+        var luminance = packedBayer
+            ? LinearBayerReconstruction.ReconstructLuminance(MemoryMarshal.Cast<byte, ushort>(linearBytes), valid,
+                layout.Width, layout.Height, bayer, cancellationToken)
+            : LinearBayerReconstruction.ReconstructLuminance(samples, valid, layout.Width, layout.Height, bayer, cancellationToken);
         return (luminance.Pixels, mask, luminance.ValidMask);
     }
 

@@ -12,19 +12,47 @@ public sealed class SiloBoundedReadTests
     private const long MetadataReadLimit = 64L * 1024 * 1024;
 
     [TestMethod]
-    [DataRow(5L)]
-    [DataRow(81925L)]
-    public async Task ExactProbeReadsAtMostOneBytePastTheExpectedLength(long expectedLength)
+    [DataRow(5L, false)]
+    [DataRow(81925L, false)]
+    [DataRow(5L, true)]
+    [DataRow(81925L, true)]
+    public async Task ExactProbeReadsAtMostOneBytePastTheExpectedLength(long expectedLength, bool captureBytes)
     {
         var store = new SiloTestStore("local-silo", "instance-bucket");
         var version = store.Plant(Key, new byte[1024 * 1024]);
 
         var probe = await SiloVerifier.ProbeAsync(store, store.Locator(Key, version), expectedLength, SiloHash.Sha256([1]),
-            TimeProvider.System, captureBytes: false, CancellationToken.None).ConfigureAwait(false);
+            TimeProvider.System, captureBytes, CancellationToken.None).ConfigureAwait(false);
 
         probe.Status.Should().Be(SiloProbeStatus.Damaged);
         probe.Detail.Should().Be("length-exceeds-identity");
+        probe.Bytes.Should().BeNull();
         store.BytesServed(Key).Should().Be(expectedLength + 1);
+    }
+
+    [TestMethod]
+    public async Task CapturedExactProbeReturnsOnlyCompleteVerifiedBytes()
+    {
+        var store = new SiloTestStore("local-silo", "instance-bucket");
+        var bytes = new byte[128 * 1024 + 7];
+        bytes[^1] = 255;
+        var version = store.Plant(Key, bytes);
+        var locator = store.Locator(Key, version);
+        var sha = SiloHash.Sha256(bytes);
+
+        var exact = await SiloVerifier.ProbeAsync(store, locator, bytes.Length, sha,
+            TimeProvider.System, captureBytes: true, CancellationToken.None).ConfigureAwait(false);
+        CollectionAssert.AreEqual(bytes, exact.Bytes);
+
+        var truncated = await SiloVerifier.ProbeAsync(store, locator, bytes.Length + 1, sha,
+            TimeProvider.System, captureBytes: true, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual("length-mismatch", truncated.Detail);
+        Assert.IsNull(truncated.Bytes);
+
+        var corrupt = await SiloVerifier.ProbeAsync(store, locator, bytes.Length, SiloHash.Sha256([1]),
+            TimeProvider.System, captureBytes: true, CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual("sha256-mismatch", corrupt.Detail);
+        Assert.IsNull(corrupt.Bytes);
     }
 
     [TestMethod]

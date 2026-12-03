@@ -210,6 +210,7 @@ internal sealed record SiloProbe(SiloProbeStatus Status, SiloExactLocator Locato
 internal static class SiloVerifier
 {
     private const int ReadBufferSize = 81920;
+    private const int MaximumPreallocatedCaptureBytes = 64 * 1024 * 1024;
 
     /// <summary>
     /// Physical proof (#1965 6.2): GET the exact version and compute its length and SHA-256 over the returned bytes.
@@ -262,17 +263,23 @@ internal static class SiloVerifier
                 return new(SiloProbeStatus.Absent, locator, clock.GetUtcNow(),
                     opened.Status == SiloOpenStatus.NoSuchKey ? "no-such-key" : "no-such-version");
             }
+            // Allocate known frame sizes once. Larger reads still grow with bytes
+            // received, so a bad length cannot demand a huge allocation up front.
+            var bytes = captureBytes && expectedLength is >= 0 and <= MaximumPreallocatedCaptureBytes
+                ? GC.AllocateUninitializedArray<byte>((int)expectedLength) : null;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            using var captured = captureBytes || captureMismatch ? new MemoryStream() : null;
-            var buffer = new byte[ReadSize(maximumBytes, ReadBufferSize)];
+            using var captured = captureMismatch || (captureBytes && bytes is null) ? new MemoryStream() : null;
+            var buffer = new byte[bytes is null ? ReadSize(maximumBytes, ReadBufferSize) : 1];
             long length = 0;
             while (true)
             {
+                var target = bytes is not null && length < bytes.Length
+                    ? bytes.AsMemory((int)length, (int)Math.Min(bytes.Length - length, ReadBufferSize))
+                    : buffer.AsMemory(0, ReadSize(maximumBytes - length, buffer.Length));
                 int read;
                 try
                 {
-                    read = await opened.Content.ReadAsync(buffer.AsMemory(0, ReadSize(maximumBytes - length, buffer.Length)),
-                        cancellationToken).ConfigureAwait(false);
+                    read = await opened.Content.ReadAsync(target, cancellationToken).ConfigureAwait(false);
                 }
                 catch (IOException exception) when (exception is not SiloStoreUnavailableException)
                 {
@@ -284,10 +291,10 @@ internal static class SiloVerifier
                     return new(SiloProbeStatus.Damaged, locator, clock.GetUtcNow(), "length-exceeds-identity");
                 }
                 length += read;
-                hash.AppendData(buffer, 0, read);
+                hash.AppendData(target.Span[..read]);
                 if ((destination ?? captured) is { } output)
                 {
-                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    await output.WriteAsync(target[..read], cancellationToken).ConfigureAwait(false);
                 }
             }
             var mismatch = length != expectedLength ? "length-mismatch" :
@@ -296,7 +303,7 @@ internal static class SiloVerifier
             return new(mismatch is null ? SiloProbeStatus.Verified : SiloProbeStatus.Damaged,
                 locator, clock.GetUtcNow(), mismatch ?? SiloFormats.ExactGetSha256)
             {
-                Bytes = (mismatch is null ? captureBytes : captureMismatch) ? captured?.ToArray() : null
+                Bytes = (mismatch is null ? captureBytes : captureMismatch) ? bytes ?? captured?.ToArray() : null
             };
         }
         catch (SiloStoreUnavailableException exception)
