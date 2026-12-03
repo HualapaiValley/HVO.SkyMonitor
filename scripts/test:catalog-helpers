@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+export HVO_CATALOG_TEST_BASH="$BASH"
+exec python3 -B "$repo_root/tests/scripts/test_catalog_helpers.py" "$@"
