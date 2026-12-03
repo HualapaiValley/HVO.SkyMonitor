@@ -1,62 +1,113 @@
 #!/usr/bin/env bash
-# Shared application-state operation lock. Source this file; do not execute it.
+# Shared application-state operation lock.
+# Source this file; do not execute it.
 
-hvo_validate_existing_private_directory() {
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    printf 'Source this file; do not execute it.\n' >&2
+    exit 1
+fi
+
+_hvo_is_real_directory() {
+    local directory="$1"
+    local physical
+
+    # The suffix preserves any trailing newlines in the physical path.
+    [[ ! -L "$directory" && -d "$directory" ]] &&
+        physical="$(CDPATH='' cd -P -- "$directory" 2>/dev/null && printf '%s.' "$PWD")" &&
+        [[ "${physical%.}" == "$directory" ]]
+}
+
+_hvo_validate_directory_permissions() {
     local directory="$1"
     local label="$2"
     local current_uid="$3"
-    local mode
+    local owner mode
 
-    [[ -d "$directory" && ! -L "$directory" && "$(realpath -m "$directory")" == "$directory" ]] || {
-        printf '%s must be a nonsymlink real directory.\n' "$label" >&2
-        return 1
-    }
-    [[ "$(stat -c '%u' "$directory")" == "$current_uid" ]] || {
+    if ! owner="$(stat -c '%u' -- "$directory" 2>/dev/null)" ||
+        [[ ! "$current_uid" =~ ^[0-9]+$ || "$owner" != "$current_uid" ]]; then
         printf '%s must be owned by the current user.\n' "$label" >&2
         return 1
-    }
-    mode="$(stat -c '%a' "$directory")"
+    fi
+    if ! mode="$(stat -c '%a' -- "$directory" 2>/dev/null)" ||
+        [[ ! "$mode" =~ ^[0-7]{1,4}$ ]]; then
+        printf 'Could not determine permissions for %s.\n' "$label" >&2
+        return 1
+    fi
     (( (8#$mode & 0022) == 0 )) || {
         printf '%s must not be group- or world-writable.\n' "$label" >&2
         return 1
     }
 }
 
+hvo_validate_existing_private_directory() {
+    local directory="$1"
+    local label="$2"
+    local current_uid="$3"
+
+    _hvo_is_real_directory "$directory" || {
+        printf '%s must be a nonsymlink real directory.\n' "$label" >&2
+        return 1
+    }
+    _hvo_validate_directory_permissions "$directory" "$label" "$current_uid"
+}
+
 hvo_prepare_runtime_parent() {
-    local runtime_root="$1"
+    local runtime_root="${1-}"
+    local remaining component
     local parent
     local existing_ancestor
     local current_uid
 
-    [[ -n "$runtime_root" && "$runtime_root" == /* && "$runtime_root" != / ]] || {
+    if [[ "$runtime_root" != /* ]]; then
         printf 'Refusing unsafe runtime data root.\n' >&2
         return 1
-    }
-    parent="$(dirname "$runtime_root")"
-    current_uid="$(id -u)"
+    fi
+    remaining="$runtime_root/"
+    runtime_root=""
+    while [[ -n "$remaining" ]]; do
+        component="${remaining%%/*}"
+        remaining="${remaining#*/}"
+        case "$component" in
+            ''|.) ;;
+            ..)
+                # Normalization must not hide traversal through an unsafe component.
+                if [[ -L "$runtime_root" || ( -e "$runtime_root" && ! -d "$runtime_root" ) ]]; then
+                    printf 'Refusing unsafe runtime data root.\n' >&2
+                    return 1
+                fi
+                runtime_root="${runtime_root%/*}"
+                ;;
+            *) runtime_root+="/$component" ;;
+        esac
+    done
+    if [[ -z "$runtime_root" ]]; then
+        printf 'Refusing unsafe runtime data root.\n' >&2
+        return 1
+    fi
+    parent="${runtime_root%/*}"
+    parent="${parent:-/}"
+    if ! current_uid="$(id -u 2>/dev/null)" || [[ ! "$current_uid" =~ ^[0-9]+$ ]]; then
+        printf 'Could not determine the current user for application-state locking.\n' >&2
+        return 1
+    fi
     if [[ ! -e "$parent" && ! -L "$parent" ]]; then
         existing_ancestor="$parent"
         while [[ ! -e "$existing_ancestor" && ! -L "$existing_ancestor" ]]; do
-            existing_ancestor="$(dirname "$existing_ancestor")"
+            existing_ancestor="${existing_ancestor%/*}"
+            existing_ancestor="${existing_ancestor:-/}"
         done
         hvo_validate_existing_private_directory \
             "$existing_ancestor" 'Runtime parent ancestor' "$current_uid" || return 1
-        install -d -m 700 -- "$parent"
+        if ! install -d -m 700 -- "$parent" 2>/dev/null; then
+            printf 'Runtime parent could not be created.\n' >&2
+            return 1
+        fi
     fi
-    [[ -d "$parent" && ! -L "$parent" && "$(realpath -m "$parent")" == "$parent" ]] || {
+    _hvo_is_real_directory "$parent" || {
         printf 'Refusing unsafe runtime parent.\n' >&2
         return 1
     }
-    [[ "$(stat -c '%u' "$parent")" == "$current_uid" ]] || {
-        printf 'Runtime parent must be owned by the current user.\n' >&2
-        return 1
-    }
-    local parent_mode
-    parent_mode="$(stat -c '%a' "$parent")"
-    (( (8#$parent_mode & 0022) == 0 )) || {
-        printf 'Runtime parent must not be group- or world-writable.\n' >&2
-        return 1
-    }
+    _hvo_validate_directory_permissions "$parent" 'Runtime parent' "$current_uid" || return 1
     if [[ -e "$runtime_root" || -L "$runtime_root" ]]; then
         hvo_validate_existing_private_directory "$runtime_root" 'Runtime data root' "$current_uid" || return 1
         local host_parent="$runtime_root/cameraagent"
@@ -65,46 +116,60 @@ hvo_prepare_runtime_parent() {
                 "$host_parent" 'Application-state host parent' "$current_uid" || return 1
         fi
     fi
-    HVO_APPLICATION_LOCK_PATH="$parent/.hvo-application-state.lock"
-    HVO_RESTORE_MARKER_PATH="$parent/.hvo-application-state-restore.transaction"
+    HVO_APPLICATION_LOCK_PATH="${parent%/}/.hvo-application-state.lock"
+    HVO_RESTORE_MARKER_PATH="${parent%/}/.hvo-application-state-restore.transaction"
 }
 
 hvo_validate_regular_control_file() {
     local path="$1"
     local label="$2"
-    local current_uid
+    local current_uid owner_and_links
 
-    current_uid="$(id -u)"
-    [[ -f "$path" && ! -L "$path" && "$(stat -c '%u:%h' "$path")" == "$current_uid:1" ]] || {
+    if [[ -L "$path" || ! -f "$path" ]] ||
+        ! current_uid="$(id -u 2>/dev/null)" || [[ ! "$current_uid" =~ ^[0-9]+$ ]] ||
+        ! owner_and_links="$(stat -c '%u:%h' -- "$path" 2>/dev/null)" ||
+        [[ "$owner_and_links" != "$current_uid:1" ]]; then
         printf '%s is not a safe owned regular file.\n' "$label" >&2
         return 1
-    }
+    fi
+}
+
+_hvo_has_exclusive_flock() {
+    local key kind advisory access
+
+    # Linux reports flock records here for this open file description.
+    while IFS=$' \t' read -r key _ kind advisory access _; do
+        if [[ "$key" == lock: && "$kind" == FLOCK && "$advisory" == ADVISORY && "$access" == WRITE ]]; then
+            return 0
+        fi
+    done 2>/dev/null < "/proc/$1/fdinfo/200"
+    return 1
 }
 
 hvo_acquire_application_state_lock() {
-    local runtime_root="$1"
+    local runtime_root="${1-}"
     local inherited_fd="${HVO_APPLICATION_STATE_LOCK_FD:-}"
     local expected_identity="${HVO_APPLICATION_STATE_LOCK_IDENTITY:-}"
+    local shell_pid="$BASHPID"
+    local fd_path="/proc/$shell_pid/fd/200"
     local actual_identity
+    local flock_status=0
 
     hvo_prepare_runtime_parent "$runtime_root" || return 1
     HVO_APPLICATION_LOCK_WAS_INHERITED=false
     if [[ -n "$inherited_fd" || -n "$expected_identity" ]]; then
-        [[ "$inherited_fd" == 200 && -n "$expected_identity" && -e /proc/$$/fd/200 ]] || {
+        [[ "$inherited_fd" == 200 && -n "$expected_identity" && -e "$fd_path" ]] || {
             printf 'Inherited application-state lock metadata is invalid.\n' >&2
             return 1
         }
-        hvo_validate_regular_control_file "$HVO_APPLICATION_LOCK_PATH" 'Application-state lock'
-        actual_identity="$(stat -Lc '%d:%i' /proc/$$/fd/200)"
-        [[ "$actual_identity" == "$expected_identity" &&
-           "$actual_identity" == "$(stat -Lc '%d:%i' "$HVO_APPLICATION_LOCK_PATH")" ]] || {
+        hvo_validate_regular_control_file "$HVO_APPLICATION_LOCK_PATH" 'Application-state lock' || return 1
+        if ! actual_identity="$(stat -Lc '%d:%i' -- "$fd_path" 2>/dev/null)" ||
+            [[ ! "$actual_identity" =~ ^[0-9]+:[0-9]+$ || "$actual_identity" != "$expected_identity" ||
+               -L "$HVO_APPLICATION_LOCK_PATH" || ! "$fd_path" -ef "$HVO_APPLICATION_LOCK_PATH" ]]; then
             printf 'Inherited application-state lock does not match the runtime boundary.\n' >&2
             return 1
-        }
-        if (
-            exec 199<>"$HVO_APPLICATION_LOCK_PATH"
-            flock -n 199
-        ) 2>/dev/null; then
+        fi
+        if ! _hvo_has_exclusive_flock "$shell_pid"; then
             printf 'Inherited application-state lock was not already held.\n' >&2
             return 1
         fi
@@ -124,20 +189,44 @@ hvo_acquire_application_state_lock() {
             }
         fi
     fi
-    hvo_validate_regular_control_file "$HVO_APPLICATION_LOCK_PATH" 'Application-state lock'
-    exec 200<>"$HVO_APPLICATION_LOCK_PATH"
-    [[ ! -L "$HVO_APPLICATION_LOCK_PATH" &&
-       "$(stat -Lc '%d:%i' /proc/$$/fd/200)" == "$(stat -Lc '%d:%i' "$HVO_APPLICATION_LOCK_PATH")" ]] || {
-        printf 'Application-state lock changed while it was opened.\n' >&2
-        return 1
-    }
-    if ! flock -n 200; then
-        printf 'Another application-state operation is in progress.\n' >&2
+    hvo_validate_regular_control_file "$HVO_APPLICATION_LOCK_PATH" 'Application-state lock' || return 1
+
+    # Pin the existing inode before reopening it read/write so an intervening
+    # unlink cannot make the read/write redirection create a replacement file.
+    if ! { exec 200<"$HVO_APPLICATION_LOCK_PATH"; } 2>/dev/null; then
+        printf 'Application-state lock could not be opened.\n' >&2
         return 1
     fi
-    chmod 0600 "$HVO_APPLICATION_LOCK_PATH"
+    if ! { exec 200<>"$fd_path"; } 2>/dev/null; then
+        exec 200>&-
+        printf 'Application-state lock could not be opened.\n' >&2
+        return 1
+    fi
+    if ! actual_identity="$(stat -Lc '%d:%i' -- "$fd_path" 2>/dev/null)" ||
+        [[ ! "$actual_identity" =~ ^[0-9]+:[0-9]+$ ||
+           -L "$HVO_APPLICATION_LOCK_PATH" || ! "$fd_path" -ef "$HVO_APPLICATION_LOCK_PATH" ]]; then
+        exec 200>&-
+        printf 'Application-state lock changed while it was opened.\n' >&2
+        return 1
+    fi
+    # Release via descriptor close and keep the lock inode for future callers.
+    flock -n 200 2>/dev/null || flock_status=$?
+    if (( flock_status != 0 )); then
+        exec 200>&-
+        if (( flock_status == 1 )); then
+            printf 'Another application-state operation is in progress.\n' >&2
+        else
+            printf 'Application-state lock could not be acquired.\n' >&2
+        fi
+        return 1
+    fi
+    if ! chmod -- 0600 "$fd_path" 2>/dev/null; then
+        exec 200>&-
+        printf 'Application-state lock permissions could not be set.\n' >&2
+        return 1
+    fi
     HVO_APPLICATION_STATE_LOCK_FD=200
-    HVO_APPLICATION_STATE_LOCK_IDENTITY="$(stat -Lc '%d:%i' /proc/$$/fd/200)"
+    HVO_APPLICATION_STATE_LOCK_IDENTITY="$actual_identity"
     export HVO_APPLICATION_STATE_LOCK_FD HVO_APPLICATION_STATE_LOCK_IDENTITY
 }
 
@@ -146,17 +235,22 @@ hvo_require_restore_marker_access() {
     local marker_transaction=""
     local expected_transaction="${HVO_RESTORE_TRANSACTION_ID:-}"
 
-    if [[ ! -e "$HVO_RESTORE_MARKER_PATH" && ! -L "$HVO_RESTORE_MARKER_PATH" ]]; then
+    if [[ -z "${HVO_RESTORE_MARKER_PATH:-}" ]]; then
+        printf 'Application-state restore marker path is unavailable.\n' >&2
+        return 1
+    fi
+    if [[ ! -L "$HVO_RESTORE_MARKER_PATH" && ! -e "$HVO_RESTORE_MARKER_PATH" ]]; then
         return 0
     fi
     if [[ "$operation" == restore ]]; then
-        hvo_validate_regular_control_file "$HVO_RESTORE_MARKER_PATH" 'Restore transaction marker'
+        hvo_validate_regular_control_file "$HVO_RESTORE_MARKER_PATH" 'Restore transaction marker' || return 1
         return 0
     fi
-    if [[ "$HVO_APPLICATION_LOCK_WAS_INHERITED" == true && "$expected_transaction" =~ ^[[:xdigit:]]{32}$ ]]; then
-        hvo_validate_regular_control_file "$HVO_RESTORE_MARKER_PATH" 'Restore transaction marker'
-        marker_transaction="$(perl -ne 'if ($. == 2 && /^transaction\t([0-9a-fA-F]{32})\n?$/) { print lc $1 }' "$HVO_RESTORE_MARKER_PATH")"
-        if [[ -n "$marker_transaction" && "$marker_transaction" == "${expected_transaction,,}" ]]; then
+    if [[ "${HVO_APPLICATION_LOCK_WAS_INHERITED:-false}" == true && "$expected_transaction" =~ ^[[:xdigit:]]{32}$ ]]; then
+        hvo_validate_regular_control_file "$HVO_RESTORE_MARKER_PATH" 'Restore transaction marker' || return 1
+        if marker_transaction="$(perl -ne 'if ($. == 2 && /^transaction\t([0-9a-fA-F]{32})\n?$/) { print lc $1 }' \
+            2>/dev/null < "$HVO_RESTORE_MARKER_PATH")" &&
+            [[ "$marker_transaction" == "${expected_transaction,,}" ]]; then
             return 0
         fi
     fi

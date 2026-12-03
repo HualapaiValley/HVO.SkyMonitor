@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Exercise the sourced application-state lock with offline fixtures.
+set -euo pipefail
+umask 077
+
+script_dir="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec python3 -B "$script_dir/../tests/scripts/test_infra_operation_lock.py" "$@"
