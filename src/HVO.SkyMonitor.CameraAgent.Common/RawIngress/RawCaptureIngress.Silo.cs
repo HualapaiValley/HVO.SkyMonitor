@@ -22,6 +22,7 @@ internal sealed partial class RawCaptureIngress
     private TaskCompletionSource? _siloPressureRelease;
     private long _nextSiloAdmissionBytes;
     private long _siloAdmissionCursor;
+    private bool _siloAdmissionScanComplete = true;
     private string? _siloAdmissionScanStatus;
 
     internal Task? SiloPressureRelease => Volatile.Read(ref _siloPressureRelease)?.Task;
@@ -164,15 +165,21 @@ internal sealed partial class RawCaptureIngress
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Each failed admission is retained for retry while the scan advances to independent admissions.")]
-    internal async ValueTask<(bool More, string? Status)> PublishSiloAdmissionsAsync(int limit, CancellationToken cancellationToken)
+    internal async ValueTask<(bool More, string? Status)> PublishSiloAdmissionsAsync(int limit, CancellationToken cancellationToken,
+        bool retryPending = true)
     {
         if (_silo is null || !SiloAdmissionsReady) return (false, null);
+        // New admissions have increasing row IDs. Only the periodic sweep revisits failed admissions.
+        if (retryPending && _siloAdmissionScanComplete)
+        {
+            _siloAdmissionCursor = 0;
+            _siloAdmissionScanStatus = null;
+        }
         var entries = await _journal.ReadPendingSiloAdmissionKeysAsync(_siloAdmissionCursor, limit, cancellationToken).ConfigureAwait(false);
         var lifecycle = RawIngressLifecycleLock.ForRoot(_options.RawIngressRoot);
         foreach (var (rowId, artifactId) in entries)
         {
             string? status;
-            await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 status = await PublishSiloAdmissionAsync(Guid.ParseExact(artifactId, "N"), lifecycle, cancellationToken).ConfigureAwait(false);
@@ -182,122 +189,119 @@ internal sealed partial class RawCaptureIngress
                 LogSiloAdmissionFailure(_logger, rowId);
                 status = exception is SiloStoreUnavailableException ? "silo-store-unavailable" : "silo-raw-admission-failed";
             }
-            finally
-            {
-                lifecycle.Release();
-            }
             _siloAdmissionCursor = rowId;
             _siloAdmissionScanStatus ??= status;
         }
         if (SiloPressureRelease is not null || entries.Count > 0)
             await RefreshSiloPressureAsync(cancellationToken).ConfigureAwait(false);
         var more = entries.Count == limit;
-        var result = _siloAdmissionScanStatus;
-        if (!more)
-        {
-            _siloAdmissionCursor = 0;
-            _siloAdmissionScanStatus = null;
-        }
-        return (more, result);
+        _siloAdmissionScanComplete = !more;
+        return (more, _siloAdmissionScanStatus);
     }
 
     private async ValueTask<string?> PublishSiloAdmissionAsync(Guid artifactId, SemaphoreSlim lifecycle,
         CancellationToken cancellationToken)
     {
-        var silo = _silo!;
-        // An operator may have changed the disposition after the batch was read.
-        var entry = await _journal.ReadSiloAdmissionByArtifactAsync(artifactId, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidDataException("A pending Silo admission has no journal identity.");
-        var groupId = entry.CaptureId.ToString("N");
-        var (revision, state) = await ReadSiloAdmissionGroupAsync(entry, cancellationToken).ConfigureAwait(false);
-
-        if (state is not (SiloStagedState.Recorded or SiloStagedState.Visible) &&
-            (entry.EvidenceWrittenOff || entry.State == "quarantined"))
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lifecycleAcquired = true;
+        try
         {
-            if (await silo.Publisher.AbandonIfUncommittedAsync(groupId, revision, "raw-evidence-refused", cancellationToken).ConfigureAwait(false))
+            var silo = _silo!;
+            // An operator may have changed the disposition after the batch was read.
+            var entry = await _journal.ReadSiloAdmissionByArtifactAsync(artifactId, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidDataException("A pending Silo admission has no journal identity.");
+            var groupId = entry.CaptureId.ToString("N");
+            var (revision, state) = await ReadSiloAdmissionGroupAsync(entry, cancellationToken).ConfigureAwait(false);
+
+            if (state is not (SiloStagedState.Recorded or SiloStagedState.Visible) &&
+                (entry.EvidenceWrittenOff || entry.State == "quarantined"))
             {
-                if (entry.State == "quarantined" && !entry.EvidenceWrittenOff)
-                    await _journal.SettleSiloAdmissionAsync(entry.CaptureId, entry.ManifestSha256, siloVisible: false, cancellationToken)
-                        .ConfigureAwait(false);
-                else
-                    await RecordSiloReclaimIntentAndReclaimAsync(entry, siloVisible: false, cancellationToken).ConfigureAwait(false);
-                return null;
-            }
-            state = (await silo.State.ReadGroupAsync(groupId, revision, cancellationToken).ConfigureAwait(false))?.State;
-        }
-        else if (state == SiloStagedState.ManifestQualified && entry.State != "committed")
-        {
-            // An interrupted P3 can still own a pending journal segment. Resolve it before relying on local evidence.
-            state = await silo.Publisher.ReconcileGroupStateAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (state is not (SiloStagedState.Recorded or SiloStagedState.Visible))
-        {
-            if (entry.State != "committed")
-                return "silo-staged-evidence-missing";
-
-            var parsed = CaptureContractJson.ParseManifest(entry.ManifestJson);
-            var paths = _files.GetPaths(entry.ExposureStartedUtc, entry.ArtifactId);
-            if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest ||
-                CaptureContractJson.ComputeManifestSha256(entry.ManifestJson) != entry.ManifestSha256 ||
-                manifest.Descriptor.Artifact.ArtifactId != entry.ArtifactId ||
-                manifest.RelativeArtifactPath != paths.PayloadRelativePath ||
-                entry.PayloadRelativePath != paths.PayloadRelativePath || entry.SidecarRelativePath != paths.SidecarRelativePath)
-                return "silo-admission-evidence-refused";
-
-            var existing = await silo.State.ReadGroupAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
-            var draft = existing?.Draft ?? CreateSiloDraft(entry, manifest, revision,
-                await ReadCaptureConditionAsync(manifest.Descriptor, cancellationToken).ConfigureAwait(false));
-            try
-            {
-                var root = PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot));
-                await silo.Publisher.StageAsync(draft, (member, token) =>
+                if (await silo.Publisher.AbandonIfUncommittedAsync(groupId, revision, "raw-evidence-refused", cancellationToken).ConfigureAwait(false))
                 {
-                    token.ThrowIfCancellationRequested();
-                    var path = member.Role == "raw" ? paths.PayloadAbsolutePath : paths.SidecarAbsolutePath;
-                    root.Verify(path, "silo-raw-stage");
-                    return ValueTask.FromResult<Stream>(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                        64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan));
-                }, cancellationToken).ConfigureAwait(false);
+                    if (entry.State == "quarantined" && !entry.EvidenceWrittenOff)
+                        await _journal.SettleSiloAdmissionAsync(entry.CaptureId, entry.ManifestSha256, siloVisible: false, cancellationToken)
+                            .ConfigureAwait(false);
+                    else
+                        await RecordSiloReclaimIntentAndReclaimAsync(entry, siloVisible: false, cancellationToken).ConfigureAwait(false);
+                    return null;
+                }
+                state = (await silo.State.ReadGroupAsync(groupId, revision, cancellationToken).ConfigureAwait(false))?.State;
             }
-            catch (FileSystemFaultException exception) when (exception.Kind == FileSystemFaultKind.NotFound &&
-                exception.Operation == "publish-write")
+            else if (state == SiloStagedState.ManifestQualified && entry.State != "committed")
             {
-                await MarkSiloEvidenceMissingAsync(entry, cancellationToken).ConfigureAwait(false);
-                return "silo-staged-evidence-missing";
+                // An interrupted P3 can still own a pending journal segment. Resolve it before relying on local evidence.
+                state = await silo.Publisher.ReconcileGroupStateAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
             }
-            catch (SiloConflictException exception)
+
+            if (state is not (SiloStagedState.Recorded or SiloStagedState.Visible))
             {
-                if (exception.Code is not ("silo.staged-payload-length" or "silo.staged-payload-identity"))
+                if (entry.State != "committed")
+                    return "silo-staged-evidence-missing";
+
+                var parsed = CaptureContractJson.ParseManifest(entry.ManifestJson);
+                var paths = _files.GetPaths(entry.ExposureStartedUtc, entry.ArtifactId);
+                if (!parsed.IsValid || parsed.Document?.Manifest is not { } manifest ||
+                    CaptureContractJson.ComputeManifestSha256(entry.ManifestJson) != entry.ManifestSha256 ||
+                    manifest.Descriptor.Artifact.ArtifactId != entry.ArtifactId ||
+                    manifest.RelativeArtifactPath != paths.PayloadRelativePath ||
+                    entry.PayloadRelativePath != paths.PayloadRelativePath || entry.SidecarRelativePath != paths.SidecarRelativePath)
                     return "silo-admission-evidence-refused";
 
-                await MarkSiloEvidenceMissingAsync(entry, cancellationToken).ConfigureAwait(false);
-                return "silo-staged-evidence-missing";
-            }
-            catch (SiloSpoolFullException)
-            {
-                return "silo-publication-spool-full";
-            }
-        }
+                var existing = await silo.State.ReadGroupAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
+                var draft = existing?.Draft ?? CreateSiloDraft(entry, manifest, revision,
+                    await ReadCaptureConditionAsync(manifest.Descriptor, cancellationToken).ConfigureAwait(false));
+                try
+                {
+                    var root = PhysicalRoot.Open(Path.GetFullPath(_options.RawIngressRoot));
+                    await silo.Publisher.StageAsync(draft, (member, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var path = member.Role == "raw" ? paths.PayloadAbsolutePath : paths.SidecarAbsolutePath;
+                        root.Verify(path, "silo-raw-stage");
+                        return ValueTask.FromResult<Stream>(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                            64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan));
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+                catch (FileSystemFaultException exception) when (exception.Kind == FileSystemFaultKind.NotFound &&
+                    exception.Operation == "publish-write")
+                {
+                    await MarkSiloEvidenceMissingAsync(entry, cancellationToken).ConfigureAwait(false);
+                    return "silo-staged-evidence-missing";
+                }
+                catch (SiloConflictException exception)
+                {
+                    if (exception.Code is not ("silo.staged-payload-length" or "silo.staged-payload-identity"))
+                        return "silo-admission-evidence-refused";
 
-        if (state != SiloStagedState.Visible)
+                    await MarkSiloEvidenceMissingAsync(entry, cancellationToken).ConfigureAwait(false);
+                    return "silo-staged-evidence-missing";
+                }
+                catch (SiloSpoolFullException)
+                {
+                    return "silo-publication-spool-full";
+                }
+            }
+
+            if (state != SiloStagedState.Visible)
+            {
+                lifecycle.Release();
+                lifecycleAcquired = false;
+                var outcome = await silo.Publisher.PublishAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
+                if (outcome.State != SiloStagedState.Visible)
+                    return outcome.BlockedCode ?? "silo-admission-publication-pending";
+
+                // Cancellation leaves the verified revision and the unsettled admission for restart.
+                await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+                lifecycleAcquired = true;
+            }
+
+            await RecordSiloReclaimIntentAndReclaimAsync(entry, siloVisible: true, cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+        finally
         {
-            SiloPublicationOutcome outcome;
-            lifecycle.Release();
-            try
-            {
-                outcome = await silo.Publisher.PublishAsync(groupId, revision, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                await lifecycle.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            if (outcome.State != SiloStagedState.Visible)
-                return outcome.BlockedCode ?? "silo-admission-publication-pending";
+            if (lifecycleAcquired) lifecycle.Release();
         }
-
-        await RecordSiloReclaimIntentAndReclaimAsync(entry, siloVisible: true, cancellationToken).ConfigureAwait(false);
-        return null;
     }
 
     private async Task<(string Revision, SiloStagedState? State)> ReadSiloAdmissionGroupAsync(

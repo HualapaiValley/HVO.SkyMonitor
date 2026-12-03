@@ -505,16 +505,23 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await ReconcileAsync(connection, cancellationToken).ConfigureAwait(false);
+        const string undiscoveredFrames = """
+            FROM transient_capture_work work
+            WHERE work.state = 'pending' AND NOT EXISTS (
+                SELECT 1 FROM transient_worker_frames frame WHERE frame.raw_capture_row_id = work.raw_capture_row_id)
+            """;
         using (var discover = connection.CreateCommand())
         {
-            discover.CommandText = """
-                INSERT OR IGNORE INTO transient_worker_frames(
-                    raw_capture_row_id, state, attempt_count, available_unix_ms, created_unix_ms, updated_unix_ms)
-                SELECT raw_capture_row_id, 'queued', 0, created_unix_ms, created_unix_ms, created_unix_ms
-                FROM transient_capture_work
-                WHERE state = 'pending';
-                """;
-            await discover.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            discover.CommandText = "SELECT EXISTS (SELECT 1 " + undiscoveredFrames + ");";
+            if ((long)(await discover.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! != 0)
+            {
+                discover.CommandText = """
+                    INSERT OR IGNORE INTO transient_worker_frames(
+                        raw_capture_row_id, state, attempt_count, available_unix_ms, created_unix_ms, updated_unix_ms)
+                    SELECT raw_capture_row_id, 'queued', 0, created_unix_ms, created_unix_ms, created_unix_ms
+                    """ + " " + undiscoveredFrames + ";";
+                await discover.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -1986,63 +1993,56 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
 
     private async ValueTask ReconcileAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
+        const string settledCandidate = """
+            state IN ('pending', 'quarantined') AND EXISTS (
+                SELECT 1 FROM transient_candidates j
+                WHERE j.candidate_id = transient_worker_candidates.candidate_id
+                  AND j.phase IN ('finalized', 'handoff_pending', 'acknowledged'))
+            """;
+        const string recoveredFrame = """
+            state IN ('queued', 'retry_wait') AND failure_reason IS NOT $admission
+            AND EXISTS (SELECT 1 FROM transient_worker_candidates c
+                        WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id)
+            AND NOT EXISTS (
+                SELECT 1 FROM transient_worker_candidates c
+                LEFT JOIN transient_candidates j ON j.candidate_id = c.candidate_id
+                WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id
+                  AND (c.causal_extraction_json IS NULL OR j.candidate_payload IS NULL))
+            """;
+        using var command = connection.CreateCommand();
+        // The normal polling path only reads. Recheck the same predicates under the write transaction when repair is needed.
+        command.CommandText = "SELECT EXISTS (SELECT 1 FROM transient_worker_candidates WHERE " + settledCandidate +
+            ") OR EXISTS (SELECT 1 FROM transient_worker_frames WHERE " + recoveredFrame + ");";
+        command.Parameters.AddWithValue("$admission", SatelliteAdmissionPending);
+        if ((long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 0) return;
+
         using var transaction = BeginImmediate(connection);
+        command.Transaction = transaction;
+        var now = _timeProvider.GetUtcNow();
+        command.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+        command.CommandText = "UPDATE transient_worker_candidates SET state = 'completed', updated_unix_ms = $now WHERE " +
+            settledCandidate + ";";
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+        command.CommandText = """
+            UPDATE transient_worker_frames
+            SET state = 'history', causal_succeeded = 1,
+                failure_reason = 'reconciled-causal-commit', updated_unix_ms = $now
+            WHERE
+            """ + " " + recoveredFrame + " RETURNING raw_capture_row_id;";
         var recovered = new List<long>();
-        using (var read = connection.CreateCommand())
+        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            read.Transaction = transaction;
-            read.CommandText = """
-                SELECT frame.raw_capture_row_id
-                FROM transient_worker_frames frame
-                WHERE frame.state IN ('queued', 'retry_wait')
-                  AND frame.failure_reason IS NOT $admission
-                  AND EXISTS (SELECT 1 FROM transient_worker_candidates c
-                              WHERE c.target_raw_capture_row_id = frame.raw_capture_row_id)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM transient_worker_candidates c
-                      LEFT JOIN transient_candidates j ON j.candidate_id = c.candidate_id
-                      WHERE c.target_raw_capture_row_id = frame.raw_capture_row_id
-                        AND (c.causal_extraction_json IS NULL OR j.candidate_payload IS NULL));
-                """;
-            read.Parameters.AddWithValue("$admission", SatelliteAdmissionPending);
-            using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 recovered.Add(reader.GetInt64(0));
             }
         }
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            UPDATE transient_worker_candidates
-            SET state = 'completed', updated_unix_ms = $now
-            WHERE candidate_id IN (
-                SELECT candidate_id FROM transient_candidates
-                WHERE phase IN ('finalized', 'handoff_pending', 'acknowledged'));
-
-            UPDATE transient_worker_frames
-            SET state = 'history', causal_succeeded = 1,
-                failure_reason = 'reconciled-causal-commit', updated_unix_ms = $now
-            WHERE state IN ('queued', 'retry_wait')
-              AND failure_reason IS NOT $admission
-              AND EXISTS (
-                SELECT 1 FROM transient_worker_candidates c
-                WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id)
-              AND NOT EXISTS (
-                SELECT 1
-                FROM transient_worker_candidates c
-                LEFT JOIN transient_candidates j ON j.candidate_id = c.candidate_id
-                WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id
-                  AND (c.causal_extraction_json IS NULL OR j.candidate_payload IS NULL));
-            """;
-        command.Parameters.AddWithValue("$admission", SatelliteAdmissionPending);
-        command.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         foreach (var rawCaptureRowId in recovered)
         {
             await TransientStageEventWriter.RecordAsync(
                 connection, transaction, rawCaptureRowId, "causal-scan", null, "succeeded",
-                "transient_worker_frames", _timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+                "transient_worker_frames", now, cancellationToken).ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }

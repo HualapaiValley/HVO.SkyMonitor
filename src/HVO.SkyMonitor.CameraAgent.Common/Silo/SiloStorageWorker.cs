@@ -12,7 +12,10 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
     TimeProvider clock, ILogger<SiloStorageWorker> logger)
     : BackgroundService, IHealthCheck
 {
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(5);
     private string _status = "silo-initializing";
+    private string? _stagedRecoveryStatus;
+    private bool _recoveryVerified;
 
     internal string Status => Volatile.Read(ref _status);
 
@@ -21,15 +24,24 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
         try
         {
             string? previous = null;
+            var sweep = true;
+            var moreStaged = false;
+            var lastSweep = clock.GetTimestamp();
             while (!stoppingToken.IsCancellationRequested)
             {
-                var (status, more) = await CheckAndRecoverAsync(stoppingToken).ConfigureAwait(false);
+                var (status, more, continueStaged) = await CheckAndRecoverAsync(sweep, moreStaged, stoppingToken).ConfigureAwait(false);
                 Volatile.Write(ref _status, status);
                 if (status != previous)
                     ReportStatus(logger, status);
                 previous = status;
-                if (!more)
-                    await Task.Delay(TimeSpan.FromSeconds(5), clock, stoppingToken).ConfigureAwait(false);
+                if (sweep) lastSweep = clock.GetTimestamp();
+                moreStaged = continueStaged;
+
+                // Signals must not defer the sweep or turn it into a per-capture operation.
+                var remaining = IdleDelay - clock.GetElapsedTime(lastSweep);
+                if (remaining > TimeSpan.Zero && !more && !moreStaged)
+                    await storage.PublicationWakeup.WaitAsync(remaining, clock, stoppingToken).ConfigureAwait(false);
+                sweep = clock.GetElapsedTime(lastSweep) >= IdleDelay;
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -40,15 +52,19 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "A storage failure is reported through dependency health without terminating capture host supervision.")]
-    private async ValueTask<(string Status, bool More)> CheckAndRecoverAsync(CancellationToken stoppingToken)
+    private async ValueTask<(string Status, bool More, bool MoreStaged)> CheckAndRecoverAsync(
+        bool sweep, bool drainStaged, CancellationToken stoppingToken)
     {
         const int rawBatchSize = 16;
         const int viewBatchSize = 8;
-        var verifyingBinding = true;
+        if (!sweep && !_recoveryVerified) return (Status, false, false);
+        var verifyingBinding = sweep;
         try
         {
-            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
+            if (sweep)
             {
+                _recoveryVerified = false;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));
                 var started = CameraAgentWorkloadTelemetry.Start();
                 var outcome = CameraAgentWorkloadTelemetry.Outcome.Failure;
@@ -69,47 +85,56 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
             }
             verifyingBinding = false;
 
-            // The raw ledger may already contain a quarantine or write-off. Only its owner advances raw groups.
-            var resumed = await storage.Publisher.ResumeAsync(rawBatchSize, skipRawAdmissions: true, stoppingToken).ConfigureAwait(false);
-            var raw = await ingress.PublishSiloAdmissionsAsync(rawBatchSize, stoppingToken).ConfigureAwait(false);
-            if (!ingress.SiloAdmissionsReady)
-                return ("silo-initializing", false);
+            var moreStaged = false;
+            if (sweep || drainStaged)
+            {
+                // The raw ledger may already contain a quarantine or write-off. Only its owner advances raw groups.
+                var resumed = await storage.Publisher.ResumeAsync(rawBatchSize, skipRawAdmissions: true, stoppingToken,
+                    reconcileSpools: sweep).ConfigureAwait(false);
+                _recoveryVerified = true;
+                var recovery = resumed.FirstOrDefault(static outcome => outcome.BlockedCode is not null ||
+                    outcome.CatalogState == "closed");
+                _stagedRecoveryStatus = recovery?.BlockedCode ?? recovery?.CatalogOutcome;
+                moreStaged = _stagedRecoveryStatus is null && resumed.Count == rawBatchSize &&
+                    resumed.All(static outcome => outcome.State == SiloStagedState.Visible);
+            }
 
-            var centered = await views.PublishSiloChangesAsync(viewBatchSize, stoppingToken).ConfigureAwait(false);
-            var recovery = resumed.FirstOrDefault(static outcome => outcome.BlockedCode is not null ||
-                outcome.CatalogState == "closed");
-            var status = raw.Status ?? centered.Status ?? recovery?.BlockedCode ?? recovery?.CatalogOutcome;
-            return (status ?? "silo-ready", raw.More || centered.More ||
-                status is null && resumed.Count == rawBatchSize && resumed.All(static outcome => outcome.State == SiloStagedState.Visible));
+            var raw = await ingress.PublishSiloAdmissionsAsync(rawBatchSize, stoppingToken, retryPending: sweep).ConfigureAwait(false);
+            if (!ingress.SiloAdmissionsReady)
+                return ("silo-initializing", false, moreStaged);
+
+            var centered = await views.PublishSiloChangesAsync(viewBatchSize, stoppingToken, retryDeferred: sweep).ConfigureAwait(false);
+            var status = raw.Status ?? centered.Status ?? _stagedRecoveryStatus;
+            return (status ?? "silo-ready", raw.More || centered.More, moreStaged && status is null);
         }
         catch (Exception exception) when (exception is SiloStoreUnavailableException ||
             exception is OperationCanceledException && !stoppingToken.IsCancellationRequested)
         {
-            return ("silo-store-unavailable", false);
+            return ("silo-store-unavailable", false, false);
         }
         catch (Exception exception) when (exception is SiloCatalogDivergedException or SiloConflictException or SiloDataException)
         {
             ReportFailure(logger);
-            return (verifyingBinding ? "silo-binding-refused" : "silo-reconciliation-refused", false);
+            return (verifyingBinding ? "silo-binding-refused" : "silo-reconciliation-refused", false, false);
         }
         catch (SiloSpoolFullException)
         {
-            return ("silo-publication-spool-full", false);
+            return ("silo-publication-spool-full", false, false);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             ReportFailure(logger);
-            return ("silo-staged-evidence-missing", false);
+            return ("silo-staged-evidence-missing", false, false);
         }
         catch (Exception exception) when (exception is IOException)
         {
             ReportFailure(logger);
-            return ("silo-local-io-unavailable", false);
+            return ("silo-local-io-unavailable", false, false);
         }
         catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
             ReportFailure(logger);
-            return ("silo-worker-failed", false);
+            return ("silo-worker-failed", false, false);
         }
     }
 

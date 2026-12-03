@@ -220,16 +220,18 @@ internal sealed class SiloPublisher(
         ResumeAsync(limit, skipRawAdmissions: false, cancellationToken);
 
     internal async ValueTask<IReadOnlyList<SiloPublicationOutcome>> ResumeAsync(
-        int limit, bool skipRawAdmissions, CancellationToken cancellationToken)
+        int limit, bool skipRawAdmissions, CancellationToken cancellationToken, bool reconcileSpools = true)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await payloads.ReconcileAsync(await state.ListClaimedPayloadTokensAsync(cancellationToken).ConfigureAwait(false), cancellationToken)
-                .ConfigureAwait(false);
+            if (reconcileSpools)
+                await payloads.ReconcileAsync(await state.ListClaimedPayloadTokensAsync(cancellationToken).ConfigureAwait(false), cancellationToken)
+                    .ConfigureAwait(false);
             // A pending segment is reconciled before any cleanup or new commit.
             await journal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
-            await CleanupSpoolLockedAsync(cancellationToken).ConfigureAwait(false);
+            if (reconcileSpools)
+                await CleanupSpoolLockedAsync(cancellationToken).ConfigureAwait(false);
             var end = await catalog.CatchUpAsync(await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false), null,
                 cancellationToken).ConfigureAwait(false);
             if (end.Reason == SiloPrefixEnd.SourceUnavailable)
