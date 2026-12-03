@@ -107,6 +107,22 @@ public sealed partial class SiloStockStoreTests
                         new(receipt.GroupId, Wave4TakeoverRawRevision, capture.Position, receipt.PublicationIndex), verifyCopies: true, token).ConfigureAwait(false);
                     CollectionAssert.AreEquivalent(capture.Objects.Select(item => archive.ReplicaOf(item.Locator)).ToArray(),
                         proof.Copies.Select(copy => copy.Locator).ToArray());
+                    foreach (var (item, contentType) in new[]
+                    {
+                        (capture.Raw, "application/octet-stream"),
+                        (capture.Evidence, "application/json"),
+                        (capture.Manifest, "application/json"),
+                    })
+                    {
+                        var replica = archive.ReplicaOf(item.Locator);
+                        var replicaMetadata = await lab.ArchiveAdmin.GetObjectMetadataAsync(new GetObjectMetadataRequest
+                        {
+                            BucketName = replica.Bucket,
+                            Key = replica.Key,
+                            VersionId = replica.VersionId,
+                        }, token).ConfigureAwait(false);
+                        Assert.AreEqual(contentType, replicaMetadata.Headers.ContentType, replica.Key);
+                    }
                     sourceReceipts.Add(receipt);
                     var allocated = await lab.Archive.ExecAsync(["du", "-sk", $"/data/{archive.Marker.Bucket}/{capture.Raw.Locator.Key}"], token)
                         .ConfigureAwait(false);
@@ -635,9 +651,7 @@ public sealed partial class SiloStockStoreTests
         var archiveKeys = ArchiveKeys();
         var archive = Wave4TakeoverStockBuilder(archiveKeys, network, tls)
             .WithEnvironment("MINIO_COMPRESSION_ENABLE", "on")
-            // SiloS3ObjectStore omits ContentType, so stock Silo stores raw frames as text/plain.
-            // The binary and JSON types cover explicit ContentType when the store starts setting it.
-            .WithEnvironment("MINIO_COMPRESSION_MIME_TYPES", "text/plain,application/octet-stream,application/json")
+            .WithEnvironment("MINIO_COMPRESSION_MIME_TYPES", "application/octet-stream,application/json")
             .Build();
         await using var archiveLease = archive.ConfigureAwait(false);
         await archive.StartAsync(token).ConfigureAwait(false);

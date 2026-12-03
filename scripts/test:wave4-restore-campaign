@@ -1063,6 +1063,27 @@ class CampaignTests(unittest.TestCase):
             if hook is not None:
                 self.assertFalse(report["batchInterruptionAudit"]["retryObserved"])
 
+    def test_retry_cannot_substitute_for_the_requested_batch_interruption(self):
+        for triggered in (False, True):
+            with self.subTest(triggered=triggered):
+                self.output = self.root / f"unwitnessed-interruption-{triggered}"
+                self.fixture.restarted = False
+                self.fixture.batch_failures = int(not triggered)
+                if triggered:
+                    def interrupt_later_page(audit):
+                        witness = self.restart(audit)
+                        self.fixture.batch_failures = 1
+                        return witness
+
+                    restart_hook = interrupt_later_page
+                else:
+                    restart_hook = self.restart
+                options = replace(self.options, interrupt_batch_hook=lambda _: {"triggered": triggered})
+                report = self.qualify(options=options, restart_hook=restart_hook)
+                self.assertEqual(report["interruptedBatchRetries"], 1)
+                self.assertEqual(report["verdict"], "failed")
+                self.assertIn("requested batch interruption was not witnessed and retried", report["reasons"])
+
     def test_status_ceiling_must_match_configured_cache_before_any_transfer(self):
         self.fixture.status_response = (200, {"restoreCacheMaximumBytes": 99})
         report = self.assert_failure("configured restore cache size disagrees with Silo status",
