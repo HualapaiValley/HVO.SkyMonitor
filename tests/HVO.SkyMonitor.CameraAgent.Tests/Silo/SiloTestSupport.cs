@@ -57,9 +57,11 @@ internal sealed class SiloTestPayloads : ISiloPayloadSpool
 internal sealed class SiloTestFaults : ISiloFaults
 {
     public SiloFaultPoint? Armed { get; set; }
+    public Action<SiloFaultPoint>? OnHit { get; set; }
 
     public void Hit(SiloFaultPoint point)
     {
+        OnHit?.Invoke(point);
         if (Armed == point)
         {
             Armed = null;

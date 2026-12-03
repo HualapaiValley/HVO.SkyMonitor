@@ -566,8 +566,20 @@ internal sealed class SiloRetention(
     {
         await journal.ReconcilePendingAsync(cancellationToken).ConfigureAwait(false);
         var writer = await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false);
-        var result = await catalog.CatchUpAsync(writer, null, cancellationToken).ConfigureAwait(false);
-        if (result.Last != writer.Head || result.Reason != SiloPrefixEnd.Tail)
+        faults?.Hit(SiloFaultPoint.AfterRetentionWriterEvidenceRead);
+        SiloWalkEnd result;
+        try
+        {
+            result = await catalog.CatchUpAsync(writer, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SiloCatalogDivergedException) when (writer.Head is null)
+        {
+            // The catalog cannot verify a newer cursor against an empty snapshot. Retry if the first commit landed.
+            writer = await state.ReadWriterEvidenceAsync(cancellationToken).ConfigureAwait(false);
+            if (writer.Head is null) throw;
+            result = await catalog.CatchUpAsync(writer, null, cancellationToken).ConfigureAwait(false);
+        }
+        if (result.Reason != SiloPrefixEnd.Tail || writer.Head is { } head && (result.Last is not { } last || last < head))
             throw new SiloConflictException("silo-retention-authority-unavailable", "Retention requires the verified writer journal prefix.");
     }
 

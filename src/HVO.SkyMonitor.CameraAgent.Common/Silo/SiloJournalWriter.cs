@@ -19,7 +19,8 @@ internal enum SiloFaultPoint
     AfterRetentionDelete,
     AfterReplacementReady,
     AfterTargetRetired,
-    AfterAuthorityRecorded
+    AfterAuthorityRecorded,
+    AfterRetentionWriterEvidenceRead
 }
 
 internal interface ISiloFaults

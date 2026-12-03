@@ -58,8 +58,9 @@ public sealed class SiloPublisherConcurrencyTests
         finally
         {
             await stopCentered.CancelAsync().ConfigureAwait(false);
-            await Assert.ThrowsAsync<OperationCanceledException>(() => centeredPublication).ConfigureAwait(false);
+            await ((Task)centeredPublication).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
+        await Assert.ThrowsAsync<OperationCanceledException>(() => centeredPublication).ConfigureAwait(false);
 
         silo.Local.ReadContentOverride = null;
         var puts = silo.Local.Puts;
@@ -102,6 +103,100 @@ public sealed class SiloPublisherConcurrencyTests
         Assert.IsTrue((await silo.Catalog.ReopenAsync(centered.GroupId, centered.RevisionId, token).ConfigureAwait(false)).Reopenable);
         Assert.IsTrue((await silo.Catalog.ReopenAsync(causal.GroupId, causal.RevisionId, token).ConfigureAwait(false)).Reopenable);
         Assert.HasCount(2, silo.JournalRecords().OfType<SiloPublishRecord>().ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RetentionAcceptsCatalogAdvancedByAnActivePublication(bool installed)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        using var silo = await SiloHarness.CreateAsync(install: installed).ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 3);
+        await silo.Publisher.StageAsync(draft, token).ConfigureAwait(false);
+        var original = await silo.State.ReadWriterEvidenceAsync(token).ConfigureAwait(false);
+        Assert.AreEqual(installed ? new SiloJournalPosition(1, 1) : (SiloJournalPosition?)null, original.Head);
+
+        var publicationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumePublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationVisible = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var member = draft.Members[0];
+        var payloadKey = SiloObjectNamespace.PayloadKey(member.RetentionClass, member.Sha256);
+        silo.Local.BeforePut = request =>
+        {
+            if (request.Key != payloadKey) return;
+            publicationStarted.TrySetResult();
+            resumePublication.Task.WaitAsync(token).GetAwaiter().GetResult();
+        };
+        silo.Faults.OnHit = point =>
+        {
+            if (point == SiloFaultPoint.AfterVisibleCommitted)
+                publicationVisible.SetResult();
+            if (point != SiloFaultPoint.AfterRetentionWriterEvidenceRead) return;
+
+            if (!installed)
+                silo.Journal.OpenFirstGenerationAsync(new Dictionary<string, long> { ["capture-sequence"] = 0 }, token)
+                    .AsTask().GetAwaiter().GetResult();
+            resumePublication.SetResult();
+            // P4 has applied the publish record before release waits for retention to leave the publisher gate.
+            publicationVisible.Task.WaitAsync(token).GetAwaiter().GetResult();
+        };
+
+        var retention = new SiloRetention(silo.State, silo.Index, silo.Publisher, silo.Catalog, silo.Journal, silo.StateRoot.Root,
+            silo.Local, new SiloDiskBudget(() => default, 1, 1, 1, 1), silo.Clock, silo.Faults);
+        var publication = Task.Run(async () => await silo.Publisher.PublishAsync(draft.GroupId, draft.RevisionId, token)
+            .ConfigureAwait(false), token);
+        try
+        {
+            await publicationStarted.Task.WaitAsync(token).ConfigureAwait(false);
+            await retention.DryRunAsync(silo.Clock.GetUtcNow(), underPressure: false, [], token).ConfigureAwait(false);
+            Assert.AreEqual(SiloStagedState.Visible, (await publication.ConfigureAwait(false)).State);
+            var position = silo.PublishPosition(draft.GroupId, draft.RevisionId);
+            var (cursor, _) = await silo.Index.ReadCursorAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(position, cursor);
+            Assert.IsTrue(original.Head is not { } head || position > head);
+            Assert.IsTrue((await silo.Index.ReadAuthorityAsync(token).ConfigureAwait(false)).CompleteThroughPrefixEnd);
+        }
+        finally
+        {
+            await deadline.CancelAsync().ConfigureAwait(false);
+            await ((Task)publication).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RetentionRejectsAnUnverifiedWriterPrefix(bool stopsShort)
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var (cursor, _) = await silo.Index.ReadCursorAsync(token).ConfigureAwait(false);
+        if (stopsShort)
+        {
+            var committed = await silo.Journal.AppendAsync(
+                [new SiloLiveIssueRecord("camera", "stream", SiloDrafts.CaptureGroup(1), "r1", 1, SiloHarness.Start)],
+                "publish-past-cursor", token).ConfigureAwait(false);
+            silo.Local.Delete(SiloObjectNamespace.SegmentKey(committed.Position), committed.VersionId);
+        }
+        else
+        {
+            var key = SiloObjectNamespace.SegmentKey(cursor!.Value);
+            silo.Local.ReadUnavailable = selected => selected == key;
+        }
+
+        var writer = await silo.State.ReadWriterEvidenceAsync(token).ConfigureAwait(false);
+        var end = await silo.Catalog.CatchUpAsync(writer, null, token).ConfigureAwait(false);
+        Assert.AreEqual(cursor, end.Last);
+        Assert.AreEqual(stopsShort, end.Last != writer.Head);
+        Assert.AreEqual(stopsShort ? SiloPrefixEnd.Tail : SiloPrefixEnd.SourceUnavailable, end.Reason);
+
+        var retention = SiloRetentionTests.OpenForFixture(silo);
+        var failure = await Assert.ThrowsExactlyAsync<SiloConflictException>(() =>
+            retention.DryRunAsync(silo.Clock.GetUtcNow(), underPressure: false, [], token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual("silo-retention-authority-unavailable", failure.Code);
     }
 
     private sealed class PausedRead(TaskCompletionSource readStarted) : MemoryStream
