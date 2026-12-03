@@ -50,6 +50,7 @@ BIN_DIR="$PROJECT_DIR/bin/Release"
 OBJ_DIR="$PROJECT_DIR/obj/Release"
 OUTPUT_DIR="$BIN_DIR/net10.0"
 EVIDENCE_ROOT=${HVO_ISSUE435_EVIDENCE_ROOT:-"$ROOT/TestResults/issue-435"}
+[[ "$EVIDENCE_ROOT" == /* ]] || EVIDENCE_ROOT="$ROOT/$EVIDENCE_ROOT"
 
 command -v jq >/dev/null || die "jq is required."
 [[ -f "$ROOT/global.json" ]] || die "global.json is missing."

@@ -101,7 +101,7 @@ sha256() {
   digest=$(run "${HASH_COMMAND[@]}") || return "$?"
   digest=${digest%% *}
   [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || die "Issue #$ISSUE: invalid SHA-256 output."
-  printf '%s\n' "$digest"
+  printf '%s\n' "$digest" | LC_ALL=C tr 'a-f' 'A-F'
 }
 
 TRIAL_DIR="$EVIDENCE_ROOT/$EVIDENCE_HEAD/trials/$TRIAL"
@@ -258,6 +258,8 @@ status=$(run git status --porcelain --untracked-files=all)
 check_trial
 run ln -- "$TMP_RECEIPT" "$TRIAL_DIR/"
 
+# The test host resolves paths from the Release output directory.
+[[ "$EVIDENCE_ROOT" == /* ]] || EVIDENCE_ROOT="$ROOT/$EVIDENCE_ROOT"
 export HVO_ISSUE434_EVIDENCE=1
 export HVO_ISSUE434_EVIDENCE_ROOT="$EVIDENCE_ROOT"
 export HVO_EVIDENCE_REVISION="$EVIDENCE_HEAD"

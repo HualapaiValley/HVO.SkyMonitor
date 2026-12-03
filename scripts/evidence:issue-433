@@ -47,6 +47,7 @@ PROJECT="tests/HVO.SkyMonitor.Processing.Tests/HVO.SkyMonitor.Processing.Tests.c
 SOLUTION="HVO.SkyMonitor.v9.slnx"
 OUTPUT_DIR="$ROOT/tests/HVO.SkyMonitor.Processing.Tests/bin/Release/net10.0"
 EVIDENCE_ROOT=${HVO_ISSUE433_EVIDENCE_ROOT:-"$ROOT/TestResults/issue-433"}
+[[ "$EVIDENCE_ROOT" == /* ]] || EVIDENCE_ROOT="$ROOT/$EVIDENCE_ROOT"
 EXPECTED_BASELINE=${HVO_ISSUE433_BASELINE:-fbf93c1}
 EXPECTED_CANDIDATE=${HVO_ISSUE433_CANDIDATE:-ee08ee7}
 

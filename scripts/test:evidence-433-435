@@ -11,4 +11,4 @@ while [[ -L "$script" ]]; do
   esac
 done
 ROOT=$(CDPATH='' cd -P -- "${script%/*}/.." && pwd -P)
-exec python3 -B "$ROOT/tests/scripts/test_evidence_433_435.py" "$@"
+exec env -u PYTHONPATH python3 -P -B "$ROOT/tests/scripts/test_evidence_433_435.py" "$@"

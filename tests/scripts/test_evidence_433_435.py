@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,19 @@ if phase == "worker":
     wait_for("release")
     sys.exit(0)
 
+def block_phase():
+    with subprocess.Popen([sys.executable, __file__, "worker"], stdin=subprocess.DEVNULL) as worker:
+        def stop_dotnet(signum, frame):
+            worker.wait(timeout=5)
+            if os.environ.get("FIXTURE_FORCE_KILL") != "1":
+                sys.exit(143)
+        signal.signal(signal.SIGTERM, stop_dotnet)
+        wait_for("worker-ready")
+        pid = state / "dotnet-pid"
+        pid.write_text(str(os.getpid()), encoding="ascii")
+        pid.rename(state / f"{phase}-ready")
+        wait_for("release")
+
 keys = (
     "HVO_EVIDENCE_TRIAL", "HVO_EVIDENCE_REVISION",
     f"HVO_ISSUE{issue}_EVIDENCE", f"HVO_ISSUE{issue}_EVIDENCE_ROOT",
@@ -108,19 +122,21 @@ if phase == "--version":
     print(os.environ.get("FIXTURE_SDK", "10.0.402"))
 elif phase == "build":
     if mode == "block-build":
-        (state / "build-ready").touch()
-        wait_for("release")
-    if issue != 434 and mode != "missing-output":
+        block_phase()
+    if mode != "missing-output":
         output = Path(os.environ["FIXTURE_OUTPUT"])
         output.mkdir(parents=True, exist_ok=True)
         if mode != "empty-output":
             (output / "test assembly.dll").write_bytes(b"fixture assembly")
             (output / "runtimes").mkdir(exist_ok=True)
-            name = "fixture\\\\é.bin" if mode == "unusual-output" else "fixture.bin"
+            name = {"unusual-output": "fixture\\\\é.bin", "newline-output": "fixture\\nname.bin"}.get(
+                mode, "fixture.bin")
             (output / "runtimes" / name).write_bytes(b"fixture dependency")
     if mode == "dirty-build":
         Path("global.json").write_text("{}", encoding="utf-8")
 elif phase == "test":
+    # Model the .NET test host's working directory after logging the CLI invocation.
+    os.chdir(os.environ["FIXTURE_OUTPUT"])
     revision = os.environ["HVO_EVIDENCE_REVISION"]
     trial = os.environ["HVO_EVIDENCE_TRIAL"]
     directory = Path(os.environ[f"HVO_ISSUE{issue}_EVIDENCE_ROOT"]) / revision / "trials" / trial
@@ -144,7 +160,7 @@ elif phase == "test":
                     correctness=dict(warmupOutputLengthAndSha256Equality=True,
                                      measuredIterationOutputLengthAndSha256Equality=True,
                                      baseUnchangedEveryIteration=True),
-                    boundaries={name: boundary for name in (
+                    boundaries={name: boundary.copy() for name in (
                         "oldAnnotation", "oldWeather", "oldEndToEnd",
                         "newPayloadConstructionAndSerialization", "newMaterialization", "newEndToEnd")})
     elif issue == 434:
@@ -177,20 +193,16 @@ elif phase == "test":
         if mode in ("malformed-result", "block-test") or os.environ.get("FIXTURE_FAIL_STEP") == "test":
             result.write("{")
         else:
+            document = json.dumps(data)
+            if mode == "overflow-result":
+                document = document.replace("Infinity", "1e500")
+            result.write(document)
             if mode == "two-results":
-                result.write("{}\\n")
-            json.dump(data, result)
+                result.write("\\n" + document)
     if mode == "block-test":
         if issue == 435:
             (directory / "work").mkdir()
-        with subprocess.Popen([sys.executable, __file__, "worker"], stdin=subprocess.DEVNULL) as worker:
-            def stop_test(signum, frame):
-                worker.wait(timeout=5)
-                sys.exit(143)
-            signal.signal(signal.SIGTERM, stop_test)
-            wait_for("worker-ready")
-            (state / "test-ready").touch()
-            wait_for("release")
+        block_phase()
         sys.exit(71)
     if os.environ.get("FIXTURE_FAIL_STEP") == "test":
         sys.exit(71)
@@ -214,7 +226,7 @@ def reset_child_signals():
 class Fixture:
     """Give each invocation a closed PATH and a fresh local Git history."""
 
-    def __init__(self, directory, issue):
+    def __init__(self, directory, issue, product_paths=()):
         self.directory = directory
         self.issue = issue
         self.repo = self.directory / "repo with spaces"
@@ -279,13 +291,13 @@ class Fixture:
             self.write(f"src/HVO.SkyMonitor.{component}/source with spaces.cs")
         self.write("tests/HVO.SkyMonitor.Imaging.Tests/source.cs")
         self.write("tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/source.cs")
-        self.commit("baseline")
-        self.baseline = self.git("rev-parse", "HEAD")
+        self.baseline = self.commit("baseline")
         self.git("update-ref", "refs/remotes/origin/main", self.baseline)
         self.git("tag", "fixture-baseline")
         self.write("src/HVO.SkyMonitor.CameraAgent/product.cs", "changed product\n")
-        self.commit("product")
-        self.product = self.git("rev-parse", "HEAD")
+        for path in product_paths:
+            self.write(path, "changed product\n")
+        self.product = self.commit("product")
         self.git("tag", "fixture-product")
         self.runner.parent.mkdir()
         shutil.copy2(ROOT / "scripts" / self.runner_name, self.runner)
@@ -297,8 +309,7 @@ class Fixture:
                             HVO_ISSUE433_CANDIDATE="refs/tags/fixture-product")
         if issue == 434:
             self.env["HVO_ISSUE434_PRODUCT_COMMIT"] = "refs/tags/fixture-product"
-        self.commit("evidence")
-        self.head = self.git("rev-parse", "HEAD")
+        self.head = self.commit("evidence")
 
     def git_bytes(self, *args):
         result = subprocess.run([self.git_tool, *args], cwd=self.repo, env=self.env,
@@ -311,6 +322,7 @@ class Fixture:
     def commit(self, label):
         self.git("add", "-A")
         self.git("commit", "-qm", label)
+        return self.git("rev-parse", "HEAD")
 
     def write(self, relative, data="fixture\n"):
         path = self.repo / relative
@@ -331,12 +343,13 @@ class Fixture:
 
     def run(self, *args, runner=None, cwd=None):
         return subprocess.run([runner or self.runner, *args], cwd=cwd or self.repo, env=self.env,
-                              stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=8)
+                              stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=8,
+                              preexec_fn=reset_child_signals)
 
-    def start(self):
+    def start(self, *, umask=-1):
         return subprocess.Popen([self.runner], cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                start_new_session=True, preexec_fn=reset_child_signals)
+                                start_new_session=True, preexec_fn=reset_child_signals, umask=umask)
 
     def trial(self, name=None):
         return self.evidence / self.head / "trials" / (name or self.env["HVO_EVIDENCE_TRIAL"])
@@ -347,10 +360,10 @@ class Fixture:
 
 
 class EvidenceContracts(unittest.TestCase):
-    def fixture(self, issue):
+    def fixture(self, issue, product_paths=()):
         private = Path(tempfile.mkdtemp(prefix="evidence contract ")).resolve()
         self.addCleanup(shutil.rmtree, private)
-        return Fixture(private, issue)
+        return Fixture(private, issue, product_paths)
 
     def assert_exit(self, result, status, diagnostic=""):
         self.assertEqual((result.returncode, result.stderr), (status, diagnostic), result.stdout)
@@ -410,16 +423,12 @@ class EvidenceContracts(unittest.TestCase):
             manifest = []
             for relative in sorted(names):
                 content = (base / relative).read_bytes()
-                if issue == 434:
-                    manifest.append(f"{relative}\t{digest(content)}\n")
-                else:
-                    manifest.append(f"{relative}\t{len(content)}\t{digest(content).upper()}\n")
-            value = digest("".join(manifest).encode())
-            return value if issue == 434 else value.upper()
+                size = "" if issue == 434 else f"{len(content)}\t"
+                manifest.append(f"{relative}\t{size}{digest(content).upper()}\n")
+            return digest("".join(manifest).encode()).upper()
 
         def diff(start, end):
-            value = digest(fixture.git_bytes("diff", "--binary", f"{start}...{end}"))
-            return value if issue == 434 else value.upper()
+            return digest(fixture.git_bytes("diff", "--binary", f"{start}...{end}")).upper()
 
         expected = dict(schemaVersion=f"issue-{issue}-build-receipt-v1", trial=trial.name,
                         sdkVersion="10.0.402", configuration="Release", project=PROJECTS[issue])
@@ -480,7 +489,7 @@ class EvidenceContracts(unittest.TestCase):
         self.assertEqual([call["tmpdir"] for call in calls], [fixture.env["TMPDIR"]] * len(calls))
         binding = calls[-1]["environment"]
         root_key = f"HVO_ISSUE{issue}_EVIDENCE_ROOT"
-        self.assertEqual(binding[root_key], fixture.env[root_key] or str(fixture.evidence))
+        self.assertEqual(binding[root_key], str(fixture.evidence))
         self.assertEqual(binding[f"HVO_ISSUE{issue}_EVIDENCE"], "1")
         self.assertEqual(binding["HVO_EVIDENCE_REVISION"], fixture.head)
         self.assertEqual(binding["HVO_EVIDENCE_TRIAL"], trial.name)
@@ -551,18 +560,21 @@ class EvidenceContracts(unittest.TestCase):
                 self.assertRegex(trials[0].name, r"^\d{8}T\d{9}Z-\d+$")
                 self.assert_success(fixture, result, trials[0])
 
-    def test_relative_evidence_root_preserves_gallery_output_and_environment(self):
-        fixture = self.fixture(434)
-        relative = Path("-relative evidence")
-        fixture.env["HVO_ISSUE434_EVIDENCE_ROOT"] = str(relative)
-        fixture.evidence = fixture.repo / relative
-        self.assert_success(fixture, fixture.run(), printed_trial=fixture.trial().relative_to(fixture.repo))
+    def test_relative_invocation_passes_absolute_paths_to_test_host(self):
+        for issue in ISSUES:
+            with self.subTest(issue=issue):
+                fixture = self.fixture(issue)
+                relative = Path("-relative evidence")
+                fixture.env[f"HVO_ISSUE{issue}_EVIDENCE_ROOT"] = str(relative)
+                fixture.evidence = fixture.repo / relative
+                result = fixture.run(fixture.runner_name, runner=fixture.tools / "bash", cwd=fixture.runner.parent)
+                self.assert_success(fixture, result, printed_trial=fixture.trial().relative_to(fixture.repo))
 
     def test_worktree_revision_and_trial_preflight(self):
         for issue in ISSUES:
             with self.subTest(issue=issue):
                 fixture = self.fixture(issue)
-                for trial in ("bad trial", "../escape", "é", "x" * 65, "a\tb"):
+                for trial in ("bad trial", "../escape", "é", "x" * 65, "a\tb", "a\nb"):
                     with self.subTest(trial=trial):
                         fixture.env["HVO_EVIDENCE_TRIAL"] = trial
                         self.assert_exit(fixture.run(), 1, "HVO_EVIDENCE_TRIAL is invalid.\n")
@@ -578,6 +590,14 @@ class EvidenceContracts(unittest.TestCase):
                 self.assert_exit(fixture.run(), 1, DIRTY[issue] + "\n")
                 self.assertEqual(fixture.calls(), [])
                 self.assert_no_trial(fixture)
+
+    def test_issue_435_requires_global_json(self):
+        fixture = self.fixture(435)
+        (fixture.repo / "global.json").unlink()
+        fixture.head = fixture.commit("missing SDK pin")
+        self.assert_exit(fixture.run(), 1, "global.json is missing.\n")
+        self.assertEqual(fixture.calls(), [])
+        self.assert_no_trial(fixture)
 
     def test_product_binding_refuses_wrong_parent_nonancestor_and_extra_paths(self):
         for issue, key in ((433, "HVO_ISSUE433_CANDIDATE"), (434, "HVO_ISSUE434_PRODUCT_COMMIT")):
@@ -596,9 +616,66 @@ class EvidenceContracts(unittest.TestCase):
                 self.assert_exit(fixture.run(), 1, f"Issue #{issue} {label} must be an ancestor of evidence HEAD.\n")
                 fixture.env[key] = product_ref
                 fixture.write("unexpected")
-                fixture.commit("unrelated path")
+                fixture.head = fixture.commit("unrelated path")
                 binding = "the three issue #433 evidence files" if issue == 433 else "the issue #434 runner binding"
                 self.assert_exit(fixture.run(), 1, f"Candidate-to-evidence diff must contain exactly {binding}.\n")
+                self.assertEqual(fixture.calls(), [])
+                self.assert_no_trial(fixture)
+
+    def test_evidence_path_allowlists_reject_correct_count_with_wrong_path(self):
+        for issue in (433, 434):
+            with self.subTest(issue=issue):
+                fixture = self.fixture(issue)
+                if issue == 433:
+                    (fixture.repo / PROCESSING / "Issue433LayeredPresentationPerformanceTests.cs").unlink()
+                else:
+                    # Keep the runner available to execute without counting it in the evidence diff.
+                    fixture.git("rm", "--cached", f"scripts/{fixture.runner_name}")
+                    fixture.write(".git/info/exclude", f"/scripts/{fixture.runner_name}\n")
+                unexpected = "src/HVO.SkyMonitor.Processing/unexpected.cs"
+                fixture.write(unexpected)
+                fixture.head = fixture.commit("replace approved evidence path")
+                self.assert_exit(fixture.run(), 1, f"Unexpected candidate-to-evidence path: {unexpected}\n")
+                self.assertEqual(fixture.calls(), [])
+                self.assert_no_trial(fixture)
+
+    def test_issue_433_rejects_changed_legacy_source_blob(self):
+        path = LEGACY_PATHS[0]
+        fixture = self.fixture(433, product_paths=(path,))
+        self.assert_exit(fixture.run(), 1, f"Legacy source blob changed: {path}\n")
+        self.assertEqual(fixture.calls(), [])
+        self.assert_no_trial(fixture)
+
+    def test_revision_options_are_terminated_before_resolving_commit(self):
+        for issue, key in ((433, "HVO_ISSUE433_BASELINE"), (433, "HVO_ISSUE433_CANDIDATE"),
+                           (434, "HVO_ISSUE434_PRODUCT_COMMIT")):
+            with self.subTest(issue=issue, variable=key):
+                fixture = self.fixture(issue)
+                fixture.env[key] = "--all"
+                fixture.proxy("git", """
+if [[ "$1" == rev-parse && "$2" == --verify ]]; then
+  printf '%s\\0' "$@" > "$FIXTURE_STATE/revision-args"
+fi
+exec "$REAL_GIT" "$@"
+""")
+                result = fixture.run()
+                self.assertEqual(result.returncode, 128, result.stderr)
+                self.assertTrue(result.stderr.endswith(f"Issue #{issue}: git rev-parse failed (exit 128).\n"),
+                                result.stderr)
+                self.assertEqual((fixture.directory / "revision-args").read_bytes(),
+                                 b"rev-parse\0--verify\0--end-of-options\0--all^{commit}\0")
+                self.assertEqual(fixture.calls(), [])
+                self.assert_no_trial(fixture)
+
+    def test_merge_base_errors_propagate_instead_of_reporting_nonancestor(self):
+        for issue in (433, 434):
+            with self.subTest(issue=issue):
+                fixture = self.fixture(issue)
+                fixture.proxy("git", """
+if [[ "$1" == merge-base && "$2" == --is-ancestor ]]; then exit 37; fi
+exec "$REAL_GIT" "$@"
+""")
+                self.assert_exit(fixture.run(), 37, f"Issue #{issue}: git merge-base failed (exit 37).\n")
                 self.assertEqual(fixture.calls(), [])
                 self.assert_no_trial(fixture)
 
@@ -637,28 +714,41 @@ exec "$REAL_GIT" "$@"
                     self.assertNotIn("test", [call["argv"][0] for call in fixture.calls()])
                     self.assert_no_trial(fixture)
 
-    def test_inventory_uses_literal_paths_and_rejects_record_separators(self):
-        for issue, source in ((433, "src/HVO.SkyMonitor.Processing"), (434, "src/HVO.SkyMonitor.CameraAgent"),
-                              (435, "src/HVO.SkyMonitor.CameraAgent")):
+    def test_inventory_uses_literal_paths_and_c_collation_with_ascii_trial_names(self):
+        locales = subprocess.run(["locale", "-a"], check=True, text=True, capture_output=True, timeout=5).stdout
+        utf8 = next((name for name in locales.splitlines() if name.lower().replace("-", "") == "en_us.utf8"), None)
+        for issue in ISSUES:
             with self.subTest(issue=issue):
-                fixture = self.fixture(issue)
-                fixture.git("reset", "--hard", fixture.baseline)
-                fixture.write(f"{source}/track é\\literal.cs")
-                fixture.commit("product with literal filename")
-                fixture.product = fixture.git("rev-parse", "HEAD")
-                fixture.git("tag", "-f", "fixture-product", fixture.product)
-                fixture.git("cherry-pick", fixture.head)
-                fixture.head = fixture.git("rev-parse", "HEAD")
+                source = "src/HVO.SkyMonitor.Processing" if issue == 433 else "src/HVO.SkyMonitor.CameraAgent"
+                fixture = self.fixture(issue, product_paths=(f"{source}/Z track é\\literal.cs", f"{source}/a track.cs"))
+                fixture.env["LC_ALL"] = utf8 or "POSIX"
+                if utf8 is None:
+                    fixture.proxy("sort", """
+if [[ "$LC_ALL" != C ]]; then set -- -f "$@"; fi
+exec "$REAL_SORT" "$@"
+""")
+                for trial in ("café", "A９"):
+                    with self.subTest(trial=trial):
+                        fixture.env["HVO_EVIDENCE_TRIAL"] = trial
+                        self.assert_exit(fixture.run(), 1, "HVO_EVIDENCE_TRIAL is invalid.\n")
+                        self.assert_no_trial(fixture)
+                self.assertEqual(fixture.calls(), [])
+                fixture.env["HVO_EVIDENCE_TRIAL"] = "ASCII_9-trial"
                 fixture.env["FIXTURE_MODE"] = "unusual-output"
                 self.assert_success(fixture, fixture.run())
 
-                fixture.git("reset", "--hard", fixture.baseline)
-                fixture.write(f"{source}/tab\tname.cs")
-                fixture.commit("product with unsupported filename")
-                fixture.product = fixture.git("rev-parse", "HEAD")
-                fixture.git("tag", "-f", "fixture-product", fixture.product)
-                fixture.git("cherry-pick", fixture.head)
-                fixture.head = fixture.git("rev-parse", "HEAD")
+    def test_inventory_rejects_record_separators(self):
+        for issue in ISSUES:
+            source = "src/HVO.SkyMonitor.Processing" if issue == 433 else "src/HVO.SkyMonitor.CameraAgent"
+            for separator in ("\t", "\n"):
+                with self.subTest(issue=issue, separator=separator):
+                    fixture = self.fixture(issue, product_paths=(f"{source}/split{separator}name.cs",))
+                    self.assert_exit(fixture.run(), 1, "Unsupported inventory path.\n")
+                    self.assert_no_trial(fixture)
+        for issue in (433, 435):
+            with self.subTest(issue=issue, mode="newline-output"):
+                fixture = self.fixture(issue)
+                fixture.env["FIXTURE_MODE"] = "newline-output"
                 self.assert_exit(fixture.run(), 1, "Unsupported inventory path.\n")
                 self.assert_no_trial(fixture)
 
@@ -777,23 +867,91 @@ exit 46
                         self.assertEqual((fixture.directory / "external-result").read_bytes(), b"keep")
 
     def test_invalid_json_bindings_correctness_and_measurements(self):
-        fields = {
-            433: (("provenance", "buildReceiptSha256"), ("correctness", "baseUnchangedEveryIteration"),
-                  ("boundaries", "oldEndToEnd", "allocatedBytesPerOperation")),
-            434: (("trial",), ("concurrency", "sharedSingleFlightResult"), ("cached", "p95Milliseconds")),
-            435: (("workload", "trialId"), ("correctness", "restartEqualityAllMeasuredProducts"),
-                  ("throughput", "uniqueEndToEndProductsPerSecond")),
+        invalid_fields = {
+            433: (
+                (("provenance", "evidenceHead"), "0" * 40),
+                (("provenance", "buildReceiptSha256"), "0" * 64),
+                (("correctness", "baseUnchangedEveryIteration"), False),
+                (("boundaries", "oldEndToEnd", "medianWallMilliseconds"), 3),
+                (("boundaries", "oldEndToEnd", "operationsPerSecond"), 0),
+            ),
+            434: (
+                (("revision",), "0" * 40),
+                (("trial",), "unbound"),
+                (("concurrency", "sharedSingleFlightResult"), False),
+                (("uncached", "measurements"), 1.5),
+                (("cached", "measurements"), 0),
+                (("svg", "bytes"), 0),
+                (("svg", "elementCount"), 1.5),
+                (("concurrency", "readers"), 1.5),
+                (("materialization", "ByteLength"), 1.5),
+                (("cached", "medianMilliseconds"), 3),
+                (("cached", "p95Milliseconds"), 4),
+            ),
+            435: (
+                (("provenance", "headCommit"), "0" * 40),
+                (("provenance", "buildReceipt", "sha256"), "0" * 64),
+                (("workload", "trialId"), "unbound"),
+                (("correctness", "restartEqualityAllMeasuredProducts"), False),
+                (("correctness", "duplicatePublicationConvergence", "rowCount"), 2),
+                (("correctness", "duplicatePublicationConvergence", "payloadPathCount"), 2),
+                (("correctness", "duplicatePublicationConvergence", "sidecarPathCount"), 2),
+                (("reconciliation", "finalBacklog"), 1),
+                (("latencyMilliseconds", "endToEnd", "median"), 3),
+                (("throughput", "uniqueEndToEndProductsPerSecond"), 0),
+            ),
         }
-        for issue, (binding, correctness, measurement) in fields.items():
-            mutations = [(("schemaVersion",), "wrong-schema"), (binding, "unbound"), (correctness, False)]
-            mutations.extend((measurement, value) for value in (-1, "1", float("nan")))
+        for issue, fields in invalid_fields.items():
+            mutations = [(("schemaVersion",), "wrong-schema"), *fields]
             for path, value in mutations:
                 with self.subTest(issue=issue, path=path, value=value):
                     fixture = self.fixture(issue)
                     fixture.env["FIXTURE_MUTATION"] = json.dumps((path, value))
-                    self.assert_exit(fixture.run(), 1,
-                                     f"Issue #{issue} performance result is invalid: {fixture.trial() / fixture.result_name}\n")
-                    self.assert_artifacts(fixture, [fixture.receipt_name])
+                    self.assert_invalid_result(fixture)
+
+    def test_rejects_invalid_numeric_measurements(self):
+        for issue, measurement, unbounded_measurement in (
+            (433, ("boundaries", "oldEndToEnd", "allocatedBytesPerOperation"), None),
+            (434, ("cached", "p95Milliseconds"), ("cached", "allocatedBytesPerOperation")),
+            (435, ("throughput", "uniqueEndToEndProductsPerSecond"), ("reconciliation", "drainMilliseconds")),
+        ):
+            cases = [(measurement, value, "") for value in (-1, "1", float("nan"))]
+            # An upper bound or ordering rule would reject infinity independently of isfinite.
+            cases.extend((unbounded_measurement or measurement, float("inf"), mode)
+                         for mode in ("", "overflow-result"))
+            for path, value, mode in cases:
+                with self.subTest(issue=issue, path=path, value=value, mode=mode):
+                    fixture = self.fixture(issue)
+                    fixture.env.update(FIXTURE_MUTATION=json.dumps((path, value)), FIXTURE_MODE=mode)
+                    self.assert_invalid_result(fixture)
+
+    def assert_invalid_result(self, fixture):
+        path = fixture.trial() / fixture.result_name
+        self.assert_exit(fixture.run(), 1, f"Issue #{fixture.issue} performance result is invalid: {path}\n")
+        self.assert_artifacts(fixture, [fixture.receipt_name])
+
+    def test_trial_directory_refuses_symlinks_and_regular_files(self):
+        for issue in ISSUES:
+            for symlink in (False, True):
+                with self.subTest(issue=issue, symlink=symlink):
+                    fixture = self.fixture(issue)
+                    trial = fixture.trial()
+                    trial.parent.mkdir(parents=True)
+                    if symlink:
+                        target = fixture.directory / "existing trial"
+                        target.mkdir()
+                        sentinel = target / "keep"
+                        trial.symlink_to(target, target_is_directory=True)
+                    else:
+                        sentinel = trial
+                    sentinel.write_bytes(b"existing")
+                    self.assert_exit(fixture.run(), 1, f"Issue #{issue}: cannot create trial directory: {trial}\n")
+                    self.assertEqual(fixture.calls(), [])
+                    self.assertEqual(sentinel.read_bytes(), b"existing")
+                    if symlink:
+                        self.assertEqual(trial.readlink(), target)
+                        self.assertEqual(list(target.iterdir()), [sentinel])
+                    self.assertEqual(list(fixture.tmp.iterdir()), [])
 
     def test_create_only_rejects_existing_and_dangling_artifacts(self):
         for issue in ISSUES:
@@ -821,26 +979,26 @@ exit 46
                     self.assertEqual(fixture.calls(), [])
 
     def test_issue_435_clean_refuses_linked_ancestors_and_preserves_targets(self):
-        for component in ("bin", "obj", "obj/Release"):
+        for component in ("bin", "bin/Release", "obj", "obj/Release"):
             with self.subTest(component=component):
                 fixture = self.fixture(435)
                 link = fixture.project.parent / component
                 link.parent.mkdir(parents=True, exist_ok=True)
                 outside = fixture.directory / "external build path"
-                (outside / "Release").mkdir(parents=True)
-                sentinel = outside / "Release" / "keep"
+                sentinel = outside / ("Release/keep" if "/" not in component else "keep")
+                sentinel.parent.mkdir(parents=True)
                 sentinel.write_bytes(b"outside")
                 link.symlink_to(outside, target_is_directory=True)
                 fixture.write(".git/info/exclude", f"/{link.relative_to(fixture.repo).as_posix()}\n")
-                if component != "bin":
-                    fixture.output.mkdir(parents=True)
-                    (fixture.output / "keep").write_bytes(b"inside")
+                other_component = "obj" if component.startswith("bin") else "bin"
+                other_release = fixture.project.parent / other_component / "Release"
+                other_release.mkdir(parents=True)
+                (other_release / "keep").write_bytes(b"inside")
                 self.assertEqual(fixture.git("status", "--porcelain", "--untracked-files=all"), "")
                 self.assert_exit(fixture.run(), 1, f"Refusing symlinked clean path: {link}\n")
                 self.assertEqual(os.readlink(link), str(outside))
                 self.assertEqual(sentinel.read_bytes(), b"outside")
-                if component != "bin":
-                    self.assertEqual((fixture.output / "keep").read_bytes(), b"inside")
+                self.assertEqual((other_release / "keep").read_bytes(), b"inside")
                 self.assertEqual(fixture.calls(), [])
                 self.assert_no_trial(fixture)
 
@@ -878,9 +1036,11 @@ exit 46
             with self.subTest(issue=issue):
                 fixture = self.fixture(issue)
                 fixture.env["FIXTURE_MODE"] = "block-build"
-                with fixture.start() as first:
+                with fixture.start(umask=0) as first:
                     try:
                         self.wait_for_child(fixture, first, "build-ready")
+                        reservation = fixture.trial() / ".evidence-run"
+                        self.assertEqual(stat.S_IMODE(reservation.stat().st_mode), 0o700)
                         before = fixture.calls()
                         del fixture.env["FIXTURE_MODE"]
                         second = fixture.run()
@@ -891,29 +1051,46 @@ exit 46
                         stdout, stderr = first.communicate(timeout=5)
                 self.assert_success(fixture, subprocess.CompletedProcess(first.args, first.returncode, stdout, stderr))
 
-    def test_cancellation_stops_worker_and_cleans_trial(self):
-        for issue, interrupt in zip(ISSUES, CANCEL_SIGNALS):
-            with self.subTest(issue=issue, interrupt=interrupt.name):
-                fixture = self.fixture(issue)
-                fixture.env["FIXTURE_MODE"] = "block-test"
-                with fixture.start() as process:
-                    try:
-                        self.wait_for_child(fixture, process, "test-ready")
-                        self.assertTrue((fixture.trial() / fixture.result_name).is_file())
-                        process.send_signal(interrupt)
-                        try:
-                            stdout, stderr = process.communicate(timeout=4)
-                        except subprocess.TimeoutExpired:
-                            self.fail(f"Runner or worker remained active for 4 seconds after {interrupt.name}.")
-                        cancelled = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
-                        self.assert_exit(cancelled, 128 + interrupt.value,
-                                         f"Issue #{issue} evidence interrupted by {interrupt.name[3:]}.\n")
-                        self.assertEqual(stdout, "")
-                        self.assertEqual((fixture.directory / "worker-stopped").read_bytes(), b"")
-                        self.assert_artifacts(fixture, [fixture.receipt_name])
-                    finally:
-                        (fixture.directory / "release").touch()
-                        process.communicate(timeout=5)
+    def test_cancellation_stops_process_group_and_cleans_trial(self):
+        for issue in ISSUES:
+            for phase in ("build", "test"):
+                for interrupt in CANCEL_SIGNALS:
+                    with self.subTest(issue=issue, phase=phase, interrupt=interrupt.name):
+                        fixture = self.fixture(issue)
+                        fixture.env["FIXTURE_MODE"] = f"block-{phase}"
+                        # Keep the dotnet process alive after TERM so the runner must escalate.
+                        if interrupt == signal.SIGTERM:
+                            fixture.env["FIXTURE_FORCE_KILL"] = "1"
+                        self.assert_cancellation(fixture, phase, interrupt)
+
+    def assert_cancellation(self, fixture, phase, interrupt):
+        marker = f"{phase}-ready"
+        with fixture.start() as process:
+            try:
+                self.wait_for_child(fixture, process, marker)
+                dotnet_pid = int((fixture.directory / marker).read_text(encoding="ascii"))
+                self.assertEqual(os.getpgid(dotnet_pid), dotnet_pid)
+                self.assertEqual((fixture.trial() / fixture.result_name).is_file(), phase == "test")
+                process.send_signal(interrupt)
+                try:
+                    stdout, stderr = process.communicate(timeout=4)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"Runner or worker remained active for 4 seconds after {interrupt.name}.")
+                cancelled = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+                self.assert_exit(cancelled, 128 + interrupt.value,
+                                 f"Issue #{fixture.issue} evidence interrupted by {interrupt.name[3:]}.\n")
+                self.assertEqual(stdout, "")
+                self.assertEqual((fixture.directory / "worker-stopped").read_bytes(), b"")
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(dotnet_pid, 0)
+                if phase == "build":
+                    self.assert_no_trial(fixture)
+                else:
+                    self.assert_artifacts(fixture, [fixture.receipt_name])
+                    self.assert_receipt(fixture, fixture.trial())
+            finally:
+                (fixture.directory / "release").touch()
+                process.communicate(timeout=5)
 
 
 if __name__ == "__main__":
