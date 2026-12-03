@@ -110,32 +110,39 @@ internal sealed partial class SiloStorageWorker(SiloInstalledStorage storage, Ra
         catch (Exception exception) when (exception is SiloStoreUnavailableException ||
             exception is OperationCanceledException && !stoppingToken.IsCancellationRequested)
         {
-            return ("silo-store-unavailable", false, false);
+            return RequireRecoverySweep("silo-store-unavailable");
         }
         catch (Exception exception) when (exception is SiloCatalogDivergedException or SiloConflictException or SiloDataException)
         {
             ReportFailure(logger);
-            return (verifyingBinding ? "silo-binding-refused" : "silo-reconciliation-refused", false, false);
+            return RequireRecoverySweep(verifyingBinding ? "silo-binding-refused" : "silo-reconciliation-refused");
         }
         catch (SiloSpoolFullException)
         {
-            return ("silo-publication-spool-full", false, false);
+            return RequireRecoverySweep("silo-publication-spool-full");
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             ReportFailure(logger);
-            return ("silo-staged-evidence-missing", false, false);
+            return RequireRecoverySweep("silo-staged-evidence-missing");
         }
         catch (Exception exception) when (exception is IOException)
         {
             ReportFailure(logger);
-            return ("silo-local-io-unavailable", false, false);
+            return RequireRecoverySweep("silo-local-io-unavailable");
         }
         catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
             ReportFailure(logger);
-            return ("silo-worker-failed", false, false);
+            return RequireRecoverySweep("silo-worker-failed");
         }
+    }
+
+    private (string Status, bool More, bool MoreStaged) RequireRecoverySweep(string status)
+    {
+        _recoveryVerified = false;
+        _stagedRecoveryStatus = null;
+        return (status, false, false);
     }
 
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)

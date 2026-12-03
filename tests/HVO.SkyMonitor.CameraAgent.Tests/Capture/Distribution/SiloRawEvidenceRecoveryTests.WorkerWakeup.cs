@@ -1,8 +1,10 @@
+using System.Globalization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging.Abstractions;
 using static HVO.SkyMonitor.CameraAgent.Tests.Capture.Distribution.DurableCaptureDistributionTests;
 
@@ -49,7 +51,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
             store.BeforePut = _ => putStarted.TrySetResult();
             var receipt = await ingress.AcceptAsync(fixture.Configuration, fixture.CreateSubmission(0), token).ConfigureAwait(false);
             Assert.IsNotNull(receipt);
-            await putStarted.Task.WaitAsync(TimeSpan.FromMilliseconds(450), token).ConfigureAwait(false);
+            await putStarted.Task.WaitAsync(token).ConfigureAwait(false);
             await WaitForSettlementAsync(fixture, receipt, token).ConfigureAwait(false);
             var bytes = await artifacts.ReadRawAsync(receipt.Manifest.Descriptor, token).ConfigureAwait(false);
             Assert.IsNotNull(bytes);
@@ -58,7 +60,7 @@ public sealed partial class SiloRawEvidenceRecoveryTests
             await WaitUntilAsync(() => clock.ActiveTimers == 1, token).ConfigureAwait(false);
             putStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var view = await views.RegisterBaseAsync(stack.Definition, [], token).ConfigureAwait(false);
-            await putStarted.Task.WaitAsync(TimeSpan.FromMilliseconds(450), token).ConfigureAwait(false);
+            await putStarted.Task.WaitAsync(token).ConfigureAwait(false);
             while (await storage.ReadViewCursorAsync(token).ConfigureAwait(false) < view.Revision.Order)
                 await Task.Delay(5, token).ConfigureAwait(false);
             Assert.AreEqual("visible",
@@ -72,6 +74,78 @@ public sealed partial class SiloRawEvidenceRecoveryTests
         }
         Assert.IsTrue(worker.ExecuteTask?.IsCompletedSuccessfully);
         Assert.AreEqual(0, clock.ActiveTimers);
+    }
+
+    [TestMethod]
+    public async Task StagedDrainFailureHoldsUnhealthyUntilThePeriodicSweep()
+    {
+        const int firstBatchSize = 16;
+        using var fixture = CreateFixture(new());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        var (settings, installed, store) = await CreateRecoverySiloWithStoreAsync().ConfigureAwait(false);
+        var payloads = new SiloTestPayloads();
+        using var storage = CreateRecoveryStorage(settings, fixture, installed, payloadSpool: payloads);
+        var state = new RawIngressState(fixture.Time);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var ingress = new RawCaptureIngress(fixture.Options, new FixedCapacityProvider(), state, fixture.Time,
+            telemetry, NullLogger<RawCaptureIngress>.Instance, new NullRawIngressFaultInjector(), fixture.Policy,
+            laneState: fixture.LaneState, silo: storage, siloSettings: settings, siloArtifacts: new SiloArtifactStorage(storage, fixture.Time));
+        using var processing = new SqliteCaptureProcessingStore(fixture.Options);
+        var views = new SqliteCenteredViews(processing, fixture.Time, NullLogger<SqliteCenteredViews>.Instance, silo: storage);
+        var clock = new ExposureTestTimeProvider(fixture.Time.GetUtcNow());
+        var timestamp = clock.GetTimestamp();
+        await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+        await ingress.InitializeAsync(token).ConfigureAwait(false);
+
+        for (var index = 0; index < firstBatchSize; index++)
+        {
+            var draft = SiloDrafts.Evidence(payloads, $"worker-batch-{index.ToString("D2", CultureInfo.InvariantCulture)}");
+            await storage.Publisher.StageAsync(draft, token).ConfigureAwait(false);
+        }
+        var interrupted = SiloDrafts.Evidence(payloads, "worker-batch-last");
+        await storage.Publisher.StageAsync(interrupted, token).ConfigureAwait(false);
+        var interruptedPrefix = SiloObjectNamespace.ManifestRevisionPrefix(interrupted.FromUtc, interrupted.GroupId, interrupted.RevisionId);
+        store.BeforePut = request =>
+        {
+            if (!request.Key.StartsWith(interruptedPrefix, StringComparison.Ordinal)) return;
+            store.BeforePut = null;
+            storage.PublicationWakeup.Signal();
+            throw new SiloCatalogDivergedException("Injected divergence in the second staged batch.");
+        };
+
+        using var worker = new SiloStorageWorker(storage, ingress, views, clock, NullLogger<SiloStorageWorker>.Instance);
+        await worker.StartAsync(token).ConfigureAwait(false);
+        try
+        {
+            // The second wait proves the buffered wakeup was processed while the fake clock stood still.
+            await WaitUntilAsync(() => clock.TimersCreated >= 2, token).ConfigureAwait(false);
+            await AssertRecoveryRefusedAsync().ConfigureAwait(false);
+            var receipt = await ingress.AcceptAsync(fixture.Configuration, fixture.CreateSubmission(0), token).ConfigureAwait(false);
+            Assert.IsNotNull(receipt);
+            await WaitUntilAsync(() => clock.TimersCreated >= 3, token).ConfigureAwait(false);
+            await AssertRecoveryRefusedAsync().ConfigureAwait(false);
+            Assert.IsTrue(File.Exists(receipt.StoredFrame.AbsolutePath), "The later admission must remain staged until recovery.");
+            Assert.AreEqual(timestamp, clock.GetTimestamp());
+
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await WaitForSettlementAsync(fixture, receipt, token).ConfigureAwait(false);
+            await WaitUntilAsync(() => worker.Status == "silo-ready", token).ConfigureAwait(false);
+            Assert.AreEqual(SiloStagedState.Visible,
+                (await storage.State.ReadGroupAsync(interrupted.GroupId, interrupted.RevisionId, token).ConfigureAwait(false))?.State);
+            Assert.AreEqual(HealthStatus.Healthy, (await worker.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
+        }
+        finally
+        {
+            await worker.StopAsync(token).ConfigureAwait(false);
+        }
+
+        async Task AssertRecoveryRefusedAsync()
+        {
+            var health = await worker.CheckHealthAsync(new(), token).ConfigureAwait(false);
+            Assert.AreEqual(HealthStatus.Unhealthy, health.Status);
+            Assert.AreEqual("silo-reconciliation-refused", health.Description);
+        }
     }
 
     [TestMethod]
