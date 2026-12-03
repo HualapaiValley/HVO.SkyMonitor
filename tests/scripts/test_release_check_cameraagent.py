@@ -376,10 +376,7 @@ class ImageContracts(ScratchTest):
                 command = self.expected_command()
                 argv = {'uname': ['uname', '-m'], 'rev-parse': ['git', 'rev-parse', 'HEAD'],
                         'show': ['git', 'show', '-s', '--format=%ct', REVISION], 'build-2': command}[phase]
-                if status < 0:
-                    message = f"Command '{argv}' died with {signal.Signals(-status)!r}."
-                else:
-                    message = f"Command '{argv}' returned non-zero exit status {status}."
+                error = subprocess.CalledProcessError(status, argv)
                 result = self.run_image(statuses={phase: status})
                 stdout = ''
                 if phase == 'build-2':
@@ -393,7 +390,7 @@ class ImageContracts(ScratchTest):
                     if self.evidence.exists():
                         self.assertEqual(list(self.evidence.iterdir()), [])
                 self.assert_result(result, status if status > 0 else 128 - status, stdout,
-                                   f'{phase} stderr\n' + IMAGE_FAILURE + message + '\n')
+                                   f'{phase} stderr\n{IMAGE_FAILURE}{error}\n')
             self.reset_build()
 
     def test_missing_executable_and_missing_or_corrupt_builder_output(self):
@@ -539,6 +536,22 @@ class ImageContracts(ScratchTest):
                 self.fixture.write_bytes(corrupt)
                 self.assert_invalid('fixture-1.tar: corrupt OCI tar archive', self.inspect, self.fixture)
 
+    def test_corrupt_zstd_archive_reports_a_clean_error(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest('compression.zstd is unavailable')
+
+        OciLayout().write(self.fixture)
+        compressed = zstd.compress(self.fixture.read_bytes())
+        # Put the bad checksum after a valid tar so the error occurs while reading the archive.
+        trailer = bytearray(zstd.compress(b'\0' * tarfile.BLOCKSIZE,
+                                         options={zstd.CompressionParameter.checksum_flag: 1}))
+        trailer[-1] ^= 1
+        self.fixture.write_bytes(compressed + trailer)
+        self.assert_result(self.run_image(), 1, 'builder trial 1\n',
+                           IMAGE_FAILURE + 'trial-1.oci.tar: corrupt OCI tar archive\n')
+
     def test_oci_json_and_index_shapes(self):
         for data, message in [
                 (b'{', 'index.json: invalid OCI JSON'),
@@ -580,11 +593,9 @@ class ImageContracts(ScratchTest):
 
     def test_rejects_unserializable_depth_before_creating_a_report(self):
         report = self.scratch / 'deep.json'
-        value = None
-        for _ in range(sys.getrecursionlimit()):
-            value = [value]
-        self.assert_invalid('deep.json: OCI report JSON is too deeply nested',
-                            runpy.run_path(str(IMAGE))['write_report'], report, value)
+        write_report = runpy.run_path(str(IMAGE))['write_report']
+        with patch.object(json, 'dumps', side_effect=RecursionError):
+            self.assert_invalid('deep.json: OCI report JSON is too deeply nested', write_report, report, {})
         self.assertFalse(report.exists())
 
     def test_every_manifest_config_and_layer_blob_is_present_and_verified(self):

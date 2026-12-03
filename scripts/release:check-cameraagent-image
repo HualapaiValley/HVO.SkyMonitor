@@ -16,6 +16,14 @@ import tarfile
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
+CORRUPT_ARCHIVE_ERRORS = (tarfile.TarError, EOFError, OverflowError, RecursionError,
+                          gzip.BadGzipFile, lzma.LZMAError, zlib.error)
+try:
+    from compression.zstd import ZstdError
+except ImportError:
+    pass
+else:
+    CORRUPT_ARCHIVE_ERRORS += (ZstdError,)
 
 
 def require_archive_file(path):
@@ -60,7 +68,7 @@ def inspect(path):
         try:
             with tarfile.open(fileobj=stream) as archive:
                 manifest_digest, config_digest, config, layers, entries = inspect_members(archive)
-        except (tarfile.TarError, EOFError, OverflowError, RecursionError, gzip.BadGzipFile, lzma.LZMAError, zlib.error):
+        except CORRUPT_ARCHIVE_ERRORS:
             raise ValueError(f'{path.name}: corrupt OCI tar archive') from None
         except OSError as error:
             # bz2 reports corrupt stream data as a plain OSError without an errno.
