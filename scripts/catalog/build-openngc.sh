@@ -2,32 +2,33 @@
 set -euo pipefail
 umask 022
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+usage() {
+    printf 'Usage: %s --openngc-source PINNED_CHECKOUT OUTPUT_DIRECTORY\n' "$0" >&2
+}
+case "${1-}" in
+    -h|--help) usage; [[ $# == 1 ]] || exit 2; exit 0 ;;
+esac
+[[ $# -ge 2 && "$1" == --openngc-source && -n "$2" && "$2" != -* ]] || { usage; exit 2; }
+source_argument="$2"
+shift 2
+case "${1-}" in
+    --) shift ;;
+    -*) usage; exit 2 ;;
+esac
+[[ $# == 1 && -n "$1" ]] || { usage; exit 2; }
+
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
 # shellcheck source=scripts/catalog/hyg-v44-openngc-common.sh
 source "$SCRIPT_DIR/hyg-v44-openngc-common.sh"
-
-if [[ $# != 3 || "$1" != --openngc-source ]]; then
-    printf 'Usage: %s --openngc-source PINNED_CHECKOUT OUTPUT_DIRECTORY\n' "$0" >&2
-    exit 2
-fi
-hyg_require_commands chmod mkdir mktemp mv python3 realpath rm sha256sum sqlite3 sync
+hyg_require_commands cat chmod cp find mkdir mktemp mv python3 realpath rm sha256sum sort sqlite3 sync wc
 hyg_print_sqlite_identity
 hyg_check_sqlite_version
-source_root="$(realpath -- "$2")"
-output="$(realpath -m -- "$3")"
-[[ "$output" != / && ! -e "$output" && ! -L "$output" ]] || hyg_fail 'output must be a new directory'
-parent="$(dirname "$output")"
-mkdir -p "$parent"
-staging="$(mktemp -d "$parent/.openngc.XXXXXX")"
-cleanup() {
-    local result=$?
-    trap - EXIT
-    chmod -R u+w "$staging" 2>/dev/null || true
-    rm -rf -- "$staging"
-    exit "$result"
-}
-trap cleanup EXIT
+hyg_openngc_operand "$source_argument"
+source_root="$REPLY"
+[[ -d "$source_root" && ! -L "$source_root" ]] || hyg_fail "OpenNGC source is missing or is not a directory: $source_root"
+hyg_openngc_begin_staging "$1" .openngc
+
 hygngc_stage_openngc_source "$source_root" "$staging/inputs"
 database="$staging/openngc.sqlite"
 sqlite3 -batch "$database" 'CREATE TABLE catalog_metadata (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) WITHOUT ROWID;'
@@ -52,12 +53,12 @@ PRAGMA user_version=5;
 VACUUM;
 SQL
 python3 "$SCRIPT_DIR/package-openngc.py" "$database" "$staging/bundle"
-chmod -R u+w "$staging/inputs"
+chmod -R -- u+w "$staging/inputs"
 rm -rf -- "$staging/inputs"
 rm -- "$database"
 mv -- "$staging/bundle" "$staging/openngc-v20260501-p6-s5-r1.bundle"
-sync -f "$staging"
-mv -T -- "$staging" "$output"
-trap - EXIT
-sync -f "$parent"
+sync -f -- "$staging"
+hyg_openngc_publish "$staging" "$output"
+staging=''
+sync -f -- .
 printf 'Built verified standalone OpenNGC bundle.\n'
