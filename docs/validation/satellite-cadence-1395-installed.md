@@ -88,7 +88,7 @@ The resolved W1 baseline and satellite configuration SHA-256 values were `5322DA
 
 All four arms use production revision `b32087f29c078ac9ab2475f06832e59b99336603`, including #1170 Slices 1–8. The sustained results below supersede the R1 measurements, whose test process also ran the integration assembly's default capture host. Launch each Manual case in a separate test process. The opt-in skips the shared assembly host and each process starts one measured CameraAgent, fresh SQLite state, and its own versioned stock Silo bucket. The SDK, runtime, CPU, stock image, synchronous writes, full-frame rigs, orbital carrier and time inputs match the historical workload above. The camera uses the same capture-bound synthetic fit and one-object prediction bounds. Its ordinary installed capture, standard, Edge and centered workers run together.
 
-The test process ran workstation GC (`server_gc=False`). The installed CameraAgent runtime configures `System.GC.Server: true`. CPU, managed allocations and RSS reported here cover the measured host and its in-process harness under workstation GC.
+The testhost ran Workstation GC (`server_gc=False`). The installed CameraAgent runtime configures `System.GC.Server: true`. CPU, managed allocations and RSS reported here cover the measured host and its in-process harness under Workstation GC.
 
 Each arm runs 28 buffers at a five-second minimum start interval and a one-second shutter. Exposures 1–2 establish causal history, 3–27 supply 25 scored samples, and 28 supplies the final next-buffer deadline. Both resolutions use the same 180-second ISS scene. This pair measures sustained ordinary inputs without the Nov 30 fault injections. The full-population, fault and contention cases are separate workloads. The drain target is 60 seconds and the growth target is 1.5 GiB above the pre-resume RSS sample. The installed spool retains its configured 2 GiB bound. The harness gives acquisition three minutes and allows four further minutes to observe outcomes and drain. These observation limits leave the five-second score and 60-second drain target intact.
 
@@ -96,7 +96,9 @@ The clock starts before host initialization. Each raw availability timestamp pre
 
 A separate observer follows exposure 4 through the centered window closure, the published base and, in the satellite arms, its reference exposure's settled layer. Raw bytes are reopened from exact Silo versions and hashed after the timed run, before the fixture is disposed. The post-drain read also verifies that staging has been reclaimed and that the centered revisions render from the installed store.
 
-The observer samples every 250 ms and polls for drain every 75 ms. Both use private-cache SQLite connections in read-only mode and SELECT aggregates for pending raw admissions, active capture lane references, transient frames and open Silo groups. A busy or locked read increments `queue_busy_reads` and the next poll resamples. Drain measures the first observed zero across those active counts after acquisition stops. Candidate contexts waiting for future frames have their own count. The centered observer can record its base and reference layer separately through one cadence interval after drain. The test also records production workload durations and HTTP spans for the isolated stock bucket. An HTTP span measures the request through response headers. The raw PUT span identifies the first successful full-payload request by the captured payload checksum. Local phase timings include observation overhead and earlier work where stages have dependencies.
+The queue sampler runs every 250 ms and the drain observer polls every 75 ms. Both use private-cache, read-only SQLite connections for aggregate counts of pending raw admissions, active capture lane references, transient frames, open Silo groups and, if its journal exists, pending causal satellite work (`work.state = 0`). A busy or locked read increments `queue_busy_reads` and the next poll resamples. Drain measures the first observed zero across those active counts after acquisition stops. Candidate contexts waiting for future frames have their own count. Per-frame observers continue to poll through production stores, with negligible measured impact. The raw settlement observer queries the admission journal directly and retries busy or locked reads at the same poll interval, counting them separately as `raw_busy_reads`. The centered observer can record its base and reference layer through one cadence interval after drain and labels a timeout at either stage.
+
+The test records production workload durations and HTTP spans for the isolated stock bucket. An HTTP span measures the request through response headers. `first_content_address_put_start_ms` and `first_content_address_put_duration_ms` identify the first successful full-payload PUT at the captured checksum, across any group. `raw_manifest_put_start_ms` and `raw_manifest_put_status` identify the first PUT of the capture's own `raw-1` manifest that received a response. Its start is the harness's capture-specific HTTP marker for raw publication and follows the raw group's payload requests. Local phase timings include observation overhead and earlier work where stages have dependencies.
 
 ```bash
 set -e
@@ -104,12 +106,12 @@ TMPDIR="$(mktemp -d /tmp/scXXXX)"
 chmod 0700 "$TMPDIR"
 trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$TMPDIR"' EXIT
 export TMPDIR MSBUILDDISABLENODEREUSE=1
-export HVO_RUN_SILO_SUSTAINED_CADENCE_1395=1
 test "$(dotnet --version)" = 10.0.402
 project=tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj
 flock --close /tmp/hvo-heavy-gate.lock dotnet build "$project" -c Release -warnaserror
 for arm in W1Baseline W1Satellite W2Baseline W2Satellite; do
-  flock --close /tmp/hvo-heavy-gate.lock dotnet test "$project" -c Release --no-build \
+  flock --close /tmp/hvo-heavy-gate.lock env HVO_RUN_SILO_SUSTAINED_CADENCE_1395=1 \
+    dotnet test "$project" -c Release --no-build \
     --filter "TestCategory=Manual&FullyQualifiedName~SiloStockStoreTests.SatelliteCadenceSustained1395${arm}" \
     --logger 'console;verbosity=detailed'
 done
@@ -155,24 +157,24 @@ Raw and lane bytes are the logical payload bytes held by their queue references.
 | W2 baseline | 158.2019 | 58.157 | 1324 / 464,208,582 | 3177 / 842 | 0.0069 / 0.0116 / 0.0766 |
 | W2 satellite | 182.7736 | 62.972 | 1897 / 429,624,218 | 4320 / 1077 | 0.0066 / 0.0110 / 0.0646 |
 
-Exact GET and HEAD counts cover the decorated catalog read seam. HTTP PUT durations cover all timed PUTs to the measured bucket. The raw PUT column below isolates each capture payload. Object bytes count the increase in retained object versions. The exact raw checksum reopens happened after the timed interval.
+Exact GET and HEAD counts cover the decorated catalog read seam. HTTP PUT durations cover all timed PUTs to the measured bucket. The content-address PUT columns below match each capture payload's checksum across groups. In the request-logging check, the first successful PUT belonged to the standard lane's inline `processing-products` group. Object bytes count the increase in retained object versions. The exact raw checksum reopens happened after the timed interval.
 
 ### Publication phase profile
 
 Times are seconds from buffer return to the named event, with the three duration columns measuring execution or request time. Each cell is p50 / p95 / max over the applicable scored exposures.
 
-| Arm | Durable admission | First raw PUT start | Raw PUT duration | Installed raw settled | Scene node start | Scene node duration | Detection receipt | Prediction node start | Prediction node duration |
+| Arm | Durable admission | First content-address PUT start (any group) | First content-address PUT duration | Installed raw settled | Scene node start | Scene node duration | Detection receipt | Prediction node start | Prediction node duration |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | W1 baseline | 0.0153 / 0.0382 / 0.0803 | 0.2780 / 0.5674 / 0.6343 | 0.0213 / 0.0342 / 0.0359 | 4.5972 / 7.3952 / 7.5452 | 0.9454 / 1.5568 / 1.6848 | 0.0366 / 0.0581 / 0.0817 | 1.3635 / 1.9678 / 2.3419 | — | — |
 | W1 satellite | 0.0166 / 0.0257 / 0.1166 | 0.3152 / 0.5109 / 0.6158 | 0.0224 / 0.0348 / 0.0415 | 4.9050 / 7.5445 / 7.8426 | 1.0309 / 1.5756 / 1.6899 | 0.0366 / 0.0833 / 0.1071 | 1.4425 / 1.8967 / 1.9650 | 1.4888 / 2.1086 / 2.2439 | 0.1276 / 0.4875 / 0.5976 |
 | W2 baseline | 0.0257 / 0.2884 / 0.3389 | 0.6249 / 2.0549 / 2.2020 | 0.0390 / 0.0477 / 0.0766 | 4.6790 / 7.9861 / 8.0708 | 2.2974 / 4.4394 / 5.1332 | 0.0364 / 0.0386 / 0.0817 | 1.6017 / 2.9470 / 3.8566 | — | — |
 | W2 satellite | 0.0284 / 0.3064 / 0.3442 | 2.2835 / 4.6999 / 6.1413 | 0.0380 / 0.0460 / 0.0646 | 4.7512 / 8.8129 / 12.1381 | 4.7526 / 8.3585 / 12.8459 | 0.0144 / 0.0574 / 0.0580 | 1.9804 / 3.7981 / 8.5575 | 5.4106 / 8.8475 / 13.9919 | 0.3664 / 0.6680 / 1.3007 |
 
-Raw settlement was the last required observation on 10/10, 11/11, 12/14 and 6/21 misses in arm order. Median first raw PUT starts were 0.2780–2.2835 s after buffer return. Median raw PUT durations were 0.0213–0.0390 s. Subtracting the successful raw PUT's response time from observed settlement for each exposure gives p95 delays of 6.8872, 7.1570, 7.1850 and 6.8411 s. The common delay accumulated after the payload PUT, before the installed raw admission cleared. Successful `silo_publish` spans peaked at 0.4206–5.1788 s across the arms. These spans time individual publish operations within the broader settlement interval.
+Raw settlement was the last required observation on 10/10, 11/11, 12/14 and 6/21 misses in arm order. Median first content-address PUT starts were 0.2780–2.2835 s after buffer return, with median request durations of 0.0213–0.0390 s. The p95 gaps between that shared object's response and observed raw settlement were 6.8872, 7.1570, 7.1850 and 6.8411 s. Those gaps include the wait for the raw admission's own publication. `SiloStorageWorker` publishes raw admissions on serial worker passes and sleeps for five seconds when idle, with no wake-up on a new admission. Review logging observed passes about 6.2 s apart. The standard lane PUT the shared bytes at 0.259–0.867 s and the raw admission attempted the same payload at 1.06–12.2 s. The latter received HTTP 412 because the bytes already existed. The capture-specific `raw-1` manifest PUT followed about 50 ms later and observed settlement followed about 270 ms after the manifest. The original four arms did not record that manifest timestamp separately. Successful `silo_publish` spans peaked at 0.4206–5.1788 s across the arms and time individual publish operations. [Worker idle delay](../../src/HVO.SkyMonitor.CameraAgent.Common/Silo/SiloStorageWorker.cs#L32) · [Worker publication order](../../src/HVO.SkyMonitor.CameraAgent.Common/Silo/SiloStorageWorker.cs#L74) · [Standard-lane publication](../../src/HVO.SkyMonitor.CameraAgent.Common/Silo/SiloArtifactStorage.cs#L56)
 
-Scene start p95 ranged from 1.5568 to 8.3585 s and scene execution p95 ranged from 0.0386 to 0.0833 s. The scene receipt was last on two W2 baseline misses. The satellite endpoint was last on the other 15 W2 satellite misses. In that arm, prediction start p95 reached 8.8475 s and prediction execution p95 was 0.6680 s. The W2 satellite result spent much of its latency reaching the prediction node. Active lane references peaked at two or three and each arm drained inside 60 s.
+Scene start p95 ranged from 1.5568 to 8.3585 s and scene execution p95 ranged from 0.0386 to 0.0833 s. The scene receipt was last on two W2 baseline misses. The satellite endpoint was last on the other 15 W2 satellite misses. In that arm, prediction start p95 reached 8.8475 s and prediction execution p95 was 0.6680 s. W2 also saw storage lifecycle-lock contention between `capture-storage` and `centered-view-publication`, and the transient worker recovered from a `SQLITE_BUSY` in `ReconcileAsync`. Terminal timing includes poll overhead and the harness's exact satellite product read and validation. The updated harness reports the latest first observation of the durable prediction, layer and required assessment as `satellite_durable_observed_ms`, and the subsequent read completion as `satellite_product_read_done_ms`. Active lane references peaked at two or three and each arm drained inside 60 s.
 
-W2 baseline and satellite RSS grew by 4.370 and 3.743 GiB. The peak RSS samples had 4.333 and 2.931 GiB of GC-committed memory, with 4.017 and 2.224 GiB in the large-object heap. Both W2 arms exceeded the provisional 1.5 GiB growth target. GC counters describe the most recent collection.
+W2 baseline and satellite RSS grew by 4.370 and 3.743 GiB under Workstation GC. The peak RSS samples had 4.333 and 2.931 GiB of GC-committed memory, with 4.017 and 2.224 GiB in the large-object heap. Both W2 arms exceeded the provisional 1.5 GiB growth target. GC counters describe the most recent collection. Review measurements with Server GC (`DOTNET_gcServer=1`) materially reduced W2 baseline RSS growth.
 
 The centered observer followed exposure 4 through the frozen future slot, then timed the base and reference layer separately from window closure.
 
@@ -215,8 +217,14 @@ Each cell shows terminal latency / next actual buffer gap in seconds. † marks 
 | 26 | 1.9651 / 5.1818 | 7.8426 / 5.0273 ‡ | 3.8459 / 5.0686 | 13.9681 / 5.0055 ‡ |
 | 27 | 2.9419 / 4.9864 | 3.4817 / 4.9972 | 6.8649 / 4.9609 ‡ | 15.5292 / 4.9933 ‡ |
 
+### W1 satellite instrumentation probe
+
+Two separate isolated W1 satellite probes on 2026-12-03 verified the new fields under Workstation GC. Each recorded an HTTP 200 `raw-1` manifest PUT after the first content-address PUT and before observed raw settlement on 28/28 captures. The durable satellite observation preceded product-read completion on 28/28 captures, and the harness reopened and verified all 28 exact raw payloads in each run. The first probe took 116.416 s to drain after a production `SQLITE_BUSY` in `ReconcileAsync`. Two of its 25 scored assessments ended with `MissingSnapshot`.
+
+The final probe observed the `raw-1` manifest PUT at 834.2–7,010.0 ms from buffer return. Product-read completion followed the durable satellite observation by 10.0–524.7 ms. All 25 scored exposures completed, 11 missed their cadence deadline, and the run drained in 3.707 s. The centered observer reported a drawable reference layer and the pending causal satellite queue peaked at one. Docker container, volume and network inventories returned to their pre-probe state after cleanup in both runs.
+
 ## Qualification boundary
 
-The isolated arms establish exact raw custody and bounded drain at 0.1967–0.1998 frames/s for this virtual ISS workload. All four arms missed the five-second publication gate and both W2 arms exceeded the RSS growth target. #1395 remains open.
+The isolated arms establish exact raw custody and bounded drain at 0.1967–0.1998 frames/s for this virtual ISS workload. All four arms missed the five-second publication gate and both W2 arms exceeded the RSS growth target under Workstation GC. For installed-mode RSS requalification, set `DOTNET_gcServer=1` on the test command and check that it reports `server_gc=True`, matching installed CameraAgent. #1395 remains open.
 
 The November cases provide historical evidence for a shorter fault-injection workload. Full-population coverage, broader contention and recovery, Slice 1 linkage, held-out actual-sensor accuracy, physical cameras and Pi 5 ARM64 qualification remain tracked by #1395 and its dependencies. [Slice 1 handoff](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7267285595)

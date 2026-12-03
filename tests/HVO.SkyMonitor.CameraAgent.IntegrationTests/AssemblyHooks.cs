@@ -17,7 +17,13 @@ public sealed class AssemblyHooks
 {
     internal const string SustainedCadenceOptIn = "HVO_RUN_SILO_SUSTAINED_CADENCE_1395";
 
-    internal static CameraAgentIntegrationFixture Fixture { get; private set; } = null!;
+    private static CameraAgentIntegrationFixture? fixture;
+
+    internal static bool HasSharedFixture => fixture is not null;
+
+    internal static CameraAgentIntegrationFixture Fixture => fixture ?? throw new InvalidOperationException(
+        $"The shared CameraAgent fixture is unavailable. {SustainedCadenceOptIn}=1 is reserved for isolated " +
+        "SatelliteCadenceSustained1395 tests. Unset it to run tests that require the shared fixture.");
 
     [AssemblyInitialize]
     public static async Task AssemblyInitialize(TestContext context)
@@ -25,14 +31,14 @@ public sealed class AssemblyHooks
         if (Environment.GetEnvironmentVariable(SustainedCadenceOptIn) == "1")
             return;
 
-        Fixture = new CameraAgentIntegrationFixture();
-        await Fixture.InitializeAsync().ConfigureAwait(false);
+        fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync().ConfigureAwait(false);
     }
 
     [AssemblyCleanup]
     public static void AssemblyCleanup()
     {
-        try { Fixture?.Dispose(); }
+        try { fixture?.Dispose(); }
         finally { SiloInfrastructureFixture.ReleaseTemporaryRoots(); }
     }
 }

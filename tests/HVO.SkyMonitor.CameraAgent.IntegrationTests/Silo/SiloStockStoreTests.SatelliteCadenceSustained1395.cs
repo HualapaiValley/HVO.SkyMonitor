@@ -59,7 +59,7 @@ public sealed partial class SiloStockStoreTests
     {
         if (Environment.GetEnvironmentVariable(AssemblyHooks.SustainedCadenceOptIn) != "1")
             Assert.Inconclusive($"Set {AssemblyHooks.SustainedCadenceOptIn}=1 to run the installed Docker measurement.");
-        Assert.IsNull(AssemblyHooks.Fixture, "The sustained run requires a dedicated test process.");
+        Assert.IsFalse(AssemblyHooks.HasSharedFixture, "The sustained run requires a dedicated test process.");
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(8));
@@ -141,6 +141,8 @@ public sealed partial class SiloStockStoreTests
 
             var transientWork = services.GetRequiredService<SqliteTransientRuntimeStore>();
             await transientWork.InitializeAsync(token).ConfigureAwait(false);
+            if (satellites)
+                await services.GetRequiredService<CausalSatelliteJournal>().InitializeAsync(token).ConfigureAwait(false);
             Assert.IsNotNull(observedStore);
             var shortReader = new CadenceReadback(services, journal, root, binding.StoreId, satellites: false);
             var reader = new SustainedReadback(services, journal, observedStore, satellites);
@@ -149,6 +151,7 @@ public sealed partial class SiloStockStoreTests
             using var process = Process.GetCurrentProcess();
             var initial = await WaitCadenceAsync(ct => reader.SampleAsync(process, ct), token).ConfigureAwait(false);
             Assert.AreEqual(0L, initial.Queues.ActiveCount);
+            Assert.AreEqual(0L, initial.PendingSatellite);
             var storeAtStart = observedStore.ReadTotals();
             var cpuAtStart = process.TotalProcessorTime;
             var allocatedAtStart = GC.GetTotalAllocatedBytes(precise: true);
@@ -200,7 +203,7 @@ public sealed partial class SiloStockStoreTests
                 var cpu = process.TotalProcessorTime - cpuAtStart;
                 var added = await ReadCadenceBucketAsync(admin, binding.Bucket, token).ConfigureAwait(false) - bucketAtStart;
                 WriteSustainedEvidence(completed, satellites, window, samples, last is null ? null : drain, added, storeTotals, cpu,
-                    allocated, reader.QueueBusyReads, metrics);
+                    allocated, reader.QueueBusyReads, reader.RawBusyReads, metrics);
 
                 Assert.IsLessThanOrEqualTo(services.GetRequiredService<SiloInstalledSettings>().MaximumStagedBytes,
                     samples.Max(static sample => sample.Queues.SpoolBytes));
@@ -211,8 +214,8 @@ public sealed partial class SiloStockStoreTests
                     verified++;
                 }
                 TestContext.WriteLine(FormattableString.Invariant($"sustained exact_raw_verified={verified}"));
-                if (window is not null)
-                    foreach (var revision in window.Revisions)
+                if (window.Window is { } published)
+                    foreach (var revision in published.Revisions)
                         await shortReader.AssertCenteredExactAsync(revision, token).ConfigureAwait(false);
             }
             finally
@@ -351,10 +354,13 @@ public sealed partial class SiloStockStoreTests
         private readonly TimeProvider clock = services.GetRequiredService<TimeProvider>();
         private readonly string journalReader = ReadOnlyConnectionString(journal.DatabasePath);
         private readonly string siloReader = ReadOnlyConnectionString(services.GetRequiredService<SiloInstalledStorage>().State.Path);
+        private readonly string satellitePath = Path.Combine(Path.GetDirectoryName(journal.DatabasePath)!, "causal-satellite-v1.db");
         private readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int queueBusyReads;
+        private int rawBusyReads;
 
         public int QueueBusyReads => Volatile.Read(ref queueBusyReads);
+        public int RawBusyReads => Volatile.Read(ref rawBusyReads);
 
         private async Task<T?> ObserveUntilDrainedAsync<T>(Func<CancellationToken, ValueTask<T?>> read, CancellationToken token)
             where T : class
@@ -396,29 +402,40 @@ public sealed partial class SiloStockStoreTests
                 await detection.ConfigureAwait(false), await satellite.ConfigureAwait(false));
         }
 
-        private Task<SustainedRaw?> ObserveRawAsync(RawIngressJournalEntry entry, CancellationToken token)
+        private Task<SustainedRaw?> ObserveRawAsync(RawIngressJournalEntry entry, CancellationToken token) =>
+            ObserveUntilDrainedAsync(ct => ReadRawAsync(entry.CaptureId, ct), token);
+
+        private async ValueTask<SustainedRaw?> ReadRawAsync(Guid capture, CancellationToken token)
         {
             // Installed custody is proven after the timed interval by reopening the exact version and hashing it.
-            return ObserveUntilDrainedAsync<SustainedRaw>(async ct =>
+            while (true)
             {
-                using var connection = new SqliteConnection(journalReader);
-                await connection.OpenAsync(ct).ConfigureAwait(false);
-                using var command = connection.CreateCommand();
-                command.CommandText = """
-                    SELECT EXISTS (SELECT 1 FROM silo_raw_admissions WHERE raw_capture_row_id = raw.raw_capture_row_id),
-                           raw.state = 'committed' AND NOT EXISTS (
-                               SELECT 1 FROM raw_capture_stage_events
-                               WHERE raw_capture_row_id = raw.raw_capture_row_id AND stage_key = 'raw-evidence-written-off')
-                    FROM raw_captures raw WHERE capture_id = $capture;
-                    """;
-                command.Parameters.AddWithValue("$capture", entry.CaptureId.ToString("N"));
-                using var row = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
-                if (!await row.ReadAsync(ct).ConfigureAwait(false))
-                    return null;
-                if (!row.GetBoolean(1))
-                    return new SustainedRaw(false, Stopwatch.GetTimestamp());
-                return row.GetBoolean(0) ? null : new SustainedRaw(true, Stopwatch.GetTimestamp());
-            }, token);
+                try
+                {
+                    using var connection = new SqliteConnection(journalReader);
+                    await connection.OpenAsync(token).ConfigureAwait(false);
+                    using var command = connection.CreateCommand();
+                    command.CommandText = """
+                        SELECT EXISTS (SELECT 1 FROM silo_raw_admissions WHERE raw_capture_row_id = raw.raw_capture_row_id),
+                               raw.state = 'committed' AND NOT EXISTS (
+                                   SELECT 1 FROM raw_capture_stage_events
+                                   WHERE raw_capture_row_id = raw.raw_capture_row_id AND stage_key = 'raw-evidence-written-off')
+                        FROM raw_captures raw WHERE capture_id = $capture;
+                        """;
+                    command.Parameters.AddWithValue("$capture", capture.ToString("N"));
+                    using var row = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                    if (!await row.ReadAsync(token).ConfigureAwait(false))
+                        return null;
+                    if (!row.GetBoolean(1))
+                        return new SustainedRaw(false, Stopwatch.GetTimestamp());
+                    return row.GetBoolean(0) ? null : new SustainedRaw(true, Stopwatch.GetTimestamp());
+                }
+                catch (SqliteException error) when (error.SqliteErrorCode is 5 or 6) // SQLITE_BUSY or SQLITE_LOCKED
+                {
+                    Interlocked.Increment(ref rawBusyReads);
+                    await Task.Delay(CadencePoll, token).ConfigureAwait(false);
+                }
+            }
         }
 
         private Task<SustainedNode?> ObserveNodeAsync(Guid capture, string nodeId, CancellationToken token) =>
@@ -451,6 +468,12 @@ public sealed partial class SiloStockStoreTests
             var assessment = await compared.ConfigureAwait(false);
             if (result is null || layerResult is null)
                 return null;
+            var detectionResult = await detection.ConfigureAwait(false);
+            var requiresAssessment = detectionResult is { Succeeded: true, Receipt.CandidateCount: > 0 };
+            // The assessment journal has no completion time. Use the latest first observation of the durable prerequisites.
+            var causalObserved = requiresAssessment ? assessment?.Observed : detectionResult?.Observed;
+            long? durableObserved = causalObserved is { } causal
+                ? Math.Max(Math.Max(result.Observed, layerResult.Observed), causal) : null;
             var statusBytes = await ReadProductAsync(entry.CaptureId, CaptureSatelliteProducts.StatusSchema, 64 * 1024, token)
                 .ConfigureAwait(false);
             var status = statusBytes is null ? null : CaptureSatelliteProducts.ParseStatus(statusBytes);
@@ -469,7 +492,7 @@ public sealed partial class SiloStockStoreTests
                     }
                 }
             }
-            return new(result, layerResult, assessment, status?.Status, status?.Reason, Stopwatch.GetTimestamp());
+            return new(result, layerResult, assessment, status?.Status, status?.Reason, durableObserved, Stopwatch.GetTimestamp());
         }
 
         private async Task<SustainedAssessment?> ObserveAssessmentAsync(ReconstructionDescriptor descriptor,
@@ -490,25 +513,26 @@ public sealed partial class SiloStockStoreTests
             }, token).ConfigureAwait(false);
         }
 
-        public async Task<CadenceCentered?> ObserveCenteredAsync(CadenceReadback reader, SustainedArrivals arrivals, CancellationToken token)
+        public async Task<SustainedCentered> ObserveCenteredAsync(CadenceReadback reader, SustainedArrivals arrivals, CancellationToken token)
         {
             CadenceCentered? window = null;
             try
             {
                 if (await arrivals.ReadAsync(4, token).ConfigureAwait(false) is null)
-                    return null;
+                    return new(null, "missing-reference-buffer");
                 window = await reader.ReadCenteredAsync(arrivals.Early, token).ConfigureAwait(false);
-                if (satellites)
-                    await ObserveCenteredLayerAsync(window, token).ConfigureAwait(false);
+                if (!satellites)
+                    return new(window, "base-published");
+                var drawable = await ObserveCenteredLayerAsync(window, token).ConfigureAwait(false);
+                return new(window, drawable ? "reference-layer-drawable" : "reference-layer-unavailable");
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                // Preserve a published base even when its reference layer never settles.
+                return new(window, window is null ? "base-timeout" : "reference-layer-timeout");
             }
-            return window;
         }
 
-        private async Task ObserveCenteredLayerAsync(CadenceCentered window, CancellationToken token)
+        private async Task<bool> ObserveCenteredLayerAsync(CadenceCentered window, CancellationToken token)
         {
             var baseObserved = Stopwatch.GetTimestamp();
             var initial = window.Revisions[0];
@@ -518,7 +542,7 @@ public sealed partial class SiloStockStoreTests
             {
                 if (initialLayer.Drawable is not null)
                     window.Layers.Add(new(window.Reference, lastRevision, window.ClosureToBase));
-                return;
+                return initialLayer.Drawable is not null;
             }
 
             var observed = await WaitCadenceAsync(async ct =>
@@ -538,6 +562,7 @@ public sealed partial class SiloStockStoreTests
                 window.Layers.Add(new(window.Reference, observed.View.Revision.RevisionId,
                     window.ClosureToBase + Stopwatch.GetElapsedTime(baseObserved, observed.Timestamp)));
             }
+            return observed.Drawable;
 
             CenteredViewLayer? ReadReferenceLayer(CenteredView view) =>
                 view.Revision.Layers.SingleOrDefault(item => item.Key.Kind == "predicted-satellites" &&
@@ -584,10 +609,10 @@ public sealed partial class SiloStockStoreTests
             var empty = await WaitCadenceAsync(async ct =>
             {
                 var queues = await ReadQueuesAsync(ct).ConfigureAwait(false);
-                return queues is { ActiveCount: 0 } ? queues : null;
+                return queues is { Counts.ActiveCount: 0, PendingSatellite: 0 } ? queues : null;
             }, token).ConfigureAwait(false);
             drained.SetResult();
-            return Stopwatch.GetElapsedTime(lastBuffer, empty.Timestamp);
+            return Stopwatch.GetElapsedTime(lastBuffer, empty.Counts.Timestamp);
         }
 
         private static string ReadOnlyConnectionString(string path) => new SqliteConnectionStringBuilder
@@ -598,7 +623,7 @@ public sealed partial class SiloStockStoreTests
             DefaultTimeout = 1
         }.ToString();
 
-        private async ValueTask<CadenceResources?> ReadQueuesAsync(CancellationToken token)
+        private async ValueTask<SustainedQueues?> ReadQueuesAsync(CancellationToken token)
         {
             try
             {
@@ -640,18 +665,32 @@ public sealed partial class SiloStockStoreTests
                 using var groupCommand = siloConnection.CreateCommand();
                 groupCommand.CommandText = "SELECT COUNT(*) FROM staged_groups WHERE state NOT IN ('visible', 'abandoned');";
                 var openGroups = Convert.ToInt32(await groupCommand.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture);
-                return journalQueues with
+                var pendingSatellite = await ReadPendingSatelliteAsync(token).ConfigureAwait(false);
+                var counts = journalQueues with
                 {
                     Timestamp = Stopwatch.GetTimestamp(),
                     SiloGroups = openGroups,
                     SpoolBytes = storage.PublicationSpoolBytes ?? throw new AssertFailedException("Installed storage must expose its spool bytes.")
                 };
+                return new(counts, pendingSatellite);
             }
             catch (SqliteException error) when (error.SqliteErrorCode is 5 or 6) // SQLITE_BUSY or SQLITE_LOCKED
             {
                 Interlocked.Increment(ref queueBusyReads);
                 return null;
             }
+        }
+
+        private async ValueTask<long> ReadPendingSatelliteAsync(CancellationToken token)
+        {
+            if (!File.Exists(satellitePath))
+                return 0;
+
+            using var connection = new SqliteConnection(ReadOnlyConnectionString(satellitePath));
+            await connection.OpenAsync(token).ConfigureAwait(false);
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM work WHERE state = 0;";
+            return Convert.ToInt64(await command.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture);
         }
 
         public async ValueTask<SustainedSample?> SampleAsync(Process process, CancellationToken token)
@@ -661,8 +700,9 @@ public sealed partial class SiloStockStoreTests
                 return null;
             process.Refresh();
             var gc = GC.GetGCMemoryInfo();
-            return new(queues with { WorkingSet = process.WorkingSet64 }, gc.HeapSizeBytes, gc.TotalCommittedBytes, gc.GenerationInfo[3].SizeAfterBytes,
-                gc.GenerationInfo[3].FragmentationAfterBytes, GC.CollectionCount(2));
+            return new(queues.Counts with { WorkingSet = process.WorkingSet64 }, queues.PendingSatellite,
+                gc.HeapSizeBytes, gc.TotalCommittedBytes, gc.GenerationInfo[3].SizeAfterBytes, gc.GenerationInfo[3].FragmentationAfterBytes,
+                GC.CollectionCount(2));
         }
 
         public async Task SampleUntilCancelledAsync(List<SustainedSample> samples, CancellationToken token)
@@ -682,7 +722,10 @@ public sealed partial class SiloStockStoreTests
     }
 
     private sealed record ObservedCenteredLayer(CenteredView View, bool Drawable, long Timestamp);
-    private sealed record SustainedSample(CadenceResources Queues, long Heap, long GcCommitted, long Loh, long LohFragmented, int Gen2);
+    private sealed record SustainedCentered(CadenceCentered? Window, string Outcome);
+    private sealed record SustainedQueues(CadenceResources Counts, long PendingSatellite);
+    private sealed record SustainedSample(CadenceResources Queues, long PendingSatellite, long Heap, long GcCommitted, long Loh,
+        long LohFragmented, int Gen2);
     private sealed record SustainedNode(DurableProcessingNode Node, long Observed);
     private sealed record SustainedRaw(bool Published, long Observed);
     private sealed record SustainedDetection(TransientCaptureRunState Receipt, long Observed)
@@ -692,12 +735,12 @@ public sealed partial class SiloStockStoreTests
     }
     private sealed record SustainedAssessment(CausalSatelliteAssessmentV1 Value, long Observed);
     private sealed record SustainedSatellite(SustainedNode Prediction, SustainedNode Layer, SustainedAssessment? Assessment,
-        string? Status, string? Reason, long Observed);
+        string? Status, string? Reason, long? DurableObserved, long ProductsRead);
     private sealed record SustainedFrame(int Ordinal, CadenceArrival? Arrival, RawIngressJournalEntry? Entry, DateTimeOffset? AvailableUtc,
         SustainedRaw? Raw, SustainedNode? Scene, SustainedDetection? Detection, SustainedSatellite? Satellite);
 
-    private void WriteSustainedEvidence(SustainedFrame[] frames, bool satellites, CadenceCentered? window, IReadOnlyList<SustainedSample> samples,
-        TimeSpan? drain, CadenceBucket added, CadenceIo io, TimeSpan cpu, long allocated, int queueBusyReads,
+    private void WriteSustainedEvidence(SustainedFrame[] frames, bool satellites, SustainedCentered centered, IReadOnlyList<SustainedSample> samples,
+        TimeSpan? drain, CadenceBucket added, CadenceIo io, TimeSpan cpu, long allocated, int queueBusyReads, int rawBusyReads,
         SustainedMetrics metrics)
     {
         var terminal = new List<double>();
@@ -724,7 +767,7 @@ public sealed partial class SiloStockStoreTests
             var terminalObserved = frame.Raw is not null && frame.Scene is not null && frame.Detection is not null &&
                 (!satellites || satellite is not null && (!requiresAssessment || satellite.Assessment is not null));
             var elapsed = terminalObserved ? Elapsed(Math.Max(
-                Math.Max(frame.Raw!.Observed, frame.Scene!.Observed), Math.Max(frame.Detection!.Observed, satellite?.Observed ?? start))) : null;
+                Math.Max(frame.Raw!.Observed, frame.Scene!.Observed), Math.Max(frame.Detection!.Observed, satellite?.ProductsRead ?? start))) : null;
             var success = terminalObserved && frame.Raw is { Published: true } &&
                 frame.Scene?.Node.Status == DurableProcessingNodeStatus.Completed && frame.Detection?.Succeeded == true &&
                 (!satellites || satellite is { Status: "Complete", Layer.Node.Status: DurableProcessingNodeStatus.Completed } &&
@@ -736,20 +779,23 @@ public sealed partial class SiloStockStoreTests
                 if (success) complete.Add(elapsed!.Value);
                 if (missed) misses++;
             }
-            var put = frame.Entry is null ? null : metrics.FindRawPut(frame.Entry.PayloadSha256);
+            var contentPut = frame.Entry is null ? null : metrics.FindContentAddressPut(frame.Entry.PayloadSha256);
+            var rawManifestPut = frame.Entry is null ? null : metrics.FindRawManifestPut(frame.Entry);
             var outcome = success ? "complete" : frame.Entry is null ? "missing-admission" : terminalObserved ? "incomplete" : "unsettled-at-drain";
             TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"sustained frame={frame.Ordinal} capture={frame.Entry?.CaptureId:N} sha256={frame.Entry?.PayloadSha256} " +
                 $"exposure_start_utc={timing.ExposureStartedUtc:O} shutter_ms={(timing.ExposureEndedUtc - timing.ExposureStartedUtc).TotalMilliseconds:F1} " +
                 $"readout_ms={(timing.ReadoutCompletedUtc - timing.ExposureEndedUtc).TotalMilliseconds:F1} next_ms={next:F1} " +
-                $"admission_ms={(frame.Entry?.DurableIngressUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} raw_put_start_ms={Elapsed(put?.Started):F1} " +
-                $"raw_put_ms={(put is null ? null : (double?)ElapsedMilliseconds(put.Value.Started, put.Value.Ended)):F1} " +
+                $"admission_ms={(frame.Entry?.DurableIngressUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} " +
+                $"first_content_address_put_start_ms={Elapsed(contentPut?.Started):F1} first_content_address_put_duration_ms={contentPut?.Duration:F1} " +
+                $"raw_manifest_put_start_ms={Elapsed(rawManifestPut?.Started):F1} raw_manifest_put_status={rawManifestPut?.Status} " +
                 $"raw_ms={Elapsed(frame.Raw?.Observed):F1} raw_published={frame.Raw?.Published} scene_start_ms={(frame.Scene?.Node.StartedUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} " +
                 $"scene_run_ms={frame.Scene?.Node.Duration?.TotalMilliseconds:F1} scene_ms={Elapsed(frame.Scene?.Observed):F1} scene={frame.Scene?.Node.Status} " +
                 $"detector_ms={Elapsed(frame.Detection?.Observed):F1} transient={frame.Detection?.Receipt.WorkState}/{frame.Detection?.Receipt.FrameState} candidates={frame.Detection?.Receipt.CandidateCount} " +
                 $"prediction_start_ms={(satellite?.Prediction.Node.StartedUtc - frame.AvailableUtc)?.TotalMilliseconds:F1} " +
                 $"prediction_run_ms={satellite?.Prediction.Node.Duration?.TotalMilliseconds:F1} prediction_ms={Elapsed(satellite?.Prediction.Observed):F1} " +
                 $"layer_ms={Elapsed(satellite?.Layer.Observed):F1} association_ms={Elapsed(satellite?.Assessment?.Observed):F1} " +
+                $"satellite_durable_observed_ms={Elapsed(satellite?.DurableObserved):F1} satellite_product_read_done_ms={Elapsed(satellite?.ProductsRead):F1} " +
                 $"prediction={satellite?.Status}/{satellite?.Reason} association={satellite?.Assessment?.Value.Reason} " +
                 $"terminal_ms={elapsed:F1} outcome={outcome} complete={success} scored={scored} miss={missed}"));
 
@@ -770,9 +816,10 @@ public sealed partial class SiloStockStoreTests
             $"raw_peak={samples.Max(static s => s.Queues.RawCount)}/{samples.Max(static s => s.Queues.RawBytes)} " +
             $"lane_peak={samples.Max(static s => s.Queues.LaneCount)}/{samples.Max(static s => s.Queues.LaneBytes)} " +
             $"transient_peak={samples.Max(static s => s.Queues.TransientCount)}/{samples.Max(static s => s.Queues.CandidateCount)} " +
+            $"pending_satellite_peak={samples.Max(static s => s.PendingSatellite)} " +
             $"retained_candidates_end={last.Queues.CandidateCount} silo_peak={samples.Max(static s => s.Queues.SiloGroups)}/{samples.Max(static s => s.Queues.SpoolBytes)} " +
             $"oldest_ms={samples.Max(static s => s.Queues.Oldest).TotalMilliseconds:F1} new_versions={added.Versions} " +
-            $"new_bytes={added.Bytes} exact_read_seam_gets={io.Reads} heads={io.Heads} queue_busy_reads={queueBusyReads}"));
+            $"new_bytes={added.Bytes} exact_read_seam_gets={io.Reads} heads={io.Heads} queue_busy_reads={queueBusyReads} raw_busy_reads={rawBusyReads}"));
         for (var ordinal = 1; ordinal <= frames.Length; ordinal += 5)
         {
             if (frames[ordinal - 1].Arrival is { } arrival)
@@ -783,8 +830,9 @@ public sealed partial class SiloStockStoreTests
         }
         WriteSustainedMemory("peak", peak);
         WriteSustainedMemory("end", last);
+        var window = centered.Window;
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"sustained centered_kind={window?.Kind} contributors={window?.Contributors.Length} later_slot={window?.LaterSlotState} " +
+            $"sustained centered_outcome={centered.Outcome} centered_kind={window?.Kind} contributors={window?.Contributors.Length} later_slot={window?.LaterSlotState} " +
             $"arrival_to_closure_ms={window?.ArrivedToClosure?.TotalMilliseconds:F1} closure_to_base_ms={window?.ClosureToBase.TotalMilliseconds:F1} " +
             $"closure_to_reference_layer_ms={window?.Layers.SingleOrDefault()?.ClosureToDrawable.TotalMilliseconds:F1}"));
         foreach (var (operation, durations) in metrics.Durations.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
@@ -796,7 +844,7 @@ public sealed partial class SiloStockStoreTests
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"sustained memory_at={point} rss_bytes={sample.Queues.WorkingSet} heap_bytes={sample.Heap} gc_committed_bytes={sample.GcCommitted} " +
             $"loh_bytes={sample.Loh} loh_fragmented_bytes={sample.LohFragmented} gen2={sample.Gen2} active_raw={sample.Queues.RawCount} " +
-            $"active_lane={sample.Queues.LaneCount} active_transient={sample.Queues.TransientCount}"));
+            $"active_lane={sample.Queues.LaneCount} active_transient={sample.Queues.TransientCount} active_satellite={sample.PendingSatellite}"));
 
     private static double ElapsedMilliseconds(long start, long end) => Stopwatch.GetElapsedTime(start, end).TotalMilliseconds;
 
@@ -808,11 +856,16 @@ public sealed partial class SiloStockStoreTests
         return FormattableString.Invariant($"{At(.50):F1}/{At(.95):F1}/{sorted[^1]:F1}");
     }
 
+    private readonly record struct SustainedPut(long Started, long Ended, int Status)
+    {
+        public double Duration => ElapsedMilliseconds(Started, Ended);
+    }
+
     private sealed class SustainedMetrics : IDisposable
     {
         private readonly MeterListener listener = new();
         private readonly ActivityListener http;
-        private readonly ConcurrentDictionary<string, (long Started, long Ended)> rawPuts = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, SustainedPut> firstPuts = new(StringComparer.Ordinal);
         private bool disposed;
 
         public ConcurrentDictionary<string, ConcurrentQueue<double>> Durations { get; } = new(StringComparer.Ordinal);
@@ -822,7 +875,6 @@ public sealed partial class SiloStockStoreTests
             // The installed store's decorator sees catalog reads, while the writer uses its own adapter.
             // Observe the actual HTTP operations for this bucket without changing either adapter.
             var bucketPrefix = "/" + bucket + "/";
-            var rawPrefix = bucketPrefix + "p/full/";
             http = new ActivityListener
             {
                 ShouldListenTo = static source => source.Name == "System.Net.Http",
@@ -840,11 +892,18 @@ public sealed partial class SiloStockStoreTests
 
                     Durations.GetOrAdd("silo_http/" + method, static _ => new())
                         .Enqueue(ElapsedMilliseconds(started, ended));
-                    if (method == "PUT" && request.AbsolutePath.StartsWith(rawPrefix, StringComparison.Ordinal) &&
-                        activity.GetTagItem("http.response.status_code") is int status && status is >= 200 and < 300)
+                    if (method != "PUT" || activity.GetTagItem("http.response.status_code") is not int status)
+                        return;
+
+                    var key = request.AbsolutePath[bucketPrefix.Length..];
+                    if (key.StartsWith("p/full/", StringComparison.Ordinal) && status is >= 200 and < 300)
+                        RecordFirstPut(key, new(started, ended, status));
+                    // Full-payload keys are shared by groups. Only the manifest key identifies a raw admission.
+                    if (key.StartsWith("m/", StringComparison.Ordinal) && key.EndsWith(".json", StringComparison.Ordinal))
                     {
-                        var key = request.AbsolutePath;
-                        rawPuts.TryAdd(key[(key.LastIndexOf('/') + 1)..], (started, ended));
+                        var revision = key[..(key.LastIndexOf('/') + 1)];
+                        if (revision.EndsWith("/raw-1/", StringComparison.Ordinal))
+                            RecordFirstPut(revision, new(started, ended, status));
                     }
                 }
             };
@@ -868,7 +927,17 @@ public sealed partial class SiloStockStoreTests
             listener.Start();
         }
 
-        public (long Started, long Ended)? FindRawPut(string sha256) => rawPuts.TryGetValue(sha256, out var put) ? put : null;
+        private void RecordFirstPut(string key, SustainedPut put) =>
+            firstPuts.AddOrUpdate(key, static (_, current) => current,
+                static (_, first, current) => current.Started < first.Started ? current : first, put);
+
+        public SustainedPut? FindContentAddressPut(string sha256) =>
+            firstPuts.TryGetValue(SiloObjectNamespace.PayloadKey(SiloRetentionClass.Full, SiloCenteredViews.LowerHex(sha256)), out var put)
+                ? put : null;
+
+        public SustainedPut? FindRawManifestPut(RawIngressJournalEntry entry) =>
+            firstPuts.TryGetValue(SiloObjectNamespace.ManifestRevisionPrefix(entry.DurableIngressUtc, entry.CaptureId.ToString("N"), "raw-1"),
+                out var put) ? put : null;
 
         public void Dispose()
         {
