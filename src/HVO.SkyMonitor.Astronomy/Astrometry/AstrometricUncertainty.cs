@@ -321,9 +321,11 @@ public static class AstrometricUncertaintyEstimator
             return Withhold(model.Code, model.Reason, centroid with { Status = "inconsistent-with-residuals" }, validity, estimate);
         centroid = centroid with { Status = "consistent-with-residuals-unvalidated-probability" };
 
-        var conditional = Component(core.Conditional!, core.Rotation, core.Scale);
+        // Evidence validation reconstructs this rotation from the published pose.
+        var publishedRotation = AstrometricRotation.FromPose(pose);
+        var conditional = Component(core.Conditional!, publishedRotation, core.Scale);
         // A zero budget is a declaration, not an omission: the residual and held-out tests above are what make it credible.
-        var systematic = Component(core.Systematic!, core.Rotation, core.Scale) with
+        var systematic = Component(core.Systematic!, publishedRotation, core.Scale) with
         {
             ReasonCode = options.SystematicPixelSigma > 0 || options.CommonModePixelSigma > 0 ? "declared-systematic-budget" : "declared-zero-budget"
         };
@@ -336,11 +338,11 @@ public static class AstrometricUncertaintyEstimator
                 new(Withheld, calibrationFailure, null, null, null, null));
         else
             shared = new(Available, Available, sharedCalibration.IdentitySha256, sharedCalibration.Covariance.Parameters,
-                Array.AsReadOnly(core.Sensitivity!), Component(core.Calibration!, core.Rotation, core.Scale));
+                Array.AsReadOnly(core.Sensitivity!), Component(core.Calibration!, publishedRotation, core.Scale));
 
         AstrometricPoseCovarianceComponent total;
         if (shared.Status != Available) total = new(Withheld, shared.ReasonCode, null, null, null, null);
-        else total = Component([.. core.Conditional!.Select((v, i) => v + core.Systematic![i] + core.Calibration![i])], core.Rotation, core.Scale);
+        else total = Component([.. core.Conditional!.Select((v, i) => v + core.Systematic![i] + core.Calibration![i])], publishedRotation, core.Scale);
         return Create(Available, Available, "Measured centroid covariance propagated through a fixed-association generalized least-squares refit; model-validity tests passed.",
             estimate, centroid, conditional, systematic, shared, total, validity);
     }

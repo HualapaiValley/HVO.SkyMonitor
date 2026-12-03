@@ -419,6 +419,60 @@ public sealed class AstrometricUncertaintyEstimatorTests
             f.Detections, covariance, f.Result.Associations, AstrometricClockFacts.NotSupplied, null, new(), options);
     }
 
+    [TestMethod]
+    [DataRow(139506)]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(8)]
+    [DataRow(42)]
+    public void NarrowLowAltitudeField_PublishesSystematicErrorsConsistentWithPose(int seed)
+    {
+        // The starlink-close geometry makes the common-mode roll variance sensitive to pose roundoff.
+        var focalLength = 320 / Math.Tan(4 * Math.PI / 360);
+        var projection = new ProjectionContext(ProjectionModel.Perspective, 320, 320, focalLength, focalLength,
+            640, 640, ProjectionAperture.Rectangular, BoresightAltitudeDegrees: 7.6285, BoresightAzimuthDegrees: 246.55,
+            HorizontalFlip: true);
+        var calibration = new AstrometricCalibration(projection, "narrow-field", AstrometricTestFixture.Hash("readout"));
+        var frame = AstrometricTestFixture.Frame(new DateTimeOffset(2026, 10, 20, 5, 34, 9, 500, TimeSpan.Zero), seconds: 1) with
+        {
+            Observer = new(44, -120, 50)
+        };
+        var projector = ProjectorFactory.Create(projection);
+#pragma warning disable CA5394 // Fixed seeds reproduce the synthetic star fields.
+        var random = new Random(seed);
+        var stars = new CelestialCatalogObject[32];
+        var detections = new AstrometricDetection[stars.Length];
+        for (var i = 0; i < stars.Length; i++)
+        {
+            var pixel = new PixelPoint(38 + 71 * (i % 8) + random.Next(4, 66), 18 + 112 * (i / 8) + random.Next(6, 105));
+            var sky = projector.Unproject(pixel)!.Value;
+            var equatorial = EquatorialPrecession.PrecessToJ2000(CoordinateTransforms.HorizontalToEquatorial(sky, frame.MidpointUtc,
+                frame.Observer.LatitudeDegrees, frame.Observer.LongitudeDegrees), frame.MidpointUtc);
+            var id = FormattableString.Invariant($"cal-star-{i:D2}");
+            stars[i] = new(id, id, equatorial.RightAscensionHours, equatorial.DeclinationDegrees, 1.8 + .1 * i);
+            detections[i] = new(i, pixel, 1000 - 15 * i);
+        }
+#pragma warning restore CA5394
+        var catalog = new AstrometricCatalogData(new("narrow-field", "1", new Uri("https://example.invalid/astrometry"),
+            CaptureContractJson.ComputeCanonicalJsonSha256(stars), "synthetic", "1"), stars, true, 7);
+        var settings = new AstrometricSolverOptions(MaximumCatalogMagnitude: 7);
+        var fit = AstrometricSolver.Solve(frame, calibration, catalog, detections, settings);
+        Assert.IsTrue(fit.Assessment.HasMeasuredMapping, fit.Assessment.Reason);
+        var covariances = detections.Select(d => new AstrometricPixelCovariance(d.Index, .2 * .2, 0, .2 * .2)).ToArray();
+        var value = AstrometricUncertaintyEstimator.Estimate(calibration, catalog, settings, fit, detections, covariances,
+            AstrometricClockFacts.NotSupplied, options: new(CommonModePixelSigma: .85, MaximumIterations: 64));
+        Assert.IsTrue(value.IsAvailable, value.Reason);
+        Assert.AreEqual("declared-systematic-budget", value.Systematic.ReasonCode);
+        AstrometricUncertaintyEvidence.Validate(value, fit.Assessment);
+
+        var estimate = value.Estimate!;
+        var rotation = AstrometricRotation.FromPose(new(estimate.BoresightAltitudeDegrees, estimate.BoresightAzimuthDegrees, estimate.RollDegrees));
+        var expected = AstrometricUncertaintyEstimator.Component(value.Systematic.Covariance!.ToArray(), rotation, estimate.FocalScale);
+        Assert.AreEqual(expected.BoresightStandardErrorDegrees, value.Systematic.BoresightStandardErrorDegrees);
+        Assert.AreEqual(expected.RollStandardErrorDegrees, value.Systematic.RollStandardErrorDegrees);
+        Assert.AreEqual(expected.FocalScaleStandardError, value.Systematic.FocalScaleStandardError);
+    }
+
     private static AstrometricFrameUncertainty Estimate(Solved f, IReadOnlyList<AstrometricPixelCovariance> covariances, AstrometricClockFacts? clock = null,
         AstrometricCalibrationCovariance? shared = null, FrameReadoutDescriptor? readout = null, AstrometricUncertaintyOptions? options = null) =>
         AstrometricUncertaintyEstimator.Estimate(f.Calibration, f.Catalog, new(), f.Result, f.Detections, covariances, clock ?? AstrometricClockFacts.NotSupplied,
