@@ -5,6 +5,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,19 +35,29 @@ if [[ -e /proc/$BASHPID/fd/200 || -v HVO_APPLICATION_STATE_LOCK_FD ||
 fi
 exit "$status"
 """
-INHERIT = """
-exec 200<>"$2"
-if [[ -n "$3" ]]; then
-    flock -n "$3" 200
-fi
+ACQUIRE_INHERITED = """
 export HVO_APPLICATION_STATE_LOCK_FD=200
-HVO_APPLICATION_STATE_LOCK_IDENTITY="$(stat -Lc '%d:%i' -- "/proc/$BASHPID/fd/200")"
+HVO_APPLICATION_STATE_LOCK_IDENTITY="${2:-$(stat -Lc '%d:%i' -- "/proc/$BASHPID/fd/200")}"
 export HVO_APPLICATION_STATE_LOCK_IDENTITY
 status=0
 hvo_acquire_application_state_lock "$1" || status=$?
 [[ -e /proc/$BASHPID/fd/200 ]] || printf 'Closed caller-owned descriptor.\n'
 exit "$status"
 """
+INHERIT = """
+exec 200<>"$2"
+if [[ -n "$3" ]]; then
+    flock -n "$3" 200
+fi
+set -- "$1" "${4:-}"
+""" + ACQUIRE_INHERITED
+
+
+def control_file_metadata(path):
+    info = path.lstat()
+    # Reading the target of a hardlink can update the shared inode's access time.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_uid, info.st_size, info.st_mtime_ns)
 
 
 def reset_signals():
@@ -60,7 +71,7 @@ class OperationLockTest(unittest.TestCase):
         temp_root = Path(os.environ.get("TMPDIR") or "/tmp")
         created = subprocess.run(
             ["mktemp", "-d", "--", str(temp_root / "XXXXXX")],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", check=True, timeout=5,
         )
         self.work = Path(created.stdout.removesuffix("\n")).resolve()
         self.addCleanup(self.remove_scratch)
@@ -96,7 +107,7 @@ class OperationLockTest(unittest.TestCase):
     def run_bash(self, body, *args):
         return subprocess.run(
             self.command(body, *args), cwd=self.work, env=self.env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=5,
         )
 
     def assert_result(self, result, *, status=0, out="", error=""):
@@ -128,7 +139,7 @@ class OperationLockTest(unittest.TestCase):
     def test_helper_rejects_direct_execution(self):
         result = subprocess.run(
             [str(HELPER)], cwd=self.work, env=self.env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=5,
         )
         self.assert_result(result, status=1, error="Source this file; do not execute it.")
         self.assertEqual(list(self.work.iterdir()), [])
@@ -155,6 +166,8 @@ class OperationLockTest(unittest.TestCase):
     def test_prepare_rejects_symlinks_and_non_directories(self):
         target = self.work / "target"
         target.mkdir(mode=0o700)
+        sub = target / "sub"
+        sub.mkdir(mode=0o700)
         link = self.work / "link"
         link.symlink_to(target)
         dangling = self.work / "dangling"
@@ -163,30 +176,38 @@ class OperationLockTest(unittest.TestCase):
         regular.write_text("untouched")
         self.runtime.mkdir(mode=0o700)
         (self.runtime / "cameraagent").symlink_to(target)
+        dangling_runtime = self.work / "dangling-runtime"
+        dangling_runtime.mkdir(mode=0o700)
+        (dangling_runtime / "cameraagent").symlink_to(self.work / "absent")
         not_directory = "must be a nonsymlink real directory."
         for path, diagnostic in (
             (link / "runtime", "Refusing unsafe runtime parent."),
             (link / "missing" / "runtime", f"Runtime parent ancestor {not_directory}"),
+            (link / "sub" / "runtime", "Refusing unsafe runtime parent."),
+            (link / "sub" / "missing" / "runtime", f"Runtime parent ancestor {not_directory}"),
             (regular / "runtime", "Refusing unsafe runtime parent."),
             (regular / "missing" / "runtime", f"Runtime parent ancestor {not_directory}"),
             (f"{link}/", f"Runtime data root {not_directory}"),
             (dangling, f"Runtime data root {not_directory}"),
             (regular, f"Runtime data root {not_directory}"),
             (self.runtime, f"Application-state host parent {not_directory}"),
+            (dangling_runtime, f"Application-state host parent {not_directory}"),
             (link / ".." / "new" / "runtime", "Refusing unsafe runtime data root."),
             (regular / ".." / "new" / "runtime", "Refusing unsafe runtime data root."),
         ):
             with self.subTest(path=path):
                 self.assert_result(self.run_bash(ACQUIRE_FAILURE, path), status=1, error=diagnostic)
         self.assertEqual(regular.read_text(), "untouched")
-        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(list(target.iterdir()), [sub])
+        self.assertEqual(list(sub.iterdir()), [])
         self.assert_absent(self.lock, self.marker, self.work / "new", self.work / "absent")
 
     def test_rejects_group_or_world_writable_directories(self):
         parent = self.work / "parent"
         runtime = parent / "runtime"
         host = runtime / "cameraagent"
-        host.mkdir(mode=0o700, parents=True)
+        for directory in (parent, runtime, host):
+            directory.mkdir(mode=0o700)
         for path, boundary, label in (
             (parent, parent / "missing" / "runtime", "Runtime parent ancestor"),
             (parent, runtime, "Runtime parent"),
@@ -227,8 +248,11 @@ exec "$REAL_COMMAND" "$@"
             ):
                 with self.subTest(label=label, field=field, value=value, status=status):
                     parent = self.work / f"{label} {field} {value} {status}"
-                    directory = parent / relative
-                    directory.mkdir(mode=0o700, parents=True)
+                    directory = parent
+                    directory.mkdir(mode=0o700)
+                    for component in Path(relative).parts:
+                        directory /= component
+                        directory.mkdir(mode=0o700)
                     self.env.update(FIELD=field, TARGET=str(directory), VALUE=value, STATUS=status)
                     self.assert_result(
                         self.run_bash(ACQUIRE_FAILURE, parent / runtime), status=1, error=diagnostic,
@@ -268,6 +292,7 @@ exec "$REAL_COMMAND" "$@"
     def test_stat_operands_follow_option_terminators(self):
         self.stub("stat", '[[ "$3" == -- ]] || exit 7\nexec "$REAL_COMMAND" "$@"\n')
         self.assert_result(self.run_bash(ACQUIRE, self.runtime))
+        self.assert_result(self.run_bash(INHERIT, self.runtime, self.lock, "-x"))
         self.assert_lock()
 
     def test_acquire_publishes_paths_and_identity_from_subshell(self):
@@ -362,6 +387,19 @@ fi
         self.assert_absent(self.lock, self.marker)
         self.assertEqual(retired.read_text(), "original")
 
+    def test_read_write_reopen_failure_closes_fd(self):
+        self.lock.write_text("original")
+        self.lock.chmod(0o400)
+        if os.access(self.lock, os.W_OK, effective_ids=True):
+            self.skipTest("The current user can write to a 0400 lock file.")
+        original = self.assert_lock(contents="original", mode=0o400)
+        self.assert_result(
+            self.run_bash(ACQUIRE_FAILURE, self.runtime), status=1,
+            error="Application-state lock could not be opened.",
+        )
+        self.assertEqual(self.assert_lock(contents="original", mode=0o400), original)
+        self.assert_absent(self.marker)
+
     def test_descriptor_identity_query_failure_closes_fd(self):
         fake = self.stub("stat", """
 "$REAL_COMMAND" "$@"
@@ -429,6 +467,12 @@ fi
             self.run_bash(INHERIT, self.runtime, other_lock, "-x"), status=1,
             error="Inherited application-state lock does not match the runtime boundary.",
         )
+        with self.subTest(lock_metadata="stale identity"):
+            stale_identity = f"{info.st_dev}:{info.st_ino + 1}"
+            self.assert_result(
+                self.run_bash(INHERIT, self.runtime, self.lock, "-x", stale_identity), status=1,
+                error="Inherited application-state lock does not match the runtime boundary.",
+            )
         self.assert_lock()
 
     def test_inherited_descriptor_must_itself_hold_exclusive_lock(self):
@@ -442,6 +486,28 @@ fi
             with self.subTest(lock_held_by="another descriptor"):
                 self.assert_result(self.run_bash(INHERIT, self.runtime, self.lock, ""),
                                    status=1, error=UNHELD)
+        with self.subTest(lock_held_by="POSIX advisory write lock"):
+            # exec keeps the POSIX lock associated with the process using descriptor 200.
+            lock_and_exec = """
+import fcntl
+import os
+import sys
+
+fcntl.lockf(200, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+            check = (
+                "grep -Eq '^lock:.*POSIX[[:space:]]+ADVISORY[[:space:]]+WRITE' "
+                '"/proc/$BASHPID/fdinfo/200"\n' + ACQUIRE_INHERITED
+            )
+            self.assert_result(
+                self.run_bash(
+                    'exec 200<>"$1"\nshift\nexec "$@"\n',
+                    self.lock, sys.executable, "-B", "-c", lock_and_exec,
+                    *self.command(check, self.runtime),
+                ),
+                status=1, error=UNHELD,
+            )
         self.assert_lock()
 
     def test_inherited_descriptor_cannot_use_hard_link(self):
@@ -510,6 +576,7 @@ hvo_require_restore_marker_access "$2"
 
     def test_unsafe_marker_is_rejected_when_return_status_is_checked(self):
         target = self.work / "target"
+        absent = self.work / "absent"
         marker = f"schema\t1\ntransaction\t{TRANSACTION}\n"
         target.write_text(marker)
         self.env["HVO_RESTORE_TRANSACTION_ID"] = TRANSACTION
@@ -519,40 +586,53 @@ status=0
 hvo_require_restore_marker_access "$2" || status=$?
 exit "$status"
 """
-        for kind in ("symlink", "hardlink", "directory"):
+        for kind in ("symlink", "dangling symlink", "hardlink", "directory"):
             if kind == "symlink":
                 self.marker.symlink_to(target)
+            elif kind == "dangling symlink":
+                self.marker.symlink_to(absent)
             elif kind == "hardlink":
                 self.marker.hardlink_to(target)
             else:
                 self.marker.mkdir(mode=0o700)
             try:
-                original = self.marker.lstat()
+                original = control_file_metadata(self.marker)
                 for operation in ("restore", "start"):
                     with self.subTest(kind=kind, operation=operation):
                         self.assert_result(self.run_bash(check, self.runtime, operation),
                                            status=1, error=UNSAFE_MARKER)
-                        self.assertEqual(self.marker.lstat(), original)
+                        self.assertEqual(control_file_metadata(self.marker), original)
                         self.assertEqual(target.read_text(), marker)
             finally:
                 if kind == "directory":
                     shutil.rmtree(self.marker)
                 else:
                     self.marker.unlink()
+        self.assert_absent(absent)
 
     def test_marker_reader_failure_rejects_even_matching_output(self):
+        parent = self.work / "-restore | pending"
+        parent.mkdir(mode=0o700)
+        marker_path = parent / MARKER_NAME
         marker = f"schema\t1\ntransaction\t{TRANSACTION}\n"
-        self.marker.write_text(marker)
-        self.env["HVO_RESTORE_TRANSACTION_ID"] = TRANSACTION
-        self.stub("perl", 'printf "%s" "$HVO_RESTORE_TRANSACTION_ID"\nexit 7\n')
+        marker_path.write_text(marker)
+        call = self.work / "perl-call"
+        self.env.update(HVO_RESTORE_TRANSACTION_ID=TRANSACTION, PERL_CALL=str(call))
+        self.stub("perl", """
+printf '%s\\n' "$#" "$1" > "$PERL_CALL"
+cat >> "$PERL_CALL"
+printf '%s' "$HVO_RESTORE_TRANSACTION_ID"
+exit 7
+""")
         check = PREPARE + """
 HVO_APPLICATION_LOCK_WAS_INHERITED=true
 status=0
 hvo_require_restore_marker_access start || status=$?
 exit "$status"
 """
-        self.assert_result(self.run_bash(check, self.runtime), status=1, error=PENDING)
-        self.assertEqual(self.marker.read_text(), marker)
+        self.assert_result(self.run_bash(check, parent / "runtime"), status=1, error=PENDING)
+        self.assertEqual(call.read_text(), f"2\n-ne\n{marker}")
+        self.assertEqual(marker_path.read_text(), marker)
 
     @contextmanager
     def holding_lock(self):
@@ -562,7 +642,7 @@ exit "$status"
             with subprocess.Popen(
                 self.command(body, self.runtime, read_pipe.fileno()), cwd=self.work, env=self.env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, pass_fds=(read_fd,), start_new_session=True, preexec_fn=reset_signals,
+                encoding="utf-8", pass_fds=(read_fd,), start_new_session=True, preexec_fn=reset_signals,
             ) as holder:
                 try:
                     with selectors.DefaultSelector() as selector:
