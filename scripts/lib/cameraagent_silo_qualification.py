@@ -1349,25 +1349,39 @@ def wait_store(host, port):
 
 
 def wait_healthy(docker, container, seconds=120, message="installed CameraAgent did not become healthy"):
-    def healthy():
-        item = docker.inspect("container", container)
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise QualificationError(message)
+        try:
+            item = docker.inspect("container", container, seconds=min(30, remaining))
+        except (OSError, http.client.HTTPException, subprocess.TimeoutExpired):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise QualificationError(message)
+            time.sleep(min(0.2, remaining))
+            continue
+        if time.monotonic() > deadline:
+            raise QualificationError(message)
         state = item.get("State") if isinstance(item, dict) else None
         require(isinstance(state, dict), f"{message} (missing container state)")
         require(state.get("Running") is True, f"{message} (container is not running)")
         health = state.get("Health")
         if health is None:
-            return True
+            return
         require(isinstance(health, dict), f"{message} (invalid container health state)")
         status = health.get("Status")
         if status in ("healthy", "none"):
-            return True
-        if status == "starting":
-            return None
+            return
         if status == "unhealthy":
             raise QualificationError(f"{message} (unhealthy)")
-        raise QualificationError(f"{message} (unexpected health status)")
-
-    retry(healthy, seconds, message)
+        if status != "starting":
+            raise QualificationError(f"{message} (unexpected health status)")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise QualificationError(message)
+        time.sleep(min(0.2, remaining))
 
 
 def replacement_restore(runner, docker, root, arch, state, agent, audit, evidence):
@@ -1882,16 +1896,47 @@ def arguments(argv):
     return args
 
 
+MAX_OPEN_CLEANUP_DIRS = 64
+
+
 def _open_directory(name, *, dir_fd=None):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
     try:
         fd = os.open(name, flags, dir_fd=dir_fd)
     except PermissionError:
-        info = os.lstat(name, dir_fd=dir_fd)
-        if not stat.S_ISDIR(info.st_mode):
+        if hasattr(os, "O_PATH"):
+            path_fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec, dir_fd=dir_fd)
+            try:
+                path_info = os.fstat(path_fd)
+                if not stat.S_ISDIR(path_info.st_mode):
+                    raise
+                os.chmod(f"/proc/self/fd/{path_fd}", stat.S_IRWXU)
+                fd = os.open(name, flags, dir_fd=dir_fd)
+                try:
+                    reopened = os.fstat(fd)
+                    require((reopened.st_dev, reopened.st_ino) == (path_info.st_dev, path_info.st_ino),
+                            "cleanup directory changed during permission recovery")
+                except BaseException:
+                    os.close(fd)
+                    raise
+            finally:
+                os.close(path_fd)
+        elif os.chmod in os.supports_follow_symlinks:
+            info = os.lstat(name, dir_fd=dir_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise
+            os.chmod(name, stat.S_IRWXU, dir_fd=dir_fd, follow_symlinks=False)
+            fd = os.open(name, flags, dir_fd=dir_fd)
+            try:
+                reopened = os.fstat(fd)
+                require((reopened.st_dev, reopened.st_ino) == (info.st_dev, info.st_ino),
+                        "cleanup directory changed during permission recovery")
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
             raise
-        os.chmod(name, stat.S_IRWXU, dir_fd=dir_fd)
-        fd = os.open(name, flags, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
         if (info.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
@@ -1902,19 +1947,88 @@ def _open_directory(name, *, dir_fd=None):
         raise
 
 
+def _reopen_stack_frame(stack, index, open_indices):
+    anchor = index
+    while stack[anchor][1] is None:
+        anchor -= 1
+    keep_from = max(anchor + 1, index - MAX_OPEN_CLEANUP_DIRS + 1)
+    current_fd = stack[anchor][1]
+    temp_fd = None
+    opened = []
+    try:
+        for pos in range(anchor + 1, index + 1):
+            next_fd = _open_directory(stack[pos][0], dir_fd=current_fd)
+            if temp_fd is not None:
+                os.close(temp_fd)
+                temp_fd = None
+            if pos >= keep_from:
+                opened.append((pos, next_fd))
+            else:
+                temp_fd = next_fd
+            current_fd = next_fd
+    except BaseException:
+        if temp_fd is not None:
+            os.close(temp_fd)
+        for _, fd in opened:
+            os.close(fd)
+        raise
+    for pos, fd in opened:
+        stack[pos][1] = fd
+        open_indices.append(pos)
+    return stack[index][1]
+
+
 def _clear_directory(fd):
-    with os.scandir(fd) as entries:
-        children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
-    for name, is_dir in children:
-        if is_dir:
-            child_fd = _open_directory(name, dir_fd=fd)
-            try:
-                _clear_directory(child_fd)
-            finally:
-                os.close(child_fd)
-            os.rmdir(name, dir_fd=fd)
-        else:
-            os.unlink(name, dir_fd=fd)
+    stack = [[None, fd, None]]
+    open_indices = collections.deque()
+    try:
+        while stack:
+            index = len(stack) - 1
+            frame = stack[index]
+            dir_fd = frame[1]
+            if dir_fd is None:
+                dir_fd = _reopen_stack_frame(stack, index, open_indices)
+            children = frame[2]
+            if children is None:
+                with os.scandir(dir_fd) as entries:
+                    children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                frame[2] = children
+            if children:
+                name, is_dir = children.pop()
+                if is_dir:
+                    child_fd = _open_directory(name, dir_fd=dir_fd)
+                    child_index = len(stack)
+                    stack.append([name, child_fd, None])
+                    open_indices.append(child_index)
+                    if len(open_indices) > MAX_OPEN_CLEANUP_DIRS:
+                        evict = open_indices.popleft()
+                        evict_fd = stack[evict][1]
+                        stack[evict][1] = None
+                        if evict_fd is not None:
+                            os.close(evict_fd)
+                else:
+                    os.unlink(name, dir_fd=dir_fd)
+            else:
+                if index > 0:
+                    finished_fd = frame[1]
+                    if finished_fd is not None:
+                        frame[1] = None
+                        open_indices.pop()
+                        os.close(finished_fd)
+                    name, _, _ = stack.pop()
+                    parent_index = index - 1
+                    parent_fd = stack[parent_index][1]
+                    if parent_fd is None:
+                        parent_fd = _reopen_stack_frame(stack, parent_index, open_indices)
+                    os.rmdir(name, dir_fd=parent_fd)
+                else:
+                    stack.pop()
+    finally:
+        for pos in range(1, len(stack)):
+            frame_fd = stack[pos][1]
+            if frame_fd is not None:
+                stack[pos][1] = None
+                os.close(frame_fd)
 
 
 def remove_tree(path, boundary):

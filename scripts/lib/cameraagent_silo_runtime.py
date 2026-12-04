@@ -146,9 +146,13 @@ class Docker:
                 "Docker inventory did not return unique full IDs")
         return items
 
-    def inspect(self, kind, identity):
-        value = json.loads(self.run(kind, "inspect", identity))
-        require(isinstance(value, list) and len(value) == 1 and value[0]["Id"] == identity,
+    def inspect(self, kind, identity, *, seconds=30):
+        try:
+            value = json.loads(self.run(kind, "inspect", identity, seconds=seconds))
+        except json.JSONDecodeError as error:
+            raise QualificationError("Docker inspection returned malformed JSON") from error
+        require(isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict) and
+                value[0].get("Id") == identity,
                 "Docker inspection did not return the requested ID")
         return value[0]
 

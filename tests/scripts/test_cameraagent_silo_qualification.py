@@ -2,6 +2,7 @@
 
 from contextlib import closing, redirect_stderr, redirect_stdout
 import datetime as dt
+import errno
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -523,7 +525,10 @@ class StartupTests(unittest.TestCase):
         ]
         with patch.object(qualification.time, "sleep") as sleep:
             qualification.wait_healthy(docker, "app", 30, "app never healthy")
-        self.assertEqual([call("container", "app")] * 3, docker.inspect.call_args_list)
+        self.assertEqual([("container", "app")] * 3, [entry.args for entry in docker.inspect.call_args_list])
+        for entry in docker.inspect.call_args_list:
+            self.assertGreater(entry.kwargs["seconds"], 0)
+            self.assertLessEqual(entry.kwargs["seconds"], 30)
         self.assertEqual(2, sleep.call_count)
 
     def test_wait_healthy_accepts_running_container_without_healthcheck(self):
@@ -534,7 +539,10 @@ class StartupTests(unittest.TestCase):
                 docker.inspect.return_value = {"State": state}
                 with patch.object(qualification.time, "sleep") as sleep:
                     qualification.wait_healthy(docker, "app", 30, "app never healthy")
-                docker.inspect.assert_called_once_with("container", "app")
+                docker.inspect.assert_called_once()
+                self.assertEqual(("container", "app"), docker.inspect.call_args.args)
+                self.assertGreater(docker.inspect.call_args.kwargs["seconds"], 0)
+                self.assertLessEqual(docker.inspect.call_args.kwargs["seconds"], 30)
                 sleep.assert_not_called()
 
     def test_wait_healthy_fails_fast_when_unhealthy_stopped_or_invalid(self):
@@ -545,6 +553,7 @@ class StartupTests(unittest.TestCase):
             ({"State": {"Running": True, "Health": {"Status": "bogus"}}}, "unexpected health status"),
             ({"State": {"Running": True, "Health": "bad"}}, "invalid container health state"),
             ({}, "missing container state"),
+            (None, "missing container state"),
         )
         for inspected, message in cases:
             with self.subTest(inspected=inspected):
@@ -553,8 +562,99 @@ class StartupTests(unittest.TestCase):
                 with patch.object(qualification.time, "sleep") as sleep, \
                         self.assertRaisesRegex(QualificationError, message):
                     qualification.wait_healthy(docker, "app", 30, "app health failed")
-                docker.inspect.assert_called_once_with("container", "app")
+                docker.inspect.assert_called_once()
+                self.assertEqual(("container", "app"), docker.inspect.call_args.args)
                 sleep.assert_not_called()
+
+    def test_wait_healthy_rejects_healthy_result_completed_after_deadline(self):
+        clock = [0.0]
+
+        def monotonic():
+            return clock[0]
+
+        def slow_inspect(kind, identity, *, seconds=30):
+            self.assertEqual(("container", "app"), (kind, identity))
+            self.assertAlmostEqual(1.0, seconds)
+            clock[0] = 1.5
+            return {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+
+        docker = Mock()
+        docker.inspect.side_effect = slow_inspect
+        with patch.object(qualification.time, "monotonic", side_effect=monotonic), \
+                patch.object(qualification.time, "sleep") as sleep, \
+                self.assertRaisesRegex(QualificationError, "app health deadline exceeded"):
+            qualification.wait_healthy(docker, "app", 1, "app health deadline exceeded")
+        docker.inspect.assert_called_once()
+        sleep.assert_not_called()
+
+        # Verify shrinking per-call timeout and post-deadline rejection across retries, plus TimeoutExpired.
+        clock[0] = 0.0
+        observed_timeouts = []
+        responses = iter([
+            (0.4, {"State": {"Running": True, "Health": {"Status": "starting"}}}),
+            (1.2, {"State": {"Running": True, "Health": {"Status": "healthy"}}}),
+        ])
+
+        def shrinking_inspect(kind, identity, *, seconds=30):
+            self.assertEqual(("container", "app"), (kind, identity))
+            observed_timeouts.append(seconds)
+            new_time, response = next(responses)
+            clock[0] = new_time
+            return response
+
+        def fake_sleep(delay):
+            clock[0] += delay
+
+        docker = Mock()
+        docker.inspect.side_effect = shrinking_inspect
+        with patch.object(qualification.time, "monotonic", side_effect=monotonic), \
+                patch.object(qualification.time, "sleep", side_effect=fake_sleep), \
+                self.assertRaisesRegex(QualificationError, "app health deadline exceeded"):
+            qualification.wait_healthy(docker, "app", 1, "app health deadline exceeded")
+        self.assertEqual(2, len(observed_timeouts))
+        self.assertAlmostEqual(1.0, observed_timeouts[0])
+        self.assertAlmostEqual(0.4, observed_timeouts[1])
+
+        clock[0] = 0.0
+
+        def timed_out_inspect(_kind, _identity, *, seconds=30):
+            clock[0] += seconds
+            raise subprocess.TimeoutExpired(["docker", "container", "inspect", "app"], seconds)
+
+        docker = Mock()
+        docker.inspect.side_effect = timed_out_inspect
+        with patch.object(qualification.time, "monotonic", side_effect=monotonic), \
+                patch.object(qualification.time, "sleep") as sleep, \
+                self.assertRaisesRegex(QualificationError, "app health timed out"):
+            qualification.wait_healthy(docker, "app", 1, "app health timed out")
+        sleep.assert_not_called()
+
+    def test_docker_inspect_and_wait_healthy_reject_malformed_json_envelopes(self):
+        for payload in ("[null]", "[]", "[{}]", '["bad"]', "null", "{}", "", "not-json"):
+            with self.subTest(payload=payload):
+                docker = Docker.__new__(Docker)
+                docker.env = {}
+                docker.command = Mock()
+                docker.command.run.return_value = payload
+                with self.assertRaises(QualificationError):
+                    docker.inspect("container", "app")
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaises(QualificationError):
+                    qualification.wait_healthy(docker, "app", 1, "app health failed")
+                sleep.assert_not_called()
+
+        docker = Docker.__new__(Docker)
+        docker.env = {}
+        docker.command = Mock()
+        docker.command.run.return_value = json.dumps([
+            {"Id": "app", "State": {"Running": True, "Health": {"Status": "healthy"}}}
+        ])
+        with patch.object(qualification.time, "sleep") as sleep:
+            qualification.wait_healthy(docker, "app", 1, "app health failed")
+        sleep.assert_not_called()
+        self.assertEqual(["docker", "container", "inspect", "app"], docker.command.run.call_args.args[0])
+        self.assertGreater(docker.command.run.call_args.kwargs["seconds"], 0)
+        self.assertLessEqual(docker.command.run.call_args.kwargs["seconds"], 1)
 
     def test_install_release_waits_for_docker_healthy_before_first_resume(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -570,8 +670,10 @@ class StartupTests(unittest.TestCase):
                     order.append("start")
                 return ""
 
-            def docker_inspect(kind, identity):
+            def docker_inspect(kind, identity, *, seconds=30):
                 self.assertEqual(("container", "app"), (kind, identity))
+                self.assertGreater(seconds, 0)
+                self.assertLessEqual(seconds, 30)
                 status = next(health_states)
                 order.append(f"inspect:{status}")
                 return {"State": {"Running": True, "Health": {"Status": status}}}
@@ -677,8 +779,10 @@ class InstalledFixtureTests(unittest.TestCase):
                 backup_order.append(("start", self.setting.read_text()))
             return "disposable-daemon"
 
-        def docker_inspect(kind, identity):
+        def docker_inspect(kind, identity, *, seconds=30):
             self.assertEqual("container", kind)
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 30)
             if in_health_wait.get(identity):
                 status = next(health_polls[identity])
                 health_order.append((identity, status))
@@ -955,6 +1059,216 @@ class ScopeTests(unittest.TestCase):
             finally:
                 outside.chmod(0o700)
                 keep.chmod(0o600)
+
+    def test_open_directory_recovers_0555_via_fchmod_and_0000_via_inode_without_following_symlinks(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            outside = base / "outside"
+            outside.mkdir()
+            outside.chmod(0o555)
+            run = base / "run"
+            run.mkdir()
+            ro_dir = run / "readonly-555"
+            ro_dir.mkdir()
+            ro_dir.chmod(0o555)
+            locked = run / "locked-000"
+            locked.mkdir()
+            locked.chmod(0o000)
+            moved = run / "moved"
+            other = run / "other"
+            try:
+                parent_fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    # 0555 directory opens directly with O_RDONLY and uses fchmod without any chmod-by-name.
+                    with patch.object(qualification.os, "chmod", side_effect=AssertionError("unexpected chmod")):
+                        fd = qualification._open_directory("readonly-555", dir_fd=parent_fd)
+                        try:
+                            self.assertEqual(0o700, stat.S_IMODE(os.fstat(fd).st_mode))
+                        finally:
+                            os.close(fd)
+
+                    # 0000 directory on Linux uses O_PATH + /proc/self/fd/<fd> bound to the directory inode.
+                    chmod_calls = []
+                    real_chmod = os.chmod
+
+                    def record_chmod(target, mode, **kwargs):
+                        chmod_calls.append((target, mode, kwargs))
+                        return real_chmod(target, mode, **kwargs)
+
+                    expected_stat = os.lstat("locked-000", dir_fd=parent_fd)
+                    with patch.object(qualification.os, "chmod", side_effect=record_chmod):
+                        fd = qualification._open_directory("locked-000", dir_fd=parent_fd)
+                        try:
+                            reopened = os.fstat(fd)
+                            self.assertEqual((expected_stat.st_dev, expected_stat.st_ino),
+                                             (reopened.st_dev, reopened.st_ino))
+                            self.assertEqual(0o700, stat.S_IMODE(reopened.st_mode))
+                        finally:
+                            os.close(fd)
+                    self.assertEqual(1, len(chmod_calls))
+                    if hasattr(os, "O_PATH"):
+                        self.assertTrue(str(chmod_calls[0][0]).startswith("/proc/self/fd/"))
+                        self.assertEqual({}, chmod_calls[0][2])
+                    else:
+                        self.assertIs(False, chmod_calls[0][2].get("follow_symlinks"))
+
+                    # TOCTOU race #1: entry swapped to symlink after O_RDONLY PermissionError, before O_PATH open.
+                    race1 = run / "race-before-opath"
+                    race1.mkdir()
+                    race1.chmod(0o000)
+                    real_open = os.open
+                    swapped = {"done": False}
+
+                    def open_swap_before_opath(path, flags, *args, **kwargs):
+                        try:
+                            return real_open(path, flags, *args, **kwargs)
+                        except PermissionError:
+                            if not swapped["done"] and path == "race-before-opath":
+                                swapped["done"] = True
+                                race1.rename(moved)
+                                race1.symlink_to(outside)
+                            raise
+
+                    with patch.object(qualification.os, "open", side_effect=open_swap_before_opath), \
+                            patch.object(qualification.os, "chmod", side_effect=AssertionError("must not chmod symlink")), \
+                            self.assertRaises(OSError) as raised:
+                        qualification._open_directory("race-before-opath", dir_fd=parent_fd)
+                    self.assertIn(raised.exception.errno, (errno.ENOTDIR, errno.ELOOP))
+                    self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                    moved.chmod(0o700)
+                    moved.rmdir()
+                    race1.unlink()
+
+                    # TOCTOU race #2: entry swapped to symlink between O_PATH open and /proc/self/fd chmod + reopen.
+                    if hasattr(os, "O_PATH"):
+                        race2 = run / "race-before-chmod"
+                        race2.mkdir()
+                        race2.chmod(0o000)
+
+                        def chmod_after_symlink_swap(target, mode, **kwargs):
+                            self.assertTrue(str(target).startswith("/proc/self/fd/"))
+                            race2.rename(moved)
+                            race2.symlink_to(outside)
+                            return real_chmod(target, mode, **kwargs)
+
+                        with patch.object(qualification.os, "chmod", side_effect=chmod_after_symlink_swap), \
+                                self.assertRaises(OSError) as raised:
+                            qualification._open_directory("race-before-chmod", dir_fd=parent_fd)
+                        self.assertIn(raised.exception.errno, (errno.ENOTDIR, errno.ELOOP))
+                        self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                        self.assertEqual(0o700, stat.S_IMODE(moved.stat().st_mode))
+                        moved.rmdir()
+                        race2.unlink()
+
+                        # TOCTOU race #3: entry swapped to a different directory before reopen fails inode check.
+                        race3 = run / "race-dir-swap"
+                        race3.mkdir()
+                        race3.chmod(0o000)
+
+                        def chmod_after_dir_swap(target, mode, **kwargs):
+                            race3.rename(moved)
+                            other.mkdir()
+                            other.rename(race3)
+                            return real_chmod(target, mode, **kwargs)
+
+                        with patch.object(qualification.os, "chmod", side_effect=chmod_after_dir_swap), \
+                                self.assertRaisesRegex(QualificationError, "changed during permission recovery"):
+                            qualification._open_directory("race-dir-swap", dir_fd=parent_fd)
+                        moved.rmdir()
+                        race3.rmdir()
+
+                    # Non-O_PATH fallback uses follow_symlinks=False when supported, else fails closed.
+                    fallback = run / "fallback-000"
+                    fallback.mkdir()
+                    fallback.chmod(0o000)
+                    fallback_stat = os.lstat("fallback-000", dir_fd=parent_fd)
+                    fallback_calls = []
+
+                    def fake_nofollow_chmod(target, mode, *, dir_fd=None, follow_symlinks=True):
+                        fallback_calls.append((target, mode, dir_fd, follow_symlinks))
+                        self.assertIs(False, follow_symlinks)
+                        real_chmod(fallback, mode)
+
+                    with patch.object(qualification.os, "O_PATH", create=True), \
+                            patch.object(qualification.os, "chmod", side_effect=fake_nofollow_chmod) as mock_chmod:
+                        delattr(qualification.os, "O_PATH")
+                        with patch.object(qualification.os, "supports_follow_symlinks", {mock_chmod}):
+                            fd = qualification._open_directory("fallback-000", dir_fd=parent_fd)
+                            try:
+                                reopened = os.fstat(fd)
+                                self.assertEqual((fallback_stat.st_dev, fallback_stat.st_ino),
+                                                 (reopened.st_dev, reopened.st_ino))
+                            finally:
+                                os.close(fd)
+                    self.assertEqual([("fallback-000", stat.S_IRWXU, parent_fd, False)], fallback_calls)
+                    fallback.chmod(0o000)
+                    with patch.object(qualification.os, "O_PATH", create=True), \
+                            patch.object(qualification.os, "supports_follow_symlinks", set()), \
+                            self.assertRaises(PermissionError):
+                        delattr(qualification.os, "O_PATH")
+                        qualification._open_directory("fallback-000", dir_fd=parent_fd)
+                    fallback.chmod(0o700)
+                    fallback.rmdir()
+                finally:
+                    os.close(parent_fd)
+            finally:
+                outside.chmod(0o700)
+                for leftover in (moved, other):
+                    if leftover.exists():
+                        leftover.chmod(0o700)
+                for candidate in run.rglob("*"):
+                    if not candidate.is_symlink() and candidate.is_dir():
+                        candidate.chmod(0o700)
+
+    def test_cleanup_run_handles_deep_directory_tree_without_recursion_error_and_scrubs_later_targets(self):
+        depth = 1150
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            root.mkdir()
+            docker_dir = root / "docker"
+            docker_dir.mkdir()
+
+            # Build a 1,150-level nested tree using dir_fd so test setup does not depend on PATH_MAX.
+            current_fd = os.open(docker_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for level in range(depth):
+                    os.mkdir("d", dir_fd=current_fd)
+                    next_fd = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
+                    if level == depth - 1:
+                        file_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444, dir_fd=next_fd)
+                        os.close(file_fd)
+                        os.mkdir("locked", dir_fd=next_fd)
+                        os.chmod("locked", 0o000, dir_fd=next_fd)
+                        os.fchmod(next_fd, 0o555)
+                    os.close(current_fd)
+                    current_fd = next_fd
+            finally:
+                os.close(current_fd)
+
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            token = secrets / "LifecycleControl__Token"
+            token.write_text("secret")
+            token.chmod(0o400)
+            secrets.chmod(0o555)
+            secrets.parent.chmod(0o555)
+            (root / "retained-data").write_text("keep")
+
+            docker = Mock()
+            docker.cleanup.side_effect = QualificationError("Docker unavailable")
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+            with patch.object(qualification, "MAX_OPEN_CLEANUP_DIRS", 8), \
+                    self.assertRaisesRegex(QualificationError, "Docker unavailable"):
+                qualification.cleanup_run(docker, root, "instance")
+            self.assertFalse(docker_dir.exists())
+            self.assertFalse((root / "p/cameraagents/instance/config").exists())
+            self.assertEqual("keep", (root / "retained-data").read_text())
+
+            # Full cleanup with no Docker error removes the entire run root without leaking FDs.
+            qualification.cleanup_run(Mock(), root, "instance")
+            self.assertFalse(root.exists())
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
 
 
 class RecoveryTests(unittest.TestCase):
