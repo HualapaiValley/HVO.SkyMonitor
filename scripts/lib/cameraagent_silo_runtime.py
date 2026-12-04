@@ -272,7 +272,10 @@ def retry(action, seconds, message, *, process=None):
             result = None
         if result:
             return result
-        time.sleep(0.2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.2, remaining))
     raise QualificationError(message)
 
 

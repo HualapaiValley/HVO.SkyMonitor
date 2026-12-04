@@ -3889,24 +3889,27 @@ def _to_wire_simulation_response(sim):
     wire_color = None
     if color is not None:
         wire_color = {
-            "red": float(color["red"]),
-            "green": float(color["green"]),
-            "blue": float(color["blue"]),
-            "model": color.get("model", "configured-relative-response"),
+            "red": float(color.get("red", 0.0)),
+            "green": float(color.get("green", 0.0)),
+            "blue": float(color.get("blue", 0.0)),
+            "model": color["model"] if "model" in color else "configured-relative-response",
         }
     return {
         "modelVersion": sim["modelVersion"],
-        "adcBitDepth": int(sim["adcBitDepth"]),
-        "minimumGainControl": float(sim["minimumGainControl"]),
-        "maximumGainControl": float(sim["maximumGainControl"]),
-        "electronsPerAduAtZeroGain": float(sim["electronsPerAduAtZeroGain"]),
-        "gainControlDivisor": float(sim["gainControlDivisor"]),
-        "maximumFullWellElectrons": float(sim["maximumFullWellElectrons"]),
+        "adcBitDepth": int(sim.get("adcBitDepth", 0)),
+        "minimumGainControl": float(sim.get("minimumGainControl", 0.0)),
+        "maximumGainControl": float(sim.get("maximumGainControl", 0.0)),
+        "electronsPerAduAtZeroGain": float(sim.get("electronsPerAduAtZeroGain", 0.0)),
+        "gainControlDivisor": float(sim.get("gainControlDivisor", 0.0)),
+        "maximumFullWellElectrons": float(sim.get("maximumFullWellElectrons", 0.0)),
         "readNoisePoints": [
-            {"gainControl": float(p["gainControl"]), "readNoiseElectrons": float(p["readNoiseElectrons"])}
+            {
+                "gainControl": float(p.get("gainControl", 0.0)),
+                "readNoiseElectrons": float(p.get("readNoiseElectrons", 0.0)),
+            }
             for p in sim["readNoisePoints"]
         ],
-        "blackLevelAdu": float(sim["blackLevelAdu"]),
+        "blackLevelAdu": float(sim.get("blackLevelAdu", 0.0)),
         "gainUnits": sim["gainUnits"],
         "compatibilityLabel": sim["compatibilityLabel"],
         "shotNoiseEnabled": bool(sim.get("shotNoiseEnabled", True)),
@@ -3927,22 +3930,26 @@ def _to_wire_simulation_response(sim):
 def _to_wire_horizon_obstruction(horizon):
     if horizon is None:
         return None
-    source_code = qualification._parse_enum_value(
-        horizon["source"], qualification.HORIZON_OBSTRUCTION_SOURCES, "mock.horizon.source"
+    source_code = qualification._get_enum_default(
+        horizon,
+        "source",
+        qualification.HORIZON_OBSTRUCTION_SOURCES["manual"],
+        qualification.HORIZON_OBSTRUCTION_SOURCES,
+        "mock.horizon.source",
     )
     source_name = "Manual" if source_code == 0 else "Synthetic"
     return {
         "schemaVersion": horizon["schemaVersion"],
         "profileId": horizon["profileId"],
-        "revision": int(horizon["revision"]),
+        "revision": int(horizon.get("revision", 0)),
         "installationId": horizon["installationId"],
         "siteIdentitySha256": horizon["siteIdentitySha256"].upper(),
         "geometryIdentitySha256": horizon["geometryIdentitySha256"].upper(),
         "source": source_name,
-        "maximumInterpolationGapDegrees": float(horizon["maximumInterpolationGapDegrees"]),
+        "maximumInterpolationGapDegrees": float(horizon.get("maximumInterpolationGapDegrees", 0.0)),
         "samples": [
             {
-                "azimuthDegrees": float(sample["azimuthDegrees"]),
+                "azimuthDegrees": float(sample.get("azimuthDegrees", 0.0)),
                 "elevationDegrees": (
                     None if sample.get("elevationDegrees") is None else float(sample["elevationDegrees"])
                 ),
@@ -3957,8 +3964,8 @@ def _to_wire_pipeline(pipeline):
         "captureInterval": _to_wire_timespan(pipeline["captureInterval"]),
         "dayExposure": _to_wire_timespan(pipeline["dayExposure"]),
         "nightExposure": _to_wire_timespan(pipeline["nightExposure"]),
-        "dayGain": float(pipeline["dayGain"]),
-        "nightGain": float(pipeline["nightGain"]),
+        "dayGain": float(pipeline.get("dayGain", 0.0)),
+        "nightGain": float(pipeline.get("nightGain", 0.0)),
         "envelope": None,
         "captureFailureInitialDelay": _to_wire_timespan(pipeline.get("captureFailureInitialDelay")),
         "captureFailureMaximumDelay": _to_wire_timespan(pipeline.get("captureFailureMaximumDelay")),
@@ -3975,22 +3982,22 @@ def _to_wire_pipeline(pipeline):
         wire_env = {
             "minExposure": _to_wire_timespan(env["minExposure"]),
             "maxExposure": _to_wire_timespan(env["maxExposure"]),
-            "minGain": float(env["minGain"]),
-            "maxGain": float(env["maxGain"]),
+            "minGain": float(env.get("minGain", 0.0)),
+            "maxGain": float(env.get("maxGain", 0.0)),
             "dayDefaults": {
                 "exposure": _to_wire_timespan(env["dayDefaults"]["exposure"]),
-                "gain": float(env["dayDefaults"]["gain"]),
+                "gain": float(env["dayDefaults"].get("gain", 0.0)),
             },
             "nightDefaults": {
                 "exposure": _to_wire_timespan(env["nightDefaults"]["exposure"]),
-                "gain": float(env["nightDefaults"]["gain"]),
+                "gain": float(env["nightDefaults"].get("gain", 0.0)),
             },
-            "targetAduLevel": float(env["targetAduLevel"]),
+            "targetAduLevel": float(env.get("targetAduLevel", 0.0)),
         }
         if env.get("twilightDefaults") is not None:
             wire_env["twilightDefaults"] = {
                 "exposure": _to_wire_timespan(env["twilightDefaults"]["exposure"]),
-                "gain": float(env["twilightDefaults"]["gain"]),
+                "gain": float(env["twilightDefaults"].get("gain", 0.0)),
             }
         pref = qualification._parse_enum_value(
             env.get("preference", "ExposureFirst"),
@@ -4081,7 +4088,7 @@ def _to_wire_profile(config, *, centered=True):
         "orientation": dict(rig["orientation"]),
         "pipeline": _to_wire_pipeline(rig["pipeline"]),
         "controlPolicy": _to_wire_control_policy(rig.get("controlPolicy")),
-        "profileVersion": rig.get("profileVersion") or "unversioned",
+        "profileVersion": rig["profileVersion"] if "profileVersion" in rig else "unversioned",
     }
     if rig.get("readout") is not None:
         wire_rig["readout"] = qualification._encode_readout_for_equipment_api(rig.get("readout"))
@@ -5667,6 +5674,429 @@ class FixtureActivationTests(unittest.TestCase):
         status, _, body = client_503.request("GET", "/retry", step="close-503", retry_transient=True)
         self.assertEqual((200, b"OK"), (status, body))
         self.assertEqual(2, attempts["count"])
+
+    def test_activate_camera_fixture_matches_web_serializer_defaults_and_numeric_strings(self):
+        sim_response_with_web_variants = {
+            "modelVersion": "zwo-asi174mm-12bit-v1",
+            "adcBitDepth": "12",
+            "minimumGainControl": "0",
+            "maximumGainControl": 400,
+            "electronsPerAduAtZeroGain": "7.9",
+            "gainControlDivisor": 200,
+            "maximumFullWellElectrons": 32400,
+            "readNoisePoints": [
+                # Omit gainControl (defaults to 0.0) and quote readNoiseElectrons ("2.9").
+                {"readNoiseElectrons": "2.9"},
+                {"gainControl": "400", "readNoiseElectrons": "1.6"},
+            ],
+            # Omit blackLevelAdu (defaults to 0.0).
+            "gainUnits": "ZWO 0.1 dB",
+            "compatibilityLabel": "ASI174MM native 12-bit ADU in Mono16",
+            "colorResponse": {
+                # Omit red (defaults to 0.0) and quote green/blue.
+                "green": "1.0",
+                "blue": "0.85",
+            },
+        }
+        horizon_without_source = {
+            "schemaVersion": "horizon-obstruction-v1",
+            "profileId": "site-horizon-1",
+            "revision": "1",
+            "installationId": "inst-1",
+            "siteIdentitySha256": "a" * 64,
+            "geometryIdentitySha256": "b" * 64,
+            # Omit source -> defaults to Manual (0).
+            "maximumInterpolationGapDegrees": "15",
+            "samples": [
+                # Omit azimuthDegrees -> defaults to 0.0.
+                {"elevationDegrees": "12.5"},
+                {"azimuthDegrees": "180"},
+            ],
+        }
+        fixture_cfg = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-web-defaults",
+            simulation_response=sim_response_with_web_variants,
+            horizon_obstruction=horizon_without_source,
+            rig_pipeline_override={
+                "captureInterval": "00:00:20",
+                "dayExposure": "00:00:00.250",
+                "nightExposure": "00:00:00.250",
+                # Omit dayGain -> defaults to 0.0; quote nightGain.
+                "nightGain": "150",
+                "envelope": {
+                    "minExposure": "00:00:00.050",
+                    "maxExposure": "00:00:30",
+                    "maxGain": "400",
+                    "dayDefaults": {"exposure": "00:00:00.250"},
+                    "nightDefaults": {"exposure": "00:00:00.250", "gain": "150"},
+                    "targetAduLevel": "0.65",
+                },
+            },
+            control_policy_override={
+                "exposureControl": "Disabled",
+                "gainControl": "Disabled",
+                "metering": {"xStride": "16", "saturationFraction": "0.98"},
+                "solarRegimes": {"nightAltitudeThresholdDegrees": "-12"},
+            },
+        )
+        # Verify the server wire representation carries numeric types and defaulted 0 / "Manual".
+        db_path = self.make_db()
+        state = _MockCameraAgentState(fixture_config=fixture_cfg, admissions_db=db_path)
+        wire_rig = state.pending_revision["profile"]["rig"]
+        self.assertEqual(0.0, wire_rig["pipeline"]["dayGain"])
+        self.assertEqual(0.0, wire_rig["sensor"]["simulationResponse"]["readNoisePoints"][0]["gainControl"])
+        self.assertEqual(2.9, wire_rig["sensor"]["simulationResponse"]["readNoisePoints"][0]["readNoiseElectrons"])
+        self.assertEqual(0.0, wire_rig["sensor"]["simulationResponse"]["blackLevelAdu"])
+        self.assertEqual(0.0, wire_rig["sensor"]["simulationResponse"]["colorResponse"]["red"])
+        self.assertEqual("Manual", wire_rig["horizonObstruction"]["source"])
+        # Align active revision's simulationResponse + horizonObstruction to test same-rig activation directly.
+        state.default_revision["profile"]["rig"]["sensor"]["simulationResponse"] = (
+            wire_rig["sensor"]["simulationResponse"]
+        )
+        state.default_revision["profile"]["rig"]["horizonObstruction"] = wire_rig["horizonObstruction"]
+        state.rig_revisions[state.active_rig_revision_id]["rig"]["sensor"]["simulationResponse"] = (
+            wire_rig["sensor"]["simulationResponse"]
+        )
+        state.rig_revisions[state.active_rig_revision_id]["rig"]["horizonObstruction"] = wire_rig["horizonObstruction"]
+        state.rig_revisions[state.active_rig_revision_id]["signature"] = _equipment_signature(
+            state.installer_config["module"],
+            state.rig_revisions[state.active_rig_revision_id]["rig"],
+        )
+
+        port = self.start_server(state)
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=fixture_cfg, admissions_db=db_path,
+        )
+        self.assertEqual("profile-00000002-fixture", result["revisionId"])
+        self.assertFalse(result["rigReconciled"])
+
+        # Reject bools, NaN/Inf, whitespace-padded/non-numeric strings, explicit null on value types, and float ints.
+        for bad_label, bad_value in (
+            ("bool-true", True),
+            ("bool-false", False),
+            ("nan-string", "NaN"),
+            ("inf-string", "Infinity"),
+            ("overflow-string", "1e400"),
+            ("padded-string", " 2.9 "),
+            ("plus-prefix", "+2.9"),
+            ("leading-zero", "01"),
+            ("alpha-string", "not-a-number"),
+            ("explicit-null", None),
+        ):
+            with self.subTest(bad_number=bad_label):
+                with self.assertRaisesRegex(QualificationError, "must be a finite number"):
+                    qualification._require_number(bad_value, "test.number")
+
+        for bad_int_label, bad_int in (
+            ("bool-true", True),
+            ("float-whole", 16.0),
+            ("float-frac", 16.5),
+            ("frac-string", "16.0"),
+            ("exp-string", "1e2"),
+            ("padded-string", " 16 "),
+            ("explicit-null", None),
+        ):
+            with self.subTest(bad_int=bad_int_label):
+                with self.assertRaisesRegex(QualificationError, "must be an integer"):
+                    qualification._require_int(bad_int, "test.int")
+
+        # Explicit null for non-nullable value-type fields in fixture must still be rejected.
+        null_source_fixture = json.loads(json.dumps(fixture_cfg))
+        null_source_fixture["rig"]["horizonObstruction"]["source"] = None
+        with self.assertRaisesRegex(QualificationError, "horizonObstruction\\.source"):
+            qualification._extract_expected_fixture_identity(null_source_fixture)
+
+        null_day_gain_fixture = json.loads(json.dumps(fixture_cfg))
+        null_day_gain_fixture["rig"]["pipeline"]["dayGain"] = None
+        with self.assertRaisesRegex(QualificationError, "dayGain"):
+            qualification._extract_expected_fixture_identity(null_day_gain_fixture)
+
+    def test_activate_camera_fixture_distinguishes_omitted_default_strings_from_explicit_null(self):
+        # 1. Fixture omits rig.profileVersion (C# default "unversioned") vs server returning "profileVersion": null -> REJECT.
+        omitted_profile_version_fixture = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-profile-ver",
+            profile_version=None,
+        )
+        self.assertNotIn("profileVersion", omitted_profile_version_fixture["rig"])
+        null_profile_version_server = json.loads(json.dumps(omitted_profile_version_fixture))
+        null_profile_version_server["rig"]["profileVersion"] = None
+
+        db_path = self.make_db()
+        state = _MockCameraAgentState(
+            fixture_config=omitted_profile_version_fixture,
+            server_fixture_config=null_profile_version_server,
+            admissions_db=db_path,
+        )
+        self.assertIn("profileVersion", state.pending_revision["profile"]["rig"])
+        self.assertIsNone(state.pending_revision["profile"]["rig"]["profileVersion"])
+        port = self.start_server(state)
+        with self.assertRaisesRegex(QualificationError, "rig policy does not match"):
+            qualification.activate_camera_fixture(
+                port, state.email, state.password,
+                fixture_config=omitted_profile_version_fixture, admissions_db=db_path,
+            )
+
+        # 2. Fixture omits rig.profileVersion vs server returning "profileVersion": "unversioned" -> ACCEPT.
+        db_ok = self.make_db()
+        ok_state = _MockCameraAgentState(fixture_config=omitted_profile_version_fixture, admissions_db=db_ok)
+        self.assertEqual("unversioned", ok_state.pending_revision["profile"]["rig"]["profileVersion"])
+        ok_port = self.start_server(ok_state)
+        ok_result = qualification.activate_camera_fixture(
+            ok_port, ok_state.email, ok_state.password,
+            fixture_config=omitted_profile_version_fixture, admissions_db=db_ok,
+        )
+        self.assertEqual("profile-00000002-fixture", ok_result["revisionId"])
+
+        # 3. Same omission-vs-explicit-null distinction on sensorRecipeVersion, calibrationVersion, colorResponse.model.
+        sim_with_omitted_model = {
+            "modelVersion": "zwo-asi174mm-12bit-v1",
+            "adcBitDepth": 12,
+            "minimumGainControl": 0,
+            "maximumGainControl": 400,
+            "electronsPerAduAtZeroGain": 7.9,
+            "gainControlDivisor": 200,
+            "maximumFullWellElectrons": 32400,
+            "readNoisePoints": [{"gainControl": 0, "readNoiseElectrons": 5.9}],
+            "blackLevelAdu": 64,
+            "gainUnits": "ZWO 0.1 dB",
+            "compatibilityLabel": "ASI174MM native 12-bit ADU in Mono16",
+            "colorResponse": {"red": 1.0, "green": 1.0, "blue": 1.0},
+        }
+        base = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-str-defaults",
+            simulation_response=sim_with_omitted_model,
+        )
+        base["rig"]["sensor"].pop("sensorRecipeVersion", None)
+        base["rig"]["optics"].pop("calibrationVersion", None)
+
+        for field_label, mutate in (
+            ("sensorRecipeVersion", lambda cfg: cfg["rig"]["sensor"].__setitem__("sensorRecipeVersion", None)),
+            ("calibrationVersion", lambda cfg: cfg["rig"]["optics"].__setitem__("calibrationVersion", None)),
+            (
+                "colorResponse.model",
+                lambda cfg: cfg["rig"]["sensor"]["simulationResponse"]["colorResponse"].__setitem__("model", None),
+            ),
+        ):
+            with self.subTest(field=field_label):
+                server_cfg = json.loads(json.dumps(base))
+                mutate(server_cfg)
+                expected = qualification._extract_expected_fixture_identity(base)
+                wire_profile = _to_wire_profile(server_cfg, centered=True)
+                self.assertTrue(qualification._equipment_differs(wire_profile, expected))
+
+    def test_deadline_http_connection_requires_numeric_loopback_ip_and_never_calls_getaddrinfo(self):
+        getaddrinfo_calls = []
+
+        def slow_failing_getaddrinfo(*args, **kwargs):
+            getaddrinfo_calls.append((args, kwargs))
+            time.sleep(0.25)
+            raise AssertionError("socket.getaddrinfo must not be called")
+
+        def ok_handler(conn, _stop_event):
+            with closing(conn):
+                conn.settimeout(1.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    buf += chunk
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+
+        port = self._start_raw_tcp_server(ok_handler)
+        with patch.object(socket, "getaddrinfo", side_effect=slow_failing_getaddrinfo):
+            # Non-numeric hostnames and non-loopback IPs fail closed without invoking getaddrinfo.
+            for bad_host in ("localhost", "example.com", "192.168.1.1", "8.8.8.8", ""):
+                with self.subTest(bad_host=bad_host):
+                    with self.assertRaisesRegex(QualificationError, "loopback IP address"):
+                        qualification._DeadlineHTTPConnection(bad_host, port, deadline=time.monotonic() + 1.0)
+                    with self.assertRaisesRegex(QualificationError, "loopback IP address"):
+                        qualification._OwnerOperatorClient(bad_host, port, deadline=time.monotonic() + 1.0)
+            self.assertEqual([], getaddrinfo_calls)
+
+            # A stubbed 250 ms getaddrinfo cannot delay or break a numeric loopback connection under a 50 ms budget.
+            started = time.monotonic()
+            client = qualification._OwnerOperatorClient("127.0.0.1", port, deadline=started + 0.05)
+            status, _, body = client.request("GET", "/fast", step="loopback-direct", retry_transient=False)
+            elapsed = time.monotonic() - started
+            self.assertEqual((200, b"OK"), (status, body))
+            self.assertLess(elapsed, 0.05)
+            self.assertEqual([], getaddrinfo_calls)
+
+            # IPv6 loopback literals (with or without brackets) normalize cleanly without getaddrinfo.
+            v6_conn = qualification._DeadlineHTTPConnection("[::1]", port, deadline=time.monotonic() + 1.0)
+            self.assertEqual("::1", v6_conn.host)
+            v6_client = qualification._OwnerOperatorClient("[::1]", port, deadline=time.monotonic() + 1.0)
+            self.assertEqual("::1", v6_client.host)
+            self.assertEqual([], getaddrinfo_calls)
+
+    def test_named_rig_restart_strictly_bounds_stop_to_activation_deadline_and_never_starts_after_expiry(self):
+        # Case 1: Real Commands(60) + 50 ms activation cap + 120 ms fake docker stop subprocess ->
+        # stop times out within the 50 ms budget and container start is NEVER issued.
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            log_file = root / "docker-calls.log"
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{log_file}"\n'
+                'if [ "$1" = "container" ] && [ "$2" = "inspect" ]; then\n'
+                '  printf \'[{"Id":"app","Name":"/app","Config":{"Labels":{"io.hvo.qualification.invocation":"inv"}},"State":{"Running":true,"Health":{"Status":"healthy"}}}]\'\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$1" = "container" ] && [ "$2" = "stop" ]; then\n'
+                "  sleep 0.12\n"
+                f'  printf "stop-completed\\n" >> "{log_file}"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            fake_docker.chmod(0o755)
+            sock_path = root / "docker.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                runner = qualification.Commands(60)
+                docker = qualification.Docker(runner, sock_path, root / "docker-cfg", "inv", root)
+                docker.env["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+
+                fixture_cfg = _make_sample_fixture_config(color=True, camera_id="virtual-sky-timeout")
+                camera_path = root / "camera.json"
+                camera_path.write_text(json.dumps(fixture_cfg))
+                boot = root / "boot-id"
+                boot.write_text("boot-1\n")
+                agent = Mock(admissions=root / "journal" / "raw-ingress.db")
+                agent.sample.return_value = []
+                agent.ready.return_value = {"inForce": True, "resumed": False}
+                args = SimpleNamespace(
+                    release_dir=str(root / "release"), pre_beta_unattested=False,
+                    archive_profile=None, phase="campaign", camera_config=str(camera_path),
+                )
+
+                def invoke_restart_only(*_args, restart_host=None, **_kwargs):
+                    self.assertIsNotNone(restart_host)
+                    log_file.write_text("")
+                    restart_host()
+
+                with patch.multiple(
+                    qualification,
+                    OPERATOR_ACTIVATION_TIMEOUT_SECONDS=0.05,
+                    verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                    free_port=Mock(return_value=12345),
+                    installer=Mock(),
+                    installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
+                    installed_application=Mock(return_value="app"),
+                    campaign_installation=Mock(return_value={}),
+                    installed_camera_fixture=Mock(return_value={
+                        "cameraFixtureSha256": "c" * 64,
+                        "cameraPixelFormat": "BayerRggb16",
+                    }),
+                    activate_camera_fixture=Mock(side_effect=invoke_restart_only),
+                    BOOT_ID=boot,
+                ):
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(QualificationError, "named-rig restart deadline elapsed"):
+                        qualification.install_release(
+                            args, runner, docker, root, "amd64",
+                            "12345678-1234-1234-1234-123456789abc", "inv",
+                        )
+                    elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 0.5)
+                calls = log_file.read_text().splitlines()
+                self.assertTrue(any(line.startswith("container stop -t 0 app") for line in calls), calls)
+                self.assertNotIn("stop-completed", calls)
+                self.assertFalse(any(line.startswith("container start") for line in calls), calls)
+
+        # Case 2: Even if a fake stop returns normally after deadline expiry, container start is NEVER issued.
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            fixture_cfg = _make_sample_fixture_config(color=True, camera_id="virtual-sky-post-stop-expiry")
+            camera_path = root / "camera.json"
+            camera_path.write_text(json.dumps(fixture_cfg))
+            boot = root / "boot-id"
+            boot.write_text("boot-1\n")
+            docker = Mock()
+            docker.owns.return_value = True
+            docker.inspect.return_value = {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+            restart_calls = []
+
+            def docker_run(*cmd_args, **kwargs):
+                restart_calls.append((cmd_args, kwargs))
+                if cmd_args[:2] == ("container", "stop"):
+                    self.assertLessEqual(kwargs["seconds"], 0.05)
+                    time.sleep(0.07)
+                return ""
+
+            docker.run.side_effect = docker_run
+            agent = Mock(admissions=root / "journal" / "raw-ingress.db")
+            agent.sample.return_value = []
+            agent.ready.return_value = {"inForce": True, "resumed": False}
+            args = SimpleNamespace(
+                release_dir=str(root / "release"), pre_beta_unattested=False,
+                archive_profile=None, phase="campaign", camera_config=str(camera_path),
+            )
+
+            def invoke_restart_only(*_args, restart_host=None, **_kwargs):
+                restart_calls.clear()
+                restart_host()
+
+            with patch.multiple(
+                qualification,
+                OPERATOR_ACTIVATION_TIMEOUT_SECONDS=0.05,
+                verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                free_port=Mock(return_value=12345),
+                installer=Mock(),
+                installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
+                installed_application=Mock(return_value="app"),
+                campaign_installation=Mock(return_value={}),
+                installed_camera_fixture=Mock(return_value={
+                    "cameraFixtureSha256": "c" * 64,
+                    "cameraPixelFormat": "BayerRggb16",
+                }),
+                activate_camera_fixture=Mock(side_effect=invoke_restart_only),
+                BOOT_ID=boot,
+            ):
+                with self.assertRaisesRegex(QualificationError, "named-rig restart deadline elapsed"):
+                    qualification.install_release(
+                        args, qualification.Commands(60), docker, root, "amd64",
+                        "12345678-1234-1234-1234-123456789abc", "inv",
+                    )
+            self.assertEqual([("container", "stop", "-t", "0", "app")], [cmd for cmd, _ in restart_calls])
+
+    def test_fixture_20s_gate_requires_minimum_start_interval_cadence_mode(self):
+        continuous_fixture = _make_sample_fixture_config(same_rig_as_installer=True, camera_id="virtual-sky-cont")
+        continuous_fixture["schedule"]["setpointProfiles"][0]["cadenceMode"] = "Continuous"
+        with self.assertRaisesRegex(QualificationError, "MinimumStartInterval"):
+            qualification._extract_expected_fixture_identity(continuous_fixture)
+
+        explicit_msi_fixture = _make_sample_fixture_config(same_rig_as_installer=True, camera_id="virtual-sky-msi")
+        explicit_msi_fixture["schedule"]["setpointProfiles"][0]["cadenceMode"] = "MinimumStartInterval"
+        expected_msi = qualification._extract_expected_fixture_identity(explicit_msi_fixture)
+        self.assertEqual(
+            qualification.CAPTURE_CADENCE_MODES["minimumstartinterval"],
+            expected_msi["schedule"]["setpointProfiles"][0]["cadenceMode"],
+        )
+
+        omitted_cadence_fixture = _make_sample_fixture_config(same_rig_as_installer=True, camera_id="virtual-sky-omitted")
+        omitted_cadence_fixture["schedule"]["setpointProfiles"][0].pop("cadenceMode", None)
+        expected_omitted = qualification._extract_expected_fixture_identity(omitted_cadence_fixture)
+        self.assertEqual(
+            qualification.CAPTURE_CADENCE_MODES["minimumstartinterval"],
+            expected_omitted["schedule"]["setpointProfiles"][0]["cadenceMode"],
+        )
+
+        # Also verify installed_camera_fixture rejects Continuous cadenceMode on a 00:00:20 profile.
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            cfg_path = root / "continuous.json"
+            cfg_path.write_text(json.dumps(continuous_fixture))
+            with self.assertRaisesRegex(QualificationError, "MinimumStartInterval"):
+                qualification.installed_camera_fixture(cfg_path, root / "instance", Mock(), "app")
 
 
 if __name__ == "__main__":

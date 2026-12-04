@@ -12,7 +12,9 @@ import http.client
 from http.cookies import CookieError, SimpleCookie
 import inspect
 import io
+import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -72,6 +74,8 @@ TIMESPAN_PATTERN = re.compile(r"^(-)?(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(
 TIMEONLY_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,7}))?)?$")
 DATEONLY_PATTERN = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 CENTERED_CAMERA_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+JSON_INT_PATTERN = re.compile(r"^-?(?:0|[1-9]\d*)$")
+JSON_NUMBER_PATTERN = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 
 SENSOR_COLOR_MODES = {"mono": 0, "color": 1}
 CAMERA_PIXEL_FORMAT_ENUM = {"mono8": 0, "mono16": 1, "rgb24": 2, "bayerrggb16": 3, "bayerrggb8": 4}
@@ -265,11 +269,19 @@ class Agent:
         finally:
             client.close()
 
-    def ready(self):
-        status, content = self.api(LIFECYCLE + "/first-boot", bounded=2)
+    def ready(self, *, deadline=None):
+        def _budget():
+            if deadline is None:
+                return 2
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("deadline elapsed")
+            return min(2.0, remaining)
+
+        status, content = self.api(LIFECYCLE + "/first-boot", bounded=_budget())
         if status != 200 or not self.catalog.is_file():
             return None
-        health, body = self.api("/health", bounded=2)
+        health, body = self.api("/health", bounded=_budget())
         # Optional archive degradation does not prevent local Silo readiness.
         if health in (200, 503) and body and any(
                 check["name"] == "silo-storage" and check["status"] == "Healthy" for check in json.loads(body)["checks"]):
@@ -1027,8 +1039,23 @@ def installed_camera_fixture(config_path, instance_root, docker, app):
             config["centeredExposure"]["executionVersion"] == "cameraagent-centered-exposure-v1",
             "release campaign requires a centered VirtualSky site fixture")
     profiles = config["schedule"]["setpointProfiles"]
-    require(profiles and all(profile["captureInterval"] == "00:00:20" for profile in profiles),
-            "release campaign requires a 20-second cadence for every scheduled profile")
+    require(
+        profiles and all(
+            isinstance(profile, dict)
+            and _parse_timespan_ticks(
+                profile.get("captureInterval"), "fixture schedule.setpointProfiles.captureInterval"
+            ) == 20 * 10_000_000
+            and _get_enum_default(
+                profile,
+                "cadenceMode",
+                CAPTURE_CADENCE_MODES["minimumstartinterval"],
+                CAPTURE_CADENCE_MODES,
+                "fixture schedule.setpointProfiles.cadenceMode",
+            ) == CAPTURE_CADENCE_MODES["minimumstartinterval"]
+            for profile in profiles
+        ),
+        "release campaign requires a 20-second MinimumStartInterval cadence for every scheduled profile",
+    )
     pixel = config["rig"]["sensor"]["pixelFormat"]
     require(pixel in CAMERA_PIXEL_FORMATS, "release fixture must use mono or Bayer input")
     private(canonical(instance_root / "config/camera-module.json"), directory=False)
@@ -1372,35 +1399,55 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
+def _parse_loopback_ip(host):
+    require(isinstance(host, str) and bool(host), "CameraAgent operator host must be a numeric loopback IP address")
+    stripped = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        address = ipaddress.ip_address(stripped)
+    except ValueError:
+        raise QualificationError("CameraAgent operator host must be a numeric loopback IP address") from None
+    require(address.is_loopback, "CameraAgent operator host must be a loopback IP address")
+    return address
+
+
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection whose connect, send, header parsing, chunk framing, and body reads share one deadline."""
 
     def __init__(self, host, port, *, deadline):
+        self._loopback_address = _parse_loopback_ip(host)
         self._deadline = deadline
         remaining = max(1e-6, deadline - time.monotonic())
-        super().__init__(host, port, timeout=remaining)
+        super().__init__(str(self._loopback_address), port, timeout=remaining)
 
     def connect(self):
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("deadline elapsed")
+        address = _parse_loopback_ip(self.host)
+        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
         sys.audit("http.client.connect", self, self.host, self.port)
-        raw_sock = self._create_connection((self.host, self.port), max(1e-6, remaining), self.source_address)
+        raw_sock = socket.socket(family, socket.SOCK_STREAM)
         try:
-            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError as error:
-            if error.errno != errno.ENOPROTOOPT:
-                raw_sock.close()
-                raise
-        if time.monotonic() > self._deadline:
+            raw_sock.settimeout(max(1e-6, remaining))
+            if self.source_address:
+                raw_sock.bind(self.source_address)
+            raw_sock.connect((str(address), self.port))
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as error:
+                if error.errno != errno.ENOPROTOOPT:
+                    raise
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("deadline elapsed")
+        except BaseException:
             raw_sock.close()
-            raise TimeoutError("deadline elapsed")
+            raise
         self.sock = _DeadlineSocket(raw_sock, self._deadline)
 
 
 class _OwnerOperatorClient:
     def __init__(self, host, port, *, deadline, request_timeout=OPERATOR_REQUEST_TIMEOUT_SECONDS):
-        self.host = host
+        self.host = str(_parse_loopback_ip(host))
         self.port = port
         self.deadline = deadline
         self.request_timeout = request_timeout
@@ -1595,9 +1642,13 @@ def _parse_dateonly(value, label):
 
 
 def _require_number(value, label):
-    require(type(value) in (int, float), f"{label} must be a finite number")
-    result = float(value)
-    require(result == result and abs(result) != float("inf"), f"{label} must be a finite number")
+    if type(value) in (int, float):
+        result = float(value)
+    elif isinstance(value, str) and JSON_NUMBER_PATTERN.fullmatch(value) is not None:
+        result = float(value)
+    else:
+        raise QualificationError(f"{label} must be a finite number")
+    require(math.isfinite(result), f"{label} must be a finite number")
     return result
 
 
@@ -1606,8 +1657,11 @@ def _require_optional_number(value, label):
 
 
 def _require_int(value, label):
-    require(type(value) is int, f"{label} must be an integer")
-    return value
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and JSON_INT_PATTERN.fullmatch(value) is not None:
+        return int(value)
+    raise QualificationError(f"{label} must be an integer")
 
 
 def _require_optional_int(value, label):
@@ -1631,10 +1685,48 @@ def _require_optional_string(value, label):
     return value
 
 
-def _require_string_default(mapping, key, default, label):
-    if key not in mapping or mapping[key] is None:
+def _get_number_default(mapping, key, default, label):
+    if key not in mapping:
+        return float(default)
+    return _require_number(mapping[key], label)
+
+
+def _get_int_default(mapping, key, default, label):
+    if key not in mapping:
+        return default
+    return _require_int(mapping[key], label)
+
+
+def _get_bool_default(mapping, key, default, label):
+    if key not in mapping:
+        return default
+    return _require_bool(mapping[key], label)
+
+
+def _get_enum_default(mapping, key, default, enum_map, label):
+    if key not in mapping:
+        return default
+    return _parse_enum_value(mapping[key], enum_map, label)
+
+
+def _get_flags_enum_default(mapping, key, default, enum_map, all_mask, label):
+    if key not in mapping:
+        return default
+    return _parse_flags_enum_value(mapping[key], enum_map, all_mask, label)
+
+
+def _get_timespan_default(mapping, key, default_ticks, label):
+    if key not in mapping:
+        return default_ticks
+    return _parse_timespan_ticks(mapping[key], label)
+
+
+def _get_string_default(mapping, key, default, label):
+    if key not in mapping:
         return default
     value = mapping[key]
+    if value is None:
+        return None
     require(isinstance(value, str), f"{label} must be a string")
     return value
 
@@ -1644,10 +1736,10 @@ def _normalize_crop(crop, label):
         return None
     require(isinstance(crop, dict), f"{label} must be an object")
     return (
-        _require_int(crop.get("x"), f"{label}.x"),
-        _require_int(crop.get("y"), f"{label}.y"),
-        _require_int(crop.get("width"), f"{label}.width"),
-        _require_int(crop.get("height"), f"{label}.height"),
+        _get_int_default(crop, "x", 0, f"{label}.x"),
+        _get_int_default(crop, "y", 0, f"{label}.y"),
+        _get_int_default(crop, "width", 0, f"{label}.width"),
+        _get_int_default(crop, "height", 0, f"{label}.height"),
     )
 
 
@@ -1655,12 +1747,11 @@ def _normalize_color_response(color, label):
     if color is None:
         return None
     require(isinstance(color, dict), f"{label} is malformed")
-    model = color["model"] if "model" in color else "configured-relative-response"
     return {
-        "red": _require_number(color.get("red"), f"{label}.red"),
-        "green": _require_number(color.get("green"), f"{label}.green"),
-        "blue": _require_number(color.get("blue"), f"{label}.blue"),
-        "model": _require_nonempty_string(model, f"{label}.model"),
+        "red": _get_number_default(color, "red", 0.0, f"{label}.red"),
+        "green": _get_number_default(color, "green", 0.0, f"{label}.green"),
+        "blue": _get_number_default(color, "blue", 0.0, f"{label}.blue"),
+        "model": _get_string_default(color, "model", "configured-relative-response", f"{label}.model"),
     }
 
 
@@ -1675,47 +1766,53 @@ def _normalize_simulation_response(simulation_response, label):
         point_label = f"{label}.readNoisePoints[{index}]"
         require(isinstance(point, dict), f"{point_label} is malformed")
         points.append({
-            "gainControl": _require_number(point.get("gainControl"), f"{point_label}.gainControl"),
-            "readNoiseElectrons": _require_number(point.get("readNoiseElectrons"), f"{point_label}.readNoiseElectrons"),
+            "gainControl": _get_number_default(point, "gainControl", 0.0, f"{point_label}.gainControl"),
+            "readNoiseElectrons": _get_number_default(
+                point, "readNoiseElectrons", 0.0, f"{point_label}.readNoiseElectrons"
+            ),
         })
     return {
         "modelVersion": _require_nonempty_string(simulation_response.get("modelVersion"), f"{label}.modelVersion"),
-        "adcBitDepth": _require_int(simulation_response.get("adcBitDepth"), f"{label}.adcBitDepth"),
-        "minimumGainControl": _require_number(
-            simulation_response.get("minimumGainControl"), f"{label}.minimumGainControl"
+        "adcBitDepth": _get_int_default(simulation_response, "adcBitDepth", 0, f"{label}.adcBitDepth"),
+        "minimumGainControl": _get_number_default(
+            simulation_response, "minimumGainControl", 0.0, f"{label}.minimumGainControl"
         ),
-        "maximumGainControl": _require_number(
-            simulation_response.get("maximumGainControl"), f"{label}.maximumGainControl"
+        "maximumGainControl": _get_number_default(
+            simulation_response, "maximumGainControl", 0.0, f"{label}.maximumGainControl"
         ),
-        "electronsPerAduAtZeroGain": _require_number(
-            simulation_response.get("electronsPerAduAtZeroGain"), f"{label}.electronsPerAduAtZeroGain"
+        "electronsPerAduAtZeroGain": _get_number_default(
+            simulation_response, "electronsPerAduAtZeroGain", 0.0, f"{label}.electronsPerAduAtZeroGain"
         ),
-        "gainControlDivisor": _require_number(
-            simulation_response.get("gainControlDivisor"), f"{label}.gainControlDivisor"
+        "gainControlDivisor": _get_number_default(
+            simulation_response, "gainControlDivisor", 0.0, f"{label}.gainControlDivisor"
         ),
-        "maximumFullWellElectrons": _require_number(
-            simulation_response.get("maximumFullWellElectrons"), f"{label}.maximumFullWellElectrons"
+        "maximumFullWellElectrons": _get_number_default(
+            simulation_response, "maximumFullWellElectrons", 0.0, f"{label}.maximumFullWellElectrons"
         ),
         "readNoisePoints": points,
-        "blackLevelAdu": _require_number(simulation_response.get("blackLevelAdu"), f"{label}.blackLevelAdu"),
+        "blackLevelAdu": _get_number_default(
+            simulation_response, "blackLevelAdu", 0.0, f"{label}.blackLevelAdu"
+        ),
         "gainUnits": _require_nonempty_string(simulation_response.get("gainUnits"), f"{label}.gainUnits"),
         "compatibilityLabel": _require_nonempty_string(
             simulation_response.get("compatibilityLabel"), f"{label}.compatibilityLabel"
         ),
-        "shotNoiseEnabled": _require_bool(
-            simulation_response.get("shotNoiseEnabled", True), f"{label}.shotNoiseEnabled"
+        "shotNoiseEnabled": _get_bool_default(
+            simulation_response, "shotNoiseEnabled", True, f"{label}.shotNoiseEnabled"
         ),
-        "darkNoiseEnabled": _require_bool(
-            simulation_response.get("darkNoiseEnabled", True), f"{label}.darkNoiseEnabled"
+        "darkNoiseEnabled": _get_bool_default(
+            simulation_response, "darkNoiseEnabled", True, f"{label}.darkNoiseEnabled"
         ),
-        "clampFullWellToAdcRange": _require_bool(
-            simulation_response.get("clampFullWellToAdcRange", False), f"{label}.clampFullWellToAdcRange"
+        "clampFullWellToAdcRange": _get_bool_default(
+            simulation_response, "clampFullWellToAdcRange", False, f"{label}.clampFullWellToAdcRange"
         ),
         "colorResponse": _normalize_color_response(
             simulation_response.get("colorResponse"), f"{label}.colorResponse"
         ),
-        "excludeBlackLevelFromFullWellRange": _require_bool(
-            simulation_response.get("excludeBlackLevelFromFullWellRange", False),
+        "excludeBlackLevelFromFullWellRange": _get_bool_default(
+            simulation_response,
+            "excludeBlackLevelFromFullWellRange",
+            False,
             f"{label}.excludeBlackLevelFromFullWellRange",
         ),
         "highConversionGainControl": _require_optional_number(
@@ -1748,7 +1845,7 @@ def _normalize_horizon_obstruction(horizon, label):
         sample_label = f"{label}.samples[{index}]"
         require(isinstance(sample, dict), f"{sample_label} is malformed")
         samples.append({
-            "azimuthDegrees": _require_number(sample.get("azimuthDegrees"), f"{sample_label}.azimuthDegrees"),
+            "azimuthDegrees": _get_number_default(sample, "azimuthDegrees", 0.0, f"{sample_label}.azimuthDegrees"),
             "elevationDegrees": _require_optional_number(
                 sample.get("elevationDegrees"), f"{sample_label}.elevationDegrees"
             ),
@@ -1756,13 +1853,15 @@ def _normalize_horizon_obstruction(horizon, label):
     return {
         "schemaVersion": _require_nonempty_string(horizon.get("schemaVersion"), f"{label}.schemaVersion"),
         "profileId": _require_nonempty_string(horizon.get("profileId"), f"{label}.profileId"),
-        "revision": _require_int(horizon.get("revision"), f"{label}.revision"),
+        "revision": _get_int_default(horizon, "revision", 0, f"{label}.revision"),
         "installationId": _require_nonempty_string(horizon.get("installationId"), f"{label}.installationId"),
         "siteIdentitySha256": site_sha.upper(),
         "geometryIdentitySha256": geom_sha.upper(),
-        "source": _parse_enum_value(horizon.get("source"), HORIZON_OBSTRUCTION_SOURCES, f"{label}.source"),
-        "maximumInterpolationGapDegrees": _require_number(
-            horizon.get("maximumInterpolationGapDegrees"), f"{label}.maximumInterpolationGapDegrees"
+        "source": _get_enum_default(
+            horizon, "source", HORIZON_OBSTRUCTION_SOURCES["manual"], HORIZON_OBSTRUCTION_SOURCES, f"{label}.source"
+        ),
+        "maximumInterpolationGapDegrees": _get_number_default(
+            horizon, "maximumInterpolationGapDegrees", 0.0, f"{label}.maximumInterpolationGapDegrees"
         ),
         "samples": samples,
     }
@@ -1774,19 +1873,23 @@ def _normalize_sensor(sensor, label):
     require(isinstance(name, str) and bool(name), f"{label}.name is invalid")
     return {
         "name": name,
-        "widthPixels": _require_int(sensor.get("widthPixels"), f"{label}.widthPixels"),
-        "heightPixels": _require_int(sensor.get("heightPixels"), f"{label}.heightPixels"),
-        "pixelSizeMicrons": _require_number(sensor.get("pixelSizeMicrons"), f"{label}.pixelSizeMicrons"),
-        "colorMode": _parse_enum_value(sensor.get("colorMode"), SENSOR_COLOR_MODES, f"{label}.colorMode"),
-        "pixelFormat": _parse_enum_value(sensor.get("pixelFormat"), CAMERA_PIXEL_FORMAT_ENUM, f"{label}.pixelFormat"),
-        "responseMode": _parse_enum_value(
-            sensor.get("responseMode", "Unspecified"), SENSOR_RESPONSE_MODES, f"{label}.responseMode"
+        "widthPixels": _get_int_default(sensor, "widthPixels", 0, f"{label}.widthPixels"),
+        "heightPixels": _get_int_default(sensor, "heightPixels", 0, f"{label}.heightPixels"),
+        "pixelSizeMicrons": _get_number_default(sensor, "pixelSizeMicrons", 0.0, f"{label}.pixelSizeMicrons"),
+        "colorMode": _get_enum_default(
+            sensor, "colorMode", SENSOR_COLOR_MODES["mono"], SENSOR_COLOR_MODES, f"{label}.colorMode"
+        ),
+        "pixelFormat": _get_enum_default(
+            sensor, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, f"{label}.pixelFormat"
+        ),
+        "responseMode": _get_enum_default(
+            sensor, "responseMode", SENSOR_RESPONSE_MODES["unspecified"], SENSOR_RESPONSE_MODES, f"{label}.responseMode"
         ),
         "strideBytes": _require_optional_int(sensor.get("strideBytes"), f"{label}.strideBytes"),
-        "byteOrder": _parse_enum_value(
-            sensor.get("byteOrder", "LittleEndian"), SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
+        "byteOrder": _get_enum_default(
+            sensor, "byteOrder", SAMPLE_BYTE_ORDERS["littleendian"], SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
         ),
-        "sensorRecipeVersion": _require_string_default(
+        "sensorRecipeVersion": _get_string_default(
             sensor, "sensorRecipeVersion", "unspecified", f"{label}.sensorRecipeVersion"
         ),
         "simulationResponse": _normalize_simulation_response(
@@ -1801,30 +1904,46 @@ def _normalize_readout(readout, label):
     require(isinstance(readout, dict), f"{label} is malformed")
     return {
         "roi": _normalize_crop(readout.get("roi"), f"{label}.roi"),
-        "binX": _require_int(readout.get("binX"), f"{label}.binX"),
-        "binY": _require_int(readout.get("binY"), f"{label}.binY"),
-        "binningAlgorithm": _parse_enum_value(
-            readout.get("binningAlgorithm"), FRAME_BINNING_ALGORITHMS, f"{label}.binningAlgorithm"
+        "binX": _get_int_default(readout, "binX", 0, f"{label}.binX"),
+        "binY": _get_int_default(readout, "binY", 0, f"{label}.binY"),
+        "binningAlgorithm": _get_enum_default(
+            readout,
+            "binningAlgorithm",
+            FRAME_BINNING_ALGORITHMS["identityv1"],
+            FRAME_BINNING_ALGORITHMS,
+            f"{label}.binningAlgorithm",
         ),
-        "pixelFormat": _parse_enum_value(
-            readout.get("pixelFormat"), CAMERA_PIXEL_FORMAT_ENUM, f"{label}.pixelFormat"
+        "pixelFormat": _get_enum_default(
+            readout, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, f"{label}.pixelFormat"
         ),
-        "sampleDepthBits": _require_int(readout.get("sampleDepthBits"), f"{label}.sampleDepthBits"),
-        "containerDepthBits": _require_int(readout.get("containerDepthBits"), f"{label}.containerDepthBits"),
-        "packing": _parse_enum_value(readout.get("packing"), FRAME_SAMPLE_PACKINGS, f"{label}.packing"),
-        "storedCodeTransform": _parse_enum_value(
-            readout.get("storedCodeTransform"), FRAME_STORED_CODE_TRANSFORMS, f"{label}.storedCodeTransform"
+        "sampleDepthBits": _get_int_default(readout, "sampleDepthBits", 0, f"{label}.sampleDepthBits"),
+        "containerDepthBits": _get_int_default(readout, "containerDepthBits", 0, f"{label}.containerDepthBits"),
+        "packing": _get_enum_default(
+            readout, "packing", FRAME_SAMPLE_PACKINGS["bytealigned"], FRAME_SAMPLE_PACKINGS, f"{label}.packing"
         ),
-        "levelCodeSpace": _parse_enum_value(
-            readout.get("levelCodeSpace"), FRAME_LEVEL_CODE_SPACES, f"{label}.levelCodeSpace"
+        "storedCodeTransform": _get_enum_default(
+            readout,
+            "storedCodeTransform",
+            FRAME_STORED_CODE_TRANSFORMS["identityv1"],
+            FRAME_STORED_CODE_TRANSFORMS,
+            f"{label}.storedCodeTransform",
+        ),
+        "levelCodeSpace": _get_enum_default(
+            readout,
+            "levelCodeSpace",
+            FRAME_LEVEL_CODE_SPACES["nativesample"],
+            FRAME_LEVEL_CODE_SPACES,
+            f"{label}.levelCodeSpace",
         ),
         "blackLevel": _require_optional_number(readout.get("blackLevel"), f"{label}.blackLevel"),
         "whiteLevel": _require_optional_number(readout.get("whiteLevel"), f"{label}.whiteLevel"),
         "strideBytes": _require_optional_int(readout.get("strideBytes"), f"{label}.strideBytes"),
-        "byteOrder": _parse_enum_value(
-            readout.get("byteOrder", "LittleEndian"), SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
+        "byteOrder": _get_enum_default(
+            readout, "byteOrder", SAMPLE_BYTE_ORDERS["littleendian"], SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
         ),
-        "cfaPattern": _parse_enum_value(readout.get("cfaPattern", "None"), CFA_PATTERNS, f"{label}.cfaPattern"),
+        "cfaPattern": _get_enum_default(
+            readout, "cfaPattern", CFA_PATTERNS["none"], CFA_PATTERNS, f"{label}.cfaPattern"
+        ),
         "cfaOriginX": _require_optional_int(readout.get("cfaOriginX"), f"{label}.cfaOriginX"),
         "cfaOriginY": _require_optional_int(readout.get("cfaOriginY"), f"{label}.cfaOriginY"),
     }
@@ -1834,13 +1953,19 @@ def _normalize_optics(optics, label):
     require(isinstance(optics, dict), f"{label} is missing or malformed")
     projection = optics.get("projectionModel")
     require(isinstance(projection, str) and bool(projection), f"{label}.projectionModel is invalid")
-    horizontal_flip = _require_bool(optics.get("horizontalFlip", False), f"{label}.horizontalFlip")
+    horizontal_flip = _get_bool_default(optics, "horizontalFlip", False, f"{label}.horizontalFlip")
     return {
         "projectionModel": projection,
-        "focalLengthMillimeters": _require_number(optics.get("focalLengthMillimeters"), f"{label}.focalLengthMillimeters"),
-        "fieldOfViewDegrees": _require_number(optics.get("fieldOfViewDegrees"), f"{label}.fieldOfViewDegrees"),
-        "rollDegrees": _require_number(optics.get("rollDegrees"), f"{label}.rollDegrees"),
-        "lensKind": _parse_enum_value(optics.get("lensKind", "Unspecified"), LENS_KINDS, f"{label}.lensKind"),
+        "focalLengthMillimeters": _get_number_default(
+            optics, "focalLengthMillimeters", 0.0, f"{label}.focalLengthMillimeters"
+        ),
+        "fieldOfViewDegrees": _get_number_default(
+            optics, "fieldOfViewDegrees", 0.0, f"{label}.fieldOfViewDegrees"
+        ),
+        "rollDegrees": _get_number_default(optics, "rollDegrees", 0.0, f"{label}.rollDegrees"),
+        "lensKind": _get_enum_default(
+            optics, "lensKind", LENS_KINDS["unspecified"], LENS_KINDS, f"{label}.lensKind"
+        ),
         "principalPointX": _require_optional_number(optics.get("principalPointX"), f"{label}.principalPointX"),
         "principalPointY": _require_optional_number(optics.get("principalPointY"), f"{label}.principalPointY"),
         "imageCircleRadiusPixels": _require_optional_number(
@@ -1853,24 +1978,24 @@ def _normalize_optics(optics, label):
         ),
         "horizontalFlip": horizontal_flip,
         "crop": _normalize_crop(optics.get("crop"), f"{label}.crop"),
-        "calibrationVersion": _require_string_default(
+        "calibrationVersion": _get_string_default(
             optics, "calibrationVersion", "unspecified", f"{label}.calibrationVersion"
         ),
-        "radialDistortionK1": _require_number(optics.get("radialDistortionK1", 0.0), f"{label}.radialDistortionK1"),
+        "radialDistortionK1": _get_number_default(optics, "radialDistortionK1", 0.0, f"{label}.radialDistortionK1"),
     }
 
 
 def _normalize_orientation(orientation, label):
     require(isinstance(orientation, dict), f"{label} is missing or malformed")
     return {
-        "boresightAltitudeDegrees": _require_number(
-            orientation.get("boresightAltitudeDegrees"), f"{label}.boresightAltitudeDegrees"
+        "boresightAltitudeDegrees": _get_number_default(
+            orientation, "boresightAltitudeDegrees", 0.0, f"{label}.boresightAltitudeDegrees"
         ),
-        "boresightAzimuthDegrees": _require_number(
-            orientation.get("boresightAzimuthDegrees"), f"{label}.boresightAzimuthDegrees"
+        "boresightAzimuthDegrees": _get_number_default(
+            orientation, "boresightAzimuthDegrees", 0.0, f"{label}.boresightAzimuthDegrees"
         ),
-        "rollAdjustmentDegrees": _require_number(
-            orientation.get("rollAdjustmentDegrees"), f"{label}.rollAdjustmentDegrees"
+        "rollAdjustmentDegrees": _get_number_default(
+            orientation, "rollAdjustmentDegrees", 0.0, f"{label}.rollAdjustmentDegrees"
         ),
     }
 
@@ -1878,8 +2003,8 @@ def _normalize_orientation(orientation, label):
 def _normalize_exposure_defaults(defaults, label):
     require(isinstance(defaults, dict), f"{label} is missing or malformed")
     return {
-        "exposureTicks": _parse_timespan_ticks(defaults.get("exposure"), f"{label}.exposure"),
-        "gain": _require_number(defaults.get("gain"), f"{label}.gain"),
+        "exposureTicks": _get_timespan_default(defaults, "exposure", 0, f"{label}.exposure"),
+        "gain": _get_number_default(defaults, "gain", 0.0, f"{label}.gain"),
     }
 
 
@@ -1889,18 +2014,22 @@ def _normalize_exposure_envelope(envelope, label):
     require(isinstance(envelope, dict), f"{label} is malformed")
     twilight = envelope.get("twilightDefaults")
     return {
-        "minExposureTicks": _parse_timespan_ticks(envelope.get("minExposure"), f"{label}.minExposure"),
-        "maxExposureTicks": _parse_timespan_ticks(envelope.get("maxExposure"), f"{label}.maxExposure"),
-        "minGain": _require_number(envelope.get("minGain"), f"{label}.minGain"),
-        "maxGain": _require_number(envelope.get("maxGain"), f"{label}.maxGain"),
+        "minExposureTicks": _get_timespan_default(envelope, "minExposure", 0, f"{label}.minExposure"),
+        "maxExposureTicks": _get_timespan_default(envelope, "maxExposure", 0, f"{label}.maxExposure"),
+        "minGain": _get_number_default(envelope, "minGain", 0.0, f"{label}.minGain"),
+        "maxGain": _get_number_default(envelope, "maxGain", 0.0, f"{label}.maxGain"),
         "dayDefaults": _normalize_exposure_defaults(envelope.get("dayDefaults"), f"{label}.dayDefaults"),
         "nightDefaults": _normalize_exposure_defaults(envelope.get("nightDefaults"), f"{label}.nightDefaults"),
-        "targetAduLevel": _require_number(envelope.get("targetAduLevel"), f"{label}.targetAduLevel"),
+        "targetAduLevel": _get_number_default(envelope, "targetAduLevel", 0.0, f"{label}.targetAduLevel"),
         "twilightDefaults": (
             None if twilight is None else _normalize_exposure_defaults(twilight, f"{label}.twilightDefaults")
         ),
-        "preference": _parse_enum_value(
-            envelope.get("preference", "ExposureFirst"), EXPOSURE_GAIN_PREFERENCES, f"{label}.preference"
+        "preference": _get_enum_default(
+            envelope,
+            "preference",
+            EXPOSURE_GAIN_PREFERENCES["exposurefirst"],
+            EXPOSURE_GAIN_PREFERENCES,
+            f"{label}.preference",
         ),
         "hysteresis": _require_optional_number(envelope.get("hysteresis"), f"{label}.hysteresis"),
         "adjustmentFactor": _require_optional_number(envelope.get("adjustmentFactor"), f"{label}.adjustmentFactor"),
@@ -1913,11 +2042,11 @@ def _normalize_rig_pipeline(pipeline, label):
     initial_delay = pipeline.get("captureFailureInitialDelay")
     max_delay = pipeline.get("captureFailureMaximumDelay")
     return {
-        "captureIntervalTicks": _parse_timespan_ticks(pipeline.get("captureInterval"), f"{label}.captureInterval"),
-        "dayExposureTicks": _parse_timespan_ticks(pipeline.get("dayExposure"), f"{label}.dayExposure"),
-        "nightExposureTicks": _parse_timespan_ticks(pipeline.get("nightExposure"), f"{label}.nightExposure"),
-        "dayGain": _require_number(pipeline.get("dayGain"), f"{label}.dayGain"),
-        "nightGain": _require_number(pipeline.get("nightGain"), f"{label}.nightGain"),
+        "captureIntervalTicks": _get_timespan_default(pipeline, "captureInterval", 0, f"{label}.captureInterval"),
+        "dayExposureTicks": _get_timespan_default(pipeline, "dayExposure", 0, f"{label}.dayExposure"),
+        "nightExposureTicks": _get_timespan_default(pipeline, "nightExposure", 0, f"{label}.nightExposure"),
+        "dayGain": _get_number_default(pipeline, "dayGain", 0.0, f"{label}.dayGain"),
+        "nightGain": _get_number_default(pipeline, "nightGain", 0.0, f"{label}.nightGain"),
         "envelope": _normalize_exposure_envelope(pipeline.get("envelope"), f"{label}.envelope"),
         "captureFailureInitialDelayTicks": (
             None if initial_delay is None else _parse_timespan_ticks(initial_delay, f"{label}.captureFailureInitialDelay")
@@ -1925,8 +2054,12 @@ def _normalize_rig_pipeline(pipeline, label):
         "captureFailureMaximumDelayTicks": (
             None if max_delay is None else _parse_timespan_ticks(max_delay, f"{label}.captureFailureMaximumDelay")
         ),
-        "cadenceMode": _parse_enum_value(
-            pipeline.get("cadenceMode", "MinimumStartInterval"), CAPTURE_CADENCE_MODES, f"{label}.cadenceMode"
+        "cadenceMode": _get_enum_default(
+            pipeline,
+            "cadenceMode",
+            CAPTURE_CADENCE_MODES["minimumstartinterval"],
+            CAPTURE_CADENCE_MODES,
+            f"{label}.cadenceMode",
         ),
     }
 
@@ -1945,16 +2078,18 @@ def _normalize_metering_policy(metering, label):
             for index, item in enumerate(excluded_raw)
         ]
     return {
-        "xStride": _require_int(metering.get("xStride", 16), f"{label}.xStride"),
-        "yStride": _require_int(metering.get("yStride", 16), f"{label}.yStride"),
+        "xStride": _get_int_default(metering, "xStride", 16, f"{label}.xStride"),
+        "yStride": _get_int_default(metering, "yStride", 16, f"{label}.yStride"),
         "region": _normalize_crop(metering.get("region"), f"{label}.region"),
         "excludedRegions": excluded,
-        "useImageCircle": _require_bool(metering.get("useImageCircle", True), f"{label}.useImageCircle"),
-        "saturationFraction": _require_number(
-            metering.get("saturationFraction", 0.98), f"{label}.saturationFraction"
+        "useImageCircle": _get_bool_default(metering, "useImageCircle", True, f"{label}.useImageCircle"),
+        "saturationFraction": _get_number_default(
+            metering, "saturationFraction", 0.98, f"{label}.saturationFraction"
         ),
-        "cfaSelection": _parse_flags_enum_value(
-            metering.get("cfaSelection", "Green"),
+        "cfaSelection": _get_flags_enum_default(
+            metering,
+            "cfaSelection",
+            CAPTURE_METERING_CFA_SELECTIONS["green"],
             CAPTURE_METERING_CFA_SELECTIONS,
             CAPTURE_METERING_CFA_ALL_MASK,
             f"{label}.cfaSelection",
@@ -1967,11 +2102,11 @@ def _normalize_solar_regimes(solar, label):
         return None
     require(isinstance(solar, dict), f"{label} is malformed")
     return {
-        "dayAltitudeThresholdDegrees": _require_number(
-            solar.get("dayAltitudeThresholdDegrees", 0.0), f"{label}.dayAltitudeThresholdDegrees"
+        "dayAltitudeThresholdDegrees": _get_number_default(
+            solar, "dayAltitudeThresholdDegrees", 0.0, f"{label}.dayAltitudeThresholdDegrees"
         ),
-        "nightAltitudeThresholdDegrees": _require_number(
-            solar.get("nightAltitudeThresholdDegrees", -12.0), f"{label}.nightAltitudeThresholdDegrees"
+        "nightAltitudeThresholdDegrees": _get_number_default(
+            solar, "nightAltitudeThresholdDegrees", -12.0, f"{label}.nightAltitudeThresholdDegrees"
         ),
     }
 
@@ -1981,8 +2116,8 @@ def _normalize_temperature_directive(directive, label):
         return None
     require(isinstance(directive, dict), f"{label} is malformed")
     return {
-        "mode": _parse_enum_value(
-            directive.get("mode", "Unspecified"), TEMPERATURE_CONTROL_MODES, f"{label}.mode"
+        "mode": _get_enum_default(
+            directive, "mode", TEMPERATURE_CONTROL_MODES["unspecified"], TEMPERATURE_CONTROL_MODES, f"{label}.mode"
         ),
         "targetC": _require_optional_number(directive.get("targetC"), f"{label}.targetC"),
     }
@@ -1999,11 +2134,19 @@ def _normalize_control_policy(policy, label):
     auto_gain = policy.get("autoGain")
     auto_exposure = policy.get("autoExposure")
     return {
-        "exposureControl": _parse_enum_value(
-            policy.get("exposureControl", "Unspecified"), AUTOMATIC_CONTROL_OWNERSHIPS, f"{label}.exposureControl"
+        "exposureControl": _get_enum_default(
+            policy,
+            "exposureControl",
+            AUTOMATIC_CONTROL_OWNERSHIPS["unspecified"],
+            AUTOMATIC_CONTROL_OWNERSHIPS,
+            f"{label}.exposureControl",
         ),
-        "gainControl": _parse_enum_value(
-            policy.get("gainControl", "Unspecified"), AUTOMATIC_CONTROL_OWNERSHIPS, f"{label}.gainControl"
+        "gainControl": _get_enum_default(
+            policy,
+            "gainControl",
+            AUTOMATIC_CONTROL_OWNERSHIPS["unspecified"],
+            AUTOMATIC_CONTROL_OWNERSHIPS,
+            f"{label}.gainControl",
         ),
         "metering": _normalize_metering_policy(policy.get("metering"), f"{label}.metering"),
         "solarRegimes": _normalize_solar_regimes(policy.get("solarRegimes"), f"{label}.solarRegimes"),
@@ -2020,20 +2163,18 @@ def _normalize_control_policy(policy, label):
 
 
 def _normalize_profile_version(rig, label):
-    return _require_string_default(rig, "profileVersion", "unversioned", f"{label}.profileVersion")
+    return _get_string_default(rig, "profileVersion", "unversioned", f"{label}.profileVersion")
 
 
 def _normalize_boundary(boundary, label):
     require(isinstance(boundary, dict), f"{label} is missing or malformed")
     local_time = boundary.get("localTime")
     fallback = boundary.get("noEventFallbackLocalTime")
-    offset = boundary.get("offset")
-    day_offset = boundary.get("dayOffset", 0)
     return {
         "kind": _parse_enum_value(boundary.get("kind"), SCHEDULE_BOUNDARY_KINDS, f"{label}.kind"),
         "localTime": None if local_time is None else _parse_timeonly_ticks(local_time, f"{label}.localTime"),
-        "offset": 0 if offset is None else _parse_timespan_ticks(offset, f"{label}.offset"),
-        "dayOffset": _require_int(day_offset, f"{label}.dayOffset"),
+        "offset": _get_timespan_default(boundary, "offset", 0, f"{label}.offset"),
+        "dayOffset": _get_int_default(boundary, "dayOffset", 0, f"{label}.dayOffset"),
         "noEventFallbackLocalTime": (
             None if fallback is None else _parse_timeonly_ticks(fallback, f"{label}.noEventFallbackLocalTime")
         ),
@@ -2050,11 +2191,15 @@ def _normalize_setpoint_profiles(profiles, label):
         require(isinstance(profile_id, str) and bool(profile_id), f"{item_label}.id is invalid")
         normalized.append({
             "id": profile_id,
-            "exposureTicks": _parse_timespan_ticks(entry.get("exposure"), f"{item_label}.exposure"),
-            "gain": _require_number(entry.get("gain"), f"{item_label}.gain"),
-            "captureIntervalTicks": _parse_timespan_ticks(entry.get("captureInterval"), f"{item_label}.captureInterval"),
-            "cadenceMode": _parse_enum_value(
-                entry.get("cadenceMode", "MinimumStartInterval"), CAPTURE_CADENCE_MODES, f"{item_label}.cadenceMode"
+            "exposureTicks": _get_timespan_default(entry, "exposure", 0, f"{item_label}.exposure"),
+            "gain": _get_number_default(entry, "gain", 0.0, f"{item_label}.gain"),
+            "captureIntervalTicks": _get_timespan_default(entry, "captureInterval", 0, f"{item_label}.captureInterval"),
+            "cadenceMode": _get_enum_default(
+                entry,
+                "cadenceMode",
+                CAPTURE_CADENCE_MODES["minimumstartinterval"],
+                CAPTURE_CADENCE_MODES,
+                f"{item_label}.cadenceMode",
             ),
             "targetFps": _require_optional_number(entry.get("targetFps"), f"{item_label}.targetFps"),
         })
@@ -2073,7 +2218,7 @@ def _normalize_weekly_windows(windows, label):
         require(isinstance(profile_id, str) and bool(profile_id), f"{item_label}.setpointProfileId is invalid")
         normalized.append({
             "id": window_id,
-            "day": _parse_enum_value(entry.get("day"), DAYS_OF_WEEK, f"{item_label}.day"),
+            "day": _get_enum_default(entry, "day", DAYS_OF_WEEK["sunday"], DAYS_OF_WEEK, f"{item_label}.day"),
             "start": _normalize_boundary(entry.get("start"), f"{item_label}.start"),
             "end": _normalize_boundary(entry.get("end"), f"{item_label}.end"),
             "setpointProfileId": profile_id,
@@ -2091,7 +2236,7 @@ def _normalize_date_exceptions(rules, label):
         require(isinstance(entry, dict), f"{item_label} is malformed")
         rule_id = _require_nonempty_string(entry.get("id"), f"{item_label}.id")
         parsed_date = _parse_dateonly(entry.get("date"), f"{item_label}.date")
-        force_closed = _require_bool(entry.get("forceClosed", False), f"{item_label}.forceClosed")
+        force_closed = _get_bool_default(entry, "forceClosed", False, f"{item_label}.forceClosed")
         raw_windows = entry.get("windows")
         windows = []
         if raw_windows is not None:
@@ -2142,7 +2287,7 @@ def _normalize_schedule(schedule, label):
         "weeklyWindows": _normalize_weekly_windows(schedule.get("weeklyWindows"), f"{label}.weeklyWindows"),
         "dateExceptions": _normalize_date_exceptions(schedule.get("dateExceptions"), f"{label}.dateExceptions"),
         "blackouts": _normalize_blackouts(schedule.get("blackouts"), f"{label}.blackouts"),
-        "legacyAlwaysOpen": _require_bool(schedule.get("legacyAlwaysOpen", False), f"{label}.legacyAlwaysOpen"),
+        "legacyAlwaysOpen": _get_bool_default(schedule, "legacyAlwaysOpen", False, f"{label}.legacyAlwaysOpen"),
         "legacySetpointProfileId": _require_optional_string(
             schedule.get("legacySetpointProfileId"), f"{label}.legacySetpointProfileId"
         ),
@@ -2179,8 +2324,14 @@ def _extract_expected_fixture_identity(fixture_config):
     profile_version = _normalize_profile_version(rig, "fixture rig")
     schedule = _normalize_schedule(fixture_config.get("schedule"), "fixture schedule")
     expected_interval_ticks = 20 * 10_000_000
-    require(all(entry["captureIntervalTicks"] == expected_interval_ticks for entry in schedule["setpointProfiles"]),
-            "camera fixture must specify a 00:00:20 captureInterval for every setpoint profile")
+    require(
+        all(
+            entry["captureIntervalTicks"] == expected_interval_ticks
+            and entry["cadenceMode"] == CAPTURE_CADENCE_MODES["minimumstartinterval"]
+            for entry in schedule["setpointProfiles"]
+        ),
+        "camera fixture must specify a 00:00:20 MinimumStartInterval cadence for every setpoint profile",
+    )
     return {
         "moduleType": module["type"],
         "cameraId": camera_id,
@@ -2226,11 +2377,15 @@ def _equipment_differs(active_profile, expected):
 
 def _encode_sensor_for_equipment_api(sensor):
     encoded = dict(sensor)
-    encoded["colorMode"] = _parse_enum_value(encoded.get("colorMode"), SENSOR_COLOR_MODES, "sensor.colorMode")
-    encoded["pixelFormat"] = _parse_enum_value(encoded.get("pixelFormat"), CAMERA_PIXEL_FORMAT_ENUM, "sensor.pixelFormat")
-    if "responseMode" in encoded and encoded["responseMode"] is not None:
+    encoded["colorMode"] = _get_enum_default(
+        encoded, "colorMode", SENSOR_COLOR_MODES["mono"], SENSOR_COLOR_MODES, "sensor.colorMode"
+    )
+    encoded["pixelFormat"] = _get_enum_default(
+        encoded, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, "sensor.pixelFormat"
+    )
+    if "responseMode" in encoded:
         encoded["responseMode"] = _parse_enum_value(encoded["responseMode"], SENSOR_RESPONSE_MODES, "sensor.responseMode")
-    if "byteOrder" in encoded and encoded["byteOrder"] is not None:
+    if "byteOrder" in encoded:
         encoded["byteOrder"] = _parse_enum_value(encoded["byteOrder"], SAMPLE_BYTE_ORDERS, "sensor.byteOrder")
     return encoded
 
@@ -2239,27 +2394,43 @@ def _encode_readout_for_equipment_api(readout):
     if readout is None:
         return None
     encoded = dict(readout)
-    encoded["binningAlgorithm"] = _parse_enum_value(
-        encoded.get("binningAlgorithm"), FRAME_BINNING_ALGORITHMS, "readout.binningAlgorithm"
+    encoded["binningAlgorithm"] = _get_enum_default(
+        encoded,
+        "binningAlgorithm",
+        FRAME_BINNING_ALGORITHMS["identityv1"],
+        FRAME_BINNING_ALGORITHMS,
+        "readout.binningAlgorithm",
     )
-    encoded["pixelFormat"] = _parse_enum_value(encoded.get("pixelFormat"), CAMERA_PIXEL_FORMAT_ENUM, "readout.pixelFormat")
-    encoded["packing"] = _parse_enum_value(encoded.get("packing"), FRAME_SAMPLE_PACKINGS, "readout.packing")
-    encoded["storedCodeTransform"] = _parse_enum_value(
-        encoded.get("storedCodeTransform"), FRAME_STORED_CODE_TRANSFORMS, "readout.storedCodeTransform"
+    encoded["pixelFormat"] = _get_enum_default(
+        encoded, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, "readout.pixelFormat"
     )
-    encoded["levelCodeSpace"] = _parse_enum_value(
-        encoded.get("levelCodeSpace"), FRAME_LEVEL_CODE_SPACES, "readout.levelCodeSpace"
+    encoded["packing"] = _get_enum_default(
+        encoded, "packing", FRAME_SAMPLE_PACKINGS["bytealigned"], FRAME_SAMPLE_PACKINGS, "readout.packing"
     )
-    if "byteOrder" in encoded and encoded["byteOrder"] is not None:
+    encoded["storedCodeTransform"] = _get_enum_default(
+        encoded,
+        "storedCodeTransform",
+        FRAME_STORED_CODE_TRANSFORMS["identityv1"],
+        FRAME_STORED_CODE_TRANSFORMS,
+        "readout.storedCodeTransform",
+    )
+    encoded["levelCodeSpace"] = _get_enum_default(
+        encoded,
+        "levelCodeSpace",
+        FRAME_LEVEL_CODE_SPACES["nativesample"],
+        FRAME_LEVEL_CODE_SPACES,
+        "readout.levelCodeSpace",
+    )
+    if "byteOrder" in encoded:
         encoded["byteOrder"] = _parse_enum_value(encoded["byteOrder"], SAMPLE_BYTE_ORDERS, "readout.byteOrder")
-    if "cfaPattern" in encoded and encoded["cfaPattern"] is not None:
+    if "cfaPattern" in encoded:
         encoded["cfaPattern"] = _parse_enum_value(encoded["cfaPattern"], CFA_PATTERNS, "readout.cfaPattern")
     return encoded
 
 
 def _encode_optics_for_equipment_api(optics):
     encoded = dict(optics)
-    if "lensKind" in encoded and encoded["lensKind"] is not None:
+    if "lensKind" in encoded:
         encoded["lensKind"] = _parse_enum_value(encoded["lensKind"], LENS_KINDS, "optics.lensKind")
     return encoded
 
@@ -2685,7 +2856,7 @@ def activate_camera_fixture(
     try:
         # 1. Authenticate as the site owner and complete mandatory password replacement.
         active_password = _authenticate_owner(
-            client, host, port, owner_email, temporary_password, allow_password_replacement=True,
+            client, client.host, port, owner_email, temporary_password, allow_password_replacement=True,
         )
 
         # 2. Inspect schedule state and determine whether the installed fixture needs activation.
@@ -2782,7 +2953,7 @@ def activate_camera_fixture(
             restart_host()
             client = _OwnerOperatorClient(host, port, deadline=deadline)
             _authenticate_owner(
-                client, host, port, owner_email, active_password, allow_password_replacement=False,
+                client, client.host, port, owner_email, active_password, allow_password_replacement=False,
             )
             _wait_named_rig_committed(client, rig_revision_id)
             rig_reconciled = True
@@ -2911,22 +3082,43 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     else:
         fixture_config = None
 
-    def restart_installed_agent():
+    def _remaining_restart_budget():
         remaining = activation_deadline - time.monotonic()
         require(remaining > 0, "installed CameraAgent named-rig restart deadline elapsed")
-        require(docker.owns("container", docker.inspect("container", app)),
-                "CameraAgent ownership changed before named-rig restart")
-        docker.run("container", "stop", app, seconds=min(60, max(5, int(remaining))))
-        docker.run("container", "start", app)
-        ready_budget = max(1, min(120, activation_deadline - time.monotonic()))
-        restarted = retry(agent.ready, ready_budget,
-                          "installed CameraAgent did not become ready after named-rig restart")
-        if args.phase == "campaign":
-            require(restarted["inForce"] and not restarted["resumed"],
-                    "installed CameraAgent did not retain its first-boot pause after named-rig restart")
-        healthy_budget = max(1, min(120, activation_deadline - time.monotonic()))
-        wait_healthy(docker, app, healthy_budget,
-                     "installed CameraAgent did not become healthy after named-rig restart")
+        return remaining
+
+    def _ready_within_activation_deadline():
+        _remaining_restart_budget()
+        if isinstance(agent, Agent):
+            return agent.ready(deadline=activation_deadline)
+        return agent.ready()
+
+    def restart_installed_agent():
+        try:
+            inspect_budget = min(30.0, _remaining_restart_budget())
+            require(docker.owns("container", docker.inspect("container", app, seconds=inspect_budget)),
+                    "CameraAgent ownership changed before named-rig restart")
+
+            stop_budget = min(60.0, _remaining_restart_budget())
+            docker.run("container", "stop", "-t", str(max(0, int(stop_budget))), app, seconds=stop_budget)
+
+            start_budget = min(30.0, _remaining_restart_budget())
+            docker.run("container", "start", app, seconds=start_budget)
+
+            ready_budget = min(120.0, _remaining_restart_budget())
+            restarted = retry(_ready_within_activation_deadline, ready_budget,
+                              "installed CameraAgent did not become ready after named-rig restart")
+            _remaining_restart_budget()
+            if args.phase == "campaign":
+                require(restarted["inForce"] and not restarted["resumed"],
+                        "installed CameraAgent did not retain its first-boot pause after named-rig restart")
+
+            healthy_budget = min(120.0, _remaining_restart_budget())
+            wait_healthy(docker, app, healthy_budget,
+                         "installed CameraAgent did not become healthy after named-rig restart")
+            _remaining_restart_budget()
+        except subprocess.TimeoutExpired:
+            raise QualificationError("installed CameraAgent named-rig restart deadline elapsed") from None
 
     activate_camera_fixture(
         port,
