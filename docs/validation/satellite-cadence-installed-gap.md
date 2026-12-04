@@ -13,27 +13,27 @@ Centered publication has its own clock starting at committed window closure.
 The [installed ServerGC requalification][installed-server-gc] covers the
 sustained ISS-only W1/W2 workload after the Silo and centered-stack
 remediations. The [combined installed Linux x64 qualification][combined-qual]
-now adds 12 paired W1/W2 measurements (including two independent Before and two
-independent After repeat runs on both `W1 satellite` and `W2 satellite`)
-combining installed stock Silo (`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the
-full 16,754-object orbital survey, crowded-sky 64-track/48-candidate limits,
-six deliberately degraded exposures, and ordinary retention/refresh/planning
-contention—along with the atomic batch-reservation fix that reduced
-`W1 satellite` healthy latency-deadline misses from 3/19 / 0/19 to 0/19 in both
-After runs (`19/25` and `17/25` complete with 2 horizon-crossing `ClippedTrack`
-outcomes on Run 2 at `1.75–1.76 s`, crowded-sky max down from 6.420 s / 4.832 s
-to 2.229 s / 1.996 s, healthy installed max 2.299 s / 1.996 s, and process CPU
-down from 251.33 s / 214.62 s to 187.36 s / 171.75 s), `W2 satellite` healthy
-misses (both installed and strict combined-with-survey) from 3/19 / 3/19 to
-0/19 in both After runs (`19/25` complete, installed terminal max down from
-8.361 s / 7.312 s to 3.179 s / 3.329 s, healthy and crowded-sky max down to
-2.434 s / 2.470 s, process CPU down from 277.42 s / 261.16 s to 223.87 s /
-230.81 s, managed allocations down from 86.21 / 87.27 GiB to 60.85 / 76.91 GiB,
-and `0` incomplete survey batches across all 96 W2 satellite surveys), and
-`W2 baseline` healthy misses from 3/25 to 0/25 (while pre-existing W1
-batched-survey `IncompleteInterval` edge cases and host-dependent `VmHWM`
-headroom remain tracked). The short installed runs and
-code audit below document the earlier baseline gap.
+now adds 12 interleaved paired W1/W2 measurements (including two independent
+Before and two independent After repeat runs on both `W1 satellite` and
+`W2 satellite`) combining installed stock Silo (`MINIO_FS_OSYNC=on`,
+`DOTNET_gcServer=1`), the full 16,754-object orbital survey, crowded-sky
+64-track/48-candidate limits, six deliberately degraded exposures, and ordinary
+retention/refresh/planning contention—along with the atomic batch-reservation
+fix that reduced `W1 satellite` healthy installed misses from 1/19 / 0/19 to
+0/19 in both After runs (`19/25` complete installed in both, crowded-sky max
+down from 5.077 s / 4.662 s to 1.868 s / 2.699 s, healthy installed max
+1.989 s / 2.877 s, and mean process CPU down from 204.88 s to 191.13 s),
+`W2 satellite` healthy misses (both installed and strict combined-with-survey)
+from 3/19 / 6/19 to 0/19 in both After runs (`19/25` complete, installed
+terminal max down from 6.583 s / 12.584 s to 3.256 s / 3.260 s, healthy and
+crowded-sky max down to 2.440 s / 2.486 s, process CPU down from
+250.44 s / 361.83 s to 231.70 s / 228.93 s, `VmHWM` down from
+1.530 / 1.619 GiB to 1.455 / 1.458 GiB, centered `closureToBaseMs` down from
+2.645 s / 3.963 s to 2.594 s / 2.759 s, and `0` incomplete survey batches
+across all 96 W2 satellite surveys), and `W2 baseline` healthy misses from
+3/25 to 0/25 (while pre-existing W1 batched-survey `IncompleteInterval`
+occurrences and host-dependent `VmHWM` headroom remain tracked). The short
+installed runs and code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with

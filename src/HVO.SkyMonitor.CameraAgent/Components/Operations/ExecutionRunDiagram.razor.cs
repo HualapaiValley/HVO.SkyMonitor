@@ -215,8 +215,8 @@ public sealed partial class ExecutionRunDiagram : SiteTimeComponent, IAsyncDispo
         }
     }
     internal static string StageKey(TransientStageEvent stage) => $"{stage.CandidateId}:{stage.StageKey}:{stage.RecordedUtc.ToString("O", CultureInfo.InvariantCulture)}";
-    private static int StageRank(string key) => key switch { "frame-staged" => 0, "causal-scan" => 1, "candidate-allocated" => 2, "candidate-persisted" => 3, "event-finalized" or "relay-pending" => 4, "central-acknowledged" => 5, _ => 6 };
-    internal static string TransientName(string key) => key switch { "frame-staged" => "Durable frame window", "causal-scan" => "Causal candidate scan", "candidate-allocated" => "Candidate allocated", "candidate-persisted" => "Persist candidate", "event-finalized" => "Retain event evidence", "relay-pending" => "Relay queued", "central-acknowledged" => "Acknowledged", _ => key };
+    private static int StageRank(string key) => key switch { "frame-staged" => 0, "causal-scan" => 1, "causal-history-retired" => 2, "candidate-allocated" => 3, "candidate-persisted" => 4, "event-finalized" or "relay-pending" => 5, "central-acknowledged" => 6, _ => 7 };
+    internal static string TransientName(string key) => key switch { "frame-staged" => "Durable frame window", "causal-scan" => "Causal candidate scan", "causal-history-retired" => "Causal history retired", "candidate-allocated" => "Candidate allocated", "candidate-persisted" => "Persist candidate", "event-finalized" => "Retain event evidence", "relay-pending" => "Relay queued", "central-acknowledged" => "Acknowledged", _ => key };
     // Milestone states are free-form strings written by several producers, and the central
     // acknowledgement writer records the lowercase "acknowledged". Match the recorded vocabulary
     // case-insensitively so a genuinely recorded success is never shown as pending.
@@ -226,10 +226,10 @@ public sealed partial class ExecutionRunDiagram : SiteTimeComponent, IAsyncDispo
     };
     private static bool StageSucceeded(TransientStageEvent stage) => SucceededMilestoneStates.Contains(stage.State);
     private static string TransientStatus(TransientStageEvent stage) => StageSucceeded(stage) ? "success"
-        : stage.State is "not-succeeded" or "quarantined" ? "warning" : "pending";
+        : stage.State is "not-succeeded" or "quarantined" or "optional-pressure" ? "warning" : "pending";
     private static bool IsRecordedPredecessor(TransientStageEvent previous, TransientStageEvent current) => ((previous.StageKey, current.StageKey) switch
     {
-        ("frame-staged", "causal-scan") or ("candidate-allocated", "candidate-persisted") => true,
+        ("frame-staged", "causal-scan") or ("causal-scan", "causal-history-retired") or ("candidate-allocated", "candidate-persisted") => true,
         ("candidate-persisted", "event-finalized") or ("candidate-persisted", "relay-pending") or ("relay-pending", "central-acknowledged") => previous.State is not "not-succeeded" and not "quarantined",
         _ => false
     });

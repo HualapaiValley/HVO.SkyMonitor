@@ -722,6 +722,30 @@ public sealed class ProcessingExecutionPagesTests
     }
 
     [TestMethod]
+    public void RunDiagram_CausalHistoryRetiredRendersFriendlyTitleAndWarningStatus()
+    {
+        using var context = new BunitContext();
+        ConfigureDiagram(context);
+        var events = new TransientStageEvent[]
+        {
+            new("frame-staged", null, "succeeded", "raw_captures", Now),
+            new("causal-scan", null, "succeeded", "transient_worker_frames", Now.AddSeconds(1)),
+            new("causal-history-retired", null, "optional-pressure", "raw_capture_stage_events", Now.AddSeconds(2))
+        };
+        var cut = context.Render<ExecutionRunDiagram>(parameters => parameters
+            .Add(component => component.Nodes, [])
+            .Add(component => component.TransientEnabled, true)
+            .Add(component => component.TransientEvents, events));
+
+        Assert.AreEqual("Causal history retired", ExecutionRunDiagram.TransientName("causal-history-retired"));
+        var nodes = cut.FindAll(".run-diagram__transient-node");
+        Assert.HasCount(3, nodes);
+        Assert.AreEqual("Causal history retired", nodes[2].QuerySelector(".node-heading strong")!.TextContent);
+        Assert.IsTrue(nodes[2].ClassList.Contains("run-diagram__transient-node--attention"));
+        StringAssert.Contains(nodes[2].InnerHtml, "status-icon warning", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public void DetailPage_ShowsRecordedRetentionSeparatelyFromAvailability()
     {
         using var context = new BunitContext();

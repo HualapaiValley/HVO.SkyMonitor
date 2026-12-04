@@ -869,8 +869,16 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 centered.Window?.Contributors.Length ?? 0,
                 centered.Window?.LaterSlotState?.ToString(),
                 centered.Window?.ArrivedToClosure?.TotalMilliseconds,
+                centered.Window?.ClosureToSettled.TotalMilliseconds,
+                centered.Window?.SettledToBase.TotalMilliseconds,
                 centered.Window?.ClosureToBase.TotalMilliseconds,
-                centered.Window?.Layers.SingleOrDefault()?.ClosureToDrawable.TotalMilliseconds),
+                centered.Window is { ArrivedToClosure: { } arrToClose }
+                    ? arrToClose.TotalMilliseconds + centered.Window.ClosureToBase.TotalMilliseconds
+                    : null,
+                centered.Window?.Layers.SingleOrDefault()?.ClosureToDrawable.TotalMilliseconds,
+                centered.Window is { } cw && cw.Layers.SingleOrDefault() is { } layer
+                    ? layer.ClosureToDrawable.TotalMilliseconds - cw.ClosureToBase.TotalMilliseconds
+                    : null),
             new ResourceSummary(
                 drain.TotalMilliseconds,
                 drain <= DrainBudget,
@@ -1389,7 +1397,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         LatencySummary CausalAssociationMs);
 
     private sealed record CenteredSummary(string Outcome, string? Kind, int Contributors, string? LaterSlotState,
-        double? ArrivalToClosureMs, double? ClosureToBaseMs, double? ClosureToReferenceLayerMs);
+        double? ArrivalToClosureMs, double? ClosureToSettledMs, double? SettledToBaseMs,
+        double? ClosureToBaseMs, double? ArrivalToBaseMs, double? ClosureToReferenceLayerMs, double? BaseToReferenceLayerMs);
 
     private sealed record ResourceSummary(
         double DrainMs,

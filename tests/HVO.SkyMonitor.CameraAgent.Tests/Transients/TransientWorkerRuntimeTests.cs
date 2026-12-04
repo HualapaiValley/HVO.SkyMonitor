@@ -23,6 +23,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Logging;
 using HVO.SkyMonitor.CameraAgent.Tests.Contracts;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
@@ -2847,6 +2848,222 @@ public sealed partial class TransientWorkerRuntimeTests
         finally
         {
             Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task Edge_IdleHistoryRetirement_LogsEvent2252OnlyAfterCommitAndNotOnRollback()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            "hvo-tr-d8-evt2252",
+            Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            var largeConfig = CreateConfiguration(width: 320, height: 320); // 204,800 B/frame
+            var smallConfig = CreateConfiguration(width: 192, height: 192); // 73,728 B/frame
+
+            using (var initialProvider = CreateProvider(
+                       root,
+                       timeProvider: time,
+                       optionalMaximumPendingCount: 8,
+                       optionalMaximumPendingBytes: 100_000_000))
+            {
+                initialProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(largeConfig);
+                await StageVirtualFramesAsync(
+                    initialProvider,
+                    largeConfig,
+                    epoch,
+                    frameCount: 2,
+                    candidatesPerFrame: static _ => (0, 0)).ConfigureAwait(false);
+                var worker = initialProvider.GetRequiredService<TransientWorkerService>();
+                Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+                Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+                Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            }
+            SqliteConnection.ClearAllPools();
+
+            var distributionOptions = new CaptureDistributionOptions
+            {
+                OptionalMaximumPendingCount = 8,
+                OptionalMaximumPendingBytes = 350_000,
+                OptionalMaximumOldestAgeMinutes = 60,
+                PressureRecoveryPercent = 80
+            };
+            var laneDefinitions = new CaptureLanePolicy(Microsoft.Extensions.Options.Options.Create(new CameraAgentHostOptions
+            {
+                CaptureDistribution = distributionOptions,
+                TransientDetection = new TransientDetectionOptions { Mode = TransientOperatingMode.Edge }
+            })).Definitions;
+
+            static RawIngressJournalEntry CreateJournalEntry(
+                string agentId,
+                long sequence,
+                long payloadLength,
+                DateTimeOffset durableIngressUtc)
+            {
+                var captureId = Guid.NewGuid();
+                var artifactId = Guid.NewGuid();
+                var manifestJson = Encoding.UTF8.GetBytes($"{{\"seq\":{sequence}}}");
+                var payloadHash = Convert.ToHexString(SHA256.HashData(manifestJson));
+                return new RawIngressJournalEntry(
+                    agentId,
+                    sequence,
+                    captureId,
+                    artifactId,
+                    payloadHash,
+                    CaptureContractJson.ComputeManifestSha256(manifestJson),
+                    payloadHash,
+                    PayloadLength: payloadLength,
+                    PayloadRelativePath: $"raw/2025/01/15/{artifactId:N}.raw",
+                    SidecarRelativePath: $"raw/2025/01/15/{artifactId:N}.json",
+                    ManifestJson: manifestJson,
+                    ExposureStartedUtc: durableIngressUtc.AddSeconds(-1),
+                    DurableIngressUtc: durableIngressUtc);
+            }
+
+            var logRecorder = new IdleHistoryLogRecorder();
+            var dbPath = Path.Combine(root, "journal", "raw-ingress.db");
+
+            // 1. Rollback before transaction commit must NOT emit EventId 2252 and must preserve idle history.
+            var rollbackJournal = new SqliteRawCaptureJournal(
+                dbPath,
+                busyTimeoutSeconds: 5,
+                faultInjector: new ThrowAtFaultPointInjector(RawIngressFaultPoint.BeforeJournalTransactionCommit),
+                distributionOptions: distributionOptions,
+                utcNow: time.GetUtcNow,
+                logger: logRecorder);
+            var entry3 = CreateJournalEntry(smallConfig.AgentId!, 3, 73_728, time.GetUtcNow().AddSeconds(-5));
+            var reserved = await rollbackJournal.ReserveIdentityAsync(
+                entry3.AgentId, entry3.CaptureId, entry3.ArtifactId, CancellationToken.None).ConfigureAwait(false);
+            entry3 = entry3 with { CaptureSequence = reserved.CaptureSequence };
+            await Assert.ThrowsExactlyAsync<IOException>(
+                () => rollbackJournal.CommitAsync(entry3, null, null, laneDefinitions, CancellationToken.None))
+                .ConfigureAwait(false);
+
+            Assert.IsFalse(
+                logRecorder.Entries.Any(static item => item.EventId.Id == 2252),
+                "EventId 2252 must not be emitted when the journal transaction rolls back.");
+            using (var afterRollback = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(2L, await ScalarAsync(
+                    afterRollback,
+                    "SELECT COUNT(*) FROM raw_captures WHERE capture_sequence IN (1, 2) AND retention_hold = 1;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterRollback,
+                    "SELECT COUNT(*) FROM raw_capture_stage_events WHERE stage_key = 'causal-history-retired';")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterRollback,
+                    "SELECT COUNT(*) FROM raw_captures WHERE capture_sequence = 3;")
+                    .ConfigureAwait(false));
+            }
+
+            // 2. Successful CommitAsync emits EventId 2252 once after commit with accurate counts and bytes.
+            var commitJournal = new SqliteRawCaptureJournal(
+                dbPath,
+                busyTimeoutSeconds: 5,
+                distributionOptions: distributionOptions,
+                utcNow: time.GetUtcNow,
+                logger: logRecorder);
+            Assert.AreEqual(
+                RawIngressOutcome.Committed,
+                await commitJournal.CommitAsync(entry3, null, null, laneDefinitions, CancellationToken.None).ConfigureAwait(false));
+
+            var commitEvents = logRecorder.Entries.Where(static item => item.EventId.Id == 2252).ToList();
+            Assert.HasCount(1, commitEvents);
+            Assert.AreEqual(LogLevel.Information, commitEvents[0].Level);
+            StringAssert.Contains(commitEvents[0].Message, "1 idle transient history frame(s)", StringComparison.Ordinal);
+            StringAssert.Contains(commitEvents[0].Message, "204800 bytes", StringComparison.Ordinal);
+            StringAssert.Contains(commitEvents[0].Message, "73728-byte capture", StringComparison.Ordinal);
+            StringAssert.Contains(commitEvents[0].Message, "350000-byte", StringComparison.Ordinal);
+
+            // 3. Successful RecoverAsync on an idle history database also emits EventId 2252 after commit.
+            var recoverRoot = Path.Combine(root, "recover");
+            using (var recoverProvider = CreateProvider(
+                       recoverRoot,
+                       timeProvider: time,
+                       optionalMaximumPendingCount: 8,
+                       optionalMaximumPendingBytes: 100_000_000))
+            {
+                recoverProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(largeConfig);
+                await StageVirtualFramesAsync(
+                    recoverProvider,
+                    largeConfig,
+                    epoch,
+                    frameCount: 2,
+                    candidatesPerFrame: static _ => (0, 0)).ConfigureAwait(false);
+                var worker = recoverProvider.GetRequiredService<TransientWorkerService>();
+                Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+                Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+                Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            }
+            SqliteConnection.ClearAllPools();
+
+            var recoverJournal = new SqliteRawCaptureJournal(
+                Path.Combine(recoverRoot, "journal", "raw-ingress.db"),
+                busyTimeoutSeconds: 5,
+                distributionOptions: distributionOptions,
+                utcNow: time.GetUtcNow,
+                logger: logRecorder);
+            var entry4 = CreateJournalEntry(smallConfig.AgentId!, 3, 73_728, time.GetUtcNow().AddSeconds(-2));
+            Assert.AreEqual(
+                RawIngressOutcome.Committed,
+                await recoverJournal.RecoverAsync(entry4, laneDefinitions, CancellationToken.None).ConfigureAwait(false));
+
+            var allEvents = logRecorder.Entries.Where(static item => item.EventId.Id == 2252).ToList();
+            Assert.HasCount(2, allEvents);
+            Assert.AreEqual(LogLevel.Information, allEvents[1].Level);
+            StringAssert.Contains(allEvents[1].Message, "1 idle transient history frame(s)", StringComparison.Ordinal);
+            StringAssert.Contains(allEvents[1].Message, "73728-byte capture", StringComparison.Ordinal);
+            using var afterRecover = await OpenAsync(recoverRoot).ConfigureAwait(false);
+            Assert.AreEqual(1L, await ScalarAsync(
+                afterRecover,
+                "SELECT COUNT(*) FROM raw_capture_stage_events WHERE stage_key = 'causal-history-retired' AND state = 'optional-pressure';")
+                .ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    private sealed class ThrowAtFaultPointInjector(RawIngressFaultPoint target) : IRawIngressFaultInjector
+    {
+        public bool IsEnabled(RawIngressFaultPoint point) => point == target;
+
+        public void Inject(RawIngressFaultPoint point)
+        {
+            if (point == target)
+            {
+                throw new IOException($"Injected fault at {point}.");
+            }
+        }
+    }
+
+    private sealed class IdleHistoryLogRecorder : ILogger
+    {
+        private readonly List<(EventId EventId, LogLevel Level, string Message)> _entries = [];
+
+        public IReadOnlyList<(EventId EventId, LogLevel Level, string Message)> Entries => _entries;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull
+            => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            _entries.Add((eventId, logLevel, formatter(state, exception)));
         }
     }
 

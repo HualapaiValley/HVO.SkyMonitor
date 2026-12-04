@@ -988,6 +988,7 @@ public sealed partial class SiloStockStoreTests
             var arrivalToClosure = MeasureCadenceClosure(arrivals, center, later, closure.EvidenceCutoffUtc.Value, closure.DeadlineUtc, closed);
             var settled = await WaitCadenceAsync(async ct => await windows.ReadAsync(entry.CaptureId, ct).ConfigureAwait(false)
                 is { IsTerminal: true } window ? window : null, token).ConfigureAwait(false);
+            var settledAt = Stopwatch.GetTimestamp();
             var current = await WaitCadenceAsync(async ct =>
             {
                 var candidates = await views.ReadArchiveAsync(entry.CaptureId, ct).ConfigureAwait(false);
@@ -1049,7 +1050,8 @@ public sealed partial class SiloStockStoreTests
                 revisions.Add(ready);
             }
             return new(entry.CaptureId, definition.Kind, later.State, arrivalToClosure,
-                Stopwatch.GetElapsedTime(closed, baseVisible), contributors, layers, revisions);
+                Stopwatch.GetElapsedTime(closed, baseVisible), contributors, layers, revisions,
+                Stopwatch.GetElapsedTime(closed, settledAt), Stopwatch.GetElapsedTime(settledAt, baseVisible));
         }
 
         public async Task AssertCenteredExactAsync(CenteredView view, CancellationToken token)
@@ -1193,7 +1195,8 @@ public sealed partial class SiloStockStoreTests
         CadencePrediction? Prediction, CadenceAssessment? Assessment);
     internal sealed record CadenceLayer(Guid Source, string Revision, TimeSpan ClosureToDrawable);
     internal sealed record CadenceCentered(Guid Reference, CenteredViewKind Kind, CenteredWindowSlotState? LaterSlotState,
-        TimeSpan? ArrivedToClosure, TimeSpan ClosureToBase, Guid[] Contributors, List<CadenceLayer> Layers, List<CenteredView> Revisions);
+        TimeSpan? ArrivedToClosure, TimeSpan ClosureToBase, Guid[] Contributors, List<CadenceLayer> Layers, List<CenteredView> Revisions,
+        TimeSpan ClosureToSettled, TimeSpan SettledToBase);
     internal sealed record CadenceResources(long Timestamp, long LaneCount, long LaneBytes, int RawCount, long RawBytes,
         long TransientCount, long CandidateCount, int SiloGroups, long SpoolBytes, TimeSpan Oldest, long WorkingSet)
     {
