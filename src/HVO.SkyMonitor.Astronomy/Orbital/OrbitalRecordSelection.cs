@@ -21,6 +21,7 @@ public sealed class OrbitalSelectionPolicy
     public IReadOnlyList<OrbitalSourcePriority> Sources { get; }
     public bool AllowStaleDiagnostics { get; }
     public string IdentitySha256 { get; }
+    private readonly Dictionary<string, int> ranks;
 
     public OrbitalSelectionPolicy(IEnumerable<OrbitalSourcePriority> sources, bool allowStaleDiagnostics = false)
     {
@@ -30,9 +31,12 @@ public sealed class OrbitalSelectionPolicy
             items.All(static s => s is not null && OrbitalContract.Dataset(s.SourceDataset) && s.Priority >= 0) &&
             items.Select(static s => s.SourceDataset).Distinct(StringComparer.Ordinal).Count() == items.Length, "selection-source-ranking");
         Sources = Array.AsReadOnly(items.OrderBy(static s => s.SourceDataset, StringComparer.Ordinal).ToArray());
+        ranks = items.ToDictionary(static s => s.SourceDataset, static s => s.Priority, StringComparer.Ordinal);
         AllowStaleDiagnostics = allowStaleDiagnostics;
         IdentitySha256 = OrbitalContract.Hash(new { Version, MinimumEpochOffsetHours, StaleAbsoluteAgeHours, MaximumEpochOffsetHours, AllowStaleDiagnostics, Sources });
     }
+
+    internal bool TryGetPriority(string source, out int priority) => ranks.TryGetValue(source, out priority);
 }
 
 public enum OrbitalSelectionEligibility { Eligible, MissingObject, UnapprovedSource, OutsidePolicyWindow, OutsideSourceValidity, StaleWithheld }
@@ -59,7 +63,6 @@ public static class OrbitalRecordSelector
         ArgumentNullException.ThrowIfNull(policy);
         OrbitalContract.Require(OrbitalContract.IsObjectIdentity(objectIdentity), "object-identity");
         interval.Validate();
-        var ranks = policy.Sources.ToDictionary(static s => s.SourceDataset, static s => s.Priority, StringComparer.Ordinal);
         // Twice the distance preserves a half-tick midpoint; the full DateTimeOffset range fits Int64.
         var endpointTicksSum = interval.StartUtc.UtcTicks + interval.EndUtc.UtcTicks;
         var assessed = snapshot.RecordsFor(objectIdentity).Select(record =>
@@ -69,17 +72,17 @@ public static class OrbitalRecordSelector
             var freshness = end > policy.MaximumEpochOffsetHours ? OrbitalElementFreshness.Expired :
                 start < policy.MinimumEpochOffsetHours ? OrbitalElementFreshness.FutureBeyondPolicy :
                 Math.Max(Math.Abs(start), Math.Abs(end)) > policy.StaleAbsoluteAgeHours ? OrbitalElementFreshness.Stale : OrbitalElementFreshness.Fresh;
-            var eligibility = !ranks.ContainsKey(record.SourceDataset) ? OrbitalSelectionEligibility.UnapprovedSource :
+            var eligibility = !policy.TryGetPriority(record.SourceDataset, out var rank) ? OrbitalSelectionEligibility.UnapprovedSource :
                 start < policy.MinimumEpochOffsetHours || end > policy.MaximumEpochOffsetHours ? OrbitalSelectionEligibility.OutsidePolicyWindow :
                 record.ValidFromUtc is { } from && interval.StartUtc < from || record.ValidToUtc is { } to && interval.EndUtc > to
                     ? OrbitalSelectionEligibility.OutsideSourceValidity :
                 freshness == OrbitalElementFreshness.Stale && !policy.AllowStaleDiagnostics ? OrbitalSelectionEligibility.StaleWithheld : OrbitalSelectionEligibility.Eligible;
             var validity = record.ValidFromUtc.HasValue && record.ValidToUtc.HasValue ? OrbitalSourceValidity.Known :
                 record.ValidFromUtc.HasValue || record.ValidToUtc.HasValue ? OrbitalSourceValidity.PartlyKnown : OrbitalSourceValidity.Unknown;
-            return (Record: record, Facts: new OrbitalSelectionCandidate(record.RecordSha256, eligibility, freshness, start, end, validity));
+            return (Record: record, Rank: rank, Facts: new OrbitalSelectionCandidate(record.RecordSha256, eligibility, freshness, start, end, validity));
         }).ToArray();
         var selected = assessed.Where(static a => a.Facts.Eligibility == OrbitalSelectionEligibility.Eligible)
-            .OrderBy(a => ranks[a.Record.SourceDataset])
+            .OrderBy(static a => a.Rank)
             .ThenBy(a => Math.Abs(2 * a.Record.EpochUtc.UtcTicks - endpointTicksSum))
             .ThenByDescending(static a => a.Record.EpochUtc)
             .ThenBy(static a => a.Record.RecordSha256, StringComparer.Ordinal).FirstOrDefault().Record;

@@ -110,7 +110,7 @@ public sealed class OrbitalActivePopulationQualificationTests
             Assert.IsGreaterThan(0, work.PointPropagationAttemptedObjects);
             Assert.IsGreaterThan(0, work.ProjectionAttemptedObjects);
             Assert.IsGreaterThan(0L, work.ProjectionSuccesses);
-            Assert.AreEqual(work.InitializationCoreCalls + work.PointPropagationCoreCalls, result.PropagationEvaluations);
+            Assert.AreEqual(work.InitializationCoreCalls + work.ReusedInitializationEvaluations + work.PointPropagationCoreCalls, result.PropagationEvaluations);
             Assert.IsLessThanOrEqualTo(bounds.MaximumEvaluations, result.PropagationEvaluations);
             Assert.IsLessThanOrEqualTo(bounds.MaximumTracks, result.Products.Count);
             Assert.IsLessThanOrEqualTo(bounds.MaximumSamples, result.Products.Sum(static t => t.Samples.Count));

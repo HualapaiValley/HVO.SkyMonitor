@@ -1,4 +1,5 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy.Orbital.Propagation;
 
 namespace HVO.SkyMonitor.Astronomy.Tests;
 
@@ -142,6 +143,7 @@ public sealed class OrbitalWorkAccountingTests
         var work = Work(result);
         Assert.AreEqual(1, work.PointPropagationAttemptedObjects); Assert.AreEqual(1, work.PointPropagationSuccesses);
         Assert.AreEqual(0, work.ProjectionAttemptedObjects); Assert.AreEqual(0L, work.ProjectionAttempts);
+        Assert.AreEqual(1, work.GeometricallyExcludedObjects);
     }
 
     [TestMethod]
@@ -270,18 +272,82 @@ public sealed class OrbitalWorkAccountingTests
     }
 
     private async Task<OrbitalPredictionResult<OrbitalExposureTrackV1>> Predict(OrbitalExposureQuery query, OrbitalTimeData time)
-        => await new OrbitalPredictionEngine(time).PredictExposureAsync(query, TestContext.CancellationToken).ConfigureAwait(false);
+        => await new OrbitalPredictionEngine(time, new Sgp4InitializationCache()).PredictExposureAsync(query, TestContext.CancellationToken).ConfigureAwait(false);
+
+    [TestMethod]
+    public async Task WarmInitializationPreservesBytesAndConsumesTheSameBudgetAfterCancellationAndRollover()
+    {
+        var (query, time) = Exposure();
+        var cache = new Sgp4InitializationCache();
+        var token = TestContext.CancellationToken;
+        var cold = await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(query, token).ConfigureAwait(false);
+        var warm = await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(query, token).ConfigureAwait(false);
+        Assert.AreEqual(2, Work(cold).InitializationCoreCalls);
+        Assert.AreEqual(0, Work(warm).InitializationCoreCalls);
+        Assert.AreEqual(2, Work(warm).ReusedInitializationEvaluations);
+        Assert.AreEqual(cold.PropagationEvaluations, warm.PropagationEvaluations);
+        CollectionAssert.AreEqual(OrbitalPredictionJson.SerializeTrack(cold.Products.Single()),
+            OrbitalPredictionJson.SerializeTrack(warm.Products.Single()));
+
+        var bounded = Change(query, bounds: query.Request.Bounds with { MaximumEvaluations = 1 });
+        var warmBounded = await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(bounded, token).ConfigureAwait(false);
+        var coldBounded = await Predict(bounded, time).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalPredictionReason.EvaluationBudget, warmBounded.Reason);
+        Assert.AreEqual(coldBounded.PropagationEvaluations, warmBounded.PropagationEvaluations);
+        CollectionAssert.AreEqual(coldBounded.Failures.ToArray(), warmBounded.Failures.ToArray());
+        Assert.AreEqual(1, Work(warmBounded).ReusedInitializationEvaluations);
+
+        var snapshot = query.Request.Snapshot;
+        var rollover = OrbitalSnapshot.Create(snapshot.Records, snapshot.Manifest.Sources,
+            snapshot.Manifest.Coverage with { RequestedPopulation = "next-generation" });
+        var next = Change(query, snapshot: rollover);
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
+            await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(next, new CancellationToken(true)).ConfigureAwait(false)).ConfigureAwait(false);
+        var afterCancellation = await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(query, token).ConfigureAwait(false);
+        Assert.AreEqual(2, Work(afterCancellation).ReusedInitializationEvaluations);
+        var nextResult = await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(next, token).ConfigureAwait(false);
+        Assert.AreEqual(2, Work(nextResult).InitializationCoreCalls);
+        Assert.AreEqual(rollover.Manifest.ManifestSha256, nextResult.Products.Single().Lineage.SnapshotManifestSha256);
+        var replay = await new OrbitalPredictionEngine(time, cache).PredictExposureAsync(query, token).ConfigureAwait(false);
+        Assert.AreEqual(2, Work(replay).InitializationCoreCalls);
+        CollectionAssert.AreEqual(OrbitalPredictionJson.SerializeTrack(cold.Products.Single()),
+            OrbitalPredictionJson.SerializeTrack(replay.Products.Single()));
+    }
+
+    [TestMethod]
+    public void InitializationCacheSeparatesRecordAndModelAndKeepsOldQueriesFromRefillingAfterRollover()
+    {
+        var (query, _) = Exposure();
+        var request = query.Request;
+        var first = request.Snapshot.Records.Single();
+        var second = OrbitalContractExamples.Record("2");
+        Assert.IsTrue(Sgp4ObjectPropagator.TryCreate(first, out var firstTemplate, out _));
+        Assert.IsTrue(Sgp4ObjectPropagator.TryCreate(second, out var secondTemplate, out _));
+        var cache = new Sgp4InitializationCache(capacity: 1);
+        var manifest = request.Snapshot.Manifest.ManifestSha256;
+        var old = cache.Bind(manifest, request.Model);
+        cache.Retain(old, first.RecordSha256, firstTemplate!);
+        cache.Retain(old, second.RecordSha256, secondTemplate!);
+        Assert.AreSame(firstTemplate, cache.Find(old, first.RecordSha256));
+        Assert.IsNull(cache.Find(old, second.RecordSha256));
+        var newer = cache.Bind(manifest, request.Model with { ObserverHeightDatum = "wgs84-ellipsoidal-assumed" });
+        cache.Retain(old, first.RecordSha256, firstTemplate!);
+        Assert.IsNull(cache.Find(old, first.RecordSha256));
+        Assert.IsNull(cache.Find(newer, first.RecordSha256));
+        cache.Retain(newer, second.RecordSha256, secondTemplate!);
+        Assert.AreSame(secondTemplate, cache.Find(newer, second.RecordSha256));
+    }
 
     private static OrbitalWorkDiagnostics Work<T>(OrbitalPredictionResult<T> result)
     {
         var work = result.WorkDiagnostics; Assert.IsNotNull(work);
         Assert.AreEqual(result.RequestedObjects, work.RequestedObjectSlots);
         Assert.AreEqual(result.EvaluatedObjects, work.VisitedObjectSlots);
-        Assert.AreEqual(result.PropagationEvaluations, work.InitializationCoreCalls + work.PointPropagationCoreCalls);
+        Assert.AreEqual(result.PropagationEvaluations, work.InitializationCoreCalls + work.ReusedInitializationEvaluations + work.PointPropagationCoreCalls);
         Assert.AreEqual(work.PointPropagationCoreCalls, work.PointPropagationSuccesses + work.PointPropagationFailures);
         Assert.IsLessThanOrEqualTo(work.VisitedObjectSlots, work.SelectedObjectSlots);
         Assert.IsLessThanOrEqualTo(work.SelectedObjectSlots, work.InitializationAttemptedObjects);
-        Assert.IsLessThanOrEqualTo(work.InitializationAttemptedObjects, work.PointPropagationAttemptedObjects);
+        Assert.IsLessThanOrEqualTo(work.SelectedObjectSlots, work.PointPropagationAttemptedObjects);
         Assert.IsLessThanOrEqualTo(work.PointPropagationAttemptedObjects, work.ProjectionAttemptedObjects);
         Assert.IsLessThanOrEqualTo(work.ProjectionAttempts, work.ProjectionSuccesses);
         return work;
