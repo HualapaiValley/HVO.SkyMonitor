@@ -910,6 +910,12 @@ public static class StellarSourceMeasurer
     private const int MinimumDimension = 16;
     private const int MaximumCentroidIterations = 100;
     private const double CentroidConvergencePixels = 1e-6;
+    // A full-frame label map can occupy tens of MiB. Keep one idle buffer per
+    // size class rather than retaining a large map on each worker thread.
+    private static readonly ArrayPool<int> LabelScratch =
+        ArrayPool<int>.Create(StellarDetector.MaximumSupportedPixels, maxArraysPerBucket: 1);
+    private static readonly ArrayPool<bool> SaturationScratch =
+        ArrayPool<bool>.Create(StellarDetector.MaximumSupportedPixels, maxArraysPerBucket: 1);
 
     /// <exception cref="ArgumentException">The layout, options, masks, or samples are invalid.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
@@ -1005,7 +1011,7 @@ public static class StellarSourceMeasurer
                 }
                 else
                 {
-                    dilationBuffer = ArrayPool<bool>.Shared.Rent(pixels.Length);
+                    dilationBuffer = SaturationScratch.Rent(pixels.Length);
                     var dilated = dilationBuffer.AsSpan(0, pixels.Length);
                     Grow(saturatedMask, dilated, width, height, options.SaturationDilationPixels);
                     saturated = dilated;
@@ -1018,7 +1024,7 @@ public static class StellarSourceMeasurer
             var mesh = BackgroundMesh.Create(pixels, validMask, saturated, width, height, options, tilesX, tilesY,
                 tileBuffer.AsSpan(0, tileCount), tileBuffer.AsSpan(tileCount, tileCount),
                 axisBuffer.AsSpan(0, width), axisBuffer.AsSpan(width, height), cancellationToken);
-            labelBuffer = ArrayPool<int>.Shared.Rent(pixels.Length);
+            labelBuffer = LabelScratch.Rent(pixels.Length);
             var labels = labelBuffer.AsSpan(0, pixels.Length);
             labels.Clear();
             return MeasureFrame(pixels, validMask, saturated, width, height, options, mesh, labels,
@@ -1027,13 +1033,13 @@ public static class StellarSourceMeasurer
         finally
         {
             if (labelBuffer is not null)
-                ArrayPool<int>.Shared.Return(labelBuffer);
+                LabelScratch.Return(labelBuffer);
             if (axisBuffer is not null)
                 ArrayPool<AxisSample>.Shared.Return(axisBuffer);
             if (tileBuffer is not null)
                 ArrayPool<double>.Shared.Return(tileBuffer);
             if (dilationBuffer is not null)
-                ArrayPool<bool>.Shared.Return(dilationBuffer);
+                SaturationScratch.Return(dilationBuffer);
         }
     }
 
@@ -1369,6 +1375,8 @@ public static class StellarSourceMeasurer
         public bool IsCandidate;
     }
 
+    // Segmentation scans the full sensor on the first live measurement, before scene publication can run.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static List<Component> Segment(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid, ReadOnlySpan<bool> saturated,
         int width, int height, in BackgroundMesh mesh, StellarMeasurementOptions options, Span<int> labels,
         CancellationToken cancellationToken)
@@ -1376,6 +1384,7 @@ public static class StellarSourceMeasurer
         var components = new List<Component> { new() };
         var stack = new Stack<int>();
         var floor = options.MinimumPeakAboveBackground * options.SegmentationSigma / options.PeakSigma;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         bool Member(ReadOnlySpan<double> samples, ReadOnlySpan<bool> mask, int index, int x, int y,
             in BackgroundMesh backgroundMesh, out double excess)
         {
@@ -2018,6 +2027,7 @@ public static class StellarSourceMeasurer
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private static int EstimateTiles(ReadOnlySpan<double> pixels, ReadOnlySpan<bool> valid,
             ReadOnlySpan<bool> saturated, int width, int height, StellarMeasurementOptions options,
             int tilesX, int tilesY, Span<double> buffer, Span<double> deviations, Span<double> differences,
@@ -2115,6 +2125,7 @@ public static class StellarSourceMeasurer
             return filled;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TrySample(int x, int y, out double backgroundValue, out double noiseValue)
         {
             var (tx0, tx1, fx) = columns[x];
@@ -2188,13 +2199,7 @@ public static class StellarSourceMeasurer
             {
                 var count = high - low + 1;
                 median = (samples[low + (count - 1) / 2] + samples[low + count / 2]) / 2;
-                for (var index = 0; index < count; index++)
-                {
-                    deviations[index] = Math.Abs(samples[low + index] - median);
-                }
-                var spread = deviations[..count];
-                spread.Sort();
-                sigma = 1.4826 * (spread[(count - 1) / 2] + spread[count / 2]) / 2;
+                sigma = 1.4826 * MiddleDeviationSum(samples.Slice(low, count), deviations, median) / 2;
                 var newLow = low;
                 var newHigh = high;
                 while (newLow < newHigh && samples[newLow] < median - clip * sigma)
@@ -2213,6 +2218,39 @@ public static class StellarSourceMeasurer
                 high = newHigh;
             }
             return (median, sigma);
+        }
+
+        private static double MiddleDeviationSum(ReadOnlySpan<double> sorted, Span<double> deviations, double median)
+        {
+            if (!double.IsFinite(median))
+            {
+                // Preserve ordering of nonfinite deviations after overflow in the median arithmetic.
+                var spread = deviations[..sorted.Length];
+                for (var index = 0; index < sorted.Length; index++)
+                    spread[index] = Math.Abs(sorted[index] - median);
+                spread.Sort();
+                return spread[(spread.Length - 1) / 2] + spread[spread.Length / 2];
+            }
+
+            // The largest absolute deviation is at either end of the sorted interval.
+            // Discard the outer ranks to expose the two middle values without another sort.
+            var left = 0;
+            var right = sorted.Length - 1;
+            var leftDeviation = Math.Abs(sorted[left] - median);
+            var rightDeviation = Math.Abs(sorted[right] - median);
+            var middle = sorted.Length / 2;
+            var upper = 0d;
+            for (var rank = 0; ; rank++)
+            {
+                var largest = Math.Max(leftDeviation, rightDeviation);
+                if (rank == middle)
+                    return largest + ((sorted.Length & 1) != 0 ? largest : upper);
+                upper = largest;
+                if (leftDeviation > rightDeviation)
+                    leftDeviation = Math.Abs(sorted[++left] - median);
+                else
+                    rightDeviation = Math.Abs(sorted[--right] - median);
+            }
         }
 
         private static double? Median(ReadOnlySpan<double> tiles, Span<double> buffer)

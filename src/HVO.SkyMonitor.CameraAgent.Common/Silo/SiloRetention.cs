@@ -1,3 +1,4 @@
+using HVO.SkyMonitor.CameraAgent.Common.Storage;
 using HVO.SkyMonitor.LocalFiles;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Silo;
@@ -14,12 +15,26 @@ internal sealed class SiloRetention(
     private const string Expire = "expire-role";
     private const string Evict = "verify-survivor";
     private const int MaximumPendingSurvivors = 128;
+    private readonly object _localReadGate = new();
+    private readonly HashSet<SiloExactLocator[]> _localReads = [];
     private int _orphanOffset;
     private const string Abandoned = "confirmed-abandoned";
 
     // Called under the publication gate, including on process restart before any P1–P4 work resumes.
     internal SiloExactLocator? ReadUnsettledTarget() =>
         SiloRetentionState.Read(root).Attempt is { DispositionCommitted: false } attempt ? attempt.Target : null;
+
+    // The caller pins under the publication gate after checking the current role and the durable delete fence.
+    // The pin is needed only for this process's active transfer. A crash ends the transfer before recovery runs.
+    internal void PinLocalRead(SiloExactLocator[] versions)
+    {
+        lock (_localReadGate) _localReads.Add(versions);
+    }
+
+    internal void UnpinLocalRead(SiloExactLocator[] versions)
+    {
+        lock (_localReadGate) _localReads.Remove(versions);
+    }
 
     internal ValueTask SetPolicyAsync(SiloRetentionPolicy policy, CancellationToken cancellationToken) =>
         WriteControlAsync(policy.ToRecord(), cancellationToken);
@@ -59,7 +74,7 @@ internal sealed class SiloRetention(
         Func<SiloExactLocator, bool>? select = null, Func<CancellationToken, ValueTask>? cleanExpiredCache = null,
         Func<SiloExactLocator, bool>? verifiedStoreExit = null, Func<bool>? canIssue = null,
         SemaphoreSlim? lifecycle = null, Func<IDisposable?>? enterMaintenance = null,
-        Func<CancellationToken, ValueTask>? reclaimAuxiliary = null, SemaphoreSlim? storageLifecycle = null)
+        Func<CancellationToken, ValueTask>? reclaimAuxiliary = null, StorageLifecycleLock? storageLifecycle = null)
     {
         await publisher.RetentionSweepGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -78,7 +93,7 @@ internal sealed class SiloRetention(
         Func<SiloExactLocator, bool>? select, Func<CancellationToken, ValueTask>? cleanExpiredCache,
         Func<SiloExactLocator, bool>? verifiedStoreExit, Func<bool>? canIssue, SemaphoreSlim? lifecycle,
         Func<IDisposable?>? enterMaintenance, Func<CancellationToken, ValueTask>? reclaimAuxiliary,
-        SemaphoreSlim? storageLifecycle, CancellationToken cancellationToken)
+        StorageLifecycleLock? storageLifecycle, CancellationToken cancellationToken)
     {
         if (SiloRetentionState.Read(root).Attempt is { } outstanding)
             return await ReconcileAsync(outstanding, verifiedStoreExit, cancellationToken).ConfigureAwait(false);
@@ -165,7 +180,7 @@ internal sealed class SiloRetention(
 
     private async ValueTask<SiloRetentionAttempt?> TryFenceAsync(SiloRetentionCandidate planned, SiloRetentionAttempt attempt,
         Func<CancellationToken, ValueTask<IReadOnlyList<SiloRetentionHold>>> readHolds, Func<bool>? canIssue,
-        SemaphoreSlim? lifecycle, Func<IDisposable?>? enterMaintenance, SemaphoreSlim? storageLifecycle, CancellationToken cancellationToken)
+        SemaphoreSlim? lifecycle, Func<IDisposable?>? enterMaintenance, StorageLifecycleLock? storageLifecycle, CancellationToken cancellationToken)
     {
         if (lifecycle is not null) await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         var storageEntered = false;
@@ -238,6 +253,7 @@ internal sealed class SiloRetention(
             ? await index.ReadArchivedCaptureReferencesAsync(cancellationToken).ConfigureAwait(false) : null;
         var archiveHistoryUnknown = authority.UnknownInterval;
         var leased = saved.Leases.Where(lease => lease.ExpiresUtc > now).SelectMany(static lease => lease.Versions).ToHashSet();
+        lock (_localReadGate) leased.UnionWith(_localReads.SelectMany(static versions => versions));
         var result = new List<SiloRetentionCandidate>();
         foreach (var (locator, references) in await index.ReadRetentionReferencesAsync(cancellationToken, only,
             includeCapturePolicy: policy.CaptureProfiles is { Count: > 0 }).ConfigureAwait(false))

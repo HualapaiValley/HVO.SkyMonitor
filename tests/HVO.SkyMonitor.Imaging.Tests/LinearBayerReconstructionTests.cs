@@ -11,6 +11,32 @@ public sealed class LinearBayerReconstructionTests
     [DataRow(BayerPattern.Bggr)]
     [DataRow(BayerPattern.Grbg)]
     [DataRow(BayerPattern.Gbrg)]
+    public void LuminanceReconstructionMatchesTheRgbProxy(BayerPattern pattern)
+    {
+        const int width = 9;
+        const int height = 7;
+        var raw = Enumerable.Range(0, width * height).Select(index => Math.Sin(index * 0.625) * 65535).ToArray();
+        var valid = Valid(raw.Length);
+        valid[22] = false;
+        var reference = LinearBayerReconstruction.Reconstruct(raw, valid, width, height, pattern).ToLuminance();
+        var fused = LinearBayerReconstruction.ReconstructLuminance(raw, valid, width, height, pattern);
+
+        CollectionAssert.AreEqual(reference.Pixels.ToArray(), fused.Pixels.ToArray());
+        CollectionAssert.AreEqual(reference.ValidMask.ToArray(), fused.ValidMask.ToArray());
+
+        var packed = raw.Select(static sample => (ushort)Math.Abs(sample)).ToArray();
+        var converted = packed.Select(static sample => (double)sample).ToArray();
+        var expected = LinearBayerReconstruction.Reconstruct(converted, valid, width, height, pattern).ToLuminance();
+        var direct = LinearBayerReconstruction.ReconstructLuminance(packed, valid, width, height, pattern);
+        CollectionAssert.AreEqual(expected.Pixels.ToArray(), direct.Pixels.ToArray());
+        CollectionAssert.AreEqual(expected.ValidMask.ToArray(), direct.ValidMask.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(BayerPattern.Rggb)]
+    [DataRow(BayerPattern.Bggr)]
+    [DataRow(BayerPattern.Grbg)]
+    [DataRow(BayerPattern.Gbrg)]
     public void ConstantChannels_ArePreservedWithoutStretchOrQuantization(BayerPattern pattern)
     {
         const int width = 9, height = 7;

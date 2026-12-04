@@ -87,21 +87,100 @@ public sealed class StoragePressureState
     internal void Set(StoragePressureSnapshot snapshot) => _snapshots[StorageRootIdentity.Key(snapshot.StorageRoot)] = snapshot;
 }
 
-internal static class StorageLifecycleLock
+/// <summary>
+/// Per-root barrier between processing publications and exclusive storage lifecycle changes.
+/// Shared operations hold the barrier from publication preparation through the durable commit.
+/// </summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable",
+    Justification = "Canonical root gates live for the process and must not be disposed by individual callers.")]
+internal sealed class StorageLifecycleLock
 {
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates = new(
+    private static readonly ConcurrentDictionary<string, StorageLifecycleLock> Gates = new(
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-    internal static SemaphoreSlim ForRoot(string storageRoot)
-        => Gates.GetOrAdd(StorageRootIdentity.Key(storageRoot), static _ => new SemaphoreSlim(1, 1));
+    // An exclusive waiter closes the turnstile before draining existing shared owners.
+    // New publications cannot starve maintenance or enter while maintenance owns the root.
+    private readonly SemaphoreSlim _turnstile = new(1, 1);
+    private readonly object _sharedState = new();
+    private int _sharedOwners;
+    private TaskCompletionSource? _drained;
 
-    internal static async ValueTask WaitAsync(
-        SemaphoreSlim gate, string caller, Microsoft.Extensions.Logging.ILogger? logger,
+    internal static StorageLifecycleLock ForRoot(string storageRoot)
+        => Gates.GetOrAdd(StorageRootIdentity.Key(storageRoot), static _ => new StorageLifecycleLock());
+
+    internal async Task WaitAsync(CancellationToken cancellationToken = default)
+    {
+        await _turnstile.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Task drained;
+            lock (_sharedState)
+            {
+                if (_sharedOwners == 0) return;
+                _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                drained = _drained.Task;
+            }
+            await drained.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_sharedState) _drained = null;
+            _turnstile.Release();
+            throw;
+        }
+    }
+
+    // Retention uses a zero-timeout acquisition while it owns the raw ingress lock.
+    internal async ValueTask<bool> WaitAsync(int millisecondsTimeout, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(millisecondsTimeout, 0);
+        if (!await _turnstile.WaitAsync(0, cancellationToken).ConfigureAwait(false)) return false;
+        lock (_sharedState)
+        {
+            if (_sharedOwners == 0) return true;
+        }
+        _turnstile.Release();
+        return false;
+    }
+
+    internal void Release() => _turnstile.Release();
+
+    internal async ValueTask WaitSharedAsync(CancellationToken cancellationToken)
+    {
+        await _turnstile.WaitAsync(cancellationToken).ConfigureAwait(false);
+        lock (_sharedState) _sharedOwners++;
+        _turnstile.Release();
+    }
+
+    internal void ReleaseShared()
+    {
+        lock (_sharedState)
+        {
+            if (--_sharedOwners != 0) return;
+            _drained?.SetResult();
+            _drained = null;
+        }
+    }
+
+    internal static ValueTask WaitAsync(
+        StorageLifecycleLock gate, string caller, Microsoft.Extensions.Logging.ILogger? logger,
         CancellationToken cancellationToken, TimeProvider? timeProvider = null)
+        => gate.WaitWithTelemetryAsync(caller, logger, shared: false, timeProvider, cancellationToken);
+
+    internal ValueTask WaitSharedAsync(string caller, Microsoft.Extensions.Logging.ILogger? logger,
+        CancellationToken cancellationToken)
+        => WaitWithTelemetryAsync(caller, logger, shared: true, null, cancellationToken);
+
+    private async ValueTask WaitWithTelemetryAsync(string caller, Microsoft.Extensions.Logging.ILogger? logger,
+        bool shared, TimeProvider? timeProvider, CancellationToken cancellationToken)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var started = clock.GetTimestamp();
-        try { await gate.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        try
+        {
+            if (shared) await WaitSharedAsync(cancellationToken).ConfigureAwait(false);
+            else await WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             StorageLifecycleTelemetry.Record(caller, clock.GetElapsedTime(started), logger, acquired: false);
@@ -111,11 +190,11 @@ internal static class StorageLifecycleLock
         try { StorageLifecycleTelemetry.Record(caller, clock.GetElapsedTime(started), logger); }
         catch
         {
-            gate.Release();
+            if (shared) ReleaseShared();
+            else Release();
             throw;
         }
     }
-
 }
 
 /// <summary>

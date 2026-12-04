@@ -64,7 +64,7 @@ internal sealed class CenteredExposureInputCustody(
             await rawGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await storageGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                await storageGate.WaitSharedAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
                     var candidate = await reader.ReadLinearCoreAsync(expected.Exposure, cancellationToken).ConfigureAwait(false);
@@ -85,7 +85,7 @@ internal sealed class CenteredExposureInputCustody(
                 }
                 finally
                 {
-                    storageGate.Release();
+                    storageGate.ReleaseShared();
                 }
             }
             finally

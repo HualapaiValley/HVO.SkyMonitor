@@ -567,7 +567,7 @@ internal sealed partial class CaptureProcessingPersistence(
             ValidateProductForPublication(product);
         }
         var lifecycleGate = StorageLifecycleLock.ForRoot(_storageRoot);
-        await StorageLifecycleLock.WaitAsync(lifecycleGate, "capture-storage", _logger, cancellationToken).ConfigureAwait(false);
+        await lifecycleGate.WaitSharedAsync("capture-storage", _logger, cancellationToken).ConfigureAwait(false);
         try
         {
             if (execution is not null)
@@ -672,7 +672,7 @@ internal sealed partial class CaptureProcessingPersistence(
         }
         finally
         {
-            lifecycleGate.Release();
+            lifecycleGate.ReleaseShared();
         }
     }
 

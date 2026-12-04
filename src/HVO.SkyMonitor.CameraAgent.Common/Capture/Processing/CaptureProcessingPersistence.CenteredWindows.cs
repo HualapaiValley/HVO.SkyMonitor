@@ -21,7 +21,7 @@ internal sealed partial class CaptureProcessingPersistence
             throw new InvalidDataException("The registration writer could not authenticate the original reference.");
 
         var gate = StorageLifecycleLock.ForRoot(_storageRoot);
-        await StorageLifecycleLock.WaitAsync(gate, "centered-registration", _logger, cancellationToken).ConfigureAwait(false);
+        await gate.WaitSharedAsync("centered-registration", _logger, cancellationToken).ConfigureAwait(false);
         try
         {
             var existing = await _store.ReadCenteredWindowDispositionAsync(result.Closure.Schedule.Identity, cancellationToken).ConfigureAwait(false);
@@ -73,7 +73,7 @@ internal sealed partial class CaptureProcessingPersistence
         }
         finally
         {
-            gate.Release();
+            gate.ReleaseShared();
         }
     }
 
