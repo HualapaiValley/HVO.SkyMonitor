@@ -315,7 +315,7 @@ public sealed class OrbitalWorkAccountingTests
     }
 
     [TestMethod]
-    public void InitializationCacheSeparatesRecordAndModelAndKeepsOldQueriesFromRefillingAfterRollover()
+    public async Task InitializationCacheSeparatesRecordAndModelAndKeepsConcurrentOldQueriesFromRefillingAfterRollover()
     {
         var (query, _) = Exposure();
         var request = query.Request;
@@ -330,13 +330,27 @@ public sealed class OrbitalWorkAccountingTests
         cache.Retain(old, second.RecordSha256, secondTemplate!);
         Assert.AreSame(firstTemplate, cache.Find(old, first.RecordSha256));
         Assert.IsNull(cache.Find(old, second.RecordSha256));
+
+        var rolledOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var token = TestContext.CancellationToken;
+        var oldQuery = Task.Run(async () =>
+        {
+            await rolledOver.Task.WaitAsync(token).ConfigureAwait(false);
+            cache.Retain(old, first.RecordSha256, firstTemplate!);
+            Assert.IsNull(cache.Find(old, first.RecordSha256));
+        }, token);
         var newer = cache.Bind(manifest, request.Model with { ObserverHeightDatum = "wgs84-ellipsoidal-assumed" });
-        cache.Retain(old, first.RecordSha256, firstTemplate!);
-        Assert.IsNull(cache.Find(old, first.RecordSha256));
+        rolledOver.SetResult();
+        Assert.IsNull(cache.Find(newer, second.RecordSha256));
+        await oldQuery.ConfigureAwait(false);
         Assert.IsNull(cache.Find(newer, first.RecordSha256));
         cache.Retain(newer, second.RecordSha256, secondTemplate!);
         Assert.AreSame(secondTemplate, cache.Find(newer, second.RecordSha256));
     }
+
+    [TestMethod]
+    public void InitializationCacheRejectsNegativeCapacity()
+        => Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new Sgp4InitializationCache(capacity: -1));
 
     private static OrbitalWorkDiagnostics Work<T>(OrbitalPredictionResult<T> result)
     {
