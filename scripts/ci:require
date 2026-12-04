@@ -6,6 +6,8 @@ set -euo pipefail
 # Plan and result values are split on whitespace; disable pathname expansion so a
 # value can never glob against the runner workspace.
 set -f
+# GitHub event, plan, and result values are case-sensitive.
+shopt -u nocasematch
 
 event_name="${1:-}"
 plan_input="${2:-}"
@@ -39,6 +41,12 @@ reject() {
   exit 1
 }
 
+(( $# == 3 )) || reject "expected exactly three arguments: event, plan, results"
+case "$event_name" in
+  '' | -* | *[[:space:]]*) reject "event name is missing or malformed" ;;
+esac
+command -v grep >/dev/null || reject "required tool 'grep' was not found on PATH"
+
 parse_pairs() {
   local -n target="$1"
   local input="$2"
@@ -54,15 +62,30 @@ parse_pairs() {
   done
 }
 
+require_known_key() {
+  local key="$1" unknown_message="$2"
+  local -a statuses
+  shift 2
+  # Drain membership input: a quiet reader can SIGPIPE printf under pipefail.
+  if printf '%s\n' "$@" | grep -Fx -- "$key" >/dev/null; then
+    return 0
+  else
+    statuses=("${PIPESTATUS[@]}")
+  fi
+  if (( statuses[0] == 0 && statuses[1] == 1 )); then
+    reject "$unknown_message '$key'"
+  fi
+  reject "could not check key '$key' (printf=${statuses[0]}, grep=${statuses[1]})"
+}
+
 parse_pairs plan "$plan_input" plan
 parse_pairs result "$result_input" result
 
 for key in "${plan_keys[@]}"; do
   [[ -n "${plan[$key]+set}" ]] || reject "plan is missing '$key'"
 done
-# Drain membership input: a quiet reader can SIGPIPE printf under pipefail.
 for key in "${!plan[@]}"; do
-  printf '%s\n' "${plan_keys[@]}" | grep -Fx -- "$key" >/dev/null || reject "plan contains unknown key '$key'"
+  require_known_key "$key" "plan contains unknown key" "${plan_keys[@]}"
 done
 for key in "${result_keys[@]}"; do
   [[ -n "${result[$key]+set}" ]] || reject "results are missing '$key'"
@@ -72,7 +95,7 @@ for key in "${result_keys[@]}"; do
   esac
 done
 for key in "${!result[@]}"; do
-  printf '%s\n' "${result_keys[@]}" | grep -Fx -- "$key" >/dev/null || reject "results contain unknown job '$key'"
+  require_known_key "$key" "results contain unknown job" "${result_keys[@]}"
 done
 
 case "${plan[mode]}" in
