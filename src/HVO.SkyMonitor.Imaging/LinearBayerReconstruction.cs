@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace HVO.SkyMonitor.Imaging;
 
@@ -101,7 +102,7 @@ public static class LinearBayerReconstruction
         var green = new double[raw.Length];
         var blue = new double[raw.Length];
         var outputMask = new bool[raw.Length];
-        ReconstructCore(raw, validMask, width, height, pattern, red, green, blue, default, outputMask, cancellationToken);
+        ReconstructCore<double, double>(raw, validMask, width, height, pattern, red, green, blue, default, outputMask, cancellationToken);
         return new(width, height, red, green, blue, outputMask);
     }
 
@@ -130,7 +131,7 @@ public static class LinearBayerReconstruction
     {
         var luminance = new double[raw.Length];
         var outputMask = new bool[raw.Length];
-        ReconstructCore(raw, validMask, width, height, pattern, default, default, default, luminance, outputMask, cancellationToken);
+        ReconstructCore<T, double>(raw, validMask, width, height, pattern, default, default, default, luminance, outputMask, cancellationToken);
         return new(width, height, luminance, outputMask);
     }
 
@@ -141,8 +142,31 @@ public static class LinearBayerReconstruction
         CancellationToken cancellationToken = default)
     {
         Validate(raw, validMask, width, height, pattern, cancellationToken);
+        ReconstructIntoCore(raw, validMask, width, height, pattern, red, green, blue, outputMask, cancellationToken);
+    }
+
+    /// <summary>Reconstructs unsigned sensor codes into exact single-precision RGB planes.</summary>
+    /// <remarks>Each reconstructed code is an integer multiple of one quarter and lies within the unsigned 16-bit range.</remarks>
+    public static void ReconstructInto(
+        ReadOnlySpan<ushort> raw, ReadOnlySpan<bool> validMask, int width, int height, BayerPattern pattern,
+        Span<float> red, Span<float> green, Span<float> blue, Span<bool> outputMask,
+        CancellationToken cancellationToken = default)
+    {
+        ValidatePattern(pattern, cancellationToken);
+        LinearStellarInput.ValidateDimensions(raw.Length, validMask.Length, width, height, 3, MaximumSupportedPixels);
+        ReconstructIntoCore(raw, validMask, width, height, pattern, red, green, blue, outputMask, cancellationToken);
+    }
+
+    private static void ReconstructIntoCore<TInput, TOutput>(
+        ReadOnlySpan<TInput> raw, ReadOnlySpan<bool> validMask, int width, int height, BayerPattern pattern,
+        Span<TOutput> red, Span<TOutput> green, Span<TOutput> blue, Span<bool> outputMask, CancellationToken cancellationToken)
+        where TInput : unmanaged, INumberBase<TInput>
+        where TOutput : unmanaged, IFloatingPointIeee754<TOutput>
+    {
+        var rawBytes = MemoryMarshal.AsBytes(raw);
         if (red.Length != raw.Length || green.Length != raw.Length || blue.Length != raw.Length ||
-            outputMask.Length != raw.Length || raw.Overlaps(red) || raw.Overlaps(green) || raw.Overlaps(blue) ||
+            outputMask.Length != raw.Length || rawBytes.Overlaps(MemoryMarshal.AsBytes(red)) ||
+            rawBytes.Overlaps(MemoryMarshal.AsBytes(green)) || rawBytes.Overlaps(MemoryMarshal.AsBytes(blue)) ||
             red.Overlaps(green) || red.Overlaps(blue) || green.Overlaps(blue) || validMask.Overlaps(outputMask))
         {
             throw new ArgumentException("Reconstruction requires exact, nonoverlapping output planes.");
@@ -172,9 +196,11 @@ public static class LinearBayerReconstruction
 
     // Full-frame callers need the optimized loop on the first exposure.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void ReconstructCore<T>(ReadOnlySpan<T> raw, ReadOnlySpan<bool> validMask, int width, int height,
-        BayerPattern pattern, Span<double> red, Span<double> green, Span<double> blue, Span<double> luminance, Span<bool> outputMask,
-        CancellationToken cancellationToken) where T : INumberBase<T>
+    private static void ReconstructCore<TInput, TRgb>(ReadOnlySpan<TInput> raw, ReadOnlySpan<bool> validMask, int width, int height,
+        BayerPattern pattern, Span<TRgb> red, Span<TRgb> green, Span<TRgb> blue, Span<double> luminance, Span<bool> outputMask,
+        CancellationToken cancellationToken)
+        where TInput : INumberBase<TInput>
+        where TRgb : IFloatingPointIeee754<TRgb>
     {
         var phaseX = pattern is BayerPattern.Bggr or BayerPattern.Grbg ? 1 : 0;
         var phaseY = pattern is BayerPattern.Bggr or BayerPattern.Gbrg ? 1 : 0;
@@ -223,9 +249,9 @@ public static class LinearBayerReconstruction
                 }
                 if (luminance.IsEmpty)
                 {
-                    red[index] = r;
-                    green[index] = g;
-                    blue[index] = b;
+                    red[index] = TRgb.CreateChecked(r);
+                    green[index] = TRgb.CreateChecked(g);
+                    blue[index] = TRgb.CreateChecked(b);
                 }
                 else
                     luminance[index] = 0.2126 * r + 0.7152 * g + 0.0722 * b;

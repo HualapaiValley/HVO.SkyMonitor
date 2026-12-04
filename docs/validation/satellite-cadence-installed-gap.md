@@ -10,6 +10,12 @@ Centered publication has its own clock starting at committed window closure.
 
 ## Observed gaps
 
+The [installed ServerGC requalification][installed-server-gc] covers the
+sustained ISS-only W1/W2 workload after the Silo and centered-stack
+remediations. The short installed runs and code audit below document the
+earlier gap. The integrated full-population, degraded-input and ordinary
+contention claims still require their own qualification.
+
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with
 `MINIO_FS_OSYNC=on`. Satellite work requested only ISS from a six-fact
@@ -131,6 +137,7 @@ confuser cases. #1171 tracks qualification on actual Pi 5 hardware.
 [cadence-harness]: satellite-cadence-1395.md#timing-and-evidence
 [installed-fixture]: satellite-cadence-1395-installed.md#workload
 [installed]: satellite-cadence-1395-installed.md#observed-linux-x64-docker-run
+[installed-server-gc]: satellite-cadence-1395-installed.md#installed-servergc-requalification
 [contention]: satellite-cadence-1395-contention.md#measured-x64-results
 [held-out]: causal-satellite-association-530.md#qualification-boundary
 [installed-handoff]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7270971044
