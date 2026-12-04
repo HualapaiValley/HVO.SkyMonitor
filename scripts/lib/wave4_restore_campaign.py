@@ -928,6 +928,7 @@ class Campaign:
         stable = stable and exact
         pinned = bool((self.report["leasePinAudit"] or {}).get("verified"))
         interrupted = sum(window["interruptedBatchRetries"] for window in windows.values())
+        interruption_drill = self.report["batchInterruptionAudit"] or {}
         overlap = all(windows.get(name, {}).get("concurrentRestoreAndCatchUpVerified", False) for name in requested)
         exceeds = largest.get("selectionExceedsCache", False)
         fractions = [window["restoreToTcpFraction"] for window in windows.values() if "restoreToTcpFraction" in window]
@@ -939,6 +940,9 @@ class Campaign:
                 reasons.append("writer restart and multi-batch resumption were not verified")
             if not interrupted:
                 reasons.append("no interrupted batch retry was observed")
+            elif self.options.interrupt_batch_hook is not None and not (
+                    interruption_drill.get("triggered") and interruption_drill["retryObserved"]):
+                reasons.append("requested batch interruption was not witnessed and retried")
             if not pinned:
                 if self.lease_expiry_hook is not None:
                     reasons.append(f"no restore member met the {self.options.pin_min_bytes}-byte minimum for the lease expiry exercise")

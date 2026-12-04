@@ -183,31 +183,42 @@ of open pipeline cases. Count only committed captures.
 
 Measure **each** hour/day/week restore and replica catch-up while admissions and
 publications are active. Repeat with a representative overlapping selection if
-the qualifier reports `insufficient-overlap`. Exercise a mixed-role selection
-larger than the configured cache. With a read-write owner API key header in the
-owner-only `OWNER_HEADERS` file,
-send a `selection` with a fixed half-open UTC range and `purpose: "All"` in
-`PLAN_REQUEST`. Build `BATCH_REQUEST` from that selection, the planned `page`
-cursor, `selectionSha256` and `availabilitySha256`. Build `FILE_REQUEST` from
-the verified batch’s `input` and `bytes`. Set `BASE_URL` to the approved origin.
+the driver reports `insufficient-overlap`. Run the Restore API driver against a
+populated, isolated archive-enabled CameraAgent that stays available for the
+driver and its restart drill. The native qualifier runs its own probes and
+cleans up the instance it creates. Use a separately retained disposable trial
+instance for the driver and record its matching release and fixture identities.
+
+Set `BASE_URL` to the approved HTTPS origin and `OWNER_HEADERS` to a `0600`
+file containing the read-write owner API key as an `Authorization: Bearer …`
+header. Set `RESTORE_TO_UTC` to the exclusive end of the frozen history. For
+each window, build `EXPECTED_RESTORE_ITEMS` as a `0600` JSON file from the
+independently retained publication and copy records. Its `hour`, `day`, and
+`week` arrays contain `{input, bytes, version}` rows in the Restore API shape.
+Exercise a mixed-role selection larger than the configured cache. Include
+archive-backed bytes that need fetching for each throughput measurement.
 
 ```bash
-restore_api="$BASE_URL/api/v1/operations/silo/restore"
-curl --fail-with-body --silent --show-error --header "@$OWNER_HEADERS" \
-  --header 'Content-Type: application/json' --data-binary "@$PLAN_REQUEST" "$restore_api/plan"
-curl --fail-with-body --silent --show-error --header "@$OWNER_HEADERS" \
-  --header 'Content-Type: application/json' --data-binary "@$BATCH_REQUEST" "$restore_api/batch"
-curl --fail-with-body --silent --show-error --header "@$OWNER_HEADERS" \
-  --header 'Content-Type: application/json' --data-binary "@$FILE_REQUEST" \
-  --output "$RESTORED_FILE" "$restore_api/file"
-sha256sum -- "$RESTORED_FILE"
+./scripts/run:wave4-restore-campaign --base-url "$BASE_URL" \
+  --owner-headers "$OWNER_HEADERS" --output "$EVIDENCE_PARENT/$SENSOR-restore" \
+  --to-utc "$RESTORE_TO_UTC" --expected-items "$EXPECTED_RESTORE_ITEMS" \
+  --same-route-tcp-mbps "$TCP_MBPS" --telemetry-command "$TELEMETRY_COMMAND" \
+  --restart-after-batch 1 --restart-command "$RESTART_COMMAND" \
+  --interrupt-batch-command "$INTERRUPT_COMMAND" --lease-expiry-command "$LEASE_COMMAND"
+./scripts/verify:wave4-silo-evidence \
+  --manifest "$EVIDENCE_PARENT/$SENSOR-restore/restore-campaign.json"
 ```
 
-Save `next`, restart only the isolated writer between batches and resume the
-same selection. Require an unchanged selection digest, no missing or duplicate
-expected identities/versions and matching lengths and SHA-256. Exercise retry
-of an interrupted batch and a lease/pin across expiry. Separate cache reuse
-from verified remote bytes and capture the peak physical cache and staging use.
+Use the same-route TCP result for `TCP_MBPS`. The command hooks receive JSON on
+stdin and emit the observations described in `run:wave4-restore-campaign --help`.
+Choose a restart batch with another page remaining, arm the interruption on the
+disposable writer, and witness a pin across expiry while the file stream is
+open. Have the telemetry hook record physical cache and staging peaks and actual
+overlap with admissions, publications and replica catch-up for each window.
+Retain `restore-campaign-evidence.json` and its hashed page checkpoints alongside
+the driver manifest. A passing driver run produces a blocked Track 1 manifest
+until the wider qualification is complete. Keep this bundle as supplemental
+evidence beside the native `report.json` inputs to `aggregate`.
 [Restore API and cursor contract](../runbooks/cameraagent-silo-runtime.md#restore-through-the-instance-cache)
 
 On each architecture, use an authorized dedicated capped ext4 mount as
@@ -316,6 +327,25 @@ Track 2 verification reports for shared coverage) to `RELEASE_REPORTS`.
 An aggregate missing a case, budget observation, architecture or sensor/profile
 is incomplete. Include the adoption decision before site work and the open
 pipeline reconciliation cases. [#1974 acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1974)
+
+For the adoption dossier, prepare the release and populated-track JSON objects
+and stage sanitized files in `SANITIZED_ARTIFACTS`, outside the fresh bundle
+directory. Include the restore report and checkpoints with the other Track 1
+proofs. References in the track JSON use their final `artifacts/` paths. Pass
+`--power-loss` with the power-loss track JSON when bundling both tracks.
+
+```bash
+./scripts/package:wave4-silo-evidence --release "$RELEASE_EVIDENCE_JSON" \
+  --populated "$POPULATED_TRACK_JSON" --artifacts-dir "$SANITIZED_ARTIFACTS" \
+  --output "$BUNDLE"
+./scripts/verify:wave4-silo-evidence --manifest "$BUNDLE/manifest.json"
+./scripts/report:wave4-silo-adoption --bundle-dir "$BUNDLE" \
+  --baseline "$BASELINE_BUDGET_JSON" --open-cases "$OPEN_CASES_JSON" \
+  --output-md "$ADOPTION_MD" --output-json "$ADOPTION_JSON"
+```
+
+Write the dossier outside the bundle. The report records blockers and budget
+comparisons for the reviewer and Roy's adoption decision.
 
 ## Track 2 — #2126 four physical power-loss windows
 
