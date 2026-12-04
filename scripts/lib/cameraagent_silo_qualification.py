@@ -11,6 +11,7 @@ import html
 import http.client
 from http.cookies import CookieError, SimpleCookie
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -56,7 +57,7 @@ MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
 OPERATOR_MAX_RESPONSE_BYTES = 1024 * 1024
 OPERATOR_READ_CHUNK_BYTES = 16384
 OPERATOR_REQUEST_TIMEOUT_SECONDS = 15
-OPERATOR_ACTIVATION_TIMEOUT_SECONDS = 180
+OPERATOR_ACTIVATION_TIMEOUT_SECONDS = 240
 OPERATOR_RETRY_INTERVAL_SECONDS = 0.2
 OPERATOR_TRANSIENT_ERRNOS = frozenset({
     errno.ECONNREFUSED,
@@ -69,6 +70,7 @@ ANTIFORGERY_INPUT_PATTERN = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 ANTIFORGERY_ATTR_PATTERN = re.compile(r'([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
 TIMESPAN_PATTERN = re.compile(r"^(-)?(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?$")
 TIMEONLY_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,7}))?)?$")
+DATEONLY_PATTERN = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 CENTERED_CAMERA_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 SENSOR_COLOR_MODES = {"mono": 0, "color": 1}
@@ -108,6 +110,26 @@ SCHEDULE_BOUNDARY_KINDS = {
     "astronomicaldawn": 7,
     "astronomicaldusk": 8,
 }
+HORIZON_OBSTRUCTION_SOURCES = {"manual": 0, "synthetic": 1}
+EXPOSURE_GAIN_PREFERENCES = {"exposurefirst": 0, "gainfirst": 1}
+AUTOMATIC_CONTROL_OWNERSHIPS = {
+    "unspecified": 0,
+    "disabled": 1,
+    "cameranative": 2,
+    "hostmetered": 3,
+}
+CAPTURE_METERING_CFA_SELECTIONS = {
+    "none": 0,
+    "red": 1,
+    "greenonredrow": 2,
+    "greenonbluerow": 4,
+    "blue": 8,
+    "green": 6,
+    "all": 15,
+}
+CAPTURE_METERING_CFA_ALL_MASK = 15
+TEMPERATURE_CONTROL_MODES = {"unspecified": 0, "disabled": 1, "target": 2}
+CAMERA_FEATURE_DIRECTIVES = {"unspecified": 0, "disabled": 1, "enabled": 2}
 
 
 def utc():
@@ -1268,6 +1290,114 @@ def _private_password_file(directory, password):
             path.unlink()
 
 
+class _DeadlineSocket:
+    """Socket wrapper enforcing a strict monotonic wall-clock deadline on every I/O call."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+
+    def _apply_deadline(self):
+        if self._sock.fileno() < 0:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline elapsed")
+        self._sock.settimeout(max(1e-6, remaining))
+        return remaining
+
+    def recv(self, bufsize, flags=0):
+        self._apply_deadline()
+        data = self._sock.recv(bufsize, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("deadline elapsed")
+        return data
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        self._apply_deadline()
+        count = self._sock.recv_into(buffer, nbytes, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("deadline elapsed")
+        return count
+
+    def send(self, data, flags=0):
+        self._apply_deadline()
+        sent = self._sock.send(data, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("deadline elapsed")
+        return sent
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data)
+        total = len(view)
+        offset = 0
+        while offset < total:
+            self._apply_deadline()
+            sent = self._sock.send(view[offset:], flags)
+            if sent == 0:
+                raise BrokenPipeError("socket connection broken during sendall")
+            offset += sent
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("deadline elapsed")
+
+    def makefile(self, mode="rb", buffering=None, *, encoding=None, errors=None, newline=None):
+        if mode != "rb" or encoding is not None or errors is not None or newline is not None:
+            return self._sock.makefile(mode, buffering, encoding=encoding, errors=errors, newline=newline)
+        raw = socket.SocketIO(self, "r")
+        self._sock._io_refs += 1
+        if buffering is None or buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            return raw
+        return io.BufferedReader(raw, buffering)
+
+    def _decref_socketios(self):
+        self._sock._decref_socketios()
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def setsockopt(self, *args, **kwargs):
+        return self._sock.setsockopt(*args, **kwargs)
+
+    def settimeout(self, timeout):
+        if self._sock.fileno() < 0:
+            return
+        self._sock.settimeout(timeout)
+
+    def close(self):
+        self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection whose connect, send, header parsing, chunk framing, and body reads share one deadline."""
+
+    def __init__(self, host, port, *, deadline):
+        self._deadline = deadline
+        remaining = max(1e-6, deadline - time.monotonic())
+        super().__init__(host, port, timeout=remaining)
+
+    def connect(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline elapsed")
+        sys.audit("http.client.connect", self, self.host, self.port)
+        raw_sock = self._create_connection((self.host, self.port), max(1e-6, remaining), self.source_address)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as error:
+            if error.errno != errno.ENOPROTOOPT:
+                raw_sock.close()
+                raise
+        if time.monotonic() > self._deadline:
+            raw_sock.close()
+            raise TimeoutError("deadline elapsed")
+        self.sock = _DeadlineSocket(raw_sock, self._deadline)
+
+
 class _OwnerOperatorClient:
     def __init__(self, host, port, *, deadline, request_timeout=OPERATOR_REQUEST_TIMEOUT_SECONDS):
         self.host = host
@@ -1311,15 +1441,6 @@ class _OwnerOperatorClient:
                 self._cookies[name] = value
 
     @staticmethod
-    def _response_socket(connection, response):
-        sock = getattr(connection, "sock", None)
-        if sock is not None:
-            return sock
-        fp = getattr(response, "fp", None)
-        raw = getattr(fp, "raw", None)
-        return getattr(raw, "_sock", None)
-
-    @staticmethod
     def _is_transient_transport_error(error):
         if isinstance(error, (ConnectionRefusedError, ConnectionResetError, BrokenPipeError,
                               http.client.RemoteDisconnected, http.client.BadStatusLine)):
@@ -1344,9 +1465,11 @@ class _OwnerOperatorClient:
             retry_transient = method.upper() == "GET"
         per_request_timeout = self.request_timeout if timeout is None else timeout
         while True:
-            remaining = self.deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = self.deadline - now
             require(remaining > 0, f"CameraAgent operator {step} deadline elapsed")
-            bounded = max(0.005, min(per_request_timeout, remaining))
+            request_deadline = min(self.deadline, now + per_request_timeout)
+            bounded_by_deadline = request_deadline == self.deadline
             headers = {}
             if self._cookies:
                 headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in self._cookies.items())
@@ -1354,19 +1477,21 @@ class _OwnerOperatorClient:
                 headers["Content-Type"] = content_type
             if extra_headers:
                 headers.update(extra_headers)
-            connection = http.client.HTTPConnection(self.host, self.port, timeout=bounded)
+            connection = _DeadlineHTTPConnection(self.host, self.port, deadline=request_deadline)
+            response = None
             try:
                 connection.request(method, route, body=body, headers=headers)
                 response = connection.getresponse()
                 chunks = []
                 total = 0
                 limit = OPERATOR_MAX_RESPONSE_BYTES + 1
-                sock = self._response_socket(connection, response)
                 while total < limit:
-                    remaining = self.deadline - time.monotonic()
-                    require(remaining > 0, f"CameraAgent operator {step} deadline elapsed")
-                    if sock is not None:
-                        sock.settimeout(max(0.005, min(per_request_timeout, remaining)))
+                    if response.isclosed():
+                        break
+                    now = time.monotonic()
+                    require(now < self.deadline, f"CameraAgent operator {step} deadline elapsed")
+                    if now >= request_deadline:
+                        raise TimeoutError("request timeout elapsed")
                     to_read = min(OPERATOR_READ_CHUNK_BYTES, limit - total)
                     chunk = response.read1(to_read)
                     if not chunk:
@@ -1375,8 +1500,10 @@ class _OwnerOperatorClient:
                     total += len(chunk)
                     require(total <= OPERATOR_MAX_RESPONSE_BYTES,
                             f"CameraAgent operator {step} response exceeded its size bound")
-                    require(time.monotonic() < self.deadline,
-                            f"CameraAgent operator {step} deadline elapsed")
+                    now = time.monotonic()
+                    require(now <= self.deadline, f"CameraAgent operator {step} deadline elapsed")
+                    if now > request_deadline:
+                        raise TimeoutError("request timeout elapsed")
                 require(time.monotonic() <= self.deadline, f"CameraAgent operator {step} deadline elapsed")
                 payload = b"".join(chunks)
                 if retry_transient and response.status == 503:
@@ -1387,7 +1514,7 @@ class _OwnerOperatorClient:
             except QualificationError:
                 raise
             except (TimeoutError, socket.timeout):
-                if time.monotonic() >= self.deadline:
+                if time.monotonic() >= self.deadline or (bounded_by_deadline and self.deadline - time.monotonic() < 0.05):
                     raise QualificationError(f"CameraAgent operator {step} deadline elapsed") from None
                 raise QualificationError(f"CameraAgent operator {step} timed out") from None
             except (OSError, http.client.HTTPException) as error:
@@ -1398,7 +1525,11 @@ class _OwnerOperatorClient:
                     continue
                 raise QualificationError(f"CameraAgent operator {step} failed due to a transport error") from None
             finally:
-                connection.close()
+                if response is not None:
+                    with contextlib.suppress(OSError):
+                        response.close()
+                with contextlib.suppress(OSError):
+                    connection.close()
 
 
 def _parse_enum_value(value, mapping, label):
@@ -1409,6 +1540,20 @@ def _parse_enum_value(value, mapping, label):
         if key in mapping:
             return mapping[key]
     raise QualificationError(f"{label} has an unsupported enum value")
+
+
+def _parse_flags_enum_value(value, mapping, all_mask, label):
+    if type(value) is int and value >= 0 and (value & ~all_mask) == 0:
+        return value
+    if isinstance(value, str):
+        parts = [part.strip().lower() for part in value.split(",")]
+        require(bool(parts) and all(part in mapping for part in parts),
+                f"{label} has an unsupported flags enum value")
+        combined = 0
+        for part in parts:
+            combined |= mapping[part]
+        return combined
+    raise QualificationError(f"{label} has an unsupported flags enum value")
 
 
 def _parse_timespan_ticks(value, label):
@@ -1439,6 +1584,16 @@ def _parse_timeonly_ticks(value, label):
     return ((hours * 60 + mins) * 60 + secs) * 10_000_000 + frac_ticks
 
 
+def _parse_dateonly(value, label):
+    require(isinstance(value, str), f"{label} must be a valid DateOnly string")
+    text = value.strip()
+    require(DATEONLY_PATTERN.fullmatch(text) is not None, f"{label} must be a valid DateOnly string")
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise QualificationError(f"{label} must be a valid DateOnly string") from None
+
+
 def _require_number(value, label):
     require(type(value) in (int, float), f"{label} must be a finite number")
     result = float(value)
@@ -1459,6 +1614,31 @@ def _require_optional_int(value, label):
     return None if value is None else _require_int(value, label)
 
 
+def _require_bool(value, label):
+    require(type(value) is bool, f"{label} must be a boolean")
+    return value
+
+
+def _require_nonempty_string(value, label):
+    require(isinstance(value, str) and bool(value), f"{label} is invalid")
+    return value
+
+
+def _require_optional_string(value, label):
+    if value is None:
+        return None
+    require(isinstance(value, str), f"{label} must be a string")
+    return value
+
+
+def _require_string_default(mapping, key, default, label):
+    if key not in mapping or mapping[key] is None:
+        return default
+    value = mapping[key]
+    require(isinstance(value, str), f"{label} must be a string")
+    return value
+
+
 def _normalize_crop(crop, label):
     if crop is None:
         return None
@@ -1469,6 +1649,123 @@ def _normalize_crop(crop, label):
         _require_int(crop.get("width"), f"{label}.width"),
         _require_int(crop.get("height"), f"{label}.height"),
     )
+
+
+def _normalize_color_response(color, label):
+    if color is None:
+        return None
+    require(isinstance(color, dict), f"{label} is malformed")
+    model = color["model"] if "model" in color else "configured-relative-response"
+    return {
+        "red": _require_number(color.get("red"), f"{label}.red"),
+        "green": _require_number(color.get("green"), f"{label}.green"),
+        "blue": _require_number(color.get("blue"), f"{label}.blue"),
+        "model": _require_nonempty_string(model, f"{label}.model"),
+    }
+
+
+def _normalize_simulation_response(simulation_response, label):
+    if simulation_response is None:
+        return None
+    require(isinstance(simulation_response, dict), f"{label} is malformed")
+    points_raw = simulation_response.get("readNoisePoints")
+    require(isinstance(points_raw, list) and bool(points_raw), f"{label}.readNoisePoints must be a non-empty list")
+    points = []
+    for index, point in enumerate(points_raw):
+        point_label = f"{label}.readNoisePoints[{index}]"
+        require(isinstance(point, dict), f"{point_label} is malformed")
+        points.append({
+            "gainControl": _require_number(point.get("gainControl"), f"{point_label}.gainControl"),
+            "readNoiseElectrons": _require_number(point.get("readNoiseElectrons"), f"{point_label}.readNoiseElectrons"),
+        })
+    return {
+        "modelVersion": _require_nonempty_string(simulation_response.get("modelVersion"), f"{label}.modelVersion"),
+        "adcBitDepth": _require_int(simulation_response.get("adcBitDepth"), f"{label}.adcBitDepth"),
+        "minimumGainControl": _require_number(
+            simulation_response.get("minimumGainControl"), f"{label}.minimumGainControl"
+        ),
+        "maximumGainControl": _require_number(
+            simulation_response.get("maximumGainControl"), f"{label}.maximumGainControl"
+        ),
+        "electronsPerAduAtZeroGain": _require_number(
+            simulation_response.get("electronsPerAduAtZeroGain"), f"{label}.electronsPerAduAtZeroGain"
+        ),
+        "gainControlDivisor": _require_number(
+            simulation_response.get("gainControlDivisor"), f"{label}.gainControlDivisor"
+        ),
+        "maximumFullWellElectrons": _require_number(
+            simulation_response.get("maximumFullWellElectrons"), f"{label}.maximumFullWellElectrons"
+        ),
+        "readNoisePoints": points,
+        "blackLevelAdu": _require_number(simulation_response.get("blackLevelAdu"), f"{label}.blackLevelAdu"),
+        "gainUnits": _require_nonempty_string(simulation_response.get("gainUnits"), f"{label}.gainUnits"),
+        "compatibilityLabel": _require_nonempty_string(
+            simulation_response.get("compatibilityLabel"), f"{label}.compatibilityLabel"
+        ),
+        "shotNoiseEnabled": _require_bool(
+            simulation_response.get("shotNoiseEnabled", True), f"{label}.shotNoiseEnabled"
+        ),
+        "darkNoiseEnabled": _require_bool(
+            simulation_response.get("darkNoiseEnabled", True), f"{label}.darkNoiseEnabled"
+        ),
+        "clampFullWellToAdcRange": _require_bool(
+            simulation_response.get("clampFullWellToAdcRange", False), f"{label}.clampFullWellToAdcRange"
+        ),
+        "colorResponse": _normalize_color_response(
+            simulation_response.get("colorResponse"), f"{label}.colorResponse"
+        ),
+        "excludeBlackLevelFromFullWellRange": _require_bool(
+            simulation_response.get("excludeBlackLevelFromFullWellRange", False),
+            f"{label}.excludeBlackLevelFromFullWellRange",
+        ),
+        "highConversionGainControl": _require_optional_number(
+            simulation_response.get("highConversionGainControl"), f"{label}.highConversionGainControl"
+        ),
+        "highConversionReadNoiseElectrons": _require_optional_number(
+            simulation_response.get("highConversionReadNoiseElectrons"),
+            f"{label}.highConversionReadNoiseElectrons",
+        ),
+        "calibrationStatus": _require_optional_string(
+            simulation_response.get("calibrationStatus"), f"{label}.calibrationStatus"
+        ),
+    }
+
+
+def _normalize_horizon_obstruction(horizon, label):
+    if horizon is None:
+        return None
+    require(isinstance(horizon, dict), f"{label} is malformed")
+    site_sha = horizon.get("siteIdentitySha256")
+    require(isinstance(site_sha, str) and HASH.fullmatch(site_sha.lower()) is not None,
+            f"{label}.siteIdentitySha256 is invalid")
+    geom_sha = horizon.get("geometryIdentitySha256")
+    require(isinstance(geom_sha, str) and HASH.fullmatch(geom_sha.lower()) is not None,
+            f"{label}.geometryIdentitySha256 is invalid")
+    samples_raw = horizon.get("samples")
+    require(isinstance(samples_raw, list), f"{label}.samples must be a list")
+    samples = []
+    for index, sample in enumerate(samples_raw):
+        sample_label = f"{label}.samples[{index}]"
+        require(isinstance(sample, dict), f"{sample_label} is malformed")
+        samples.append({
+            "azimuthDegrees": _require_number(sample.get("azimuthDegrees"), f"{sample_label}.azimuthDegrees"),
+            "elevationDegrees": _require_optional_number(
+                sample.get("elevationDegrees"), f"{sample_label}.elevationDegrees"
+            ),
+        })
+    return {
+        "schemaVersion": _require_nonempty_string(horizon.get("schemaVersion"), f"{label}.schemaVersion"),
+        "profileId": _require_nonempty_string(horizon.get("profileId"), f"{label}.profileId"),
+        "revision": _require_int(horizon.get("revision"), f"{label}.revision"),
+        "installationId": _require_nonempty_string(horizon.get("installationId"), f"{label}.installationId"),
+        "siteIdentitySha256": site_sha.upper(),
+        "geometryIdentitySha256": geom_sha.upper(),
+        "source": _parse_enum_value(horizon.get("source"), HORIZON_OBSTRUCTION_SOURCES, f"{label}.source"),
+        "maximumInterpolationGapDegrees": _require_number(
+            horizon.get("maximumInterpolationGapDegrees"), f"{label}.maximumInterpolationGapDegrees"
+        ),
+        "samples": samples,
+    }
 
 
 def _normalize_sensor(sensor, label):
@@ -1489,8 +1786,12 @@ def _normalize_sensor(sensor, label):
         "byteOrder": _parse_enum_value(
             sensor.get("byteOrder", "LittleEndian"), SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
         ),
-        "sensorRecipeVersion": sensor.get("sensorRecipeVersion") or "unspecified",
-        "simulationResponse": sensor.get("simulationResponse"),
+        "sensorRecipeVersion": _require_string_default(
+            sensor, "sensorRecipeVersion", "unspecified", f"{label}.sensorRecipeVersion"
+        ),
+        "simulationResponse": _normalize_simulation_response(
+            sensor.get("simulationResponse"), f"{label}.simulationResponse"
+        ),
     }
 
 
@@ -1533,8 +1834,7 @@ def _normalize_optics(optics, label):
     require(isinstance(optics, dict), f"{label} is missing or malformed")
     projection = optics.get("projectionModel")
     require(isinstance(projection, str) and bool(projection), f"{label}.projectionModel is invalid")
-    horizontal_flip = optics.get("horizontalFlip", False)
-    require(isinstance(horizontal_flip, bool), f"{label}.horizontalFlip must be a boolean")
+    horizontal_flip = _require_bool(optics.get("horizontalFlip", False), f"{label}.horizontalFlip")
     return {
         "projectionModel": projection,
         "focalLengthMillimeters": _require_number(optics.get("focalLengthMillimeters"), f"{label}.focalLengthMillimeters"),
@@ -1553,7 +1853,9 @@ def _normalize_optics(optics, label):
         ),
         "horizontalFlip": horizontal_flip,
         "crop": _normalize_crop(optics.get("crop"), f"{label}.crop"),
-        "calibrationVersion": optics.get("calibrationVersion") or "unspecified",
+        "calibrationVersion": _require_string_default(
+            optics, "calibrationVersion", "unspecified", f"{label}.calibrationVersion"
+        ),
         "radialDistortionK1": _require_number(optics.get("radialDistortionK1", 0.0), f"{label}.radialDistortionK1"),
     }
 
@@ -1571,6 +1873,154 @@ def _normalize_orientation(orientation, label):
             orientation.get("rollAdjustmentDegrees"), f"{label}.rollAdjustmentDegrees"
         ),
     }
+
+
+def _normalize_exposure_defaults(defaults, label):
+    require(isinstance(defaults, dict), f"{label} is missing or malformed")
+    return {
+        "exposureTicks": _parse_timespan_ticks(defaults.get("exposure"), f"{label}.exposure"),
+        "gain": _require_number(defaults.get("gain"), f"{label}.gain"),
+    }
+
+
+def _normalize_exposure_envelope(envelope, label):
+    if envelope is None:
+        return None
+    require(isinstance(envelope, dict), f"{label} is malformed")
+    twilight = envelope.get("twilightDefaults")
+    return {
+        "minExposureTicks": _parse_timespan_ticks(envelope.get("minExposure"), f"{label}.minExposure"),
+        "maxExposureTicks": _parse_timespan_ticks(envelope.get("maxExposure"), f"{label}.maxExposure"),
+        "minGain": _require_number(envelope.get("minGain"), f"{label}.minGain"),
+        "maxGain": _require_number(envelope.get("maxGain"), f"{label}.maxGain"),
+        "dayDefaults": _normalize_exposure_defaults(envelope.get("dayDefaults"), f"{label}.dayDefaults"),
+        "nightDefaults": _normalize_exposure_defaults(envelope.get("nightDefaults"), f"{label}.nightDefaults"),
+        "targetAduLevel": _require_number(envelope.get("targetAduLevel"), f"{label}.targetAduLevel"),
+        "twilightDefaults": (
+            None if twilight is None else _normalize_exposure_defaults(twilight, f"{label}.twilightDefaults")
+        ),
+        "preference": _parse_enum_value(
+            envelope.get("preference", "ExposureFirst"), EXPOSURE_GAIN_PREFERENCES, f"{label}.preference"
+        ),
+        "hysteresis": _require_optional_number(envelope.get("hysteresis"), f"{label}.hysteresis"),
+        "adjustmentFactor": _require_optional_number(envelope.get("adjustmentFactor"), f"{label}.adjustmentFactor"),
+        "gainStep": _require_optional_number(envelope.get("gainStep"), f"{label}.gainStep"),
+    }
+
+
+def _normalize_rig_pipeline(pipeline, label):
+    require(isinstance(pipeline, dict), f"{label} is missing or malformed")
+    initial_delay = pipeline.get("captureFailureInitialDelay")
+    max_delay = pipeline.get("captureFailureMaximumDelay")
+    return {
+        "captureIntervalTicks": _parse_timespan_ticks(pipeline.get("captureInterval"), f"{label}.captureInterval"),
+        "dayExposureTicks": _parse_timespan_ticks(pipeline.get("dayExposure"), f"{label}.dayExposure"),
+        "nightExposureTicks": _parse_timespan_ticks(pipeline.get("nightExposure"), f"{label}.nightExposure"),
+        "dayGain": _require_number(pipeline.get("dayGain"), f"{label}.dayGain"),
+        "nightGain": _require_number(pipeline.get("nightGain"), f"{label}.nightGain"),
+        "envelope": _normalize_exposure_envelope(pipeline.get("envelope"), f"{label}.envelope"),
+        "captureFailureInitialDelayTicks": (
+            None if initial_delay is None else _parse_timespan_ticks(initial_delay, f"{label}.captureFailureInitialDelay")
+        ),
+        "captureFailureMaximumDelayTicks": (
+            None if max_delay is None else _parse_timespan_ticks(max_delay, f"{label}.captureFailureMaximumDelay")
+        ),
+        "cadenceMode": _parse_enum_value(
+            pipeline.get("cadenceMode", "MinimumStartInterval"), CAPTURE_CADENCE_MODES, f"{label}.cadenceMode"
+        ),
+    }
+
+
+def _normalize_metering_policy(metering, label):
+    if metering is None:
+        return None
+    require(isinstance(metering, dict), f"{label} is malformed")
+    excluded_raw = metering.get("excludedRegions")
+    if excluded_raw is None:
+        excluded = None
+    else:
+        require(isinstance(excluded_raw, list), f"{label}.excludedRegions must be a list")
+        excluded = [
+            _normalize_crop(item, f"{label}.excludedRegions[{index}]")
+            for index, item in enumerate(excluded_raw)
+        ]
+    return {
+        "xStride": _require_int(metering.get("xStride", 16), f"{label}.xStride"),
+        "yStride": _require_int(metering.get("yStride", 16), f"{label}.yStride"),
+        "region": _normalize_crop(metering.get("region"), f"{label}.region"),
+        "excludedRegions": excluded,
+        "useImageCircle": _require_bool(metering.get("useImageCircle", True), f"{label}.useImageCircle"),
+        "saturationFraction": _require_number(
+            metering.get("saturationFraction", 0.98), f"{label}.saturationFraction"
+        ),
+        "cfaSelection": _parse_flags_enum_value(
+            metering.get("cfaSelection", "Green"),
+            CAPTURE_METERING_CFA_SELECTIONS,
+            CAPTURE_METERING_CFA_ALL_MASK,
+            f"{label}.cfaSelection",
+        ),
+    }
+
+
+def _normalize_solar_regimes(solar, label):
+    if solar is None:
+        return None
+    require(isinstance(solar, dict), f"{label} is malformed")
+    return {
+        "dayAltitudeThresholdDegrees": _require_number(
+            solar.get("dayAltitudeThresholdDegrees", 0.0), f"{label}.dayAltitudeThresholdDegrees"
+        ),
+        "nightAltitudeThresholdDegrees": _require_number(
+            solar.get("nightAltitudeThresholdDegrees", -12.0), f"{label}.nightAltitudeThresholdDegrees"
+        ),
+    }
+
+
+def _normalize_temperature_directive(directive, label):
+    if directive is None:
+        return None
+    require(isinstance(directive, dict), f"{label} is malformed")
+    return {
+        "mode": _parse_enum_value(
+            directive.get("mode", "Unspecified"), TEMPERATURE_CONTROL_MODES, f"{label}.mode"
+        ),
+        "targetC": _require_optional_number(directive.get("targetC"), f"{label}.targetC"),
+    }
+
+
+def _normalize_control_policy(policy, label):
+    if policy is None:
+        return None
+    require(isinstance(policy, dict), f"{label} is malformed")
+    if "temperature" not in policy:
+        temperature = {"mode": TEMPERATURE_CONTROL_MODES["unspecified"], "targetC": None}
+    else:
+        temperature = _normalize_temperature_directive(policy["temperature"], f"{label}.temperature")
+    auto_gain = policy.get("autoGain")
+    auto_exposure = policy.get("autoExposure")
+    return {
+        "exposureControl": _parse_enum_value(
+            policy.get("exposureControl", "Unspecified"), AUTOMATIC_CONTROL_OWNERSHIPS, f"{label}.exposureControl"
+        ),
+        "gainControl": _parse_enum_value(
+            policy.get("gainControl", "Unspecified"), AUTOMATIC_CONTROL_OWNERSHIPS, f"{label}.gainControl"
+        ),
+        "metering": _normalize_metering_policy(policy.get("metering"), f"{label}.metering"),
+        "solarRegimes": _normalize_solar_regimes(policy.get("solarRegimes"), f"{label}.solarRegimes"),
+        "temperature": temperature,
+        "autoGain": (
+            None if auto_gain is None else _parse_enum_value(auto_gain, CAMERA_FEATURE_DIRECTIVES, f"{label}.autoGain")
+        ),
+        "autoExposure": (
+            None if auto_exposure is None else _parse_enum_value(
+                auto_exposure, CAMERA_FEATURE_DIRECTIVES, f"{label}.autoExposure"
+            )
+        ),
+    }
+
+
+def _normalize_profile_version(rig, label):
+    return _require_string_default(rig, "profileVersion", "unversioned", f"{label}.profileVersion")
 
 
 def _normalize_boundary(boundary, label):
@@ -1631,6 +2081,74 @@ def _normalize_weekly_windows(windows, label):
     return normalized
 
 
+def _normalize_date_exceptions(rules, label):
+    if rules is None:
+        return []
+    require(isinstance(rules, list), f"{label} must be a list")
+    normalized = []
+    for index, entry in enumerate(rules):
+        item_label = f"{label}[{index}]"
+        require(isinstance(entry, dict), f"{item_label} is malformed")
+        rule_id = _require_nonempty_string(entry.get("id"), f"{item_label}.id")
+        parsed_date = _parse_dateonly(entry.get("date"), f"{item_label}.date")
+        force_closed = _require_bool(entry.get("forceClosed", False), f"{item_label}.forceClosed")
+        raw_windows = entry.get("windows")
+        windows = []
+        if raw_windows is not None:
+            require(isinstance(raw_windows, list), f"{item_label}.windows must be a list")
+            for win_index, win in enumerate(raw_windows):
+                win_label = f"{item_label}.windows[{win_index}]"
+                require(isinstance(win, dict), f"{win_label} is malformed")
+                windows.append({
+                    "id": _require_nonempty_string(win.get("id"), f"{win_label}.id"),
+                    "start": _normalize_boundary(win.get("start"), f"{win_label}.start"),
+                    "end": _normalize_boundary(win.get("end"), f"{win_label}.end"),
+                    "setpointProfileId": _require_nonempty_string(
+                        win.get("setpointProfileId"), f"{win_label}.setpointProfileId"
+                    ),
+                })
+        normalized.append({
+            "id": rule_id,
+            "date": parsed_date,
+            "forceClosed": force_closed,
+            "windows": windows,
+        })
+    return normalized
+
+
+def _normalize_blackouts(blackouts, label):
+    if blackouts is None:
+        return []
+    require(isinstance(blackouts, list), f"{label} must be a list")
+    normalized = []
+    for index, entry in enumerate(blackouts):
+        item_label = f"{label}[{index}]"
+        require(isinstance(entry, dict), f"{item_label} is malformed")
+        normalized.append({
+            "id": _require_nonempty_string(entry.get("id"), f"{item_label}.id"),
+            "startUtc": parse_utc_timestamp(entry.get("startUtc"), f"{item_label}.startUtc must be a UTC timestamp"),
+            "endUtc": parse_utc_timestamp(entry.get("endUtc"), f"{item_label}.endUtc must be a UTC timestamp"),
+        })
+    return normalized
+
+
+def _normalize_schedule(schedule, label):
+    require(isinstance(schedule, dict), f"{label} is missing or malformed")
+    return {
+        "schemaVersion": _require_nonempty_string(schedule.get("schemaVersion"), f"{label}.schemaVersion"),
+        "setpointProfiles": _normalize_setpoint_profiles(
+            schedule.get("setpointProfiles"), f"{label}.setpointProfiles"
+        ),
+        "weeklyWindows": _normalize_weekly_windows(schedule.get("weeklyWindows"), f"{label}.weeklyWindows"),
+        "dateExceptions": _normalize_date_exceptions(schedule.get("dateExceptions"), f"{label}.dateExceptions"),
+        "blackouts": _normalize_blackouts(schedule.get("blackouts"), f"{label}.blackouts"),
+        "legacyAlwaysOpen": _require_bool(schedule.get("legacyAlwaysOpen", False), f"{label}.legacyAlwaysOpen"),
+        "legacySetpointProfileId": _require_optional_string(
+            schedule.get("legacySetpointProfileId"), f"{label}.legacySetpointProfileId"
+        ),
+    }
+
+
 def _extract_expected_fixture_identity(fixture_config):
     require(isinstance(fixture_config, dict), "installed camera fixture configuration must be a JSON object")
     module = fixture_config.get("module")
@@ -1655,14 +2173,14 @@ def _extract_expected_fixture_identity(fixture_config):
     readout = _normalize_readout(rig.get("readout"), "fixture rig.readout")
     optics = _normalize_optics(rig.get("optics"), "fixture rig.optics")
     orientation = _normalize_orientation(rig.get("orientation"), "fixture rig.orientation")
-    horizon = rig.get("horizonObstruction")
-    schedule = fixture_config.get("schedule")
-    require(isinstance(schedule, dict), "camera fixture must define schedule")
-    setpoints = _normalize_setpoint_profiles(schedule.get("setpointProfiles"), "fixture schedule.setpointProfiles")
+    horizon = _normalize_horizon_obstruction(rig.get("horizonObstruction"), "fixture rig.horizonObstruction")
+    rig_pipeline = _normalize_rig_pipeline(rig.get("pipeline"), "fixture rig.pipeline")
+    control_policy = _normalize_control_policy(rig.get("controlPolicy"), "fixture rig.controlPolicy")
+    profile_version = _normalize_profile_version(rig, "fixture rig")
+    schedule = _normalize_schedule(fixture_config.get("schedule"), "fixture schedule")
     expected_interval_ticks = 20 * 10_000_000
-    require(all(entry["captureIntervalTicks"] == expected_interval_ticks for entry in setpoints),
+    require(all(entry["captureIntervalTicks"] == expected_interval_ticks for entry in schedule["setpointProfiles"]),
             "camera fixture must specify a 00:00:20 captureInterval for every setpoint profile")
-    windows = _normalize_weekly_windows(schedule.get("weeklyWindows"), "fixture schedule.weeklyWindows")
     return {
         "moduleType": module["type"],
         "cameraId": camera_id,
@@ -1672,8 +2190,10 @@ def _extract_expected_fixture_identity(fixture_config):
         "optics": optics,
         "orientation": orientation,
         "horizonObstruction": horizon,
-        "setpointProfiles": setpoints,
-        "weeklyWindows": windows,
+        "rigPipeline": rig_pipeline,
+        "controlPolicy": control_policy,
+        "profileVersion": profile_version,
+        "schedule": schedule,
     }
 
 
@@ -1690,7 +2210,9 @@ def _extract_profile_equipment(profile, label):
         "readout": _normalize_readout(rig.get("readout"), f"{label}.rig.readout"),
         "optics": _normalize_optics(rig.get("optics"), f"{label}.rig.optics"),
         "orientation": _normalize_orientation(rig.get("orientation"), f"{label}.rig.orientation"),
-        "horizonObstruction": rig.get("horizonObstruction"),
+        "horizonObstruction": _normalize_horizon_obstruction(
+            rig.get("horizonObstruction"), f"{label}.rig.horizonObstruction"
+        ),
     }
 
 
@@ -1769,12 +2291,19 @@ def _validate_fixture_revision(revision, expected_sha, expected, label):
         and equipment["horizonObstruction"] == expected["horizonObstruction"],
         f"{label} equipment does not match the supplied camera fixture",
     )
-    schedule = profile.get("schedule")
-    require(isinstance(schedule, dict), f"{label} is missing its schedule")
-    setpoints = _normalize_setpoint_profiles(schedule.get("setpointProfiles"), f"{label}.schedule.setpointProfiles")
-    windows = _normalize_weekly_windows(schedule.get("weeklyWindows"), f"{label}.schedule.weeklyWindows")
+    rig = profile["rig"]
+    rig_pipeline = _normalize_rig_pipeline(rig.get("pipeline"), f"{label}.rig.pipeline")
+    control_policy = _normalize_control_policy(rig.get("controlPolicy"), f"{label}.rig.controlPolicy")
+    profile_version = _normalize_profile_version(rig, f"{label}.rig")
     require(
-        setpoints == expected["setpointProfiles"] and windows == expected["weeklyWindows"],
+        rig_pipeline == expected["rigPipeline"]
+        and control_policy == expected["controlPolicy"]
+        and profile_version == expected["profileVersion"],
+        f"{label} rig policy does not match the supplied camera fixture",
+    )
+    normalized_schedule = _normalize_schedule(profile.get("schedule"), f"{label}.schedule")
+    require(
+        normalized_schedule == expected["schedule"],
         f"{label} schedule does not match the supplied camera fixture",
     )
     return revision_id

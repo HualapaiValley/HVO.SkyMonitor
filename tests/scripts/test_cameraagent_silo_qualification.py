@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -3700,7 +3701,10 @@ class Wave4EvidenceTests(unittest.TestCase):
 
 def _make_sample_fixture_config(*, color=False, camera_id="virtual-sky-1", exposure="00:00:00.250",
                                 capture_interval="00:00:20", same_rig_as_installer=False,
-                                module_options_override=None):
+                                module_options_override=None, simulation_response=None,
+                                horizon_obstruction=None, rig_pipeline_override=None,
+                                control_policy_override=None, profile_version=None,
+                                date_exceptions=None, blackouts=None):
     if same_rig_as_installer:
         sensor = {
             "name": "VirtualAsi174Mm",
@@ -3787,8 +3791,42 @@ def _make_sample_fixture_config(*, color=False, camera_id="virtual-sky-1", expos
             if color
             else {"seed": 2025, "asi174Sensor": {"enabled": True, "blackLevelAdu": 64.0}}
         )
+    if simulation_response is not None:
+        sensor["simulationResponse"] = json.loads(json.dumps(simulation_response))
     if module_options_override is not None:
         module_options = dict(module_options_override)
+    rig_pipeline = (
+        json.loads(json.dumps(rig_pipeline_override))
+        if rig_pipeline_override is not None
+        else {
+            "captureInterval": capture_interval,
+            "cadenceMode": "MinimumStartInterval",
+            "dayExposure": exposure,
+            "nightExposure": exposure,
+            "dayGain": 0.0,
+            "nightGain": 150.0,
+            "captureFailureInitialDelay": "00:00:00.2500000",
+            "captureFailureMaximumDelay": "00:00:30",
+            "envelope": {
+                "minExposure": "00:00:00.0500000",
+                "maxExposure": "00:00:30",
+                "minGain": 0.0,
+                "maxGain": 400.0,
+                "dayDefaults": {"exposure": exposure, "gain": 0.0},
+                "nightDefaults": {"exposure": exposure, "gain": 150.0},
+                "targetAduLevel": 0.65,
+            },
+        }
+    )
+    control_policy = (
+        json.loads(json.dumps(control_policy_override))
+        if control_policy_override is not None
+        else {
+            "exposureControl": "Disabled",
+            "gainControl": "Disabled",
+            "temperature": {"mode": "Target", "targetC": -5.0},
+        }
+    )
     rig = {
         "sensor": sensor,
         "optics": optics,
@@ -3797,63 +3835,285 @@ def _make_sample_fixture_config(*, color=False, camera_id="virtual-sky-1", expos
             "boresightAzimuthDegrees": 0.0,
             "rollAdjustmentDegrees": 0.0,
         },
+        "pipeline": rig_pipeline,
+        "controlPolicy": control_policy,
     }
+    if profile_version is not None:
+        rig["profileVersion"] = profile_version
     if readout is not None:
         rig["readout"] = readout
+    if horizon_obstruction is not None:
+        rig["horizonObstruction"] = json.loads(json.dumps(horizon_obstruction))
+    schedule = {
+        "schemaVersion": "capture-schedule-v1",
+        "setpointProfiles": [{
+            "id": "continuous",
+            "exposure": exposure,
+            "gain": 150.0,
+            "captureInterval": capture_interval,
+            "cadenceMode": "MinimumStartInterval",
+        }],
+        "weeklyWindows": [{
+            "id": "continuous-sunday",
+            "day": "Sunday",
+            "start": {"kind": "FixedLocalTime", "localTime": "00:00:00"},
+            "end": {"kind": "FixedLocalTime", "localTime": "00:00:00", "dayOffset": 1},
+            "setpointProfileId": "continuous",
+        }],
+    }
+    if date_exceptions is not None:
+        schedule["dateExceptions"] = json.loads(json.dumps(date_exceptions))
+    if blackouts is not None:
+        schedule["blackouts"] = json.loads(json.dumps(blackouts))
     return {
         "module": {"type": "VirtualSky", "options": module_options},
         "centeredExposure": {"cameraId": camera_id, "executionVersion": "cameraagent-centered-exposure-v1"},
         "rig": rig,
-        "schedule": {
-            "schemaVersion": "capture-schedule-v1",
-            "setpointProfiles": [{
-                "id": "continuous",
-                "exposure": exposure,
-                "gain": 150.0,
-                "captureInterval": capture_interval,
-                "cadenceMode": "MinimumStartInterval",
-            }],
-            "weeklyWindows": [{
-                "id": "continuous-sunday",
-                "day": "Sunday",
-                "start": {"kind": "FixedLocalTime", "localTime": "00:00:00"},
-                "end": {"kind": "FixedLocalTime", "localTime": "00:00:00", "dayOffset": 1},
-                "setpointProfileId": "continuous",
-            }],
-        },
+        "schedule": schedule,
     }
+
+
+def _to_wire_timespan(value):
+    if value is None:
+        return None
+    if "." in value and len(value.split(".", 1)[1]) < 7:
+        head, frac = value.split(".", 1)
+        return f"{head}.{frac.ljust(7, '0')}"
+    return value
+
+
+def _to_wire_simulation_response(sim):
+    if sim is None:
+        return None
+    color = sim.get("colorResponse")
+    wire_color = None
+    if color is not None:
+        wire_color = {
+            "red": float(color["red"]),
+            "green": float(color["green"]),
+            "blue": float(color["blue"]),
+            "model": color.get("model", "configured-relative-response"),
+        }
+    return {
+        "modelVersion": sim["modelVersion"],
+        "adcBitDepth": int(sim["adcBitDepth"]),
+        "minimumGainControl": float(sim["minimumGainControl"]),
+        "maximumGainControl": float(sim["maximumGainControl"]),
+        "electronsPerAduAtZeroGain": float(sim["electronsPerAduAtZeroGain"]),
+        "gainControlDivisor": float(sim["gainControlDivisor"]),
+        "maximumFullWellElectrons": float(sim["maximumFullWellElectrons"]),
+        "readNoisePoints": [
+            {"gainControl": float(p["gainControl"]), "readNoiseElectrons": float(p["readNoiseElectrons"])}
+            for p in sim["readNoisePoints"]
+        ],
+        "blackLevelAdu": float(sim["blackLevelAdu"]),
+        "gainUnits": sim["gainUnits"],
+        "compatibilityLabel": sim["compatibilityLabel"],
+        "shotNoiseEnabled": bool(sim.get("shotNoiseEnabled", True)),
+        "darkNoiseEnabled": bool(sim.get("darkNoiseEnabled", True)),
+        "clampFullWellToAdcRange": bool(sim.get("clampFullWellToAdcRange", False)),
+        "colorResponse": wire_color,
+        "excludeBlackLevelFromFullWellRange": bool(sim.get("excludeBlackLevelFromFullWellRange", False)),
+        "highConversionGainControl": (
+            None if sim.get("highConversionGainControl") is None else float(sim["highConversionGainControl"])
+        ),
+        "highConversionReadNoiseElectrons": (
+            None if sim.get("highConversionReadNoiseElectrons") is None else float(sim["highConversionReadNoiseElectrons"])
+        ),
+        "calibrationStatus": sim.get("calibrationStatus"),
+    }
+
+
+def _to_wire_horizon_obstruction(horizon):
+    if horizon is None:
+        return None
+    source_code = qualification._parse_enum_value(
+        horizon["source"], qualification.HORIZON_OBSTRUCTION_SOURCES, "mock.horizon.source"
+    )
+    source_name = "Manual" if source_code == 0 else "Synthetic"
+    return {
+        "schemaVersion": horizon["schemaVersion"],
+        "profileId": horizon["profileId"],
+        "revision": int(horizon["revision"]),
+        "installationId": horizon["installationId"],
+        "siteIdentitySha256": horizon["siteIdentitySha256"].upper(),
+        "geometryIdentitySha256": horizon["geometryIdentitySha256"].upper(),
+        "source": source_name,
+        "maximumInterpolationGapDegrees": float(horizon["maximumInterpolationGapDegrees"]),
+        "samples": [
+            {
+                "azimuthDegrees": float(sample["azimuthDegrees"]),
+                "elevationDegrees": (
+                    None if sample.get("elevationDegrees") is None else float(sample["elevationDegrees"])
+                ),
+            }
+            for sample in horizon["samples"]
+        ],
+    }
+
+
+def _to_wire_pipeline(pipeline):
+    wire = {
+        "captureInterval": _to_wire_timespan(pipeline["captureInterval"]),
+        "dayExposure": _to_wire_timespan(pipeline["dayExposure"]),
+        "nightExposure": _to_wire_timespan(pipeline["nightExposure"]),
+        "dayGain": float(pipeline["dayGain"]),
+        "nightGain": float(pipeline["nightGain"]),
+        "envelope": None,
+        "captureFailureInitialDelay": _to_wire_timespan(pipeline.get("captureFailureInitialDelay")),
+        "captureFailureMaximumDelay": _to_wire_timespan(pipeline.get("captureFailureMaximumDelay")),
+    }
+    cadence = qualification._parse_enum_value(
+        pipeline.get("cadenceMode", "MinimumStartInterval"),
+        qualification.CAPTURE_CADENCE_MODES,
+        "mock.pipeline.cadenceMode",
+    )
+    if cadence != 0:
+        wire["cadenceMode"] = cadence
+    env = pipeline.get("envelope")
+    if env is not None:
+        wire_env = {
+            "minExposure": _to_wire_timespan(env["minExposure"]),
+            "maxExposure": _to_wire_timespan(env["maxExposure"]),
+            "minGain": float(env["minGain"]),
+            "maxGain": float(env["maxGain"]),
+            "dayDefaults": {
+                "exposure": _to_wire_timespan(env["dayDefaults"]["exposure"]),
+                "gain": float(env["dayDefaults"]["gain"]),
+            },
+            "nightDefaults": {
+                "exposure": _to_wire_timespan(env["nightDefaults"]["exposure"]),
+                "gain": float(env["nightDefaults"]["gain"]),
+            },
+            "targetAduLevel": float(env["targetAduLevel"]),
+        }
+        if env.get("twilightDefaults") is not None:
+            wire_env["twilightDefaults"] = {
+                "exposure": _to_wire_timespan(env["twilightDefaults"]["exposure"]),
+                "gain": float(env["twilightDefaults"]["gain"]),
+            }
+        pref = qualification._parse_enum_value(
+            env.get("preference", "ExposureFirst"),
+            qualification.EXPOSURE_GAIN_PREFERENCES,
+            "mock.envelope.preference",
+        )
+        if pref != 0:
+            wire_env["preference"] = pref
+        for opt_key in ("hysteresis", "adjustmentFactor", "gainStep"):
+            if env.get(opt_key) is not None:
+                wire_env[opt_key] = float(env[opt_key])
+        wire["envelope"] = wire_env
+    return wire
+
+
+def _to_wire_control_policy(policy):
+    if policy is None:
+        return None
+    wire = {}
+    exp_ctrl = qualification._parse_enum_value(
+        policy.get("exposureControl", "Unspecified"),
+        qualification.AUTOMATIC_CONTROL_OWNERSHIPS,
+        "mock.controlPolicy.exposureControl",
+    )
+    if exp_ctrl != 0:
+        wire["exposureControl"] = exp_ctrl
+    gain_ctrl = qualification._parse_enum_value(
+        policy.get("gainControl", "Unspecified"),
+        qualification.AUTOMATIC_CONTROL_OWNERSHIPS,
+        "mock.controlPolicy.gainControl",
+    )
+    if gain_ctrl != 0:
+        wire["gainControl"] = gain_ctrl
+    metering = policy.get("metering")
+    if metering is not None:
+        wire_metering = {
+            "xStride": int(metering.get("xStride", 16)),
+            "yStride": int(metering.get("yStride", 16)),
+            "region": metering.get("region"),
+            "useImageCircle": bool(metering.get("useImageCircle", True)),
+            "saturationFraction": float(metering.get("saturationFraction", 0.98)),
+            "cfaSelection": qualification._parse_flags_enum_value(
+                metering.get("cfaSelection", "Green"),
+                qualification.CAPTURE_METERING_CFA_SELECTIONS,
+                qualification.CAPTURE_METERING_CFA_ALL_MASK,
+                "mock.metering.cfaSelection",
+            ),
+        }
+        if metering.get("excludedRegions") is not None:
+            wire_metering["excludedRegions"] = list(metering["excludedRegions"])
+        wire["metering"] = wire_metering
+    solar = policy.get("solarRegimes")
+    if solar is not None:
+        wire["solarRegimes"] = {
+            "dayAltitudeThresholdDegrees": float(solar.get("dayAltitudeThresholdDegrees", 0.0)),
+            "nightAltitudeThresholdDegrees": float(solar.get("nightAltitudeThresholdDegrees", -12.0)),
+        }
+    temp = policy.get("temperature") if "temperature" in policy else {}
+    if temp is None:
+        wire["temperature"] = None
+    else:
+        wire["temperature"] = {
+            "mode": qualification._parse_enum_value(
+                temp.get("mode", "Unspecified"),
+                qualification.TEMPERATURE_CONTROL_MODES,
+                "mock.temperature.mode",
+            ),
+            "targetC": None if temp.get("targetC") is None else float(temp["targetC"]),
+        }
+    for legacy_key in ("autoGain", "autoExposure"):
+        if policy.get(legacy_key) is not None:
+            wire[legacy_key] = qualification._parse_enum_value(
+                policy[legacy_key], qualification.CAMERA_FEATURE_DIRECTIVES, f"mock.controlPolicy.{legacy_key}"
+            )
+    return wire
 
 
 def _to_wire_profile(config, *, centered=True):
     rig = config["rig"]
+    wire_sensor = qualification._encode_sensor_for_equipment_api(rig["sensor"])
+    if "simulationResponse" in rig["sensor"] and rig["sensor"]["simulationResponse"] is not None:
+        wire_sensor["simulationResponse"] = _to_wire_simulation_response(rig["sensor"]["simulationResponse"])
+    else:
+        wire_sensor.pop("simulationResponse", None)
     wire_rig = {
-        "sensor": qualification._encode_sensor_for_equipment_api(rig["sensor"]),
-        "readout": qualification._encode_readout_for_equipment_api(rig.get("readout")),
+        "sensor": wire_sensor,
         "optics": qualification._encode_optics_for_equipment_api(rig["optics"]),
         "orientation": dict(rig["orientation"]),
+        "pipeline": _to_wire_pipeline(rig["pipeline"]),
+        "controlPolicy": _to_wire_control_policy(rig.get("controlPolicy")),
+        "profileVersion": rig.get("profileVersion") or "unversioned",
     }
+    if rig.get("readout") is not None:
+        wire_rig["readout"] = qualification._encode_readout_for_equipment_api(rig.get("readout"))
+    if rig.get("horizonObstruction") is not None:
+        wire_rig["horizonObstruction"] = _to_wire_horizon_obstruction(rig["horizonObstruction"])
     schedule = config["schedule"]
     wire_profiles = []
     for entry in schedule["setpointProfiles"]:
-        exposure = entry["exposure"]
-        if "." in exposure and len(exposure.split(".", 1)[1]) < 7:
-            head, frac = exposure.split(".", 1)
-            exposure = f"{head}.{frac.ljust(7, '0')}"
         wire_profiles.append({
             "id": entry["id"],
-            "exposure": exposure,
+            "exposure": _to_wire_timespan(entry["exposure"]),
             "gain": float(entry["gain"]),
-            "captureInterval": entry["captureInterval"],
+            "captureInterval": _to_wire_timespan(entry["captureInterval"]),
             "cadenceMode": qualification.CAPTURE_CADENCE_MODES[entry.get("cadenceMode", "MinimumStartInterval").lower()],
         })
+
+    def _wire_boundary(boundary):
+        wire_b = {
+            "kind": qualification.SCHEDULE_BOUNDARY_KINDS[boundary["kind"].lower()],
+        }
+        if boundary.get("localTime") is not None:
+            wire_b["localTime"] = boundary["localTime"]
+        if boundary.get("offset") is not None:
+            wire_b["offset"] = _to_wire_timespan(boundary["offset"])
+        if boundary.get("dayOffset", 0) != 0:
+            wire_b["dayOffset"] = boundary["dayOffset"]
+        if boundary.get("noEventFallbackLocalTime") is not None:
+            wire_b["noEventFallbackLocalTime"] = boundary["noEventFallbackLocalTime"]
+        return wire_b
+
     wire_windows = []
     for win in schedule["weeklyWindows"]:
-        def _wire_boundary(boundary):
-            return {
-                "kind": qualification.SCHEDULE_BOUNDARY_KINDS[boundary["kind"].lower()],
-                "localTime": boundary.get("localTime"),
-                "dayOffset": boundary.get("dayOffset", 0),
-            }
         wire_windows.append({
             "id": win["id"],
             "day": qualification.DAYS_OF_WEEK[win["day"].lower()],
@@ -3861,15 +4121,49 @@ def _to_wire_profile(config, *, centered=True):
             "end": _wire_boundary(win["end"]),
             "setpointProfileId": win["setpointProfileId"],
         })
+    wire_schedule = {
+        "schemaVersion": schedule.get("schemaVersion", "capture-schedule-v1"),
+        "setpointProfiles": wire_profiles,
+        "weeklyWindows": wire_windows,
+    }
+    if schedule.get("dateExceptions") is not None:
+        wire_schedule["dateExceptions"] = [
+            {
+                "id": rule["id"],
+                "date": rule["date"],
+                "forceClosed": bool(rule.get("forceClosed", False)),
+                **(
+                    {
+                        "windows": [
+                            {
+                                "id": win["id"],
+                                "start": _wire_boundary(win["start"]),
+                                "end": _wire_boundary(win["end"]),
+                                "setpointProfileId": win["setpointProfileId"],
+                            }
+                            for win in rule["windows"]
+                        ]
+                    }
+                    if rule.get("windows") is not None
+                    else {}
+                ),
+            }
+            for rule in schedule["dateExceptions"]
+        ]
+    if schedule.get("blackouts") is not None:
+        wire_schedule["blackouts"] = [
+            {
+                "id": item["id"],
+                "startUtc": qualification.parse_utc_timestamp(item["startUtc"], "mock.blackout.startUtc").isoformat(),
+                "endUtc": qualification.parse_utc_timestamp(item["endUtc"], "mock.blackout.endUtc").isoformat(),
+            }
+            for item in schedule["blackouts"]
+        ]
     profile = {
         "schemaVersion": "cameraagent-local-profile-v2",
         "module": {"type": config["module"]["type"], "options": None},
         "rig": wire_rig,
-        "schedule": {
-            "schemaVersion": schedule.get("schemaVersion", "capture-schedule-v1"),
-            "setpointProfiles": wire_profiles,
-            "weeklyWindows": wire_windows,
-        },
+        "schedule": wire_schedule,
     }
     if centered and "centeredExposure" in config:
         profile["centeredExposure"] = dict(config["centeredExposure"])
@@ -3883,6 +4177,9 @@ def _equipment_signature(module, wire_rig):
         "readout": qualification._normalize_readout(wire_rig.get("readout"), "mock.readout"),
         "optics": qualification._normalize_optics(wire_rig["optics"], "mock.optics"),
         "orientation": qualification._normalize_orientation(wire_rig["orientation"], "mock.orientation"),
+        "horizonObstruction": qualification._normalize_horizon_obstruction(
+            wire_rig.get("horizonObstruction"), "mock.horizonObstruction"
+        ),
     }, sort_keys=True)
 
 
@@ -4508,7 +4805,15 @@ def _start_mock_cameraagent(state):
                 rig_rev = state.rig_revisions[payload["revisionId"]]
                 staged_profile = json.loads(json.dumps(state.active_revision["profile"]))
                 staged_profile["module"] = {"type": rig_rev["module"]["type"], "options": None}
-                staged_profile["rig"] = dict(rig_rev["rig"])
+                merged_rig = dict(staged_profile["rig"])
+                merged_rig["sensor"] = rig_rev["rig"]["sensor"]
+                if rig_rev["rig"].get("readout") is None:
+                    merged_rig.pop("readout", None)
+                else:
+                    merged_rig["readout"] = rig_rev["rig"]["readout"]
+                merged_rig["optics"] = rig_rev["rig"]["optics"]
+                merged_rig["orientation"] = rig_rev["rig"]["orientation"]
+                staged_profile["rig"] = merged_rig
                 staged_schedule_id = f"profile-{state.next_revision_number:08d}-rigstage"
                 staged_schedule = {
                     "revisionId": staged_schedule_id,
@@ -4952,6 +5257,416 @@ class FixtureActivationTests(unittest.TestCase):
                 fixture_config=state.fixture_config, admissions_db=db_path,
                 deadline=qualification.time.monotonic() - 1,
             )
+
+    def test_operator_activation_timeout_provides_arm64_headroom(self):
+        self.assertEqual(240, qualification.OPERATOR_ACTIVATION_TIMEOUT_SECONDS)
+
+    def test_activate_camera_fixture_normalizes_simulation_response_and_horizon_obstruction_web_defaults(self):
+        minimal_sim_response = {
+            "modelVersion": "zwo-asi174mm-12bit-v1",
+            "adcBitDepth": 12,
+            "minimumGainControl": 0,
+            "maximumGainControl": 400,
+            "electronsPerAduAtZeroGain": 7.9,
+            "gainControlDivisor": 200,
+            "maximumFullWellElectrons": 32400,
+            "readNoisePoints": [
+                {"gainControl": 0, "readNoiseElectrons": 5.9},
+                {"gainControl": 400, "readNoiseElectrons": 3.6},
+            ],
+            "blackLevelAdu": 64,
+            "gainUnits": "ZWO 0.1 dB",
+            "compatibilityLabel": "ASI174MM native 12-bit ADU in Mono16",
+            # Deliberately omit shotNoiseEnabled, darkNoiseEnabled, clampFullWellToAdcRange,
+            # colorResponse, excludeBlackLevelFromFullWellRange, highConversionGainControl,
+            # highConversionReadNoiseElectrons, and calibrationStatus.
+        }
+        minimal_horizon = {
+            "schemaVersion": "horizon-obstruction-v1",
+            "profileId": "site-horizon-1",
+            "revision": 1,
+            "installationId": "inst-1",
+            "siteIdentitySha256": "a" * 64,
+            "geometryIdentitySha256": "b" * 64,
+            "source": "Manual",
+            "maximumInterpolationGapDegrees": 15,
+            "samples": [
+                {"azimuthDegrees": 0, "elevationDegrees": 12},
+                {"azimuthDegrees": 180},  # Omit elevationDegrees -> serialized as null by Web JSON.
+            ],
+        }
+        fixture_cfg = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-mono-sim",
+            simulation_response=minimal_sim_response,
+            horizon_obstruction=minimal_horizon,
+        )
+        db_path = self.make_db()
+        state = _MockCameraAgentState(fixture_config=fixture_cfg, admissions_db=db_path)
+        # Keep active revision on matching horizon + simulationResponse in full Web JSON form
+        # so _equipment_differs exercises omitted-vs-explicit Web defaults directly too.
+        state.default_revision["profile"]["rig"]["sensor"]["simulationResponse"] = _to_wire_simulation_response(
+            minimal_sim_response
+        )
+        state.default_revision["profile"]["rig"]["horizonObstruction"] = _to_wire_horizon_obstruction(
+            minimal_horizon
+        )
+        state.rig_revisions[state.active_rig_revision_id]["rig"]["sensor"]["simulationResponse"] = (
+            _to_wire_simulation_response(minimal_sim_response)
+        )
+        state.rig_revisions[state.active_rig_revision_id]["rig"]["horizonObstruction"] = (
+            _to_wire_horizon_obstruction(minimal_horizon)
+        )
+        state.rig_revisions[state.active_rig_revision_id]["signature"] = _equipment_signature(
+            state.installer_config["module"],
+            state.rig_revisions[state.active_rig_revision_id]["rig"],
+        )
+        # Confirm the wire profile indeed carries explicit nulls and uppercase SHAs.
+        wire_sim = state.pending_revision["profile"]["rig"]["sensor"]["simulationResponse"]
+        self.assertIsNone(wire_sim["colorResponse"])
+        self.assertIsNone(wire_sim["calibrationStatus"])
+        self.assertFalse(wire_sim["clampFullWellToAdcRange"])
+        wire_horizon = state.pending_revision["profile"]["rig"]["horizonObstruction"]
+        self.assertEqual("A" * 64, wire_horizon["siteIdentitySha256"])
+        self.assertIn("elevationDegrees", wire_horizon["samples"][1])
+        self.assertIsNone(wire_horizon["samples"][1]["elevationDegrees"])
+
+        expected = qualification._extract_expected_fixture_identity(fixture_cfg)
+        self.assertFalse(qualification._equipment_differs(state.default_revision["profile"], expected))
+
+        port = self.start_server(state)
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=fixture_cfg, admissions_db=db_path,
+        )
+        self.assertEqual("profile-00000002-fixture", result["revisionId"])
+        self.assertFalse(result["rigReconciled"])
+
+        # Real differences in simulationResponse or horizonObstruction must still fail activation.
+        for label, mutated_sim, mutated_horizon in (
+            ("sim-clamp-mismatch", {**minimal_sim_response, "clampFullWellToAdcRange": True}, minimal_horizon),
+            (
+                "sim-color-response-mismatch",
+                {**minimal_sim_response, "colorResponse": {"red": 1.0, "green": 1.0, "blue": 1.0}},
+                minimal_horizon,
+            ),
+            (
+                "horizon-sample-mismatch",
+                minimal_sim_response,
+                {
+                    **minimal_horizon,
+                    "samples": [
+                        {"azimuthDegrees": 0, "elevationDegrees": 18.0},
+                        {"azimuthDegrees": 180, "elevationDegrees": None},
+                    ],
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                bad_db = self.make_db()
+                server_cfg = _make_sample_fixture_config(
+                    same_rig_as_installer=True,
+                    camera_id="virtual-sky-mono-sim",
+                    simulation_response=mutated_sim,
+                    horizon_obstruction=mutated_horizon,
+                )
+                bad_state = _MockCameraAgentState(
+                    fixture_config=fixture_cfg,
+                    server_fixture_config=server_cfg,
+                    admissions_db=bad_db,
+                )
+                bad_port = self.start_server(bad_state)
+                with self.assertRaisesRegex(QualificationError, "equipment does not match the supplied camera fixture"):
+                    qualification.activate_camera_fixture(
+                        bad_port, bad_state.email, bad_state.password,
+                        fixture_config=fixture_cfg, admissions_db=bad_db,
+                    )
+
+    def test_activate_camera_fixture_verifies_rig_pipeline_control_policy_profile_version_and_schedule_rules(self):
+        # Equivalent omitted-default fixture vs full Web-serialized server response must succeed.
+        omitted_defaults_fixture = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-policy",
+            rig_pipeline_override={
+                "captureInterval": "00:00:20",
+                "dayExposure": "00:00:00.250",
+                "nightExposure": "00:00:00.250",
+                "dayGain": 0,
+                "nightGain": 150,
+                # Omit cadenceMode, captureFailureInitialDelay, captureFailureMaximumDelay, preference, etc.
+                "envelope": {
+                    "minExposure": "00:00:00.050",
+                    "maxExposure": "00:00:30",
+                    "minGain": 0,
+                    "maxGain": 400,
+                    "dayDefaults": {"exposure": "00:00:00.250", "gain": 0},
+                    "nightDefaults": {"exposure": "00:00:00.250", "gain": 150},
+                    "targetAduLevel": 0.65,
+                },
+            },
+            control_policy_override={
+                "exposureControl": "HostMetered",
+                "gainControl": "HostMetered",
+                # Omit temperature, metering defaults, solarRegimes defaults; use flags string for cfaSelection.
+                "metering": {"cfaSelection": "GreenOnRedRow, GreenOnBlueRow"},
+                "solarRegimes": {},
+            },
+            # Omit profileVersion -> defaults to "unversioned".
+            profile_version=None,
+            date_exceptions=[{
+                "id": "exc-1",
+                "date": "2026-12-25",
+                "forceClosed": True,
+            }],
+            blackouts=[{
+                "id": "blk-1",
+                "startUtc": "2026-12-26T01:00:00Z",
+                "endUtc": "2026-12-26T02:00:00Z",
+            }],
+        )
+        db_path = self.make_db()
+        state = _MockCameraAgentState(fixture_config=omitted_defaults_fixture, admissions_db=db_path)
+        # Confirm Web wire payload uses explicit defaults/ints/+00:00.
+        wire_rig = state.pending_revision["profile"]["rig"]
+        self.assertEqual("unversioned", wire_rig["profileVersion"])
+        self.assertEqual({"mode": 0, "targetC": None}, wire_rig["controlPolicy"]["temperature"])
+        self.assertEqual(6, wire_rig["controlPolicy"]["metering"]["cfaSelection"])
+        self.assertEqual(
+            "2026-12-26T01:00:00+00:00",
+            state.pending_revision["profile"]["schedule"]["blackouts"][0]["startUtc"],
+        )
+        port = self.start_server(state)
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=omitted_defaults_fixture, admissions_db=db_path,
+        )
+        self.assertEqual("profile-00000002-fixture", result["revisionId"])
+
+        # Omitted dateExceptions/blackouts in fixture must match empty [] arrays from server.
+        empty_rules_fixture = _make_sample_fixture_config(same_rig_as_installer=True, camera_id="virtual-sky-empty")
+        empty_rules_server = _make_sample_fixture_config(
+            same_rig_as_installer=True, camera_id="virtual-sky-empty", date_exceptions=[], blackouts=[],
+        )
+        db_empty = self.make_db()
+        empty_state = _MockCameraAgentState(
+            fixture_config=empty_rules_fixture,
+            server_fixture_config=empty_rules_server,
+            admissions_db=db_empty,
+        )
+        empty_port = self.start_server(empty_state)
+        empty_result = qualification.activate_camera_fixture(
+            empty_port, empty_state.email, empty_state.password,
+            fixture_config=empty_rules_fixture, admissions_db=db_empty,
+        )
+        self.assertEqual("profile-00000002-fixture", empty_result["revisionId"])
+
+        # Tampering with rig.pipeline, rig.controlPolicy, rig.profileVersion, dateExceptions, or blackouts MUST fail.
+        base_fixture = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-tamper",
+            profile_version="rig-profile-v1",
+            date_exceptions=[{
+                "id": "exc-1",
+                "date": "2026-12-25",
+                "forceClosed": True,
+            }],
+            blackouts=[{
+                "id": "blk-1",
+                "startUtc": "2026-12-26T01:00:00Z",
+                "endUtc": "2026-12-26T02:00:00Z",
+            }],
+        )
+        tamper_cases = []
+
+        # 1. rig.pipeline.envelope.minExposure changed 50ms -> 150ms
+        min_exp_cfg = json.loads(json.dumps(base_fixture))
+        min_exp_cfg["rig"]["pipeline"]["envelope"]["minExposure"] = "00:00:00.1500000"
+        tamper_cases.append(("rig-pipeline-min-exposure", min_exp_cfg, "rig policy does not match"))
+
+        # 2. rig.pipeline.cadenceMode changed
+        cadence_cfg = json.loads(json.dumps(base_fixture))
+        cadence_cfg["rig"]["pipeline"]["cadenceMode"] = "Continuous"
+        tamper_cases.append(("rig-pipeline-cadence", cadence_cfg, "rig policy does not match"))
+
+        # 3. rig.controlPolicy exposureControl changed
+        ctrl_cfg = json.loads(json.dumps(base_fixture))
+        ctrl_cfg["rig"]["controlPolicy"]["exposureControl"] = "HostMetered"
+        tamper_cases.append(("rig-control-policy-ownership", ctrl_cfg, "rig policy does not match"))
+
+        # 4. rig.controlPolicy temperature.targetC changed
+        temp_cfg = json.loads(json.dumps(base_fixture))
+        temp_cfg["rig"]["controlPolicy"]["temperature"]["targetC"] = -10.0
+        tamper_cases.append(("rig-control-policy-temperature", temp_cfg, "rig policy does not match"))
+
+        # 5. rig.profileVersion changed
+        ver_cfg = json.loads(json.dumps(base_fixture))
+        ver_cfg["rig"]["profileVersion"] = "rig-profile-v2"
+        tamper_cases.append(("rig-profile-version", ver_cfg, "rig policy does not match"))
+
+        # 6. schedule.dateExceptions changed
+        date_exc_cfg = json.loads(json.dumps(base_fixture))
+        date_exc_cfg["schedule"]["dateExceptions"] = [{
+            "id": "exc-1",
+            "date": "2026-12-26",
+            "forceClosed": True,
+        }]
+        tamper_cases.append(("schedule-date-exceptions", date_exc_cfg, "schedule does not match"))
+
+        # 7. schedule.blackouts changed
+        blackout_cfg = json.loads(json.dumps(base_fixture))
+        blackout_cfg["schedule"]["blackouts"] = [{
+            "id": "blk-1",
+            "startUtc": "2026-12-26T01:00:00Z",
+            "endUtc": "2026-12-26T03:00:00Z",
+        }]
+        tamper_cases.append(("schedule-blackouts", blackout_cfg, "schedule does not match"))
+
+        for case_name, tampered_expected, pattern in tamper_cases:
+            with self.subTest(case=case_name):
+                bad_db = self.make_db()
+                bad_state = _MockCameraAgentState(
+                    fixture_config=tampered_expected,
+                    server_fixture_config=base_fixture,
+                    admissions_db=bad_db,
+                )
+                bad_port = self.start_server(bad_state)
+                with self.assertRaisesRegex(QualificationError, pattern):
+                    qualification.activate_camera_fixture(
+                        bad_port, bad_state.email, bad_state.password,
+                        fixture_config=tampered_expected, admissions_db=bad_db,
+                    )
+
+    def _start_raw_tcp_server(self, handler):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.settimeout(0.05)
+        stop_event = threading.Event()
+        workers = []
+
+        def accept_loop():
+            while not stop_event.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                worker = threading.Thread(target=handler, args=(conn, stop_event), daemon=True)
+                workers.append(worker)
+                worker.start()
+
+        thread = threading.Thread(target=accept_loop, daemon=True)
+        thread.start()
+
+        def cleanup():
+            stop_event.set()
+            with closing(listener):
+                pass
+            thread.join(timeout=2)
+            for worker in workers:
+                worker.join(timeout=2)
+
+        self.addCleanup(cleanup)
+        return listener.getsockname()[1]
+
+    def test_owner_operator_client_enforces_total_deadline_on_slow_drip_headers_and_chunked_framing(self):
+        def _drain_request(conn):
+            conn.settimeout(1.0)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+
+        def _drip_bytes(conn, payload, stop_event):
+            for byte in payload:
+                if stop_event.is_set():
+                    break
+                try:
+                    conn.sendall(bytes([byte]))
+                except OSError:
+                    break
+                time.sleep(0.035)
+
+        def header_drip_handler(conn, stop_event):
+            with closing(conn):
+                _drain_request(conn)
+                _drip_bytes(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK", stop_event)
+
+        def chunked_framing_drip_handler(conn, stop_event):
+            with closing(conn):
+                _drain_request(conn)
+                try:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                except OSError:
+                    return
+                # Drip chunk-size line + body + terminating chunk 1 byte every 35 ms.
+                _drip_bytes(conn, b"10;ext=slow\r\n0123456789abcdef\r\n0\r\n\r\n", stop_event)
+
+        for label, handler in (
+            ("slow-drip-headers", header_drip_handler),
+            ("slow-drip-chunked-framing", chunked_framing_drip_handler),
+        ):
+            with self.subTest(case=label):
+                port = self._start_raw_tcp_server(handler)
+                started = time.monotonic()
+                client = qualification._OwnerOperatorClient("127.0.0.1", port, deadline=started + 0.2)
+                with self.assertRaisesRegex(QualificationError, "deadline elapsed"):
+                    client.request("GET", "/slow", step=label, retry_transient=False)
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 0.4)
+
+    def test_owner_operator_client_handles_connection_close_200_and_503_retry_without_ebadf(self):
+        attempts = {"count": 0}
+
+        def _drain_request(conn):
+            conn.settimeout(1.0)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+
+        def close_200_handler(conn, _stop_event):
+            with closing(conn):
+                _drain_request(conn)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+
+        def close_empty_200_handler(conn, _stop_event):
+            with closing(conn):
+                _drain_request(conn)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+        def close_503_then_200_handler(conn, _stop_event):
+            with closing(conn):
+                _drain_request(conn)
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    conn.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nstarting up"
+                    )
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+
+        port_200 = self._start_raw_tcp_server(close_200_handler)
+        client_200 = qualification._OwnerOperatorClient("127.0.0.1", port_200, deadline=time.monotonic() + 5.0)
+        status, _, body = client_200.request("GET", "/ok", step="close-200", retry_transient=False)
+        self.assertEqual((200, b"OK"), (status, body))
+
+        port_empty = self._start_raw_tcp_server(close_empty_200_handler)
+        client_empty = qualification._OwnerOperatorClient("127.0.0.1", port_empty, deadline=time.monotonic() + 5.0)
+        status, _, body = client_empty.request("GET", "/empty", step="close-empty", retry_transient=False)
+        self.assertEqual((200, b""), (status, body))
+
+        port_503 = self._start_raw_tcp_server(close_503_then_200_handler)
+        client_503 = qualification._OwnerOperatorClient("127.0.0.1", port_503, deadline=time.monotonic() + 5.0)
+        status, _, body = client_503.request("GET", "/retry", step="close-503", retry_transient=True)
+        self.assertEqual((200, b"OK"), (status, body))
+        self.assertEqual(2, attempts["count"])
 
 
 if __name__ == "__main__":
