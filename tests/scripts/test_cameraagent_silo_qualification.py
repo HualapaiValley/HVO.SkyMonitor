@@ -1471,25 +1471,26 @@ class ScopeTests(unittest.TestCase):
             deep = root / "deep"
             deep.mkdir()
             depth = 100
-            fds_to_chmod = []
             current_fd = os.open(deep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 for level in range(depth):
                     os.mkdir("d", dir_fd=current_fd)
                     next_fd = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
-                    if level == depth - 1:
-                        file_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444, dir_fd=next_fd)
-                        os.close(file_fd)
-                        os.mkdir("locked", dir_fd=next_fd)
-                        os.chmod("locked", 0o000, dir_fd=next_fd)
-                    fds_to_chmod.append(current_fd)
+                    try:
+                        if level == depth - 1:
+                            file_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444, dir_fd=next_fd)
+                            os.close(file_fd)
+                            os.mkdir("locked", dir_fd=next_fd)
+                            os.chmod("locked", 0o000, dir_fd=next_fd)
+                        os.fchmod(current_fd, 0o500)
+                    except BaseException:
+                        os.close(next_fd)
+                        raise
+                    os.close(current_fd)
                     current_fd = next_fd
                 os.fchmod(current_fd, 0o500)
             finally:
                 os.close(current_fd)
-                for fd in reversed(fds_to_chmod):
-                    os.fchmod(fd, 0o500)
-                    os.close(fd)
 
             script = "\n".join((
                 "import os, resource, sys",
@@ -1515,6 +1516,253 @@ class ScopeTests(unittest.TestCase):
             )
             self.assertEqual(0, result.returncode, f"stdout={result.stdout!r}\nstderr={result.stderr!r}")
             self.assertFalse(root.exists())
+
+    def test_remove_tree_rejects_cross_device_0500_and_0000_dirs_before_chmod(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+            real_fstat = os.fstat
+
+            def spoof_dev_for(target_dir):
+                target_stat = os.lstat(target_dir)
+                target_dev, target_ino = target_stat.st_dev, target_stat.st_ino
+
+                def fake_fstat(fd):
+                    result = real_fstat(fd)
+                    if result.st_dev == target_dev and result.st_ino == target_ino:
+                        values = list(result)
+                        values[stat.ST_DEV] = target_dev + 1
+                        return os.stat_result(values)
+                    return result
+
+                return fake_fstat
+
+            for mode in (0o500, 0o000):
+                # Recursive descent into a cross-device directory must fail before any chmod/fchmod.
+                with self.subTest(path="recursive", mode=oct(mode)):
+                    run = base / f"xdev-recursive-{mode:o}"
+                    mounted = run / "mounted"
+                    mounted.mkdir(parents=True)
+                    keep = mounted / "keep.txt"
+                    keep.write_text("do-not-delete")
+                    fake_fstat = spoof_dev_for(mounted)
+                    mounted.chmod(mode)
+                    try:
+                        with patch.object(qualification.os, "fstat", side_effect=fake_fstat), \
+                                self.assertRaisesRegex(QualificationError, "crossed filesystem boundary"):
+                            qualification.remove_tree(run, run)
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(mounted).st_mode))
+                    finally:
+                        mounted.chmod(0o700)
+                    self.assertEqual("do-not-delete", keep.read_text())
+
+                # Intermediate credential-path traversal into a cross-device directory must fail before chmod.
+                with self.subTest(path="credential-intermediate", mode=oct(mode)):
+                    run = base / f"xdev-cred-mid-{mode:o}"
+                    intermediate = run / "p/cameraagents"
+                    config = intermediate / "instance/config"
+                    config.mkdir(parents=True)
+                    keep = config / "secret.txt"
+                    keep.write_text("keep-secret")
+                    fake_fstat = spoof_dev_for(intermediate)
+                    intermediate.chmod(mode)
+                    try:
+                        with patch.object(qualification.os, "fstat", side_effect=fake_fstat), \
+                                self.assertRaisesRegex(QualificationError, "credential directory crossed filesystem boundary"):
+                            qualification.remove_tree(config, run)
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(intermediate).st_mode))
+                    finally:
+                        intermediate.chmod(0o700)
+                    self.assertEqual("keep-secret", keep.read_text())
+
+                # Leaf credential-path directory crossing devices (even if lstat matched) must fail before chmod.
+                with self.subTest(path="credential-leaf", mode=oct(mode)):
+                    run = base / f"xdev-cred-leaf-{mode:o}"
+                    leaf = run / "p/cameraagents/instance/config"
+                    leaf.mkdir(parents=True)
+                    keep = leaf / "secret.txt"
+                    keep.write_text("keep-leaf")
+                    fake_fstat = spoof_dev_for(leaf)
+                    leaf.chmod(mode)
+                    try:
+                        with patch.object(qualification.os, "fstat", side_effect=fake_fstat), \
+                                self.assertRaisesRegex(QualificationError, "credential directory crossed filesystem boundary"):
+                            qualification.remove_tree(leaf, run)
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(leaf).st_mode))
+                    finally:
+                        leaf.chmod(0o700)
+                    self.assertEqual("keep-leaf", keep.read_text())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_remove_tree_rejects_replacement_root_and_child_directory_inodes_before_chmod(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            for mode in (0o500, 0o000):
+                # Replacement root directory swapped between canonical() and _open_boundary_parent() fails before chmod.
+                with self.subTest(case="root-swap-after-canonical", mode=oct(mode)):
+                    run = base / f"swap-root-{mode:o}"
+                    moved = base / f"moved-root-{mode:o}"
+                    replacement = base / f"replacement-root-{mode:o}"
+                    run.mkdir()
+                    (run / "orig.txt").write_text("orig")
+                    replacement.mkdir()
+                    (replacement / "victim.txt").write_text("do-not-delete")
+                    replacement.chmod(mode)
+                    real_canonical = qualification.canonical
+                    swapped = {"done": False}
+
+                    def canonical_then_swap_root(value, *, exists=True):
+                        result = real_canonical(value, exists=exists)
+                        if not swapped["done"] and result == run:
+                            swapped["done"] = True
+                            run.rename(moved)
+                            replacement.rename(run)
+                        return result
+
+                    try:
+                        with patch.object(qualification, "canonical", side_effect=canonical_then_swap_root), \
+                                self.assertRaisesRegex(QualificationError, "changed before removal"):
+                            qualification.remove_tree(run, run)
+                        self.assertTrue(swapped["done"])
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(run).st_mode))
+                    finally:
+                        run.chmod(0o700)
+                    self.assertEqual("do-not-delete", (run / "victim.txt").read_text())
+
+                # Explicit expected_root_identity mismatch fails before chmod or deletion.
+                with self.subTest(case="explicit-root-identity-mismatch", mode=oct(mode)):
+                    run = base / f"explicit-root-{mode:o}"
+                    other = base / f"other-root-{mode:o}"
+                    run.mkdir()
+                    (run / "victim.txt").write_text("do-not-delete")
+                    other.mkdir()
+                    other_stat = os.lstat(other)
+                    run.chmod(mode)
+                    try:
+                        with self.assertRaisesRegex(QualificationError, "changed before removal"):
+                            qualification.remove_tree(run, run, expected_root_identity=(other_stat.st_dev, other_stat.st_ino))
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(run).st_mode))
+                    finally:
+                        run.chmod(0o700)
+                    self.assertEqual("do-not-delete", (run / "victim.txt").read_text())
+
+                # Child directory swapped between os.scandir() and _open_directory() fails before chmod or descent.
+                with self.subTest(case="child-swap-after-scandir", mode=oct(mode)):
+                    run = base / f"swap-child-{mode:o}"
+                    child = run / "child"
+                    moved_child = base / f"moved-child-{mode:o}"
+                    replacement_child = base / f"replacement-child-{mode:o}"
+                    child.mkdir(parents=True)
+                    (child / "orig.txt").write_text("orig")
+                    replacement_child.mkdir()
+                    (replacement_child / "victim.txt").write_text("do-not-delete")
+                    real_open_dir = qualification._open_directory
+                    swapped = {"done": False}
+
+                    def open_dir_after_child_swap(name, *args, **kwargs):
+                        if not swapped["done"] and name == "child":
+                            swapped["done"] = True
+                            child.rename(moved_child)
+                            replacement_child.rename(child)
+                            child.chmod(mode)
+                        return real_open_dir(name, *args, **kwargs)
+
+                    try:
+                        with patch.object(qualification, "_open_directory", side_effect=open_dir_after_child_swap), \
+                                self.assertRaisesRegex(QualificationError, "changed during traversal"):
+                            qualification.remove_tree(run, run)
+                        self.assertTrue(swapped["done"])
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(child).st_mode))
+                    finally:
+                        for candidate in (child, replacement_child):
+                            if candidate.exists():
+                                candidate.chmod(0o700)
+                    self.assertEqual("do-not-delete", (child / "victim.txt").read_text())
+
+            # cleanup_run pins root identity once so a swap during docker.cleanup() or before final removal is rejected.
+            with self.subTest(case="cleanup-run-root-swap-during-docker-cleanup"):
+                run = base / "cleanup-swap-docker"
+                moved = base / "cleanup-moved-docker"
+                replacement = base / "cleanup-replacement-docker"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                (replacement / "docker").mkdir(parents=True)
+                (replacement / "docker/victim.txt").write_text("do-not-delete")
+                replacement.chmod(0o500)
+
+                def swap_during_docker():
+                    run.rename(moved)
+                    replacement.rename(run)
+
+                docker = Mock()
+                docker.cleanup.side_effect = swap_during_docker
+                try:
+                    with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                        qualification.cleanup_run(docker, run, "instance")
+                    self.assertEqual(0o500, stat.S_IMODE(os.lstat(run).st_mode))
+                finally:
+                    run.chmod(0o700)
+                self.assertEqual("do-not-delete", (run / "docker/victim.txt").read_text())
+
+            with self.subTest(case="cleanup-run-root-swap-before-final-remove"):
+                run = base / "cleanup-swap-final"
+                moved = base / "cleanup-moved-final"
+                replacement = base / "cleanup-replacement-final"
+                run.mkdir()
+                replacement.mkdir()
+                (replacement / "victim.txt").write_text("do-not-delete")
+                replacement.chmod(0o500)
+                real_remove_tree = qualification.remove_tree
+                swapped = {"done": False}
+
+                def swap_before_final_remove(path, boundary, **kwargs):
+                    if not swapped["done"] and Path(path) == run and Path(boundary) == run:
+                        swapped["done"] = True
+                        run.rename(moved)
+                        replacement.rename(run)
+                    return real_remove_tree(path, boundary, **kwargs)
+
+                try:
+                    with patch.object(qualification, "remove_tree", side_effect=swap_before_final_remove), \
+                            self.assertRaisesRegex(QualificationError, "changed before removal"):
+                        qualification.cleanup_run(Mock(), run, "instance")
+                    self.assertTrue(swapped["done"])
+                    self.assertEqual(0o500, stat.S_IMODE(os.lstat(run).st_mode))
+                finally:
+                    run.chmod(0o700)
+                self.assertEqual("do-not-delete", (run / "victim.txt").read_text())
+
+            # Ancestor renamed after _open_boundary_parent() is caught by /proc/self/fd path check before chmod.
+            if Path("/proc/self/fd").is_dir():
+                with self.subTest(case="parent-renamed-after-boundary-open"):
+                    real_parent = base / "rename-parent"
+                    moved_parent = base / "rename-parent-moved"
+                    run = real_parent / "run"
+                    run.mkdir(parents=True)
+                    (run / "victim.txt").write_text("do-not-delete")
+                    run.chmod(0o500)
+                    real_open_parent = qualification._open_boundary_parent
+
+                    def open_parent_then_rename(boundary):
+                        fd, name = real_open_parent(boundary)
+                        real_parent.rename(moved_parent)
+                        return fd, name
+
+                    try:
+                        with patch.object(qualification, "_open_boundary_parent", side_effect=open_parent_then_rename), \
+                                self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                            qualification.remove_tree(run, run)
+                        self.assertEqual(0o500, stat.S_IMODE(os.lstat(moved_parent / "run").st_mode))
+                    finally:
+                        (moved_parent / "run").chmod(0o700)
+                    self.assertEqual("do-not-delete", (moved_parent / "run/victim.txt").read_text())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
 
 
 class RecoveryTests(unittest.TestCase):

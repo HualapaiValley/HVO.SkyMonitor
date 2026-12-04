@@ -1958,6 +1958,29 @@ def _directory_identity(fd, message="cleanup directory changed during traversal"
     return info.st_dev, info.st_ino
 
 
+def _capture_directory_identity(path):
+    raw = Path(path)
+    if not raw.is_absolute():
+        return None, False
+    try:
+        info = os.lstat(raw)
+    except FileNotFoundError:
+        return None, True
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            return None, False
+        raise
+    if stat.S_ISDIR(info.st_mode):
+        return (info.st_dev, info.st_ino), False
+    return None, False
+
+
+def _verify_fd_path(fd, expected_path, message):
+    fd_link = f"/proc/self/fd/{fd}"
+    if os.path.islink(fd_link):
+        require(os.path.realpath(fd_link) == str(expected_path), message)
+
+
 def _open_traversal_directory(name, *, dir_fd=None):
     cloexec = getattr(os, "O_CLOEXEC", 0)
     access = getattr(os, "O_PATH", os.O_RDONLY)
@@ -1993,7 +2016,14 @@ def _open_boundary_parent(boundary):
     return current_fd, parts[-1]
 
 
-def _open_directory(name, *, dir_fd=None, expected_identity=None):
+def _open_directory(
+    name,
+    *,
+    dir_fd=None,
+    expected_dev=None,
+    expected_identity=None,
+    boundary_message="cleanup directory crossed filesystem boundary",
+):
     cloexec = getattr(os, "O_CLOEXEC", 0)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
     try:
@@ -2005,6 +2035,8 @@ def _open_directory(name, *, dir_fd=None, expected_identity=None):
                 path_info = os.fstat(path_fd)
                 if not stat.S_ISDIR(path_info.st_mode):
                     raise
+                if expected_dev is not None:
+                    require(path_info.st_dev == expected_dev, boundary_message)
                 path_identity = (path_info.st_dev, path_info.st_ino)
                 if expected_identity is not None:
                     require(path_identity == expected_identity, "cleanup directory changed during traversal")
@@ -2028,6 +2060,8 @@ def _open_directory(name, *, dir_fd=None, expected_identity=None):
             info = os.lstat(name, dir_fd=dir_fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise
+            if expected_dev is not None:
+                require(info.st_dev == expected_dev, boundary_message)
             path_identity = (info.st_dev, info.st_ino)
             if expected_identity is not None:
                 require(path_identity == expected_identity, "cleanup directory changed during traversal")
@@ -2045,6 +2079,8 @@ def _open_directory(name, *, dir_fd=None, expected_identity=None):
     try:
         info = os.fstat(fd)
         require(stat.S_ISDIR(info.st_mode), "cleanup directory changed during traversal")
+        if expected_dev is not None:
+            require(info.st_dev == expected_dev, boundary_message)
         if expected_identity is not None:
             require((info.st_dev, info.st_ino) == expected_identity, "cleanup directory changed during traversal")
         if (info.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
@@ -2073,7 +2109,12 @@ def _reopen_stack_frame(stack, index, open_indices, budget):
     try:
         for pos in range(anchor + 1, index + 1):
             try:
-                next_fd = _open_directory(stack[pos][0], dir_fd=current_fd, expected_identity=stack[pos][3])
+                next_fd = _open_directory(
+                    stack[pos][0],
+                    dir_fd=current_fd,
+                    expected_dev=stack[pos][3][0],
+                    expected_identity=stack[pos][3],
+                )
             except OSError as error:
                 if error.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise QualificationError("cleanup directory changed during traversal") from error
@@ -2120,10 +2161,13 @@ def _clear_directory(fd):
             children = frame[2]
             if children is None:
                 with os.scandir(dir_fd) as entries:
-                    children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                    children = []
+                    for entry in entries:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        children.append((entry.name, is_dir, entry.inode() if is_dir else None))
                 frame[2] = children
             if children:
-                name, is_dir = children.pop()
+                name, is_dir, child_ino = children.pop()
                 if is_dir:
                     while len(open_indices) >= budget:
                         evict = open_indices.popleft()
@@ -2131,10 +2175,21 @@ def _clear_directory(fd):
                         stack[evict][1] = None
                         if evict_fd is not None:
                             os.close(evict_fd)
-                    child_fd = _open_directory(name, dir_fd=dir_fd)
+                    try:
+                        child_fd = _open_directory(
+                            name,
+                            dir_fd=dir_fd,
+                            expected_dev=root_dev,
+                            expected_identity=(root_dev, child_ino),
+                        )
+                    except OSError as error:
+                        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise QualificationError("cleanup directory changed during traversal") from error
+                        raise
                     try:
                         child_identity = _directory_identity(child_fd)
                         require(child_identity[0] == root_dev, "cleanup directory crossed filesystem boundary")
+                        require(child_identity == (root_dev, child_ino), "cleanup directory changed during traversal")
                     except BaseException:
                         os.close(child_fd)
                         raise
@@ -2170,25 +2225,40 @@ def _clear_directory(fd):
                 os.close(frame_fd)
 
 
-def remove_tree(path, boundary):
-    boundary = canonical(boundary, exists=False)
+def remove_tree(path, boundary, *, expected_root_identity=None):
+    raw_boundary = Path(boundary)
+    boundary_absent = False
+    if expected_root_identity is None:
+        expected_root_identity, boundary_absent = _capture_directory_identity(raw_boundary)
+    boundary = canonical(raw_boundary, exists=False)
     path = Path(path)
     require(path.is_absolute() and path.is_relative_to(boundary), "removal path left the disposable root")
     parts = path.relative_to(boundary).parts
     require(all(part not in ("", ".", "..") for part in parts), "removal path left the disposable root")
+    if boundary_absent:
+        return
     boundary_parent_fd, boundary_name = _open_boundary_parent(boundary)
     if boundary_parent_fd is None:
         return
     parent_fd = None
     try:
+        _verify_fd_path(boundary_parent_fd, boundary.parent, "removal path left the disposable root")
         try:
             root_lstat = os.lstat(boundary_name, dir_fd=boundary_parent_fd)
         except FileNotFoundError:
             return
         require(stat.S_ISDIR(root_lstat.st_mode), "removal path left the disposable root")
         root_expected = (root_lstat.st_dev, root_lstat.st_ino)
+        if expected_root_identity is not None:
+            require(root_expected == expected_root_identity, "cleanup directory changed before removal")
         try:
-            root_fd = _open_directory(boundary_name, dir_fd=boundary_parent_fd, expected_identity=root_expected)
+            root_fd = _open_directory(
+                boundary_name,
+                dir_fd=boundary_parent_fd,
+                expected_dev=root_expected[0],
+                expected_identity=root_expected,
+                boundary_message="removal path left the disposable root",
+            )
         except FileNotFoundError:
             return
         except OSError as error:
@@ -2198,6 +2268,7 @@ def remove_tree(path, boundary):
         parent_fd = root_fd
         root_identity = _directory_identity(parent_fd, "removal path left the disposable root")
         require(root_identity == root_expected, "cleanup directory changed before removal")
+        _verify_fd_path(parent_fd, boundary, "removal path left the disposable root")
         if not parts:
             _clear_directory(parent_fd)
             current_info = os.lstat(boundary_name, dir_fd=boundary_parent_fd)
@@ -2211,7 +2282,12 @@ def remove_tree(path, boundary):
         root_dev = root_identity[0]
         for part in parts[:-1]:
             try:
-                next_fd = _open_directory(part, dir_fd=parent_fd)
+                next_fd = _open_directory(
+                    part,
+                    dir_fd=parent_fd,
+                    expected_dev=root_dev,
+                    boundary_message="credential directory crossed filesystem boundary",
+                )
             except FileNotFoundError:
                 return
             except OSError as error:
@@ -2235,7 +2311,13 @@ def remove_tree(path, boundary):
             expected_identity = (info.st_dev, info.st_ino)
             require(expected_identity[0] == root_dev, "credential directory crossed filesystem boundary")
             try:
-                leaf_fd = _open_directory(leaf, dir_fd=parent_fd, expected_identity=expected_identity)
+                leaf_fd = _open_directory(
+                    leaf,
+                    dir_fd=parent_fd,
+                    expected_dev=root_dev,
+                    expected_identity=expected_identity,
+                    boundary_message="credential directory crossed filesystem boundary",
+                )
             except FileNotFoundError:
                 return
             except OSError as error:
@@ -2262,7 +2344,10 @@ def remove_tree(path, boundary):
             os.close(boundary_parent_fd)
 
 
-def cleanup_run(docker, root, instance):
+def cleanup_run(docker, root, instance, *, expected_root_identity=None):
+    root = Path(root)
+    if expected_root_identity is None:
+        expected_root_identity, _ = _capture_directory_identity(root)
     try:
         docker.cleanup()
     finally:
@@ -2277,11 +2362,11 @@ def cleanup_run(docker, root, instance):
         failure = False
         for directory in directories:
             try:
-                remove_tree(directory, root)
+                remove_tree(directory, root, expected_root_identity=expected_root_identity)
             except (OSError, QualificationError):
                 failure = True
         require(not failure, "qualification credential scrub did not complete")
-    remove_tree(root, root)
+    remove_tree(root, root, expected_root_identity=expected_root_identity)
 
 
 def check_python():
@@ -2362,7 +2447,10 @@ def main(argv):
     if fresh:
         docker.require_fresh()
         root.mkdir()
+        root_identity, _ = _capture_directory_identity(root)
         docker_config.mkdir()
+    else:
+        root_identity, _ = _capture_directory_identity(root)
     if args.phase == "verify":
         require(state["bootId"] != BOOT_ID.read_text().strip(), "verification must follow a different host boot")
         sums = canonical(args.release_dir) / "SHA256SUMS"
@@ -2473,7 +2561,7 @@ def main(argv):
         signal.setitimer(signal.ITIMER_REAL, 0)
         try:
             if not keep:
-                cleanup_run(docker, root, instance)
+                cleanup_run(docker, root, instance, expected_root_identity=root_identity)
                 evidence.write({"kind": "cleanup", "result": "pass"})
         finally:
             evidence.close()
