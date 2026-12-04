@@ -1446,11 +1446,22 @@ public sealed class SqliteTransientCandidateJournalTests
         internal SqliteTransientCandidateJournal CreateJournal(ITransientCandidateFaultInjector? faultInjector = null)
             => new(Options.Create(_options), new FixedTimeProvider(Now), SiloInfrastructureFixture.ProductStorage(Root), faultInjector);
 
-        internal ReconstructedJournalScope ReconstructJournal(ITransientCandidateFaultInjector? faultInjector = null)
+        internal ReconstructedJournalScope ReconstructJournal(
+            ITransientCandidateFaultInjector? faultInjector = null,
+            CaptureDistributionOptions? limits = null)
         {
             SqliteConnection.ClearAllPools();
+            var options = limits is null
+                ? _options
+                : new CameraAgentHostOptions
+                {
+                    RawIngressRoot = _options.RawIngressRoot,
+                    RawIngressSqliteBusyTimeoutSeconds = _options.RawIngressSqliteBusyTimeoutSeconds,
+                    CaptureDistribution = limits,
+                    TransientDetection = _options.TransientDetection
+                };
             var services = new ServiceCollection();
-            services.AddSingleton<IOptions<CameraAgentHostOptions>>(Options.Create(_options));
+            services.AddSingleton<IOptions<CameraAgentHostOptions>>(Options.Create(options));
             services.AddSingleton<TimeProvider>(new FixedTimeProvider(Now));
             services.AddSingleton(SiloInfrastructureFixture.ProductStorage(Root));
             if (faultInjector is not null)

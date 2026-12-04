@@ -203,7 +203,7 @@ internal sealed class TransientWorkerService(
                     .Sum(static item => item.Manifest.Descriptor.Layout.ByteLength);
                 if (sqliteJournal.ExceedsConfiguredBatchLimit(probe.Candidates.Count, distinctSourceBytes))
                 {
-                    const string reason = "transient-runtime.batch-capacity-exceeded";
+                    const string reason = SqliteTransientRuntimeStore.BatchCapacityExceeded;
                     await CompleteFrameAsync(frame, reason, causalSucceeded: false, cancellationToken).ConfigureAwait(false);
                     Record("causal", "capacity-exceeded", started, activity, reason);
                     return true;
@@ -283,7 +283,7 @@ internal sealed class TransientWorkerService(
         catch (TransientCandidateJournalCapacityException exception)
             when (exception.ExceedsConfiguredLimit || exception.CannotClearWhileWaiting)
         {
-            const string reason = "transient-runtime.batch-capacity-exceeded";
+            const string reason = SqliteTransientRuntimeStore.BatchCapacityExceeded;
             await store.CompleteCausalCapacityOverflowAsync(
                 frame.RawCaptureRowId, reason, frame.AgentId, cancellationToken).ConfigureAwait(false);
             Record("causal", "capacity-exceeded", started, activity, reason);

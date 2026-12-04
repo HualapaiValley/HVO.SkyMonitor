@@ -490,6 +490,125 @@ public sealed class TransientCandidateBatchVerificationTests
     }
 
     [TestMethod]
+    public async Task ReserveBatchAsync_RejectsFullyReservedBatchOnRestartWhenByteOrCountCeilingTightenedWithZeroWrites()
+    {
+        var token = TestContext.CancellationToken;
+
+        // Part 1: 1 already-reserved candidate referencing 3 x 204,800-byte sources (614,400 bytes total),
+        // reopened under a tightened 500,000-byte ceiling -> rejects with ExceedsConfiguredLimit + HasExistingBatchReservations and zero SQLite writes.
+        using var byteFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 8,
+            OptionalMaximumPendingBytes = 10_000_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }).ConfigureAwait(false);
+        var s1 = await byteFixture.AddRawSourceAsync(1, 204_800).ConfigureAwait(false);
+        var s2 = await byteFixture.AddRawSourceAsync(2, 204_800).ConfigureAwait(false);
+        var s3 = await byteFixture.AddRawSourceAsync(3, 204_800).ConfigureAwait(false);
+        var byteCandidate = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [s1, s2, s3]);
+        var createdByte = await byteFixture.Journal.ReserveBatchAsync([byteCandidate], token).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Created, Assert.ContainsSingle(createdByte).Disposition);
+
+        var byteDbPath = Path.Combine(byteFixture.Root, "journal", "raw-ingress.db");
+        using (var tightenedScope = byteFixture.ReconstructJournal(limits: new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 8,
+            OptionalMaximumPendingBytes = 500_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }))
+        {
+            var tightenedJournal = (SqliteTransientCandidateJournal)tightenedScope.Journal;
+            InstallPreWriteSentinelTriggers(byteDbPath, includeConflictsAndPressure: true);
+            try
+            {
+                var exception = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+                    tightenedJournal.ReserveBatchAsync([byteCandidate], token).AsTask()).ConfigureAwait(false);
+                Assert.IsTrue(exception.ExceedsConfiguredLimit);
+                Assert.IsTrue(exception.CannotClearWhileWaiting);
+                Assert.IsTrue(exception.HasExistingBatchReservations);
+            }
+            finally
+            {
+                DropPreWriteSentinelTriggers(byteDbPath);
+            }
+        }
+        Assert.AreEqual(1L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0;").ConfigureAwait(false));
+
+        // Positive control: exact 614,400-byte ceiling still allows existing replay cleanly.
+        using (var exactScope = byteFixture.ReconstructJournal(limits: new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 8,
+            OptionalMaximumPendingBytes = 614_400,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }))
+        {
+            var exactJournal = (SqliteTransientCandidateJournal)exactScope.Journal;
+            var replayed = await exactJournal.ReserveBatchAsync([byteCandidate], token).ConfigureAwait(false);
+            Assert.AreEqual(TransientCandidateReservationDisposition.Existing, Assert.ContainsSingle(replayed).Disposition);
+        }
+
+        // Part 2: 2 already-reserved candidates reopened under tightened count ceiling 1 -> rejects with zero SQLite writes.
+        using var countFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 4,
+            OptionalMaximumPendingBytes = 10_000_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }).ConfigureAwait(false);
+        var countSource = await countFixture.AddRawSourceAsync(1, 1024).ConfigureAwait(false);
+        var countBatch = new[]
+        {
+            new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource]),
+            new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource])
+        };
+        var createdCount = await countFixture.Journal.ReserveBatchAsync(countBatch, token).ConfigureAwait(false);
+        Assert.HasCount(2, createdCount);
+        Assert.IsTrue(createdCount.All(static item => item.Disposition == TransientCandidateReservationDisposition.Created));
+
+        var countDbPath = Path.Combine(countFixture.Root, "journal", "raw-ingress.db");
+        using (var tightenedCountScope = countFixture.ReconstructJournal(limits: new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 1,
+            OptionalMaximumPendingBytes = 10_000_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }))
+        {
+            var tightenedCountJournal = (SqliteTransientCandidateJournal)tightenedCountScope.Journal;
+            InstallPreWriteSentinelTriggers(countDbPath, includeConflictsAndPressure: true);
+            try
+            {
+                var exception = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+                    tightenedCountJournal.ReserveBatchAsync(countBatch, token).AsTask()).ConfigureAwait(false);
+                Assert.IsTrue(exception.ExceedsConfiguredLimit);
+                Assert.IsTrue(exception.CannotClearWhileWaiting);
+                Assert.IsTrue(exception.HasExistingBatchReservations);
+            }
+            finally
+            {
+                DropPreWriteSentinelTriggers(countDbPath);
+            }
+        }
+        Assert.AreEqual(2L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0;").ConfigureAwait(false));
+
+        // Positive control: count ceiling 2 still allows existing replay cleanly.
+        using var exactCountScope = countFixture.ReconstructJournal(limits: new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 2,
+            OptionalMaximumPendingBytes = 10_000_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        });
+        var exactCountJournal = (SqliteTransientCandidateJournal)exactCountScope.Journal;
+        var replayedCount = await exactCountJournal.ReserveBatchAsync(countBatch, token).ConfigureAwait(false);
+        Assert.HasCount(2, replayedCount);
+        Assert.IsTrue(replayedCount.All(static item => item.Disposition == TransientCandidateReservationDisposition.Existing));
+    }
+
+    [TestMethod]
     public async Task ReserveBatchAsync_RejectsEventAgentConflictsWithinBatchAndAgainstStoredEventWithZeroWrites()
     {
         var token = TestContext.CancellationToken;

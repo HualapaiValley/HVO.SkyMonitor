@@ -274,6 +274,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
 {
     internal const string SatelliteAdmissionPending = "causal-satellite-admission-pending";
     internal const string SatelliteAdmissionUnavailable = "causal-satellite-admission-unavailable";
+    internal const string BatchCapacityExceeded = "transient-runtime.batch-capacity-exceeded";
     private const string ObservationDecisionStage = "observation-selected";
 
     // These two finished causal frames provide the predecessor window for another dispatch.
@@ -2072,7 +2073,8 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
                   AND j.phase IN ('finalized', 'handoff_pending', 'acknowledged'))
             """;
         const string recoveredFrame = """
-            state IN ('queued', 'retry_wait') AND failure_reason IS NOT $admission
+            transient_worker_frames.state IN ('queued', 'retry_wait')
+            AND transient_worker_frames.failure_reason IS NOT $admission
             AND EXISTS (SELECT 1 FROM transient_worker_candidates c
                         WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id)
             AND NOT EXISTS (
@@ -2096,25 +2098,84 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             settledCandidate + ";";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
+        var maximumCount = _required
+            ? _limits.RequiredMaximumPendingCount
+            : _limits.OptionalMaximumPendingCount;
+        var maximumBytes = _required
+            ? _limits.RequiredMaximumPendingBytes
+            : _limits.OptionalMaximumPendingBytes;
+
+        var recovered = new List<(long RawCaptureRowId, string AgentId, bool ExceedsConfiguredLimit)>();
         command.CommandText = """
-            UPDATE transient_worker_frames
-            SET state = 'history', causal_succeeded = 1,
-                failure_reason = 'reconciled-causal-commit', updated_unix_ms = $now
+            SELECT transient_worker_frames.raw_capture_row_id,
+                   r.agent_id,
+                   (SELECT COUNT(*)
+                    FROM transient_worker_candidates c
+                    WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id),
+                   (SELECT COALESCE(SUM(src.payload_length), 0)
+                    FROM raw_captures src
+                    WHERE src.raw_capture_row_id IN (
+                        SELECT DISTINCT s.raw_capture_row_id
+                        FROM transient_worker_candidates c
+                        JOIN transient_candidate_sources s ON s.candidate_id = c.candidate_id
+                        WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id))
+            FROM transient_worker_frames
+            JOIN raw_captures r ON r.raw_capture_row_id = transient_worker_frames.raw_capture_row_id
             WHERE
-            """ + " " + recoveredFrame + " RETURNING raw_capture_row_id;";
-        var recovered = new List<long>();
+            """ + " " + recoveredFrame + " ORDER BY r.capture_sequence, transient_worker_frames.raw_capture_row_id;";
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                recovered.Add(reader.GetInt64(0));
+                var rawCaptureRowId = reader.GetInt64(0);
+                var agentId = reader.GetString(1);
+                var candidateCount = reader.GetInt64(2);
+                var distinctSourceBytes = reader.GetInt64(3);
+                recovered.Add((
+                    rawCaptureRowId,
+                    agentId,
+                    candidateCount > maximumCount || distinctSourceBytes > maximumBytes));
             }
         }
-        foreach (var rawCaptureRowId in recovered)
+        var agentsToRetire = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (rawCaptureRowId, agentId, exceedsConfiguredLimit) in recovered)
         {
+            using var updateFrame = connection.CreateCommand();
+            updateFrame.Transaction = transaction;
+            updateFrame.CommandText = """
+                UPDATE transient_worker_frames
+                SET state = 'history',
+                    causal_succeeded = $causal_succeeded,
+                    failure_reason = $reason,
+                    updated_unix_ms = $now
+                WHERE raw_capture_row_id = $raw;
+                """;
+            updateFrame.Parameters.AddWithValue("$causal_succeeded", exceedsConfiguredLimit ? 0 : 1);
+            updateFrame.Parameters.AddWithValue(
+                "$reason",
+                exceedsConfiguredLimit ? BatchCapacityExceeded : "reconciled-causal-commit");
+            updateFrame.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+            updateFrame.Parameters.AddWithValue("$raw", rawCaptureRowId);
+            await updateFrame.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await TransientStageEventWriter.RecordAsync(
-                connection, transaction, rawCaptureRowId, "causal-scan", null, "succeeded",
-                "transient_worker_frames", now, cancellationToken).ConfigureAwait(false);
+                connection,
+                transaction,
+                rawCaptureRowId,
+                "causal-scan",
+                null,
+                exceedsConfiguredLimit ? "not-succeeded" : "succeeded",
+                "transient_worker_frames",
+                now,
+                cancellationToken).ConfigureAwait(false);
+            agentsToRetire.Add(agentId);
+        }
+        foreach (var agentId in agentsToRetire)
+        {
+            _ = await RetireHistoryAsync(connection, transaction, agentId, exclusiveSequence: null, cancellationToken).ConfigureAwait(false);
+        }
+        if (recovered.Count > 0)
+        {
+            await UpdatePressureAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }

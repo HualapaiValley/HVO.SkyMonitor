@@ -404,7 +404,9 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                     resolvedResults[decodeIndex] = invalid.Result!;
                     if (Array.TrueForAll(resolvedResults, static result => result is not null))
                     {
-                        return Array.ConvertAll(resolvedResults, static result => result!);
+                        var resolved = Array.ConvertAll(resolvedResults, static result => result!);
+                        await EnsureExistingBatchWithinConfiguredLimitsAsync(resolved, cancellationToken).ConfigureAwait(false);
+                        return resolved;
                     }
                 }
                 continue;
@@ -443,7 +445,9 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                         resolvedResults[i] = invalid.Result!;
                         if (Array.TrueForAll(resolvedResults, static result => result is not null))
                         {
-                            return Array.ConvertAll(resolvedResults, static result => result!);
+                            var resolved = Array.ConvertAll(resolvedResults, static result => result!);
+                            await EnsureExistingBatchWithinConfiguredLimitsAsync(resolved, cancellationToken).ConfigureAwait(false);
+                            return resolved;
                         }
                     }
                     // HandleInvalidSourceEvidenceAsync either rethrows after quarantining or returns Retry/Existing;
@@ -1552,9 +1556,11 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 {
                     await transaction.DisposeAsync().ConfigureAwait(false);
                     activity?.Dispose();
+                    var resolved = Array.ConvertAll(resolvedResults, static result => result!);
+                    await EnsureExistingBatchWithinConfiguredLimitsAsync(resolved, cancellationToken).ConfigureAwait(false);
                     return new BatchReservationAttempt(
                         Retry: false,
-                        Array.ConvertAll(resolvedResults, static result => result!));
+                        resolved);
                 }
                 return new BatchReservationAttempt(Retry: true, Results: null);
             }
@@ -1598,6 +1604,11 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
 
         if (newCandidateCount == 0)
         {
+            await EnsureExistingBatchWithinConfiguredLimitsAsync(
+                connection,
+                transaction,
+                results,
+                cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             await transaction.DisposeAsync().ConfigureAwait(false);
             activity?.Dispose();
@@ -1654,12 +1665,12 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             allNewSourceRows.AddRange(validatedSourceRows[i]!);
         }
 
-        var existingActiveBatchCandidateIds = new HashSet<Guid>();
+        var existingBatchCandidateIds = new HashSet<Guid>();
         for (var i = 0; i < reservations.Count; i++)
         {
-            if (results[i] is { } existing && !existing.Entry.SourceHoldReleased)
+            if (results[i] is { } existing)
             {
-                existingActiveBatchCandidateIds.Add(existing.Entry.CandidateId);
+                existingBatchCandidateIds.Add(existing.Entry.CandidateId);
             }
         }
 
@@ -1668,7 +1679,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             connection,
             transaction,
             newCandidateCount,
-            existingActiveBatchCandidateIds,
+            existingBatchCandidateIds,
             allNewSourceRows,
             cancellationToken).ConfigureAwait(false);
 
@@ -2086,6 +2097,59 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 exceedsConfiguredLimit: false,
                 cannotClearWhileWaiting,
                 hasExistingBatchReservations: existingActiveBatchCandidateIds.Count > 0);
+        }
+    }
+
+    private async Task EnsureExistingBatchWithinConfiguredLimitsAsync(
+        IReadOnlyList<TransientCandidateReservationResult> results,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginDeferred(connection);
+        await EnsureExistingBatchWithinConfiguredLimitsAsync(
+            connection,
+            transaction,
+            results,
+            cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureExistingBatchWithinConfiguredLimitsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyList<TransientCandidateReservationResult> results,
+        CancellationToken cancellationToken)
+    {
+        var existingBatchCandidateIds = new HashSet<Guid>(results.Count);
+        for (var i = 0; i < results.Count; i++)
+        {
+            existingBatchCandidateIds.Add(results[i].Entry.CandidateId);
+        }
+        var batchHeldSources = new Dictionary<long, long>();
+        await AddExistingCandidateSourceLengthsAsync(
+            connection,
+            transaction,
+            existingBatchCandidateIds,
+            batchHeldSources,
+            cancellationToken).ConfigureAwait(false);
+        var batchHeldBytes = 0L;
+        foreach (var payloadLength in batchHeldSources.Values)
+        {
+            batchHeldBytes = checked(batchHeldBytes + payloadLength);
+        }
+        var maximumCount = _required
+            ? _limits.RequiredMaximumPendingCount
+            : _limits.OptionalMaximumPendingCount;
+        var maximumBytes = _required
+            ? _limits.RequiredMaximumPendingBytes
+            : _limits.OptionalMaximumPendingBytes;
+        if (existingBatchCandidateIds.Count > maximumCount || batchHeldBytes > maximumBytes)
+        {
+            throw new TransientCandidateJournalCapacityException(
+                "Transient candidate batch exceeds the configured capture-lane count or held-byte limit.",
+                exceedsConfiguredLimit: true,
+                cannotClearWhileWaiting: true,
+                hasExistingBatchReservations: existingBatchCandidateIds.Count > 0);
         }
     }
 

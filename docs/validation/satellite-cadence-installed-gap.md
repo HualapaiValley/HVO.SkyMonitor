@@ -13,19 +13,23 @@ Centered publication has its own clock starting at committed window closure.
 The [installed ServerGC requalification][installed-server-gc] covers the
 sustained ISS-only W1/W2 workload after the Silo and centered-stack
 remediations. The [combined installed Linux x64 qualification][combined-qual]
-now adds paired W1/W2 measurements combining installed stock Silo
-(`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the full 16,754-object orbital
-survey, crowded-sky 64-track/48-candidate limits, six deliberately degraded
-exposures, and ordinary retention/refresh/planning contention—along with the
-atomic batch-reservation fix that reduced `W2 satellite` healthy misses from
-3/19 to 0/19 (both installed-only and strict combined-with-survey across two
-independent Before and After runs), installed terminal max from 7.349 s /
-7.134 s to 3.415 s (Run 1) / 3.419 s (Run 2) (crowded-sky max 2.524 s /
-2.480 s), and `W2 baseline` healthy misses from 2/25 to 0/25 (while recording
-2/19 healthy exposures affected by 1 `IncompleteInterval` survey batch across
-22 scored surveys on `W1 satellite`, 0 incomplete survey batches across 24
-surveys on `W2 satellite`, and host-dependent `VmHWM` headroom). The short
-installed runs and code audit below document the earlier baseline gap.
+now adds 12 paired W1/W2 measurements (including two independent Before and two
+independent After repeat runs on both `W1 satellite` and `W2 satellite`)
+combining installed stock Silo (`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the
+full 16,754-object orbital survey, crowded-sky 64-track/48-candidate limits,
+six deliberately degraded exposures, and ordinary retention/refresh/planning
+contention—along with the atomic batch-reservation fix that reduced
+`W1 satellite` healthy misses from 1/19 / 3/19 to 0/19 in both After runs (with
+crowded-sky max down from 5.255 s / 5.384 s to 2.677 s / 2.691 s and process CPU
+down from 230.38 s / 241.48 s to 213.23 s / 228.91 s), `W2 satellite`
+latency-deadline misses on healthy exposures from 4/19 / 3/19 to 0/19 in both
+After runs (installed terminal max down from 8.290 s / 7.969 s to 3.409 s /
+3.339 s and crowded-sky max down to 2.706 s / 2.912 s, with 0/19 total healthy
+misses in Run 2 and 2 non-latency `ClippedTrack` boundary outcomes at 2.23–2.38 s
+in Run 1), and `W2 baseline` healthy misses from 4/25 to 0/25 (recording 0
+incomplete survey batches across all 96 After satellite surveys while
+`VmHWM` headroom remains host-dependent). The short installed runs and code
+audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with
