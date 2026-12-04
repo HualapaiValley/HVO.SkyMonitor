@@ -3,26 +3,36 @@ set -euo pipefail
 
 # Enforce exactly one canonical non-designer migration source for CameraAgent.
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
-
-host="${1:-}"
-if [[ "$host" != cameraagent ]]; then
+if (( $# != 1 )) || [[ "$1" != cameraagent ]]; then
   printf 'Usage: scripts/ci:canonical-migration cameraagent\n' >&2
   exit 2
 fi
+host="$1"
+repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd -- "$repo_root"
+
 directory="src/HVO.SkyMonitor.CameraAgent/Data/Migrations"
+if [[ ! -d "$directory" || -L "$directory" ]]; then
+  printf 'Expected a non-symlink %s migrations directory at %s\n' "$host" "$directory" >&2
+  exit 1
+fi
 
 shopt -s nullglob
 migrations=()
 for path in "$directory"/20*_*.cs; do
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    printf 'Expected a regular, non-symlink migration file at %s\n' "$path" >&2
+    exit 1
+  fi
   [[ "$path" == *.Designer.cs ]] || migrations+=("$path")
 done
 
 if (( ${#migrations[@]} != 1 )); then
   printf 'Expected one canonical %s migration in %s; found %s\n' \
     "$host" "$directory" "${#migrations[@]}" >&2
-  printf -- '- %s\n' "${migrations[@]}" >&2
+  if (( ${#migrations[@]} > 0 )); then
+    printf -- '- %s\n' "${migrations[@]}" >&2
+  fi
   exit 1
 fi
 
