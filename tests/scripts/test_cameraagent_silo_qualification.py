@@ -643,6 +643,23 @@ class StartupTests(unittest.TestCase):
                     qualification.wait_healthy(docker, "app", 1, "app health failed")
                 sleep.assert_not_called()
 
+        for payload in (
+            '[{"Id": "app", "State": {"Running": true, "Health": {"Status": "healthy"}, "Score": NaN}}]',
+            '[{"Id": "app", "State": {"Running": true, "Health": {"Status": "healthy"}, "Score": Infinity}}]',
+            '[{"Id": "app", "State": {"Running": true, "Health": {"Status": "healthy"}, "Score": -Infinity}}]',
+        ):
+            with self.subTest(nonstandard=payload):
+                docker = Docker.__new__(Docker)
+                docker.env = {}
+                docker.command = Mock()
+                docker.command.run.return_value = payload
+                with self.assertRaisesRegex(QualificationError, "malformed JSON"):
+                    docker.inspect("container", "app")
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(QualificationError, "malformed JSON"):
+                    qualification.wait_healthy(docker, "app", 1, "app health failed")
+                sleep.assert_not_called()
+
         docker = Docker.__new__(Docker)
         docker.env = {}
         docker.command = Mock()
@@ -655,6 +672,58 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(["docker", "container", "inspect", "app"], docker.command.run.call_args.args[0])
         self.assertGreater(docker.command.run.call_args.kwargs["seconds"], 0)
         self.assertLessEqual(docker.command.run.call_args.kwargs["seconds"], 1)
+
+    def test_wait_healthy_rejects_restarting_zero_pid_and_paused_containers_even_with_cached_healthy(self):
+        # Restarting container with cached healthy status keeps polling until stably running with Pid > 0.
+        docker = Mock()
+        docker.inspect.side_effect = [
+            {"State": {"Running": True, "Restarting": True, "Paused": False, "Status": "restarting",
+                       "Pid": 0, "Health": {"Status": "healthy"}}},
+            {"State": {"Running": True, "Restarting": False, "Paused": False, "Status": "running",
+                       "Pid": 0, "Health": {"Status": "healthy"}}},
+            {"State": {"Running": True, "Restarting": False, "Paused": False, "Status": "running",
+                       "Pid": 1234, "Health": {"Status": "healthy"}}},
+        ]
+        with patch.object(qualification.time, "sleep") as sleep:
+            qualification.wait_healthy(docker, "app", 30, "app never healthy")
+        self.assertEqual(3, docker.inspect.call_count)
+        self.assertEqual(2, sleep.call_count)
+
+        # Stuck restarting container times out at the deadline instead of returning healthy.
+        clock = [0.0]
+
+        def fake_sleep(delay):
+            clock[0] += delay
+
+        docker = Mock()
+        docker.inspect.return_value = {
+            "State": {"Running": True, "Restarting": True, "Status": "restarting",
+                      "Pid": 0, "Health": {"Status": "healthy"}}
+        }
+        with patch.object(qualification.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(qualification.time, "sleep", side_effect=fake_sleep), \
+                self.assertRaisesRegex(QualificationError, "stuck restarting"):
+            qualification.wait_healthy(docker, "app", 0.5, "stuck restarting")
+        self.assertGreaterEqual(docker.inspect.call_count, 2)
+
+        # Paused or non-running status fails fast even when Running=True and Health.Status="healthy".
+        fail_fast_cases = (
+            ({"State": {"Running": True, "Paused": True, "Status": "paused", "Pid": 1234,
+                        "Health": {"Status": "healthy"}}}, "paused"),
+            ({"State": {"Running": True, "Status": "paused", "Health": {"Status": "healthy"}}}, "paused"),
+            ({"State": {"Running": True, "Status": "exited", "Health": {"Status": "healthy"}}}, "status is exited"),
+            ({"State": {"Running": True, "Status": "dead", "Health": {"Status": "healthy"}}}, "status is dead"),
+            ({"State": {"Running": True, "Pid": True, "Health": {"Status": "healthy"}}}, "invalid container pid"),
+        )
+        for inspected, message in fail_fast_cases:
+            with self.subTest(inspected=inspected):
+                docker = Mock()
+                docker.inspect.return_value = inspected
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(QualificationError, message):
+                    qualification.wait_healthy(docker, "app", 30, "app health failed")
+                docker.inspect.assert_called_once()
+                sleep.assert_not_called()
 
     def test_install_release_waits_for_docker_healthy_before_first_resume(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -1269,6 +1338,183 @@ class ScopeTests(unittest.TestCase):
             self.assertFalse(root.exists())
             if before_fds is not None:
                 self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_remove_tree_pins_ancestors_against_toctou_symlink_swap_and_verifies_evicted_inodes(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            outside_parent = base / "outside-parent"
+            outside_run = outside_parent / "run"
+            (outside_run / "docker").mkdir(parents=True)
+            keep = outside_run / "docker/keep.txt"
+            keep.write_text("keep")
+            keep.chmod(0o444)
+            (outside_run / "docker").chmod(0o555)
+            outside_run.chmod(0o555)
+            moved_parent = base / "moved-parent"
+            try:
+                # Ancestor swap right after canonical() verification is blocked for both target == root and target < root.
+                for target_rel in (None, "docker"):
+                    with self.subTest(target_rel=target_rel):
+                        real_parent = base / f"real-parent-{target_rel or 'root'}"
+                        run = real_parent / "run"
+                        (run / "docker").mkdir(parents=True)
+                        (run / "docker/file.txt").write_text("x")
+                        real_canonical = qualification.canonical
+                        swapped = {"done": False}
+
+                        def canonical_then_swap_ancestor(value, *, exists=True):
+                            result = real_canonical(value, exists=exists)
+                            if not swapped["done"] and result == run:
+                                swapped["done"] = True
+                                real_parent.rename(moved_parent)
+                                real_parent.symlink_to(outside_parent)
+                            return result
+
+                        target = run if target_rel is None else run / target_rel
+                        with patch.object(qualification, "canonical", side_effect=canonical_then_swap_ancestor), \
+                                self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                            qualification.remove_tree(target, run)
+                        self.assertEqual(0o555, stat.S_IMODE(outside_run.stat().st_mode))
+                        self.assertEqual("keep", keep.read_text())
+                        real_parent.unlink()
+                        qualification.remove_tree(moved_parent, moved_parent)
+
+                # Ancestor swap AFTER _open_boundary_parent pins parent_fd still unlinks the pinned original root.
+                pinned_parent = base / "pinned-parent"
+                pinned_run = pinned_parent / "run"
+                (pinned_run / "sub").mkdir(parents=True)
+                (pinned_run / "sub/file.txt").write_text("x")
+                real_clear = qualification._clear_directory
+
+                def clear_then_swap_parent(fd):
+                    real_clear(fd)
+                    pinned_parent.rename(moved_parent)
+                    pinned_parent.symlink_to(outside_parent)
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_swap_parent):
+                    qualification.remove_tree(pinned_run, pinned_run)
+                self.assertFalse((moved_parent / "run").exists())
+                self.assertEqual(0o555, stat.S_IMODE(outside_run.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+                pinned_parent.unlink()
+                moved_parent.rmdir()
+
+                # Evicted frame swapped to a different directory inode fails closed on reopen without touching replacement.
+                evict_root = base / "evict-run"
+                current = evict_root
+                for level in range(6):
+                    current = current / f"d{level}"
+                    current.mkdir(parents=True)
+                (current / "leaf.txt").write_text("leaf")
+                evict_target = evict_root / "d0/d1"
+                evict_moved = base / "evict-moved"
+                replacement_dir = base / "evict-replacement"
+                replacement_dir.mkdir()
+                victim = replacement_dir / "victim.txt"
+                victim.write_text("do-not-delete")
+
+                real_reopen = qualification._reopen_stack_frame
+                did_swap = {"done": False}
+                before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+                def swap_before_reopen(stack, index, open_indices, budget):
+                    if not did_swap["done"]:
+                        did_swap["done"] = True
+                        evict_target.rename(evict_moved)
+                        replacement_dir.rename(evict_target)
+                    return real_reopen(stack, index, open_indices, budget)
+
+                with patch.object(qualification, "MAX_OPEN_CLEANUP_DIRS", 2), \
+                        patch.object(qualification, "_reopen_stack_frame", side_effect=swap_before_reopen), \
+                        self.assertRaisesRegex(QualificationError, "changed during traversal"):
+                    qualification.remove_tree(evict_root, evict_root)
+                self.assertTrue(did_swap["done"])
+                self.assertEqual("do-not-delete", (evict_target / "victim.txt").read_text())
+                if before_fds is not None:
+                    self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+                qualification.remove_tree(evict_moved, evict_moved)
+                qualification.remove_tree(evict_root, evict_root)
+            finally:
+                outside_run.chmod(0o700)
+                (outside_run / "docker").chmod(0o700)
+                keep.chmod(0o600)
+
+    def test_remove_tree_fails_loudly_when_proc_self_fd_is_unavailable_for_0000_dir(self):
+        if not hasattr(os, "O_PATH"):
+            self.skipTest("requires O_PATH")
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            token = secrets / "LifecycleControl__Token"
+            token.write_text("secret")
+            secrets.chmod(0o000)
+            try:
+                def missing_proc_chmod(target, mode, **kwargs):
+                    self.assertTrue(str(target).startswith("/proc/self/fd/"))
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", target)
+
+                with patch.object(qualification.os, "chmod", side_effect=missing_proc_chmod):
+                    with self.assertRaisesRegex(QualificationError, "/proc/self/fd"):
+                        qualification.remove_tree(secrets, root)
+                    with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                        qualification.cleanup_run(Mock(), root, "instance")
+                secrets.chmod(0o700)
+                self.assertEqual("secret", token.read_text())
+            finally:
+                secrets.chmod(0o700)
+
+    def test_remove_tree_cleans_100_level_0500_tree_under_64_fd_rlimit_with_production_budget(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run-rlimit"
+            root.mkdir()
+            deep = root / "deep"
+            deep.mkdir()
+            depth = 100
+            fds_to_chmod = []
+            current_fd = os.open(deep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for level in range(depth):
+                    os.mkdir("d", dir_fd=current_fd)
+                    next_fd = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
+                    if level == depth - 1:
+                        file_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444, dir_fd=next_fd)
+                        os.close(file_fd)
+                        os.mkdir("locked", dir_fd=next_fd)
+                        os.chmod("locked", 0o000, dir_fd=next_fd)
+                    fds_to_chmod.append(current_fd)
+                    current_fd = next_fd
+                os.fchmod(current_fd, 0o500)
+            finally:
+                os.close(current_fd)
+                for fd in reversed(fds_to_chmod):
+                    os.fchmod(fd, 0o500)
+                    os.close(fd)
+
+            script = "\n".join((
+                "import os, resource, sys",
+                "from pathlib import Path",
+                f"sys.path.insert(0, {str(REPO / 'scripts' / 'lib')!r})",
+                "import cameraagent_silo_qualification as qualification",
+                "assert qualification.MAX_OPEN_CLEANUP_DIRS == 64",
+                "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)",
+                "resource.setrlimit(resource.RLIMIT_NOFILE, (64, min(64, hard) if hard != resource.RLIM_INFINITY else 64))",
+                "before = len(os.listdir('/proc/self/fd')) if Path('/proc/self/fd').is_dir() else None",
+                f"root = Path({str(root)!r})",
+                "qualification.remove_tree(root, root)",
+                "assert not root.exists()",
+                "if before is not None:",
+                "    after = len(os.listdir('/proc/self/fd'))",
+                "    assert after == before, f'fd leak: {before} -> {after}'",
+            ))
+            result = subprocess.run(
+                [sys.executable, "-W", "error", "-c", script],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, result.returncode, f"stdout={result.stdout!r}\nstderr={result.stderr!r}")
+            self.assertFalse(root.exists())
 
 
 class RecoveryTests(unittest.TestCase):
