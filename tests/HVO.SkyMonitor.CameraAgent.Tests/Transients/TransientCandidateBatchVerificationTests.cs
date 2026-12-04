@@ -1,5 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Capture;
+using HVO.SkyMonitor.CameraAgent.Common.Modules;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
@@ -268,9 +272,297 @@ public sealed class TransientCandidateBatchVerificationTests
         Assert.AreEqual(0L, await fixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
     }
 
+    [TestMethod]
+    public async Task ReserveBatchAsync_UnreadableDurableSourceRowReturnsExistingImmediatelyAndRejectsNewWithoutLooping()
+    {
+        var token = TestContext.CancellationToken;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var fixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync().ConfigureAwait(false);
+        var source = await fixture.AddRawSourceAsync(1, 512).ConfigureAwait(false);
+        var first = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [source]);
+        var second = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [source]);
+        var created = await fixture.Journal.ReserveBatchAsync([first, second], timeout.Token).ConfigureAwait(false);
+        Assert.HasCount(2, created);
+        Assert.IsTrue(created.All(static r => r.Disposition == TransientCandidateReservationDisposition.Created));
+
+        // Rebuild raw_captures without STRICT and store a non-blob manifest_json value so ReadSourceArtifactSnapshotAsync fails decode
+        // while existing candidate source bindings (raw_capture_row_id, raw_artifact_id, payload_sha256, agent_id, state) remain valid.
+        MakeRawCaptureRowUnreadable(Path.Combine(fixture.Root, "journal", "raw-ingress.db"));
+
+        // Single-candidate and multi-candidate existing replays must return Existing immediately without spinning.
+        var replayedSingle = await fixture.Journal.ReserveBatchAsync([first], timeout.Token).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Existing, Assert.ContainsSingle(replayedSingle).Disposition);
+        Assert.AreEqual(first.CandidateId, replayedSingle[0].Entry.CandidateId);
+
+        var replayedPair = await fixture.Journal.ReserveBatchAsync([first, second], timeout.Token).ConfigureAwait(false);
+        Assert.HasCount(2, replayedPair);
+        Assert.IsTrue(replayedPair.All(static r => r.Disposition == TransientCandidateReservationDisposition.Existing));
+        Assert.AreEqual(first.CandidateId, replayedPair[0].Entry.CandidateId);
+        Assert.AreEqual(second.CandidateId, replayedPair[1].Entry.CandidateId);
+
+        // A mixed batch containing an existing candidate plus a new candidate against the unreadable source must fail immediately without looping.
+        var newAgainstUnreadable = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [source]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            fixture.Journal.ReserveBatchAsync([first, newAgainstUnreadable], timeout.Token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(2L, await fixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        Assert.AreEqual(1L, await fixture.ScalarLongAsync(
+            $"SELECT COUNT(*) FROM transient_candidate_conflicts WHERE candidate_id = '{newAgainstUnreadable.CandidateId:N}' AND reason = 'source-evidence-invalid';")
+            .ConfigureAwait(false));
+
+        // Immediate-transaction unreadable snapshot path (ReserveBatchValidatedAsync):
+        // corrupt the durable source row after the deferred snapshot succeeds.
+        using var fixtureImmediate = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync().ConfigureAwait(false);
+        var sourceImmediate = await fixtureImmediate.AddRawSourceAsync(1, 512).ConfigureAwait(false);
+        var existingImmediate = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [sourceImmediate]);
+        _ = await fixtureImmediate.Journal.ReserveBatchAsync([existingImmediate], timeout.Token).ConfigureAwait(false);
+        var corruptOnImmediate = new CorruptManifestAfterValidation(Path.Combine(fixtureImmediate.Root, "journal", "raw-ingress.db"));
+        using var immediateScope = fixtureImmediate.ReconstructJournal(corruptOnImmediate);
+        var immediateJournal = (SqliteTransientCandidateJournal)immediateScope.Journal;
+
+        var immediateReplay = await immediateJournal.ReserveBatchAsync([existingImmediate], timeout.Token).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Existing, Assert.ContainsSingle(immediateReplay).Disposition);
+        Assert.AreEqual(existingImmediate.CandidateId, immediateReplay[0].Entry.CandidateId);
+
+        var immediateNew = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [sourceImmediate]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            immediateJournal.ReserveBatchAsync([immediateNew], timeout.Token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(1L, await fixtureImmediate.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task ReserveBatchAsync_RejectsBatchExceedingCountOrByteCapacityWithZeroWrites()
+    {
+        var token = TestContext.CancellationToken;
+
+        // Count capacity exceeded by a later candidate in the batch -> zero event identities, candidate rows, holds, or pressure updates written.
+        using var countFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 2,
+            OptionalMaximumPendingBytes = 10_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }).ConfigureAwait(false);
+        var countSource = await countFixture.AddRawSourceAsync(1, 100).ConfigureAwait(false);
+        var countBatch = Enumerable.Range(0, 3)
+            .Select(_ => new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource]))
+            .ToArray();
+
+        await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+            countFixture.Journal.ReserveBatchAsync(countBatch, token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM raw_captures WHERE retention_hold != 0;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
+        Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_conflicts;").ConfigureAwait(false));
+
+        // Held-byte capacity exceeded by a later candidate's distinct raw source -> zero writes across all tables.
+        using var byteFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 10,
+            OptionalMaximumPendingBytes = 150,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }).ConfigureAwait(false);
+        var firstSource = await byteFixture.AddRawSourceAsync(1, 100).ConfigureAwait(false);
+        var secondSource = await byteFixture.AddRawSourceAsync(2, 100).ConfigureAwait(false);
+        var byteBatch = new[]
+        {
+            new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [firstSource]),
+            new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [secondSource])
+        };
+
+        await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+            byteFixture.Journal.ReserveBatchAsync(byteBatch, token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM raw_captures WHERE retention_hold != 0;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
+        Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_conflicts;").ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task ReserveBatchAsync_RejectsEventAgentConflictsWithinBatchAndAgainstStoredEventWithZeroWrites()
+    {
+        var token = TestContext.CancellationToken;
+
+        // Intra-batch event-agent conflict -> zero event identities, candidate rows, candidate sources, or retention holds written.
+        using var intraFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync().ConfigureAwait(false);
+        var intraSourceA = await AddRawSourceForAgentAsync(intraFixture, "agent-a", 1, 256, token).ConfigureAwait(false);
+        var intraSourceB = await AddRawSourceForAgentAsync(intraFixture, "agent-b", 2, 256, token).ConfigureAwait(false);
+        var sharedEventId = Guid.NewGuid();
+        var intraFirst = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent-a", [intraSourceA]);
+        var intraSecond = new TransientCandidateReservation(Guid.NewGuid(), sharedEventId, "agent-a", [intraSourceA]);
+        var intraConflict = new TransientCandidateReservation(Guid.NewGuid(), sharedEventId, "agent-b", [intraSourceB]);
+
+        await Assert.ThrowsExactlyAsync<TransientCandidateIdentityConflictException>(() =>
+            intraFixture.Journal.ReserveBatchAsync([intraFirst, intraSecond, intraConflict], token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM raw_captures WHERE retention_hold != 0;").ConfigureAwait(false));
+        Assert.AreEqual(1L, await intraFixture.ScalarLongAsync(
+            $"SELECT COUNT(*) FROM transient_candidate_conflicts WHERE candidate_id = '{intraConflict.CandidateId:N}' AND reason = 'event-agent-conflict';")
+            .ConfigureAwait(false));
+
+        // Conflict against an already-stored event -> zero new event identities, candidate rows, sources, or holds written for earlier candidates in the batch.
+        using var storedFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync().ConfigureAwait(false);
+        var storedSourceA = await AddRawSourceForAgentAsync(storedFixture, "agent-a", 1, 256, token).ConfigureAwait(false);
+        var storedSourceB = await AddRawSourceForAgentAsync(storedFixture, "agent-b", 2, 256, token).ConfigureAwait(false);
+        var storedEventId = Guid.NewGuid();
+        var storedReservation = new TransientCandidateReservation(Guid.NewGuid(), storedEventId, "agent-a", [storedSourceA]);
+        var storedResult = await storedFixture.Journal.ReserveAsync(storedReservation, token).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Created, storedResult.Disposition);
+
+        var batchFirst = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent-a", [storedSourceA]);
+        var batchConflict = new TransientCandidateReservation(Guid.NewGuid(), storedEventId, "agent-b", [storedSourceB]);
+        await Assert.ThrowsExactlyAsync<TransientCandidateIdentityConflictException>(() =>
+            storedFixture.Journal.ReserveBatchAsync([batchFirst, batchConflict], token).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
+        Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
+        Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM raw_captures WHERE retention_hold != 0;").ConfigureAwait(false));
+        Assert.AreEqual(1L, await storedFixture.ScalarLongAsync(
+            $"SELECT COUNT(*) FROM transient_candidate_conflicts WHERE candidate_id = '{batchConflict.CandidateId:N}' AND reason = 'event-agent-conflict';")
+            .ConfigureAwait(false));
+    }
+
     private static string PayloadKey(TransientSourceEvidenceReferenceV1 source) => SiloObjectNamespace.PayloadKey(
         SiloRetentionClass.Full,
         Convert.ToHexStringLower(Convert.FromHexString(source.Locator.Artifact.ChecksumSha256)));
+
+    private static async Task<TransientSourceEvidenceReferenceV1> AddRawSourceForAgentAsync(
+        SqliteTransientCandidateJournalTests.Fixture fixture,
+        string agentId,
+        int sequence,
+        long payloadLength,
+        CancellationToken token)
+    {
+        var captureId = Guid.NewGuid();
+        var artifactId = Guid.NewGuid();
+        var payload = Enumerable.Range(0, checked((int)payloadLength)).Select(static value => (byte)value).ToArray();
+        var payloadSha256 = Convert.ToHexString(SHA256.HashData(payload));
+        var now = new DateTimeOffset(2026, 7, 20, 12, 0, 0, TimeSpan.Zero);
+        var observed = now.AddSeconds(-sequence - 1);
+        var configuration = new CameraModuleConfig(
+            new ObservatoryLocation(35, -113, 500, "UTC"),
+            new CameraModuleDescriptor("Test"),
+            new CameraRigConfig(
+                new SensorProfile(
+                    "test-sensor", checked((int)payloadLength), 1, 1, SensorColorMode.Mono, CameraPixelFormat.Mono8,
+                    SensorRecipeVersion: "sensor-v1"),
+                new OpticsProfile("EquidistantFisheye", 0, 180, 0),
+                new RigOrientation(90, 0, 0),
+                new PipelineExposureProfile(
+                    TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), 1, 1),
+                ProfileVersion: "rig-v1"),
+            CapturePipelineConfig.Empty,
+            AgentId: agentId);
+        var frame = new CameraFrame(
+            observed,
+            payload.Length,
+            1,
+            CameraPixelFormat.Mono8,
+            payload,
+            new FrameMetadata(TimeSpan.FromSeconds(1), 1, double.NaN, "Test"),
+            payload.Length);
+        var submission = new CaptureLoopSubmission(
+            new CaptureRequest(
+                observed,
+                TimeSpan.FromSeconds(1),
+                CaptureMode.Still,
+                new CaptureSetpoint(TimeSpan.FromSeconds(1), 1, null, null)),
+            new CaptureResult(
+                frame,
+                new CaptureSetpoint(TimeSpan.FromSeconds(1), 1, null, null),
+                TimeSpan.Zero,
+                CaptureMode.Still,
+                false),
+            observed,
+            TimeSpan.FromSeconds(1),
+            TimeSpan.Zero);
+        var identity = new RawCaptureIdentity(agentId, sequence, captureId, artifactId);
+        var descriptor = RawCaptureDescriptorFactory.Create(configuration, submission, identity, payloadSha256, now);
+        var paths = RawIngressFileStore.GetPaths(fixture.Root, observed, artifactId);
+        var manifest = new ArtifactManifestV2(
+            ArtifactManifestV2.CurrentSchemaVersion,
+            descriptor,
+            paths.PayloadRelativePath,
+            null);
+        var manifestJson = CaptureContractJson.Serialize(manifest);
+        var manifestSha256 = CaptureContractJson.ComputeManifestSha256(manifestJson);
+        Directory.CreateDirectory(Path.GetDirectoryName(paths.PayloadAbsolutePath)!);
+        await File.WriteAllBytesAsync(paths.PayloadAbsolutePath, payload, token).ConfigureAwait(false);
+        await File.WriteAllBytesAsync(paths.SidecarAbsolutePath, manifestJson, token).ConfigureAwait(false);
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(fixture.Root, "journal", "raw-ingress.db"),
+            Pooling = false
+        };
+        using var connection = new SqliteConnection(builder.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(false);
+        using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(token).ConfigureAwait(false);
+        using (var assignment = connection.CreateCommand())
+        {
+            assignment.Transaction = transaction;
+            assignment.CommandText = """
+                INSERT INTO raw_capture_assignments(capture_id, raw_artifact_id, agent_id, capture_sequence)
+                VALUES ($capture, $artifact, $agent, $sequence);
+                """;
+            assignment.Parameters.AddWithValue("$capture", captureId.ToString("N"));
+            assignment.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
+            assignment.Parameters.AddWithValue("$agent", agentId);
+            assignment.Parameters.AddWithValue("$sequence", sequence);
+            await assignment.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }
+        using (var raw = connection.CreateCommand())
+        {
+            raw.Transaction = transaction;
+            raw.CommandText = """
+                INSERT INTO raw_captures(
+                    capture_id, raw_artifact_id, agent_id, capture_sequence,
+                    descriptor_sha256, manifest_sha256, payload_sha256, payload_length,
+                    payload_relative_path, sidecar_relative_path, manifest_json,
+                    exposure_started_unix_ms, durable_ingress_unix_ms, committed_unix_ms,
+                    state, retention_hold)
+                VALUES ($capture, $artifact, $agent, $sequence, $descriptor, $manifest,
+                    $payload, $length, $payload_path, $sidecar_path, $manifest_json, $now, $now,
+                    $now, 'committed', 0);
+                """;
+            raw.Parameters.AddWithValue("$capture", captureId.ToString("N"));
+            raw.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
+            raw.Parameters.AddWithValue("$agent", agentId);
+            raw.Parameters.AddWithValue("$sequence", sequence);
+            raw.Parameters.AddWithValue("$descriptor", CaptureContractJson.ComputeDescriptorSha256(descriptor));
+            raw.Parameters.AddWithValue("$manifest", manifestSha256);
+            raw.Parameters.AddWithValue("$payload", payloadSha256);
+            raw.Parameters.AddWithValue("$length", payloadLength);
+            raw.Parameters.AddWithValue("$payload_path", paths.PayloadRelativePath);
+            raw.Parameters.AddWithValue("$sidecar_path", paths.SidecarRelativePath);
+            raw.Parameters.AddWithValue("$manifest_json", manifestJson);
+            raw.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+            await raw.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }
+        await transaction.CommitAsync(token).ConfigureAwait(false);
+        return new TransientSourceEvidenceReferenceV1(
+            TransientSourceEvidenceReferenceV1.CurrentSchemaVersion,
+            Guid.NewGuid(),
+            new TransientWholeArtifactLocatorV1(
+                TransientWholeArtifactLocatorV1.CurrentSchemaVersion,
+                TransientSourceLocatorKind.WholeArtifact,
+                new TransientArtifactReferenceV1(
+                    artifactId,
+                    FrameArtifactRole.Raw,
+                    descriptor.Artifact.Variant,
+                    ProcessingIdentity.CreateRecipeIdentity(descriptor.Artifact.Recipe).IdentitySha256,
+                    payloadSha256)),
+            descriptor.Timing.ExposureStartedUtc,
+            descriptor.Timing.ExposureEndedUtc,
+            TransientTimingQuality.Reported,
+            new TransientTimingProvenanceV1("camera", "v1"));
+    }
 
     private static async Task<TransientSourceEvidenceReferenceV1> AddPublishedRawSourceAsync(
         SqliteTransientCandidateJournalTests.Fixture fixture,
@@ -345,6 +637,39 @@ public sealed class TransientCandidateBatchVerificationTests
         {
             if (point == TransientCandidateFaultPoint.BeforeReservationCommit && Interlocked.Exchange(ref tripped, 1) == 0)
                 throw new IOException("Simulated failure before durable reservation commit.");
+        }
+    }
+
+    private static void MakeRawCaptureRowUnreadable(string databasePath)
+    {
+        SqliteConnection.ClearAllPools();
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            PRAGMA foreign_keys = OFF;
+            CREATE TABLE raw_captures_corrupt AS SELECT * FROM raw_captures;
+            DROP TABLE raw_captures;
+            ALTER TABLE raw_captures_corrupt RENAME TO raw_captures;
+            UPDATE raw_captures SET manifest_json = 'not-a-blob';
+            """;
+        command.ExecuteNonQuery();
+    }
+
+    private sealed class CorruptManifestAfterValidation(string databasePath) : ITransientCandidateFaultInjector
+    {
+        private int tripped;
+
+        public void Inject(TransientCandidateFaultPoint point)
+        {
+            if (point == TransientCandidateFaultPoint.AfterReservationValidation && Interlocked.Exchange(ref tripped, 1) == 0)
+            {
+                MakeRawCaptureRowUnreadable(databasePath);
+            }
         }
     }
 }

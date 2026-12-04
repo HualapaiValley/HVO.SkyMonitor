@@ -135,6 +135,21 @@ public sealed class SatelliteCadenceCombinedQualificationUnitTests
     }
 
     [TestMethod]
+    public void CombinedWithSurveyScoreRejectsShortFullyVisitedSurvey()
+    {
+        // A 64-of-64 short survey with zero incomplete batches must NOT earn 16,754-object full-population credit.
+        var shortSurvey = new FullPopulationSurveySummary(
+            ConfiguredObjectCount, ConfiguredObjectCount, 5_000, 12, 0, IncompleteBatches: 0, 0, 100, 120d);
+        var result = EvaluateCombinedWithSurvey(
+            satellites: true, scored: true, installedComplete: true, installedTerminalMs: 2100d,
+            survey: shortSurvey, surveyCompleteMs: 1800d, nextArrivalMs: 5000d);
+        Assert.IsFalse(result.SurveyComplete);
+        Assert.IsFalse(result.CompleteWithSurvey);
+        Assert.IsNull(result.CombinedWithSurveyMs);
+        Assert.IsTrue(result.MissedCombinedWithSurvey);
+    }
+
+    [TestMethod]
     public async Task CombinedPopulationCatalogMatchesPinned16754DigestAndCrowdedLimits()
     {
         var catalog = await LoadCatalogAsync(TestContext.CancellationToken).ConfigureAwait(false);

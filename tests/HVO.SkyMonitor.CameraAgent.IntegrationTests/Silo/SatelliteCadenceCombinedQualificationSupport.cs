@@ -581,7 +581,8 @@ internal static class CombinedCadenceQualificationSupport
         double? installedTerminalMs,
         FullPopulationSurveySummary? survey,
         double? surveyCompleteMs,
-        double? nextArrivalMs)
+        double? nextArrivalMs,
+        int expectedPopulationCount = PopulationCount)
     {
         if (!satellites)
         {
@@ -589,8 +590,9 @@ internal static class CombinedCadenceQualificationSupport
         }
 
         var surveyComplete = survey is not null &&
-            survey.Requested > 0 &&
-            survey.Visited == survey.Requested &&
+            expectedPopulationCount > 0 &&
+            survey.Requested == expectedPopulationCount &&
+            survey.Visited == expectedPopulationCount &&
             survey.IncompleteBatches == 0 &&
             surveyCompleteMs.HasValue;
         var combinedMs = surveyComplete && installedTerminalMs.HasValue

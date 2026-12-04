@@ -10,19 +10,19 @@ This report records the integrated Linux x64 software qualification that combine
 4. Six deliberately degraded exposures (time inputs disabled, stale snapshot, missing snapshot, unqualified clock, unqualified astrometry, and causal read cancellation at the 2.0 s execution budget).
 5. Concurrent ordinary storage/retention, space-weather notice lifecycle, HTTP 429 orbital-refresh halt, and 6-hour pass-planning contention against the 16,754-object snapshot.
 
-The combined run exposed a deterministic O(K × raw-size) bottleneck on crowded exposures in `TransientWorkerService.PersistCausalBatchAsync`, where each candidate reservation re-downloaded and re-SHA-256-hashed all three immutable raw source frames from stock Silo and executed separate SQLite `FULL`-sync commits. This document reports paired before/after measurements on the same Linux x64 host and identical qualification harness (including capture-bound overlay readback inside the timed causal endpoint and separate installed-only vs. strict combined-with-survey completeness scoring), with all emitted manifests and `results.json` files verified via `sha256sum -c SHA256SUMS`.
+The combined run exposed a deterministic O(K × raw-size) bottleneck on crowded exposures in `TransientWorkerService.PersistCausalBatchAsync`, where each candidate reservation re-downloaded and re-SHA-256-hashed all three immutable raw source frames from stock Silo and executed separate SQLite `FULL`-sync commits. This document reports paired before/after measurements on the same Linux x64 host and identical qualification harness (including capture-bound overlay readback inside the timed causal endpoint and separate installed-only vs. strict combined-with-survey completeness scoring), with all emitted manifests and `results.json` files verified via `sha256sum -c SHA256SUMS` inside the sealed local qualification output directories.
 
 ## Workload manifest and hardware declaration
 
 - **Hardware and OS:** Intel(R) Core(TM) i9-14900K (16 logical CPUs), 23.4 GiB RAM (`25,125,539,840` bytes), Ubuntu 24.04.5 LTS, Linux `6.8.0-151-generic` x86_64, ext4 filesystem.
 - **Runtime and toolchain:** .NET SDK `10.0.402`, .NET runtime `10.0.15`, Release configuration, Server GC (`DOTNET_gcServer=1`).
 - **Installed storage:** Disposable Docker stock Silo container (`docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329`) with `MINIO_FS_OSYNC=on`. Each arm runs in an isolated test process with fresh SQLite journals, fresh stock Silo bucket, and independent kernel `VmHWM` peak tracking.
-- **Merge base (Before):** `development/v1` at `95edbac409ad540daa93d2773e90aecf3f486562` (unmodified `src/` tree `0f37b09c3f18c2156e81d621d3a612b83eda20d8`), built with the identical qualification harness overlaid (`tests/` tree `c4aa72aff3c8750027f3569d27e22ae07db7e92e`; see Reproduction below):
-  - `HVO.SkyMonitor.CameraAgent.Common.dll` SHA-256: `57D8804D2CE880FB346D7AB9322956A502D1C4ADA25C60FF73F628B2C07C8D9E`
-  - `HVO.SkyMonitor.CameraAgent.IntegrationTests.dll` SHA-256: `2FB815D9511C078E2493E983955A346079D35103AF61079F9181ACEA6E3061C2`
-- **Candidate (After):** `agent/1395-combined-installed-full-pop-qual` (`src/` tree `3f779bd3fa1851885c59ba647e4d4114c4832cb5`, `tests/` tree `c4aa72aff3c8750027f3569d27e22ae07db7e92e`, built on top of `f6d856649ef5828aba355d226928c9e49e20876e` with atomic single-transaction `ReserveBatchAsync` in `SqliteTransientCandidateJournal` and single pre-serialized extraction payload persistence in `TransientWorkerService`):
-  - `HVO.SkyMonitor.CameraAgent.Common.dll` SHA-256: `0414E0121DC3973979098971CDE20DC3E729B5786466F63B4EC3BD56B5F8099A`
-  - `HVO.SkyMonitor.CameraAgent.IntegrationTests.dll` SHA-256: `633AE779464280207FFFF11D184ABE74B6EA120824C66119BC4DB436CEFDACC1`
+- **Merge base (Before):** `development/v1` at `95edbac409ad540daa93d2773e90aecf3f486562` (unmodified `src/` tree `0f37b09c3f18c2156e81d621d3a612b83eda20d8`), built with the 8-file qualification harness overlay (`tests/` tree `19d9c0b0df25a7c49f3cead555a766e85504563b`, which excludes unit-only `TransientCandidateBatchVerificationTests.cs`; see Reproduction below):
+  - `HVO.SkyMonitor.CameraAgent.Common.dll` SHA-256: `859F6F6E66ADAAAD022C13972B72E5C81D662841E4BE716173874A01403E0B79`
+  - `HVO.SkyMonitor.CameraAgent.IntegrationTests.dll` SHA-256: `D1F8C2962EA84B04AB286CA8F8CED763634E95336B695C2E6389729E7D1A511D`
+- **Candidate (After):** `agent/1395-combined-installed-full-pop-qual` (`src/` tree `905b56a7e42434252df6e25c4ff2f9841e033d19`, `tests/` tree `c41175b77ea79d7c18a5cef7c3a7234157e3ca68`, built on top of `14706f49abc6f222e48a3f2b4a53215320b853a2` with atomic single-transaction `ReserveBatchAsync`, pre-write whole-batch capacity validation, non-spinning unreadable-snapshot replay handling, single pre-serialized extraction payload persistence, and pinned 16,754-object survey scoring):
+  - `HVO.SkyMonitor.CameraAgent.Common.dll` SHA-256: `3A18B2AD466D6279334CE528BFAA2ABD16DE0900BC1BEC620081B503E9B037FF`
+  - `HVO.SkyMonitor.CameraAgent.IntegrationTests.dll` SHA-256: `E255F0B49A419728145EC0A793B65B6E75EAE42BF590022BFB84F41B785D872A`
 - **Resolutions and cadence:** W1 (`1936 × 1216` Mono16, `4,708,352` bytes/frame) and W2 (`3096 × 2080` Bayer RGGB16, `12,879,360` bytes/frame), 1.0 s shutter, 5.0 s nominal arrival interval, 28 exposures per arm (2 warm-up, 25 scored, 1 trailing deadline sentinel).
 - **Catalog and time-input digests:**
   - Full 16,754-object CSV SHA-256: `443DF54307EFFEBEC65171D0FE2A256282B9E0FF8E1A66337EE4CDD19FB9B102`
@@ -37,7 +37,7 @@ The combined run exposed a deterministic O(K × raw-size) bottleneck on crowded 
 - **Scored exposure schedule (ordinals 3–27):** 19 healthy exposures including 4 crowded scenes (`Crowded40` at ordinals 5, 17; `Crowded48` at ordinals 6, 18), trains, meteor crossings, aircraft, zenith, clipping, faint, and empty scenes, plus 6 deliberately degraded exposures (ordinals 10, 11, 12, 14, 15, 16).
 - **Strict causal endpoint and dual completeness rules:**
   - **Installed-only causal completion:** Requires durable raw publication, completed `ProjectedScene`, succeeded causal transient detection, and (for satellite arms) `Complete` prediction status, completed `CadenceSatelliteLayer`, capture-bound overlay artifact readback (`capture-satellites-v1-layer`) from Silo with strict canonical parse and source-identity verification (`capture-satellites-v1-source` or status hash) inside the timed causal endpoint, plus `Compared` causal association when candidates exist. Under the December 2 deadline ruling, any incomplete assessment—including deliberately degraded exposures—counts as a miss in `Total misses`.
-  - **Combined-with-survey completion (satellite arms only):** Evaluated independently from installed-only completion. Requires installed-only completion **and** a present full-population survey covering all `16,754` requested objects with `0` incomplete batches (`IncompleteBatches == 0`). Missing surveys never fall back to installed-only timing, and surveys with any incomplete batch are never credited as complete.
+  - **Combined-with-survey completion (satellite arms only):** Evaluated independently from installed-only completion. Requires installed-only completion **and** a present full-population survey enforcing the pinned `16,754`-object population count (`Requested == 16,754 && Visited == 16,754`) with `0` incomplete batches (`IncompleteBatches == 0`). Missing surveys never fall back to installed-only timing, short fully visited surveys (e.g., 64-of-64) are rejected, and surveys with any incomplete batch are never credited as complete.
 
 ## Production bottleneck identified and bounded fix
 
@@ -48,48 +48,45 @@ On unmodified `development/v1` (`95edbac`), crowded exposures under `#2358`'s 48
 
 **Bounded atomic fix:**
 
-- Added internal `SqliteTransientCandidateJournal.ReserveBatchAsync(reservations, cancellationToken)` so a single causal batch reads one `DEFERRED` snapshot, physically verifies each unique immutable raw source pair once within that single attempt (never caching verification across calls or retries), and commits all `K` new candidate reservations atomically inside one `BEGIN IMMEDIATE` SQLite transaction after re-verifying snapshot invariants, quarantine/conflict state, event-agent ownership, and lane capacity. Standalone `ReserveAsync` behavior is unchanged, and any subsequent or mixed batch call physically re-verifies every source required by a new reservation before committing.
+- Added internal `SqliteTransientCandidateJournal.ReserveBatchAsync(reservations, cancellationToken)` so a single causal batch reads one `DEFERRED` snapshot, physically verifies each unique immutable raw source pair once within that single attempt (never caching verification across calls or retries), validates all snapshot invariants, quarantine/conflict state, intra-batch and stored event-agent ownership, and cumulative projected lane capacity for the entire batch **before** executing the first SQLite write, and commits all `K` new candidate reservations atomically inside one `BEGIN IMMEDIATE` SQLite transaction. Existing reservations resolved on an unreadable durable source row are preserved directly without spin-retrying while holding the raw-ingress lifecycle lock, whereas any new candidate referencing an unreadable durable source row is immediately quarantined and rejected. Standalone `ReserveAsync` behavior is unchanged, and any subsequent or mixed batch call physically re-verifies every source required by a new reservation before committing.
 - Added an internal overload `SqliteTransientRuntimeStore.PersistCausalExtractionAsync(Guid, byte[], string, CancellationToken)` so `PersistCausalBatchAsync` serializes and hashes the immutable `extraction` JSON once per frame.
-- Covered with unit tests in `tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/TransientCandidateBatchVerificationTests.cs` verifying single-read Silo byte accounting across a 16-candidate atomic batch, existing-reservation replay with zero extra reads, atomic rollback and physical re-verification on `BeforeReservationCommit` failure, pre-cancelled token rejection, and all four physical-integrity regressions (published payload deleted, published payload corrupted, staged sidecar deleted, staged sidecar corrupted after reservation #1 — rejecting both new batches and mixed `[existing, new]` batches).
+- Covered with unit tests in `tests/HVO.SkyMonitor.CameraAgent.Tests/Transients/TransientCandidateBatchVerificationTests.cs` verifying single-read Silo byte accounting across a 16-candidate atomic batch, existing-reservation replay with zero extra reads, atomic rollback and physical re-verification on `BeforeReservationCommit` failure, pre-cancelled token rejection, unreadable durable source row handling on both deferred and immediate paths (immediate `Existing` return for existing reservations and immediate rejection without looping for new reservations), pre-write cumulative count/byte capacity rejection with zero SQLite writes, intra-batch and stored-event event-agent conflict rejection with zero writes, and all four physical-integrity regressions (published payload deleted, published payload corrupted, staged sidecar deleted, staged sidecar corrupted after reservation #1 — rejecting both new batches and mixed `[existing, new]` batches).
 
 ## Four-arm Before vs. After measurements
 
-All four Before arms (`95edbac`), all four After arms, and two W1 After confirmation arms passed with `28/28` exact SHA-256 raw version reopens after staging reclamation, `0/0` SQLite busy reads, `28/28` capture-bound overlay readback verifications on satellite arms, and `sha256sum -c SHA256SUMS` passing on every emitted directory. Latencies use nearest-rank percentiles across the 25 scored exposures; `Crowded max` is the maximum latency across the 4 crowded exposures (`Crowded40`/`Crowded48`).
+All four paired Before arms (`95edbac` + 8-file harness overlay) and all four After arms passed with `28/28` exact SHA-256 raw version reopens after staging reclamation, `0/0` SQLite busy reads, `28/28` capture-bound overlay readback verifications on satellite arms, and `sha256sum -c SHA256SUMS` passing on every emitted local directory. Latencies use nearest-rank percentiles across the 25 scored exposures; `Crowded max` is the maximum latency across the 4 crowded exposures (`Crowded40`/`Crowded48`).
 
 ### Installed-only causal scores (all arms)
 
 | Arm | Revision | Complete | Healthy misses | Total misses | Installed terminal p50 / p95 / max (ms) | Crowded installed max (ms) | `causal/candidate` p95 / max (ms) | Drain (ms) | CPU (s) | Alloc (GiB) | GC (0/1/2) | OS `VmHWM` (GiB) | Exact Silo GETs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1 baseline | Before | 25/25 | 0/25 | 0/25 | 982.2 / 3,297.0 / 3,392.2 | 3,392.2 | 3,017.4 / 3,129.0 | 945.8 | 102.99 | 16.87 | 1,252/198/189 | 0.872 | 3,960 |
-| W1 baseline | After | 25/25 | 0/25 | 0/25 | 983.7 / 1,442.3 / 1,443.9 | 1,443.9 | 1,176.1 / 1,189.8 | 944.2 | 95.47 | 16.45 | 1,073/166/162 | 0.924 | 3,092 |
-| W1 baseline | After (confirm) | 25/25 | 0/25 | 0/25 | 984.8 / 1,366.4 / 1,444.7 | 1,444.7 | 1,112.0 / 1,168.6 | 948.7 | 95.91 | 14.19 | 940/179/176 | 0.938 | 3,092 |
-| W1 satellite | Before | 19/25 | 0/19 | 6/25 | 1,603.4 / 3,483.1 / 3,949.7 | 3,949.7 | 2,977.4 / 3,355.6 | 1,718.3 | 159.93 | 54.36 | 1,938/338/226 | 1.048 | 5,115 |
-| W1 satellite | After | 19/25 | 0/19 | 6/25 | 1,529.4 / 1,846.7 / 3,114.4 | 1,846.7 | 1,246.3 / 1,248.4 | 1,708.0 | 152.41 | 30.51 | 1,673/336/240 | 1.122 | 4,158 |
-| W1 satellite | After (confirm) | 19/25 | 0/19 | 6/25 | 1,538.3 / 1,839.3 / 3,101.3 | 1,782.1 | 1,226.3 / 1,230.8 | 1,469.9 | 154.11 | 43.32 | 1,491/321/236 | 1.002 | 4,159 |
-| W2 baseline | Before | 25/25 | 3/25 | 3/25 | 1,358.7 / 5,354.4 / 6,371.3 | 6,371.3 | 4,946.7 / 5,950.4 | 1,405.5 | 186.31 | 53.52 | 1,540/349/318 | 1.344 | 4,107 |
-| W2 baseline | After | 25/25 | 0/25 | 0/25 | 1,358.0 / 1,663.4 / 1,733.2 | 1,733.2 | 1,195.8 / 1,206.2 | 1,412.3 | 143.72 | 42.33 | 1,714/221/192 | 1.404 | 3,095 |
-| W2 satellite | Before | 19/25 | 3/19 | 9/25 | 2,125.0 / 6,541.4 / 7,594.5 | 7,594.5 | 5,780.0 / 6,244.1 | 2,006.8 | 260.07 | 72.08 | 2,016/500/427 | 1.572 | 5,124 |
-| W2 satellite | After | 19/25 | 0/19 | 6/25 | 2,131.4 / 2,698.1 / 3,413.0 | 2,698.1 | 1,351.5 / 1,375.3 | 2,265.3 | 226.63 | 56.65 | 1,487/422/358 | 1.729 | 4,171 |
+| W1 baseline | Before | 25/25 | 0/25 | 0/25 | 1,135.0 / 4,228.8 / 4,327.8 | 4,327.8 | 3,876.8 / 3,969.7 | 1,068.3 | 126.64 | 15.92 | 1,477/175/172 | 0.875 | 3,986 |
+| W1 baseline | After | 25/25 | 0/25 | 0/25 | 984.3 / 1,290.8 / 1,444.0 | 1,444.0 | 1,073.4 / 1,192.2 | 895.5 | 98.72 | 16.92 | 928/205/200 | 0.874 | 3,095 |
+| W1 satellite | Before | 17/25 | 2/19 | 8/25 | 1,832.2 / 4,049.9 / 4,203.9 | 4,203.9 | 3,541.4 / 3,683.4 | 2,036.5 | 191.95 | 46.89 | 1,690/373/259 | 1.023 | 5,127 |
+| W1 satellite | After | 19/25 | 0/19 | 6/25 | 1,532.0 / 1,783.6 / 3,110.0 | 1,783.6 | 1,131.0 / 1,160.8 | 1,732.2 | 150.04 | 55.08 | 1,699/330/227 | 1.052 | 4,194 |
+| W2 baseline | Before | 25/25 | 3/25 | 3/25 | 1,440.4 / 6,129.6 / 6,870.1 | 6,870.1 | 5,743.0 / 6,214.6 | 1,648.0 | 205.99 | 54.86 | 1,312/364/341 | 1.360 | 4,112 |
+| W2 baseline | After | 25/25 | 0/25 | 0/25 | 1,359.1 / 1,595.0 / 1,731.3 | 1,731.3 | 1,223.1 / 1,283.7 | 1,422.0 | 139.87 | 43.43 | 1,772/199/171 | 1.400 | 3,059 |
+| W2 satellite | Before | 19/25 | 3/19 | 9/25 | 2,055.7 / 5,929.5 / 6,667.3 | 6,667.3 | 5,278.8 / 5,892.5 | 2,270.3 | 257.42 | 87.05 | 1,986/513/434 | 1.446 | 5,271 |
+| W2 satellite | After | 19/25 | 0/19 | 6/25 | 2,985.9 / 3,598.9 / 3,611.9 | 3,611.9 | 2,091.9 / 2,117.2 | 3,542.1 | 343.87 | 75.83 | 1,787/466/398 | 1.536 | 4,130 |
 
 ### Strict combined-with-survey scores (satellite arms)
 
-Baseline arms do not run orbital surveys and are not scored here. For satellite arms, `Complete (with survey)` requires installed-only completion **and** a complete 16,754-object survey with `0` incomplete batches (`IncompleteBatches == 0`).
+Baseline arms do not run orbital surveys and are not scored here. For satellite arms, `Complete (with survey)` requires installed-only completion **and** a complete 16,754-object survey (`Requested == 16,754 && Visited == 16,754`) with `0` incomplete batches (`IncompleteBatches == 0`).
 
 | Arm | Revision | Complete (with survey) | Healthy misses (with survey) | Total misses (with survey) | Incomplete scored surveys (max batches) | Combined-with-survey p50 / p95 / max (ms) | Crowded combined max (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1 satellite | Before | 16/25 | 3/19 | 9/25 | 3 (max 1) | 1,619.3 / — / 3,949.7 (n=19) | 3,949.7 |
-| W1 satellite | After | 17/25 | 2/19 | 8/25 | 2 (max 1) | 1,553.6 / 1,846.7 / 3,114.4 (n=20) | 1,846.7 |
-| W1 satellite | After (confirm) | 18/25 | 1/19 | 7/25 | 1 (max 1) | 1,602.9 / 1,839.3 / 3,101.3 (n=21) | 1,782.1 |
-| W2 satellite | Before | 19/25 | 3/19 | 9/25 | 0 (max 0) | 2,127.0 / 6,541.4 / 7,594.5 (n=22) | 7,594.5 |
-| W2 satellite | After | 19/25 | 0/19 | 6/25 | 0 (max 0) | 2,132.5 / 2,698.1 / 3,413.0 (n=22) | 2,698.1 |
+| W1 satellite | Before | 16/25 | 3/19 | 9/25 | 1 (max 1) | 1,836.2 / 3,694.2 / 4,049.9 (n=21) | 4,049.9 |
+| W1 satellite | After | 18/25 | 1/19 | 7/25 | 1 (max 1) | 1,599.3 / 1,783.6 / 3,110.0 (n=21) | 1,783.6 |
+| W2 satellite | Before | 19/25 | 3/19 | 9/25 | 0 (max 0) | 2,057.9 / 5,929.5 / 6,667.3 (n=22) | 6,667.3 |
+| W2 satellite | After | 19/25 | 0/19 | 6/25 | 0 (max 0) | 3,003.3 / 3,598.9 / 3,611.9 (n=22) | 3,611.9 |
 
 ### Key Before vs. After takeaways and allocation accounting
 
-- **W2 satellite combined arm:** Healthy installed misses dropped from `3/19` to `0/19` (and strict combined-with-survey healthy misses also dropped from `3/19` to `0/19`, with `0` incomplete survey batches); total misses dropped from `9/25` to `6/25` (only the 6 deliberately degraded exposures). Installed terminal max dropped by `55.1%` (`7,594.5 -> 3,413.0 ms`), crowded-sky max dropped by `64.5%` (`7,594.5 -> 2,698.1 ms`), `hvo.transient.worker.duration/causal/candidate` p95/max dropped by `76.6%` / `78.0%` (`5,780.0 / 6,244.1 -> 1,351.5 / 1,375.3 ms`), exact Silo GETs dropped by `953` (`5,124 -> 4,171`), CPU dropped by `33.44 s` (`260.07 -> 226.63 s`), and managed allocations dropped by `15.43 GiB` (`72.08 -> 56.65 GiB`).
-- **W2 baseline arm:** Healthy misses dropped from `3/25` to `0/25`, terminal max dropped by `72.8%` (`6,371.3 -> 1,733.2 ms`), `causal/candidate` p95/max dropped by `75.8%` / `79.7%` (`4,946.7 / 5,950.4 -> 1,195.8 / 1,206.2 ms`), exact Silo GETs dropped by `1,012` (`4,107 -> 3,095`), CPU dropped by `42.59 s` (`186.31 -> 143.72 s`), and managed allocations dropped by `11.19 GiB` (`53.52 -> 42.33 GiB`).
-- **W1 baseline and satellite arms:** Crowded-sky installed max dropped by `57.4%` (`3,392.2 -> 1,443.9 ms`) in W1 baseline and `53.2%` (`3,949.7 -> 1,846.7 ms`) in W1 satellite, with `0/25` baseline misses and `0/19` healthy installed satellite misses. Exact Silo GETs dropped by `868` (baseline) and `957` (satellite). Under strict combined-with-survey scoring, W1 satellite recorded `1–2` scored frames (ordinals 3 and 26 in After run 1; 3 scored frames in Before) with `1` `IncompleteInterval` survey batch each; those frames are honestly excluded from combined-with-survey credit (`17–18/25` complete, `1–2/19` healthy combined-with-survey misses) while remaining `19/25` complete (`0/19` healthy misses) on the installed-only score.
-- **W1 managed allocation accounting (confirming multi-run data):** In these paired runs on the 16-CPU host, total managed allocations (`GC.GetTotalAllocatedBytes(precise: true)`) **decreased** from Before to After on all four arms (`W1 baseline`: `16.87 -> 16.45 / 14.19 GiB`; `W1 satellite`: `54.36 -> 30.51 / 43.32 GiB`; `W2 baseline`: `53.52 -> 42.33 GiB`; `W2 satellite`: `72.08 -> 56.65 GiB`). Comparing the two identical `W1 satellite After` runs (`30.51 GiB` vs. `43.32 GiB`, a `12.81 GiB` / `+42.0%` swing on the exact same compiled binaries and identical `manifest.json` SHA-256 `3423B720...` with identical `169` candidates, `8,391` compared alternatives, `7,685,918` vs. `7,687,972` survey probes, `458` vs. `458` Silo publishes, `4,158` vs. `4,159` exact Silo GETs, `152.41 s` vs. `154.11 s` CPU, fewer Gen0/1/2 collections `1,491/321/236` vs. `1,673/336/240`, and lower `VmHWM` `1.002` vs. `1.122 GiB`)—alongside `W1 baseline After` (`16.45` vs. `14.19 GiB` on identical `3,092` GETs)—demonstrates that single-run process-wide `GC.GetTotalAllocatedBytes(precise: true)` under `.NET 10` Server GC (16 heaps with DATAS dynamic heap/budget adaptation and multi-threaded S3/HTTP/survey buffer churn) exhibits multi-GiB run-to-run variance independent of the production fix, explaining the earlier single-run W1 allocation swing.
-- **OS `VmHWM` note on 16-CPU Server GC:** On this 16-logical-CPU host with `DOTNET_gcServer=1`, `W2 satellite` peak `VmHWM` reached `1.572 GiB` (Before) and `1.729 GiB` (After) due to 16 Server GC heaps rather than the 12-CPU host's `1.457 GiB` ceiling; memory headroom on constrained target hardware remains gated on actual Raspberry Pi 5 ARM64 measurements (`#1171`).
+- **W2 satellite combined arm:** Healthy installed misses dropped from `3/19` to `0/19` (and strict combined-with-survey healthy misses also dropped from `3/19` to `0/19`, with `0` incomplete survey batches); total misses dropped from `9/25` to `6/25` (only the 6 deliberately degraded exposures). Installed terminal max dropped by `45.8%` (`6,667.3 -> 3,611.9 ms`), crowded-sky max dropped by `45.8%` (`6,667.3 -> 3,611.9 ms`), `hvo.transient.worker.duration/causal/candidate` p95/max dropped by `60.4%` / `64.1%` (`5,278.8 / 5,892.5 -> 2,091.9 / 2,117.2 ms`), exact Silo GETs dropped by `1,141` (`5,271 -> 4,130`), and total managed allocations dropped by `11.22 GiB` (`87.05 -> 75.83 GiB`). Process CPU (`257.42 -> 343.87 s`) and median latency (`2,055.7 -> 2,985.9 ms`) were higher in this single After pass while still staying inside the 5.0 s cadence deadline on all 19 healthy frames.
+- **W2 baseline arm:** Healthy misses dropped from `3/25` to `0/25`, terminal max dropped by `74.8%` (`6,870.1 -> 1,731.3 ms`), `causal/candidate` p95/max dropped by `78.7%` / `79.3%` (`5,743.0 / 6,214.6 -> 1,223.1 / 1,283.7 ms`), exact Silo GETs dropped by `1,053` (`4,112 -> 3,059`), CPU dropped by `66.12 s` (`205.99 -> 139.87 s`), and managed allocations dropped by `11.43 GiB` (`54.86 -> 43.43 GiB`).
+- **W1 baseline and satellite arms:** Crowded-sky installed max dropped by `66.6%` (`4,327.8 -> 1,444.0 ms`) in W1 baseline and `57.6%` (`4,203.9 -> 1,783.6 ms`) in W1 satellite, with `0/25` baseline misses and `0/19` healthy installed satellite misses (Before W1 satellite also recorded `ClippedTrack` on clipping ordinals 13 and 26, resulting in `2/19` healthy installed misses). Exact Silo GETs dropped by `891` (`3,986 -> 3,095`) in W1 baseline and `933` (`5,127 -> 4,194`) in W1 satellite, and CPU dropped by `27.92 s` (`126.64 -> 98.72 s`) and `41.91 s` (`191.95 -> 150.04 s`) respectively. Under strict combined-with-survey scoring, W1 satellite recorded `1` scored frame with `1` `IncompleteInterval` survey batch in both Before (ordinal 18) and After (ordinal 8); that frame is excluded from combined-with-survey credit (`18/25` complete, `1/19` healthy combined-with-survey misses After) while remaining `19/25` complete (`0/19` healthy misses) on the installed-only score.
+- **Process-wide managed allocation and GC accounting (Before -> After):** Measured process-wide managed allocations (`GC.GetTotalAllocatedBytes(precise: true)`) and GC collection counts (`Gen0/Gen1/Gen2`) in this paired run were: `W1 baseline` `15.92 -> 16.92 GiB` (`1,477/175/172 -> 928/205/200`), `W1 satellite` `46.89 -> 55.08 GiB` (`1,690/373/259 -> 1,699/330/227`), `W2 baseline` `54.86 -> 43.43 GiB` (`1,312/364/341 -> 1,772/199/171`), and `W2 satellite` `87.05 -> 75.83 GiB` (`1,986/513/434 -> 1,787/466/398`). Total managed allocations decreased on both W2 arms and increased on both W1 arms in this single paired pass; per-subsystem allocation attribution was not instrumented separately.
+- **OS `VmHWM` note on 16-CPU Server GC:** On this 16-logical-CPU host with `DOTNET_gcServer=1`, `W2 satellite` peak `VmHWM` reached `1.446 GiB` (Before) and `1.536 GiB` (After); memory headroom on constrained target hardware remains gated on actual Raspberry Pi 5 ARM64 measurements (`#1171`).
 
 ## Per-stage cost attribution (After)
 
@@ -97,39 +94,39 @@ Stage timings are cumulative from raw buffer availability unless marked as isola
 
 | Stage | W1 baseline (After) | W1 satellite (After) | W2 baseline (After) | W2 satellite (After) |
 | --- | ---: | ---: | ---: | ---: |
-| Admission / staging (`admissionMs`) | 15.2 / 24.2 / 31.2 | 22.7 / 46.7 / 55.0 | 24.1 / 41.4 / 54.9 | 32.7 / 53.9 / 55.1 |
-| Durable Silo raw visibility (`durableSiloRawMs`) | 379.7 / 455.6 / 457.1 | 454.6 / 459.1 / 472.2 | 602.4 / 607.5 / 607.8 | 609.5 / 756.6 / 763.4 |
-| Retained projected scene (`projectedSceneMs`) | 906.4 / 987.9 / 1,135.5 | 911.7 / 991.9 / 998.3 | 1,358.0 / 1,663.4 / 1,733.2 | 1,440.5 / 1,738.6 / 1,890.3 |
-| Raw-pixel extraction + candidate persistence (`rawPixelExtractionMs`) | 983.7 / 1,442.3 / 1,443.9 | 1,060.3 / 1,530.2 / 1,592.7 | 1,061.0 / 1,591.0 / 1,596.2 | 1,145.2 / 1,745.4 / 1,750.4 |
-| Live 64-object orbital prediction run (`orbitalPredictionRunMs`) | — | 148.5 / 193.7 / 233.8 | — | 159.6 / 232.5 / 272.4 |
-| Durable orbital prediction visibility (`orbitalPredictionMs`) | — | 1,294.7 / 1,518.4 / 1,589.8 | — | 1,825.1 / 2,195.5 / 2,341.7 |
-| Full 16,754-object batched survey (`fullSurveyDurationMs`, n=22) | — | 722.6 / 816.3 / 897.1 | — | 713.0 / 811.5 / 814.1 |
-| Capture-bound satellite overlay readback (`publicationLayerMs`) | — | 1,528.7 / 1,838.2 / 3,114.3 | — | 2,130.7 / 2,689.1 / 3,413.0 |
-| Causal satellite association (`causalAssociationMs`, n=22/23) | — | 1,515.9 / 1,828.2 / 3,102.6 | — | 2,044.9 / 2,499.2 / 3,401.9 |
-| Causal association worker (`causal_satellite.latency`, p50/p95/max*) | — | 52.3 / 186.2 / 2,006.8 | — | 56.3 / 104.4 / 2,007.6 |
+| Admission / staging (`admissionMs`) | 15.1 / 27.0 / 35.0 | 20.3 / 41.5 / 47.4 | 23.9 / 34.5 / 42.8 | 40.4 / 81.8 / 85.4 |
+| Durable Silo raw visibility (`durableSiloRawMs`) | 380.0 / 384.3 / 456.3 | 382.2 / 460.1 / 531.3 | 531.4 / 606.9 / 607.1 | 841.3 / 940.1 / 994.4 |
+| Retained projected scene (`projectedSceneMs`) | 906.1 / 911.3 / 919.3 | 908.5 / 1,063.4 / 1,133.3 | 1,359.1 / 1,583.0 / 1,731.3 | 1,974.9 / 2,441.8 / 2,652.4 |
+| Raw-pixel extraction + candidate persistence (`rawPixelExtractionMs`) | 984.3 / 1,290.8 / 1,444.0 | 986.4 / 1,367.7 / 1,443.3 | 1,133.3 / 1,593.2 / 1,595.0 | 1,699.0 / 2,675.6 / 2,750.1 |
+| Live 64-object orbital prediction run (`orbitalPredictionRunMs`) | — | 138.4 / 194.9 / 213.7 | — | 246.2 / 362.4 / 418.3 |
+| Durable orbital prediction visibility (`orbitalPredictionMs`) | — | 1,290.1 / 1,440.4 / 1,521.1 | — | 2,589.2 / 3,186.5 / 3,203.1 |
+| Full 16,754-object batched survey (`fullSurveyDurationMs`, n=22) | — | 688.8 / 761.2 / 867.2 | — | 1,062.3 / 1,710.7 / 1,857.5 |
+| Capture-bound satellite overlay readback (`publicationLayerMs`) | — | 1,531.4 / 1,776.7 / 3,110.0 | — | 2,984.7 / 3,595.6 / 3,598.7 |
+| Causal satellite association (`causalAssociationMs`, n=22) | — | 1,449.6 / 1,759.5 / 3,096.8 | — | 2,888.8 / 3,457.6 / 3,577.2 |
+| Causal association worker (`causal_satellite.latency`, p50/p95/max*) | — | 58.5 / 107.6 / 2,006.9 | — | 89.1 / 190.7 / 2,005.6 |
 
-*\*`causal_satellite.latency` max (`~2,006.8–2,007.6 ms`) is the deliberate 2.0 s cancellation test on ordinal 16 (`DegradedCausalCancellation`).*
+*\*`causal_satellite.latency` max (`2,005.6–2,006.9 ms`) is the deliberate 2.0 s cancellation test on ordinal 16 (`DegradedCausalCancellation`).*
 
-Every non-degraded full-population survey (`22` scored frames per satellite arm, `24` total including warm-up/sentinel) visited all `16,754` objects via the `#2354` SGP4 initialization template cache and deferred interior projection (`p50 = 713–723 ms`). Under the strict combined-with-survey completeness rule, W1 satellite After run 1 had `2/22` scored survey frames (ordinals 3 and 26, `1` `IncompleteInterval` batch each; `1/22` in confirm) excluded from combined-with-survey credit, while W2 satellite recorded `0/24` incomplete survey batches.
+Each satellite arm ran `24` full-population surveys in total (`2` warm-up exposures at ordinals `1–2` plus `22` scored exposures; the trailing sentinel at ordinal `28` and the `3` unavailable-snapshot/time-disabled degraded exposures at ordinals `10–12` do not run surveys). The `22` scored surveys comprise all `19` healthy scored exposures plus the `3` degraded exposures that retain an active snapshot and enabled time inputs (ordinals `14` `DegradedPoorClock`, `15` `DegradedPoorGeometry`, and `16` `DegradedCausalCancellation`). Every survey requested and visited all `16,754` objects via the `#2354` SGP4 initialization template cache and deferred interior projection (`p50 = 688.8 ms` W1 / `1,062.3 ms` W2). Under the strict combined-with-survey completeness rule, W1 satellite After had `1/22` scored survey frames (ordinal `8`, `1` `IncompleteInterval` batch) excluded from combined-with-survey credit, while W2 satellite After recorded `0/24` incomplete survey batches.
 
 ## Crowded-sky and degraded-input outcomes (After)
 
-All crowded exposures stayed within the `#2358` `EdgeCrowdedV1` limits (up to `37` candidates, `52` tracks, `1,924` compared alternatives, and `1.09 MiB` SQLite assessment payloads, well within the `48` candidate / `64` track / `3,072` alternative / `2 MiB` bounds), every capture reopened and validated its capture-bound overlay artifact (`40.2–42.5 KB` on rendered exposures; `342 B` canonical empty overlay bound to status hash on unavailable exposures), and all six degraded exposures preserved explicit non-complete statuses and exact raw custody:
+All crowded exposures stayed within the `#2358` `EdgeCrowdedV1` limits (up to `37` candidates, `52` tracks, `1,924` compared alternatives, and `1.04 MiB` SQLite assessment payloads, well within the `48` candidate / `64` track / `3,072` alternative / `2 MiB` bounds), every capture reopened and validated its capture-bound overlay artifact (`39.3–41.5 KiB` on rendered exposures; `342 B` canonical empty overlay bound to status hash on unavailable exposures), and all six degraded exposures preserved explicit non-complete statuses and exact raw custody:
 
 | Ordinal | Scene | W1 satellite outcome (After) | W2 satellite outcome (After) | Installed terminal ms (W1 / W2) |
 | ---: | --- | --- | --- | ---: |
-| 5 | `Crowded40` | `31` cand × `52` trk = `1,612` alts (`907 KB`), `Compared`, overlay `41.9 KB` | `34` cand × `52` trk = `1,768` alts (`1,006 KB`), `Compared`, overlay `42.5 KB` | 1,773.8 / 2,308.2 |
-| 6 | `Crowded48` | `35` cand × `52` trk = `1,820` alts (`1,015 KB`), `Compared`, overlay `41.9 KB` | `37` cand × `52` trk = `1,924` alts (`1,090 KB`), `Compared`, overlay `42.5 KB` | 1,846.7 / 2,698.1 |
-| 10 | `DegradedTimeDisabled` | `Unavailable/TimeInputsUnavailable:Disabled`, `PredictionUnavailable`, overlay `342 B` | `Unavailable/TimeInputsUnavailable:Disabled`, `PredictionUnavailable`, overlay `342 B` | 1,295.5 / 1,666.9 |
-| 11 | `DegradedStaleSnapshot` | `Unavailable/SelectionWithheld`, `StaleSnapshot`, overlay `342 B` | `Unavailable/SelectionWithheld`, `StaleSnapshot`, overlay `342 B` | 1,367.6 / 1,973.6 |
-| 12 | `DegradedMissingSnapshot` | `Unavailable/NoActiveSnapshot`, `MissingSnapshot`, overlay `342 B` | `Unavailable/NoActiveSnapshot`, `MissingSnapshot`, overlay `342 B` | 1,445.2 / 1,822.1 |
-| 14 | `DegradedPoorClock` | `Complete/None`, `ClockUnqualified`, overlay `40.7 KB` | `Complete/None`, `ClockUnqualified`, overlay `41.2 KB` | 1,596.2 / 2,132.5 |
-| 15 | `DegradedPoorGeometry` | `Complete/None`, `UnqualifiedAstrometry`, overlay `40.7 KB` | `Complete/None`, `UnqualifiedAstrometry`, overlay `41.1 KB` | 1,600.9 / 1,979.6 |
-| 16 | `DegradedCausalCancellation` | `Complete/None`, `Deadline` (cancelled read `1,999.8 ms`), overlay `40.7 KB` | `Complete/None`, `Deadline` (cancelled read `2,001.1 ms`), overlay `40.7 KB` | 3,114.4 / 3,413.0 |
-| 17 | `Crowded40` | `24` cand × `51` trk = `1,224` alts (`705 KB`), `Compared`, overlay `40.2 KB` | `27` cand × `51` trk = `1,377` alts (`795 KB`), `Compared`, overlay `40.7 KB` | 1,696.9 / 2,285.8 |
-| 18 | `Crowded48` | `37` cand × `51` trk = `1,887` alts (`1,058 KB`), `Compared`, overlay `40.2 KB` | `32` cand × `51` trk = `1,632` alts (`932 KB`), `Compared`, overlay `40.7 KB` | 1,763.6 / 2,391.1 |
+| 5 | `Crowded40` | `31` cand × `52` trk = `1,612` alts (`884 KiB`), `Compared`, overlay `41.0 KiB` | `34` cand × `52` trk = `1,768` alts (`983 KiB`), `Compared`, overlay `41.4 KiB` | 1,626.2 / 3,487.1 |
+| 6 | `Crowded48` | `35` cand × `52` trk = `1,820` alts (`993 KiB`), `Compared`, overlay `40.9 KiB` | `37` cand × `52` trk = `1,924` alts (`1,065 KiB`), `Compared`, overlay `41.5 KiB` | 1,626.5 / 3,611.9 |
+| 10 | `DegradedTimeDisabled` | `Unavailable/TimeInputsUnavailable:Disabled`, `PredictionUnavailable`, overlay `342 B` | `Unavailable/TimeInputsUnavailable:Disabled`, `PredictionUnavailable`, overlay `342 B` | 1,289.6 / 2,448.2 |
+| 11 | `DegradedStaleSnapshot` | `Unavailable/SelectionWithheld`, `StaleSnapshot`, overlay `342 B` | `Unavailable/SelectionWithheld`, `StaleSnapshot`, overlay `342 B` | 1,441.6 / 2,659.1 |
+| 12 | `DegradedMissingSnapshot` | `Unavailable/NoActiveSnapshot`, `MissingSnapshot`, overlay `342 B` | `Unavailable/NoActiveSnapshot`, `MissingSnapshot`, overlay `342 B` | 1,365.9 / 2,589.8 |
+| 14 | `DegradedPoorClock` | `Complete/None`, `ClockUnqualified`, overlay `39.8 KiB` | `Complete/None`, `ClockUnqualified`, overlay `40.2 KiB` | 1,525.9 / 2,283.6 |
+| 15 | `DegradedPoorGeometry` | `Complete/None`, `UnqualifiedAstrometry`, overlay `39.7 KiB` | `Complete/None`, `UnqualifiedAstrometry`, overlay `40.2 KiB` | 1,599.3 / 2,447.2 |
+| 16 | `DegradedCausalCancellation` | `Complete/None`, `Deadline` (cancelled read `2,000.5 ms`), overlay `39.8 KiB` | `Complete/None`, `Deadline` (cancelled read `2,000.3 ms`), overlay `39.7 KiB` | 3,110.0 / 3,598.9 |
+| 17 | `Crowded40` | `24` cand × `51` trk = `1,224` alts (`690 KiB`), `Compared`, overlay `39.3 KiB` | `27` cand × `51` trk = `1,377` alts (`777 KiB`), `Compared`, overlay `39.7 KiB` | 1,609.6 / 2,929.3 |
+| 18 | `Crowded48` | `37` cand × `51` trk = `1,887` alts (`1,034 KiB`), `Compared`, overlay `39.3 KiB` | `32` cand × `51` trk = `1,632` alts (`911 KiB`), `Compared`, overlay `39.7 KiB` | 1,783.6 / 3,370.2 |
 
-Post-drain retained reassessment on exposure `6` (`Crowded48`) also succeeded on both satellite arms without mutating the original causal assessment or deadline record (`W1`: `A362E2EAFDE756E2238E5113A5C666EBAFB496A502D66C52C1ED61C58249AE08`; `W2`: `033E234F1FA6689C0E6AD6F4C49D862972080310B5C6A2A3D32A573E32D1A4BF`).
+Post-drain retained reassessment on exposure `6` (`Crowded48`) also succeeded on both satellite arms without mutating the original causal assessment or deadline record (`W1`: `8F0294F62AA0E3226476D615A2BBAF666286E3E4B24B0481F6C14DFC33AE3575`; `W2`: `1E5173EFD841ACC881778434CF5B918D5AC9B3B59D4EB41E31C86563696FAF3D`).
 
 ## Centered N-2..N+2 refinement and contention jobs (After)
 
@@ -137,34 +134,32 @@ Centered publication uses its own clock from committed window closure. Every arm
 
 | Arm | Revision | Arrival to closure (ms) | Closure to base (ms) | Closure to drawable layer (ms) | Peak queues (raw / lane / tr / sat) | Oldest work (ms) | New Silo versions / MiB |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| W1 baseline | Before → After | 699.8 → 773.2 | 2,032.7 → 1,028.7 | — | 1 / 2 / 1 / 0 | 1,299.5 → 1,284.3 | 1,237 / 139.4 |
-| W1 satellite | Before → After | 758.9 → 852.4 | 1,715.2 → 2,027.5 | 1,749.5 → 2,061.0 | 1 / 2 / 1 / 1 | 2,219.3 → 1,863.1 | 1,776 / 162.9 |
-| W2 baseline | Before → After | 1,245.5 → 1,208.4 | 2,877.8 → 2,951.4 | — | 1 / 2 / 1 / 0 | 2,299.1 → 2,057.3 | 1,236 / 361.9 |
-| W2 satellite | Before → After | 1,523.1 → 1,378.4 | 2,734.5 → 3,032.1 | 2,804.1 → 3,086.8 | 1 / 2 / 1 / 1 | 3,022.0 → 2,868.6 | 1,789 / 385.4 |
+| W1 baseline | Before → After | 987.2 → 612.8 | 1,433.2 → 2,257.5 | — | 1 / 2 / 1 / 0 | 1,334.1 → 1,190.7 | 1,237 / 139.4 |
+| W1 satellite | Before → After | 975.9 → 784.6 | 885.8 → 1,867.2 | 921.1 → 1,907.3 | 1 / 2 / 1 / 1 | 2,290.1 → 2,312.6 | 1,780 / 162.9 |
+| W2 baseline | Before → After | 1,451.9 → 1,275.5 | 2,577.3 → 3,103.5 | — | 1 / 2 / 1 / 0 | 2,206.2 → 2,222.6 | 1,232 / 361.8 |
+| W2 satellite | Before → After | 1,291.8 → 1,947.2 | 2,808.8 → 4,034.8 | 2,859.7 → 4,134.6 | 1 / 3 / 1 / 1 | 2,768.9 → 4,835.0 | 1,789 / 385.4 |
 
 Concurrent contention verified inside every arm:
 
-- **Silo retention sweeps (`SiloRetentionWorker`):** 9 sweeps overlapping live captures (`20.1–49.4 ms` each in W2 satellite) while reclaiming a seeded 2-day-old orphan `capture-satellites` directory and preserving held active objects (`expiry-held`).
+- **Silo retention sweeps (`SiloRetentionWorker`):** 9 sweeps overlapping live captures (`16.2–67.7 ms` each in W2 satellite) while reclaiming a seeded 2-day-old orphan `capture-satellites` directory and preserving held active objects (`expiry-held`).
 - **Space-weather refresh and notice lifecycle (`SpaceWeatherRefreshJob`):** Full 4-endpoint refresh (`WATA20/1130/active`), update (`WATA20/1131/active`), operator acknowledgement, and expiry (`WATA20/1131/recent/expired`) against the offline HTTP fixture.
 - **Orbital refresh HTTP 429 halt (`OrbitalElementsRefreshJob`, satellite arms):** Provider returned HTTP 429 (`orbital.provider-http-429`), halting provider-wide refresh cleanly while leaving the active 16,754-object manifest intact.
-- **Pass planning (`ICameraAgentSatellitePlanner`, satellite arms):** 6 overlapping 6-hour pass searches against the active 16,754-object snapshot (`52.7–130.0 ms` each, `29,451–29,555` evaluations, `20–21` passes, `Complete/None`).
+- **Pass planning (`ICameraAgentSatellitePlanner`, satellite arms):** 6 overlapping 6-hour pass searches against the active 16,754-object snapshot (`75.7–298.2 ms` each, `29,451–29,555` evaluations, `20–21` passes, `Complete/None`).
 
 ## Emitted evidence checksums (`SHA256SUMS`)
 
-All four Before arms, all four After arms, and both W1 After confirmation arms passed `sha256sum -c SHA256SUMS`:
+The `SHA256SUMS` digests below are recorded directly from the sealed local qualification output directories (ephemeral per repository policy and not committed to git); all four Before arms and all four After arms passed `sha256sum -c SHA256SUMS`:
 
 | Arm | Revision | `manifest.json` SHA-256 | `results.json` SHA-256 |
 | --- | --- | --- | --- |
-| W1 baseline | Before | `73B0BD664EDF23450E9FC2C739E93A56E72601E5F1854D7E55BE368EC0137F74` | `D4DBB5767DA10493414BF8C736476F2E091E6A1583DF5D53DBD4F946F0072BD2` |
-| W1 baseline | After | `36F4856A3C74000B5DBD4F61FD20103A96D7D809317C5D535C3388D4C3944A64` | `50B50F9F6A11EA869BB506847635D1EF66B547B2B867DB941EEEFB50B734E355` |
-| W1 baseline | After (confirm) | `36F4856A3C74000B5DBD4F61FD20103A96D7D809317C5D535C3388D4C3944A64` | `3F8062FF7AB52DE51D24387357E30B569B54D5D04C23FE2AAE8C274D672B356C` |
-| W1 satellite | Before | `7FDB95C3D2519474BE4B3AC2C8C712361DCDF6C445D69E885ACFE98E8832BCFC` | `8D17165EA35D1139CE7BC2478C75CE55433B2E3D78CA833AB0882FFEDA7FACBE` |
-| W1 satellite | After | `3423B720543281C75012B15AA9C859C9A12062AE5BF2868C60AE9D62F71457E4` | `13AE7394B79386112A96836F155F8BD8252AEE7DC705C9CD71D7CDA642F5732C` |
-| W1 satellite | After (confirm) | `3423B720543281C75012B15AA9C859C9A12062AE5BF2868C60AE9D62F71457E4` | `D5486E35A2A71DE1C65AD5A5F09B2103BE0A1535E95FBBC2384A4D56EABEBF31` |
-| W2 baseline | Before | `2BB62939BB0B72D7A7D5DA5D489845330AF89E2F5A4BA0A9506CD484F059B41C` | `1F0062DC01C00F0D194AE8E794072079720EA9448420289436C1DA3E62AF021F` |
-| W2 baseline | After | `177B29ED79A21E43AAFA7BF2329C10F6960C1C39B9054B2EC234383C8D55D7BB` | `6E96303979167EB472FCF8780126647BAB38C3B085D9BC48F6EFB3BBB19809CB` |
-| W2 satellite | Before | `97DA9C0DAA2A39153AE95BFD35A5B384DCA5E7E57C7C8F0AAA9D22349BB96A88` | `37B106498227B403B141095C0462C32C5AA16CF0CCB2572AD1ACDE169DFA5223` |
-| W2 satellite | After | `196A22401DF9D4D11E0E1C6FFAA338E1C67940D4DAA9C27822B02DF7D17F88D4` | `3E58DA9F882AA633A300E7B16560DFD7397BCB9D239CCCF6A52D00E846BBBBB6` |
+| W1 baseline | Before | `5E3DD80DF7C985D7898C529319E4F0BDD1E665DCA1D28360952E7A7EBE3A2B74` | `98F1EB1B710001B9121A28F7BAF58EACF591454C2E80D3C048A5D3847B1E6428` |
+| W1 baseline | After | `E998E3DC9CC715458AFBB46D3AF14AF203E8C2EB46BC14E52749DC5DBDA4B37D` | `EDDE403C88350EF71A052BEE49238A9E6D90FE13059DB2FC7455E26FE42CF138` |
+| W1 satellite | Before | `69A3F49D46C49D7D1301B8829532B1253B116C2B11FBBC3673BB5EA064B212BF` | `80BFDE32C1C9453C9481FEA48B9B1FC3CA930C25EEC61DA2B4FC947CC0F72859` |
+| W1 satellite | After | `79F769EB1A26E7BDC68D410F3D32CDB3206F3BF0C2365426C6B25C3F11C5A620` | `50104C7FA899385DE8BE0C4D185AF7834481C1BA23F97C456C7F46D4A67B309B` |
+| W2 baseline | Before | `A4F7B464CF60A32164E0435BDAC8B5EA4AB083B5D3948122376AAFBFB1F95C7B` | `D5B5BD5A8F2DD7C872855FA61C95873ECDC3966070AB509BCA02BBBAF67CCC9B` |
+| W2 baseline | After | `EF324CEA8BEE1B6627037F073B856E1D6338BB689D84BC0C9D905409FEF9A668` | `2074506AEFCA60426DE41CAFABBA1895334D013BC8DA4E596F417A5B406587A0` |
+| W2 satellite | Before | `29AD029B8B059AAAABE424B315DF2919C19187C36545EC368592A60BF8DE9080` | `16691968B70FD272F6A6803ACCDA316B6CD2175974A82B631DC0DA6F9F3EA4F5` |
+| W2 satellite | After | `B3D2223C6F037FA6DADF5A55E205448644D20E6DE7A30CD2EAB28B6F8E27404E` | `78B899F904EEEE7EF9272F0A88D45A7A8064DD952E4703E8E9C6E85ACECF4005` |
 
 ## Reproduction
 
@@ -244,7 +239,7 @@ done
 
 **`#1395` remains open.** This combined run closes the Linux x64 integrated software measurement gap for installed stock Silo + full 16,754-object survey + crowded-sky 64-track/48-candidate + degraded-input + ordinary contention, and eliminates the crowded-sky Silo raw re-verification bottleneck while preserving atomic physical evidence validation. Remaining open items:
 
-1. **Full-population survey `IncompleteInterval` batches and live selection contract:** Under strict combined-with-survey scoring, W1 satellite still observes `1–2` scored survey frames with `1` `IncompleteInterval` batch each (`17–18/25` complete with survey vs. `19/25` installed-only). In addition, the live capture prediction step still takes an explicit bounded catalog list (`64` objects), while the full `16,754`-object active population is exercised through the batched 128-object orbital survey alongside the live step. Promoting full-population spatial/epoch pre-selection into the live capture recipe remains a separate tracked step.
-2. **Synchronous-write and memory headroom across target hosts:** While the 16-CPU ext4 host recorded `0/25` W2 baseline and `0/19` W2 satellite healthy misses after the fix, earlier 12-CPU measurements observed sporadic ~15 s ext4/`MINIO_FS_OSYNC=on` writeback stalls, and 16-heap Server GC reached `1.729 GiB` `VmHWM` on `W2 satellite`. Storage flush-pacing and memory budgets require target-hardware qualification.
+1. **Full-population survey `IncompleteInterval` batches and live selection contract:** Under strict combined-with-survey scoring, W1 satellite still observes `1` scored survey frame with `1` `IncompleteInterval` batch (`18/25` complete with survey vs. `19/25` installed-only). In addition, the live capture prediction step still takes an explicit bounded catalog list (`64` objects), while the full `16,754`-object active population is exercised through the batched 128-object orbital survey alongside the live step. Promoting full-population spatial/epoch pre-selection into the live capture recipe remains a separate tracked step.
+2. **Synchronous-write and memory headroom across target hosts:** While the 16-CPU ext4 host recorded `0/25` W2 baseline and `0/19` W2 satellite healthy misses after the fix, earlier 12-CPU measurements observed sporadic ~15 s ext4/`MINIO_FS_OSYNC=on` writeback stalls, and 16-heap Server GC reached `1.536 GiB` `VmHWM` on `W2 satellite`. Storage flush-pacing and memory budgets require target-hardware qualification.
 3. **Deliberately degraded exposures under the December 2 ruling:** The 6 deliberately degraded exposures preserve explicit non-complete statuses (`PredictionUnavailable`, `StaleSnapshot`, `MissingSnapshot`, `ClockUnqualified`, `UnqualifiedAstrometry`, `Deadline`) and count as misses (`6/25`) under the strict scoring rule.
 4. **Target hardware and real-sky optical qualification:** Real Raspberry Pi 5 ARM64 hardware measurements (`#1171`) and physical on-sky camera optical accuracy validation (`#529`, `#530`) remain required before closing `#1395`.
