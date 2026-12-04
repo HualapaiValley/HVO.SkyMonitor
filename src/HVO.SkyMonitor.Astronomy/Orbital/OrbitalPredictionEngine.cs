@@ -1,3 +1,5 @@
+using HVO.SkyMonitor.Astronomy.Orbital.Propagation;
+
 namespace HVO.SkyMonitor.Astronomy;
 
 /// <summary>
@@ -8,12 +10,20 @@ public sealed partial class OrbitalPredictionEngine : IOrbitalPredictionEngine, 
 {
     private readonly OrbitalTimeData timeData;
     private readonly TimeProvider timeProvider;
+    private static readonly Sgp4InitializationCache SharedInitializations = new();
+    private readonly Sgp4InitializationCache initializations;
 
     public OrbitalPredictionEngine(OrbitalTimeData timeData, TimeProvider? timeProvider = null)
+        : this(timeData, SharedInitializations, timeProvider)
+    {
+    }
+
+    internal OrbitalPredictionEngine(OrbitalTimeData timeData, Sgp4InitializationCache initializations, TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(timeData);
         this.timeData = timeData;
         this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.initializations = initializations;
     }
 
     public ValueTask<OrbitalPredictionResult<OrbitalExposureTrackV1>> PredictExposureAsync(
@@ -21,18 +31,20 @@ public sealed partial class OrbitalPredictionEngine : IOrbitalPredictionEngine, 
     {
         ArgumentNullException.ThrowIfNull(query);
         query.Validate();
+        OrbitalSampleProjector? projector = null;
         return ValueTask.FromResult(Run<OrbitalExposureTrackV1>(query.Request, query.Geometry.Basis,
             (_, lineage, evaluator, budget) =>
             {
                 // Reserve before work so a useful partial prefix survives an exhausted budget.
                 // Completely excluded objects release this unused slot for the next object.
                 if (!budget.TryTrack()) return new ObjectOutput<OrbitalExposureTrackV1>([], budget.Reason, "track-result-limit");
-                var sampled = OrbitalExposureSampler.Sample(query, lineage, evaluator.Evaluate, budget);
+                projector ??= new(query.Geometry, budget.Work);
+                var sampled = OrbitalExposureSampler.Sample(query, lineage, evaluator.Evaluate, budget, projector);
                 if (sampled.Track is null) budget.ReleaseUnusedTrack();
                 return new(sampled.Track is { } track ? [track] : [], sampled.Reason, sampled.Detail);
             },
             (status, reason, objects, evaluations, elapsed, products, failures, diagnostics) =>
-                new(query, status, reason, objects, evaluations, elapsed, products, failures, diagnostics), cancellationToken));
+                new(query, status, reason, objects, evaluations, elapsed, products, failures, diagnostics), cancellationToken, initializations));
     }
 
     public ValueTask<OrbitalPredictionResult<OrbitalPassSummaryV1>> FindPassesAsync(
@@ -54,7 +66,7 @@ public sealed partial class OrbitalPredictionEngine : IOrbitalPredictionEngine, 
     private OrbitalPredictionResult<T> Run<T>(OrbitalPredictionRequest request, OrbitalGeometryBasis geometryBasis,
         Func<OrbitalRecordV1, OrbitalProductLineage, OrbitalObjectEvaluator, OrbitalWorkBudget, ObjectOutput<T>> produce,
         Func<OrbitalExecutionStatus, OrbitalPredictionReason, int, int, double, IEnumerable<T>, IEnumerable<OrbitalObjectFailure>, OrbitalWorkDiagnostics, OrbitalPredictionResult<T>> finish,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Sgp4InitializationCache? cache = null)
     {
         var budget = new OrbitalWorkBudget(request.Bounds, cancellationToken, timeProvider);
         var products = new List<T>();
@@ -76,6 +88,7 @@ public sealed partial class OrbitalPredictionEngine : IOrbitalPredictionEngine, 
             failures.Add(new(request.Objects[0], globalReason, BoundedDetail(exception.Message)));
             return Finish();
         }
+        var generation = cache?.Bind(request.Snapshot.Manifest.ManifestSha256, request.Model) ?? 0;
         foreach (var identity in request.Objects)
         {
             if (!budget.CanContinue()) break;
@@ -90,7 +103,8 @@ public sealed partial class OrbitalPredictionEngine : IOrbitalPredictionEngine, 
                 continue;
             }
             budget.Work.SelectObject();
-            var evaluator = OrbitalObjectEvaluator.Create(request, record, timeData, budget, out var reason, out var detail);
+            var evaluator = OrbitalObjectEvaluator.Create(request.Observer, request.Interval, record, timeData, budget,
+                out var reason, out var detail, cache, generation);
             if (evaluator is null)
             {
                 failures.Add(new(identity, reason, BoundedDetail(detail)));

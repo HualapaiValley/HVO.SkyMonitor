@@ -110,7 +110,7 @@ public sealed class OrbitalActivePopulationQualificationTests
             Assert.IsGreaterThan(0, work.PointPropagationAttemptedObjects);
             Assert.IsGreaterThan(0, work.ProjectionAttemptedObjects);
             Assert.IsGreaterThan(0L, work.ProjectionSuccesses);
-            Assert.AreEqual(work.InitializationCoreCalls + work.PointPropagationCoreCalls, result.PropagationEvaluations);
+            Assert.AreEqual(work.InitializationCoreCalls + work.ReusedInitializationEvaluations + work.PointPropagationCoreCalls, result.PropagationEvaluations);
             Assert.IsLessThanOrEqualTo(bounds.MaximumEvaluations, result.PropagationEvaluations);
             Assert.IsLessThanOrEqualTo(bounds.MaximumTracks, result.Products.Count);
             Assert.IsLessThanOrEqualTo(bounds.MaximumSamples, result.Products.Sum(static t => t.Samples.Count));
@@ -136,7 +136,8 @@ public sealed class OrbitalActivePopulationQualificationTests
         var work = result.WorkDiagnostics!;
         TestContext.WriteLine($"{label}: {result.Status}/{result.Reason} requested={work.RequestedObjectSlots} " +
             $"visited={work.VisitedObjectSlots} selected={work.SelectedObjectSlots} propagated={work.PointPropagationAttemptedObjects} " +
-            $"projected={work.ProjectionAttemptedObjects} initCalls={work.InitializationCoreCalls} pointCalls={work.PointPropagationCoreCalls} " +
+            $"projected={work.ProjectionAttemptedObjects} excluded={work.GeometricallyExcludedObjects} " +
+            $"initCalls={work.InitializationCoreCalls} reusedInitEvaluations={work.ReusedInitializationEvaluations} pointCalls={work.PointPropagationCoreCalls} " +
             $"projectionAttempts={work.ProjectionAttempts} projectionSuccesses={work.ProjectionSuccesses} tracks={result.Products.Count} " +
             $"samples={result.Products.Sum(static t => t.Samples.Count)}");
     }

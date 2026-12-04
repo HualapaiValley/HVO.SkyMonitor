@@ -234,7 +234,6 @@ public sealed partial class OrbitalPredictionResult<T>
         PropagationEvaluations = propagationEvaluations; ElapsedMilliseconds = elapsedMilliseconds;
         var frozen = items.Select(FreezeProduct).ToArray();
         var requestedIds = request.Objects.ToHashSet();
-        var records = request.Snapshot.Records.ToDictionary(static r => r.RecordSha256, StringComparer.Ordinal);
         var choices = new Dictionary<OrbitalObjectIdentity, OrbitalRecordSelection>();
         var returnedIds = new HashSet<OrbitalObjectIdentity>();
         var productIds = new HashSet<string>(StringComparer.Ordinal);
@@ -255,15 +254,16 @@ public sealed partial class OrbitalPredictionResult<T>
                 _ => throw new ArgumentException("Unsupported orbital product type.")
             };
             OrbitalContract.Require(requestedIds.Contains(lineage.ObjectIdentity) && productIds.Add(identity) &&
-                records.TryGetValue(lineage.RecordSha256, out var record) && record.ObjectIdentity == lineage.ObjectIdentity &&
-                record.SourceDataset == lineage.SourceDataset && record.EpochUtc == lineage.EpochUtc &&
                 lineage.SnapshotManifestSha256 == SnapshotManifestSha256 && lineage.NormalizedPayloadSha256 == request.Snapshot.Manifest.NormalizedPayloadSha256 &&
                 lineage.SelectionPolicySha256 == SelectionPolicySha256 && interval == RequestedInterval && observer == Observer && model == Model &&
                 OrbitalContract.Hash(lineage.PopulationCoverage) == OrbitalContract.Hash(populationCoverage) &&
                 (lineage.Freshness != OrbitalElementFreshness.Stale || request.Use == OrbitalPredictionUse.Diagnostic && request.SelectionPolicy.AllowStaleDiagnostics), "result-query-provenance");
             if (!choices.TryGetValue(lineage.ObjectIdentity, out var choice))
                 choices.Add(lineage.ObjectIdentity, choice = OrbitalRecordSelector.Select(request.Snapshot, lineage.ObjectIdentity, RequestedInterval, request.SelectionPolicy));
-            OrbitalContract.Require(choice.SelectedRecord?.RecordSha256 == lineage.RecordSha256 &&
+            // Selection uses the snapshot's per-object index. No whole-catalog dictionary is needed
+            // to validate a bounded batch of returned products.
+            OrbitalContract.Require(choice.SelectedRecord is { } record && record.RecordSha256 == lineage.RecordSha256 &&
+                record.ObjectIdentity == lineage.ObjectIdentity && record.SourceDataset == lineage.SourceDataset && record.EpochUtc == lineage.EpochUtc &&
                 choice.Candidates.Single(c => c.RecordSha256 == lineage.RecordSha256).SourceValidity == lineage.SourceValidity, "result-record-selection");
             if (typeof(T) == typeof(OrbitalExposureTrackV1)) OrbitalContract.Require(returnedIds.Add(lineage.ObjectIdentity), "duplicate-object-track");
             else returnedIds.Add(lineage.ObjectIdentity);

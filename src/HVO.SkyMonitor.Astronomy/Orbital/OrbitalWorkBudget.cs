@@ -79,6 +79,16 @@ internal sealed class OrbitalWorkBudget
         return true;
     }
 
+    internal bool TryReuseInitialization()
+    {
+        // Match initialization and its separate epoch validation, including a limit between them.
+        if (!TryEvaluation()) return false;
+        Work.ReuseInitialization();
+        if (!TryEvaluation()) return false;
+        Work.ReuseInitialization();
+        return true;
+    }
+
     internal bool TrySample()
     {
         if (!CanContinue()) return false;

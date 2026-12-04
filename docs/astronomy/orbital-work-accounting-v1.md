@@ -18,6 +18,8 @@ hashes and fixture identities are unchanged.
 | `StaticSupportRejectedObjects` | Selected/visited objects rejected by the evaluator's static numerical-support profile before initialization. Time/selection/model rejection is separate. |
 | `InitializationAttemptedObjects` | Objects whose first initialization core reservation succeeds, immediately before the actual call; includes failed or budget-interrupted initialization. Pre-core coefficient rejection and denied reservations do not count. |
 | `InitializationCoreCalls` | Actual initialization calls: the pinned `sgp4init` operation (including its internal epoch propagation) plus the separate epoch-state validation `sgp4` call. Successful initialization costs two. Initialization failure or a work limit can stop sooner. |
+| `ReusedInitializationEvaluations` | Accepted initialization budget reservations served by a cached SGP4 template. Reuse reserves one slot for `sgp4init` and one for epoch-state validation without calling either core operation. A work limit can interrupt reuse after the first reservation. |
+| `GeometricallyExcludedObjects` | Exposure objects fully excluded by the adaptive geometry checks used for tracks. These are successful no-product outcomes. Failed or interrupted checks do not count. Pass search and pass arcs report zero. |
 | `PointPropagationAttemptedObjects` | Objects with at least one actual query-time `sgp4` point call, counted at its accepted reservation. Includes failed calls and geometrically excluded objects; excludes initialization-only objects. |
 | `PointPropagationCoreCalls` | Actual query-time point calls. Cached UTC probes and denied reservations add zero. Initialization calls are excluded. |
 | `PointPropagationSuccesses` / `PointPropagationFailures` | Point calls returning a valid finite TEME state / failing to return one. Success precedes coordinate conversion, range validation, horizon/camera exclusion and output emission. Work-limit refusal without a core call is not a failed point call. |
@@ -28,22 +30,34 @@ hashes and fixture identities are unchanged.
 For every returned engine result:
 
 ```text
-InitializationCoreCalls + PointPropagationCoreCalls = PropagationEvaluations
-PointPropagationSuccesses + PointPropagationFailures = PointPropagationCoreCalls
+InitializationCoreCalls + ReusedInitializationEvaluations + PointPropagationCoreCalls == PropagationEvaluations
+PointPropagationSuccesses + PointPropagationFailures == PointPropagationCoreCalls
 ProjectionSuccesses <= ProjectionAttempts
 ProjectionAttemptedObjects <= PointPropagationAttemptedObjects
-  <= InitializationAttemptedObjects <= SelectedObjectSlots <= VisitedObjectSlots
-  <= RequestedObjectSlots
+  <= SelectedObjectSlots <= VisitedObjectSlots <= RequestedObjectSlots
+InitializationAttemptedObjects <= SelectedObjectSlots
+GeometricallyExcludedObjects <= PointPropagationAttemptedObjects
 ```
+
+Each object with a point propagation attempt either initialized during the query
+or used two cached initialization reservations. A warm query can therefore
+propagate points with zero `InitializationAttemptedObjects`.
 
 Object flags reset only on the next sequential object visit, so repeated probes
 count an object once without a retained population-sized set. Counters use
-constant space. Probe caches remain private to their existing object/query
-scope. Snapshot construction and final product revalidation/hashing do not
-repeat numerical/projection work or reset counters.
+constant space. The public `OrbitalPredictionEngine` constructor shares a
+process-wide cache of up to 20,000 successful, immutable SGP4 initialization
+templates for exposure queries. Templates are keyed by record hash. A change in
+snapshot manifest or model facts clears the cache and advances its generation.
+In-flight queries can keep using templates they already hold and cannot refill
+the cache from an older generation. Probe caches remain private to their
+object/query scope. Snapshot construction and final product revalidation/hashing
+do not repeat numerical/projection work or reset counters.
 
 Geometric horizon rejection can avoid every image projection while still
-performing point propagation. Native projection success can precede crop
+performing point propagation. Deferring interior projection until a track must
+be materialized reduces `ProjectionAttempts` compared with earlier baselines
+that projected those probes eagerly. Native projection success can precede crop
 exclusion; aperture/domain failure can perform multiple failed projector calls.
 Derivative/tube bounds alone are not projector calls. Geometry-free pass search
 and arc production perform zero image projections. Model/resolved-time rejection
@@ -61,6 +75,13 @@ aperture and crop exclusion; internal probes/classification; unprojected pass
 and arc routes; peak-cache reuse; legacy construction; immutable snapshots and
 repeated canonical product bytes. Existing budget, evaluator, projector and
 engine final-deadline/cancellation tests remain boundary regressions.
+The same class covers warm-query byte and budget equivalence, cancellation and
+snapshot rollover in
+`WarmInitializationPreservesBytesAndConsumesTheSameBudgetAfterCancellationAndRollover`.
+`InitializationCacheSeparatesRecordAndModelAndKeepsConcurrentOldQueriesFromRefillingAfterRollover`
+covers record and model isolation, the capacity bound and rejection of writes
+from an older generation. `InitializationCacheRejectsNegativeCapacity` covers
+invalid capacity.
 
 This instrumentation closes observability of these operation counts. It does
 not establish full-population completion, physical accuracy, cadence, per-stage

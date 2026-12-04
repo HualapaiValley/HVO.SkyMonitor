@@ -14,21 +14,18 @@ internal static class OrbitalExposureSampler
     private const int MaximumProductSamples = (OrbitalPredictionJson.MaximumProductBytes - 256 * 1024) / 768;
 
     internal static OrbitalExposureSamplingResult Sample(OrbitalExposureQuery query, OrbitalProductLineage lineage,
-        Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget)
-    {
-        ArgumentNullException.ThrowIfNull(query); ArgumentNullException.ThrowIfNull(lineage);
-        ArgumentNullException.ThrowIfNull(evaluate); ArgumentNullException.ThrowIfNull(budget);
-        query.Validate();
-        return new Sampling(query, lineage, evaluate, budget).Run();
-    }
+        Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget, OrbitalSampleProjector? projector = null)
+        => new Sampling(query, lineage, evaluate, budget, projector ?? new(query.Geometry, budget.Work)).Run();
 
-    private sealed record Probe(OrbitalTopocentricState State, OrbitalProjectedSample Projected);
+    private sealed record Probe(DateTimeOffset Utc, OrbitalTopocentricState State)
+    {
+        internal OrbitalProjectedSample? Projected { get; set; }
+    }
     private sealed record Edge(long Start, double Error);
 
     private sealed class Sampling(OrbitalExposureQuery query, OrbitalProductLineage lineage,
-        Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget)
+        Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget, OrbitalSampleProjector projector)
     {
-        private readonly OrbitalSampleProjector projector = new(query.Geometry, budget.Work);
         private readonly Dictionary<long, Probe?> cache = [];
         private readonly SortedDictionary<long, OrbitalProjectedSample> output = [];
         private readonly SortedDictionary<long, OrbitalProjectedSample> staged = [];
@@ -59,7 +56,10 @@ internal static class OrbitalExposureSampler
             budget.CanContinue();
             var reason = budget.Reason != OrbitalPredictionReason.None ? budget.Reason : failure;
             if (!materialized && reason == OrbitalPredictionReason.None && staged.Count > 0)
+            {
+                budget.Work.ExcludeGeometry();
                 return new(null, OrbitalPredictionReason.None, "interval-geometrically-excluded");
+            }
             if (output.Count == 0)
                 return new(null, reason == OrbitalPredictionReason.None ? OrbitalPredictionReason.PropagationFailure : reason,
                     "No useful topocentric sample was available within the work bounds.");
@@ -109,19 +109,22 @@ internal static class OrbitalExposureSampler
             // The caller charges actual propagation inside evaluate. Probes never reserve output samples.
             var state = evaluate(utc);
             budget.CanContinue();
-            var probe = state is null ? null : new Probe(state, projector.Project(utc, state));
+            var probe = state is null ? null : new Probe(utc, state);
             cache.Add(utc.UtcTicks, probe);
             return probe;
         }
 
+        private OrbitalProjectedSample Project(Probe probe) => probe.Projected ??= projector.Project(probe.Utc, probe.State);
+
         private bool Emit(Probe probe)
         {
-            var ticks = probe.Projected.Sample.Utc.UtcTicks;
+            var ticks = probe.Utc.UtcTicks;
             if (output.ContainsKey(ticks)) return true;
+            var projected = Project(probe);
             if (!materialized)
             {
-                staged.TryAdd(ticks, probe.Projected);
-                if (probe.Projected.Sample.Pixel is null) return true;
+                staged.TryAdd(ticks, projected);
+                if (projected.Sample.Pixel is null) return true;
                 // Excluded objects cost evaluations only. Once useful geometry appears, materialize
                 // preceding coverage points as well, so the v1 maximum-step fact includes every gap.
                 materialized = true;
@@ -134,7 +137,7 @@ internal static class OrbitalExposureSampler
                 return true;
             }
             if (!ReserveSample()) return false;
-            output.Add(ticks, probe.Projected);
+            output.Add(ticks, projected);
             return true;
         }
 
@@ -173,7 +176,7 @@ internal static class OrbitalExposureSampler
             var tickPlateau = 4 * OrbitalNumericalPath.CartesianFloorKilometers;
             for (var i = 1; i < 9; i++)
             {
-                var ticks = actual[i].Projected.Sample.Utc.UtcTicks - actual[i - 1].Projected.Sample.Utc.UtcTicks;
+                var ticks = actual[i].Utc.UtcTicks - actual[i - 1].Utc.UtcTicks;
                 if (ticks > 0) tickPlateau = Math.Max(tickPlateau, 16 *
                     (actual[i].State.UnitDirection * actual[i].State.RangeKilometers -
                         actual[i - 1].State.UnitDirection * actual[i - 1].State.RangeKilometers).Length / ticks);
@@ -187,10 +190,12 @@ internal static class OrbitalExposureSampler
             }
             if (converged && classification.Excluded is not null)
             {
+                // The existing whole-cell decision only emits endpoints. Keep their exact projection
+                // and defer interior projections unless a drawable, mixed, or unresolved cell uses them.
                 Emit(actual[^1]);
                 return;
             }
-            if (converged && classification.Drawable && actual.All(static p => p.Projected.Sample.Pixel is not null))
+            if (converged && classification.Drawable && actual.All(p => Project(p).Sample.Pixel is not null))
             {
                 var error = ChordError(actual, tube, classification.PixelsPerRadian);
                 // Keep qualification headroom rather than filling the request with an empirical remainder.
@@ -230,7 +235,7 @@ internal static class OrbitalExposureSampler
 
         private double ChordError(Probe[] probes, OrbitalDirectionTube tube, double k)
         {
-            var pixels = probes.Select(static p => p.Projected.Sample.Pixel!.Value).Select(static p => new EnuVector(p.X, p.Y, 0)).ToArray();
+            var pixels = probes.Select(p => Project(p).Sample.Pixel!.Value).Select(static p => new EnuVector(p.X, p.Y, 0)).ToArray();
             var controls = OrbitalNumericalPath.Fit([pixels[0], pixels[2], pixels[4], pixels[6], pixels[8]]);
             var hull = 0d;
             for (var i = 0; i < 5; i++)
@@ -245,7 +250,7 @@ internal static class OrbitalExposureSampler
         private bool ResolveBoundary(Probe[] probes, OrbitalDirectionTube tube, double k)
         {
             if (!double.IsFinite(k) || !(tube.MinimumRangeKilometers > 0)) return false;
-            var clips = probes.Select(static p => p.Projected.ClipReason).ToArray();
+            var clips = probes.Select(p => Project(p).ClipReason).ToArray();
             var reasons = clips.Where(static r => r is not null).Distinct().ToArray();
             if (reasons.Length == 0)
             {
@@ -294,7 +299,7 @@ internal static class OrbitalExposureSampler
                 if (!budget.CanContinue()) break;
                 if (probe is not null)
                 {
-                    unresolved.Add(probe.Projected.Sample.Utc.UtcTicks);
+                    unresolved.Add(probe.Utc.UtcTicks);
                     if (!Emit(probe)) break;
                 }
             }
@@ -302,8 +307,8 @@ internal static class OrbitalExposureSampler
 
         private void AddEdge(Probe start, Probe end, double error)
         {
-            var a = start.Projected.Sample.Utc.UtcTicks;
-            var b = end.Projected.Sample.Utc.UtcTicks;
+            var a = start.Utc.UtcTicks;
+            var b = end.Utc.UtcTicks;
             if (a == b) return;
             edges[b] = new(a, error);
             achievedError = Math.Max(achievedError, error);

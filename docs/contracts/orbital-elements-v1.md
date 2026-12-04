@@ -181,12 +181,20 @@ Engine-produced results also carry immutable, query-local `WorkDiagnostics`:
 requested/visited/selected object slots, actual initialization and point-call
 objects/calls, static support rejections, and actual image-projection
 objects/attempts/successes. Counts include failed, excluded and budget-prefix
-work; cached probes add no core attempts. Initialization plus point core calls
-equal `PropagationEvaluations`. Original public result constructors preserve
-their validation and leave diagnostics null, meaning unknown. These execution
-facts do not enter canonical products, schemas or model identities, and do not
-assert population completeness. The [work accounting](../astronomy/orbital-work-accounting-v1.md)
-document describes operation boundaries and qualification.
+work. Cached UTC probes add no core attempts. For exposure queries,
+`PropagationEvaluations` equals `InitializationCoreCalls` plus
+`ReusedInitializationEvaluations` plus `PointPropagationCoreCalls`.
+`ReusedInitializationEvaluations` counts accepted budget reservations served
+by a cached SGP4 template in place of initialization and epoch-state validation
+core calls. A work limit can stop reuse after the first reservation.
+`GeometricallyExcludedObjects` counts exposure objects that the adaptive track
+geometry checks fully exclude with a successful no-track outcome.
+
+Original public result constructors preserve their validation and leave
+diagnostics null, meaning unknown. These execution facts do not enter canonical
+products, schemas or model identities, and do not assert population completeness.
+The [work accounting](../astronomy/orbital-work-accounting-v1.md) document
+describes operation boundaries and qualification.
 
 Reuse `ObserverLocation`, `AltAzPoint`, `PixelPoint`, `ProjectionContext`,
 `ProjectedSceneImageTransformV1` and `AstrometricClockFacts`. Geometry facts bind
