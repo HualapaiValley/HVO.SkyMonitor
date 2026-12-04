@@ -75,6 +75,13 @@ aperture and crop exclusion; internal probes/classification; unprojected pass
 and arc routes; peak-cache reuse; legacy construction; immutable snapshots and
 repeated canonical product bytes. Existing budget, evaluator, projector and
 engine final-deadline/cancellation tests remain boundary regressions.
+The same class covers warm-query byte and budget equivalence, cancellation and
+snapshot rollover in
+`WarmInitializationPreservesBytesAndConsumesTheSameBudgetAfterCancellationAndRollover`.
+`InitializationCacheSeparatesRecordAndModelAndKeepsConcurrentOldQueriesFromRefillingAfterRollover`
+covers record and model isolation, the capacity bound and rejection of writes
+from an older generation. `InitializationCacheRejectsNegativeCapacity` covers
+invalid capacity.
 
 This instrumentation closes observability of these operation counts. It does
 not establish full-population completion, physical accuracy, cadence, per-stage
