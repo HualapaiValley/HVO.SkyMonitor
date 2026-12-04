@@ -5772,16 +5772,66 @@ class FixtureActivationTests(unittest.TestCase):
         self.assertEqual("profile-00000002-fixture", result["revisionId"])
         self.assertFalse(result["rigReconciled"])
 
-        # Reject bools, NaN/Inf, whitespace-padded/non-numeric strings, explicit null on value types, and float ints.
+        # Match .NET 10 System.Text.Json AllowReadingFromString (Utf8Parser) accepted ASCII syntax.
+        for ok_label, ok_value, expected_float in (
+            ("plus-decimal", "+2.9", 2.9),
+            ("leading-zero-decimal", "02.9", 2.9),
+            ("neg-leading-zero-decimal", "-02.9", -2.9),
+            ("plus-leading-zero-decimal", "+02.9", 2.9),
+            ("leading-dot", ".5", 0.5),
+            ("plus-leading-dot", "+.5", 0.5),
+            ("neg-leading-dot", "-.5", -0.5),
+            ("trailing-dot", "2.", 2.0),
+            ("plus-trailing-dot", "+2.", 2.0),
+            ("trailing-dot-exp", "1.e5", 100000.0),
+            ("leading-dot-exp", ".5e2", 50.0),
+            ("leading-zero-int", "01", 1.0),
+            ("plus-leading-zero-int", "+007", 7.0),
+            ("neg-leading-zero-int", "-007", -7.0),
+            ("zero-decimal", "00.00", 0.0),
+        ):
+            with self.subTest(ok_number=ok_label):
+                self.assertEqual(expected_float, qualification._require_number(ok_value, "test.number"))
+
+        for ok_int_label, ok_int, expected_int in (
+            ("plus-leading-zero", "+007", 7),
+            ("neg-leading-zero", "-007", -7),
+            ("leading-zero", "02", 2),
+            ("plus-zero", "+0", 0),
+            ("neg-zero", "-0", 0),
+            ("int32-max", "2147483647", 2147483647),
+            ("plus-int32-max", "+2147483647", 2147483647),
+            ("int32-min", "-2147483648", -2147483648),
+            ("many-leading-zeros", "0" * 5000 + "1", 1),
+        ):
+            with self.subTest(ok_int=ok_int_label):
+                self.assertEqual(expected_int, qualification._require_int(ok_int, "test.int"))
+
+        # Reject bools, NaN/Inf, Unicode digits, whitespace-padded/non-numeric strings, explicit null, and out-of-range ints.
         for bad_label, bad_value in (
             ("bool-true", True),
             ("bool-false", False),
             ("nan-string", "NaN"),
             ("inf-string", "Infinity"),
+            ("neg-inf-string", "-Infinity"),
+            ("plus-inf-string", "+Infinity"),
+            ("nan-float", float("nan")),
+            ("inf-float", float("inf")),
             ("overflow-string", "1e400"),
+            ("overflow-int", 10**400),
             ("padded-string", " 2.9 "),
-            ("plus-prefix", "+2.9"),
-            ("leading-zero", "01"),
+            ("newline-string", "2.9\n"),
+            ("tab-string", "\t2.9"),
+            ("unicode-arabic-indic-mixed", "2\u0662"),
+            ("unicode-arabic-indic-only", "\u0662"),
+            ("bare-dot", "."),
+            ("plus-dot", "+."),
+            ("neg-dot", "-."),
+            ("incomplete-exp", "1e"),
+            ("incomplete-signed-exp", "1e+"),
+            ("empty-string", ""),
+            ("bare-plus", "+"),
+            ("bare-minus", "-"),
             ("alpha-string", "not-a-number"),
             ("explicit-null", None),
         ):
@@ -5791,16 +5841,33 @@ class FixtureActivationTests(unittest.TestCase):
 
         for bad_int_label, bad_int in (
             ("bool-true", True),
+            ("bool-false", False),
             ("float-whole", 16.0),
             ("float-frac", 16.5),
             ("frac-string", "16.0"),
             ("exp-string", "1e2"),
             ("padded-string", " 16 "),
+            ("newline-string", "16\n"),
+            ("unicode-arabic-indic-mixed", "2\u0662"),
+            ("unicode-arabic-indic-only", "\u0662"),
+            ("int32-overflow-str", "2147483648"),
+            ("int32-underflow-str", "-2147483649"),
+            ("int32-overflow-int", 2147483648),
+            ("int32-underflow-int", -2147483649),
+            ("empty-string", ""),
+            ("bare-plus", "+"),
+            ("bare-minus", "-"),
             ("explicit-null", None),
         ):
             with self.subTest(bad_int=bad_int_label):
                 with self.assertRaisesRegex(QualificationError, "must be an integer"):
                     qualification._require_int(bad_int, "test.int")
+
+        # HorizonObstructionProfile.Revision is a C# Int64 (long), so values above Int32.MaxValue remain valid there.
+        long_rev_fixture = json.loads(json.dumps(fixture_cfg))
+        long_rev_fixture["rig"]["horizonObstruction"]["revision"] = "+002147483648"
+        expected_long_rev = qualification._extract_expected_fixture_identity(long_rev_fixture)
+        self.assertEqual(2147483648, expected_long_rev["horizonObstruction"]["revision"])
 
         # Explicit null for non-nullable value-type fields in fixture must still be rejected.
         null_source_fixture = json.loads(json.dumps(fixture_cfg))
@@ -5909,13 +5976,17 @@ class FixtureActivationTests(unittest.TestCase):
 
         port = self._start_raw_tcp_server(ok_handler)
         with patch.object(socket, "getaddrinfo", side_effect=slow_failing_getaddrinfo):
-            # Non-numeric hostnames and non-loopback IPs fail closed without invoking getaddrinfo.
-            for bad_host in ("localhost", "example.com", "192.168.1.1", "8.8.8.8", ""):
+            # Non-numeric hostnames, non-loopback IPs, and scoped IPv6 literals fail closed without invoking getaddrinfo.
+            for bad_host in ("localhost", "example.com", "192.168.1.1", "8.8.8.8", "", "::1%0", "[::1%0]", "::1%lo", "[::1%lo]"):
                 with self.subTest(bad_host=bad_host):
+                    with self.assertRaisesRegex(QualificationError, "loopback IP address"):
+                        qualification._parse_loopback_ip(bad_host)
                     with self.assertRaisesRegex(QualificationError, "loopback IP address"):
                         qualification._DeadlineHTTPConnection(bad_host, port, deadline=time.monotonic() + 1.0)
                     with self.assertRaisesRegex(QualificationError, "loopback IP address"):
                         qualification._OwnerOperatorClient(bad_host, port, deadline=time.monotonic() + 1.0)
+                    with self.assertRaisesRegex(QualificationError, "loopback IP address"):
+                        qualification.Agent(Path("/tmp"), port, "tok", Mock(), host=bad_host)
             self.assertEqual([], getaddrinfo_calls)
 
             # A stubbed 250 ms getaddrinfo cannot delay or break a numeric loopback connection under a 50 ms budget.
@@ -6097,6 +6168,156 @@ class FixtureActivationTests(unittest.TestCase):
             cfg_path.write_text(json.dumps(continuous_fixture))
             with self.assertRaisesRegex(QualificationError, "MinimumStartInterval"):
                 qualification.installed_camera_fixture(cfg_path, root / "instance", Mock(), "app")
+
+    def test_agent_api_and_restart_enforce_total_wall_clock_deadline_on_dripping_first_boot(self):
+        drip_payload = b'{"inForce":true,"resumed":false}'
+
+        def dripping_first_boot_handler(conn, stop_event):
+            with closing(conn):
+                conn.settimeout(1.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        return
+                    buf += chunk
+                headers = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(drip_payload)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                try:
+                    conn.sendall(headers)
+                    # Drip 4 bytes every 50 ms (~400 ms total > 120 ms deadline).
+                    for idx in range(0, len(drip_payload), 4):
+                        if stop_event.wait(0.05):
+                            return
+                        conn.sendall(drip_payload[idx:idx + 4])
+                except OSError:
+                    return
+
+        port = self._start_raw_tcp_server(dripping_first_boot_handler)
+
+        # Case 1: Direct Agent.ready(deadline=...) against dripping /first-boot fails promptly at ~120 ms.
+        with tempfile.TemporaryDirectory() as parent:
+            raw = Path(parent)
+            (raw / ".silo").mkdir(parents=True)
+            (raw / ".silo" / "catalog-index.db").touch()
+            agent = qualification.Agent(raw, port, "tok", Mock())
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                agent.ready(deadline=started + 0.12)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.08)
+            self.assertLess(elapsed, 0.25)
+
+        # Case 2: restart_installed_agent inside install_release with a real Agent and 120 ms remaining budget
+        # aborts promptly near 120 ms instead of waiting >300 ms for the dripped /first-boot body.
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            raw = root / "raw"
+            (raw / ".silo").mkdir(parents=True)
+            (raw / ".silo" / "catalog-index.db").touch()
+            fixture_cfg = _make_sample_fixture_config(color=True, camera_id="virtual-sky-drip-ready")
+            camera_path = root / "camera.json"
+            camera_path.write_text(json.dumps(fixture_cfg))
+            boot = root / "boot-id"
+            boot.write_text("boot-1\n")
+
+            real_agent = qualification.Agent(raw, port, "tok", Mock())
+
+            docker = Mock()
+            docker.owns.return_value = True
+            docker.inspect.return_value = {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+            docker.run.return_value = ""
+            args = SimpleNamespace(
+                release_dir=str(root / "release"), pre_beta_unattested=False,
+                archive_profile=None, phase="campaign", camera_config=str(camera_path),
+            )
+
+            # Use real_agent for restart_installed_agent while bypassing the initial pre-activation ready probe.
+            original_ready = real_agent.ready
+            initial_ready_done = {"done": False}
+
+            def staged_ready(*, deadline=None):
+                if not initial_ready_done["done"]:
+                    initial_ready_done["done"] = True
+                    return {"inForce": True, "resumed": False}
+                return original_ready(deadline=deadline)
+
+            real_agent.ready = staged_ready
+            elapsed_holder = {}
+
+            def invoke_restart_only(*_args, restart_host=None, **_kwargs):
+                started = time.monotonic()
+                try:
+                    restart_host()
+                finally:
+                    elapsed_holder["elapsed"] = time.monotonic() - started
+
+            with patch.multiple(
+                qualification,
+                OPERATOR_ACTIVATION_TIMEOUT_SECONDS=0.12,
+                verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                free_port=Mock(return_value=port),
+                installer=Mock(),
+                installed_agent=Mock(return_value=(real_agent, "silo", {"osync": "on"}, "img")),
+                installed_application=Mock(return_value="app"),
+                campaign_installation=Mock(return_value={}),
+                installed_camera_fixture=Mock(return_value={
+                    "cameraFixtureSha256": "c" * 64,
+                    "cameraPixelFormat": "BayerRggb16",
+                }),
+                activate_camera_fixture=Mock(side_effect=invoke_restart_only),
+                BOOT_ID=boot,
+            ):
+                with self.assertRaisesRegex(
+                    QualificationError,
+                    r"installed CameraAgent (did not become ready after named-rig restart|named-rig restart deadline elapsed)",
+                ):
+                    qualification.install_release(
+                        args, qualification.Commands(60), docker, root, "amd64",
+                        "12345678-1234-1234-1234-123456789abc", "inv",
+                    )
+            self.assertIn("elapsed", elapsed_holder)
+            self.assertGreaterEqual(elapsed_holder["elapsed"], 0.08)
+            self.assertLess(elapsed_holder["elapsed"], 0.25)
+
+        # Case 3: Normal fast /first-boot + /health responses succeed through Agent.api / _DeadlineHTTPConnection.
+        def fast_ready_handler(conn, _stop_event):
+            with closing(conn):
+                conn.settimeout(1.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        return
+                    buf += chunk
+                request_line = buf.split(b"\r\n", 1)[0].decode("ascii", "replace")
+                if "/first-boot" in request_line:
+                    body = b'{"inForce":true,"resumed":false,"version":3}'
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        + f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
+                    )
+                else:
+                    body = b'{"checks":[{"name":"silo-storage","status":"Healthy"}]}'
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: "
+                        + str(len(body)).encode("ascii")
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + body
+                    )
+
+        ok_port = self._start_raw_tcp_server(fast_ready_handler)
+        with tempfile.TemporaryDirectory() as parent:
+            raw = Path(parent)
+            (raw / ".silo").mkdir(parents=True)
+            (raw / ".silo" / "catalog-index.db").touch()
+            agent = qualification.Agent(raw, ok_port, "tok", Mock())
+            result = agent.ready(deadline=time.monotonic() + 2.0)
+            self.assertEqual({"inForce": True, "resumed": False, "version": 3}, result)
 
 
 if __name__ == "__main__":

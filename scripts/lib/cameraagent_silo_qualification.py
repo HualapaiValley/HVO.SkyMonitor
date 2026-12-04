@@ -70,12 +70,22 @@ OPERATOR_TRANSIENT_ERRNOS = frozenset({
 })
 ANTIFORGERY_INPUT_PATTERN = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 ANTIFORGERY_ATTR_PATTERN = re.compile(r'([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
-TIMESPAN_PATTERN = re.compile(r"^(-)?(?:(\d+)\.)?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?$")
-TIMEONLY_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,7}))?)?$")
-DATEONLY_PATTERN = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
-CENTERED_CAMERA_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-JSON_INT_PATTERN = re.compile(r"^-?(?:0|[1-9]\d*)$")
-JSON_NUMBER_PATTERN = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+TIMESPAN_PATTERN = re.compile(
+    r"\A(-)?(?:([0-9]+)\.)?([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,7}))?\Z",
+    re.ASCII,
+)
+TIMEONLY_PATTERN = re.compile(r"\A([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,7}))?)?\Z", re.ASCII)
+DATEONLY_PATTERN = re.compile(r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})\Z", re.ASCII)
+CENTERED_CAMERA_ID_PATTERN = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
+JSON_INT_PATTERN = re.compile(r"\A[+-]?[0-9]+\Z", re.ASCII)
+JSON_NUMBER_PATTERN = re.compile(
+    r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z",
+    re.ASCII,
+)
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
 
 SENSOR_COLOR_MODES = {"mono": 0, "color": 1}
 CAMERA_PIXEL_FORMAT_ENUM = {"mono8": 0, "mono16": 1, "rgb24": 2, "bayerrggb16": 3, "bayerrggb8": 4}
@@ -229,8 +239,9 @@ def configure_scene(root, color, cadence):
 
 
 class Agent:
-    def __init__(self, raw, port, token, s3):
+    def __init__(self, raw, port, token, s3, *, host="127.0.0.1"):
         self.raw = raw
+        self.host = str(_parse_loopback_ip(host))
         self.port = port
         self.token = token
         self.s3 = s3
@@ -238,15 +249,43 @@ class Agent:
         self.catalog = raw / ".silo/catalog-index.db"
         self.publisher = raw / ".silo/publication-state.db"
 
-    def api(self, route, *, method="GET", payload=None, bounded=15):
-        client = http.client.HTTPConnection("localhost", self.port, timeout=bounded)
+    def api(self, route, *, method="GET", payload=None, bounded=15, deadline=None):
+        now = time.monotonic()
+        request_deadline = now + bounded
+        if deadline is not None:
+            request_deadline = min(request_deadline, deadline)
+        if request_deadline <= now:
+            raise TimeoutError("deadline elapsed")
+        client = _DeadlineHTTPConnection(self.host, self.port, deadline=request_deadline)
         headers = {"X-HVO-Installation-Token": self.token, "Content-Type": "application/json"}
+        response = None
         try:
             client.request(method, route, encode(payload) if payload is not None else None, headers)
             response = client.getresponse()
-            return response.status, response.read(16 * 1024 * 1024)
+            limit = 16 * 1024 * 1024
+            chunks = []
+            total = 0
+            while total < limit:
+                if response.isclosed():
+                    break
+                if time.monotonic() >= request_deadline:
+                    raise TimeoutError("deadline elapsed")
+                chunk = response.read1(min(64 * 1024, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if time.monotonic() > request_deadline:
+                    raise TimeoutError("deadline elapsed")
+            if time.monotonic() > request_deadline:
+                raise TimeoutError("deadline elapsed")
+            return response.status, b"".join(chunks)
         finally:
-            client.close()
+            if response is not None:
+                with contextlib.suppress(OSError):
+                    response.close()
+            with contextlib.suppress(OSError):
+                client.close()
 
     def archive_exact(self, receipt, member):
         client = http.client.HTTPConnection("localhost", self.port, timeout=30)
@@ -270,18 +309,18 @@ class Agent:
             client.close()
 
     def ready(self, *, deadline=None):
-        def _budget():
+        def _call(route):
             if deadline is None:
-                return 2
+                return self.api(route, bounded=2)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("deadline elapsed")
-            return min(2.0, remaining)
+            return self.api(route, bounded=min(2.0, remaining), deadline=deadline)
 
-        status, content = self.api(LIFECYCLE + "/first-boot", bounded=_budget())
+        status, content = _call(LIFECYCLE + "/first-boot")
         if status != 200 or not self.catalog.is_file():
             return None
-        health, body = self.api("/health", bounded=_budget())
+        health, body = _call("/health")
         # Optional archive degradation does not prevent local Silo readiness.
         if health in (200, 503) and body and any(
                 check["name"] == "silo-storage" and check["status"] == "Healthy" for check in json.loads(body)["checks"]):
@@ -1402,10 +1441,13 @@ class _DeadlineSocket:
 def _parse_loopback_ip(host):
     require(isinstance(host, str) and bool(host), "CameraAgent operator host must be a numeric loopback IP address")
     stripped = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    require("%" not in stripped, "CameraAgent operator host must be a numeric loopback IP address without a scope ID")
     try:
         address = ipaddress.ip_address(stripped)
     except ValueError:
         raise QualificationError("CameraAgent operator host must be a numeric loopback IP address") from None
+    require(getattr(address, "scope_id", None) is None,
+            "CameraAgent operator host must be a numeric loopback IP address without a scope ID")
     require(address.is_loopback, "CameraAgent operator host must be a loopback IP address")
     return address
 
@@ -1425,13 +1467,14 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
             raise TimeoutError("deadline elapsed")
         address = _parse_loopback_ip(self.host)
         family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        target = (str(address), self.port, 0, 0) if address.version == 6 else (str(address), self.port)
         sys.audit("http.client.connect", self, self.host, self.port)
         raw_sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             raw_sock.settimeout(max(1e-6, remaining))
             if self.source_address:
                 raw_sock.bind(self.source_address)
-            raw_sock.connect((str(address), self.port))
+            raw_sock.connect(target)
             try:
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError as error:
@@ -1643,7 +1686,10 @@ def _parse_dateonly(value, label):
 
 def _require_number(value, label):
     if type(value) in (int, float):
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError:
+            raise QualificationError(f"{label} must be a finite number") from None
     elif isinstance(value, str) and JSON_NUMBER_PATTERN.fullmatch(value) is not None:
         result = float(value)
     else:
@@ -1656,16 +1702,27 @@ def _require_optional_number(value, label):
     return None if value is None else _require_number(value, label)
 
 
-def _require_int(value, label):
+def _require_int(value, label, *, min_value=INT32_MIN, max_value=INT32_MAX):
     if type(value) is int:
-        return value
-    if isinstance(value, str) and JSON_INT_PATTERN.fullmatch(value) is not None:
-        return int(value)
-    raise QualificationError(f"{label} must be an integer")
+        parsed = value
+    elif isinstance(value, str) and JSON_INT_PATTERN.fullmatch(value) is not None:
+        sign = value[0] if value[0] in "+-" else ""
+        digits = value[1:] if sign else value
+        stripped = digits.lstrip("0")
+        if not stripped:
+            parsed = 0
+        elif len(stripped) > 20:
+            raise QualificationError(f"{label} must be an integer")
+        else:
+            parsed = int(sign + stripped)
+    else:
+        raise QualificationError(f"{label} must be an integer")
+    require(min_value <= parsed <= max_value, f"{label} must be an integer")
+    return parsed
 
 
-def _require_optional_int(value, label):
-    return None if value is None else _require_int(value, label)
+def _require_optional_int(value, label, *, min_value=INT32_MIN, max_value=INT32_MAX):
+    return None if value is None else _require_int(value, label, min_value=min_value, max_value=max_value)
 
 
 def _require_bool(value, label):
@@ -1691,10 +1748,10 @@ def _get_number_default(mapping, key, default, label):
     return _require_number(mapping[key], label)
 
 
-def _get_int_default(mapping, key, default, label):
+def _get_int_default(mapping, key, default, label, *, min_value=INT32_MIN, max_value=INT32_MAX):
     if key not in mapping:
         return default
-    return _require_int(mapping[key], label)
+    return _require_int(mapping[key], label, min_value=min_value, max_value=max_value)
 
 
 def _get_bool_default(mapping, key, default, label):
@@ -1853,7 +1910,9 @@ def _normalize_horizon_obstruction(horizon, label):
     return {
         "schemaVersion": _require_nonempty_string(horizon.get("schemaVersion"), f"{label}.schemaVersion"),
         "profileId": _require_nonempty_string(horizon.get("profileId"), f"{label}.profileId"),
-        "revision": _get_int_default(horizon, "revision", 0, f"{label}.revision"),
+        "revision": _get_int_default(
+            horizon, "revision", 0, f"{label}.revision", min_value=INT64_MIN, max_value=INT64_MAX
+        ),
         "installationId": _require_nonempty_string(horizon.get("installationId"), f"{label}.installationId"),
         "siteIdentitySha256": site_sha.upper(),
         "geometryIdentitySha256": geom_sha.upper(),
