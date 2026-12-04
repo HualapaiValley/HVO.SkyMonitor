@@ -1,5 +1,6 @@
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
@@ -30,7 +31,8 @@ internal sealed partial class SqliteRawCaptureJournal(
     CenteredWindowWakeup? centeredWindowWakeup = null,
     FirstBootPauseIdentity? firstBootPause = null,
     bool usesSilo = false,
-    long writerGeneration = 1)
+    long writerGeneration = 1,
+    ILogger? logger = null)
 {
     internal const int CurrentSchemaVersion = 1;
     internal const int ApplicationId = 0x48565249; // HVRI
@@ -122,6 +124,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     private readonly TransientDetectionOptions _transientOptions = transientOptions ?? new TransientDetectionOptions();
     private readonly Action? _inspectionSourceOpenedSeam = inspectionSourceOpenedSeam;
     private readonly CenteredWindowWakeup? _centeredWindowWakeup = centeredWindowWakeup;
+    private readonly ILogger? _logger = logger;
 
     internal string DatabasePath => _databasePath;
 
@@ -554,7 +557,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             await TrackSiloAdmissionAsync(connection, transaction, rawRowId, entry, cancellationToken).ConfigureAwait(false);
         await InsertContextAsync(
             connection, transaction, rawRowId, contextJson, contextSha256, cancellationToken).ConfigureAwait(false);
-        await InsertLaneWorkAsync(
+        var idleHistoryRetired = await InsertLaneWorkAsync(
             connection, transaction, rawRowId, entry, laneDefinitions, cancellationToken).ConfigureAwait(false);
         if (liveExecution is not null)
         {
@@ -569,6 +572,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         _faultInjector.Inject(RawIngressFaultPoint.AfterJournalRowInserted);
         _faultInjector.Inject(RawIngressFaultPoint.BeforeJournalTransactionCommit);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
         if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();
         await NotifyCenteredAdmissionCommittedAsync(connection, entry).ConfigureAwait(false);
         return RawIngressOutcome.Committed;
@@ -1359,7 +1363,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task InsertLaneWorkAsync(
+    private async Task<TransientLanePressure.IdleHistoryRetirementResult> InsertLaneWorkAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         long rawRowId,
@@ -1367,6 +1371,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
         CancellationToken cancellationToken)
     {
+        TransientLanePressure.IdleHistoryRetirementResult idleHistoryRetired = default;
         foreach (var lane in laneDefinitions)
         {
             if (!lane.Enabled)
@@ -1374,8 +1379,20 @@ internal sealed partial class SqliteRawCaptureJournal(
                 continue;
             }
 
-            var abandon = !lane.Required && await IsOptionalAtHardLimitAsync(
-                connection, transaction, lane.Name, entry.PayloadLength, entry.DurableIngressUtc, cancellationToken).ConfigureAwait(false);
+            var abandon = false;
+            if (!lane.Required)
+            {
+                var pressure = await IsOptionalAtHardLimitAsync(
+                    connection, transaction, lane.Name, entry.PayloadLength, entry.DurableIngressUtc, cancellationToken)
+                    .ConfigureAwait(false);
+                abandon = pressure.AtHardLimit;
+                if (pressure.Retired.RetiredCount > 0)
+                {
+                    idleHistoryRetired = new TransientLanePressure.IdleHistoryRetirementResult(
+                        idleHistoryRetired.RetiredCount + pressure.Retired.RetiredCount,
+                        idleHistoryRetired.RetiredBytes + pressure.Retired.RetiredBytes);
+                }
+            }
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
@@ -1398,6 +1415,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             command.Parameters.AddWithValue("$now", _utcNow().ToUnixTimeMilliseconds());
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+        return idleHistoryRetired;
     }
 
     internal async Task<IReadOnlyList<(string Lane, bool Required, string State)>> ReadLaneOutcomesAsync(
@@ -1424,7 +1442,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The query is selected from internal constant statements; lane values remain parameterized.")]
-    private async Task<bool> IsOptionalAtHardLimitAsync(
+    private async Task<(bool AtHardLimit, TransientLanePressure.IdleHistoryRetirementResult Retired)> IsOptionalAtHardLimitAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string lane,
@@ -1432,6 +1450,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         DateTimeOffset durableIngressUtc,
         CancellationToken cancellationToken)
     {
+        var now = _utcNow();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         var isTransient = string.Equals(lane, "transient", StringComparison.Ordinal);
@@ -1444,7 +1463,8 @@ internal sealed partial class SqliteRawCaptureJournal(
         else
         {
             command.CommandText = """
-                SELECT COUNT(*), COALESCE(SUM(r.payload_length), 0), MIN(r.durable_ingress_unix_ms), 0
+                SELECT COUNT(*), COALESCE(SUM(r.payload_length), 0), MIN(r.durable_ingress_unix_ms), 0,
+                       (SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = $lane)
                 FROM capture_lane_work w
                 JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
                 WHERE w.lane_name = $lane AND w.state IN ('pending', 'leased', 'retry_wait', 'quarantined');
@@ -1455,6 +1475,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         long bytes;
         DateTimeOffset oldest;
         long quarantined;
+        int prior;
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
@@ -1464,51 +1485,14 @@ internal sealed partial class SqliteRawCaptureJournal(
                 ? durableIngressUtc
                 : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
             quarantined = reader.GetInt64(3);
+            prior = await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false)
+                ? 0
+                : reader.GetInt32(4);
         }
-        if (isTransient &&
-            ReferenceEquals(projection, TransientLanePressure.WithHistory) &&
-            quarantined == 0 &&
-            count == 0 &&
-            CaptureLanePressureMath.ExceedsAfterAdding(
-                bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) &&
-            TransientLanePressure.CanCausalWindowFit(
-                payloadLength, _distributionOptions.OptionalMaximumPendingBytes))
-        {
-            var retiredBytes = await TransientLanePressure.RetireIdleOversizedHistoryAsync(
-                connection,
-                transaction,
-                bytes,
-                payloadLength,
-                _distributionOptions.OptionalMaximumPendingBytes,
-                _utcNow(),
-                cancellationToken).ConfigureAwait(false);
-            if (retiredBytes > 0)
-            {
-                using var recheck = connection.CreateCommand();
-                recheck.Transaction = transaction;
-                projection.Configure(recheck, required: false);
-                using var recheckReader = await recheck.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                await recheckReader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                count = recheckReader.GetInt64(0);
-                bytes = recheckReader.GetInt64(1);
-                oldest = await recheckReader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
-                    ? durableIngressUtc
-                    : DateTimeOffset.FromUnixTimeMilliseconds(recheckReader.GetInt64(2));
-                quarantined = recheckReader.GetInt64(3);
-            }
-        }
-        var age = _utcNow() - oldest;
-        var hard = quarantined > 0 || count + 1 > _distributionOptions.OptionalMaximumPendingCount ||
-                   CaptureLanePressureMath.ExceedsAfterAdding(
-                       bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) ||
-                   age >= TimeSpan.FromMinutes(_distributionOptions.OptionalMaximumOldestAgeMinutes);
-        using var readPressure = connection.CreateCommand();
-        readPressure.Transaction = transaction;
-        readPressure.CommandText = "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = $lane;";
-        readPressure.Parameters.AddWithValue("$lane", lane);
-        var prior = Convert.ToInt32(
-            await readPressure.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture);
+
+        var age = now - oldest;
+        var nonByteHard = quarantined > 0 || count + 1 > _distributionOptions.OptionalMaximumPendingCount ||
+                          age >= TimeSpan.FromMinutes(_distributionOptions.OptionalMaximumOldestAgeMinutes);
         var recovered = isTransient
             ? TransientLanePressure.IsRecovered(
                 required: false,
@@ -1526,7 +1510,57 @@ internal sealed partial class SqliteRawCaptureJournal(
                   bytes,
                   _distributionOptions.OptionalMaximumPendingBytes,
                   _distributionOptions.PressureRecoveryPercent) &&
-              age.TotalMinutes * 100 < _distributionOptions.OptionalMaximumOldestAgeMinutes * _distributionOptions.PressureRecoveryPercent;
+              age.TotalMinutes * 100 < (double)_distributionOptions.OptionalMaximumOldestAgeMinutes * _distributionOptions.PressureRecoveryPercent;
+
+        TransientLanePressure.IdleHistoryRetirementResult retired = default;
+        if (isTransient &&
+            ReferenceEquals(projection, TransientLanePressure.WithHistory) &&
+            !nonByteHard &&
+            !(prior == 2 && !recovered) &&
+            count == 0 &&
+            CaptureLanePressureMath.ExceedsAfterAdding(
+                bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) &&
+            TransientLanePressure.CanCausalWindowFit(
+                payloadLength, _distributionOptions.OptionalMaximumPendingBytes))
+        {
+            retired = await TransientLanePressure.RetireIdleOversizedHistoryAsync(
+                connection,
+                transaction,
+                bytes,
+                payloadLength,
+                _distributionOptions.OptionalMaximumPendingBytes,
+                now,
+                cancellationToken).ConfigureAwait(false);
+            if (retired.RetiredCount > 0)
+            {
+                using var recheck = connection.CreateCommand();
+                recheck.Transaction = transaction;
+                projection.Configure(recheck, required: false);
+                using var recheckReader = await recheck.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await recheckReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                count = recheckReader.GetInt64(0);
+                bytes = recheckReader.GetInt64(1);
+                oldest = await recheckReader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                    ? durableIngressUtc
+                    : DateTimeOffset.FromUnixTimeMilliseconds(recheckReader.GetInt64(2));
+                quarantined = recheckReader.GetInt64(3);
+                age = now - oldest;
+                recovered = TransientLanePressure.IsRecovered(
+                    required: false,
+                    count,
+                    bytes,
+                    age,
+                    quarantined,
+                    _distributionOptions.OptionalMaximumPendingCount,
+                    _distributionOptions.OptionalMaximumPendingBytes,
+                    _distributionOptions.OptionalMaximumOldestAgeMinutes,
+                    _distributionOptions.PressureRecoveryPercent);
+            }
+        }
+        var hard = quarantined > 0 || count + 1 > _distributionOptions.OptionalMaximumPendingCount ||
+                   CaptureLanePressureMath.ExceedsAfterAdding(
+                       bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) ||
+                   age >= TimeSpan.FromMinutes(_distributionOptions.OptionalMaximumOldestAgeMinutes);
         var warning = count * 100 >= (long)_distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent ||
                       CaptureLanePressureMath.IsAtOrAbovePercentage(
                           bytes,
@@ -1539,7 +1573,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         updatePressure.Parameters.AddWithValue("$pressure", next);
         updatePressure.Parameters.AddWithValue("$lane", lane);
         await updatePressure.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        return next == 2;
+        return (next == 2, retired);
     }
 
     internal Task<RawIngressOutcome> RecoverAsync(RawIngressJournalEntry entry, CancellationToken cancellationToken)
@@ -1637,7 +1671,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         var recoveredRowId = await ReadLastInsertRowIdAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (usesSilo)
             await TrackSiloAdmissionAsync(connection, transaction, recoveredRowId, entry, cancellationToken).ConfigureAwait(false);
-        await InsertLaneWorkAsync(
+        var idleHistoryRetired = await InsertLaneWorkAsync(
             connection, transaction, recoveredRowId, entry, laneDefinitions, cancellationToken).ConfigureAwait(false);
         if (centered is not null)
         {
@@ -1651,6 +1685,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             await SqliteCaptureProcessingStore.PublishMissingCenteredLinearAsync(
                 connection, transaction, centered.Execution.ExecutionId, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
         if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();
         await NotifyCenteredAdmissionCommittedAsync(connection, entry).ConfigureAwait(false);
         return RawIngressOutcome.Committed;
@@ -3220,6 +3255,32 @@ internal sealed partial class SqliteRawCaptureJournal(
             $exposure_started, $durable_ingress, $committed,
             $state, 1, $evidence_origin);
         """;
+
+    private void LogIdleHistoryRetirementIfNeeded(
+        TransientLanePressure.IdleHistoryRetirementResult retired,
+        long incomingPayloadLength)
+    {
+        if (retired.RetiredCount > 0 && _logger is not null)
+        {
+            LogIdleTransientHistoryRetired(
+                _logger,
+                retired.RetiredCount,
+                retired.RetiredBytes,
+                incomingPayloadLength,
+                _distributionOptions.OptionalMaximumPendingBytes);
+        }
+    }
+
+    [LoggerMessage(
+        EventId = 2252,
+        Level = LogLevel.Information,
+        Message = "Retired {RetiredCount} idle transient history frame(s) ({RetiredBytes} bytes) to admit {IncomingBytes}-byte capture under {MaximumBytes}-byte optional transient ceiling.")]
+    private static partial void LogIdleTransientHistoryRetired(
+        ILogger logger,
+        int retiredCount,
+        long retiredBytes,
+        long incomingBytes,
+        long maximumBytes);
 }
 
 [Serializable]

@@ -126,7 +126,8 @@ internal sealed partial class RawCaptureIngress :
             centeredWindowWakeup: centeredWindowWakeup,
             firstBootPause: _options.FirstBootPause.Identity,
             usesSilo: silo is not null,
-            writerGeneration: siloSettings?.WriterGeneration ?? 1);
+            writerGeneration: siloSettings?.WriterGeneration ?? 1,
+            logger: logger);
         _files = new RawIngressFileStore(
             root,
             faultInjector,

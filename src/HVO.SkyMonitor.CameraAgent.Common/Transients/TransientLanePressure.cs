@@ -1,14 +1,57 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
 using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Transients;
 
 internal sealed class TransientLanePressure
 {
+    internal const string IdleHistoryRetiredStageKey = "causal-history-retired";
+    internal const string IdleHistoryRetiredState = "optional-pressure";
+
+    internal readonly record struct IdleHistoryRetirementResult(int RetiredCount, long RetiredBytes);
+
     internal static TransientLanePressure WithHistory { get; } = new(SqliteTransientRuntimeStore.RecentCausalHistorySql);
     private static TransientLanePressure WithoutHistory { get; } = new("SELECT 0 WHERE 0");
+
+    internal static int ComputeNextPressureState(
+        bool required,
+        long count,
+        long bytes,
+        TimeSpan age,
+        long quarantined,
+        int prior,
+        CaptureDistributionOptions limits)
+    {
+        var maximumCount = required
+            ? limits.RequiredMaximumPendingCount
+            : limits.OptionalMaximumPendingCount;
+        var maximumBytes = required
+            ? limits.RequiredMaximumPendingBytes
+            : limits.OptionalMaximumPendingBytes;
+        var maximumAge = required
+            ? limits.RequiredMaximumOldestAgeMinutes
+            : limits.OptionalMaximumOldestAgeMinutes;
+        var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
+                   age >= TimeSpan.FromMinutes(maximumAge);
+        var recovered = IsRecovered(
+            required,
+            count,
+            bytes,
+            age,
+            quarantined,
+            maximumCount,
+            maximumBytes,
+            maximumAge,
+            limits.PressureRecoveryPercent);
+        var warning = count * 100 >= (long)maximumCount * limits.PressureRecoveryPercent ||
+                      CaptureLanePressureMath.IsAtOrAbovePercentage(
+                          bytes, maximumBytes, limits.PressureRecoveryPercent) ||
+                      age.TotalMinutes * 100 >= (double)maximumAge * limits.PressureRecoveryPercent;
+        return hard || prior == 2 && !recovered ? 2 : warning ? 1 : 0;
+    }
 
     internal static bool IsRecovered(
         bool required,
@@ -48,8 +91,51 @@ internal sealed class TransientLanePressure
     internal static bool CanCausalWindowFit(long payloadLength, long maximumBytes)
         => payloadLength >= 0 && maximumBytes > 0 && payloadLength <= maximumBytes / 3;
 
+    internal static async ValueTask<string> GetExecutionPinHoldClauseAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        using var checkPins = connection.CreateCommand();
+        checkPins.Transaction = transaction;
+        checkPins.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'processing_execution_input_pins';";
+        var hasExecutionPins = Convert.ToInt64(
+            await checkPins.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
+            CultureInfo.InvariantCulture) > 0;
+        return hasExecutionPins
+            ? "OR EXISTS (SELECT 1 FROM processing_execution_input_pins WHERE raw_capture_row_id = $raw AND released_flag = 0)"
+            : string.Empty;
+    }
+
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The optional clause is selected from a fixed internal schema capability and values remain parameterized.")]
-    internal static async ValueTask<long> RetireIdleOversizedHistoryAsync(
+    internal static async ValueTask RetireHistoryFrameAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rawCaptureRowId,
+        long nowUnixMs,
+        string executionPinClause,
+        CancellationToken cancellationToken)
+    {
+        using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = $"""
+            UPDATE transient_worker_frames SET state = 'completed', updated_unix_ms = $now WHERE raw_capture_row_id = $raw;
+            UPDATE transient_capture_work SET state = 'completed', updated_unix_ms = $now
+                WHERE raw_capture_row_id = $raw AND state IN ('pending', 'candidate_persisted');
+            UPDATE raw_captures SET retention_hold = CASE WHEN
+                EXISTS (SELECT 1 FROM capture_lane_work WHERE raw_capture_row_id = $raw
+                    AND ((required = 1 AND state NOT IN ('completed', 'abandoned')) OR state = 'leased'))
+                OR EXISTS (SELECT 1 FROM transient_candidate_sources s JOIN transient_candidates c
+                    ON c.candidate_id = s.candidate_id WHERE s.raw_capture_row_id = $raw AND c.source_hold_released = 0)
+                {executionPinClause}
+                THEN 1 ELSE 0 END WHERE raw_capture_row_id = $raw;
+            """;
+        update.Parameters.AddWithValue("$now", nowUnixMs);
+        update.Parameters.AddWithValue("$raw", rawCaptureRowId);
+        await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async ValueTask<IdleHistoryRetirementResult> RetireIdleOversizedHistoryAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         long currentBytes,
@@ -89,52 +175,46 @@ internal sealed class TransientLanePressure
         }
         if (candidates.Count == 0)
         {
-            return 0;
+            return default;
         }
 
-        bool hasExecutionPins;
-        using (var checkPins = connection.CreateCommand())
-        {
-            checkPins.Transaction = transaction;
-            checkPins.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'processing_execution_input_pins';";
-            hasExecutionPins = Convert.ToInt64(
-                await checkPins.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-                CultureInfo.InvariantCulture) > 0;
-        }
-        var executionPinClause = hasExecutionPins
-            ? "OR EXISTS (SELECT 1 FROM processing_execution_input_pins WHERE raw_capture_row_id = $raw AND released_flag = 0)"
-            : string.Empty;
-
+        var toRetireCount = 0;
         var remainingBytes = currentBytes;
+        while (toRetireCount < candidates.Count &&
+               CaptureLanePressureMath.ExceedsAfterAdding(remainingBytes, incomingPayloadLength, maximumBytes))
+        {
+            remainingBytes = Math.Max(0L, remainingBytes - candidates[toRetireCount].PayloadLength);
+            toRetireCount++;
+        }
+        if (toRetireCount == 0 ||
+            CaptureLanePressureMath.ExceedsAfterAdding(remainingBytes, incomingPayloadLength, maximumBytes))
+        {
+            return default;
+        }
+
+        var executionPinClause = await GetExecutionPinHoldClauseAsync(
+            connection, transaction, cancellationToken).ConfigureAwait(false);
         var retiredBytes = 0L;
         var nowUnixMs = now.ToUnixTimeMilliseconds();
-        foreach (var (rawCaptureRowId, payloadLength) in candidates)
+        for (var index = 0; index < toRetireCount; index++)
         {
-            if (!CaptureLanePressureMath.ExceedsAfterAdding(remainingBytes, incomingPayloadLength, maximumBytes))
-            {
-                break;
-            }
-            using var update = connection.CreateCommand();
-            update.Transaction = transaction;
-            update.CommandText = $"""
-                UPDATE transient_worker_frames SET state = 'completed', updated_unix_ms = $now WHERE raw_capture_row_id = $raw;
-                UPDATE transient_capture_work SET state = 'completed', updated_unix_ms = $now
-                    WHERE raw_capture_row_id = $raw AND state IN ('pending', 'candidate_persisted');
-                UPDATE raw_captures SET retention_hold = CASE WHEN
-                    EXISTS (SELECT 1 FROM capture_lane_work WHERE raw_capture_row_id = $raw
-                        AND ((required = 1 AND state NOT IN ('completed', 'abandoned')) OR state = 'leased'))
-                    OR EXISTS (SELECT 1 FROM transient_candidate_sources s JOIN transient_candidates c
-                        ON c.candidate_id = s.candidate_id WHERE s.raw_capture_row_id = $raw AND c.source_hold_released = 0)
-                    {executionPinClause}
-                    THEN 1 ELSE 0 END WHERE raw_capture_row_id = $raw;
-                """;
-            update.Parameters.AddWithValue("$now", nowUnixMs);
-            update.Parameters.AddWithValue("$raw", rawCaptureRowId);
-            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            remainingBytes = Math.Max(0L, remainingBytes - payloadLength);
+            var (rawCaptureRowId, payloadLength) = candidates[index];
+            await RetireHistoryFrameAsync(
+                connection, transaction, rawCaptureRowId, nowUnixMs, executionPinClause, cancellationToken)
+                .ConfigureAwait(false);
+            await TransientStageEventWriter.RecordAsync(
+                connection,
+                transaction,
+                rawCaptureRowId,
+                IdleHistoryRetiredStageKey,
+                candidateId: null,
+                IdleHistoryRetiredState,
+                "transient_worker_frames",
+                now,
+                cancellationToken).ConfigureAwait(false);
             retiredBytes += payloadLength;
         }
-        return retiredBytes;
+        return new IdleHistoryRetirementResult(toRetireCount, retiredBytes);
     }
 
     internal static async ValueTask<TransientLanePressure> ForSchemaAsync(SqliteCommand command, CancellationToken cancellationToken)

@@ -485,6 +485,7 @@ internal static class CombinedCadenceQualificationSupport
         var visibleTracks = 0;
         var clippedTracks = 0;
         var incompleteBatches = 0;
+        Dictionary<string, int>? incompleteReasons = null;
 
         foreach (var batch in activeSnapshot.ObjectIdentities.Chunk(SurveyBatchSize))
         {
@@ -497,12 +498,17 @@ internal static class CombinedCadenceQualificationSupport
             clippedTracks += result.Products.Count(static track => track.Segments.Any(static s =>
                 s.StartReason is not OrbitalClipReason.WindowBoundary || s.EndReason is not OrbitalClipReason.WindowBoundary));
             if (result.Status != OrbitalExecutionStatus.Complete)
+            {
                 incompleteBatches++;
+                incompleteReasons ??= new(StringComparer.Ordinal);
+                var reasonKey = result.Reason.ToString();
+                incompleteReasons[reasonKey] = incompleteReasons.GetValueOrDefault(reasonKey) + 1;
+            }
         }
 
         var completed = Stopwatch.GetTimestamp();
         return new(activeSnapshot.ObjectIdentities.Count, visited, probes, visibleTracks, clippedTracks, incompleteBatches,
-            started, completed, Stopwatch.GetElapsedTime(started, completed).TotalMilliseconds);
+            started, completed, Stopwatch.GetElapsedTime(started, completed).TotalMilliseconds, incompleteReasons);
     }
 
     internal static string ReadHardwareDescription()
@@ -652,7 +658,8 @@ internal static class CombinedCadenceQualificationSupport
         int IncompleteBatches,
         long StartedTimestamp,
         long CompletedTimestamp,
-        double DurationMs);
+        double DurationMs,
+        IReadOnlyDictionary<string, int>? IncompleteBatchReasons = null);
 
     internal sealed record LatencySummary(int Count, double? P50Ms, double? P95Ms, double? MaxMs);
 

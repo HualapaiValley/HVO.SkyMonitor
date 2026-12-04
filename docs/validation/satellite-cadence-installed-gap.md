@@ -19,17 +19,20 @@ combining installed stock Silo (`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the
 full 16,754-object orbital survey, crowded-sky 64-track/48-candidate limits,
 six deliberately degraded exposures, and ordinary retention/refresh/planning
 contention—along with the atomic batch-reservation fix that reduced
-`W1 satellite` healthy installed misses from 1/19 / 0/19 to 0/19 in both After
-runs (`19/25` complete, crowded-sky max down from 4.502 s / 4.049 s to
-1.946 s / 1.800 s, healthy installed max 3.268 s / 1.939 s, and process CPU
-down from 178.74 s / 175.62 s to 154.23 s / 154.20 s), `W2 satellite` healthy
+`W1 satellite` healthy latency-deadline misses from 3/19 / 0/19 to 0/19 in both
+After runs (`19/25` and `17/25` complete with 2 horizon-crossing `ClippedTrack`
+outcomes on Run 2 at `1.75–1.76 s`, crowded-sky max down from 6.420 s / 4.832 s
+to 2.229 s / 1.996 s, healthy installed max 2.299 s / 1.996 s, and process CPU
+down from 251.33 s / 214.62 s to 187.36 s / 171.75 s), `W2 satellite` healthy
 misses (both installed and strict combined-with-survey) from 3/19 / 3/19 to
 0/19 in both After runs (`19/25` complete, installed terminal max down from
-6.979 s / 6.673 s to 3.254 s / 3.731 s, healthy installed max 2.581 s /
-3.456 s, crowded-sky max down to 2.461 s / 3.456 s, and `0` incomplete survey
-batches across all 96 W2 satellite surveys), and `W2 baseline` healthy misses
-from 3/25 to 0/25 (while sporadic W1 batched-survey incomplete batches and
-host-dependent `VmHWM` headroom remain tracked). The short installed runs and
+8.361 s / 7.312 s to 3.179 s / 3.329 s, healthy and crowded-sky max down to
+2.434 s / 2.470 s, process CPU down from 277.42 s / 261.16 s to 223.87 s /
+230.81 s, managed allocations down from 86.21 / 87.27 GiB to 60.85 / 76.91 GiB,
+and `0` incomplete survey batches across all 96 W2 satellite surveys), and
+`W2 baseline` healthy misses from 3/25 to 0/25 (while pre-existing W1
+batched-survey `IncompleteInterval` edge cases and host-dependent `VmHWM`
+headroom remain tracked). The short installed runs and
 code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms

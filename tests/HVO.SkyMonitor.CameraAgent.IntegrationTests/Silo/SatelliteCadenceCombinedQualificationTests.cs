@@ -796,7 +796,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 OverlayNodeCompletedMs = Elapsed(sat?.Layer.Observed),
                 SatelliteDurableObservedMs = Elapsed(sat?.DurableObserved),
                 SatelliteProductsReadMs = Elapsed(sat?.ProductsRead),
-                FullSurveyIncompleteBatches = survey?.IncompleteBatches
+                FullSurveyIncompleteBatches = survey?.IncompleteBatches,
+                FullSurveyIncompleteReasons = survey?.IncompleteBatchReasons
             });
         }
 
@@ -1482,6 +1483,7 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         public double? SatelliteDurableObservedMs { get; init; }
         public double? SatelliteProductsReadMs { get; init; }
         public int? FullSurveyIncompleteBatches { get; init; }
+        public IReadOnlyDictionary<string, int>? FullSurveyIncompleteReasons { get; init; }
     }
 
     private sealed record CombinedArmReport(

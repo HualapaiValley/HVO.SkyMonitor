@@ -2520,6 +2520,339 @@ public sealed partial class TransientWorkerRuntimeTests
     [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
+    public async Task Edge_ContiguousFreshIngressAfterTighterCeilingSkipsExpiredPressureRetiredPredecessorsWithoutQuarantine(
+        bool causalSatellites)
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            $"hvo-tr-r7-contig-{(causalSatellites ? "sat" : "nosat")}",
+            Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            var largeConfig = CreateConfiguration(width: 320, height: 320); // 204,800 B/frame
+            var smallConfig = CreateConfiguration(width: 192, height: 192); // 73,728 B/frame; 3 x 73,728 = 221,184 <= 350,000
+
+            using (var initialProvider = CreateProvider(
+                       root,
+                       timeProvider: time,
+                       causalSatellites: causalSatellites,
+                       optionalMaximumPendingCount: 8,
+                       optionalMaximumPendingBytes: 100_000_000))
+            {
+                initialProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(largeConfig);
+                await StageVirtualFramesAsync(
+                    initialProvider,
+                    largeConfig,
+                    epoch,
+                    frameCount: 2,
+                    candidatesPerFrame: static _ => (0, 0)).ConfigureAwait(false);
+                var initialWorker = initialProvider.GetRequiredService<TransientWorkerService>();
+                Assert.IsTrue(await initialWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+                Assert.IsTrue(await initialWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+                Assert.IsFalse(await initialWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            }
+            SqliteConnection.ClearAllPools();
+
+            // Restart under tightened 350,000-byte ceiling (< 409,600 B held by contiguous idle predecessors Seq 1 & Seq 2).
+            // Do NOT insert an abandoned frame before the fresh sequence: Seq 3 is immediately contiguous after Seq 2.
+            using var restarted = CreateProvider(
+                root,
+                timeProvider: time,
+                causalSatellites: causalSatellites,
+                optionalMaximumPendingCount: 8,
+                optionalMaximumPendingBytes: 350_000);
+            restarted.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(smallConfig);
+            var worker = restarted.GetRequiredService<TransientWorkerService>();
+            var runtimeStore = restarted.GetRequiredService<SqliteTransientRuntimeStore>();
+            var freshEpoch = time.GetUtcNow().AddSeconds(-30);
+
+            // Stage contiguous Seq 3 (73,728 B): ingress retires Seq 1 (204,800 B) with retention_hold = 0 and records stage event.
+            await StageVirtualFramesAsync(
+                restarted,
+                smallConfig,
+                freshEpoch,
+                frameCount: 1,
+                candidatesPerFrame: static _ => (0, 0)).ConfigureAwait(false);
+
+            using (var afterSeq3Ingress = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterSeq3Ingress,
+                    "SELECT retention_hold FROM raw_captures WHERE capture_sequence = 1;").ConfigureAwait(false));
+                Assert.AreEqual("completed", await ScalarStringAsync(
+                    afterSeq3Ingress,
+                    "SELECT f.state FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 1;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual("optional-pressure", await ScalarStringAsync(
+                    afterSeq3Ingress,
+                    "SELECT e.state FROM raw_capture_stage_events e JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 1 AND e.stage_key = 'causal-history-retired' AND e.candidate_id = '';")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(1L, await ScalarAsync(
+                    afterSeq3Ingress,
+                    "SELECT retention_hold FROM raw_captures WHERE capture_sequence = 2;").ConfigureAwait(false));
+
+                // Simulate Silo expiring and deleting the unheld retired Seq 1 files BEFORE the worker's first read.
+                var seq1Payload = await ScalarStringAsync(
+                    afterSeq3Ingress,
+                    "SELECT payload_relative_path FROM raw_captures WHERE capture_sequence = 1;").ConfigureAwait(false);
+                var seq1Sidecar = await ScalarStringAsync(
+                    afterSeq3Ingress,
+                    "SELECT sidecar_relative_path FROM raw_captures WHERE capture_sequence = 1;").ConfigureAwait(false);
+                File.Delete(Path.Combine(root, seq1Payload));
+                File.Delete(Path.Combine(root, seq1Sidecar));
+            }
+
+            // LoadWindowAsync must skip pressure-retired Seq 1 rather than opening its deleted Silo files.
+            var seq3Window = await runtimeStore.LoadWindowAsync(
+                smallConfig.AgentId!, 3, [-2, -1, 0], CancellationToken.None).ConfigureAwait(false);
+            Assert.IsFalse(seq3Window.ContainsKey(-2));
+            Assert.IsTrue(seq3Window.ContainsKey(-1));
+            Assert.IsTrue(seq3Window.ContainsKey(0));
+
+            // Worker processes Seq 3 cleanly as a context gap without quarantine or hard-pressure re-latch.
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            using (var afterSeq3Process = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterSeq3Process,
+                    "SELECT COUNT(*) FROM transient_worker_frames WHERE state = 'quarantined';").ConfigureAwait(false));
+                Assert.AreEqual(TransientTemporalBackgroundReasonCodes.SequenceGap, await ScalarStringAsync(
+                    afterSeq3Process,
+                    "SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.IsLessThan(2L, await ScalarAsync(
+                    afterSeq3Process,
+                    "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
+            }
+
+            // Stage contiguous Seq 4 (73,728 B): 204,800 + 73,728 + 73,728 = 352,256 > 350,000 retires Seq 2.
+            await StageVirtualFramesAsync(
+                restarted,
+                smallConfig,
+                freshEpoch.AddSeconds(5),
+                frameCount: 1,
+                candidatesPerFrame: static _ => (0, 0)).ConfigureAwait(false);
+
+            using (var afterSeq4Ingress = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterSeq4Ingress,
+                    "SELECT retention_hold FROM raw_captures WHERE capture_sequence = 2;").ConfigureAwait(false));
+                Assert.AreEqual("optional-pressure", await ScalarStringAsync(
+                    afterSeq4Ingress,
+                    "SELECT e.state FROM raw_capture_stage_events e JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 2 AND e.stage_key = 'causal-history-retired' AND e.candidate_id = '';")
+                    .ConfigureAwait(false));
+
+                // Expire and delete unheld retired Seq 2 files BEFORE the worker reads Seq 4.
+                var seq2Payload = await ScalarStringAsync(
+                    afterSeq4Ingress,
+                    "SELECT payload_relative_path FROM raw_captures WHERE capture_sequence = 2;").ConfigureAwait(false);
+                var seq2Sidecar = await ScalarStringAsync(
+                    afterSeq4Ingress,
+                    "SELECT sidecar_relative_path FROM raw_captures WHERE capture_sequence = 2;").ConfigureAwait(false);
+                File.Delete(Path.Combine(root, seq2Payload));
+                File.Delete(Path.Combine(root, seq2Sidecar));
+            }
+
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            // Stage contiguous Seq 5 (73,728 B with 1 candidate): window [3, 4, 5] = 221,184 <= 350,000 succeeds cleanly!
+            await StageVirtualFramesAsync(
+                restarted,
+                smallConfig,
+                freshEpoch.AddSeconds(10),
+                frameCount: 1,
+                candidatesPerFrame: static _ => (1, 0)).ConfigureAwait(false);
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            time.Advance(TimeSpan.FromMinutes(20));
+            Assert.IsTrue(await worker.ProcessCandidateAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.IsFalse(await worker.ProcessCandidateAsync(CancellationToken.None).ConfigureAwait(false));
+
+            using var finalConnection = await OpenAsync(root).ConfigureAwait(false);
+            Assert.AreEqual(0L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'transient' AND state = 'abandoned';").ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM transient_worker_frames WHERE state = 'quarantined';").ConfigureAwait(false));
+            Assert.AreEqual(2L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM raw_capture_stage_events WHERE stage_key = 'causal-history-retired' AND state = 'optional-pressure' AND candidate_id = '';")
+                .ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarAsync(
+                finalConnection,
+                "SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 5;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM transient_candidates WHERE phase = 'finalized' AND source_hold_released = 1;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(
+                finalConnection,
+                "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task Edge_AgedOrphanRecoveryRejectionPreservesIdleHistoryCustody()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(),
+            "hvo-tr-r7-aged-orphan",
+            Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            var largeConfig = CreateConfiguration(width: 320, height: 320); // 204,800 B/frame
+            var smallConfig = CreateConfiguration(width: 192, height: 192); // 73,728 B/frame; 3 x 73,728 <= 350,000
+
+            using (var initialProvider = CreateProvider(
+                       root,
+                       timeProvider: time,
+                       optionalMaximumPendingCount: 8,
+                       optionalMaximumPendingBytes: 100_000_000))
+            {
+                initialProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(largeConfig);
+                await StageVirtualFramesAsync(
+                    initialProvider,
+                    largeConfig,
+                    epoch,
+                    frameCount: 2,
+                    candidatesPerFrame: static _ => (0, 0)).ConfigureAwait(false);
+                var worker = initialProvider.GetRequiredService<TransientWorkerService>();
+                Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+                Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+                Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            }
+            SqliteConnection.ClearAllPools();
+
+            // Simulate a persisted hard-pressure latch and tighten optional byte cap to 350,000 B (< 409,600 B idle history).
+            using (var setup = await OpenAsync(root).ConfigureAwait(false))
+            {
+                using var cmd = setup.CreateCommand();
+                cmd.CommandText = "UPDATE capture_lane_definitions SET pressure_state = 2 WHERE lane_name = 'transient';";
+                await cmd.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            SqliteConnection.ClearAllPools();
+
+            var distributionOptions = new CaptureDistributionOptions
+            {
+                OptionalMaximumPendingCount = 8,
+                OptionalMaximumPendingBytes = 350_000,
+                OptionalMaximumOldestAgeMinutes = 60,
+                PressureRecoveryPercent = 80
+            };
+            var laneDefinitions = new CaptureLanePolicy(Microsoft.Extensions.Options.Options.Create(new CameraAgentHostOptions
+            {
+                CaptureDistribution = distributionOptions,
+                TransientDetection = new TransientDetectionOptions { Mode = TransientOperatingMode.Edge }
+            })).Definitions;
+            var journal = new SqliteRawCaptureJournal(
+                Path.Combine(root, "journal", "raw-ingress.db"),
+                busyTimeoutSeconds: 5,
+                distributionOptions: distributionOptions,
+                utcNow: time.GetUtcNow);
+
+            static RawIngressJournalEntry CreateOrphanEntry(
+                string agentId,
+                long sequence,
+                DateTimeOffset durableIngressUtc)
+            {
+                var captureId = Guid.NewGuid();
+                var artifactId = Guid.NewGuid();
+                var manifestJson = Encoding.UTF8.GetBytes($"{{\"seq\":{sequence}}}");
+                var payloadHash = Convert.ToHexString(SHA256.HashData(manifestJson));
+                return new RawIngressJournalEntry(
+                    agentId,
+                    sequence,
+                    captureId,
+                    artifactId,
+                    payloadHash,
+                    CaptureContractJson.ComputeManifestSha256(manifestJson),
+                    payloadHash,
+                    PayloadLength: 73_728,
+                    PayloadRelativePath: $"raw/2025/01/15/{artifactId:N}.raw",
+                    SidecarRelativePath: $"raw/2025/01/15/{artifactId:N}.json",
+                    ManifestJson: manifestJson,
+                    ExposureStartedUtc: durableIngressUtc.AddSeconds(-1),
+                    DurableIngressUtc: durableIngressUtc);
+            }
+
+            // Case 1: Orphan aged past OptionalMaximumOldestAgeMinutes (61 min >= 60 min).
+            var agedHardEntry = CreateOrphanEntry(smallConfig.AgentId!, 3, time.GetUtcNow().AddMinutes(-61));
+            Assert.AreEqual(
+                RawIngressOutcome.Committed,
+                await journal.RecoverAsync(agedHardEntry, laneDefinitions, CancellationToken.None).ConfigureAwait(false));
+
+            // Case 2: Orphan in the recovery-threshold rejection band while prior pressure_state == 2 (50 min >= 48 min, < 60 min).
+            var agedRecoveryEntry = CreateOrphanEntry(smallConfig.AgentId!, 4, time.GetUtcNow().AddMinutes(-50));
+            Assert.AreEqual(
+                RawIngressOutcome.Committed,
+                await journal.RecoverAsync(agedRecoveryEntry, laneDefinitions, CancellationToken.None).ConfigureAwait(false));
+
+            using (var afterAged = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(2L, await ScalarAsync(
+                    afterAged,
+                    "SELECT COUNT(*) FROM capture_lane_work WHERE lane_name = 'transient' AND capture_sequence IN (3, 4) AND state = 'abandoned' AND failure_reason = 'optional-pressure';")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(2L, await ScalarAsync(
+                    afterAged,
+                    "SELECT COUNT(*) FROM raw_captures WHERE capture_sequence IN (1, 2) AND retention_hold = 1;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(2L, await ScalarAsync(
+                    afterAged,
+                    "SELECT COUNT(*) FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence IN (1, 2) AND f.state = 'history';")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterAged,
+                    "SELECT COUNT(*) FROM raw_capture_stage_events WHERE stage_key = 'causal-history-retired';")
+                    .ConfigureAwait(false));
+            }
+
+            // Case 3: A fresh non-aged fitting capture DOES retire Seq 1 and admits cleanly.
+            var freshEntry = CreateOrphanEntry(smallConfig.AgentId!, 5, time.GetUtcNow().AddSeconds(-5));
+            Assert.AreEqual(
+                RawIngressOutcome.Committed,
+                await journal.RecoverAsync(freshEntry, laneDefinitions, CancellationToken.None).ConfigureAwait(false));
+
+            using var afterFresh = await OpenAsync(root).ConfigureAwait(false);
+            Assert.AreEqual("pending", await ScalarStringAsync(
+                afterFresh,
+                "SELECT state FROM capture_lane_work WHERE lane_name = 'transient' AND capture_sequence = 5;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(
+                afterFresh,
+                "SELECT retention_hold FROM raw_captures WHERE capture_sequence = 1;").ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarAsync(
+                afterFresh,
+                "SELECT retention_hold FROM raw_captures WHERE capture_sequence = 2;").ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarAsync(
+                afterFresh,
+                "SELECT COUNT(*) FROM raw_capture_stage_events WHERE stage_key = 'causal-history-retired' AND state = 'optional-pressure';")
+                .ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
     public async Task Edge_FreshIngressAfterCountCeilingTighteningAndDrainAdvancesAcrossRestart(bool causalSatellites)
     {
         var root = Path.Combine(

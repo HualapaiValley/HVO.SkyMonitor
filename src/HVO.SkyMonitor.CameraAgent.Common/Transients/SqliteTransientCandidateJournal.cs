@@ -2536,33 +2536,9 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
     {
         var (count, bytes, oldest, quarantined, prior, _) = await ReadPressureTotalsAsync(
             connection, transaction, cancellationToken).ConfigureAwait(false);
-        var maximumCount = _required
-            ? _limits.RequiredMaximumPendingCount
-            : _limits.OptionalMaximumPendingCount;
-        var maximumBytes = _required
-            ? _limits.RequiredMaximumPendingBytes
-            : _limits.OptionalMaximumPendingBytes;
-        var maximumAge = _required
-            ? _limits.RequiredMaximumOldestAgeMinutes
-            : _limits.OptionalMaximumOldestAgeMinutes;
         var age = oldest is null ? TimeSpan.Zero : _timeProvider.GetUtcNow() - oldest.Value;
-        var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
-                   age >= TimeSpan.FromMinutes(maximumAge);
-        var recovered = TransientLanePressure.IsRecovered(
-            _required,
-            count,
-            bytes,
-            age,
-            quarantined,
-            maximumCount,
-            maximumBytes,
-            maximumAge,
-            _limits.PressureRecoveryPercent);
-        var warning = count * 100 >= (long)maximumCount * _limits.PressureRecoveryPercent ||
-                      CaptureLanePressureMath.IsAtOrAbovePercentage(
-                          bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
-                      age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
-        var next = hard || prior == 2 && !recovered ? 2 : warning ? 1 : 0;
+        var next = TransientLanePressure.ComputeNextPressureState(
+            _required, count, bytes, age, quarantined, prior, _limits);
         using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = "UPDATE capture_lane_definitions SET pressure_state = $pressure WHERE lane_name = 'transient';";
