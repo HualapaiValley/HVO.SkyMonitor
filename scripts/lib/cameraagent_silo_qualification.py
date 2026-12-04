@@ -4,6 +4,7 @@ import argparse
 import collections
 import contextlib
 import datetime as dt
+import errno
 import hashlib
 import http.client
 import inspect
@@ -1153,6 +1154,7 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     if args.phase == "campaign":
         require(lifecycle["inForce"] and not lifecycle["resumed"],
                 "installed CameraAgent did not retain its first-boot pause")
+    wait_healthy(docker, app, 120, "installed CameraAgent did not become healthy before first-resume")
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive
@@ -1346,6 +1348,28 @@ def wait_store(host, port):
     retry(ready, 45, "stock Silo did not reach readiness")
 
 
+def wait_healthy(docker, container, seconds=120, message="installed CameraAgent did not become healthy"):
+    def healthy():
+        item = docker.inspect("container", container)
+        state = item.get("State") if isinstance(item, dict) else None
+        require(isinstance(state, dict), f"{message} (missing container state)")
+        require(state.get("Running") is True, f"{message} (container is not running)")
+        health = state.get("Health")
+        if health is None:
+            return True
+        require(isinstance(health, dict), f"{message} (invalid container health state)")
+        status = health.get("Status")
+        if status in ("healthy", "none"):
+            return True
+        if status == "starting":
+            return None
+        if status == "unhealthy":
+            raise QualificationError(f"{message} (unhealthy)")
+        raise QualificationError(f"{message} (unexpected health status)")
+
+    retry(healthy, seconds, message)
+
+
 def replacement_restore(runner, docker, root, arch, state, agent, audit, evidence):
     source = root / "p"
     workspace = root / "replacement"
@@ -1376,11 +1400,13 @@ def replacement_restore(runner, docker, root, arch, state, agent, audit, evidenc
     write_camera_path(setting, INSTALLER_CAMERA_PATH)
     docker.run("container", "start", app)
     retry(agent.ready, 120, "primary did not become ready with the installer configuration before backup")
+    wait_healthy(docker, app, 120, "primary did not become healthy with the installer configuration before backup")
     sealed = call("backup", source)
     app = installed_application(docker)
     installed_camera_fixture(fixture_copy, source_instance, docker, app)
     docker.run("container", "start", app)
     retry(agent.ready, 120, "primary did not regain readiness with the campaign fixture after backup")
+    wait_healthy(docker, app, 120, "primary did not become healthy with the campaign fixture after backup")
     backup = sealed["backup"]
     require(SAFE_FILE.fullmatch(backup["archive"]) is not None and backup["archive"].endswith(".tar.gz"),
             "backup did not report a safe sealed archive name")
@@ -1428,6 +1454,7 @@ def replacement_restore(runner, docker, root, arch, state, agent, audit, evidenc
     docker.run("container", "start", app)
     first_boot = retry(restored.ready, 120, "replacement did not reach readiness with the campaign fixture")
     require(first_boot["inForce"] and not first_boot["resumed"], "replacement first-boot pause did not survive configuration")
+    wait_healthy(docker, app, 120, "replacement did not become healthy before first-resume")
     ready = time.monotonic()
     verify_publication(restored.s3, audit)
     cutoff = read_sql(restored.admissions, "SELECT MAX(raw_capture_row_id) AS cursor FROM raw_captures")[0]["cursor"]
@@ -1855,6 +1882,92 @@ def arguments(argv):
     return args
 
 
+def _open_directory(name, *, dir_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except PermissionError:
+        info = os.lstat(name, dir_fd=dir_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise
+        os.chmod(name, stat.S_IRWXU, dir_fd=dir_fd)
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if (info.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
+            os.fchmod(fd, stat.S_IRWXU)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _clear_directory(fd):
+    with os.scandir(fd) as entries:
+        children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    for name, is_dir in children:
+        if is_dir:
+            child_fd = _open_directory(name, dir_fd=fd)
+            try:
+                _clear_directory(child_fd)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+
+def remove_tree(path, boundary):
+    boundary = canonical(boundary, exists=False)
+    path = Path(path)
+    require(path.is_absolute() and path.is_relative_to(boundary), "removal path left the disposable root")
+    parts = path.relative_to(boundary).parts
+    require(all(part not in ("", ".", "..") for part in parts), "removal path left the disposable root")
+    if not parts:
+        try:
+            fd = _open_directory(boundary)
+        except FileNotFoundError:
+            return
+        try:
+            _clear_directory(fd)
+        finally:
+            os.close(fd)
+        os.rmdir(boundary)
+        return
+    try:
+        parent_fd = _open_directory(boundary)
+    except FileNotFoundError:
+        return
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = _open_directory(part, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise QualificationError("credential directory left the disposable root") from error
+                raise
+            os.close(parent_fd)
+            parent_fd = next_fd
+        leaf = parts[-1]
+        try:
+            info = os.lstat(leaf, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(info.st_mode):
+            leaf_fd = _open_directory(leaf, dir_fd=parent_fd)
+            try:
+                _clear_directory(leaf_fd)
+            finally:
+                os.close(leaf_fd)
+            os.rmdir(leaf, dir_fd=parent_fd)
+        else:
+            os.unlink(leaf, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def cleanup_run(docker, root, instance):
     try:
         docker.cleanup()
@@ -1870,17 +1983,11 @@ def cleanup_run(docker, root, instance):
         failure = False
         for directory in directories:
             try:
-                require(directory.parent.resolve().is_relative_to(root), "credential directory left the disposable root")
-                if directory.is_symlink():
-                    directory.unlink()
-                else:
-                    shutil.rmtree(directory)
-            except FileNotFoundError:
-                pass
+                remove_tree(directory, root)
             except (OSError, QualificationError):
                 failure = True
         require(not failure, "qualification credential scrub did not complete")
-    shutil.rmtree(root)
+    remove_tree(root, root)
 
 
 def check_python():

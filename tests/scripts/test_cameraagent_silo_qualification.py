@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import tarfile
 import tempfile
@@ -513,6 +514,100 @@ class StartupTests(unittest.TestCase):
         restart.assert_called_once()
         self.assertEqual((2, 10), (result["pages"], result["verifiedBytes"]))
 
+    def test_wait_healthy_retries_starting_until_healthy(self):
+        docker = Mock()
+        docker.inspect.side_effect = [
+            {"State": {"Running": True, "Health": {"Status": "starting"}}},
+            {"State": {"Running": True, "Health": {"Status": "starting"}}},
+            {"State": {"Running": True, "Health": {"Status": "healthy"}}},
+        ]
+        with patch.object(qualification.time, "sleep") as sleep:
+            qualification.wait_healthy(docker, "app", 30, "app never healthy")
+        self.assertEqual([call("container", "app")] * 3, docker.inspect.call_args_list)
+        self.assertEqual(2, sleep.call_count)
+
+    def test_wait_healthy_accepts_running_container_without_healthcheck(self):
+        for state in ({"Running": True}, {"Running": True, "Health": None},
+                      {"Running": True, "Health": {"Status": "none"}}):
+            with self.subTest(state=state):
+                docker = Mock()
+                docker.inspect.return_value = {"State": state}
+                with patch.object(qualification.time, "sleep") as sleep:
+                    qualification.wait_healthy(docker, "app", 30, "app never healthy")
+                docker.inspect.assert_called_once_with("container", "app")
+                sleep.assert_not_called()
+
+    def test_wait_healthy_fails_fast_when_unhealthy_stopped_or_invalid(self):
+        cases = (
+            ({"State": {"Running": True, "Health": {"Status": "unhealthy"}}}, "unhealthy"),
+            ({"State": {"Running": False, "Health": {"Status": "starting"}}}, "not running"),
+            ({"State": {"Running": False}}, "not running"),
+            ({"State": {"Running": True, "Health": {"Status": "bogus"}}}, "unexpected health status"),
+            ({"State": {"Running": True, "Health": "bad"}}, "invalid container health state"),
+            ({}, "missing container state"),
+        )
+        for inspected, message in cases:
+            with self.subTest(inspected=inspected):
+                docker = Mock()
+                docker.inspect.return_value = inspected
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(QualificationError, message):
+                    qualification.wait_healthy(docker, "app", 30, "app health failed")
+                docker.inspect.assert_called_once_with("container", "app")
+                sleep.assert_not_called()
+
+    def test_install_release_waits_for_docker_healthy_before_first_resume(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            boot = root / "boot-id"
+            boot.write_text("boot-1\n")
+            order = []
+            docker = Mock()
+            health_states = iter(("starting", "healthy"))
+
+            def docker_run(*args, **_kwargs):
+                if args[:3] == ("container", "start", "app"):
+                    order.append("start")
+                return ""
+
+            def docker_inspect(kind, identity):
+                self.assertEqual(("container", "app"), (kind, identity))
+                status = next(health_states)
+                order.append(f"inspect:{status}")
+                return {"State": {"Running": True, "Health": {"Status": status}}}
+
+            docker.run.side_effect = docker_run
+            docker.inspect.side_effect = docker_inspect
+            agent = Mock()
+            agent.sample.return_value = []
+
+            def ready():
+                order.append("ready")
+                return {"inForce": True, "resumed": False}
+
+            agent.ready.side_effect = ready
+
+            def run_installer(_runner, _docker, _path, args, _log):
+                order.append(f"installer:{args[0]}")
+
+            args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
+                                   archive_profile=None, phase="campaign", camera_config=str(root / "camera.json"))
+            with patch.multiple(
+                qualification,
+                verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                free_port=Mock(return_value=12345),
+                installer=Mock(side_effect=run_installer),
+                installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
+                installed_application=Mock(return_value="app"),
+                campaign_installation=Mock(return_value={}),
+                installed_camera_fixture=Mock(return_value={}),
+                BOOT_ID=boot,
+            ), patch.object(qualification.time, "sleep"):
+                qualification.install_release(args, Mock(), docker, root, "amd64",
+                                              "12345678-1234-1234-1234-123456789abc", "inv")
+            self.assertEqual(["installer:install", "start", "ready", "inspect:starting",
+                              "inspect:healthy", "installer:first-resume"], order)
+
 
 class InstalledFixtureTests(unittest.TestCase):
     instance = "12345678-1234-1234-1234-123456789abc"
@@ -569,7 +664,11 @@ class InstalledFixtureTests(unittest.TestCase):
         restored.ready.return_value = {"inForce": True, "resumed": False}
         steps = []
         backup_order = []
+        health_order = []
         write = qualification.write_camera_path
+        health_polls = {"primary": iter(("starting", "healthy", "starting", "healthy")),
+                        "replacement": iter(("starting", "healthy"))}
+        in_health_wait = {"primary": False, "replacement": False}
 
         def docker_run(*args, **_kwargs):
             if args[:3] == ("container", "stop", "primary"):
@@ -578,6 +677,18 @@ class InstalledFixtureTests(unittest.TestCase):
                 backup_order.append(("start", self.setting.read_text()))
             return "disposable-daemon"
 
+        def docker_inspect(kind, identity):
+            self.assertEqual("container", kind)
+            if in_health_wait.get(identity):
+                status = next(health_polls[identity])
+                health_order.append((identity, status))
+                if status == "healthy":
+                    in_health_wait[identity] = False
+                    if identity == "primary":
+                        backup_order.append(("healthy", self.setting.read_text()))
+                return {"State": {"Running": True, "Health": {"Status": status}}}
+            return {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+
         def write_setting(path, value):
             if path == self.setting:
                 backup_order.append(("swap", value))
@@ -585,10 +696,17 @@ class InstalledFixtureTests(unittest.TestCase):
 
         def ready():
             backup_order.append(("ready", self.setting.read_text()))
+            in_health_wait["primary"] = True
             return {"seeded": True}
 
+        def replacement_ready():
+            in_health_wait["replacement"] = True
+            return {"inForce": True, "resumed": False}
+
         self.docker.run.side_effect = docker_run
+        self.docker.inspect.side_effect = docker_inspect
         agent.ready.side_effect = ready
+        restored.ready.side_effect = replacement_ready
 
         def run_installer(_runner, _docker, _executable, args, _log, *, read):
             command = args[0]
@@ -597,7 +715,7 @@ class InstalledFixtureTests(unittest.TestCase):
                 backup_order.append(("backup", self.setting.read_text()))
                 self.assertEqual([("stop", qualification.FIXTURE_CAMERA_PATH)] +
                                  [(step, qualification.INSTALLER_CAMERA_PATH)
-                                  for step in ("swap", "start", "ready", "backup")], backup_order)
+                                  for step in ("swap", "start", "ready", "healthy", "backup")], backup_order)
                 agent.api.assert_not_called()
                 backup = backup_path
                 backup.parent.mkdir(parents=True)
@@ -615,8 +733,8 @@ class InstalledFixtureTests(unittest.TestCase):
                 self.assertEqual(b"{}", (target / "backups/fixture.tar.gz.json").read_bytes())
                 return {"state": "restoring"}
             if command == "silo-retire-primary":
-                self.assertEqual([(step, qualification.FIXTURE_CAMERA_PATH) for step in ("swap", "start", "ready")],
-                                 backup_order[-3:])
+                self.assertEqual([(step, qualification.FIXTURE_CAMERA_PATH) for step in ("swap", "start", "ready", "healthy")],
+                                 backup_order[-4:])
                 self.assertEqual(qualification.FIXTURE_CAMERA_PATH, self.setting.read_text())
                 return {"retirementDirectory": str(retirement), "retirementSha256": "a" * 64,
                         "admissionsAfterCutoff": 0}
@@ -631,6 +749,9 @@ class InstalledFixtureTests(unittest.TestCase):
             self.assertEqual("first-resume", command)
             self.assertEqual(qualification.FIXTURE_CAMERA_PATH, target_setting.read_text())
             self.assertEqual(fixture["cameraFixtureSha256"], digest(target_instance / qualification.FIXTURE_CAMERA_FILE))
+            self.assertEqual([("primary", "starting"), ("primary", "healthy"),
+                              ("primary", "starting"), ("primary", "healthy"),
+                              ("replacement", "starting"), ("replacement", "healthy")], health_order)
             restored.ready.assert_called_once()
 
         backup_path = source / "backups/fixture.tar.gz"
@@ -638,7 +759,8 @@ class InstalledFixtureTests(unittest.TestCase):
                             installed_application=Mock(side_effect=["primary", "primary", "replacement"]),
                             installed_agent=Mock(return_value=(restored, None, None, None)),
                             read_sql=Mock(return_value=[{"cursor": 3}]), admissions=Mock(return_value=[{}]),
-                            verify_publication=Mock(), write_camera_path=Mock(side_effect=write_setting)):
+                            verify_publication=Mock(), write_camera_path=Mock(side_effect=write_setting)), \
+                patch.object(qualification.time, "sleep"):
             qualification.replacement_restore(Mock(), self.docker, self.root, "amd64",
                                               {"instance": self.instance, "source": fixture}, agent, {}, evidence)
         self.assertEqual(["backup", "silo-verify-backup", "silo-stage-recovery", "silo-retire-primary",
@@ -743,6 +865,96 @@ class ScopeTests(unittest.TestCase):
                 qualification.cleanup_run(docker, root, "instance")
             self.assertEqual([root / "retained-data"], list(root.rglob("retained-data")))
             self.assertEqual([], list(root.rglob("private")))
+
+    def test_cleanup_run_removes_read_only_catalog_and_credential_trees(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            version = root / "p/catalogs/hyg-v44-production/versions/hyg-v4.4-p4-s3-r1"
+            version.mkdir(parents=True)
+            database = version / "hyg_v44.sqlite"
+            manifest = version / "manifest.json"
+            database.write_bytes(b"sqlite")
+            manifest.write_text("{}")
+            database.chmod(0o444)
+            manifest.chmod(0o444)
+            version.chmod(0o555)
+            version.parent.chmod(0o555)
+            (root / "p/catalogs/hyg-v44-production/current").symlink_to("versions/hyg-v4.4-p4-s3-r1")
+
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "nested").write_text("x")
+            locked.chmod(0o000)
+
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            token = secrets / "LifecycleControl__Token"
+            token.write_text("secret")
+            token.chmod(0o400)
+            secrets.chmod(0o500)
+            secrets.parent.chmod(0o555)
+
+            qualification.cleanup_run(Mock(), root, "instance")
+            self.assertFalse(root.exists())
+
+    def test_cleanup_run_scrubs_read_only_credentials_when_docker_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            docker = Mock()
+            docker.cleanup.side_effect = QualificationError("Docker unavailable")
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            (secrets / "private").write_text("token")
+            (secrets / "private").chmod(0o400)
+            secrets.chmod(0o555)
+            secrets.parent.chmod(0o555)
+            secrets.parent.parent.chmod(0o555)
+            (root / "retained-data").write_text("keep")
+            with self.assertRaisesRegex(QualificationError, "Docker unavailable"):
+                qualification.cleanup_run(docker, root, "instance")
+            self.assertFalse((root / "p/cameraagents/instance/config").exists())
+            self.assertEqual("keep", (root / "retained-data").read_text())
+
+    def test_cleanup_run_never_follows_or_chmods_external_symlinks(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            outside = base / "outside"
+            outside.mkdir()
+            keep = outside / "keep.txt"
+            keep.write_text("keep")
+            keep.chmod(0o444)
+            outside.chmod(0o555)
+            try:
+                root = base / "run-leaf"
+                root.mkdir()
+                (root / "docker").symlink_to(outside)
+                (root / "escape").symlink_to(outside)
+                qualification.cleanup_run(Mock(), root, "instance")
+                self.assertFalse(root.exists())
+                self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+
+                escaped = base / "run-parent"
+                escaped.mkdir()
+                (escaped / "p").symlink_to(outside)
+                with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                    qualification.cleanup_run(Mock(), escaped, "instance")
+                self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+
+                with self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                    qualification.remove_tree(outside, escaped)
+                with self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                    qualification.remove_tree(escaped / "a/../outside", escaped)
+                symlink_root = base / "root-link"
+                symlink_root.symlink_to(outside)
+                with self.assertRaisesRegex(QualificationError, "absolute and canonical"):
+                    qualification.remove_tree(symlink_root, symlink_root)
+                self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+            finally:
+                outside.chmod(0o700)
+                keep.chmod(0o600)
 
 
 class RecoveryTests(unittest.TestCase):
@@ -1836,7 +2048,10 @@ class ReleaseTests(unittest.TestCase):
         verify_evidence = self.root / "verify-evidence"
         boot = self.root / "boot-id"
         boot.write_text("before-cut\n")
-        docker = Mock(native_arch=Mock(return_value="amd64"))
+        docker = Mock(native_arch=Mock(return_value="amd64"), inspect=Mock(side_effect=[
+            {"State": {"Running": True, "Health": {"Status": "starting"}}},
+            {"State": {"Running": True, "Health": {"Status": "healthy"}}},
+        ]))
         agent = Mock(admissions=run / "journal.db")
         agent.sample.side_effect = [[], KeyboardInterrupt]
         installed = Mock(return_value=(agent, "silo", {"osync": "on"}, "image"))
@@ -1848,6 +2063,7 @@ class ReleaseTests(unittest.TestCase):
             installer=Mock(), installed_agent=installed, installed_application=Mock(return_value="app"),
             campaign_installation=Mock(return_value={}), installed_camera_fixture=Mock(return_value={}),
             verify=verify, cleanup_run=cleanup))
+        self.enterContext(patch.object(qualification.time, "sleep"))
 
         arm_args = [*common, flag, "--phase", "arm", "--camera-config", "fixture", "--fault-window", "staging",
                     "--witness", "-", "--output", str(arm_evidence)]
