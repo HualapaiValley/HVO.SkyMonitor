@@ -4,11 +4,17 @@ import argparse
 import collections
 import contextlib
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import errno
 import hashlib
+import html
 import http.client
+from http.cookies import CookieError, SimpleCookie
 import inspect
+import io
+import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +47,7 @@ PROJECT = "HualapaiValley/HVO.SkyMonitor"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 APP = "HVO.SkyMonitor.CameraAgent"
 LIFECYCLE = "/api/internal/deployment/lifecycle"
+OWNER_EMAIL = "qualification@example.test"
 SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 INSTALLER_CAMERA_PATH = "/app/cameraagent.deploy.json"
 FIXTURE_CAMERA_PATH = "/app/data/raw/qualification-camera.json"
@@ -49,6 +56,94 @@ WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
 CHECKPOINT_HEARTBEAT_SECONDS = 1
 # Allow another second for observation, delivery and clock skew.
 MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
+OPERATOR_MAX_RESPONSE_BYTES = 1024 * 1024
+OPERATOR_READ_CHUNK_BYTES = 16384
+OPERATOR_REQUEST_TIMEOUT_SECONDS = 15
+OPERATOR_ACTIVATION_TIMEOUT_SECONDS = 240
+OPERATOR_RETRY_INTERVAL_SECONDS = 0.2
+OPERATOR_TRANSIENT_ERRNOS = frozenset({
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.EPIPE,
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+})
+ANTIFORGERY_INPUT_PATTERN = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
+ANTIFORGERY_ATTR_PATTERN = re.compile(r'([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+TIMESPAN_PATTERN = re.compile(
+    r"\A(-)?(?:([0-9]+)\.)?([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,7}))?\Z",
+    re.ASCII,
+)
+TIMEONLY_PATTERN = re.compile(r"\A([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,7}))?)?\Z", re.ASCII)
+DATEONLY_PATTERN = re.compile(r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})\Z", re.ASCII)
+CENTERED_CAMERA_ID_PATTERN = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
+JSON_INT_PATTERN = re.compile(r"\A[+-]?[0-9]+\Z", re.ASCII)
+JSON_NUMBER_PATTERN = re.compile(
+    r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z",
+    re.ASCII,
+)
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+
+SENSOR_COLOR_MODES = {"mono": 0, "color": 1}
+CAMERA_PIXEL_FORMAT_ENUM = {"mono8": 0, "mono16": 1, "rgb24": 2, "bayerrggb16": 3, "bayerrggb8": 4}
+SENSOR_RESPONSE_MODES = {"unspecified": 0, "monochrome": 1, "renderedrgb": 2, "bayerraw": 3}
+SAMPLE_BYTE_ORDERS = {"littleendian": 0, "bigendian": 1}
+LENS_KINDS = {"unspecified": 0, "fisheye": 1, "rectilinear": 2, "telescope": 3}
+FRAME_BINNING_ALGORITHMS = {"identityv1": 0, "chargesumv1": 1, "digitalsumv1": 2, "digitalaveragev1": 3}
+FRAME_SAMPLE_PACKINGS = {"bytealigned": 0, "packed": 1}
+FRAME_STORED_CODE_TRANSFORMS = {
+    "identityv1": 0,
+    "rightalignedv1": 1,
+    "leftshiftedv1": 2,
+    "fullrangescaledv1": 3,
+    "opaquecontainerv1": 4,
+}
+FRAME_LEVEL_CODE_SPACES = {"nativesample": 0, "storedcontainer": 1}
+CFA_PATTERNS = {"none": 0, "rggb": 1}
+CAPTURE_CADENCE_MODES = {"minimumstartinterval": 0, "continuous": 1}
+DAYS_OF_WEEK = {
+    "sunday": 0,
+    "monday": 1,
+    "tuesday": 2,
+    "wednesday": 3,
+    "thursday": 4,
+    "friday": 5,
+    "saturday": 6,
+}
+SCHEDULE_BOUNDARY_KINDS = {
+    "fixedlocaltime": 0,
+    "sunrise": 1,
+    "sunset": 2,
+    "civildawn": 3,
+    "civildusk": 4,
+    "nauticaldawn": 5,
+    "nauticaldusk": 6,
+    "astronomicaldawn": 7,
+    "astronomicaldusk": 8,
+}
+HORIZON_OBSTRUCTION_SOURCES = {"manual": 0, "synthetic": 1}
+EXPOSURE_GAIN_PREFERENCES = {"exposurefirst": 0, "gainfirst": 1}
+AUTOMATIC_CONTROL_OWNERSHIPS = {
+    "unspecified": 0,
+    "disabled": 1,
+    "cameranative": 2,
+    "hostmetered": 3,
+}
+CAPTURE_METERING_CFA_SELECTIONS = {
+    "none": 0,
+    "red": 1,
+    "greenonredrow": 2,
+    "greenonbluerow": 4,
+    "blue": 8,
+    "green": 6,
+    "all": 15,
+}
+CAPTURE_METERING_CFA_ALL_MASK = 15
+TEMPERATURE_CONTROL_MODES = {"unspecified": 0, "disabled": 1, "target": 2}
+CAMERA_FEATURE_DIRECTIVES = {"unspecified": 0, "disabled": 1, "enabled": 2}
 
 
 def utc():
@@ -144,8 +239,9 @@ def configure_scene(root, color, cadence):
 
 
 class Agent:
-    def __init__(self, raw, port, token, s3):
+    def __init__(self, raw, port, token, s3, *, host="127.0.0.1"):
         self.raw = raw
+        self.host = str(_parse_loopback_ip(host))
         self.port = port
         self.token = token
         self.s3 = s3
@@ -153,15 +249,43 @@ class Agent:
         self.catalog = raw / ".silo/catalog-index.db"
         self.publisher = raw / ".silo/publication-state.db"
 
-    def api(self, route, *, method="GET", payload=None, bounded=15):
-        client = http.client.HTTPConnection("localhost", self.port, timeout=bounded)
+    def api(self, route, *, method="GET", payload=None, bounded=15, deadline=None):
+        now = time.monotonic()
+        request_deadline = now + bounded
+        if deadline is not None:
+            request_deadline = min(request_deadline, deadline)
+        if request_deadline <= now:
+            raise TimeoutError("deadline elapsed")
+        client = _DeadlineHTTPConnection(self.host, self.port, deadline=request_deadline)
         headers = {"X-HVO-Installation-Token": self.token, "Content-Type": "application/json"}
+        response = None
         try:
             client.request(method, route, encode(payload) if payload is not None else None, headers)
             response = client.getresponse()
-            return response.status, response.read(16 * 1024 * 1024)
+            limit = 16 * 1024 * 1024
+            chunks = []
+            total = 0
+            while total < limit:
+                if response.isclosed():
+                    break
+                if time.monotonic() >= request_deadline:
+                    raise TimeoutError("deadline elapsed")
+                chunk = response.read1(min(64 * 1024, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if time.monotonic() > request_deadline:
+                    raise TimeoutError("deadline elapsed")
+            if time.monotonic() > request_deadline:
+                raise TimeoutError("deadline elapsed")
+            return response.status, b"".join(chunks)
         finally:
-            client.close()
+            if response is not None:
+                with contextlib.suppress(OSError):
+                    response.close()
+            with contextlib.suppress(OSError):
+                client.close()
 
     def archive_exact(self, receipt, member):
         client = http.client.HTTPConnection("localhost", self.port, timeout=30)
@@ -184,11 +308,19 @@ class Agent:
         finally:
             client.close()
 
-    def ready(self):
-        status, content = self.api(LIFECYCLE + "/first-boot", bounded=2)
+    def ready(self, *, deadline=None):
+        def _call(route):
+            if deadline is None:
+                return self.api(route, bounded=2)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("deadline elapsed")
+            return self.api(route, bounded=min(2.0, remaining), deadline=deadline)
+
+        status, content = _call(LIFECYCLE + "/first-boot")
         if status != 200 or not self.catalog.is_file():
             return None
-        health, body = self.api("/health", bounded=2)
+        health, body = _call("/health")
         # Optional archive degradation does not prevent local Silo readiness.
         if health in (200, 503) and body and any(
                 check["name"] == "silo-storage" and check["status"] == "Healthy" for check in json.loads(body)["checks"]):
@@ -946,8 +1078,23 @@ def installed_camera_fixture(config_path, instance_root, docker, app):
             config["centeredExposure"]["executionVersion"] == "cameraagent-centered-exposure-v1",
             "release campaign requires a centered VirtualSky site fixture")
     profiles = config["schedule"]["setpointProfiles"]
-    require(profiles and all(profile["captureInterval"] == "00:00:20" for profile in profiles),
-            "release campaign requires a 20-second cadence for every scheduled profile")
+    require(
+        profiles and all(
+            isinstance(profile, dict)
+            and _parse_timespan_ticks(
+                profile.get("captureInterval"), "fixture schedule.setpointProfiles.captureInterval"
+            ) == 20 * 10_000_000
+            and _get_enum_default(
+                profile,
+                "cadenceMode",
+                CAPTURE_CADENCE_MODES["minimumstartinterval"],
+                CAPTURE_CADENCE_MODES,
+                "fixture schedule.setpointProfiles.cadenceMode",
+            ) == CAPTURE_CADENCE_MODES["minimumstartinterval"]
+            for profile in profiles
+        ),
+        "release campaign requires a 20-second MinimumStartInterval cadence for every scheduled profile",
+    )
     pixel = config["rig"]["sensor"]["pixelFormat"]
     require(pixel in CAMERA_PIXEL_FORMATS, "release fixture must use mono or Bayer input")
     private(canonical(instance_root / "config/camera-module.json"), directory=False)
@@ -1120,6 +1267,1831 @@ class Archive:
                 "archiveBacklogRemaining": final["backlogCount"], "archiveCatchUpWindow": window}
 
 
+def _reject_non_json_constant(token):
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _parse_json_object(body, message):
+    try:
+        text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+        value = json.loads(text, parse_constant=_reject_non_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise QualificationError(message) from error
+    require(isinstance(value, dict), message)
+    return value
+
+
+def _has_control_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _extract_antiforgery_token(body, context):
+    try:
+        document = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+    except UnicodeDecodeError:
+        raise QualificationError(f"{context} response was not valid UTF-8") from None
+    for tag in ANTIFORGERY_INPUT_PATTERN.finditer(document):
+        attrs = {}
+        for match in ANTIFORGERY_ATTR_PATTERN.finditer(tag.group(0)):
+            raw = match.group(2) if match.group(2) is not None else match.group(3)
+            attrs[match.group(1).lower()] = html.unescape(raw)
+        if attrs.get("name") == "__RequestVerificationToken":
+            token = attrs.get("value")
+            if token and not _has_control_chars(token):
+                return token
+    raise QualificationError(f"{context} did not include a valid antiforgery token")
+
+
+def _validate_local_redirect(location, host, port, message):
+    require(isinstance(location, str) and bool(location), message)
+    require(not _has_control_chars(location) and "\\" not in location and not location.startswith("//"), message)
+    parsed = urlsplit(location)
+    if parsed.scheme or parsed.netloc:
+        require(
+            parsed.scheme.lower() == "http"
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.hostname is not None
+            and parsed.hostname.lower() == host.lower(),
+            message,
+        )
+        try:
+            target_port = parsed.port if parsed.port is not None else 80
+        except ValueError:
+            raise QualificationError(message) from None
+        require(target_port == port, message)
+        path = parsed.path or "/"
+    else:
+        path = parsed.path or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+    return path
+
+
+def _generate_owner_password(prefix, *, exclude=None):
+    while True:
+        candidate = f"{prefix}{secrets.token_urlsafe(24)}Aa"
+        if candidate != exclude:
+            return candidate
+
+
+@contextlib.contextmanager
+def _private_password_file(directory, password):
+    path = directory / f".owner-password-{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            fd = -1
+            output.write((password + "\n").encode("utf-8"))
+            output.flush()
+            os.fsync(output.fileno())
+        sync_directory(directory)
+        yield path
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing a strict monotonic wall-clock deadline on every I/O call."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+
+    def _apply_deadline(self):
+        if self._sock.fileno() < 0:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline elapsed")
+        self._sock.settimeout(max(1e-6, remaining))
+        return remaining
+
+    def recv(self, bufsize, flags=0):
+        self._apply_deadline()
+        data = self._sock.recv(bufsize, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("deadline elapsed")
+        return data
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        self._apply_deadline()
+        count = self._sock.recv_into(buffer, nbytes, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("deadline elapsed")
+        return count
+
+    def send(self, data, flags=0):
+        self._apply_deadline()
+        sent = self._sock.send(data, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("deadline elapsed")
+        return sent
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data)
+        total = len(view)
+        offset = 0
+        while offset < total:
+            self._apply_deadline()
+            sent = self._sock.send(view[offset:], flags)
+            if sent == 0:
+                raise BrokenPipeError("socket connection broken during sendall")
+            offset += sent
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("deadline elapsed")
+
+    def makefile(self, mode="rb", buffering=None, *, encoding=None, errors=None, newline=None):
+        if mode != "rb" or encoding is not None or errors is not None or newline is not None:
+            return self._sock.makefile(mode, buffering, encoding=encoding, errors=errors, newline=newline)
+        raw = socket.SocketIO(self, "r")
+        self._sock._io_refs += 1
+        if buffering is None or buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            return raw
+        return io.BufferedReader(raw, buffering)
+
+    def _decref_socketios(self):
+        self._sock._decref_socketios()
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def setsockopt(self, *args, **kwargs):
+        return self._sock.setsockopt(*args, **kwargs)
+
+    def settimeout(self, timeout):
+        if self._sock.fileno() < 0:
+            return
+        self._sock.settimeout(timeout)
+
+    def close(self):
+        self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _parse_loopback_ip(host):
+    require(isinstance(host, str) and bool(host), "CameraAgent operator host must be a numeric loopback IP address")
+    stripped = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    require("%" not in stripped, "CameraAgent operator host must be a numeric loopback IP address without a scope ID")
+    try:
+        address = ipaddress.ip_address(stripped)
+    except ValueError:
+        raise QualificationError("CameraAgent operator host must be a numeric loopback IP address") from None
+    require(getattr(address, "scope_id", None) is None,
+            "CameraAgent operator host must be a numeric loopback IP address without a scope ID")
+    require(address.is_loopback, "CameraAgent operator host must be a loopback IP address")
+    return address
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection whose connect, send, header parsing, chunk framing, and body reads share one deadline."""
+
+    def __init__(self, host, port, *, deadline):
+        self._loopback_address = _parse_loopback_ip(host)
+        self._deadline = deadline
+        remaining = max(1e-6, deadline - time.monotonic())
+        super().__init__(str(self._loopback_address), port, timeout=remaining)
+
+    def connect(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline elapsed")
+        address = _parse_loopback_ip(self.host)
+        family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        target = (str(address), self.port, 0, 0) if address.version == 6 else (str(address), self.port)
+        sys.audit("http.client.connect", self, self.host, self.port)
+        raw_sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            raw_sock.settimeout(max(1e-6, remaining))
+            if self.source_address:
+                raw_sock.bind(self.source_address)
+            raw_sock.connect(target)
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as error:
+                if error.errno != errno.ENOPROTOOPT:
+                    raise
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("deadline elapsed")
+        except BaseException:
+            raw_sock.close()
+            raise
+        self.sock = _DeadlineSocket(raw_sock, self._deadline)
+
+
+class _OwnerOperatorClient:
+    def __init__(self, host, port, *, deadline, request_timeout=OPERATOR_REQUEST_TIMEOUT_SECONDS):
+        self.host = str(_parse_loopback_ip(host))
+        self.port = port
+        self.deadline = deadline
+        self.request_timeout = request_timeout
+        self._cookies = {}
+
+    def _update_cookies(self, headers):
+        set_cookies = headers.get_all("Set-Cookie") or []
+        now = dt.datetime.now(dt.timezone.utc)
+        for header in set_cookies:
+            jar = SimpleCookie()
+            try:
+                jar.load(header)
+            except CookieError:
+                raise QualificationError("CameraAgent returned an invalid session cookie") from None
+            for name, morsel in jar.items():
+                max_age = morsel["max-age"]
+                if max_age:
+                    try:
+                        if int(max_age) <= 0:
+                            self._cookies.pop(name, None)
+                            continue
+                    except ValueError:
+                        pass
+                expires = morsel["expires"]
+                if expires:
+                    try:
+                        expiry = parsedate_to_datetime(expires)
+                        if expiry.tzinfo is None:
+                            expiry = expiry.replace(tzinfo=dt.timezone.utc)
+                        if expiry <= now:
+                            self._cookies.pop(name, None)
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                value = morsel.value
+                require(not _has_control_chars(name) and not _has_control_chars(value),
+                        "CameraAgent returned an invalid session cookie")
+                self._cookies[name] = value
+
+    @staticmethod
+    def _is_transient_transport_error(error):
+        if isinstance(error, (ConnectionRefusedError, ConnectionResetError, BrokenPipeError,
+                              http.client.RemoteDisconnected, http.client.BadStatusLine)):
+            return True
+        if isinstance(error, OSError) and getattr(error, "errno", None) in OPERATOR_TRANSIENT_ERRNOS:
+            return True
+        return False
+
+    def _sleep_within_deadline(self, step, *, status=None):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            suffix = f" (HTTP {status})" if status is not None else ""
+            raise QualificationError(f"CameraAgent operator {step} deadline elapsed{suffix}")
+        time.sleep(min(OPERATOR_RETRY_INTERVAL_SECONDS, remaining))
+        if time.monotonic() >= self.deadline:
+            suffix = f" (HTTP {status})" if status is not None else ""
+            raise QualificationError(f"CameraAgent operator {step} deadline elapsed{suffix}")
+
+    def request(self, method, route, *, body=None, content_type=None, extra_headers=None,
+                timeout=None, step="request", retry_transient=None):
+        if retry_transient is None:
+            retry_transient = method.upper() == "GET"
+        per_request_timeout = self.request_timeout if timeout is None else timeout
+        while True:
+            now = time.monotonic()
+            remaining = self.deadline - now
+            require(remaining > 0, f"CameraAgent operator {step} deadline elapsed")
+            request_deadline = min(self.deadline, now + per_request_timeout)
+            bounded_by_deadline = request_deadline == self.deadline
+            headers = {}
+            if self._cookies:
+                headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in self._cookies.items())
+            if content_type is not None:
+                headers["Content-Type"] = content_type
+            if extra_headers:
+                headers.update(extra_headers)
+            connection = _DeadlineHTTPConnection(self.host, self.port, deadline=request_deadline)
+            response = None
+            try:
+                connection.request(method, route, body=body, headers=headers)
+                response = connection.getresponse()
+                chunks = []
+                total = 0
+                limit = OPERATOR_MAX_RESPONSE_BYTES + 1
+                while total < limit:
+                    if response.isclosed():
+                        break
+                    now = time.monotonic()
+                    require(now < self.deadline, f"CameraAgent operator {step} deadline elapsed")
+                    if now >= request_deadline:
+                        raise TimeoutError("request timeout elapsed")
+                    to_read = min(OPERATOR_READ_CHUNK_BYTES, limit - total)
+                    chunk = response.read1(to_read)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    require(total <= OPERATOR_MAX_RESPONSE_BYTES,
+                            f"CameraAgent operator {step} response exceeded its size bound")
+                    now = time.monotonic()
+                    require(now <= self.deadline, f"CameraAgent operator {step} deadline elapsed")
+                    if now > request_deadline:
+                        raise TimeoutError("request timeout elapsed")
+                require(time.monotonic() <= self.deadline, f"CameraAgent operator {step} deadline elapsed")
+                payload = b"".join(chunks)
+                if retry_transient and response.status == 503:
+                    self._sleep_within_deadline(step, status=503)
+                    continue
+                self._update_cookies(response.headers)
+                return response.status, response.headers, payload
+            except QualificationError:
+                raise
+            except (TimeoutError, socket.timeout):
+                if time.monotonic() >= self.deadline or (bounded_by_deadline and self.deadline - time.monotonic() < 0.05):
+                    raise QualificationError(f"CameraAgent operator {step} deadline elapsed") from None
+                raise QualificationError(f"CameraAgent operator {step} timed out") from None
+            except (OSError, http.client.HTTPException) as error:
+                if time.monotonic() >= self.deadline:
+                    raise QualificationError(f"CameraAgent operator {step} deadline elapsed") from None
+                if retry_transient and self._is_transient_transport_error(error):
+                    self._sleep_within_deadline(step)
+                    continue
+                raise QualificationError(f"CameraAgent operator {step} failed due to a transport error") from None
+            finally:
+                if response is not None:
+                    with contextlib.suppress(OSError):
+                        response.close()
+                with contextlib.suppress(OSError):
+                    connection.close()
+
+
+def _parse_enum_value(value, mapping, label):
+    if type(value) is int and value in mapping.values():
+        return value
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in mapping:
+            return mapping[key]
+    raise QualificationError(f"{label} has an unsupported enum value")
+
+
+def _parse_flags_enum_value(value, mapping, all_mask, label):
+    if type(value) is int and value >= 0 and (value & ~all_mask) == 0:
+        return value
+    if isinstance(value, str):
+        parts = [part.strip().lower() for part in value.split(",")]
+        require(bool(parts) and all(part in mapping for part in parts),
+                f"{label} has an unsupported flags enum value")
+        combined = 0
+        for part in parts:
+            combined |= mapping[part]
+        return combined
+    raise QualificationError(f"{label} has an unsupported flags enum value")
+
+
+def _parse_timespan_ticks(value, label):
+    require(isinstance(value, str), f"{label} must be a valid TimeSpan string")
+    match = TIMESPAN_PATTERN.fullmatch(value.strip())
+    require(match is not None, f"{label} must be a valid TimeSpan string")
+    neg, days_s, hours_s, mins_s, secs_s, frac_s = match.groups()
+    days = int(days_s) if days_s is not None else 0
+    hours = int(hours_s)
+    mins = int(mins_s)
+    secs = int(secs_s)
+    require(hours < 24 and mins < 60 and secs < 60, f"{label} has out-of-range TimeSpan components")
+    frac_ticks = int(frac_s.ljust(7, "0")) if frac_s else 0
+    ticks = (((days * 24 + hours) * 60 + mins) * 60 + secs) * 10_000_000 + frac_ticks
+    return -ticks if neg else ticks
+
+
+def _parse_timeonly_ticks(value, label):
+    require(isinstance(value, str), f"{label} must be a valid TimeOnly string")
+    match = TIMEONLY_PATTERN.fullmatch(value.strip())
+    require(match is not None, f"{label} must be a valid TimeOnly string")
+    hours_s, mins_s, secs_s, frac_s = match.groups()
+    hours = int(hours_s)
+    mins = int(mins_s)
+    secs = int(secs_s) if secs_s is not None else 0
+    require(hours < 24 and mins < 60 and secs < 60, f"{label} has out-of-range TimeOnly components")
+    frac_ticks = int(frac_s.ljust(7, "0")) if frac_s else 0
+    return ((hours * 60 + mins) * 60 + secs) * 10_000_000 + frac_ticks
+
+
+def _parse_dateonly(value, label):
+    require(isinstance(value, str), f"{label} must be a valid DateOnly string")
+    text = value.strip()
+    require(DATEONLY_PATTERN.fullmatch(text) is not None, f"{label} must be a valid DateOnly string")
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise QualificationError(f"{label} must be a valid DateOnly string") from None
+
+
+def _require_number(value, label):
+    if type(value) in (int, float):
+        try:
+            result = float(value)
+        except OverflowError:
+            raise QualificationError(f"{label} must be a finite number") from None
+    elif isinstance(value, str) and JSON_NUMBER_PATTERN.fullmatch(value) is not None:
+        result = float(value)
+    else:
+        raise QualificationError(f"{label} must be a finite number")
+    require(math.isfinite(result), f"{label} must be a finite number")
+    return result
+
+
+def _require_optional_number(value, label):
+    return None if value is None else _require_number(value, label)
+
+
+def _require_int(value, label, *, min_value=INT32_MIN, max_value=INT32_MAX):
+    if type(value) is int:
+        parsed = value
+    elif isinstance(value, str) and JSON_INT_PATTERN.fullmatch(value) is not None:
+        sign = value[0] if value[0] in "+-" else ""
+        digits = value[1:] if sign else value
+        stripped = digits.lstrip("0")
+        if not stripped:
+            parsed = 0
+        elif len(stripped) > 20:
+            raise QualificationError(f"{label} must be an integer")
+        else:
+            parsed = int(sign + stripped)
+    else:
+        raise QualificationError(f"{label} must be an integer")
+    require(min_value <= parsed <= max_value, f"{label} must be an integer")
+    return parsed
+
+
+def _require_optional_int(value, label, *, min_value=INT32_MIN, max_value=INT32_MAX):
+    return None if value is None else _require_int(value, label, min_value=min_value, max_value=max_value)
+
+
+def _require_bool(value, label):
+    require(type(value) is bool, f"{label} must be a boolean")
+    return value
+
+
+def _require_nonempty_string(value, label):
+    require(isinstance(value, str) and bool(value), f"{label} is invalid")
+    return value
+
+
+def _require_optional_string(value, label):
+    if value is None:
+        return None
+    require(isinstance(value, str), f"{label} must be a string")
+    return value
+
+
+def _get_number_default(mapping, key, default, label):
+    if key not in mapping:
+        return float(default)
+    return _require_number(mapping[key], label)
+
+
+def _get_int_default(mapping, key, default, label, *, min_value=INT32_MIN, max_value=INT32_MAX):
+    if key not in mapping:
+        return default
+    return _require_int(mapping[key], label, min_value=min_value, max_value=max_value)
+
+
+def _get_bool_default(mapping, key, default, label):
+    if key not in mapping:
+        return default
+    return _require_bool(mapping[key], label)
+
+
+def _get_enum_default(mapping, key, default, enum_map, label):
+    if key not in mapping:
+        return default
+    return _parse_enum_value(mapping[key], enum_map, label)
+
+
+def _get_flags_enum_default(mapping, key, default, enum_map, all_mask, label):
+    if key not in mapping:
+        return default
+    return _parse_flags_enum_value(mapping[key], enum_map, all_mask, label)
+
+
+def _get_timespan_default(mapping, key, default_ticks, label):
+    if key not in mapping:
+        return default_ticks
+    return _parse_timespan_ticks(mapping[key], label)
+
+
+def _get_string_default(mapping, key, default, label):
+    if key not in mapping:
+        return default
+    value = mapping[key]
+    if value is None:
+        return None
+    require(isinstance(value, str), f"{label} must be a string")
+    return value
+
+
+def _normalize_crop(crop, label):
+    if crop is None:
+        return None
+    require(isinstance(crop, dict), f"{label} must be an object")
+    return (
+        _get_int_default(crop, "x", 0, f"{label}.x"),
+        _get_int_default(crop, "y", 0, f"{label}.y"),
+        _get_int_default(crop, "width", 0, f"{label}.width"),
+        _get_int_default(crop, "height", 0, f"{label}.height"),
+    )
+
+
+def _normalize_color_response(color, label):
+    if color is None:
+        return None
+    require(isinstance(color, dict), f"{label} is malformed")
+    return {
+        "red": _get_number_default(color, "red", 0.0, f"{label}.red"),
+        "green": _get_number_default(color, "green", 0.0, f"{label}.green"),
+        "blue": _get_number_default(color, "blue", 0.0, f"{label}.blue"),
+        "model": _get_string_default(color, "model", "configured-relative-response", f"{label}.model"),
+    }
+
+
+def _normalize_simulation_response(simulation_response, label):
+    if simulation_response is None:
+        return None
+    require(isinstance(simulation_response, dict), f"{label} is malformed")
+    points_raw = simulation_response.get("readNoisePoints")
+    require(isinstance(points_raw, list) and bool(points_raw), f"{label}.readNoisePoints must be a non-empty list")
+    points = []
+    for index, point in enumerate(points_raw):
+        point_label = f"{label}.readNoisePoints[{index}]"
+        require(isinstance(point, dict), f"{point_label} is malformed")
+        points.append({
+            "gainControl": _get_number_default(point, "gainControl", 0.0, f"{point_label}.gainControl"),
+            "readNoiseElectrons": _get_number_default(
+                point, "readNoiseElectrons", 0.0, f"{point_label}.readNoiseElectrons"
+            ),
+        })
+    return {
+        "modelVersion": _require_nonempty_string(simulation_response.get("modelVersion"), f"{label}.modelVersion"),
+        "adcBitDepth": _get_int_default(simulation_response, "adcBitDepth", 0, f"{label}.adcBitDepth"),
+        "minimumGainControl": _get_number_default(
+            simulation_response, "minimumGainControl", 0.0, f"{label}.minimumGainControl"
+        ),
+        "maximumGainControl": _get_number_default(
+            simulation_response, "maximumGainControl", 0.0, f"{label}.maximumGainControl"
+        ),
+        "electronsPerAduAtZeroGain": _get_number_default(
+            simulation_response, "electronsPerAduAtZeroGain", 0.0, f"{label}.electronsPerAduAtZeroGain"
+        ),
+        "gainControlDivisor": _get_number_default(
+            simulation_response, "gainControlDivisor", 0.0, f"{label}.gainControlDivisor"
+        ),
+        "maximumFullWellElectrons": _get_number_default(
+            simulation_response, "maximumFullWellElectrons", 0.0, f"{label}.maximumFullWellElectrons"
+        ),
+        "readNoisePoints": points,
+        "blackLevelAdu": _get_number_default(
+            simulation_response, "blackLevelAdu", 0.0, f"{label}.blackLevelAdu"
+        ),
+        "gainUnits": _require_nonempty_string(simulation_response.get("gainUnits"), f"{label}.gainUnits"),
+        "compatibilityLabel": _require_nonempty_string(
+            simulation_response.get("compatibilityLabel"), f"{label}.compatibilityLabel"
+        ),
+        "shotNoiseEnabled": _get_bool_default(
+            simulation_response, "shotNoiseEnabled", True, f"{label}.shotNoiseEnabled"
+        ),
+        "darkNoiseEnabled": _get_bool_default(
+            simulation_response, "darkNoiseEnabled", True, f"{label}.darkNoiseEnabled"
+        ),
+        "clampFullWellToAdcRange": _get_bool_default(
+            simulation_response, "clampFullWellToAdcRange", False, f"{label}.clampFullWellToAdcRange"
+        ),
+        "colorResponse": _normalize_color_response(
+            simulation_response.get("colorResponse"), f"{label}.colorResponse"
+        ),
+        "excludeBlackLevelFromFullWellRange": _get_bool_default(
+            simulation_response,
+            "excludeBlackLevelFromFullWellRange",
+            False,
+            f"{label}.excludeBlackLevelFromFullWellRange",
+        ),
+        "highConversionGainControl": _require_optional_number(
+            simulation_response.get("highConversionGainControl"), f"{label}.highConversionGainControl"
+        ),
+        "highConversionReadNoiseElectrons": _require_optional_number(
+            simulation_response.get("highConversionReadNoiseElectrons"),
+            f"{label}.highConversionReadNoiseElectrons",
+        ),
+        "calibrationStatus": _require_optional_string(
+            simulation_response.get("calibrationStatus"), f"{label}.calibrationStatus"
+        ),
+    }
+
+
+def _normalize_horizon_obstruction(horizon, label):
+    if horizon is None:
+        return None
+    require(isinstance(horizon, dict), f"{label} is malformed")
+    site_sha = horizon.get("siteIdentitySha256")
+    require(isinstance(site_sha, str) and HASH.fullmatch(site_sha.lower()) is not None,
+            f"{label}.siteIdentitySha256 is invalid")
+    geom_sha = horizon.get("geometryIdentitySha256")
+    require(isinstance(geom_sha, str) and HASH.fullmatch(geom_sha.lower()) is not None,
+            f"{label}.geometryIdentitySha256 is invalid")
+    samples_raw = horizon.get("samples")
+    require(isinstance(samples_raw, list), f"{label}.samples must be a list")
+    samples = []
+    for index, sample in enumerate(samples_raw):
+        sample_label = f"{label}.samples[{index}]"
+        require(isinstance(sample, dict), f"{sample_label} is malformed")
+        samples.append({
+            "azimuthDegrees": _get_number_default(sample, "azimuthDegrees", 0.0, f"{sample_label}.azimuthDegrees"),
+            "elevationDegrees": _require_optional_number(
+                sample.get("elevationDegrees"), f"{sample_label}.elevationDegrees"
+            ),
+        })
+    return {
+        "schemaVersion": _require_nonempty_string(horizon.get("schemaVersion"), f"{label}.schemaVersion"),
+        "profileId": _require_nonempty_string(horizon.get("profileId"), f"{label}.profileId"),
+        "revision": _get_int_default(
+            horizon, "revision", 0, f"{label}.revision", min_value=INT64_MIN, max_value=INT64_MAX
+        ),
+        "installationId": _require_nonempty_string(horizon.get("installationId"), f"{label}.installationId"),
+        "siteIdentitySha256": site_sha.upper(),
+        "geometryIdentitySha256": geom_sha.upper(),
+        "source": _get_enum_default(
+            horizon, "source", HORIZON_OBSTRUCTION_SOURCES["manual"], HORIZON_OBSTRUCTION_SOURCES, f"{label}.source"
+        ),
+        "maximumInterpolationGapDegrees": _get_number_default(
+            horizon, "maximumInterpolationGapDegrees", 0.0, f"{label}.maximumInterpolationGapDegrees"
+        ),
+        "samples": samples,
+    }
+
+
+def _normalize_sensor(sensor, label):
+    require(isinstance(sensor, dict), f"{label} is missing or malformed")
+    name = sensor.get("name")
+    require(isinstance(name, str) and bool(name), f"{label}.name is invalid")
+    return {
+        "name": name,
+        "widthPixels": _get_int_default(sensor, "widthPixels", 0, f"{label}.widthPixels"),
+        "heightPixels": _get_int_default(sensor, "heightPixels", 0, f"{label}.heightPixels"),
+        "pixelSizeMicrons": _get_number_default(sensor, "pixelSizeMicrons", 0.0, f"{label}.pixelSizeMicrons"),
+        "colorMode": _get_enum_default(
+            sensor, "colorMode", SENSOR_COLOR_MODES["mono"], SENSOR_COLOR_MODES, f"{label}.colorMode"
+        ),
+        "pixelFormat": _get_enum_default(
+            sensor, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, f"{label}.pixelFormat"
+        ),
+        "responseMode": _get_enum_default(
+            sensor, "responseMode", SENSOR_RESPONSE_MODES["unspecified"], SENSOR_RESPONSE_MODES, f"{label}.responseMode"
+        ),
+        "strideBytes": _require_optional_int(sensor.get("strideBytes"), f"{label}.strideBytes"),
+        "byteOrder": _get_enum_default(
+            sensor, "byteOrder", SAMPLE_BYTE_ORDERS["littleendian"], SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
+        ),
+        "sensorRecipeVersion": _get_string_default(
+            sensor, "sensorRecipeVersion", "unspecified", f"{label}.sensorRecipeVersion"
+        ),
+        "simulationResponse": _normalize_simulation_response(
+            sensor.get("simulationResponse"), f"{label}.simulationResponse"
+        ),
+    }
+
+
+def _normalize_readout(readout, label):
+    if readout is None:
+        return None
+    require(isinstance(readout, dict), f"{label} is malformed")
+    return {
+        "roi": _normalize_crop(readout.get("roi"), f"{label}.roi"),
+        "binX": _get_int_default(readout, "binX", 0, f"{label}.binX"),
+        "binY": _get_int_default(readout, "binY", 0, f"{label}.binY"),
+        "binningAlgorithm": _get_enum_default(
+            readout,
+            "binningAlgorithm",
+            FRAME_BINNING_ALGORITHMS["identityv1"],
+            FRAME_BINNING_ALGORITHMS,
+            f"{label}.binningAlgorithm",
+        ),
+        "pixelFormat": _get_enum_default(
+            readout, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, f"{label}.pixelFormat"
+        ),
+        "sampleDepthBits": _get_int_default(readout, "sampleDepthBits", 0, f"{label}.sampleDepthBits"),
+        "containerDepthBits": _get_int_default(readout, "containerDepthBits", 0, f"{label}.containerDepthBits"),
+        "packing": _get_enum_default(
+            readout, "packing", FRAME_SAMPLE_PACKINGS["bytealigned"], FRAME_SAMPLE_PACKINGS, f"{label}.packing"
+        ),
+        "storedCodeTransform": _get_enum_default(
+            readout,
+            "storedCodeTransform",
+            FRAME_STORED_CODE_TRANSFORMS["identityv1"],
+            FRAME_STORED_CODE_TRANSFORMS,
+            f"{label}.storedCodeTransform",
+        ),
+        "levelCodeSpace": _get_enum_default(
+            readout,
+            "levelCodeSpace",
+            FRAME_LEVEL_CODE_SPACES["nativesample"],
+            FRAME_LEVEL_CODE_SPACES,
+            f"{label}.levelCodeSpace",
+        ),
+        "blackLevel": _require_optional_number(readout.get("blackLevel"), f"{label}.blackLevel"),
+        "whiteLevel": _require_optional_number(readout.get("whiteLevel"), f"{label}.whiteLevel"),
+        "strideBytes": _require_optional_int(readout.get("strideBytes"), f"{label}.strideBytes"),
+        "byteOrder": _get_enum_default(
+            readout, "byteOrder", SAMPLE_BYTE_ORDERS["littleendian"], SAMPLE_BYTE_ORDERS, f"{label}.byteOrder"
+        ),
+        "cfaPattern": _get_enum_default(
+            readout, "cfaPattern", CFA_PATTERNS["none"], CFA_PATTERNS, f"{label}.cfaPattern"
+        ),
+        "cfaOriginX": _require_optional_int(readout.get("cfaOriginX"), f"{label}.cfaOriginX"),
+        "cfaOriginY": _require_optional_int(readout.get("cfaOriginY"), f"{label}.cfaOriginY"),
+    }
+
+
+def _normalize_optics(optics, label):
+    require(isinstance(optics, dict), f"{label} is missing or malformed")
+    projection = optics.get("projectionModel")
+    require(isinstance(projection, str) and bool(projection), f"{label}.projectionModel is invalid")
+    horizontal_flip = _get_bool_default(optics, "horizontalFlip", False, f"{label}.horizontalFlip")
+    return {
+        "projectionModel": projection,
+        "focalLengthMillimeters": _get_number_default(
+            optics, "focalLengthMillimeters", 0.0, f"{label}.focalLengthMillimeters"
+        ),
+        "fieldOfViewDegrees": _get_number_default(
+            optics, "fieldOfViewDegrees", 0.0, f"{label}.fieldOfViewDegrees"
+        ),
+        "rollDegrees": _get_number_default(optics, "rollDegrees", 0.0, f"{label}.rollDegrees"),
+        "lensKind": _get_enum_default(
+            optics, "lensKind", LENS_KINDS["unspecified"], LENS_KINDS, f"{label}.lensKind"
+        ),
+        "principalPointX": _require_optional_number(optics.get("principalPointX"), f"{label}.principalPointX"),
+        "principalPointY": _require_optional_number(optics.get("principalPointY"), f"{label}.principalPointY"),
+        "imageCircleRadiusPixels": _require_optional_number(
+            optics.get("imageCircleRadiusPixels"), f"{label}.imageCircleRadiusPixels"
+        ),
+        "focalLengthXPixels": _require_optional_number(optics.get("focalLengthXPixels"), f"{label}.focalLengthXPixels"),
+        "focalLengthYPixels": _require_optional_number(optics.get("focalLengthYPixels"), f"{label}.focalLengthYPixels"),
+        "verticalFieldOfViewDegrees": _require_optional_number(
+            optics.get("verticalFieldOfViewDegrees"), f"{label}.verticalFieldOfViewDegrees"
+        ),
+        "horizontalFlip": horizontal_flip,
+        "crop": _normalize_crop(optics.get("crop"), f"{label}.crop"),
+        "calibrationVersion": _get_string_default(
+            optics, "calibrationVersion", "unspecified", f"{label}.calibrationVersion"
+        ),
+        "radialDistortionK1": _get_number_default(optics, "radialDistortionK1", 0.0, f"{label}.radialDistortionK1"),
+    }
+
+
+def _normalize_orientation(orientation, label):
+    require(isinstance(orientation, dict), f"{label} is missing or malformed")
+    return {
+        "boresightAltitudeDegrees": _get_number_default(
+            orientation, "boresightAltitudeDegrees", 0.0, f"{label}.boresightAltitudeDegrees"
+        ),
+        "boresightAzimuthDegrees": _get_number_default(
+            orientation, "boresightAzimuthDegrees", 0.0, f"{label}.boresightAzimuthDegrees"
+        ),
+        "rollAdjustmentDegrees": _get_number_default(
+            orientation, "rollAdjustmentDegrees", 0.0, f"{label}.rollAdjustmentDegrees"
+        ),
+    }
+
+
+def _normalize_exposure_defaults(defaults, label):
+    require(isinstance(defaults, dict), f"{label} is missing or malformed")
+    return {
+        "exposureTicks": _get_timespan_default(defaults, "exposure", 0, f"{label}.exposure"),
+        "gain": _get_number_default(defaults, "gain", 0.0, f"{label}.gain"),
+    }
+
+
+def _normalize_exposure_envelope(envelope, label):
+    if envelope is None:
+        return None
+    require(isinstance(envelope, dict), f"{label} is malformed")
+    twilight = envelope.get("twilightDefaults")
+    return {
+        "minExposureTicks": _get_timespan_default(envelope, "minExposure", 0, f"{label}.minExposure"),
+        "maxExposureTicks": _get_timespan_default(envelope, "maxExposure", 0, f"{label}.maxExposure"),
+        "minGain": _get_number_default(envelope, "minGain", 0.0, f"{label}.minGain"),
+        "maxGain": _get_number_default(envelope, "maxGain", 0.0, f"{label}.maxGain"),
+        "dayDefaults": _normalize_exposure_defaults(envelope.get("dayDefaults"), f"{label}.dayDefaults"),
+        "nightDefaults": _normalize_exposure_defaults(envelope.get("nightDefaults"), f"{label}.nightDefaults"),
+        "targetAduLevel": _get_number_default(envelope, "targetAduLevel", 0.0, f"{label}.targetAduLevel"),
+        "twilightDefaults": (
+            None if twilight is None else _normalize_exposure_defaults(twilight, f"{label}.twilightDefaults")
+        ),
+        "preference": _get_enum_default(
+            envelope,
+            "preference",
+            EXPOSURE_GAIN_PREFERENCES["exposurefirst"],
+            EXPOSURE_GAIN_PREFERENCES,
+            f"{label}.preference",
+        ),
+        "hysteresis": _require_optional_number(envelope.get("hysteresis"), f"{label}.hysteresis"),
+        "adjustmentFactor": _require_optional_number(envelope.get("adjustmentFactor"), f"{label}.adjustmentFactor"),
+        "gainStep": _require_optional_number(envelope.get("gainStep"), f"{label}.gainStep"),
+    }
+
+
+def _normalize_rig_pipeline(pipeline, label):
+    require(isinstance(pipeline, dict), f"{label} is missing or malformed")
+    initial_delay = pipeline.get("captureFailureInitialDelay")
+    max_delay = pipeline.get("captureFailureMaximumDelay")
+    return {
+        "captureIntervalTicks": _get_timespan_default(pipeline, "captureInterval", 0, f"{label}.captureInterval"),
+        "dayExposureTicks": _get_timespan_default(pipeline, "dayExposure", 0, f"{label}.dayExposure"),
+        "nightExposureTicks": _get_timespan_default(pipeline, "nightExposure", 0, f"{label}.nightExposure"),
+        "dayGain": _get_number_default(pipeline, "dayGain", 0.0, f"{label}.dayGain"),
+        "nightGain": _get_number_default(pipeline, "nightGain", 0.0, f"{label}.nightGain"),
+        "envelope": _normalize_exposure_envelope(pipeline.get("envelope"), f"{label}.envelope"),
+        "captureFailureInitialDelayTicks": (
+            None if initial_delay is None else _parse_timespan_ticks(initial_delay, f"{label}.captureFailureInitialDelay")
+        ),
+        "captureFailureMaximumDelayTicks": (
+            None if max_delay is None else _parse_timespan_ticks(max_delay, f"{label}.captureFailureMaximumDelay")
+        ),
+        "cadenceMode": _get_enum_default(
+            pipeline,
+            "cadenceMode",
+            CAPTURE_CADENCE_MODES["minimumstartinterval"],
+            CAPTURE_CADENCE_MODES,
+            f"{label}.cadenceMode",
+        ),
+    }
+
+
+def _normalize_metering_policy(metering, label):
+    if metering is None:
+        return None
+    require(isinstance(metering, dict), f"{label} is malformed")
+    excluded_raw = metering.get("excludedRegions")
+    if excluded_raw is None:
+        excluded = None
+    else:
+        require(isinstance(excluded_raw, list), f"{label}.excludedRegions must be a list")
+        excluded = [
+            _normalize_crop(item, f"{label}.excludedRegions[{index}]")
+            for index, item in enumerate(excluded_raw)
+        ]
+    return {
+        "xStride": _get_int_default(metering, "xStride", 16, f"{label}.xStride"),
+        "yStride": _get_int_default(metering, "yStride", 16, f"{label}.yStride"),
+        "region": _normalize_crop(metering.get("region"), f"{label}.region"),
+        "excludedRegions": excluded,
+        "useImageCircle": _get_bool_default(metering, "useImageCircle", True, f"{label}.useImageCircle"),
+        "saturationFraction": _get_number_default(
+            metering, "saturationFraction", 0.98, f"{label}.saturationFraction"
+        ),
+        "cfaSelection": _get_flags_enum_default(
+            metering,
+            "cfaSelection",
+            CAPTURE_METERING_CFA_SELECTIONS["green"],
+            CAPTURE_METERING_CFA_SELECTIONS,
+            CAPTURE_METERING_CFA_ALL_MASK,
+            f"{label}.cfaSelection",
+        ),
+    }
+
+
+def _normalize_solar_regimes(solar, label):
+    if solar is None:
+        return None
+    require(isinstance(solar, dict), f"{label} is malformed")
+    return {
+        "dayAltitudeThresholdDegrees": _get_number_default(
+            solar, "dayAltitudeThresholdDegrees", 0.0, f"{label}.dayAltitudeThresholdDegrees"
+        ),
+        "nightAltitudeThresholdDegrees": _get_number_default(
+            solar, "nightAltitudeThresholdDegrees", -12.0, f"{label}.nightAltitudeThresholdDegrees"
+        ),
+    }
+
+
+def _normalize_temperature_directive(directive, label):
+    if directive is None:
+        return None
+    require(isinstance(directive, dict), f"{label} is malformed")
+    return {
+        "mode": _get_enum_default(
+            directive, "mode", TEMPERATURE_CONTROL_MODES["unspecified"], TEMPERATURE_CONTROL_MODES, f"{label}.mode"
+        ),
+        "targetC": _require_optional_number(directive.get("targetC"), f"{label}.targetC"),
+    }
+
+
+def _normalize_control_policy(policy, label):
+    if policy is None:
+        return None
+    require(isinstance(policy, dict), f"{label} is malformed")
+    if "temperature" not in policy:
+        temperature = {"mode": TEMPERATURE_CONTROL_MODES["unspecified"], "targetC": None}
+    else:
+        temperature = _normalize_temperature_directive(policy["temperature"], f"{label}.temperature")
+    auto_gain = policy.get("autoGain")
+    auto_exposure = policy.get("autoExposure")
+    return {
+        "exposureControl": _get_enum_default(
+            policy,
+            "exposureControl",
+            AUTOMATIC_CONTROL_OWNERSHIPS["unspecified"],
+            AUTOMATIC_CONTROL_OWNERSHIPS,
+            f"{label}.exposureControl",
+        ),
+        "gainControl": _get_enum_default(
+            policy,
+            "gainControl",
+            AUTOMATIC_CONTROL_OWNERSHIPS["unspecified"],
+            AUTOMATIC_CONTROL_OWNERSHIPS,
+            f"{label}.gainControl",
+        ),
+        "metering": _normalize_metering_policy(policy.get("metering"), f"{label}.metering"),
+        "solarRegimes": _normalize_solar_regimes(policy.get("solarRegimes"), f"{label}.solarRegimes"),
+        "temperature": temperature,
+        "autoGain": (
+            None if auto_gain is None else _parse_enum_value(auto_gain, CAMERA_FEATURE_DIRECTIVES, f"{label}.autoGain")
+        ),
+        "autoExposure": (
+            None if auto_exposure is None else _parse_enum_value(
+                auto_exposure, CAMERA_FEATURE_DIRECTIVES, f"{label}.autoExposure"
+            )
+        ),
+    }
+
+
+def _normalize_profile_version(rig, label):
+    return _get_string_default(rig, "profileVersion", "unversioned", f"{label}.profileVersion")
+
+
+def _normalize_boundary(boundary, label):
+    require(isinstance(boundary, dict), f"{label} is missing or malformed")
+    local_time = boundary.get("localTime")
+    fallback = boundary.get("noEventFallbackLocalTime")
+    return {
+        "kind": _parse_enum_value(boundary.get("kind"), SCHEDULE_BOUNDARY_KINDS, f"{label}.kind"),
+        "localTime": None if local_time is None else _parse_timeonly_ticks(local_time, f"{label}.localTime"),
+        "offset": _get_timespan_default(boundary, "offset", 0, f"{label}.offset"),
+        "dayOffset": _get_int_default(boundary, "dayOffset", 0, f"{label}.dayOffset"),
+        "noEventFallbackLocalTime": (
+            None if fallback is None else _parse_timeonly_ticks(fallback, f"{label}.noEventFallbackLocalTime")
+        ),
+    }
+
+
+def _normalize_setpoint_profiles(profiles, label):
+    require(isinstance(profiles, list) and bool(profiles), f"{label} must be a non-empty list")
+    normalized = []
+    for index, entry in enumerate(profiles):
+        item_label = f"{label}[{index}]"
+        require(isinstance(entry, dict), f"{item_label} is malformed")
+        profile_id = entry.get("id")
+        require(isinstance(profile_id, str) and bool(profile_id), f"{item_label}.id is invalid")
+        normalized.append({
+            "id": profile_id,
+            "exposureTicks": _get_timespan_default(entry, "exposure", 0, f"{item_label}.exposure"),
+            "gain": _get_number_default(entry, "gain", 0.0, f"{item_label}.gain"),
+            "captureIntervalTicks": _get_timespan_default(entry, "captureInterval", 0, f"{item_label}.captureInterval"),
+            "cadenceMode": _get_enum_default(
+                entry,
+                "cadenceMode",
+                CAPTURE_CADENCE_MODES["minimumstartinterval"],
+                CAPTURE_CADENCE_MODES,
+                f"{item_label}.cadenceMode",
+            ),
+            "targetFps": _require_optional_number(entry.get("targetFps"), f"{item_label}.targetFps"),
+        })
+    return normalized
+
+
+def _normalize_weekly_windows(windows, label):
+    require(isinstance(windows, list), f"{label} must be a list")
+    normalized = []
+    for index, entry in enumerate(windows):
+        item_label = f"{label}[{index}]"
+        require(isinstance(entry, dict), f"{item_label} is malformed")
+        window_id = entry.get("id")
+        profile_id = entry.get("setpointProfileId")
+        require(isinstance(window_id, str) and bool(window_id), f"{item_label}.id is invalid")
+        require(isinstance(profile_id, str) and bool(profile_id), f"{item_label}.setpointProfileId is invalid")
+        normalized.append({
+            "id": window_id,
+            "day": _get_enum_default(entry, "day", DAYS_OF_WEEK["sunday"], DAYS_OF_WEEK, f"{item_label}.day"),
+            "start": _normalize_boundary(entry.get("start"), f"{item_label}.start"),
+            "end": _normalize_boundary(entry.get("end"), f"{item_label}.end"),
+            "setpointProfileId": profile_id,
+        })
+    return normalized
+
+
+def _normalize_date_exceptions(rules, label):
+    if rules is None:
+        return []
+    require(isinstance(rules, list), f"{label} must be a list")
+    normalized = []
+    for index, entry in enumerate(rules):
+        item_label = f"{label}[{index}]"
+        require(isinstance(entry, dict), f"{item_label} is malformed")
+        rule_id = _require_nonempty_string(entry.get("id"), f"{item_label}.id")
+        parsed_date = _parse_dateonly(entry.get("date"), f"{item_label}.date")
+        force_closed = _get_bool_default(entry, "forceClosed", False, f"{item_label}.forceClosed")
+        raw_windows = entry.get("windows")
+        windows = []
+        if raw_windows is not None:
+            require(isinstance(raw_windows, list), f"{item_label}.windows must be a list")
+            for win_index, win in enumerate(raw_windows):
+                win_label = f"{item_label}.windows[{win_index}]"
+                require(isinstance(win, dict), f"{win_label} is malformed")
+                windows.append({
+                    "id": _require_nonempty_string(win.get("id"), f"{win_label}.id"),
+                    "start": _normalize_boundary(win.get("start"), f"{win_label}.start"),
+                    "end": _normalize_boundary(win.get("end"), f"{win_label}.end"),
+                    "setpointProfileId": _require_nonempty_string(
+                        win.get("setpointProfileId"), f"{win_label}.setpointProfileId"
+                    ),
+                })
+        normalized.append({
+            "id": rule_id,
+            "date": parsed_date,
+            "forceClosed": force_closed,
+            "windows": windows,
+        })
+    return normalized
+
+
+def _normalize_blackouts(blackouts, label):
+    if blackouts is None:
+        return []
+    require(isinstance(blackouts, list), f"{label} must be a list")
+    normalized = []
+    for index, entry in enumerate(blackouts):
+        item_label = f"{label}[{index}]"
+        require(isinstance(entry, dict), f"{item_label} is malformed")
+        normalized.append({
+            "id": _require_nonempty_string(entry.get("id"), f"{item_label}.id"),
+            "startUtc": parse_utc_timestamp(entry.get("startUtc"), f"{item_label}.startUtc must be a UTC timestamp"),
+            "endUtc": parse_utc_timestamp(entry.get("endUtc"), f"{item_label}.endUtc must be a UTC timestamp"),
+        })
+    return normalized
+
+
+def _normalize_schedule(schedule, label):
+    require(isinstance(schedule, dict), f"{label} is missing or malformed")
+    return {
+        "schemaVersion": _require_nonempty_string(schedule.get("schemaVersion"), f"{label}.schemaVersion"),
+        "setpointProfiles": _normalize_setpoint_profiles(
+            schedule.get("setpointProfiles"), f"{label}.setpointProfiles"
+        ),
+        "weeklyWindows": _normalize_weekly_windows(schedule.get("weeklyWindows"), f"{label}.weeklyWindows"),
+        "dateExceptions": _normalize_date_exceptions(schedule.get("dateExceptions"), f"{label}.dateExceptions"),
+        "blackouts": _normalize_blackouts(schedule.get("blackouts"), f"{label}.blackouts"),
+        "legacyAlwaysOpen": _get_bool_default(schedule, "legacyAlwaysOpen", False, f"{label}.legacyAlwaysOpen"),
+        "legacySetpointProfileId": _require_optional_string(
+            schedule.get("legacySetpointProfileId"), f"{label}.legacySetpointProfileId"
+        ),
+    }
+
+
+def _extract_expected_fixture_identity(fixture_config):
+    require(isinstance(fixture_config, dict), "installed camera fixture configuration must be a JSON object")
+    module = fixture_config.get("module")
+    require(isinstance(module, dict) and module.get("type") == "VirtualSky",
+            "camera fixture must specify module.type = VirtualSky")
+    centered = fixture_config.get("centeredExposure")
+    require(isinstance(centered, dict), "camera fixture must define centeredExposure")
+    camera_id = centered.get("cameraId")
+    require(isinstance(camera_id, str) and CENTERED_CAMERA_ID_PATTERN.fullmatch(camera_id) is not None,
+            "camera fixture must define a valid centeredExposure.cameraId")
+    execution_version = centered.get("executionVersion")
+    require(execution_version == "cameraagent-centered-exposure-v1",
+            "camera fixture must specify centeredExposure.executionVersion = cameraagent-centered-exposure-v1")
+    rig = fixture_config.get("rig")
+    require(isinstance(rig, dict), "camera fixture must define rig")
+    sensor = _normalize_sensor(rig.get("sensor"), "fixture rig.sensor")
+    pixel_format_name = next(
+        name for name, code in CAMERA_PIXEL_FORMAT_ENUM.items() if code == sensor["pixelFormat"]
+    )
+    require(pixel_format_name in {fmt.lower() for fmt in CAMERA_PIXEL_FORMATS},
+            "camera fixture must use a supported mono or Bayer pixel format")
+    readout = _normalize_readout(rig.get("readout"), "fixture rig.readout")
+    optics = _normalize_optics(rig.get("optics"), "fixture rig.optics")
+    orientation = _normalize_orientation(rig.get("orientation"), "fixture rig.orientation")
+    horizon = _normalize_horizon_obstruction(rig.get("horizonObstruction"), "fixture rig.horizonObstruction")
+    rig_pipeline = _normalize_rig_pipeline(rig.get("pipeline"), "fixture rig.pipeline")
+    control_policy = _normalize_control_policy(rig.get("controlPolicy"), "fixture rig.controlPolicy")
+    profile_version = _normalize_profile_version(rig, "fixture rig")
+    schedule = _normalize_schedule(fixture_config.get("schedule"), "fixture schedule")
+    expected_interval_ticks = 20 * 10_000_000
+    require(
+        all(
+            entry["captureIntervalTicks"] == expected_interval_ticks
+            and entry["cadenceMode"] == CAPTURE_CADENCE_MODES["minimumstartinterval"]
+            for entry in schedule["setpointProfiles"]
+        ),
+        "camera fixture must specify a 00:00:20 MinimumStartInterval cadence for every setpoint profile",
+    )
+    return {
+        "moduleType": module["type"],
+        "cameraId": camera_id,
+        "executionVersion": execution_version,
+        "sensor": sensor,
+        "readout": readout,
+        "optics": optics,
+        "orientation": orientation,
+        "horizonObstruction": horizon,
+        "rigPipeline": rig_pipeline,
+        "controlPolicy": control_policy,
+        "profileVersion": profile_version,
+        "schedule": schedule,
+    }
+
+
+def _extract_profile_equipment(profile, label):
+    require(isinstance(profile, dict), f"{label} is missing or malformed")
+    module = profile.get("module")
+    rig = profile.get("rig")
+    require(isinstance(module, dict) and isinstance(module.get("type"), str) and bool(module["type"]),
+            f"{label} is missing module.type")
+    require(isinstance(rig, dict), f"{label} is missing rig")
+    return {
+        "moduleType": module["type"],
+        "sensor": _normalize_sensor(rig.get("sensor"), f"{label}.rig.sensor"),
+        "readout": _normalize_readout(rig.get("readout"), f"{label}.rig.readout"),
+        "optics": _normalize_optics(rig.get("optics"), f"{label}.rig.optics"),
+        "orientation": _normalize_orientation(rig.get("orientation"), f"{label}.rig.orientation"),
+        "horizonObstruction": _normalize_horizon_obstruction(
+            rig.get("horizonObstruction"), f"{label}.rig.horizonObstruction"
+        ),
+    }
+
+
+def _equipment_differs(active_profile, expected):
+    active_eq = _extract_profile_equipment(active_profile, "active schedule revision profile")
+    for key in ("moduleType", "sensor", "readout", "optics", "orientation", "horizonObstruction"):
+        if active_eq[key] != expected[key]:
+            return True
+    return False
+
+
+def _encode_sensor_for_equipment_api(sensor):
+    encoded = dict(sensor)
+    encoded["colorMode"] = _get_enum_default(
+        encoded, "colorMode", SENSOR_COLOR_MODES["mono"], SENSOR_COLOR_MODES, "sensor.colorMode"
+    )
+    encoded["pixelFormat"] = _get_enum_default(
+        encoded, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, "sensor.pixelFormat"
+    )
+    if "responseMode" in encoded:
+        encoded["responseMode"] = _parse_enum_value(encoded["responseMode"], SENSOR_RESPONSE_MODES, "sensor.responseMode")
+    if "byteOrder" in encoded:
+        encoded["byteOrder"] = _parse_enum_value(encoded["byteOrder"], SAMPLE_BYTE_ORDERS, "sensor.byteOrder")
+    return encoded
+
+
+def _encode_readout_for_equipment_api(readout):
+    if readout is None:
+        return None
+    encoded = dict(readout)
+    encoded["binningAlgorithm"] = _get_enum_default(
+        encoded,
+        "binningAlgorithm",
+        FRAME_BINNING_ALGORITHMS["identityv1"],
+        FRAME_BINNING_ALGORITHMS,
+        "readout.binningAlgorithm",
+    )
+    encoded["pixelFormat"] = _get_enum_default(
+        encoded, "pixelFormat", CAMERA_PIXEL_FORMAT_ENUM["mono8"], CAMERA_PIXEL_FORMAT_ENUM, "readout.pixelFormat"
+    )
+    encoded["packing"] = _get_enum_default(
+        encoded, "packing", FRAME_SAMPLE_PACKINGS["bytealigned"], FRAME_SAMPLE_PACKINGS, "readout.packing"
+    )
+    encoded["storedCodeTransform"] = _get_enum_default(
+        encoded,
+        "storedCodeTransform",
+        FRAME_STORED_CODE_TRANSFORMS["identityv1"],
+        FRAME_STORED_CODE_TRANSFORMS,
+        "readout.storedCodeTransform",
+    )
+    encoded["levelCodeSpace"] = _get_enum_default(
+        encoded,
+        "levelCodeSpace",
+        FRAME_LEVEL_CODE_SPACES["nativesample"],
+        FRAME_LEVEL_CODE_SPACES,
+        "readout.levelCodeSpace",
+    )
+    if "byteOrder" in encoded:
+        encoded["byteOrder"] = _parse_enum_value(encoded["byteOrder"], SAMPLE_BYTE_ORDERS, "readout.byteOrder")
+    if "cfaPattern" in encoded:
+        encoded["cfaPattern"] = _parse_enum_value(encoded["cfaPattern"], CFA_PATTERNS, "readout.cfaPattern")
+    return encoded
+
+
+def _encode_optics_for_equipment_api(optics):
+    encoded = dict(optics)
+    if "lensKind" in encoded:
+        encoded["lensKind"] = _parse_enum_value(encoded["lensKind"], LENS_KINDS, "optics.lensKind")
+    return encoded
+
+
+def _validate_fixture_revision(revision, expected_sha, expected, label):
+    require(isinstance(revision, dict), f"{label} is missing or malformed")
+    revision_id = revision.get("revisionId")
+    require(isinstance(revision_id, str) and 0 < len(revision_id) <= 128, f"{label} has an invalid revision id")
+    profile_sha = revision.get("profileSha256")
+    require(isinstance(profile_sha, str) and HASH.fullmatch(profile_sha.lower()) is not None,
+            f"{label} has an invalid profile digest")
+    require(profile_sha.lower() == expected_sha, f"{label} does not match the installed camera fixture digest")
+    profile = revision.get("profile")
+    require(isinstance(profile, dict), f"{label} is missing its capture profile")
+    centered = profile.get("centeredExposure")
+    require(
+        isinstance(centered, dict)
+        and centered.get("cameraId") == expected["cameraId"]
+        and centered.get("executionVersion") == expected["executionVersion"],
+        f"{label} centeredExposure does not match the supplied camera fixture",
+    )
+    equipment = _extract_profile_equipment(profile, label)
+    require(
+        equipment["moduleType"] == expected["moduleType"]
+        and equipment["sensor"] == expected["sensor"]
+        and equipment["readout"] == expected["readout"]
+        and equipment["optics"] == expected["optics"]
+        and equipment["orientation"] == expected["orientation"]
+        and equipment["horizonObstruction"] == expected["horizonObstruction"],
+        f"{label} equipment does not match the supplied camera fixture",
+    )
+    rig = profile["rig"]
+    rig_pipeline = _normalize_rig_pipeline(rig.get("pipeline"), f"{label}.rig.pipeline")
+    control_policy = _normalize_control_policy(rig.get("controlPolicy"), f"{label}.rig.controlPolicy")
+    profile_version = _normalize_profile_version(rig, f"{label}.rig")
+    require(
+        rig_pipeline == expected["rigPipeline"]
+        and control_policy == expected["controlPolicy"]
+        and profile_version == expected["profileVersion"],
+        f"{label} rig policy does not match the supplied camera fixture",
+    )
+    normalized_schedule = _normalize_schedule(profile.get("schedule"), f"{label}.schedule")
+    require(
+        normalized_schedule == expected["schedule"],
+        f"{label} schedule does not match the supplied camera fixture",
+    )
+    return revision_id
+
+
+def _authenticate_owner(client, host, port, owner_email, password, *, allow_password_replacement=True):
+    status, _, body = client.request("GET", "/Account/Login", step="login page", retry_transient=True)
+    require(status == 200, f"CameraAgent login page returned HTTP {status}")
+    login_token = _extract_antiforgery_token(body, "CameraAgent login page")
+    login_form = urlencode({
+        "__RequestVerificationToken": login_token,
+        "Input.Email": owner_email,
+        "Input.Password": password,
+        "Input.RememberMe": "false",
+        "_handler": "login",
+    }).encode("utf-8")
+    status, headers, _ = client.request(
+        "POST", "/Account/Login", body=login_form,
+        content_type="application/x-www-form-urlencoded", step="owner sign-in", retry_transient=False,
+    )
+    require(status in (302, 303), f"CameraAgent owner sign-in failed (HTTP {status})")
+    login_redirect = _validate_local_redirect(
+        headers.get("Location"), host, port, "CameraAgent owner sign-in returned an invalid redirect",
+    )
+    require(login_redirect.lower() in ("/", "/account/replacetemporarypassword"),
+            "CameraAgent owner sign-in redirected to an unexpected location")
+
+    status, _, body = client.request(
+        "GET", "/api/internal/owner-bootstrap/status", step="owner bootstrap status", retry_transient=True,
+    )
+    require(status == 200, f"CameraAgent owner bootstrap status returned HTTP {status}")
+    bootstrap = _parse_json_object(body, "CameraAgent owner bootstrap status returned malformed JSON")
+    bootstrap_state = bootstrap.get("state")
+    change_required = bootstrap.get("passwordChangeRequired")
+    require(isinstance(bootstrap_state, str) and isinstance(change_required, bool),
+            "CameraAgent owner bootstrap status had an invalid payload")
+    active_password = password
+    if bootstrap_state in ("owner-password-change-required", "owner-temporary-password") or change_required:
+        require(allow_password_replacement,
+                "CameraAgent unexpectedly requested temporary password replacement after restart")
+        status, _, body = client.request(
+            "GET", "/Account/ReplaceTemporaryPassword", step="password replacement page", retry_transient=True,
+        )
+        require(status == 200, f"CameraAgent password replacement page returned HTTP {status}")
+        replace_token = _extract_antiforgery_token(body, "CameraAgent password replacement page")
+        replacement_password = _generate_owner_password("R2!", exclude=password)
+        replace_form = urlencode({
+            "__RequestVerificationToken": replace_token,
+            "Input.CurrentPassword": password,
+            "Input.NewPassword": replacement_password,
+            "Input.ConfirmPassword": replacement_password,
+            "_handler": "replace-temporary-password",
+        }).encode("utf-8")
+        status, headers, _ = client.request(
+            "POST", "/Account/ReplaceTemporaryPassword", body=replace_form,
+            content_type="application/x-www-form-urlencoded", step="password replacement", retry_transient=False,
+        )
+        require(status in (302, 303), f"CameraAgent password replacement failed (HTTP {status})")
+        replace_redirect = _validate_local_redirect(
+            headers.get("Location"), host, port, "CameraAgent password replacement returned an invalid redirect",
+        )
+        require(replace_redirect == "/", "CameraAgent password replacement did not redirect to the root page")
+
+        status, _, body = client.request(
+            "GET", "/api/internal/owner-bootstrap/status",
+            step="post-replacement bootstrap status", retry_transient=True,
+        )
+        require(status == 200, f"CameraAgent post-replacement bootstrap status returned HTTP {status}")
+        bootstrap = _parse_json_object(body, "CameraAgent post-replacement bootstrap status returned malformed JSON")
+        require(bootstrap.get("state") == "owner-ready" and bootstrap.get("passwordChangeRequired") is False,
+                "CameraAgent owner did not reach owner-ready after temporary password replacement")
+        active_password = replacement_password
+    else:
+        require(bootstrap_state == "owner-ready" and change_required is False,
+                "CameraAgent owner bootstrap state does not allow schedule operations")
+    return active_password
+
+
+def _refresh_antiforgery_token(client):
+    status, _, body = client.request("GET", "/Account/Login", step="antiforgery refresh", retry_transient=True)
+    require(status == 200, f"CameraAgent antiforgery refresh returned HTTP {status}")
+    return _extract_antiforgery_token(body, "CameraAgent antiforgery refresh")
+
+
+def _read_schedule_state(client, *, step="schedule read"):
+    status, _, body = client.request("GET", "/api/v1/operations/schedule", step=step, retry_transient=True)
+    require(status == 200, f"CameraAgent {step} returned HTTP {status}")
+    schedule_state = _parse_json_object(body, f"CameraAgent {step} returned malformed JSON")
+    state_version = schedule_state.get("stateVersion")
+    require(type(state_version) is int and state_version >= 0,
+            f"CameraAgent {step} reported an invalid stateVersion")
+    file_sha_raw = schedule_state.get("fileConfigurationProfileSha256")
+    require(isinstance(file_sha_raw, str) and HASH.fullmatch(file_sha_raw.lower()) is not None,
+            f"CameraAgent {step} omitted a valid fileConfigurationProfileSha256")
+    active = schedule_state.get("activeRevision")
+    require(
+        isinstance(active, dict)
+        and isinstance(active.get("revisionId"), str)
+        and 0 < len(active["revisionId"]) <= 128
+        and isinstance(active.get("profileSha256"), str)
+        and HASH.fullmatch(active["profileSha256"].lower()) is not None,
+        f"CameraAgent {step} reported an invalid activeRevision",
+    )
+    pending = schedule_state.get("pendingRevision")
+    require(pending is None or isinstance(pending, dict),
+            f"CameraAgent {step} reported an invalid pendingRevision")
+    return schedule_state, state_version, file_sha_raw.lower(), active, pending
+
+
+def _read_rig_catalog(client, *, step="rig profiles read"):
+    status, _, body = client.request("GET", "/api/v1/operations/rig-profiles/", step=step, retry_transient=True)
+    require(status == 200, f"CameraAgent {step} returned HTTP {status}")
+    catalog = _parse_json_object(body, f"CameraAgent {step} returned malformed JSON")
+    selection = catalog.get("selection")
+    require(isinstance(selection, dict) and type(selection.get("version")) is int and selection["version"] >= 0,
+            f"CameraAgent {step} reported an invalid selection")
+    return catalog, selection
+
+
+def _read_centered_owners(admissions_db):
+    if admissions_db is None:
+        return None
+    path = Path(admissions_db)
+    if not path.is_file():
+        return None
+    try:
+        return read_sql(path, """
+            SELECT agent_id, camera_id, attachment_id, profile_identity, device_identity, active_flag
+            FROM centered_acquisition_owners
+            """)
+    except sqlite3.OperationalError:
+        return None
+
+
+def _reconcile_named_rig(client, fixture_config, expected, active, state_version, antiforgery_token):
+    active_eq = _extract_profile_equipment(active["profile"], "active schedule revision profile")
+    require(expected["horizonObstruction"] == active_eq["horizonObstruction"],
+            "camera fixture changes horizonObstruction, which is not supported by automated rig staging")
+
+    # 1. Clear the pending file-draft schedule revision so named-rig staging is permitted.
+    clear_payload = encode({
+        "profile": active["profile"],
+        "basisRevisionId": active["revisionId"],
+        "expectedVersion": state_version,
+        "reason": "Clear pending file draft before staging qualification rig",
+    }).encode("utf-8")
+    status, _, body = client.request(
+        "POST",
+        "/api/v1/operations/schedule/stage",
+        body=clear_payload,
+        content_type="application/json",
+        extra_headers={
+            "RequestVerificationToken": antiforgery_token,
+            "Idempotency-Key": f"qual-clear-draft-{uuid.uuid4().hex}",
+        },
+        step="clear pending file draft",
+        retry_transient=False,
+    )
+    require(status == 200, f"CameraAgent clearing pending schedule draft failed (HTTP {status})")
+    cleared = _parse_json_object(body, "CameraAgent clearing pending schedule draft returned malformed JSON")
+    require(cleared.get("pendingRevision") is None,
+            "CameraAgent retained a pending schedule revision before named-rig staging")
+
+    # 2. Read named-rig selection and ensure no pending rig or runtime failure exists.
+    catalog, selection = _read_rig_catalog(client, step="rig profiles read before staging")
+    require(selection.get("pendingRevisionId") is None,
+            "CameraAgent already has an unexpected pending named rig before fixture staging")
+    require(not catalog.get("pendingRuntimeFailure"),
+            "CameraAgent reported a pending named-rig runtime failure before fixture staging")
+    require(not catalog.get("activeRuntimeFailure"),
+            "CameraAgent reported an active named-rig runtime failure before fixture staging")
+    rig_version = selection["version"]
+
+    # 3. Create named rig profile and equipment revisions matching the supplied fixture.
+    tag = uuid.uuid4().hex[:12]
+    rig_headers = {"RequestVerificationToken": antiforgery_token}
+
+    status, _, body = client.request(
+        "POST",
+        "/api/v1/operations/rig-profiles/profiles",
+        body=encode({"profileId": None, "displayName": f"Qualification rig {tag}"}).encode("utf-8"),
+        content_type="application/json",
+        extra_headers=rig_headers,
+        step="rig profile creation",
+        retry_transient=False,
+    )
+    require(status == 200, f"CameraAgent rig profile creation failed (HTTP {status})")
+    profile_id = _parse_json_object(body, "CameraAgent rig profile creation returned malformed JSON").get("profileId")
+    require(isinstance(profile_id, str) and bool(profile_id), "CameraAgent rig profile creation omitted profileId")
+
+    rig = fixture_config["rig"]
+    camera_definition = {
+        "module": fixture_config["module"],
+        "sensor": _encode_sensor_for_equipment_api(rig["sensor"]),
+        "readout": _encode_readout_for_equipment_api(rig.get("readout")),
+    }
+    equipment_specs = (
+        ("camera", f"Qualification camera {tag}", camera_definition),
+        ("optics", f"Qualification optics {tag}", _encode_optics_for_equipment_api(rig["optics"])),
+        ("mount", f"Qualification mount {tag}", rig["orientation"]),
+    )
+    equipment_revisions = {}
+    for kind, display_name, definition in equipment_specs:
+        status, _, body = client.request(
+            "POST",
+            "/api/v1/operations/rig-profiles/equipment",
+            body=encode({
+                "definitionId": None,
+                "kind": kind,
+                "displayName": display_name,
+                "definition": definition,
+            }).encode("utf-8"),
+            content_type="application/json",
+            extra_headers=rig_headers,
+            step=f"{kind} equipment save",
+            retry_transient=False,
+        )
+        require(status == 200, f"CameraAgent {kind} equipment save failed (HTTP {status})")
+        rev_id = _parse_json_object(body, f"CameraAgent {kind} equipment save returned malformed JSON").get("revisionId")
+        require(isinstance(rev_id, str) and bool(rev_id), f"CameraAgent {kind} equipment save omitted revisionId")
+        equipment_revisions[kind] = rev_id
+
+    status, _, body = client.request(
+        "POST",
+        "/api/v1/operations/rig-profiles/compose",
+        body=encode({
+            "profileId": profile_id,
+            "cameraRevisionId": equipment_revisions["camera"],
+            "opticsRevisionId": equipment_revisions["optics"],
+            "mountRevisionId": equipment_revisions["mount"],
+        }).encode("utf-8"),
+        content_type="application/json",
+        extra_headers=rig_headers,
+        step="rig composition",
+        retry_transient=False,
+    )
+    require(status == 200, f"CameraAgent rig composition failed (HTTP {status})")
+    rig_revision_id = _parse_json_object(body, "CameraAgent rig composition returned malformed JSON").get("revisionId")
+    require(isinstance(rig_revision_id, str) and bool(rig_revision_id),
+            "CameraAgent rig composition omitted revisionId")
+
+    # 4. Preview and stage the composed rig revision.
+    status, _, body = client.request(
+        "GET",
+        f"/api/v1/operations/rig-profiles/preview/{rig_revision_id}",
+        step="rig preview",
+        retry_transient=True,
+    )
+    require(status == 200, f"CameraAgent rig preview failed (HTTP {status})")
+    preview = _parse_json_object(body, "CameraAgent rig preview returned malformed JSON")
+    require(preview.get("valid") is True and preview.get("failure") is None,
+            f"CameraAgent rig preview rejected the fixture rig ({preview.get('failure')})")
+    expected_schedule_id = preview.get("scheduleRevisionId")
+    expected_schedule_sha = preview.get("scheduleProfileSha256")
+    require(isinstance(expected_schedule_id, str) and bool(expected_schedule_id)
+            and isinstance(expected_schedule_sha, str) and HASH.fullmatch(expected_schedule_sha.lower()) is not None,
+            "CameraAgent rig preview omitted expected schedule identity")
+
+    status, _, body = client.request(
+        "POST",
+        "/api/v1/operations/rig-profiles/stage",
+        body=encode({
+            "revisionId": rig_revision_id,
+            "expectedVersion": rig_version,
+            "acknowledgeUnvalidated": True,
+            "expectedScheduleRevisionId": expected_schedule_id,
+            "expectedScheduleProfileSha256": expected_schedule_sha,
+        }).encode("utf-8"),
+        content_type="application/json",
+        extra_headers={
+            "RequestVerificationToken": antiforgery_token,
+            "Idempotency-Key": f"qual-rig-stage-{uuid.uuid4().hex}",
+        },
+        step="rig staging",
+        retry_transient=False,
+    )
+    require(status == 200, f"CameraAgent rig staging failed (HTTP {status})")
+    receipt = _parse_json_object(body, "CameraAgent rig staging returned malformed JSON")
+    require(receipt.get("revisionId") == rig_revision_id and receipt.get("disposition") == "restart_required",
+            "CameraAgent rig staging did not return a restart_required receipt for the composed rig")
+    return rig_revision_id
+
+
+def _wait_named_rig_committed(client, rig_revision_id):
+    while True:
+        catalog, selection = _read_rig_catalog(client, step="post-restart rig verification")
+        require(not catalog.get("pendingRuntimeFailure"),
+                f"CameraAgent pending rig failed startup reconciliation: {catalog.get('pendingRuntimeFailure')}")
+        require(not catalog.get("activeRuntimeFailure"),
+                f"CameraAgent active rig reported a runtime failure after restart: {catalog.get('activeRuntimeFailure')}")
+        if selection.get("activeRevisionId") == rig_revision_id and selection.get("pendingRevisionId") is None:
+            return
+        client._sleep_within_deadline("post-restart rig commit")
+
+
+def _wait_centered_worker_attached(client, admissions_db, expected, verified_id, file_sha, *, prior_attachment_ids=None):
+    require(admissions_db is not None, "positive centered worker attachment check requires raw-ingress.db path")
+    prior_ids = set(prior_attachment_ids or ())
+    while True:
+        catalog, selection = _read_rig_catalog(client, step="post-activation rig health")
+        require(selection.get("pendingRevisionId") is None,
+                "CameraAgent unexpectedly reported a pending named rig after fixture activation")
+        require(not catalog.get("pendingRuntimeFailure"),
+                f"CameraAgent reported a pending rig runtime failure: {catalog.get('pendingRuntimeFailure')}")
+        require(not catalog.get("activeRuntimeFailure"),
+                f"CameraAgent reported an active capture runtime failure: {catalog.get('activeRuntimeFailure')}")
+
+        status, _, body = client.request(
+            "GET", "/api/v1/operations/summary", step="operations summary", retry_transient=True,
+        )
+        require(status == 200, f"CameraAgent operations summary returned HTTP {status}")
+        summary = _parse_json_object(body, "CameraAgent operations summary returned malformed JSON")
+        capture_runtime = summary.get("captureRuntime")
+        runtime_val = capture_runtime.get("value") if isinstance(capture_runtime, dict) else None
+        configuration = summary.get("configuration")
+        config_val = configuration.get("value") if isinstance(configuration, dict) else None
+        runtime_ready = (
+            isinstance(runtime_val, dict)
+            and runtime_val.get("availability") == "Available"
+            and isinstance(config_val, dict)
+            and config_val.get("isCurrent") is True
+            and config_val.get("validationStatus") == "validated"
+            and config_val.get("moduleType") == expected["moduleType"]
+        )
+        summary_agent_id = config_val.get("agentId") if isinstance(config_val, dict) else None
+
+        owners = _read_centered_owners(admissions_db)
+        matched_owner = None
+        if runtime_ready and owners:
+            for row in owners:
+                if (
+                    row.get("camera_id") == expected["cameraId"]
+                    and row.get("active_flag") == 1
+                    and isinstance(row.get("device_identity"), str)
+                    and bool(row["device_identity"].strip())
+                    and isinstance(row.get("attachment_id"), str)
+                    and bool(row["attachment_id"].strip())
+                    and row["attachment_id"] not in prior_ids
+                    and isinstance(row.get("profile_identity"), str)
+                    and HASH.fullmatch(row["profile_identity"].lower()) is not None
+                    and (not summary_agent_id or row.get("agent_id") == summary_agent_id)
+                ):
+                    matched_owner = row
+                    break
+        if matched_owner is not None:
+            _, _, verified_file_sha, verified_active, verified_pending = _read_schedule_state(
+                client, step="post-attachment schedule check",
+            )
+            require(verified_file_sha == file_sha and verified_pending is None
+                    and verified_active["revisionId"] == verified_id,
+                    "CameraAgent schedule drifted before centered worker attachment settled")
+            _validate_fixture_revision(verified_active, file_sha, expected, "attached active schedule revision")
+            return {
+                "agentId": matched_owner["agent_id"],
+                "cameraId": matched_owner["camera_id"],
+                "attachmentId": matched_owner["attachment_id"],
+                "profileIdentity": matched_owner["profile_identity"].lower(),
+                "deviceIdentity": matched_owner["device_identity"],
+            }
+        client._sleep_within_deadline("centered worker attachment")
+
+
+def activate_camera_fixture(
+    port,
+    owner_email,
+    temporary_password,
+    *,
+    fixture_config,
+    admissions_db,
+    restart_host=None,
+    host="127.0.0.1",
+    deadline=None,
+):
+    expected = _extract_expected_fixture_identity(fixture_config)
+    if deadline is None:
+        deadline = time.monotonic() + OPERATOR_ACTIVATION_TIMEOUT_SECONDS
+    client = _OwnerOperatorClient(host, port, deadline=deadline)
+    active_password = None
+    try:
+        # 1. Authenticate as the site owner and complete mandatory password replacement.
+        active_password = _authenticate_owner(
+            client, client.host, port, owner_email, temporary_password, allow_password_replacement=True,
+        )
+
+        # 2. Inspect schedule state and determine whether the installed fixture needs activation.
+        _, state_version, file_sha, active, pending = _read_schedule_state(client, step="schedule read")
+
+        if active["profileSha256"].lower() == file_sha:
+            require(pending is None, "CameraAgent retained an unexpected pendingRevision alongside an active fixture")
+            active_id = _validate_fixture_revision(active, file_sha, expected, "active schedule revision")
+            attachment = _wait_centered_worker_attached(client, admissions_db, expected, active_id, file_sha)
+            return {
+                "revisionId": active_id,
+                "profileSha256": file_sha,
+                "alreadyActive": True,
+                "rigReconciled": False,
+                "centeredAttachment": attachment,
+            }
+
+        require(isinstance(pending, dict),
+                "installed camera fixture is neither active nor staged as a pending schedule revision")
+        require(pending.get("source") == "file-draft",
+                "pending schedule revision was not staged from the installed camera fixture file")
+        target_revision_id = _validate_fixture_revision(pending, file_sha, expected, "pending schedule revision")
+        require(target_revision_id != active["revisionId"],
+                "pending schedule revision matches the stale active revision identifier")
+        target_revision_number = pending.get("revisionNumber")
+        require(type(target_revision_number) is int and target_revision_number > 0,
+                "pending schedule revision reported an invalid revisionNumber")
+
+        prior_owners = _read_centered_owners(admissions_db) or []
+        prior_attachment_ids = {
+            row["attachment_id"]
+            for row in prior_owners
+            if isinstance(row.get("attachment_id"), str) and row["attachment_id"]
+        }
+
+        # 3. Obtain a fresh antiforgery token bound to the ready owner session.
+        antiforgery_token = _refresh_antiforgery_token(client)
+
+        needs_rig_reconciliation = _equipment_differs(active.get("profile"), expected)
+        rig_reconciled = False
+
+        if not needs_rig_reconciliation:
+            # 4a. Same visible rig equipment: attempt direct schedule activation first.
+            activation_payload = encode({
+                "revisionId": target_revision_id,
+                "expectedVersion": state_version,
+                "reason": "Activate qualification camera fixture",
+            }).encode("utf-8")
+            status, _, body = client.request(
+                "POST",
+                "/api/v1/operations/schedule/activate",
+                body=activation_payload,
+                content_type="application/json",
+                extra_headers={
+                    "RequestVerificationToken": antiforgery_token,
+                    "Idempotency-Key": f"qual-fixture-activate-{uuid.uuid4().hex}",
+                },
+                step="schedule activation",
+                retry_transient=False,
+            )
+            if status == 409 and restart_host is not None:
+                # Module options (redacted in GET /schedule) may differ from the active named rig.
+                _, current_version, current_file_sha, current_active, current_pending = _read_schedule_state(
+                    client, step="post-conflict schedule read",
+                )
+                if (
+                    current_version == state_version
+                    and current_file_sha == file_sha
+                    and isinstance(current_pending, dict)
+                    and current_pending.get("revisionId") == target_revision_id
+                ):
+                    active = current_active
+                    needs_rig_reconciliation = True
+                else:
+                    raise QualificationError("CameraAgent schedule activation failed (HTTP 409)")
+            else:
+                require(status == 200, f"CameraAgent schedule activation failed (HTTP {status})")
+                activated = _parse_json_object(body, "CameraAgent schedule activation returned malformed JSON")
+                require(activated.get("pendingRevision") is None,
+                        "CameraAgent schedule activation left a pending revision active")
+                activated_id = _validate_fixture_revision(
+                    activated.get("activeRevision"), file_sha, expected, "activated schedule revision",
+                )
+                require(activated_id == target_revision_id,
+                        "CameraAgent schedule activation activated an unexpected revision")
+
+        if needs_rig_reconciliation:
+            # 4b. Cross-rig fixture: stage named rig matching fixture equipment, restart, verify commit, then apply fixture schedule.
+            require(callable(restart_host),
+                    "CameraAgent fixture changes rig equipment and requires a supported container restart")
+            rig_revision_id = _reconcile_named_rig(
+                client, fixture_config, expected, active, state_version, antiforgery_token,
+            )
+            restart_host()
+            client = _OwnerOperatorClient(host, port, deadline=deadline)
+            _authenticate_owner(
+                client, client.host, port, owner_email, active_password, allow_password_replacement=False,
+            )
+            _wait_named_rig_committed(client, rig_revision_id)
+            rig_reconciled = True
+
+            _, post_version, post_file_sha, post_active, post_pending = _read_schedule_state(
+                client, step="post-restart schedule read",
+            )
+            require(post_file_sha == file_sha,
+                    "CameraAgent file configuration digest changed across named-rig restart")
+            if post_active["profileSha256"].lower() != file_sha or post_pending is not None:
+                post_active_number = post_active.get("revisionNumber")
+                require(type(post_active_number) is int and post_active_number > 0,
+                        "CameraAgent post-restart activeRevision reported an invalid revisionNumber")
+                require(target_revision_number != post_active_number,
+                        "CameraAgent post-restart schedule revision number collided with the fixture draft")
+                route = (
+                    "/api/v1/operations/schedule/rollback"
+                    if target_revision_number < post_active_number
+                    else "/api/v1/operations/schedule/activate"
+                )
+                antiforgery_token = _refresh_antiforgery_token(client)
+                apply_payload = encode({
+                    "revisionId": target_revision_id,
+                    "expectedVersion": post_version,
+                    "reason": "Activate qualification camera fixture",
+                }).encode("utf-8")
+                status, _, body = client.request(
+                    "POST",
+                    route,
+                    body=apply_payload,
+                    content_type="application/json",
+                    extra_headers={
+                        "RequestVerificationToken": antiforgery_token,
+                        "Idempotency-Key": f"qual-fixture-apply-{uuid.uuid4().hex}",
+                    },
+                    step="post-restart schedule activation",
+                    retry_transient=False,
+                )
+                require(status == 200, f"CameraAgent post-restart schedule activation failed (HTTP {status})")
+                applied = _parse_json_object(
+                    body, "CameraAgent post-restart schedule activation returned malformed JSON",
+                )
+                require(applied.get("pendingRevision") is None,
+                        "CameraAgent post-restart schedule activation left a pending revision active")
+                applied_id = _validate_fixture_revision(
+                    applied.get("activeRevision"), file_sha, expected, "post-restart activated schedule revision",
+                )
+                require(applied_id == target_revision_id,
+                        "CameraAgent post-restart schedule activation activated an unexpected revision")
+
+        # 5. Re-read schedule state to confirm durable activation settled.
+        _, _, verified_file_sha, verified_active, verified_pending = _read_schedule_state(
+            client, step="post-activation schedule read",
+        )
+        require(verified_file_sha == file_sha,
+                "CameraAgent file configuration digest changed during schedule activation")
+        require(verified_pending is None,
+                "CameraAgent still reports a pending schedule revision after activation")
+        verified_id = _validate_fixture_revision(
+            verified_active, file_sha, expected, "verified active schedule revision",
+        )
+        require(verified_id == target_revision_id,
+                "CameraAgent active schedule revision does not match the activated fixture")
+
+        # 6. Wait for positive centered worker attachment before returning to first-resume.
+        attachment = _wait_centered_worker_attached(
+            client, admissions_db, expected, verified_id, file_sha, prior_attachment_ids=prior_attachment_ids,
+        )
+        return {
+            "revisionId": verified_id,
+            "profileSha256": file_sha,
+            "alreadyActive": False,
+            "rigReconciled": rig_reconciled,
+            "centeredAttachment": attachment,
+        }
+    finally:
+        active_password = None
+
+
 def install_release(args, runner, docker, root, arch, instance, invocation):
     install, release, catalog, source = verified_release(args.release_dir, runner, arch, root,
                                                          pre_beta_unattested=args.pre_beta_unattested)
@@ -1129,12 +3101,14 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     if args.pre_beta_unattested:
         create_file(log, PRE_BETA_NOTICE + "\n")
     archive = Archive(args.archive_profile, root) if args.archive_profile else None
-    installer(runner, docker, install, ["install", *common, "--release", str(release),
-              "--catalog-bundle", str(catalog), "--friendly-name", "Silo Qualification",
-              "--owner-email", "qualification@example.test", "--bind-address", "127.0.0.1",
-              "--port", str(port), "--latitude", "0", "--longitude", "0", "--elevation", "0",
-              "--time-zone", "Etc/UTC", "--generate-password", "--storage-layout", "silo",
-              *(archive.flags() if archive else [])], log)
+    temporary_password = _generate_owner_password("Q1!")
+    with _private_password_file(root, temporary_password) as password_file:
+        installer(runner, docker, install, ["install", *common, "--release", str(release),
+                  "--catalog-bundle", str(catalog), "--friendly-name", "Silo Qualification",
+                  "--owner-email", OWNER_EMAIL, "--bind-address", "127.0.0.1",
+                  "--port", str(port), "--latitude", "0", "--longitude", "0", "--elevation", "0",
+                  "--time-zone", "Etc/UTC", "--password-file", str(password_file), "--storage-layout", "silo",
+                  *(archive.flags() if archive else [])], log)
     state = {"instance": instance, "port": port, "source": source, "invocation": invocation,
              "bootId": BOOT_ID.read_text().strip(), "appImageId": None}
     agent, container, silo, image = installed_agent(root, docker, arch, state)
@@ -1155,7 +3129,68 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     if args.phase == "campaign":
         require(lifecycle["inForce"] and not lifecycle["resumed"],
                 "installed CameraAgent did not retain its first-boot pause")
-    wait_healthy(docker, app, 120, "installed CameraAgent did not become healthy before first-resume")
+    wait_healthy(docker, app, 120, "installed CameraAgent did not become healthy before fixture activation")
+    activation_deadline = time.monotonic() + OPERATOR_ACTIVATION_TIMEOUT_SECONDS
+    if isinstance(getattr(runner, "deadline", None), (int, float)):
+        activation_deadline = min(activation_deadline, runner.deadline)
+    staged_fixture_path = instance_root / FIXTURE_CAMERA_FILE
+    if staged_fixture_path.is_file():
+        fixture_config = json.loads(private(canonical(staged_fixture_path), directory=False).read_text())
+    elif Path(args.camera_config).is_file():
+        fixture_config = json.loads(canonical(args.camera_config).read_text())
+    else:
+        fixture_config = None
+
+    def _remaining_restart_budget():
+        remaining = activation_deadline - time.monotonic()
+        require(remaining > 0, "installed CameraAgent named-rig restart deadline elapsed")
+        return remaining
+
+    def _ready_within_activation_deadline():
+        _remaining_restart_budget()
+        if isinstance(agent, Agent):
+            return agent.ready(deadline=activation_deadline)
+        return agent.ready()
+
+    def restart_installed_agent():
+        try:
+            inspect_budget = min(30.0, _remaining_restart_budget())
+            require(docker.owns("container", docker.inspect("container", app, seconds=inspect_budget)),
+                    "CameraAgent ownership changed before named-rig restart")
+
+            stop_budget = min(60.0, _remaining_restart_budget())
+            docker.run("container", "stop", "-t", str(max(0, int(stop_budget))), app, seconds=stop_budget)
+
+            start_budget = min(30.0, _remaining_restart_budget())
+            docker.run("container", "start", app, seconds=start_budget)
+
+            ready_budget = min(120.0, _remaining_restart_budget())
+            restarted = retry(_ready_within_activation_deadline, ready_budget,
+                              "installed CameraAgent did not become ready after named-rig restart")
+            _remaining_restart_budget()
+            if args.phase == "campaign":
+                require(restarted["inForce"] and not restarted["resumed"],
+                        "installed CameraAgent did not retain its first-boot pause after named-rig restart")
+
+            healthy_budget = min(120.0, _remaining_restart_budget())
+            wait_healthy(docker, app, healthy_budget,
+                         "installed CameraAgent did not become healthy after named-rig restart")
+            _remaining_restart_budget()
+        except subprocess.TimeoutExpired:
+            raise QualificationError("installed CameraAgent named-rig restart deadline elapsed") from None
+
+    activate_camera_fixture(
+        port,
+        OWNER_EMAIL,
+        temporary_password,
+        fixture_config=fixture_config,
+        admissions_db=agent.admissions,
+        restart_host=restart_installed_agent,
+        deadline=activation_deadline,
+    )
+    temporary_password = None
+    retry(agent.ready, 30, "installed CameraAgent did not remain ready after fixture activation")
+    wait_healthy(docker, app, 120, "installed CameraAgent did not remain healthy before first-resume")
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive
