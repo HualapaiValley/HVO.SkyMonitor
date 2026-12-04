@@ -2277,11 +2277,17 @@ def remove_tree(path, boundary, *, expected_root_identity=None):
         _verify_fd_path(parent_fd, boundary, "removal path left the disposable root")
         if not parts:
             _clear_directory(parent_fd)
-            current_info = os.lstat(boundary_name, dir_fd=boundary_parent_fd)
+            try:
+                current_info = os.lstat(boundary_name, dir_fd=boundary_parent_fd)
+            except FileNotFoundError as error:
+                raise QualificationError("pinned cleanup root disappeared before removal") from error
             require(stat.S_ISDIR(current_info.st_mode) and
                     (current_info.st_dev, current_info.st_ino) == root_identity,
                     "cleanup directory changed before removal")
-            os.rmdir(boundary_name, dir_fd=boundary_parent_fd)
+            try:
+                os.rmdir(boundary_name, dir_fd=boundary_parent_fd)
+            except FileNotFoundError as error:
+                raise QualificationError("pinned cleanup root disappeared before removal") from error
             return
         os.close(boundary_parent_fd)
         boundary_parent_fd = None

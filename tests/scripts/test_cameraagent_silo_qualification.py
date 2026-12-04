@@ -1859,6 +1859,91 @@ class ScopeTests(unittest.TestCase):
             if before_fds is not None:
                 self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
 
+    def test_cleanup_translates_enoent_after_clear_directory_on_final_root_removal(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            # Root moved right after _clear_directory() raises ENOENT at final root os.lstat().
+            with self.subTest(case="cleanup-run-root-enoent-at-final-lstat"):
+                run = base / "moved-after-clear-lstat"
+                moved = base / "moved-after-clear-lstat-elsewhere"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                run_stat = os.lstat(run)
+                run_identity = (run_stat.st_dev, run_stat.st_ino)
+                real_clear_directory = qualification._clear_directory
+                moved_flag = {"done": False}
+
+                def clear_then_move(fd):
+                    fd_stat = os.fstat(fd)
+                    real_clear_directory(fd)
+                    if not moved_flag["done"] and (fd_stat.st_dev, fd_stat.st_ino) == run_identity:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_move), \
+                        self.assertRaises(QualificationError) as raised:
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertEqual("pinned cleanup root disappeared before removal", str(raised.exception))
+                self.assertNotIn(run.name, str(raised.exception))
+                self.assertTrue(moved_flag["done"])
+                self.assertFalse(run.exists())
+                self.assertTrue(moved.is_dir())
+
+            # Root moved between final root os.lstat() and os.rmdir() raises ENOENT at final root os.rmdir().
+            with self.subTest(case="cleanup-run-root-enoent-at-final-rmdir"):
+                run = base / "moved-before-final-rmdir"
+                moved = base / "moved-before-final-rmdir-elsewhere"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                real_rmdir = qualification.os.rmdir
+                moved_flag = {"done": False}
+
+                def move_then_rmdir(target, *args, **kwargs):
+                    if not moved_flag["done"] and target == run.name and kwargs.get("dir_fd") is not None:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+                    return real_rmdir(target, *args, **kwargs)
+
+                with patch.object(qualification.os, "rmdir", side_effect=move_then_rmdir), \
+                        self.assertRaises(QualificationError) as raised:
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertEqual("pinned cleanup root disappeared before removal", str(raised.exception))
+                self.assertNotIn(run.name, str(raised.exception))
+                self.assertTrue(moved_flag["done"])
+                self.assertFalse(run.exists())
+                self.assertTrue(moved.is_dir())
+
+            # Direct remove_tree() on a root opened and pinned internally also translates post-clear ENOENT.
+            with self.subTest(case="remove-tree-direct-root-enoent-at-final-lstat"):
+                run = base / "direct-moved-after-clear"
+                moved = base / "direct-moved-after-clear-elsewhere"
+                run.mkdir()
+                (run / "leftover.txt").write_text("leftover")
+                real_clear_directory = qualification._clear_directory
+                moved_flag = {"done": False}
+
+                def clear_then_move_direct(fd):
+                    real_clear_directory(fd)
+                    if not moved_flag["done"]:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_move_direct), \
+                        self.assertRaises(QualificationError) as raised:
+                    qualification.remove_tree(run, run)
+                self.assertEqual("pinned cleanup root disappeared before removal", str(raised.exception))
+                self.assertNotIn(run.name, str(raised.exception))
+                self.assertTrue(moved_flag["done"])
+                self.assertFalse(run.exists())
+                self.assertTrue(moved.is_dir())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
     def test_remove_tree_pins_intermediate_credential_directory_identity_before_chmod(self):
         with tempfile.TemporaryDirectory() as parent:
             base = Path(parent)
