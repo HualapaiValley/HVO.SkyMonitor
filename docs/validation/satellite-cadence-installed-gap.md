@@ -19,17 +19,18 @@ combining installed stock Silo (`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the
 full 16,754-object orbital survey, crowded-sky 64-track/48-candidate limits,
 six deliberately degraded exposures, and ordinary retention/refresh/planning
 contention—along with the atomic batch-reservation fix that reduced
-`W1 satellite` healthy misses from 1/19 / 3/19 to 0/19 in both After runs (with
-crowded-sky max down from 5.255 s / 5.384 s to 2.677 s / 2.691 s and process CPU
-down from 230.38 s / 241.48 s to 213.23 s / 228.91 s), `W2 satellite`
-latency-deadline misses on healthy exposures from 4/19 / 3/19 to 0/19 in both
-After runs (installed terminal max down from 8.290 s / 7.969 s to 3.409 s /
-3.339 s and crowded-sky max down to 2.706 s / 2.912 s, with 0/19 total healthy
-misses in Run 2 and 2 non-latency `ClippedTrack` boundary outcomes at 2.23–2.38 s
-in Run 1), and `W2 baseline` healthy misses from 4/25 to 0/25 (recording 0
-incomplete survey batches across all 96 After satellite surveys while
-`VmHWM` headroom remains host-dependent). The short installed runs and code
-audit below document the earlier baseline gap.
+`W1 satellite` healthy installed misses from 1/19 / 0/19 to 0/19 in both After
+runs (`19/25` complete, crowded-sky max down from 4.502 s / 4.049 s to
+1.946 s / 1.800 s, healthy installed max 3.268 s / 1.939 s, and process CPU
+down from 178.74 s / 175.62 s to 154.23 s / 154.20 s), `W2 satellite` healthy
+misses (both installed and strict combined-with-survey) from 3/19 / 3/19 to
+0/19 in both After runs (`19/25` complete, installed terminal max down from
+6.979 s / 6.673 s to 3.254 s / 3.731 s, healthy installed max 2.581 s /
+3.456 s, crowded-sky max down to 2.461 s / 3.456 s, and `0` incomplete survey
+batches across all 96 W2 satellite surveys), and `W2 baseline` healthy misses
+from 3/25 to 0/25 (while sporadic W1 batched-survey incomplete batches and
+host-dependent `VmHWM` headroom remain tracked). The short installed runs and
+code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with
@@ -65,9 +66,11 @@ before the next image. Satellite-enabled published 12/26, with explicit
 incomplete results for all 14 misses. The synthetic cohort recorded zero
 false satellite matches, 110 missed detections among 204 injected signals,
 and 8 correct IDs among 200 satellite signals. The workload exercises stale or
-missing inputs and crowded result caps alongside the full survey. The cost of
-each stage and the combined installed-Silo plus full-population workload
-remain unmeasured. [Slice 4 handoff][population-handoff]
+missing inputs and crowded result caps alongside the full survey. In that
+earlier M5 Max Slice 4 run, per-stage costs and the combined installed-Silo
+plus full-population workload were not yet measured; the Linux x64 combined
+qualification linked above now supplies those measurements on one x64 host.
+[Slice 4 handoff][population-handoff]
 
 Slice 3's local versioned-store fixture requested one satellite for the live
 recipe. All three W1 arms met 7/7 deadlines, with a 2.308 s maximum in the

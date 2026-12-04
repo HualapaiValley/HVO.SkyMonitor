@@ -1435,9 +1435,10 @@ internal sealed partial class SqliteRawCaptureJournal(
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         var isTransient = string.Equals(lane, "transient", StringComparison.Ordinal);
+        TransientLanePressure? projection = null;
         if (isTransient)
         {
-            var projection = await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false);
+            projection = await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false);
             projection.Configure(command, required: false);
         }
         else
@@ -1450,14 +1451,52 @@ internal sealed partial class SqliteRawCaptureJournal(
                 """;
             command.Parameters.AddWithValue("$lane", lane);
         }
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        var count = reader.GetInt64(0);
-        var bytes = reader.GetInt64(1);
-        var oldest = await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
-            ? durableIngressUtc
-            : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
-        var quarantined = reader.GetInt64(3);
+        long count;
+        long bytes;
+        DateTimeOffset oldest;
+        long quarantined;
+        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            count = reader.GetInt64(0);
+            bytes = reader.GetInt64(1);
+            oldest = await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                ? durableIngressUtc
+                : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
+            quarantined = reader.GetInt64(3);
+        }
+        if (isTransient &&
+            ReferenceEquals(projection, TransientLanePressure.WithHistory) &&
+            quarantined == 0 &&
+            count == 0 &&
+            CaptureLanePressureMath.ExceedsAfterAdding(
+                bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) &&
+            TransientLanePressure.CanCausalWindowFit(
+                payloadLength, _distributionOptions.OptionalMaximumPendingBytes))
+        {
+            var retiredBytes = await TransientLanePressure.RetireIdleOversizedHistoryAsync(
+                connection,
+                transaction,
+                bytes,
+                payloadLength,
+                _distributionOptions.OptionalMaximumPendingBytes,
+                _utcNow(),
+                cancellationToken).ConfigureAwait(false);
+            if (retiredBytes > 0)
+            {
+                using var recheck = connection.CreateCommand();
+                recheck.Transaction = transaction;
+                projection.Configure(recheck, required: false);
+                using var recheckReader = await recheck.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await recheckReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                count = recheckReader.GetInt64(0);
+                bytes = recheckReader.GetInt64(1);
+                oldest = await recheckReader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                    ? durableIngressUtc
+                    : DateTimeOffset.FromUnixTimeMilliseconds(recheckReader.GetInt64(2));
+                quarantined = recheckReader.GetInt64(3);
+            }
+        }
         var age = _utcNow() - oldest;
         var hard = quarantined > 0 || count + 1 > _distributionOptions.OptionalMaximumPendingCount ||
                    CaptureLanePressureMath.ExceedsAfterAdding(
@@ -1470,14 +1509,25 @@ internal sealed partial class SqliteRawCaptureJournal(
         var prior = Convert.ToInt32(
             await readPressure.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
             System.Globalization.CultureInfo.InvariantCulture);
-        var recovered = quarantined == 0 &&
-                        count * 100 < _distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes,
-                            _distributionOptions.OptionalMaximumPendingBytes,
-                            _distributionOptions.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < _distributionOptions.OptionalMaximumOldestAgeMinutes * _distributionOptions.PressureRecoveryPercent;
-        var warning = count * 100 >= _distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent ||
+        var recovered = isTransient
+            ? TransientLanePressure.IsRecovered(
+                required: false,
+                count,
+                bytes,
+                age,
+                quarantined,
+                _distributionOptions.OptionalMaximumPendingCount,
+                _distributionOptions.OptionalMaximumPendingBytes,
+                _distributionOptions.OptionalMaximumOldestAgeMinutes,
+                _distributionOptions.PressureRecoveryPercent)
+            : quarantined == 0 &&
+              count * 100 < (long)_distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent &&
+              !CaptureLanePressureMath.IsAtOrAbovePercentage(
+                  bytes,
+                  _distributionOptions.OptionalMaximumPendingBytes,
+                  _distributionOptions.PressureRecoveryPercent) &&
+              age.TotalMinutes * 100 < _distributionOptions.OptionalMaximumOldestAgeMinutes * _distributionOptions.PressureRecoveryPercent;
+        var warning = count * 100 >= (long)_distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent ||
                       CaptureLanePressureMath.IsAtOrAbovePercentage(
                           bytes,
                           _distributionOptions.OptionalMaximumPendingBytes,

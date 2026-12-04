@@ -124,6 +124,39 @@ public sealed class TransientLanePressureTests
             "SELECT COUNT(*) FROM transient_capture_work WHERE state = 'candidate_persisted';").ConfigureAwait(false));
     }
 
+    [TestMethod]
+    public async Task OptionalHardLatchClearsOnStartupWhenOnlyIdleHistoryRemainsBelowByteCap()
+    {
+        // Two 100-byte history frames = 200 bytes (>= 80% of 240 = 192 bytes, < 240 byte ceiling).
+        using var fixture = await Fixture.CreateAsync(new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 8,
+            OptionalMaximumPendingBytes = 240,
+            PressureRecoveryPercent = 80
+        }).ConfigureAwait(false);
+        using var runtime = fixture.CreateRuntimeStore();
+        await KeepHistoryAsync(fixture, runtime, 1).ConfigureAwait(false);
+        await KeepHistoryAsync(fixture, runtime, 2).ConfigureAwait(false);
+
+        // Simulate a persisted hard-pressure latch left on disk from an earlier burst/tightening.
+        await fixture.ExecuteAsync("UPDATE capture_lane_definitions SET pressure_state = 2 WHERE lane_name = 'transient';")
+            .ConfigureAwait(false);
+        Assert.AreEqual(2, (await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false)).PressureLevel);
+
+        // Reopening the runtime store must heal the stale hard latch to warning (1) when zero active work remains.
+        using var restarted = fixture.CreateRuntimeStore();
+        await restarted.InitializeAsync(default).ConfigureAwait(false);
+        Assert.AreEqual(1, (await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false)).PressureLevel);
+
+        // When an active waiting stage exists (count > 0), the hard latch at >= 80% must remain latched.
+        await StageAndCompleteDispatchAsync(fixture, 3).ConfigureAwait(false);
+        await fixture.ExecuteAsync("UPDATE capture_lane_definitions SET pressure_state = 2 WHERE lane_name = 'transient';")
+            .ConfigureAwait(false);
+        using var reopenedWithPending = fixture.CreateRuntimeStore();
+        await reopenedWithPending.InitializeAsync(default).ConfigureAwait(false);
+        Assert.AreEqual(2, (await fixture.Journal.ReadBacklogAsync(default).ConfigureAwait(false)).PressureLevel);
+    }
+
     private static async Task StageAndCompleteDispatchAsync(Fixture fixture, int sequence)
     {
         var context = await fixture.CreateLaneContextAsync(sequence, 100).ConfigureAwait(false);

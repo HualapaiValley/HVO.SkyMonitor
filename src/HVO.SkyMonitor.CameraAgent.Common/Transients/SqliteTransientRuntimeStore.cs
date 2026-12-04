@@ -494,6 +494,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             await ConfigureConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
             await VerifyOperationsSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
             await ReconcileAsync(connection, cancellationToken).ConfigureAwait(false);
+            await ReconcileRecoveredPressureOnStartupAsync(connection, cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref _initialized, true);
         }
         finally
@@ -1700,12 +1701,17 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             : _limits.OptionalMaximumOldestAgeMinutes;
         var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
                    age >= TimeSpan.FromMinutes(maximumAge);
-        var recovered = quarantined == 0 &&
-                        count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes, maximumBytes, _limits.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < maximumAge * _limits.PressureRecoveryPercent;
-        var warning = count * 100 >= maximumCount * _limits.PressureRecoveryPercent ||
+        var recovered = TransientLanePressure.IsRecovered(
+            _required,
+            count,
+            bytes,
+            age,
+            quarantined,
+            maximumCount,
+            maximumBytes,
+            maximumAge,
+            _limits.PressureRecoveryPercent);
+        var warning = count * 100 >= (long)maximumCount * _limits.PressureRecoveryPercent ||
                       CaptureLanePressureMath.IsAtOrAbovePercentage(
                           bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
                       age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
@@ -1715,6 +1721,68 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         update.CommandText = "UPDATE capture_lane_definitions SET pressure_state = $pressure WHERE lane_name = 'transient';";
         update.Parameters.AddWithValue("$pressure", next);
         await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask ReconcileRecoveredPressureOnStartupAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        int prior;
+        int next;
+        using (var totals = connection.CreateCommand())
+        {
+            TransientLanePressure.WithHistory.Configure(totals, _required);
+            using var reader = await totals.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ||
+                await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
+            prior = reader.GetInt32(4);
+            if (prior != 2)
+            {
+                return;
+            }
+            var count = reader.GetInt64(0);
+            var bytes = reader.GetInt64(1);
+            var age = await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                ? TimeSpan.Zero
+                : _timeProvider.GetUtcNow() - DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
+            var quarantined = reader.GetInt64(3);
+            var maximumCount = _required
+                ? _limits.RequiredMaximumPendingCount
+                : _limits.OptionalMaximumPendingCount;
+            var maximumBytes = _required
+                ? _limits.RequiredMaximumPendingBytes
+                : _limits.OptionalMaximumPendingBytes;
+            var maximumAge = _required
+                ? _limits.RequiredMaximumOldestAgeMinutes
+                : _limits.OptionalMaximumOldestAgeMinutes;
+            var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
+                       age >= TimeSpan.FromMinutes(maximumAge);
+            var recovered = TransientLanePressure.IsRecovered(
+                _required,
+                count,
+                bytes,
+                age,
+                quarantined,
+                maximumCount,
+                maximumBytes,
+                maximumAge,
+                _limits.PressureRecoveryPercent);
+            var warning = count * 100 >= (long)maximumCount * _limits.PressureRecoveryPercent ||
+                          CaptureLanePressureMath.IsAtOrAbovePercentage(
+                              bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
+                          age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
+            next = hard || !recovered ? 2 : warning ? 1 : 0;
+        }
+        if (next >= prior)
+        {
+            return;
+        }
+        using var transaction = BeginImmediate(connection);
+        await UpdatePressureAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Column names are selected only by private constant call sites; values remain parameterized.")]

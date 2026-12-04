@@ -2070,11 +2070,16 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 hasExistingBatchReservations: existingActiveBatchCandidateIds.Count > 0);
         }
         var age = oldest is null ? TimeSpan.Zero : _timeProvider.GetUtcNow() - oldest.Value;
-        var recovered = quarantined == 0 &&
-                        count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes, maximumBytes, _limits.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < maximumAge * _limits.PressureRecoveryPercent;
+        var recovered = TransientLanePressure.IsRecovered(
+            _required,
+            count,
+            bytes,
+            age,
+            quarantined,
+            maximumCount,
+            maximumBytes,
+            maximumAge,
+            _limits.PressureRecoveryPercent);
         var projectedCount = checked(count + newCandidateCount - replacedCaptureWork);
         var increasesBacklog = projectedCount > count || additionalBytes > 0;
         if (increasesBacklog &&
@@ -2543,12 +2548,17 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         var age = oldest is null ? TimeSpan.Zero : _timeProvider.GetUtcNow() - oldest.Value;
         var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
                    age >= TimeSpan.FromMinutes(maximumAge);
-        var recovered = quarantined == 0 &&
-                        count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes, maximumBytes, _limits.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < maximumAge * _limits.PressureRecoveryPercent;
-        var warning = count * 100 >= maximumCount * _limits.PressureRecoveryPercent ||
+        var recovered = TransientLanePressure.IsRecovered(
+            _required,
+            count,
+            bytes,
+            age,
+            quarantined,
+            maximumCount,
+            maximumBytes,
+            maximumAge,
+            _limits.PressureRecoveryPercent);
+        var warning = count * 100 >= (long)maximumCount * _limits.PressureRecoveryPercent ||
                       CaptureLanePressureMath.IsAtOrAbovePercentage(
                           bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
                       age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
