@@ -317,9 +317,11 @@ internal static class SatelliteCadenceAccuracy1395Fixture
         var capture = CausalSatelliteCaptureV1.FromDescriptor(descriptor);
         Guid Id(string kind, int i) => ProcessingIdentity.CreateArtifactId(
             CaptureContractJson.ComputeCanonicalJsonSha256(new { capture.CaptureId, kind, i }));
-        var slots = Enumerable.Range(0, 32).Select(i => new TransientCandidateIdentitySlot(Id("candidate", i), Id("event", i))).ToArray();
+        var options = TransientCandidateExtractionProfiles.EdgeV1;
+        var slots = Enumerable.Range(0, options.MaximumCandidates)
+            .Select(i => new TransientCandidateIdentitySlot(Id("candidate", i), Id("event", i))).ToArray();
         var extracted = TransientDetectorRuntime.Extract(descriptor.Capture.AgentId, descriptor.Timing.DurableIngressUtc,
-            background.Product, sources, slots, centered: false, token);
+            background.Product, sources, slots, options, centered: false, token);
         Assert.IsTrue(extracted.Status is TransientCandidateExtractionStatus.Produced or TransientCandidateExtractionStatus.NoCandidate,
             $"{capture.Exposure.StartUtc:O}: {extracted.Status} ({extracted.ReasonCode}, {extracted.Field})");
         Assert.IsNotNull(extracted.Descriptor);

@@ -443,27 +443,20 @@ The target uses **Development v1 / Preflight** and **Development v1 / Build
 and Unit**. The changed paths had zero overlap and clean merge-trees
 against the seven inspected #529 and #530 branch tips.
 
+### Installed limit adoption after #529, #530 and #2354
+
+Capture graph options now default to 64 explicitly selected objects and 64
+tracks. New Edge extraction uses 48 slots in both the probe and canonical run.
+Centered refinement takes its slot count from the retained causal profile.
+The SQLite adjacent-frame reader and Operations view use the new cap. The
+capture overlay accepts 48 measured trails and counts worker candidates against
+their target capture before applying the query limit. The association producer,
+canonical parser and SQLite journal allow 2 MiB for 48 candidates × 64 tracks,
+including all 3,072 compared alternatives. Earlier V1 assessment and extraction
+receipts keep their canonical bytes. [Association contract](../contracts/causal-satellite-association-v1.md) · [Measured trails contract](../contracts/cameraagent-measured-transient-layer-v1.md)
+
 ### Remaining dependencies
 
-- `CaptureSatelliteTracksOptions.Validate` in
-  `CaptureSatelliteTracksProcessingStep.cs` rejects configured track bounds
-  above 32. The default also selects a 32-track bound. Installed adoption
-  needs the validator and the declared capture configuration to use the new
-  shared limit.
-- `TransientDetectorRuntime.Extract` selects `EdgeV1` and
-  `TransientWorkerService` creates 32 identity slots in both causal and
-  centered probe and canonical paths. Enabling the larger extraction
-  profile requires updating the profile and every slot allocation together.
-  The installed trail reader also limits capture overlays to 32 measured
-  trails in `CameraAgentCaptureTrails` and
-  `SqliteCameraAgentCaptureTrailProjection`.
-- #530 Slice 6 changes `CausalSatelliteAssociation.cs` and
-  `CausalSatelliteAssociationContracts.cs` to retain every compared
-  alternative. Its 1 MiB assessment limit was measured at 32 × 32, with
-  571,151 canonical bytes in the dense fixture. A 48-candidate × 64-track
-  assessment can carry 3,072 alternatives. Association expansion needs a
-  coordinated byte limit and maximum-size round trip after #530, including
-  the journal and review readers that consume the shared limits. [#530 Slice 6 handoff](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/530#issuecomment-7349882592)
 - Full-catalog coverage requires a bounded selection or batching contract
   for the visible population. The survey can visit every object while the
   capture plan covers only the configured train. Installed-Silo cadence and

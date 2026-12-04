@@ -179,8 +179,7 @@ internal sealed partial class CausalSatelliteJournal(string rawIngressRoot) : IC
             """, ("$identity", id), ("$capture", assessment.Capture.CaptureId.ToString("N")), ("$payload", bytes));
         var inserted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0;
         if (!inserted)
-            CheckSame(await ReadBytesAsync(connection, transaction, "SELECT payload FROM assessment WHERE identity = $id",
-                id, cancellationToken).ConfigureAwait(false), bytes);
+            CheckSame(await ReadAssessmentBytesAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false), bytes);
         return (id, inserted);
     }
 
@@ -209,12 +208,26 @@ internal sealed partial class CausalSatelliteJournal(string rawIngressRoot) : IC
     private static async ValueTask<CausalSatelliteAssessmentV1?> ReadAssessmentAsync(SqliteConnection connection,
         SqliteTransaction? transaction, string sha256, CancellationToken cancellationToken)
     {
-        var bytes = await ReadBytesAsync(connection, transaction, "SELECT payload FROM assessment WHERE identity = $id",
-            sha256, cancellationToken).ConfigureAwait(false);
+        var bytes = await ReadAssessmentBytesAsync(connection, transaction, sha256, cancellationToken).ConfigureAwait(false);
         if (bytes is null) return null;
         if (ProcessingIdentity.ComputePayloadSha256(bytes) != sha256)
             throw new InvalidDataException("Causal satellite assessment checksum mismatch.");
         return CausalSatelliteAssociationJson.ParseAssessment(bytes);
+    }
+
+    private static async ValueTask<byte[]?> ReadAssessmentBytesAsync(SqliteConnection connection,
+        SqliteTransaction? transaction, string sha256, CancellationToken cancellationToken)
+    {
+        using var command = Command(connection, transaction, """
+            SELECT CASE WHEN length(payload) BETWEEN 1 AND $limit THEN payload END
+            FROM assessment WHERE identity = $id
+            """, ("$id", sha256), ("$limit", CausalSatelliteAssociationJson.MaximumAssessmentBytes));
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            null => null,
+            byte[] bytes => bytes,
+            _ => throw new InvalidDataException("Causal satellite assessment exceeds its canonical byte bound.")
+        };
     }
 
     public async ValueTask AppendCorrectionAsync(CausalSatelliteCorrectionV1 correction, CancellationToken cancellationToken)

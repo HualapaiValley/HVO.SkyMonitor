@@ -106,7 +106,7 @@ internal sealed class CameraAgentTransientOperationsUiService(
     private static TransientDetectorProfileView Profile(TransientDetectionOptions detection)
         => new(
             ExtractionProfileName,
-            TransientCandidateExtractionProfiles.EdgeV1,
+            TransientCandidateExtractionProfiles.EdgeCrowdedV1,
             detection.CandidateTimeoutMinutes,
             detection.MaximumAttempts,
             detection.RetryInitialDelaySeconds,

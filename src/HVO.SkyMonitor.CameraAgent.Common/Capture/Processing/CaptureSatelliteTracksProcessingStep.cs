@@ -293,7 +293,8 @@ public sealed class CaptureSatelliteTracksOptions : IValidatableObject
     public DateTimeOffset? OverrideTimeDataAvailableUtc { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CaptureSatellitePinnedInputs? PinnedInputs { get; init; }
-    public OrbitalQueryBounds Bounds { get; init; } = new(32, 120, 100_000, 32, 32, 8192, 200, 1, .1);
+    public OrbitalQueryBounds Bounds { get; init; } = new(
+        CaptureOrbitalPredictionInput.MaximumTracks, 120, 100_000, CaptureOrbitalPredictionInput.MaximumTracks, 32, 8192, 200, 1, .1);
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
@@ -302,7 +303,8 @@ public sealed class CaptureSatelliteTracksOptions : IValidatableObject
             CatalogNumbers.Distinct(StringComparer.Ordinal).Count() != CatalogNumbers.Count ||
             CatalogNumbers.Any(static n => !OrbitalContract.IsObjectIdentity(new OrbitalObjectIdentity("norad", n))))
             yield return new ValidationResult("Select an explicit bounded set of unique NORAD catalog numbers.");
-        if (Bounds.MaximumWindowSeconds > 120 || Bounds.MaximumEvaluations > 100_000 || Bounds.MaximumTracks > 32 ||
+        if (Bounds.MaximumWindowSeconds > 120 || Bounds.MaximumEvaluations > 100_000 ||
+            Bounds.MaximumTracks > CaptureOrbitalPredictionInput.MaximumTracks ||
             Bounds.MaximumSamples > 8192 || Bounds.MaximumElapsedMilliseconds > 10_000 ||
             OverrideTimeDataAvailableUtc is { Offset: var offset } && offset != TimeSpan.Zero)
             yield return new ValidationResult("Satellite bounds or time availability exceed the capture contract.");

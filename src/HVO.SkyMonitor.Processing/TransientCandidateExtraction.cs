@@ -31,6 +31,9 @@ public static class TransientCandidateExtractionProfiles
 
     public static TransientCandidateExtractionOptionsV1 EdgeV1 { get; } = new(
         50, 4, 500, 32, 16, 4_096, 1_000_000, 4, 0.9);
+
+    public static TransientCandidateExtractionOptionsV1 EdgeCrowdedV1 { get; } =
+        EdgeV1 with { MaximumCandidates = MaximumCrowdedCandidates };
 }
 
 public sealed record TransientCandidateIdentitySlot(Guid CandidateId, Guid EventId);

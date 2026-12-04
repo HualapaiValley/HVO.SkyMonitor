@@ -863,7 +863,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             """;
         command.Parameters.AddWithValue("$agent", agentId);
         command.Parameters.AddWithValue("$sequence", captureSequence);
-        command.Parameters.AddWithValue("$limit", TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates + 1);
+        command.Parameters.AddWithValue("$limit", TransientCandidateExtractionProfiles.MaximumCrowdedCandidates + 1);
         var output = new List<TransientCandidateV1>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))

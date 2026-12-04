@@ -72,10 +72,12 @@ public static class CausalSatelliteAssociationJson
 {
     public const string AssessmentSchema = "causal-satellite-assessment-v1";
     public const string CorrectionSchema = "causal-satellite-correction-v1";
-    // A fully populated assessment can now carry 32 × 32 sets of component residuals.
-    public const int MaximumAssessmentBytes = 1024 * 1024;
+    // A dense assessment can carry 48 × 64 sets of component residuals.
+    public const int MaximumAssessmentBytes = 2 * 1024 * 1024;
     private const int PreviousMaximumAssessmentBytes = 512 * 1024;
     private const int PreviousMaximumAlternatives = 4;
+    private const int PreviousMaximumCandidates = 32;
+    private const int PreviousMaximumTracks = 32;
     public const int MaximumCorrectionBytes = 4096;
 
     public static byte[] Serialize(CausalSatelliteAssessmentV1 value)
@@ -92,8 +94,9 @@ public static class CausalSatelliteAssociationJson
             value.Prediction is { } pin && OptionalSha(pin.EvidenceSha256) && OptionalSha(pin.PredictionSha256) && OptionalSha(pin.SnapshotId) &&
             (value.Astrometry is null || Sha(value.Astrometry.SolutionSha256) && Sha(value.Astrometry.AssessmentSha256) &&
                 Sha(value.Astrometry.CalibrationSha256) && OptionalSha(value.Astrometry.UncertaintySha256)) &&
-            Enum.IsDefined(value.Reason) && value.Tracks is { Count: <= CausalSatelliteAssociation.MaximumTracks } &&
-            value.Candidates is { Count: <= CausalSatelliteAssociation.MaximumCandidates } &&
+            Enum.IsDefined(value.Reason) &&
+            value.Tracks is { } trackPins && trackPins.Count <= (legacy ? PreviousMaximumTracks : CausalSatelliteAssociation.MaximumTracks) &&
+            value.Candidates is { } candidatePins && candidatePins.Count <= (legacy ? PreviousMaximumCandidates : CausalSatelliteAssociation.MaximumCandidates) &&
             value.TrackCount >= value.Tracks.Count && value.CandidateCount >= value.Candidates.Count, "association-assessment-binding");
         value.Capture.Exposure.Validate();
         var tracks = new HashSet<string>(StringComparer.Ordinal);

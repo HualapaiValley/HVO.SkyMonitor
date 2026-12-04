@@ -105,12 +105,13 @@ wait as `MissingSnapshot`. A pending job resumes after
 restart within its original deadline. Pending capacity is 16 captures. A full
 queue records a durable drop for the new extraction and leaves its raw/candidate
 evidence in the existing journals. Unreadable jobs are durably marked failed so
-later captures can proceed. An assessment evaluates at most 32 candidates,
-32 tracks, 256 samples per track and 64 measured points per candidate.
+later captures can proceed. An assessment evaluates at most 48 candidates,
+64 tracks, 256 samples per track and 64 measured points per candidate.
 `causal-satellite-polyline-v2` retains every compared track as a ranked alternative,
-up to 32 per candidate, within a 1 MiB assessment limit. Historical
-`causal-satellite-polyline-v1` records retain their limits of four ranked
-alternatives per candidate and 512 KiB per assessment.
+up to 64 per candidate and 3,072 per assessment. The canonical UTF-8 JSON limit
+is 2 MiB for the producer, parser, journal and review reads. Historical
+`causal-satellite-polyline-v1` records retain their limits of 32 candidates,
+32 tracks, four ranked alternatives per candidate and 512 KiB per assessment.
 
 The separate `journal/causal-satellite-v1.db` uses full SQLite synchronization
 and the CameraAgent install-contract SQLite baseline.
@@ -122,7 +123,9 @@ retries are idempotent. Differing bytes under a correction ID fail closed.
 Rolling back to a pre-polyline-v2 build makes newly written polyline-v2
 assessments unverifiable (`association-assessment-binding` within the old byte
 limit, `association-byte-bound` above it). The assessments remain in the journal
-and become readable again after roll-forward. Raw evidence is preserved.
+and become readable again after roll-forward. A build with the earlier v2 bounds
+can also refuse assessments that exceed its 32-candidate, 32-track or 1 MiB
+limits. Raw evidence is preserved.
 The service exposes local read, correction and explicit reassessment contracts.
 The caller supplies the authenticated operator identity. The
 `HVO.SkyMonitor.CameraAgent.CausalSatellite` meter covers queue drops, completion

@@ -452,7 +452,7 @@ public sealed partial class VirtualSkyCameraModuleTests
         var slots = Enumerable.Range(0, TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates)
             .Select(static index => new TransientCandidateIdentitySlot(OrbitalPocId(100 + index), OrbitalPocId(200 + index))).ToArray();
         var extraction = TransientDetectorRuntime.Extract(OrbitalPocAgent, window[0].Source.ObservationEndedUtc,
-            background.Product, inputs, slots, centered: false, token);
+            background.Product, inputs, slots, TransientCandidateExtractionProfiles.EdgeV1, centered: false, token);
         Assert.AreEqual(extraction.Candidates.Count == 0 ? TransientCandidateExtractionStatus.NoCandidate :
             TransientCandidateExtractionStatus.Produced, extraction.Status, $"{extraction.ReasonCode} {extraction.Field}");
         Assert.IsNotNull(extraction.Descriptor);

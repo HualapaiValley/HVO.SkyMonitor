@@ -579,12 +579,13 @@ public sealed class CausalSatelliteHeldOutQualificationTests
             $"{scene}: {background.ReasonCode}, {background.Field}");
         Assert.IsNotNull(background.Product);
         const int targetSequence = 3;
-        var slots = Enumerable.Range(0, CausalSatelliteAssociation.MaximumCandidates)
+        var options = TransientCandidateExtractionProfiles.EdgeV1;
+        var slots = Enumerable.Range(0, options.MaximumCandidates)
             .Select(index => new TransientCandidateIdentitySlot(Id(scene, targetSequence, 3 * index + 10),
                 Id(scene, targetSequence, 3 * index + 11))).ToArray();
         var centered = background.Product.Descriptor.Kind == TransientTemporalBackgroundKind.CenteredFinal;
         var extraction = TransientDetectorRuntime.Extract(Agent, extractionUtc ?? target.Descriptor.Timing.DurableIngressUtc,
-            background.Product, sources, slots, centered, token);
+            background.Product, sources, slots, options, centered, token);
         Assert.IsNotNull(extraction.Descriptor, $"{scene}: {extraction.Status}, {extraction.ReasonCode}, {extraction.Field}");
         var observations = Enumerable.Range(0, extraction.Candidates.Count)
             .Select(index => Id(scene, targetSequence, 3 * index + 12)).ToArray();

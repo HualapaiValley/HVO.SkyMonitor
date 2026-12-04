@@ -209,9 +209,11 @@ public sealed class CausalSatelliteHeldOutScorecard530Tests
             sources[0], [sources[-2], sources[-1]], [], TimeSpan.FromSeconds(30)), token);
         Assert.IsNotNull(background.Product, background.ReasonCode);
         var target = frames[0];
-        var slots = Enumerable.Range(0, CausalSatelliteAssociation.MaximumCandidates).Select(i =>
+        var options = TransientCandidateExtractionProfiles.EdgeV1;
+        var slots = Enumerable.Range(0, options.MaximumCandidates).Select(i =>
             new TransientCandidateIdentitySlot(Slot(target.Capture.RawSha256, 3, 3 * i + 2), Slot(target.Capture.RawSha256, 3, 3 * i + 3))).ToArray();
-        var extracted = TransientDetectorRuntime.Extract(Agent, target.Descriptor.Timing.DurableIngressUtc, background.Product, sources, slots, false, token);
+        var extracted = TransientDetectorRuntime.Extract(Agent, target.Descriptor.Timing.DurableIngressUtc, background.Product,
+            sources, slots, options, centered: false, token);
         Assert.IsNotNull(extracted.Descriptor, extracted.ReasonCode);
         var receipt = extracted.Descriptor;
         Assert.AreEqual(TransientTemporalBackgroundKind.CausalProvisional, receipt.Background.Kind);

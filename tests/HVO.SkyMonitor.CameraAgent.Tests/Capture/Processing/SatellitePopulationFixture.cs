@@ -30,7 +30,7 @@ internal sealed class SatellitePopulationFixture
         .Select(i => new OrbitalObjectIdentity("norad", (700000 + i).ToString(CultureInfo.InvariantCulture))).ToArray();
     internal static readonly OrbitalQueryBounds Bounds = new(256, 5, 100_000, CaptureOrbitalPredictionInput.MaximumTracks, 1, 8192, 10000, 1, .1);
     internal static readonly TransientCandidateExtractionOptionsV1 ExtractionOptions =
-        TransientCandidateExtractionProfiles.EdgeV1 with { MaximumCandidates = TransientCandidateExtractionProfiles.MaximumCrowdedCandidates };
+        TransientCandidateExtractionProfiles.EdgeCrowdedV1;
     internal static readonly AstrometricClockFacts Clock = new("population-fixture", AstrometricClockSynchronization.Synchronized, .001, null);
     internal CaptureOrbitalPredictionFixture Nominal { get; } = new();
     internal OrbitalSnapshot Active { get; }

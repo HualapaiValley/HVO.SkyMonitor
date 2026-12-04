@@ -186,6 +186,7 @@ internal sealed class TransientDetectorRuntime(
         TransientTemporalBackgroundProduct background,
         IReadOnlyDictionary<int, TransientTemporalSource> sources,
         IReadOnlyList<TransientCandidateIdentitySlot> slots,
+        TransientCandidateExtractionOptionsV1 options,
         bool centered,
         CancellationToken cancellationToken)
     {
@@ -198,7 +199,7 @@ internal sealed class TransientDetectorRuntime(
             background,
             ordered,
             slots,
-            TransientCandidateExtractionProfiles.EdgeV1,
+            options,
             centered), cancellationToken);
     }
 

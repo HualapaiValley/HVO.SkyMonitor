@@ -46,7 +46,7 @@ internal sealed class PopulationFiles(PhysicalRoot root)
 internal sealed record PopulationFrameEvidence(PopulationCase Case, string DetectorReason, List<PopulationObservation> Observations,
     Survey? Survey, OrbitalExecutionStatus? PredictionStatus, OrbitalPredictionReason? PredictionReason, int RequestedObjects,
     int EvaluatedObjects, int Tracks, int ClippedTracks, double? PeakAltitudeDegrees, double? PeakAngularSpeedDegreesPerSecond,
-    CausalSatelliteReason? AssessmentReason, IReadOnlyList<CausalSatelliteReason> TrackReasons,
+    CausalSatelliteReason? AssessmentReason, int AssessmentBytes, int ComparedAlternatives, IReadOnlyList<CausalSatelliteReason> TrackReasons,
     IReadOnlyList<CausalSatelliteReason> CandidateReasons, string? FitReason, string? OverlaySha256, string? ConfiguredOverlaySha256,
     string Disposition, Stamp StatusRead);
 
@@ -83,6 +83,7 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
         CausalSatelliteAssessmentV1? assessment = null;
         string? fitReason = null;
         string? assessmentSha = null;
+        var assessmentBytes = 0;
         string? overlay = null;
         string? configuredOverlay = null;
         var state = outcome.State;
@@ -144,6 +145,7 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
                 var reopened = await files.PublishAsync(prefix + "-assessment.json", CausalSatelliteAssociationJson.Serialize(assessed), token)
                     .ConfigureAwait(false);
                 assessment = CausalSatelliteAssociationJson.ParseAssessment(reopened);
+                assessmentBytes = reopened.Length;
                 assessmentSha = ProcessingIdentity.ComputePayloadSha256(reopened);
                 Assert.AreEqual(capture, assessment.Capture);
                 Assert.AreEqual(outcome.Identity, assessment.ExtractionIdentitySha256);
@@ -188,7 +190,8 @@ internal sealed class SatellitePopulationProcessing(SatellitePopulationFixture p
         return new(mode, outcome.Reason, Observations(input, assessment), survey, prediction?.Status, prediction?.Reason,
             prediction?.Input.Objects.Count ?? 0, prediction?.EvaluatedObjects ?? 0, prediction?.Tracks.Count ?? 0,
             prediction?.Tracks.Count(IsClipped) ?? 0, samples.Max(s => (double?)s.Horizontal.AltitudeDegrees),
-            samples.Max(s => s.AngularSpeedDegreesPerSecond), assessment?.Reason, assessment?.Tracks.Select(t => t.Reason).ToArray() ?? [],
+            samples.Max(s => s.AngularSpeedDegreesPerSecond), assessment?.Reason, assessmentBytes,
+            assessment?.Candidates.Sum(c => c.Alternatives.Count) ?? 0, assessment?.Tracks.Select(t => t.Reason).ToArray() ?? [],
             assessment?.Candidates.Select(c => c.Reason).ToArray() ?? [], fitReason, overlay, configuredOverlay, reason, published);
     }
 

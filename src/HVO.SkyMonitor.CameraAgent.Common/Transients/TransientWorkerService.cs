@@ -113,13 +113,9 @@ internal sealed class TransientWorkerService(
                 allocations = await store.ReadAllocationsAsync(frame.RawCaptureRowId, cancellationToken).ConfigureAwait(false);
                 if (allocations.Count > 0 && allocations[0].CausalExtraction is { } frozen)
                 {
-                    // The receipt already measured the entire batch. A restart must not apply today's masks to it.
                     var target = await store.LoadWindowAsync(frame.AgentId, frame.CaptureSequence, [0], cancellationToken).ConfigureAwait(false);
-                    if (!target.TryGetValue(0, out var current) ||
-                        TransientDetectorRuntime.RestoreInput(current.Manifest.Descriptor, current.Source, frozen) is not { } input)
-                        throw new InvalidDataException("Retained causal receipt does not bind the target detector input.");
                     failureStage = "candidate-persist";
-                    var completed = await PersistCausalBatchAsync(frame, current.Manifest.Descriptor, input, frozen, allocations, cancellationToken)
+                    var completed = await ResumeCausalBatchAsync(frame, target.GetValueOrDefault(0), frozen, allocations, cancellationToken)
                         .ConfigureAwait(false);
                     Record("causal", completed ? "candidate" : "admission-pending", started, activity);
                     return true;
@@ -162,13 +158,14 @@ internal sealed class TransientWorkerService(
                 return true;
             }
             failureStage = "probe";
-            var probeSlots = CreateProbeSlots();
+            var extractionOptions = TransientCandidateExtractionProfiles.EdgeCrowdedV1;
             var probe = TransientDetectorRuntime.Extract(
                 frame.AgentId,
                 timeProvider.GetUtcNow(),
                 background.Product,
                 sources,
-                probeSlots,
+                CreateProbeSlots(extractionOptions),
+                extractionOptions,
                 centered: false,
                 cancellationToken);
             if (probe.Status == TransientCandidateExtractionStatus.NoCandidate)
@@ -203,11 +200,19 @@ internal sealed class TransientWorkerService(
             {
                 allocations = await AllocateCandidatesAsync(frame, probe.Candidates, cancellationToken).ConfigureAwait(false);
             }
+            if (allocations.Count > 0 && allocations[0].CausalExtraction is { } retained)
+            {
+                failureStage = "candidate-persist";
+                var completed = await ResumeCausalBatchAsync(frame, loaded[0], retained, allocations, cancellationToken)
+                    .ConfigureAwait(false);
+                Record("causal", completed ? "candidate" : "admission-pending", started, activity);
+                return true;
+            }
             if (allocations.Count != probe.Candidates.Count)
             {
                 throw new TransientWorkerExecutionException("transient-runtime.allocation-count-conflict", retryable: false);
             }
-            var slots = CreateProbeSlots();
+            var slots = CreateProbeSlots(extractionOptions);
             for (var index = 0; index < allocations.Count; index++)
             {
                 slots[index] = new TransientCandidateIdentitySlot(
@@ -221,6 +226,7 @@ internal sealed class TransientWorkerService(
                 background.Product,
                 sources,
                 slots,
+                extractionOptions,
                 centered: false,
                 cancellationToken);
             if (canonical.Status != TransientCandidateExtractionStatus.Produced || canonical.Descriptor is null ||
@@ -266,6 +272,16 @@ internal sealed class TransientWorkerService(
             MarkStorageUnavailable("causal", "transient-runtime.storage-io", started, activity);
             return false;
         }
+    }
+
+    private ValueTask<bool> ResumeCausalBatchAsync(TransientRuntimeFrame frame, TransientLoadedFrame? target,
+        TransientCandidateExtractionDescriptorV1 frozen, IReadOnlyList<TransientRuntimeCandidate> allocations,
+        CancellationToken cancellationToken)
+    {
+        // The receipt already measured the entire batch under its original extraction options and masks.
+        if (target is null || TransientDetectorRuntime.RestoreInput(target.Manifest.Descriptor, target.Source, frozen) is not { } input)
+            throw new InvalidDataException("Retained causal receipt does not bind the target detector input.");
+        return PersistCausalBatchAsync(frame, target.Manifest.Descriptor, input, frozen, allocations, cancellationToken);
     }
 
     private async ValueTask<bool> PersistCausalBatchAsync(TransientRuntimeFrame frame, ReconstructionDescriptor raw,
@@ -383,12 +399,14 @@ internal sealed class TransientWorkerService(
                     // A live allocation predates N+2. A refinement cannot predate its last exposure.
                     var lastExposureEnd = sources[2].Input.Descriptor.Source.ObservationEndedUtc;
                     var centeredUtc = lastExposureEnd > allocation.AllocatedUtc ? lastExposureEnd : allocation.AllocatedUtc;
+                    var extractionOptions = observationExtraction.Options;
                     var probe = TransientDetectorRuntime.Extract(
                         frame.AgentId,
                         centeredUtc,
                         background.Product,
                         sources,
-                        CreateProbeSlots(),
+                        CreateProbeSlots(extractionOptions),
+                        extractionOptions,
                         centered: true,
                         cancellationToken);
                     if (probe.Status == TransientCandidateExtractionStatus.NoCandidate)
@@ -403,7 +421,7 @@ internal sealed class TransientWorkerService(
                             .ToArray();
                         if (matches.Length == 1)
                         {
-                            var slots = CreateProbeSlots();
+                            var slots = CreateProbeSlots(extractionOptions);
                             slots[matches[0].index] = new TransientCandidateIdentitySlot(
                                 allocation.CandidateId,
                                 allocation.EventId);
@@ -413,6 +431,7 @@ internal sealed class TransientWorkerService(
                                 background.Product,
                                 sources,
                                 slots,
+                                extractionOptions,
                                 centered: true,
                                 cancellationToken);
                             if (centered.Status == TransientCandidateExtractionStatus.Produced && centered.Descriptor is not null)
@@ -634,7 +653,7 @@ internal sealed class TransientWorkerService(
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(probes);
         ArgumentNullException.ThrowIfNull(options);
-        var limit = TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates;
+        const int limit = TransientCandidateExtractionProfiles.MaximumCrowdedCandidates;
         if (previous.Count > limit || probes.Count > limit)
             return Enumerable.Repeat(new TransientAssociationDecision(null, true), probes.Count).ToArray();
 
@@ -755,8 +774,8 @@ internal sealed class TransientWorkerService(
         TransientWorkerLog.Outcome(logger, stage, "storage-unavailable", reason);
     }
 
-    private static TransientCandidateIdentitySlot[] CreateProbeSlots()
-        => Enumerable.Range(0, TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates)
+    private static TransientCandidateIdentitySlot[] CreateProbeSlots(TransientCandidateExtractionOptionsV1 options)
+        => Enumerable.Range(0, options.MaximumCandidates)
             .Select(static _ => new TransientCandidateIdentitySlot(Guid.NewGuid(), Guid.NewGuid()))
             .ToArray();
 

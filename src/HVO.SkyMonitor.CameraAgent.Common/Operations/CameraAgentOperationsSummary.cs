@@ -237,7 +237,7 @@ public sealed class CameraAgentOperationsSummaryProvider(
                     timing.P95Milliseconds, timing.MaximumMilliseconds)).ToArray())),
             Section("transient-worker-state", transientDisabled, transient.UpdatedUtc, now, new OperationsTransientWorkerState(
                 transient.Availability.ToString(), transient.PendingFrames, transient.PendingCandidates,
-                TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates)),
+                TransientCandidateExtractionProfiles.MaximumCrowdedCandidates)),
             Section("capture-telemetry-window", latest?.StartedUtc, now, new OperationsCaptureTelemetryState(
                 telemetry.Samples.Count, latest?.StartedUtc, latest?.Mode.ToString(), latest?.Exposure.TotalMilliseconds,
                 latest?.Gain, telemetry.Aggregate.AverageIntervalMilliseconds,

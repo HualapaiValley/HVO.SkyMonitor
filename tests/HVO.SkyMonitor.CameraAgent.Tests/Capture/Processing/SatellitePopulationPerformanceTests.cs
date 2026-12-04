@@ -76,6 +76,7 @@ public sealed class SatellitePopulationPerformanceTests
             detector = ExtractionOptions,
             maxAssociationTracks = CausalSatelliteAssociation.MaximumTracks,
             maxAssociationCandidates = CausalSatelliteAssociation.MaximumCandidates,
+            maxAssessmentBytes = CausalSatelliteAssociationJson.MaximumAssessmentBytes,
             site = Site,
             epoch = Epoch,
             cadenceSeconds = Cadence.TotalSeconds,
@@ -239,7 +240,7 @@ public sealed class SatellitePopulationPerformanceTests
                         h.DetectorStarted(id, dropped);
                         h.DetectorRead(id, rawSha, new(CausalState.Dropped, "dispatch-full", rawSha, dropped), 0);
                         rows[index] = new(Case(index), "dispatch-full", [], null, null, null, 0, 0, 0, 0, null, null,
-                            null, [], [], null, null, null, "dispatch-full", dropped);
+                            null, 0, 0, [], [], null, null, null, "dispatch-full", dropped);
                     }
                 }
             }
@@ -315,9 +316,10 @@ public sealed class SatellitePopulationPerformanceTests
                 Assert.AreEqual(TrainSize, row.Tracks);
                 Assert.AreEqual(OrbitalExecutionStatus.Complete, row.PredictionStatus);
                 Assert.AreEqual("causal-candidates", row.DetectorReason);
-                Assert.AreEqual(row.Observations.Count > CausalSatelliteAssociation.MaximumCandidates
-                    ? CausalSatelliteReason.CandidateLimit : CausalSatelliteReason.TrackLimit, row.AssessmentReason);
-                Assert.IsEmpty(row.TrackReasons);
+                Assert.AreNotEqual(CausalSatelliteReason.CandidateLimit, row.AssessmentReason);
+                Assert.AreNotEqual(CausalSatelliteReason.TrackLimit, row.AssessmentReason);
+                Assert.HasCount(TrainSize, row.TrackReasons);
+                Assert.IsGreaterThan(0, row.ComparedAlternatives);
                 Assert.AreEqual("population-incomplete", row.Disposition);
                 Assert.AreEqual(Deadline.Missed, frame.Deadline);
                 Assert.IsNull(row.OverlaySha256);

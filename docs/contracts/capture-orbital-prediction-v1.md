@@ -164,7 +164,7 @@ leap crossings return existing engine reasons without fabricated tracks.
 
 ## Bounds, replay, and consumer responsibilities
 
-Hard caps are 256 requested objects, 4096 retained selection candidates, 32 tracks,
+Hard caps are 256 requested objects, 4096 retained selection candidates, 64 tracks,
 8192 total samples, 100000 propagation evaluations, 120 seconds per window,
 10000 ms engine deadline, 4 MiB plan and 16 MiB output. Tighter caller bounds
 are included in identity. This recipe does not truncate a larger population

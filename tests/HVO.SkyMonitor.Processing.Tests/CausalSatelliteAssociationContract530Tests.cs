@@ -372,28 +372,59 @@ public sealed class CausalSatelliteAssociationContract530Tests
         var assessment = AssessProduct(Population(tracks), input);
         var bytes = CausalSatelliteAssociationJson.Serialize(assessment);
         var reopened = CausalSatelliteAssociationJson.ParseAssessment(bytes);
-        Assert.AreEqual(32, reopened.CandidateCount);
-        Assert.AreEqual(32, reopened.TrackCount);
+        Assert.AreEqual(48, reopened.CandidateCount);
+        Assert.AreEqual(64, reopened.TrackCount);
         CollectionAssert.AreEqual(candidates.Select(c => c.CandidateId).ToArray(), reopened.Candidates.Select(c => c.CandidateId).ToArray());
         CollectionAssert.AreEqual(input.ObservationIds.ToArray(), reopened.Candidates.Select(c => c.ObservationId).ToArray());
         var expected = tracks.Select(t => t.ProductSha256).ToArray();
         foreach (var candidate in reopened.Candidates)
         {
             Assert.AreEqual(CausalSatelliteDisposition.Ambiguous, candidate.Disposition);
-            Assert.AreEqual(32, candidate.PlausibleTrackCount);
+            Assert.AreEqual(64, candidate.PlausibleTrackCount);
             CollectionAssert.AreEquivalent(expected, candidate.Alternatives.Select(a => a.TrackSha256).ToArray());
         }
-        Assert.AreEqual(1024, reopened.Candidates.Sum(c => c.Alternatives.Count));
-        Assert.IsGreaterThan(512 * 1024, bytes.Length);
+        Assert.AreEqual(3072, reopened.Candidates.Sum(c => c.Alternatives.Count));
+        Assert.IsGreaterThan(1024 * 1024, bytes.Length);
         Assert.IsLessThanOrEqualTo(CausalSatelliteAssociationJson.MaximumAssessmentBytes, bytes.Length);
-        TestContext.WriteLine($"32 observations × 32 tracks = 1,024 retained comparisons, {bytes.Length} canonical assessment bytes.");
+        CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(reopened));
+        CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(AssessProduct(Population(tracks.Reverse().ToArray()), input)));
+        TestContext.WriteLine($"48 observations × 64 tracks = 3,072 retained comparisons, {bytes.Length} canonical assessment bytes.");
 
-        var over = AssessProduct(Population([.. tracks, Parallel(33, 0)]), input);
+        var over = AssessProduct(Population([.. tracks, Parallel(65, 0)]), input);
         Assert.AreEqual(CausalSatelliteReason.TrackLimit, over.Reason);
-        Assert.AreEqual(33, over.TrackCount);
+        Assert.AreEqual(65, over.TrackCount);
+        Assert.IsEmpty(over.Tracks);
         CollectionAssert.AreEqual(candidates.Select(c => c.CandidateId).ToArray(), over.Candidates.Select(c => c.CandidateId).ToArray());
         Assert.IsTrue(over.Candidates.All(c => c.Disposition == CausalSatelliteDisposition.Unknown &&
             c.Reason == CausalSatelliteReason.TrackLimit && c.Alternatives.Count == 0));
+
+        var tooManyCandidates = WithCandidates([.. candidates, Candidate(49)]);
+        var refused = AssessProduct(Population(tracks), tooManyCandidates);
+        Assert.AreEqual(CausalSatelliteReason.CandidateLimit, refused.Reason);
+        Assert.AreEqual(49, refused.CandidateCount);
+        Assert.IsEmpty(refused.Candidates);
+        Assert.IsEmpty(refused.Tracks);
+    }
+
+    [TestMethod]
+    public void AssessmentRefusesOneByteAboveTheCanonicalLimit()
+    {
+        var assessment = AssessProduct(Population([Reference]));
+        var track = assessment.Tracks.Single();
+        var maximum = CausalSatelliteAssociationJson.MaximumAssessmentBytes;
+        var padding = maximum - CausalSatelliteAssociationJson.Serialize(assessment).Length;
+        var bounded = assessment with { Tracks = [track with { SourceDataset = track.SourceDataset + new string('x', padding) }] };
+        var bytes = CausalSatelliteAssociationJson.Serialize(bounded);
+        Assert.HasCount(maximum, bytes);
+        Assert.AreEqual(bounded.Tracks.Single().SourceDataset, CausalSatelliteAssociationJson.ParseAssessment(bytes).Tracks.Single().SourceDataset);
+
+        var oversized = bounded with { Tracks = [track with { SourceDataset = track.SourceDataset + new string('x', padding + 1) }] };
+        Assert.AreEqual("association-byte-bound",
+            Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.Serialize(oversized)).Message);
+        var oversizedBytes = OrbitalContract.SerializeCanonical(oversized);
+        Assert.HasCount(maximum + 1, oversizedBytes);
+        Assert.AreEqual("association-byte-bound",
+            Assert.ThrowsExactly<ArgumentException>(() => CausalSatelliteAssociationJson.ParseAssessment(oversizedBytes)).Message);
     }
 
     [TestMethod]
@@ -486,7 +517,15 @@ public sealed class CausalSatelliteAssociationContract530Tests
 
     private static CausalSatelliteExtractionV1 WithCandidates(TransientCandidateV1[] candidates)
     {
-        var receipt = scene.Input.Extraction with { Candidates = candidates };
+        var original = scene.Input.Extraction;
+        var options = original.Options with { MaximumCandidates = Math.Max(original.Options.MaximumCandidates, candidates.Length) };
+        var recipe = TransientCandidateExtractionFactory.ComputeRecipeIdentitySha256(options);
+        var receipt = original with
+        {
+            Options = options,
+            OptionsIdentitySha256 = TransientCandidateExtractionFactory.ComputeOptionsIdentitySha256(options),
+            Candidates = candidates.Select(c => c with { Extraction = c.Extraction with { RecipeIdentitySha256 = recipe } }).ToArray()
+        };
         receipt = receipt with { ExtractionIdentitySha256 = TransientCandidateExtractionFactory.ComputeExtractionIdentitySha256(receipt) };
         var ids = candidates.Length == 1 ? scene.Input.ObservationIds : candidates.Select((_, i) => new Guid(i + 1, 9, 530, new byte[8])).ToArray();
         return scene.Input with { Extraction = receipt, ObservationIds = ids };

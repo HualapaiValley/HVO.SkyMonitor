@@ -77,7 +77,7 @@ public sealed class CameraAgentTransientOperationsUiServiceTests
         Assert.AreEqual(TransientWorkerAvailability.Healthy, view.Worker.Availability);
         Assert.AreEqual(3, view.Worker.PendingFrames);
         Assert.AreEqual("edge-v1", view.Profile.ExtractionProfile);
-        Assert.AreEqual(TransientCandidateExtractionProfiles.EdgeV1, view.Profile.Extraction);
+        Assert.AreEqual(TransientCandidateExtractionProfiles.EdgeCrowdedV1, view.Profile.Extraction);
         Assert.AreEqual(10, view.Profile.CandidateTimeoutMinutes);
         Assert.AreEqual("adjacent-candidate-association-v1", view.Profile.AssociationAlgorithm);
         CollectionAssert.AreEqual(new[] { quiet, newer, older }, view.RecentOutcomes!.ToArray());

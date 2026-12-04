@@ -1377,7 +1377,7 @@ public sealed partial class TransientWorkerRuntimeTests
             using var provider = CreateProvider(root, timeProvider: clock, causalSatellites: true,
                 maximumAdjacentStartIntervalSeconds: candidateLimit ? 6 : 4);
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(config);
-            await StageVirtualFramesAsync(provider, config, epoch, 7, candidateLimitFrame: true).ConfigureAwait(false);
+            await StageVirtualFramesAsync(provider, config, epoch, 7, crowdedFrameCandidates: 49).ConfigureAwait(false);
             var store = provider.GetRequiredService<SqliteTransientRuntimeStore>();
             int[] sequences = [1, 2, 3, 4, 5, 6, 7];
             var raw = await ReadCausalRawEvidenceAsync(store, config.AgentId!, sequences).ConfigureAwait(false);
@@ -1406,7 +1406,7 @@ public sealed partial class TransientWorkerRuntimeTests
     public void CausalDetector_OverfullAdjacentCandidateSetWithholdsEveryEventLink()
     {
         var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
-        var limit = TransientCandidateExtractionProfiles.EdgeV1.MaximumCandidates;
+        var limit = TransientCandidateExtractionProfiles.MaximumCrowdedCandidates;
         var previous = Enumerable.Range(0, limit + 1)
             .Select(index => CreateAssociationCandidate(Guid.NewGuid(), epoch, index * 100)).ToArray();
         var probe = CreateAssociationCandidate(Guid.NewGuid(), epoch.AddSeconds(1), 0);
