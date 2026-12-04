@@ -2239,13 +2239,17 @@ def remove_tree(path, boundary, *, expected_root_identity=None):
         return
     boundary_parent_fd, boundary_name = _open_boundary_parent(boundary)
     if boundary_parent_fd is None:
+        if expected_root_identity is not None:
+            raise QualificationError("pinned cleanup root disappeared before removal")
         return
     parent_fd = None
     try:
         _verify_fd_path(boundary_parent_fd, boundary.parent, "removal path left the disposable root")
         try:
             root_lstat = os.lstat(boundary_name, dir_fd=boundary_parent_fd)
-        except FileNotFoundError:
+        except FileNotFoundError as error:
+            if expected_root_identity is not None:
+                raise QualificationError("pinned cleanup root disappeared before removal") from error
             return
         require(stat.S_ISDIR(root_lstat.st_mode), "removal path left the disposable root")
         root_expected = (root_lstat.st_dev, root_lstat.st_ino)
@@ -2259,7 +2263,9 @@ def remove_tree(path, boundary, *, expected_root_identity=None):
                 expected_identity=root_expected,
                 boundary_message="removal path left the disposable root",
             )
-        except FileNotFoundError:
+        except FileNotFoundError as error:
+            if expected_root_identity is not None:
+                raise QualificationError("pinned cleanup root disappeared before removal") from error
             return
         except OSError as error:
             if error.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -2282,10 +2288,18 @@ def remove_tree(path, boundary, *, expected_root_identity=None):
         root_dev = root_identity[0]
         for part in parts[:-1]:
             try:
+                comp_stat = os.lstat(part, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            require(stat.S_ISDIR(comp_stat.st_mode), "credential directory left the disposable root")
+            require(comp_stat.st_dev == root_dev, "credential directory crossed filesystem boundary")
+            expected_identity = (root_dev, comp_stat.st_ino)
+            try:
                 next_fd = _open_directory(
                     part,
                     dir_fd=parent_fd,
                     expected_dev=root_dev,
+                    expected_identity=expected_identity,
                     boundary_message="credential directory crossed filesystem boundary",
                 )
             except FileNotFoundError:
@@ -2297,6 +2311,7 @@ def remove_tree(path, boundary, *, expected_root_identity=None):
             try:
                 next_identity = _directory_identity(next_fd, "credential directory left the disposable root")
                 require(next_identity[0] == root_dev, "credential directory crossed filesystem boundary")
+                require(next_identity == expected_identity, "cleanup directory changed during traversal")
             except BaseException:
                 os.close(next_fd)
                 raise

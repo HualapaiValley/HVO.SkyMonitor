@@ -1764,6 +1764,156 @@ class ScopeTests(unittest.TestCase):
             if before_fds is not None:
                 self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
 
+    def test_cleanup_fails_when_pinned_root_disappears_while_tolerating_missing_credential_subpaths(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            # Moving the pinned run root during Docker cleanup must fail cleanup_run loudly.
+            with self.subTest(case="root-moved-during-docker-cleanup"):
+                run = base / "moved-during-docker"
+                moved = base / "moved-during-docker-elsewhere"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                docker = Mock()
+                docker.cleanup.side_effect = lambda: run.rename(moved)
+                with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                    qualification.cleanup_run(docker, run, "instance")
+                self.assertFalse(run.exists())
+                self.assertEqual("{}", (moved / "docker/config.json").read_text())
+
+            # Moving the pinned run root after credential scrub and before final removal must fail loudly.
+            with self.subTest(case="root-moved-before-final-remove"):
+                run = base / "moved-before-final"
+                moved = base / "moved-before-final-elsewhere"
+                run.mkdir()
+                (run / "retained.txt").write_text("still-here")
+                real_remove_tree = qualification.remove_tree
+                moved_flag = {"done": False}
+
+                def move_before_final(path, boundary, **kwargs):
+                    if not moved_flag["done"] and Path(path) == run and Path(boundary) == run:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+                    return real_remove_tree(path, boundary, **kwargs)
+
+                with patch.object(qualification, "remove_tree", side_effect=move_before_final), \
+                        self.assertRaisesRegex(QualificationError, "pinned cleanup root disappeared before removal"):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(moved_flag["done"])
+                self.assertEqual("still-here", (moved / "retained.txt").read_text())
+
+            # Moving the boundary's parent directory away makes _open_boundary_parent return None and must fail when pinned.
+            with self.subTest(case="boundary-parent-missing-when-pinned"):
+                holder = base / "missing-holder"
+                moved_holder = base / "moved-holder"
+                run = holder / "run"
+                run.mkdir(parents=True)
+                run_stat = os.lstat(run)
+                holder.rename(moved_holder)
+                with self.assertRaisesRegex(QualificationError, "pinned cleanup root disappeared before removal"):
+                    qualification.remove_tree(run, run, expected_root_identity=(run_stat.st_dev, run_stat.st_ino))
+
+            # Moving the pinned root between root lstat and _open_directory must fail loudly.
+            with self.subTest(case="root-moved-before-open-directory"):
+                run = base / "moved-before-open"
+                moved = base / "moved-before-open-elsewhere"
+                run.mkdir()
+                run_stat = os.lstat(run)
+                real_open_dir = qualification._open_directory
+                moved_flag = {"done": False}
+
+                def move_then_open(name, *args, **kwargs):
+                    if not moved_flag["done"] and name == run.name:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+                    return real_open_dir(name, *args, **kwargs)
+
+                with patch.object(qualification, "_open_directory", side_effect=move_then_open), \
+                        self.assertRaisesRegex(QualificationError, "pinned cleanup root disappeared before removal"):
+                    qualification.remove_tree(run, run, expected_root_identity=(run_stat.st_dev, run_stat.st_ino))
+                self.assertTrue(moved_flag["done"])
+                self.assertTrue(moved.is_dir())
+
+            # Unpinned absent root is still tolerated.
+            with self.subTest(case="unpinned-absent-root-tolerated"):
+                absent = base / "already-absent"
+                qualification.remove_tree(absent, absent)
+                qualification.cleanup_run(Mock(), absent, "instance")
+
+            # Missing optional credential subpaths inside a present pinned root still succeed.
+            with self.subTest(case="missing-credential-subpaths-in-present-pinned-root"):
+                run = base / "present-pinned-root"
+                run.mkdir()
+                (run / "docker").mkdir()
+                (run / "docker/config.json").write_text("{}")
+                run_stat = os.lstat(run)
+                qualification.remove_tree(
+                    run / "mono/store-secrets",
+                    run,
+                    expected_root_identity=(run_stat.st_dev, run_stat.st_ino),
+                )
+                qualification.cleanup_run(Mock(), run, "instance", expected_root_identity=(run_stat.st_dev, run_stat.st_ino))
+                self.assertFalse(run.exists())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_remove_tree_pins_intermediate_credential_directory_identity_before_chmod(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            for mode in (0o500, 0o000):
+                with self.subTest(case="intermediate-swap-before-open", mode=oct(mode)):
+                    run = base / f"cred-mid-swap-{mode:o}"
+                    intermediate = run / "p/cameraagents"
+                    config = intermediate / "instance/config"
+                    config.mkdir(parents=True)
+                    (config / "orig.txt").write_text("orig")
+                    moved = base / f"cred-mid-moved-{mode:o}"
+                    replacement = base / f"cred-mid-replacement-{mode:o}"
+                    (replacement / "instance/config").mkdir(parents=True)
+                    victim = replacement / "instance/config/secret.txt"
+                    victim.write_text("do-not-delete")
+                    orig_stat = os.lstat(intermediate)
+                    expected_identity = (orig_stat.st_dev, orig_stat.st_ino)
+                    real_open_dir = qualification._open_directory
+                    observed = {"swapped": False, "expected_identity": None}
+
+                    def swap_before_open(name, *args, **kwargs):
+                        if not observed["swapped"] and name == "cameraagents":
+                            observed["swapped"] = True
+                            observed["expected_identity"] = kwargs.get("expected_identity")
+                            intermediate.rename(moved)
+                            replacement.rename(intermediate)
+                            intermediate.chmod(mode)
+                        return real_open_dir(name, *args, **kwargs)
+
+                    try:
+                        with patch.object(qualification, "_open_directory", side_effect=swap_before_open), \
+                                self.assertRaisesRegex(QualificationError, "changed during traversal"):
+                            qualification.remove_tree(config, run)
+                        self.assertTrue(observed["swapped"])
+                        self.assertEqual(expected_identity, observed["expected_identity"])
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(intermediate).st_mode))
+                    finally:
+                        for candidate in (intermediate, replacement):
+                            if candidate.exists():
+                                candidate.chmod(0o700)
+                    self.assertEqual("do-not-delete", (intermediate / "instance/config/secret.txt").read_text())
+
+            with self.subTest(case="intermediate-non-directory-rejected"):
+                run = base / "cred-mid-file"
+                (run / "p").mkdir(parents=True)
+                (run / "p/cameraagents").write_text("not-a-dir")
+                with self.assertRaisesRegex(QualificationError, "credential directory left the disposable root"):
+                    qualification.remove_tree(run / "p/cameraagents/instance/config", run)
+                self.assertEqual("not-a-dir", (run / "p/cameraagents").read_text())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
 
 class RecoveryTests(unittest.TestCase):
     def test_promotion_between_sql_reads_is_rechecked(self):
