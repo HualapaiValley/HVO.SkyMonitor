@@ -427,6 +427,69 @@ public sealed class TransientCandidateBatchVerificationTests
     }
 
     [TestMethod]
+    public async Task ReserveBatchAsync_RejectsSingleCandidateExceedingByteCeilingEvenWhenSourcesAreAlreadyHeld()
+    {
+        var token = TestContext.CancellationToken;
+        using var fixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
+        {
+            OptionalMaximumPendingCount = 8,
+            OptionalMaximumPendingBytes = 500_000,
+            OptionalMaximumOldestAgeMinutes = 60,
+            PressureRecoveryPercent = 80
+        }).ConfigureAwait(false);
+        using var runtime = fixture.CreateRuntimeStore();
+        await runtime.InitializeAsync(token).ConfigureAwait(false);
+
+        // Stage 3 context sources of 204,800 bytes each (614,400 bytes > 500,000-byte ceiling).
+        // Mark Seq 1 and Seq 2 as history, keep Seq 3 as pending charged stage so all 3 are already held
+        // and a single candidate replaces Seq 3's charged stage (projectedCount == count, additionalBytes == 0).
+        for (var sequence = 1; sequence <= 3; sequence++)
+        {
+            var context = await fixture.CreateLaneContextAsync(sequence, 204_800).ConfigureAwait(false);
+            await fixture.Journal.StageCaptureAsync(context, token).ConfigureAwait(false);
+            await fixture.ExecuteAsync(
+                "UPDATE capture_lane_work SET state = 'completed', lease_token = NULL, lease_owner = NULL, lease_expires_unix_ms = NULL WHERE state = 'leased';")
+                .ConfigureAwait(false);
+            if (sequence <= 2)
+            {
+                var frame = await runtime.ReadNextAsync(token).ConfigureAwait(false);
+                Assert.IsNotNull(frame);
+                await runtime.MarkCausalCompletionAsync(frame.RawCaptureRowId, "processed", true, token).ConfigureAwait(false);
+            }
+        }
+        var window = await runtime.LoadWindowAsync("agent", 3, [-2, -1, 0], token).ConfigureAwait(false);
+        Assert.HasCount(3, window);
+        var sources = new[] { window[-2].Source, window[-1].Source, window[0].Source };
+
+        var dbPath = Path.Combine(fixture.Root, "journal", "raw-ingress.db");
+        InstallPreWriteSentinelTriggers(dbPath, includeConflictsAndPressure: true);
+        try
+        {
+            var singleBatch = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", sources);
+            var batchException = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+                fixture.Journal.ReserveBatchAsync([singleBatch], token).AsTask()).ConfigureAwait(false);
+            Assert.IsTrue(batchException.ExceedsConfiguredLimit,
+                "A single candidate requiring 614,400 distinct held bytes must exceed OptionalMaximumPendingBytes=500,000 even when all 3 sources are already held.");
+            Assert.IsTrue(batchException.CannotClearWhileWaiting);
+        }
+        finally
+        {
+            DropPreWriteSentinelTriggers(dbPath);
+        }
+
+        // Standalone ReserveAsync must also enforce the byte ceiling even when all sources are already held.
+        var singleDirect = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", sources);
+        var directException = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+            fixture.Journal.ReserveAsync(singleDirect, token).AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(directException.ExceedsConfiguredLimit);
+        Assert.IsTrue(directException.CannotClearWhileWaiting);
+
+        Assert.AreEqual(0L, await fixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await fixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
+        Assert.AreEqual(0L, await fixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
+    }
+
+    [TestMethod]
     public async Task ReserveBatchAsync_RejectsEventAgentConflictsWithinBatchAndAgainstStoredEventWithZeroWrites()
     {
         var token = TestContext.CancellationToken;

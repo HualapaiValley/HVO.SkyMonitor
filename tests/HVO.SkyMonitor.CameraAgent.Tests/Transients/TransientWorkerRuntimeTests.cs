@@ -1335,6 +1335,481 @@ public sealed partial class TransientWorkerRuntimeTests
     }
 
     [TestMethod]
+    public async Task Edge_BoundaryCountBatchWithQueuedLaterFrameDoesNotDeadlockAndAdvancesLaterFrame()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-boundary-count", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            using var provider = CreateProvider(
+                root,
+                timeProvider: time,
+                optionalMaximumPendingCount: 8,
+                optionalMaximumPendingBytes: 100_000_000);
+            var configuration = CreateConfiguration(width: 320, height: 320);
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+
+            // Seq 1-2: warm-up history (0 candidates).
+            // Seq 3: 8 candidates (equal to OptionalMaximumPendingCount=8), while Seq 4 (0 candidates) and Seq 5 (3 candidates) are already queued.
+            // With Seq 4/5 queued behind Seq 3 and zero drainable reservations, Seq 3 cannot fit without violating cap 8 and must not deadlock the queue.
+            await StageVirtualFramesAsync(
+                provider,
+                configuration,
+                epoch,
+                frameCount: 5,
+                candidatesPerFrame: static index => index switch
+                {
+                    2 => (8, 0),
+                    4 => (3, 16),
+                    _ => (0, 0)
+                }).ConfigureAwait(false);
+
+            var worker = provider.GetRequiredService<TransientWorkerService>();
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+
+            // Seq 3 must advance cleanly to explicit capacity overflow rather than spinning in backpressure.
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            using (var afterSeq3 = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual("history", await ScalarStringAsync(
+                    afterSeq3,
+                    "SELECT f.state FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterSeq3,
+                    "SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual("transient-runtime.batch-capacity-exceeded", await ScalarStringAsync(
+                    afterSeq3,
+                    "SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(afterSeq3, "SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(afterSeq3, "SELECT COUNT(*) FROM transient_worker_candidates;").ConfigureAwait(false));
+            }
+
+            // Subsequent queued frames (Seq 4 and Seq 5) must progress and complete cleanly.
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 4
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 5 (3 candidates)
+            Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            using var finalConnection = await OpenAsync(root).ConfigureAwait(false);
+            Assert.AreEqual(2L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence IN (4, 5) AND f.causal_succeeded = 1;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(3L, await ScalarAsync(finalConnection, "SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0;").ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(finalConnection, "SELECT COUNT(*) FROM transient_worker_frames WHERE state IN ('queued', 'retry_wait', 'quarantined');").ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task Edge_TwoCandidateBatchAtExactByteCeilingWithHeldContextDoesNotStall()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-exact-byte-cap", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            var configuration = CreateConfiguration(width: 320, height: 320);
+
+            // Stage exactly 3 frames (320x320 Mono16 = 204,800 bytes/frame; 3 held context frames = exact 614,400-byte ceiling), with NO later frame queued.
+            using (var stagingProvider = CreateProvider(root, timeProvider: time))
+            {
+                stagingProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+                await StageVirtualFramesAsync(
+                    stagingProvider,
+                    configuration,
+                    epoch,
+                    frameCount: 3,
+                    candidatesPerFrame: static index => index == 2 ? (2, 0) : (0, 0)).ConfigureAwait(false);
+            }
+            SqliteConnection.ClearAllPools();
+
+            using var provider = CreateProvider(
+                root,
+                timeProvider: time,
+                optionalMaximumPendingCount: 8,
+                optionalMaximumPendingBytes: 614_400);
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+
+            var worker = provider.GetRequiredService<TransientWorkerService>();
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+
+            // Confirm hard pressure (level 2) is latched by the 614,400-byte held context before Seq 3 runs.
+            using (var beforeSeq3 = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(2L, await ScalarAsync(
+                    beforeSeq3,
+                    "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
+            }
+
+            // Seq 3 (2 candidates) must NOT stall across repeated polls when zero drainable reservations exist.
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            using var afterSeq3 = await OpenAsync(root).ConfigureAwait(false);
+            Assert.AreEqual("history", await ScalarStringAsync(
+                afterSeq3,
+                "SELECT f.state FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(
+                afterSeq3,
+                "SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                .ConfigureAwait(false));
+            Assert.AreEqual("transient-runtime.batch-capacity-exceeded", await ScalarStringAsync(
+                afterSeq3,
+                "SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(afterSeq3, "SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(afterSeq3, "SELECT COUNT(*) FROM transient_worker_candidates;").ConfigureAwait(false));
+            Assert.AreEqual("completed", await ScalarStringAsync(
+                afterSeq3,
+                "SELECT f.state FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 1;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(
+                afterSeq3,
+                "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(afterSeq3, "SELECT COUNT(*) FROM transient_worker_frames WHERE state IN ('queued', 'retry_wait', 'quarantined');").ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Edge_SingleCandidateExceedingByteCeilingWithHeldSourcesDoesNotSucceed(bool preAllocateSlot)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-single-byte-cap", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            var configuration = CreateConfiguration(width: 320, height: 320);
+
+            // Stage 4 frames under normal limits (320x320 Mono16 = 204,800 bytes/frame; 3 context sources = 614,400 bytes).
+            // Seq 3 produces 1 candidate (<= 3 distinct sources, all 3 already held).
+            using (var stagingProvider = CreateProvider(root, timeProvider: time))
+            {
+                stagingProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+                await StageVirtualFramesAsync(
+                    stagingProvider,
+                    configuration,
+                    epoch,
+                    frameCount: 4,
+                    candidatesPerFrame: static index => index == 2 ? (1, 0) : (0, 0)).ConfigureAwait(false);
+            }
+            SqliteConnection.ClearAllPools();
+
+            using var provider = CreateProvider(
+                root,
+                timeProvider: time,
+                optionalMaximumPendingCount: 8,
+                optionalMaximumPendingBytes: 500_000);
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+
+            var worker = provider.GetRequiredService<TransientWorkerService>();
+            var store = provider.GetRequiredService<SqliteTransientRuntimeStore>();
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+
+            if (preAllocateSlot)
+            {
+                // Pre-allocate the single candidate slot so ProcessFrameAsync bypasses the pre-allocation fast path
+                // and exercises ReserveBatchAsync -> EnsureBatchCapacityAsync with all 3 sources already held.
+                var seq3Frame = await store.ReadNextAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.IsNotNull(seq3Frame);
+                Assert.AreEqual(3L, seq3Frame.CaptureSequence);
+                var now = time.GetUtcNow();
+                _ = await store.AllocateBatchAsync(
+                    seq3Frame.RawCaptureRowId,
+                    [new TransientRuntimeCandidate(
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        seq3Frame.RawCaptureRowId,
+                        0,
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        now,
+                        false,
+                        0,
+                        now,
+                        null,
+                        null,
+                        null)],
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 3 -> byte cap overflow
+            Assert.IsTrue(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 4 -> no-candidate completes
+            Assert.IsFalse(await worker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            using var connection = await OpenAsync(root).ConfigureAwait(false);
+            Assert.AreEqual(0L, await ScalarAsync(
+                connection,
+                "SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                .ConfigureAwait(false));
+            Assert.AreEqual("transient-runtime.batch-capacity-exceeded", await ScalarStringAsync(
+                connection,
+                "SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarAsync(
+                connection,
+                "SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 4;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(connection, "SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(connection, "SELECT COUNT(*) FROM transient_worker_candidates;").ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(connection, "SELECT COUNT(*) FROM transient_worker_frames WHERE state IN ('queued', 'retry_wait', 'quarantined');").ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task Edge_LegacyPartialBatchWithSatelliteAdmissionMarkerRecoversWithoutStallingOrLosingEvidence()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-transient-runtime-legacy-partial", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            var time = new MutableTimeProvider(epoch.AddMinutes(1));
+            var configuration = CreateConfiguration(width: 320, height: 320);
+
+            // Simulate the legacy sequential reservation state:
+            // Seq 1-2: warm-up history (0 candidates).
+            // Seq 3: 9 allocated candidates under OptionalMaximumPendingCount=8, with 7 of 9 already reserved sequentially
+            // and transient_worker_frames.failure_reason = SatelliteAdmissionPending.
+            // Seq 4: 0 candidates. Seq 5: 2 candidates.
+            Guid[] reservedCandidateIds;
+            using (var legacyProvider = CreateProvider(
+                       root,
+                       timeProvider: time,
+                       optionalMaximumPendingCount: 16,
+                       optionalMaximumPendingBytes: 100_000_000))
+            {
+                legacyProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+                await StageVirtualFramesAsync(
+                    legacyProvider,
+                    configuration,
+                    epoch,
+                    frameCount: 5,
+                    candidatesPerFrame: static index => index switch
+                    {
+                        2 => (9, 0),
+                        4 => (2, 24),
+                        _ => (0, 0)
+                    }).ConfigureAwait(false);
+
+                var legacyWorker = legacyProvider.GetRequiredService<TransientWorkerService>();
+                var legacyStore = legacyProvider.GetRequiredService<SqliteTransientRuntimeStore>();
+                var legacyJournal = (SqliteTransientCandidateJournal)legacyProvider.GetRequiredService<ITransientCandidateJournal>();
+                var preparation = legacyProvider.GetRequiredService<TransientDetectorSourcePreparation>();
+                var detector = legacyProvider.GetRequiredService<TransientDetectorRuntime>();
+                var detectionOptions = legacyProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<CameraAgentHostOptions>>().Value.TransientDetection;
+
+                Assert.IsTrue(await legacyWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 1
+                Assert.IsTrue(await legacyWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 2
+
+                var seq3Frame = await legacyStore.ReadNextAsync(CancellationToken.None).ConfigureAwait(false);
+                Assert.IsNotNull(seq3Frame);
+                Assert.AreEqual(3L, seq3Frame.CaptureSequence);
+
+                var loaded = await legacyStore.LoadWindowAsync(
+                    seq3Frame.AgentId, seq3Frame.CaptureSequence, [-2, -1, 0], CancellationToken.None).ConfigureAwait(false);
+                var configurations = loaded.ToDictionary(static pair => pair.Key, _ => configuration);
+                var inputs = preparation.Prepare(configurations, loaded, false);
+                var sources = await detector.CreateSourcesAsync(inputs, detectionOptions, CancellationToken.None).ConfigureAwait(false);
+                var background = TransientTemporalBackgroundFactory.Create(new TransientTemporalBackgroundRequest(
+                    TransientTemporalBackgroundKind.CausalProvisional,
+                    sources[0],
+                    [sources[-2], sources[-1]],
+                    [],
+                    TimeSpan.FromSeconds(120)), CancellationToken.None);
+                Assert.AreEqual(TransientTemporalBackgroundStatus.Produced, background.Status);
+
+                var extractionOptions = TransientCandidateExtractionProfiles.EdgeCrowdedV1;
+                var allocatedUtc = time.GetUtcNow();
+                var slots = Enumerable.Range(0, extractionOptions.MaximumCandidates)
+                    .Select(static _ => new TransientCandidateIdentitySlot(Guid.NewGuid(), Guid.NewGuid()))
+                    .ToArray();
+                var probe = TransientDetectorRuntime.Extract(
+                    seq3Frame.AgentId,
+                    allocatedUtc,
+                    background.Product!,
+                    sources,
+                    slots,
+                    extractionOptions,
+                    centered: false,
+                    CancellationToken.None);
+                Assert.AreEqual(TransientCandidateExtractionStatus.Produced, probe.Status);
+                Assert.HasCount(9, probe.Candidates);
+
+                var allocated = await legacyStore.AllocateBatchAsync(
+                    seq3Frame.RawCaptureRowId,
+                    probe.Candidates.Select((candidate, ordinal) => new TransientRuntimeCandidate(
+                        candidate.CandidateId,
+                        candidate.EventId,
+                        seq3Frame.RawCaptureRowId,
+                        ordinal,
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        Guid.NewGuid(),
+                        allocatedUtc,
+                        false,
+                        0,
+                        allocatedUtc,
+                        null,
+                        null,
+                        null)).ToArray(),
+                    CancellationToken.None,
+                    requestSatelliteAdmission: true).ConfigureAwait(false);
+                Assert.HasCount(9, allocated);
+
+                var canonical = TransientDetectorRuntime.Extract(
+                    seq3Frame.AgentId,
+                    allocated[0].AllocatedUtc,
+                    background.Product!,
+                    sources,
+                    slots,
+                    extractionOptions,
+                    centered: false,
+                    CancellationToken.None);
+                Assert.AreEqual(TransientCandidateExtractionStatus.Produced, canonical.Status);
+                Assert.IsNotNull(canonical.Descriptor);
+
+                var orderedSources = canonical.Descriptor.OrderedSources.Select(static s => s.Source).ToArray();
+                var extractionBytes = TransientCandidateExtractionJson.Serialize(canonical.Descriptor);
+                var extractionSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(extractionBytes));
+
+                // Reserve 7 of 9 sequentially: persist 0..5 fully, leave slot 6 reserved-only (simulating a mid-loop crash).
+                reservedCandidateIds = allocated.Take(7).Select(static c => c.CandidateId).ToArray();
+                for (var index = 0; index < 7; index++)
+                {
+                    var slot = allocated[index];
+                    var candidate = canonical.Descriptor.Candidates[index];
+                    _ = await legacyJournal.ReserveAsync(
+                        new TransientCandidateReservation(slot.CandidateId, slot.EventId, seq3Frame.AgentId, orderedSources),
+                        CancellationToken.None).ConfigureAwait(false);
+                    if (index < 6)
+                    {
+                        await legacyStore.PersistCausalExtractionAsync(
+                            slot.CandidateId, extractionBytes, extractionSha256, CancellationToken.None).ConfigureAwait(false);
+                        _ = await legacyJournal.PersistCandidateAsync(
+                            slot.CandidateId, slot.EventId, candidate, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+            }
+            SqliteConnection.ClearAllPools();
+
+            using (var beforeRestart = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual(7L, await ScalarAsync(beforeRestart, "SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0;").ConfigureAwait(false));
+                Assert.AreEqual(9L, await ScalarAsync(beforeRestart, "SELECT COUNT(*) FROM transient_worker_candidates;").ConfigureAwait(false));
+                Assert.AreEqual(SqliteTransientRuntimeStore.SatelliteAdmissionPending, await ScalarStringAsync(
+                    beforeRestart,
+                    "SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+            }
+
+            // Reopen with the batch worker under OptionalMaximumPendingCount = 8 and causalSatellites enabled.
+            using var restartedProvider = CreateProvider(
+                root,
+                timeProvider: time,
+                causalSatellites: true,
+                optionalMaximumPendingCount: 8,
+                optionalMaximumPendingBytes: 100_000_000);
+            restartedProvider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+            var restartedWorker = restartedProvider.GetRequiredService<TransientWorkerService>();
+
+            // Seq 3 settles cleanly to explicit capacity overflow, clearing SatelliteAdmissionPending and preserving all 7 durable reservations.
+            Assert.IsTrue(await restartedWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            using (var afterSeq3 = await OpenAsync(root).ConfigureAwait(false))
+            {
+                Assert.AreEqual("history", await ScalarStringAsync(
+                    afterSeq3,
+                    "SELECT f.state FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(0L, await ScalarAsync(
+                    afterSeq3,
+                    "SELECT f.causal_succeeded FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual("transient-runtime.batch-capacity-exceeded", await ScalarStringAsync(
+                    afterSeq3,
+                    "SELECT f.failure_reason FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence = 3;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(7L, await ScalarAsync(
+                    afterSeq3,
+                    "SELECT COUNT(*) FROM transient_candidates WHERE candidate_payload IS NOT NULL AND source_hold_released = 0;")
+                    .ConfigureAwait(false));
+                Assert.AreEqual(7L, await ScalarAsync(
+                    afterSeq3,
+                    "SELECT COUNT(*) FROM transient_worker_candidates WHERE causal_extraction_json IS NOT NULL;")
+                    .ConfigureAwait(false));
+            }
+
+            // Seq 4 (0 candidates) proceeds immediately; Seq 5 (2 candidates: 7 active + 2 = 9 > 8) waits in temporary backpressure until the 7 drain.
+            Assert.IsTrue(await restartedWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 4
+            Assert.IsFalse(await restartedWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false)); // seq 5 temporary backpressure
+
+            // Advance past candidate timeout: all 7 preserved legacy reservations drain cleanly without losing durable evidence.
+            time.Advance(TimeSpan.FromMinutes(20));
+            for (var index = 0; index < 7; index++)
+            {
+                Assert.IsTrue(await restartedWorker.ProcessCandidateAsync(CancellationToken.None).ConfigureAwait(false));
+            }
+            Assert.IsFalse(await restartedWorker.ProcessCandidateAsync(CancellationToken.None).ConfigureAwait(false));
+
+            // Seq 5 now completes cleanly and reserves its 2 candidates.
+            Assert.IsTrue(await restartedWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.IsFalse(await restartedWorker.ProcessFrameAsync(CancellationToken.None).ConfigureAwait(false));
+
+            time.Advance(TimeSpan.FromMinutes(20));
+            for (var index = 0; index < 2; index++)
+            {
+                Assert.IsTrue(await restartedWorker.ProcessCandidateAsync(CancellationToken.None).ConfigureAwait(false));
+            }
+            Assert.IsFalse(await restartedWorker.ProcessCandidateAsync(CancellationToken.None).ConfigureAwait(false));
+
+            using var finalConnection = await OpenAsync(root).ConfigureAwait(false);
+            Assert.AreEqual(9L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM transient_candidates WHERE phase = 'finalized' AND source_hold_released = 1;")
+                .ConfigureAwait(false));
+            foreach (var preservedId in reservedCandidateIds)
+            {
+                Assert.AreEqual("finalized", await ScalarStringAsync(
+                    finalConnection,
+                    $"SELECT phase FROM transient_candidates WHERE candidate_id = '{preservedId:N}';")
+                    .ConfigureAwait(false));
+            }
+            Assert.AreEqual(2L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM transient_worker_frames f JOIN raw_captures r USING(raw_capture_row_id) WHERE r.capture_sequence IN (4, 5) AND f.causal_succeeded = 1;")
+                .ConfigureAwait(false));
+            Assert.AreEqual(0L, await ScalarAsync(
+                finalConnection,
+                "SELECT COUNT(*) FROM transient_worker_frames WHERE state IN ('queued', 'retry_wait', 'quarantined');")
+                .ConfigureAwait(false));
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
+    [TestMethod]
     public void Edge_OnlySceneContentLimitsCompleteWithoutQuarantine()
     {
         static TransientCandidateExtractionOutcome Outcome(string reason, string field) => new(

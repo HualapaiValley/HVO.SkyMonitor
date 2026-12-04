@@ -198,9 +198,10 @@ internal sealed class TransientWorkerService(
             allocations ??= await store.ReadAllocationsAsync(frame.RawCaptureRowId, cancellationToken).ConfigureAwait(false);
             if (allocations.Count == 0 && candidateJournal is SqliteTransientCandidateJournal sqliteJournal)
             {
-                var distinctSources = loaded.Values.DistinctBy(static item => item.Runtime.RawCaptureRowId).ToArray();
-                var distinctSourceBytes = distinctSources.Sum(static item => item.Manifest.Descriptor.Layout.ByteLength);
-                if (sqliteJournal.ExceedsConfiguredBatchLimit(probe.Candidates.Count, distinctSourceBytes, distinctSources.Length))
+                var distinctSourceBytes = loaded.Values
+                    .DistinctBy(static item => item.Runtime.RawCaptureRowId)
+                    .Sum(static item => item.Manifest.Descriptor.Layout.ByteLength);
+                if (sqliteJournal.ExceedsConfiguredBatchLimit(probe.Candidates.Count, distinctSourceBytes))
                 {
                     const string reason = "transient-runtime.batch-capacity-exceeded";
                     await CompleteFrameAsync(frame, reason, causalSucceeded: false, cancellationToken).ConfigureAwait(false);
@@ -279,7 +280,8 @@ internal sealed class TransientWorkerService(
             Record("causal", "quarantined", started, activity);
             return true;
         }
-        catch (TransientCandidateJournalCapacityException exception) when (exception.ExceedsConfiguredLimit)
+        catch (TransientCandidateJournalCapacityException exception)
+            when (exception.ExceedsConfiguredLimit || exception.CannotClearWhileWaiting)
         {
             const string reason = "transient-runtime.batch-capacity-exceeded";
             await store.CompleteCausalCapacityOverflowAsync(
@@ -337,7 +339,22 @@ internal sealed class TransientWorkerService(
 
         if (candidateJournal is SqliteTransientCandidateJournal sqliteJournal)
         {
-            await sqliteJournal.ReserveBatchAsync(reservations, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await sqliteJournal.ReserveBatchAsync(reservations, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TransientCandidateJournalCapacityException exception)
+                when ((exception.ExceedsConfiguredLimit || exception.CannotClearWhileWaiting) &&
+                      exception.HasExistingBatchReservations)
+            {
+                await EnsureExistingPartialBatchCandidatesDrainableAsync(
+                    allocations,
+                    extraction,
+                    extractionPayload,
+                    extractionSha256,
+                    cancellationToken).ConfigureAwait(false);
+                throw;
+            }
         }
         else
         {
@@ -380,6 +397,34 @@ internal sealed class TransientWorkerService(
         await CompleteFrameAsync(frame, reason, causalSucceeded: true, cancellationToken).ConfigureAwait(false);
         wakeup.Signal();
         return true;
+    }
+
+    private async ValueTask EnsureExistingPartialBatchCandidatesDrainableAsync(
+        IReadOnlyList<TransientRuntimeCandidate> allocations,
+        TransientCandidateExtractionDescriptorV1 extraction,
+        byte[] extractionPayload,
+        string extractionSha256,
+        CancellationToken cancellationToken)
+    {
+        for (var index = 0; index < allocations.Count; index++)
+        {
+            var slot = allocations[index];
+            var existing = await candidateJournal.ReadAsync(slot.CandidateId, cancellationToken).ConfigureAwait(false);
+            if (existing is null || existing.Phase == TransientCandidateWorkflowPhase.Quarantined || existing.SourceHoldReleased)
+            {
+                continue;
+            }
+            if (slot.CausalExtraction is null)
+            {
+                await store.PersistCausalExtractionAsync(slot.CandidateId, extractionPayload, extractionSha256, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            if (existing.Candidate is null)
+            {
+                await candidateJournal.PersistCandidateAsync(
+                    slot.CandidateId, slot.EventId, extraction.Candidates[index], cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     internal static bool IsBoundedSceneLimit(TransientCandidateExtractionOutcome outcome)
