@@ -2115,6 +2115,14 @@ def _reopen_stack_frame(stack, index, open_indices, budget):
                     expected_dev=stack[pos][3][0],
                     expected_identity=stack[pos][3],
                 )
+            except FileNotFoundError:
+                if temp_fd is not None:
+                    os.close(temp_fd)
+                    temp_fd = None
+                while opened:
+                    os.close(opened.pop()[1])
+                del stack[pos:]
+                return None
             except OSError as error:
                 if error.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise QualificationError("cleanup directory changed during traversal") from error
@@ -2158,12 +2166,17 @@ def _clear_directory(fd):
             dir_fd = frame[1]
             if dir_fd is None:
                 dir_fd = _reopen_stack_frame(stack, index, open_indices, budget)
+                if dir_fd is None:
+                    continue
             children = frame[2]
             if children is None:
                 with os.scandir(dir_fd) as entries:
                     children = []
                     for entry in entries:
-                        is_dir = entry.is_dir(follow_symlinks=False)
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
                         children.append((entry.name, is_dir, entry.inode() if is_dir else None))
                 frame[2] = children
             if children:
@@ -2182,6 +2195,8 @@ def _clear_directory(fd):
                             expected_dev=root_dev,
                             expected_identity=(root_dev, child_ino),
                         )
+                    except FileNotFoundError:
+                        continue
                     except OSError as error:
                         if error.errno in (errno.ELOOP, errno.ENOTDIR):
                             raise QualificationError("cleanup directory changed during traversal") from error
@@ -2197,7 +2212,10 @@ def _clear_directory(fd):
                     stack.append([name, child_fd, None, child_identity])
                     open_indices.append(child_index)
                 else:
-                    os.unlink(name, dir_fd=dir_fd)
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        continue
             else:
                 if index > 0:
                     finished_fd = frame[1]
@@ -2210,11 +2228,19 @@ def _clear_directory(fd):
                     parent_fd = stack[parent_index][1]
                     if parent_fd is None:
                         parent_fd = _reopen_stack_frame(stack, parent_index, open_indices, budget)
-                    current_info = os.lstat(name, dir_fd=parent_fd)
+                        if parent_fd is None:
+                            continue
+                    try:
+                        current_info = os.lstat(name, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
                     require(stat.S_ISDIR(current_info.st_mode) and
                             (current_info.st_dev, current_info.st_ino) == child_identity,
                             "cleanup directory changed before removal")
-                    os.rmdir(name, dir_fd=parent_fd)
+                    try:
+                        os.rmdir(name, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        continue
                 else:
                     stack.pop()
     finally:
@@ -2349,15 +2375,24 @@ def remove_tree(path, boundary, *, expected_root_identity=None):
                 leaf_identity = _directory_identity(leaf_fd, "credential directory left the disposable root")
                 require(leaf_identity == expected_identity, "cleanup directory changed before removal")
                 _clear_directory(leaf_fd)
-                current_info = os.lstat(leaf, dir_fd=parent_fd)
+                try:
+                    current_info = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return
                 require(stat.S_ISDIR(current_info.st_mode) and
                         (current_info.st_dev, current_info.st_ino) == leaf_identity,
                         "cleanup directory changed before removal")
-                os.rmdir(leaf, dir_fd=parent_fd)
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return
             finally:
                 os.close(leaf_fd)
         else:
-            os.unlink(leaf, dir_fd=parent_fd)
+            try:
+                os.unlink(leaf, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
     finally:
         if parent_fd is not None:
             os.close(parent_fd)

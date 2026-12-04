@@ -1944,6 +1944,141 @@ class ScopeTests(unittest.TestCase):
             if before_fds is not None:
                 self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
 
+    def test_cleanup_tolerates_concurrent_enoent_on_non_root_entries(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            # Optional docker credential directory removed right before its final os.lstat().
+            with self.subTest(case="docker-enoent-before-final-lstat"):
+                run = base / "docker-enoent-lstat"
+                docker_dir = run / "docker"
+                docker_dir.mkdir(parents=True)
+                (docker_dir / "config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                docker_stat = os.lstat(docker_dir)
+                docker_identity = (docker_stat.st_dev, docker_stat.st_ino)
+                real_clear_directory = qualification._clear_directory
+                triggered = {"done": False}
+
+                def clear_then_remove_docker(fd):
+                    fd_stat = os.fstat(fd)
+                    real_clear_directory(fd)
+                    if not triggered["done"] and (fd_stat.st_dev, fd_stat.st_ino) == docker_identity:
+                        triggered["done"] = True
+                        docker_dir.rmdir()
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_remove_docker):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(triggered["done"])
+                self.assertFalse(run.exists())
+
+            # Optional docker credential directory removed right before its final os.rmdir().
+            with self.subTest(case="docker-enoent-before-final-rmdir"):
+                run = base / "docker-enoent-rmdir"
+                docker_dir = run / "docker"
+                docker_dir.mkdir(parents=True)
+                (docker_dir / "config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                real_rmdir = qualification.os.rmdir
+                triggered = {"done": False}
+
+                def remove_before_final_rmdir(target, *args, **kwargs):
+                    if not triggered["done"] and target == "docker" and kwargs.get("dir_fd") is not None:
+                        triggered["done"] = True
+                        real_rmdir(target, *args, **kwargs)
+                    return real_rmdir(target, *args, **kwargs)
+
+                with patch.object(qualification.os, "rmdir", side_effect=remove_before_final_rmdir):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(triggered["done"])
+                self.assertFalse(run.exists())
+
+            # Non-directory optional credential leaf removed right before os.unlink().
+            with self.subTest(case="docker-file-enoent-before-unlink"):
+                run = base / "docker-file-enoent-unlink"
+                run.mkdir()
+                docker_file = run / "docker"
+                docker_file.write_text("stale")
+                (run / "leftover.txt").write_text("leftover")
+                real_unlink = qualification.os.unlink
+                triggered = {"done": False}
+
+                def remove_before_leaf_unlink(target, *args, **kwargs):
+                    if not triggered["done"] and target == "docker" and kwargs.get("dir_fd") is not None:
+                        triggered["done"] = True
+                        real_unlink(target, *args, **kwargs)
+                    return real_unlink(target, *args, **kwargs)
+
+                with patch.object(qualification.os, "unlink", side_effect=remove_before_leaf_unlink):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(triggered["done"])
+                self.assertFalse(run.exists())
+
+            # Concurrent child removals inside _clear_directory(): unlink, _open_directory, lstat, rmdir, reopen.
+            with self.subTest(case="clear-directory-child-enoent"):
+                run = base / "clear-dir-child-enoent"
+                docker_dir = run / "docker"
+                (docker_dir / "vanish-open").mkdir(parents=True)
+                (docker_dir / "vanish-lstat").mkdir(parents=True)
+                (docker_dir / "vanish-rmdir").mkdir(parents=True)
+                (docker_dir / "vanish-file.txt").write_text("gone")
+                deep = docker_dir / "a" / "b" / "c" / "d"
+                deep.mkdir(parents=True)
+                (deep / "leaf.txt").write_text("deep")
+                (run / "leftover.txt").write_text("leftover")
+
+                real_open_dir = qualification._open_directory
+                real_unlink = qualification.os.unlink
+                real_lstat = qualification.os.lstat
+                real_rmdir = qualification.os.rmdir
+                real_reopen = qualification._reopen_stack_frame
+                triggered = {"open": False, "unlink": False, "lstat": False, "rmdir": False, "reopen": False}
+
+                def hooked_open_dir(name, *args, **kwargs):
+                    if not triggered["open"] and name == "vanish-open" and kwargs.get("dir_fd") is not None:
+                        triggered["open"] = True
+                        (docker_dir / "vanish-open").rmdir()
+                    return real_open_dir(name, *args, **kwargs)
+
+                def hooked_unlink(name, *args, **kwargs):
+                    if not triggered["unlink"] and name == "vanish-file.txt" and kwargs.get("dir_fd") is not None:
+                        triggered["unlink"] = True
+                        real_unlink(name, *args, **kwargs)
+                    return real_unlink(name, *args, **kwargs)
+
+                def hooked_lstat(name, *args, **kwargs):
+                    if not triggered["lstat"] and name == "vanish-lstat" and kwargs.get("dir_fd") is not None:
+                        triggered["lstat"] = True
+                        (docker_dir / "vanish-lstat").rmdir()
+                    return real_lstat(name, *args, **kwargs)
+
+                def hooked_rmdir(name, *args, **kwargs):
+                    if not triggered["rmdir"] and name == "vanish-rmdir" and kwargs.get("dir_fd") is not None:
+                        triggered["rmdir"] = True
+                        real_rmdir(name, *args, **kwargs)
+                    return real_rmdir(name, *args, **kwargs)
+
+                def hooked_reopen(stack, index, open_indices, budget):
+                    if not triggered["reopen"] and stack[index][0] == "b":
+                        triggered["reopen"] = True
+                        (docker_dir / "a" / "b" / "c").rmdir()
+                        (docker_dir / "a" / "b").rmdir()
+                    return real_reopen(stack, index, open_indices, budget)
+
+                with patch.object(qualification, "_cleanup_dir_budget", return_value=2), \
+                        patch.object(qualification, "_open_directory", side_effect=hooked_open_dir), \
+                        patch.object(qualification, "_reopen_stack_frame", side_effect=hooked_reopen), \
+                        patch.object(qualification.os, "unlink", side_effect=hooked_unlink), \
+                        patch.object(qualification.os, "lstat", side_effect=hooked_lstat), \
+                        patch.object(qualification.os, "rmdir", side_effect=hooked_rmdir):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertEqual({"open": True, "unlink": True, "lstat": True, "rmdir": True, "reopen": True}, triggered)
+                self.assertFalse(run.exists())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
     def test_remove_tree_pins_intermediate_credential_directory_identity_before_chmod(self):
         with tempfile.TemporaryDirectory() as parent:
             base = Path(parent)
