@@ -4,9 +4,12 @@ import argparse
 import collections
 import contextlib
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import errno
 import hashlib
+import html
 import http.client
+from http.cookies import CookieError, SimpleCookie
 import inspect
 import json
 import os
@@ -41,6 +44,7 @@ PROJECT = "HualapaiValley/HVO.SkyMonitor"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 APP = "HVO.SkyMonitor.CameraAgent"
 LIFECYCLE = "/api/internal/deployment/lifecycle"
+OWNER_EMAIL = "qualification@example.test"
 SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 INSTALLER_CAMERA_PATH = "/app/cameraagent.deploy.json"
 FIXTURE_CAMERA_PATH = "/app/data/raw/qualification-camera.json"
@@ -49,6 +53,11 @@ WINDOWS = (("hour", 1), ("day", 24), ("week", 168))
 CHECKPOINT_HEARTBEAT_SECONDS = 1
 # Allow another second for observation, delivery and clock skew.
 MAX_FAULT_SAMPLE_AGE = dt.timedelta(seconds=CHECKPOINT_HEARTBEAT_SECONDS + 1)
+OPERATOR_MAX_RESPONSE_BYTES = 1024 * 1024
+OPERATOR_REQUEST_TIMEOUT_SECONDS = 15
+OPERATOR_ACTIVATION_TIMEOUT_SECONDS = 60
+ANTIFORGERY_INPUT_PATTERN = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
+ANTIFORGERY_ATTR_PATTERN = re.compile(r'([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
 
 
 def utc():
@@ -1120,6 +1129,343 @@ class Archive:
                 "archiveBacklogRemaining": final["backlogCount"], "archiveCatchUpWindow": window}
 
 
+def _reject_non_json_constant(token):
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _parse_json_object(body, message):
+    try:
+        text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+        value = json.loads(text, parse_constant=_reject_non_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise QualificationError(message) from error
+    require(isinstance(value, dict), message)
+    return value
+
+
+def _has_control_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _extract_antiforgery_token(body, context):
+    try:
+        document = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+    except UnicodeDecodeError:
+        raise QualificationError(f"{context} response was not valid UTF-8") from None
+    for tag in ANTIFORGERY_INPUT_PATTERN.finditer(document):
+        attrs = {}
+        for match in ANTIFORGERY_ATTR_PATTERN.finditer(tag.group(0)):
+            raw = match.group(2) if match.group(2) is not None else match.group(3)
+            attrs[match.group(1).lower()] = html.unescape(raw)
+        if attrs.get("name") == "__RequestVerificationToken":
+            token = attrs.get("value")
+            if token and not _has_control_chars(token):
+                return token
+    raise QualificationError(f"{context} did not include a valid antiforgery token")
+
+
+def _validate_local_redirect(location, host, port, message):
+    require(isinstance(location, str) and bool(location), message)
+    require(not _has_control_chars(location) and "\\" not in location and not location.startswith("//"), message)
+    parsed = urlsplit(location)
+    if parsed.scheme or parsed.netloc:
+        require(
+            parsed.scheme.lower() == "http"
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.hostname is not None
+            and parsed.hostname.lower() == host.lower(),
+            message,
+        )
+        try:
+            target_port = parsed.port if parsed.port is not None else 80
+        except ValueError:
+            raise QualificationError(message) from None
+        require(target_port == port, message)
+        path = parsed.path or "/"
+    else:
+        path = parsed.path or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+    return path
+
+
+def _generate_owner_password(prefix, *, exclude=None):
+    while True:
+        candidate = f"{prefix}{secrets.token_urlsafe(24)}Aa"
+        if candidate != exclude:
+            return candidate
+
+
+@contextlib.contextmanager
+def _private_password_file(directory, password):
+    path = directory / f".owner-password-{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            fd = -1
+            output.write((password + "\n").encode("utf-8"))
+            output.flush()
+            os.fsync(output.fileno())
+        sync_directory(directory)
+        yield path
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+
+
+class _OwnerOperatorClient:
+    def __init__(self, host, port, *, deadline, request_timeout=OPERATOR_REQUEST_TIMEOUT_SECONDS):
+        self.host = host
+        self.port = port
+        self.deadline = deadline
+        self.request_timeout = request_timeout
+        self._cookies = {}
+
+    def _update_cookies(self, headers):
+        set_cookies = headers.get_all("Set-Cookie") or []
+        now = dt.datetime.now(dt.timezone.utc)
+        for header in set_cookies:
+            jar = SimpleCookie()
+            try:
+                jar.load(header)
+            except CookieError:
+                raise QualificationError("CameraAgent returned an invalid session cookie") from None
+            for name, morsel in jar.items():
+                max_age = morsel["max-age"]
+                if max_age:
+                    try:
+                        if int(max_age) <= 0:
+                            self._cookies.pop(name, None)
+                            continue
+                    except ValueError:
+                        pass
+                expires = morsel["expires"]
+                if expires:
+                    try:
+                        expiry = parsedate_to_datetime(expires)
+                        if expiry.tzinfo is None:
+                            expiry = expiry.replace(tzinfo=dt.timezone.utc)
+                        if expiry <= now:
+                            self._cookies.pop(name, None)
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                value = morsel.value
+                require(not _has_control_chars(name) and not _has_control_chars(value),
+                        "CameraAgent returned an invalid session cookie")
+                self._cookies[name] = value
+
+    def request(self, method, route, *, body=None, content_type=None, extra_headers=None, timeout=None, step="request"):
+        remaining = self.deadline - time.monotonic()
+        require(remaining > 0, f"CameraAgent operator {step} deadline elapsed")
+        bounded = min(self.request_timeout if timeout is None else timeout, remaining)
+        headers = {}
+        if self._cookies:
+            headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in self._cookies.items())
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        if extra_headers:
+            headers.update(extra_headers)
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=bounded)
+        try:
+            connection.request(method, route, body=body, headers=headers)
+            response = connection.getresponse()
+            payload = response.read(OPERATOR_MAX_RESPONSE_BYTES + 1)
+            require(len(payload) <= OPERATOR_MAX_RESPONSE_BYTES,
+                    f"CameraAgent operator {step} response exceeded its size bound")
+            require(time.monotonic() <= self.deadline, f"CameraAgent operator {step} deadline elapsed")
+            self._update_cookies(response.headers)
+            return response.status, response.headers, payload
+        except QualificationError:
+            raise
+        except (OSError, http.client.HTTPException):
+            raise QualificationError(f"CameraAgent operator {step} failed due to a transport error") from None
+        finally:
+            connection.close()
+
+
+def _validate_fixture_revision(revision, expected_sha, label):
+    require(isinstance(revision, dict), f"{label} is missing or malformed")
+    revision_id = revision.get("revisionId")
+    require(isinstance(revision_id, str) and 0 < len(revision_id) <= 128, f"{label} has an invalid revision id")
+    profile_sha = revision.get("profileSha256")
+    require(isinstance(profile_sha, str) and HASH.fullmatch(profile_sha.lower()) is not None,
+            f"{label} has an invalid profile digest")
+    require(profile_sha.lower() == expected_sha, f"{label} does not match the installed camera fixture digest")
+    profile = revision.get("profile")
+    require(isinstance(profile, dict), f"{label} is missing its capture profile")
+    module = profile.get("module")
+    centered = profile.get("centeredExposure")
+    schedule = profile.get("schedule")
+    profiles = schedule.get("setpointProfiles") if isinstance(schedule, dict) else None
+    require(
+        isinstance(module, dict)
+        and module.get("type") == "VirtualSky"
+        and isinstance(centered, dict)
+        and centered.get("executionVersion") == "cameraagent-centered-exposure-v1"
+        and isinstance(profiles, list)
+        and bool(profiles)
+        and all(isinstance(entry, dict) and entry.get("captureInterval") == "00:00:20" for entry in profiles),
+        f"{label} does not match the centered 20-second VirtualSky qualification fixture",
+    )
+    return revision_id
+
+
+def activate_camera_fixture(port, owner_email, temporary_password, *, host="127.0.0.1", deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + OPERATOR_ACTIVATION_TIMEOUT_SECONDS
+    client = _OwnerOperatorClient(host, port, deadline=deadline)
+
+    # 1. Authenticate as the site owner via the official cookie login form.
+    status, _, body = client.request("GET", "/Account/Login", step="login page")
+    require(status == 200, f"CameraAgent login page returned HTTP {status}")
+    login_token = _extract_antiforgery_token(body, "CameraAgent login page")
+    login_form = urlencode({
+        "__RequestVerificationToken": login_token,
+        "Input.Email": owner_email,
+        "Input.Password": temporary_password,
+        "Input.RememberMe": "false",
+        "_handler": "login",
+    }).encode("utf-8")
+    status, headers, _ = client.request(
+        "POST", "/Account/Login", body=login_form,
+        content_type="application/x-www-form-urlencoded", step="owner sign-in",
+    )
+    require(status in (302, 303), f"CameraAgent owner sign-in failed (HTTP {status})")
+    login_redirect = _validate_local_redirect(
+        headers.get("Location"), host, port, "CameraAgent owner sign-in returned an invalid redirect",
+    )
+    require(login_redirect.lower() in ("/", "/account/replacetemporarypassword"),
+            "CameraAgent owner sign-in redirected to an unexpected location")
+
+    # 2. Complete the mandatory initial password replacement when required.
+    status, _, body = client.request("GET", "/api/internal/owner-bootstrap/status", step="owner bootstrap status")
+    require(status == 200, f"CameraAgent owner bootstrap status returned HTTP {status}")
+    bootstrap = _parse_json_object(body, "CameraAgent owner bootstrap status returned malformed JSON")
+    bootstrap_state = bootstrap.get("state")
+    change_required = bootstrap.get("passwordChangeRequired")
+    require(isinstance(bootstrap_state, str) and isinstance(change_required, bool),
+            "CameraAgent owner bootstrap status had an invalid payload")
+    if bootstrap_state in ("owner-password-change-required", "owner-temporary-password") or change_required:
+        status, _, body = client.request("GET", "/Account/ReplaceTemporaryPassword", step="password replacement page")
+        require(status == 200, f"CameraAgent password replacement page returned HTTP {status}")
+        replace_token = _extract_antiforgery_token(body, "CameraAgent password replacement page")
+        replacement_password = _generate_owner_password("R2!", exclude=temporary_password)
+        replace_form = urlencode({
+            "__RequestVerificationToken": replace_token,
+            "Input.CurrentPassword": temporary_password,
+            "Input.NewPassword": replacement_password,
+            "Input.ConfirmPassword": replacement_password,
+            "_handler": "replace-temporary-password",
+        }).encode("utf-8")
+        status, headers, _ = client.request(
+            "POST", "/Account/ReplaceTemporaryPassword", body=replace_form,
+            content_type="application/x-www-form-urlencoded", step="password replacement",
+        )
+        require(status in (302, 303), f"CameraAgent password replacement failed (HTTP {status})")
+        replace_redirect = _validate_local_redirect(
+            headers.get("Location"), host, port, "CameraAgent password replacement returned an invalid redirect",
+        )
+        require(replace_redirect == "/", "CameraAgent password replacement did not redirect to the root page")
+
+        status, _, body = client.request(
+            "GET", "/api/internal/owner-bootstrap/status", step="post-replacement bootstrap status",
+        )
+        require(status == 200, f"CameraAgent post-replacement bootstrap status returned HTTP {status}")
+        bootstrap = _parse_json_object(body, "CameraAgent post-replacement bootstrap status returned malformed JSON")
+        require(bootstrap.get("state") == "owner-ready" and bootstrap.get("passwordChangeRequired") is False,
+                "CameraAgent owner did not reach owner-ready after temporary password replacement")
+    else:
+        require(bootstrap_state == "owner-ready" and change_required is False,
+                "CameraAgent owner bootstrap state does not allow schedule operations")
+
+    # 3. Inspect schedule state and determine whether the installed fixture needs activation.
+    status, _, body = client.request("GET", "/api/v1/operations/schedule", step="schedule read")
+    require(status == 200, f"CameraAgent schedule state request returned HTTP {status}")
+    schedule_state = _parse_json_object(body, "CameraAgent schedule state returned malformed JSON")
+    state_version = schedule_state.get("stateVersion")
+    require(type(state_version) is int and state_version >= 0,
+            "CameraAgent schedule state reported an invalid stateVersion")
+    file_sha_raw = schedule_state.get("fileConfigurationProfileSha256")
+    require(isinstance(file_sha_raw, str) and HASH.fullmatch(file_sha_raw.lower()) is not None,
+            "CameraAgent schedule state omitted a valid fileConfigurationProfileSha256")
+    file_sha = file_sha_raw.lower()
+    active = schedule_state.get("activeRevision")
+    require(
+        isinstance(active, dict)
+        and isinstance(active.get("revisionId"), str)
+        and 0 < len(active["revisionId"]) <= 128
+        and isinstance(active.get("profileSha256"), str)
+        and HASH.fullmatch(active["profileSha256"].lower()) is not None,
+        "CameraAgent schedule state reported an invalid activeRevision",
+    )
+    pending = schedule_state.get("pendingRevision")
+    require(pending is None or isinstance(pending, dict),
+            "CameraAgent schedule state reported an invalid pendingRevision")
+
+    if active["profileSha256"].lower() == file_sha:
+        require(pending is None, "CameraAgent retained an unexpected pendingRevision alongside an active fixture")
+        active_id = _validate_fixture_revision(active, file_sha, "active schedule revision")
+        return {"revisionId": active_id, "profileSha256": file_sha, "alreadyActive": True}
+
+    require(isinstance(pending, dict),
+            "installed camera fixture is neither active nor staged as a pending schedule revision")
+    require(pending.get("source") == "file-draft",
+            "pending schedule revision was not staged from the installed camera fixture file")
+    target_revision_id = _validate_fixture_revision(pending, file_sha, "pending schedule revision")
+    require(target_revision_id != active["revisionId"],
+            "pending schedule revision matches the stale active revision identifier")
+
+    # 4. Obtain a fresh antiforgery token bound to the ready owner session.
+    status, _, body = client.request("GET", "/Account/Login", step="antiforgery refresh")
+    require(status == 200, f"CameraAgent antiforgery refresh returned HTTP {status}")
+    antiforgery_token = _extract_antiforgery_token(body, "CameraAgent antiforgery refresh")
+
+    # 5. Activate the staged qualification fixture schedule revision.
+    activation_payload = encode({
+        "revisionId": target_revision_id,
+        "expectedVersion": state_version,
+        "reason": "Activate qualification camera fixture",
+    }).encode("utf-8")
+    status, _, body = client.request(
+        "POST",
+        "/api/v1/operations/schedule/activate",
+        body=activation_payload,
+        content_type="application/json",
+        extra_headers={
+            "RequestVerificationToken": antiforgery_token,
+            "Idempotency-Key": f"qual-fixture-activate-{uuid.uuid4().hex}",
+        },
+        step="schedule activation",
+    )
+    require(status == 200, f"CameraAgent schedule activation failed (HTTP {status})")
+    activated = _parse_json_object(body, "CameraAgent schedule activation returned malformed JSON")
+    require(activated.get("pendingRevision") is None,
+            "CameraAgent schedule activation left a pending revision active")
+    activated_id = _validate_fixture_revision(activated.get("activeRevision"), file_sha, "activated schedule revision")
+    require(activated_id == target_revision_id,
+            "CameraAgent schedule activation activated an unexpected revision")
+
+    # 6. Re-read schedule state to confirm durable activation settled.
+    status, _, body = client.request("GET", "/api/v1/operations/schedule", step="schedule verification")
+    require(status == 200, f"CameraAgent post-activation schedule read returned HTTP {status}")
+    verified = _parse_json_object(body, "CameraAgent post-activation schedule read returned malformed JSON")
+    verified_file_sha = verified.get("fileConfigurationProfileSha256")
+    require(isinstance(verified_file_sha, str) and verified_file_sha.lower() == file_sha,
+            "CameraAgent file configuration digest changed during schedule activation")
+    require(verified.get("pendingRevision") is None,
+            "CameraAgent still reports a pending schedule revision after activation")
+    verified_id = _validate_fixture_revision(verified.get("activeRevision"), file_sha, "verified active schedule revision")
+    require(verified_id == target_revision_id,
+            "CameraAgent active schedule revision does not match the activated fixture")
+    return {"revisionId": verified_id, "profileSha256": file_sha, "alreadyActive": False}
+
+
 def install_release(args, runner, docker, root, arch, instance, invocation):
     install, release, catalog, source = verified_release(args.release_dir, runner, arch, root,
                                                          pre_beta_unattested=args.pre_beta_unattested)
@@ -1129,12 +1475,14 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     if args.pre_beta_unattested:
         create_file(log, PRE_BETA_NOTICE + "\n")
     archive = Archive(args.archive_profile, root) if args.archive_profile else None
-    installer(runner, docker, install, ["install", *common, "--release", str(release),
-              "--catalog-bundle", str(catalog), "--friendly-name", "Silo Qualification",
-              "--owner-email", "qualification@example.test", "--bind-address", "127.0.0.1",
-              "--port", str(port), "--latitude", "0", "--longitude", "0", "--elevation", "0",
-              "--time-zone", "Etc/UTC", "--generate-password", "--storage-layout", "silo",
-              *(archive.flags() if archive else [])], log)
+    temporary_password = _generate_owner_password("Q1!")
+    with _private_password_file(root, temporary_password) as password_file:
+        installer(runner, docker, install, ["install", *common, "--release", str(release),
+                  "--catalog-bundle", str(catalog), "--friendly-name", "Silo Qualification",
+                  "--owner-email", OWNER_EMAIL, "--bind-address", "127.0.0.1",
+                  "--port", str(port), "--latitude", "0", "--longitude", "0", "--elevation", "0",
+                  "--time-zone", "Etc/UTC", "--password-file", str(password_file), "--storage-layout", "silo",
+                  *(archive.flags() if archive else [])], log)
     state = {"instance": instance, "port": port, "source": source, "invocation": invocation,
              "bootId": BOOT_ID.read_text().strip(), "appImageId": None}
     agent, container, silo, image = installed_agent(root, docker, arch, state)
@@ -1155,7 +1503,14 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     if args.phase == "campaign":
         require(lifecycle["inForce"] and not lifecycle["resumed"],
                 "installed CameraAgent did not retain its first-boot pause")
-    wait_healthy(docker, app, 120, "installed CameraAgent did not become healthy before first-resume")
+    wait_healthy(docker, app, 120, "installed CameraAgent did not become healthy before fixture activation")
+    activation_deadline = time.monotonic() + OPERATOR_ACTIVATION_TIMEOUT_SECONDS
+    if isinstance(getattr(runner, "deadline", None), (int, float)):
+        activation_deadline = min(activation_deadline, runner.deadline)
+    activate_camera_fixture(port, OWNER_EMAIL, temporary_password, deadline=activation_deadline)
+    temporary_password = None
+    retry(agent.ready, 30, "installed CameraAgent did not remain ready after fixture activation")
+    wait_healthy(docker, app, 120, "installed CameraAgent did not remain healthy before first-resume")
     installer(runner, docker, install, ["first-resume", *common], log)
     create_file(root / "state.json", encode(state))
     return agent, container, started, silo, image, state, app, archive

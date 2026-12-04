@@ -4,6 +4,8 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 import datetime as dt
 import errno
 import hashlib
+from http.cookies import SimpleCookie
+import http.server
 import io
 import json
 import os
@@ -14,9 +16,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts" / "lib"))
@@ -732,7 +736,9 @@ class StartupTests(unittest.TestCase):
             boot.write_text("boot-1\n")
             order = []
             docker = Mock()
-            health_states = iter(("starting", "healthy"))
+            health_states = iter(("starting", "healthy", "healthy"))
+            captured_passwords = []
+            captured_password_files = []
 
             def docker_run(*args, **_kwargs):
                 if args[:3] == ("container", "start", "app"):
@@ -760,6 +766,23 @@ class StartupTests(unittest.TestCase):
 
             def run_installer(_runner, _docker, _path, args, _log):
                 order.append(f"installer:{args[0]}")
+                if args[0] == "install":
+                    self.assertNotIn("--generate-password", args)
+                    self.assertIn("--password-file", args)
+                    password_file = Path(args[args.index("--password-file") + 1])
+                    self.assertTrue(password_file.is_file())
+                    self.assertEqual(root, password_file.parent)
+                    self.assertEqual(0o600, stat.S_IMODE(password_file.lstat().st_mode))
+                    captured_password_files.append(password_file)
+                    captured_passwords.append(password_file.read_text().strip())
+
+            def activate(port, email, password, **_kwargs):
+                order.append("activate")
+                self.assertEqual(12345, port)
+                self.assertEqual(qualification.OWNER_EMAIL, email)
+                self.assertEqual(captured_passwords[0], password)
+                self.assertFalse(captured_password_files[0].exists())
+                return {"revisionId": "profile-00000002", "profileSha256": "b" * 64, "alreadyActive": False}
 
             args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
                                    archive_profile=None, phase="campaign", camera_config=str(root / "camera.json"))
@@ -772,12 +795,16 @@ class StartupTests(unittest.TestCase):
                 installed_application=Mock(return_value="app"),
                 campaign_installation=Mock(return_value={}),
                 installed_camera_fixture=Mock(return_value={}),
+                activate_camera_fixture=Mock(side_effect=activate),
                 BOOT_ID=boot,
             ), patch.object(qualification.time, "sleep"):
                 qualification.install_release(args, Mock(), docker, root, "amd64",
                                               "12345678-1234-1234-1234-123456789abc", "inv")
             self.assertEqual(["installer:install", "start", "ready", "inspect:starting",
-                              "inspect:healthy", "installer:first-resume"], order)
+                              "inspect:healthy", "activate", "ready", "inspect:healthy", "installer:first-resume"],
+                             order)
+            self.assertFalse(captured_password_files[0].exists())
+            self.assertNotIn(captured_passwords[0], (root / "state.json").read_text())
 
 
 class InstalledFixtureTests(unittest.TestCase):
@@ -3229,6 +3256,7 @@ class ReleaseTests(unittest.TestCase):
         docker = Mock(native_arch=Mock(return_value="amd64"), inspect=Mock(side_effect=[
             {"State": {"Running": True, "Health": {"Status": "starting"}}},
             {"State": {"Running": True, "Health": {"Status": "healthy"}}},
+            {"State": {"Running": True, "Health": {"Status": "healthy"}}},
         ]))
         agent = Mock(admissions=run / "journal.db")
         agent.sample.side_effect = [[], KeyboardInterrupt]
@@ -3240,6 +3268,8 @@ class ReleaseTests(unittest.TestCase):
             Docker=Mock(return_value=docker), Commands=Mock(return_value=self.runner),
             installer=Mock(), installed_agent=installed, installed_application=Mock(return_value="app"),
             campaign_installation=Mock(return_value={}), installed_camera_fixture=Mock(return_value={}),
+            activate_camera_fixture=Mock(return_value={"revisionId": "profile-00000002", "profileSha256": "b" * 64,
+                                                       "alreadyActive": False}),
             verify=verify, cleanup_run=cleanup))
         self.enterContext(patch.object(qualification.time, "sleep"))
 
@@ -3664,6 +3694,494 @@ class Wave4EvidenceTests(unittest.TestCase):
         docker.run.return_value = "different"
         with self.assertRaisesRegex(QualificationError, "different state contract"):
             qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
+
+
+class _MockCameraAgentState:
+    def __init__(self, *, email=qualification.OWNER_EMAIL, password="Q1!initial-secret-passwordAa",
+                 password_change_required=True, already_active=False, missing_pending=False,
+                 pending_source="file-draft", active_centered=False, pending_centered=True,
+                 login_redirect_override=None, replace_redirect_override=None,
+                 activate_status=200, activate_mismatch=False, reread_mismatch=False,
+                 post_replace_still_required=False, malformed_schedule_body=None):
+        self.email = email
+        self.password = password
+        self.replacement_password = None
+        self.password_change_required = password_change_required
+        self.antiforgery_cookie = "af-cookie-secret-999"
+        self.pre_auth_token = "af-token-anon-111"
+        self.temp_auth_cookie = "auth-cookie-temp-222"
+        self.temp_replace_token = "af-token-replace-333"
+        self.ready_auth_cookie = "auth-cookie-ready-444"
+        self.ready_af_token = "af-token-ready-555"
+        self.default_sha = "1" * 64
+        self.fixture_sha = "2" * 64
+        self.state_version = 2
+        self.login_redirect_override = login_redirect_override
+        self.replace_redirect_override = replace_redirect_override
+        self.activate_status = activate_status
+        self.activate_mismatch = activate_mismatch
+        self.reread_mismatch = reread_mismatch
+        self.post_replace_still_required = post_replace_still_required
+        self.malformed_schedule_body = malformed_schedule_body
+        self.requests = []
+        self.activation_calls = []
+
+        default_profile = {
+            "schemaVersion": "cameraagent-local-profile-v2",
+            "module": {"type": "VirtualSky", "options": None},
+            "schedule": {"setpointProfiles": [{"id": "night", "captureInterval": "00:01:00"}]},
+        }
+        fixture_profile = {
+            "schemaVersion": "cameraagent-local-profile-v2",
+            "module": {"type": "VirtualSky", "options": None},
+            "centeredExposure": {"cameraId": "virtual-sky-1", "executionVersion": "cameraagent-centered-exposure-v1"},
+            "schedule": {"setpointProfiles": [{"id": "all-day", "captureInterval": "00:00:20"}]},
+        }
+        self.default_revision = {
+            "revisionId": "profile-00000001-default",
+            "revisionNumber": 1,
+            "profile": fixture_profile if active_centered else default_profile,
+            "profileSha256": self.fixture_sha if already_active else self.default_sha,
+            "scheduleSha256": "a" * 64,
+            "source": "file-bootstrap",
+            "actor": "system",
+            "reason": "initial configuration",
+        }
+        self.pending_revision = None if (already_active or missing_pending) else {
+            "revisionId": "profile-00000002-fixture",
+            "revisionNumber": 2,
+            "profile": fixture_profile if pending_centered else default_profile,
+            "profileSha256": self.fixture_sha,
+            "scheduleSha256": "b" * 64,
+            "source": pending_source,
+            "actor": "system",
+            "reason": "configuration file differs from active revision",
+        }
+        self.active_revision = self.default_revision
+        self.file_sha = self.fixture_sha
+
+
+def _start_mock_cameraagent(state):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, _format, *_args):
+            return
+
+        def _cookies(self):
+            parsed = {}
+            raw = self.headers.get("Cookie", "")
+            if raw:
+                jar = SimpleCookie()
+                jar.load(raw)
+                for key, morsel in jar.items():
+                    parsed[key] = morsel.value
+            return parsed
+
+        def _send(self, status, body=b"", *, content_type="text/plain", headers=None):
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or []):
+                self.send_header(name, value)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _send_json(self, status, obj, *, headers=None):
+            self._send(status, json.dumps(obj), content_type="application/json", headers=headers)
+
+        def _current_auth_state(self):
+            auth = self._cookies().get("HvoCameraAgent.Auth")
+            if auth == state.ready_auth_cookie and not state.password_change_required:
+                return "ready"
+            if auth == state.temp_auth_cookie and state.password_change_required:
+                return "temp"
+            if auth == state.ready_auth_cookie and state.post_replace_still_required:
+                return "temp"
+            return None
+
+        def do_GET(self):
+            state.requests.append(("GET", self.path))
+            auth_state = self._current_auth_state()
+            if self.path == "/Account/Login":
+                token = state.ready_af_token if auth_state == "ready" else state.pre_auth_token
+                html_body = (
+                    f'<form method="post"><input name="__RequestVerificationToken" type="hidden" value="{token}" /></form>'
+                )
+                self._send(200, html_body, content_type="text/html; charset=utf-8", headers=[
+                    ("Set-Cookie", f".AspNetCore.Antiforgery.Test={state.antiforgery_cookie}; path=/; httponly"),
+                ])
+                return
+            if self.path == "/Account/ReplaceTemporaryPassword":
+                if auth_state != "temp":
+                    self._send(302, headers=[("Location", "/Account/Login")])
+                    return
+                html_body = (
+                    f'<form method="post"><input type="hidden" value="{state.temp_replace_token}" '
+                    'name="__RequestVerificationToken" /></form>'
+                )
+                self._send(200, html_body, content_type="text/html; charset=utf-8")
+                return
+            if self.path == "/api/internal/owner-bootstrap/status":
+                if auth_state is None:
+                    self._send(401)
+                    return
+                required = state.password_change_required or state.post_replace_still_required
+                status_text = "owner-password-change-required" if required else "owner-ready"
+                self._send_json(200, {"state": status_text, "passwordChangeRequired": required})
+                return
+            if self.path == "/api/v1/operations/schedule":
+                if auth_state is None:
+                    self._send(401)
+                    return
+                if auth_state != "ready":
+                    self._send_json(403, {"status": 403, "code": "owner-password-change-required"}, headers=[
+                        ("X-HVO-Authorization-Reason", "owner-password-change-required"),
+                    ])
+                    return
+                if state.malformed_schedule_body is not None:
+                    self._send(200, state.malformed_schedule_body, content_type="application/json")
+                    return
+                active = state.active_revision
+                pending = state.pending_revision
+                if state.reread_mismatch and state.activation_calls:
+                    active = state.default_revision
+                self._send_json(200, {
+                    "stateVersion": state.state_version,
+                    "activeRevision": active,
+                    "pendingRevision": pending,
+                    "history": [active],
+                    "decision": {"admitted": True},
+                    "preview": {},
+                    "overrides": [],
+                    "fileConfigurationProfileSha256": state.file_sha,
+                })
+                return
+            self._send(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            cookies = self._cookies()
+            state.requests.append(("POST", self.path))
+            if self.path == "/Account/Login":
+                form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8"), keep_blank_values=True).items()}
+                valid = (
+                    cookies.get(".AspNetCore.Antiforgery.Test") == state.antiforgery_cookie
+                    and form.get("__RequestVerificationToken") == state.pre_auth_token
+                    and form.get("_handler") == "login"
+                    and form.get("Input.RememberMe") == "false"
+                    and form.get("Input.Email") == state.email
+                    and form.get("Input.Password") == state.password
+                )
+                if not valid:
+                    self._send(200, f'<input name="Input.Password" value="{form.get("Input.Password", "")}" />',
+                               content_type="text/html; charset=utf-8")
+                    return
+                cookie_val = state.temp_auth_cookie if state.password_change_required else state.ready_auth_cookie
+                location = state.login_redirect_override
+                if location is None:
+                    location = "/Account/ReplaceTemporaryPassword" if state.password_change_required else "/"
+                self._send(302, headers=[
+                    ("Location", location),
+                    ("Set-Cookie", f"HvoCameraAgent.Auth={cookie_val}; path=/; httponly"),
+                ])
+                return
+            if self.path == "/Account/ReplaceTemporaryPassword":
+                if self._current_auth_state() != "temp":
+                    self._send(401)
+                    return
+                form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8"), keep_blank_values=True).items()}
+                new_pw = form.get("Input.NewPassword", "")
+                valid = (
+                    cookies.get(".AspNetCore.Antiforgery.Test") == state.antiforgery_cookie
+                    and form.get("__RequestVerificationToken") == state.temp_replace_token
+                    and form.get("_handler") == "replace-temporary-password"
+                    and form.get("Input.CurrentPassword") == state.password
+                    and new_pw == form.get("Input.ConfirmPassword")
+                    and 8 <= len(new_pw) <= 100
+                    and new_pw != state.password
+                    and new_pw.lower() != "skymonitor"
+                )
+                if not valid:
+                    self._send(200, f'<input value="{form.get("Input.CurrentPassword", "")}" /><input value="{new_pw}" />',
+                               content_type="text/html; charset=utf-8")
+                    return
+                state.replacement_password = new_pw
+                if not state.post_replace_still_required:
+                    state.password_change_required = False
+                location = state.replace_redirect_override if state.replace_redirect_override is not None else "/"
+                self._send(302, headers=[
+                    ("Location", location),
+                    ("Set-Cookie", f"HvoCameraAgent.Auth={state.ready_auth_cookie}; path=/; httponly"),
+                ])
+                return
+            if self.path == "/api/v1/operations/schedule/activate":
+                if self._current_auth_state() != "ready":
+                    self._send(403)
+                    return
+                af_header = self.headers.get("RequestVerificationToken")
+                idem_key = self.headers.get("Idempotency-Key")
+                payload = json.loads(raw.decode("utf-8"))
+                state.activation_calls.append({
+                    "cookies": dict(cookies),
+                    "antiforgery": af_header,
+                    "idempotencyKey": idem_key,
+                    "contentType": self.headers.get("Content-Type"),
+                    "payload": payload,
+                })
+                if (cookies.get(".AspNetCore.Antiforgery.Test") != state.antiforgery_cookie or
+                        af_header != state.ready_af_token):
+                    self._send_json(400, {"title": "antiforgery validation failed"})
+                    return
+                if not idem_key or len(idem_key) > 128:
+                    self._send_json(400, {"title": "invalid idempotency key"})
+                    return
+                if state.activate_status != 200:
+                    self._send_json(state.activate_status, {"title": "activation refused"})
+                    return
+                if (state.pending_revision is None or
+                        payload.get("revisionId") != state.pending_revision["revisionId"] or
+                        payload.get("expectedVersion") != state.state_version):
+                    self._send_json(409, {"title": "conflict"})
+                    return
+                state.state_version += 1
+                if not state.activate_mismatch:
+                    state.active_revision = state.pending_revision
+                    state.pending_revision = None
+                self._send_json(200, {
+                    "activeRevision": state.active_revision,
+                    "pendingRevision": state.pending_revision,
+                    "version": state.state_version,
+                })
+                return
+            self._send(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    return server, thread
+
+
+class FixtureActivationTests(unittest.TestCase):
+    def start_server(self, state):
+        server, thread = _start_mock_cameraagent(state)
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(stop)
+        return server.server_address[1]
+
+    def test_activate_camera_fixture_happy_path_and_exact_contract(self):
+        state = _MockCameraAgentState()
+        port = self.start_server(state)
+        result = qualification.activate_camera_fixture(port, state.email, state.password)
+        self.assertEqual({
+            "revisionId": "profile-00000002-fixture",
+            "profileSha256": state.fixture_sha,
+            "alreadyActive": False,
+        }, result)
+        self.assertIsNotNone(state.replacement_password)
+        self.assertNotEqual(state.password, state.replacement_password)
+        self.assertEqual([
+            ("GET", "/Account/Login"),
+            ("POST", "/Account/Login"),
+            ("GET", "/api/internal/owner-bootstrap/status"),
+            ("GET", "/Account/ReplaceTemporaryPassword"),
+            ("POST", "/Account/ReplaceTemporaryPassword"),
+            ("GET", "/api/internal/owner-bootstrap/status"),
+            ("GET", "/api/v1/operations/schedule"),
+            ("GET", "/Account/Login"),
+            ("POST", "/api/v1/operations/schedule/activate"),
+            ("GET", "/api/v1/operations/schedule"),
+        ], state.requests)
+        self.assertEqual(1, len(state.activation_calls))
+        activation = state.activation_calls[0]
+        self.assertEqual("application/json", activation["contentType"])
+        self.assertEqual(state.ready_af_token, activation["antiforgery"])
+        self.assertEqual(state.antiforgery_cookie, activation["cookies"][".AspNetCore.Antiforgery.Test"])
+        self.assertEqual(state.ready_auth_cookie, activation["cookies"]["HvoCameraAgent.Auth"])
+        self.assertTrue(activation["idempotencyKey"].startswith("qual-fixture-activate-"))
+        self.assertLessEqual(len(activation["idempotencyKey"]), 128)
+        self.assertEqual({
+            "revisionId": "profile-00000002-fixture",
+            "expectedVersion": 2,
+            "reason": "Activate qualification camera fixture",
+        }, activation["payload"])
+
+    def test_install_release_end_to_end_activates_fixture_before_first_resume_without_leaking_secrets(self):
+        state = _MockCameraAgentState()
+        port = self.start_server(state)
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            boot = root / "boot-id"
+            boot.write_text("boot-1\n")
+            order = []
+            docker = Mock()
+            docker.inspect.return_value = {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+            agent = Mock()
+            agent.sample.return_value = []
+            agent.ready.return_value = {"inForce": True, "resumed": False}
+            password_files = []
+
+            def run_installer(_runner, _docker, _path, args, log):
+                order.append(f"installer:{args[0]}")
+                if args[0] == "install":
+                    self.assertNotIn("--generate-password", args)
+                    pw_path = Path(args[args.index("--password-file") + 1])
+                    self.assertEqual(0o600, stat.S_IMODE(pw_path.lstat().st_mode))
+                    password_files.append(pw_path)
+                    # Seed our mock server with the exact password written for the installer.
+                    state.password = pw_path.read_text().strip()
+                elif args[0] == "first-resume":
+                    self.assertEqual("profile-00000002-fixture", state.active_revision["revisionId"])
+                    self.assertIsNone(state.pending_revision)
+                with log.open("a") as output:
+                    output.write(f"command:{args[0]}\n")
+
+            args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
+                                   archive_profile=None, phase="campaign", camera_config=str(root / "camera.json"))
+            with patch.multiple(
+                qualification,
+                verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                free_port=Mock(return_value=port),
+                installer=Mock(side_effect=run_installer),
+                installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
+                installed_application=Mock(return_value="app"),
+                campaign_installation=Mock(return_value={}),
+                installed_camera_fixture=Mock(return_value={"cameraFixtureSha256": "c" * 64, "cameraPixelFormat": "Mono16"}),
+                BOOT_ID=boot,
+            ):
+                qualification.install_release(args, Mock(), docker, root, "amd64",
+                                              "12345678-1234-1234-1234-123456789abc", "inv")
+            self.assertEqual(["installer:install", "installer:first-resume"], order)
+            self.assertEqual(1, len(state.activation_calls))
+            self.assertFalse(password_files[0].exists())
+            secrets_to_hide = (
+                state.password,
+                state.replacement_password,
+                state.antiforgery_cookie,
+                state.temp_auth_cookie,
+                state.ready_auth_cookie,
+                state.pre_auth_token,
+                state.temp_replace_token,
+                state.ready_af_token,
+            )
+            for path in (root / "state.json", root / "installer.log"):
+                content = path.read_text()
+                for secret in secrets_to_hide:
+                    self.assertNotIn(secret, content)
+
+    def test_private_password_file_cleans_up_when_installer_fails(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            seen = []
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with qualification._private_password_file(root, "Q1!secret-value-1234Aa") as path:
+                    seen.append(path)
+                    self.assertTrue(path.is_file())
+                    self.assertEqual(0o600, stat.S_IMODE(path.lstat().st_mode))
+                    raise RuntimeError("boom")
+            self.assertFalse(seen[0].exists())
+
+    def test_activate_camera_fixture_accepts_already_active_centered_fixture_and_rejects_non_centered(self):
+        ready_state = _MockCameraAgentState(password_change_required=False, already_active=True, active_centered=True)
+        port = self.start_server(ready_state)
+        result = qualification.activate_camera_fixture(port, ready_state.email, ready_state.password)
+        self.assertEqual({
+            "revisionId": "profile-00000001-default",
+            "profileSha256": ready_state.fixture_sha,
+            "alreadyActive": True,
+        }, result)
+        self.assertEqual([], ready_state.activation_calls)
+
+        non_centered = _MockCameraAgentState(password_change_required=False, already_active=True, active_centered=False)
+        bad_port = self.start_server(non_centered)
+        with self.assertRaisesRegex(QualificationError, "centered 20-second VirtualSky"):
+            qualification.activate_camera_fixture(bad_port, non_centered.email, non_centered.password)
+
+    def test_activate_camera_fixture_failure_modes_and_secret_hygiene(self):
+        cases = (
+            ("wrong-password", _MockCameraAgentState(), "wrong-secret-password-XYZ", "owner sign-in failed"),
+            ("login-redirect-to-login", _MockCameraAgentState(login_redirect_override="/Account/Login"), None,
+             "unexpected location"),
+            ("login-external-redirect", _MockCameraAgentState(login_redirect_override="https://evil.example/"), None,
+             "invalid redirect"),
+            ("login-protocol-relative-redirect", _MockCameraAgentState(login_redirect_override="//evil.example/"), None,
+             "invalid redirect"),
+            ("login-backslash-redirect", _MockCameraAgentState(login_redirect_override="\\\\evil.example\\p"), None,
+             "invalid redirect"),
+            ("login-wrong-port-redirect", _MockCameraAgentState(login_redirect_override="http://127.0.0.1:1/"), None,
+             "invalid redirect"),
+            ("login-userinfo-redirect", _MockCameraAgentState(login_redirect_override="http://user@127.0.0.1:80/"), None,
+             "invalid redirect"),
+            ("replace-external-redirect", _MockCameraAgentState(replace_redirect_override="https://evil.example/"), None,
+             "invalid redirect"),
+            ("replace-unexpected-path", _MockCameraAgentState(replace_redirect_override="/Account/InvalidUser"), None,
+             "did not redirect to the root page"),
+            ("replace-still-required", _MockCameraAgentState(post_replace_still_required=True), None,
+             "did not reach owner-ready"),
+            ("missing-pending-revision", _MockCameraAgentState(missing_pending=True), None,
+             "neither active nor staged"),
+            ("non-file-draft-pending", _MockCameraAgentState(pending_source="operator-draft"), None,
+             "not staged from the installed camera fixture"),
+            ("non-centered-pending", _MockCameraAgentState(pending_centered=False), None,
+             "centered 20-second VirtualSky"),
+            ("activation-http-conflict", _MockCameraAgentState(activate_status=409), None,
+             "schedule activation failed \\(HTTP 409\\)"),
+            ("activation-response-mismatch", _MockCameraAgentState(activate_mismatch=True), None,
+             "pending revision active"),
+            ("reread-active-mismatch", _MockCameraAgentState(reread_mismatch=True), None,
+             "does not match the installed camera fixture digest"),
+            ("malformed-nan-schedule-json", _MockCameraAgentState(malformed_schedule_body='{"stateVersion": NaN}'), None,
+             "malformed JSON"),
+            ("malformed-infinity-schedule-json",
+             _MockCameraAgentState(malformed_schedule_body='{"stateVersion": Infinity}'), None,
+             "malformed JSON"),
+        )
+        for name, state, override_password, pattern in cases:
+            with self.subTest(case=name):
+                port = self.start_server(state)
+                supplied_password = override_password or state.password
+                with self.assertRaisesRegex(QualificationError, pattern) as raised:
+                    qualification.activate_camera_fixture(port, state.email, supplied_password)
+                message = str(raised.exception)
+                for secret in (
+                    supplied_password,
+                    state.password,
+                    state.replacement_password,
+                    state.antiforgery_cookie,
+                    state.temp_auth_cookie,
+                    state.ready_auth_cookie,
+                    state.pre_auth_token,
+                    state.temp_replace_token,
+                    state.ready_af_token,
+                ):
+                    if secret:
+                        self.assertNotIn(secret, message)
+
+    def test_activate_camera_fixture_password_replacement_failure_hides_echoed_passwords(self):
+        state = _MockCameraAgentState()
+        port = self.start_server(state)
+        with patch.object(qualification, "_generate_owner_password", return_value="skymonitor"):
+            with self.assertRaisesRegex(QualificationError, "password replacement failed \\(HTTP 200\\)") as raised:
+                qualification.activate_camera_fixture(port, state.email, state.password)
+        message = str(raised.exception)
+        self.assertNotIn(state.password, message)
+        self.assertNotIn("skymonitor", message)
+        self.assertNotIn(state.temp_replace_token, message)
+
+    def test_activate_camera_fixture_enforces_deadline(self):
+        state = _MockCameraAgentState()
+        port = self.start_server(state)
+        with self.assertRaisesRegex(QualificationError, "deadline elapsed"):
+            qualification.activate_camera_fixture(port, state.email, state.password, deadline=qualification.time.monotonic() - 1)
 
 
 if __name__ == "__main__":
