@@ -25,6 +25,27 @@ public sealed class CenteredRegisteredStackTests
         JsonSerializer.SerializeToElement(new { }));
 
     [TestMethod]
+    [TestCategory("Unit")]
+    public void BayerDecoderScratchUsesSixteenBytesPerPixel()
+    {
+        const int width = 512, height = 384, area = width * height;
+        var layout = new FrameLayoutDescriptor(width, height, width * 2, CameraPixelFormat.BayerRggb16,
+            FrameByteOrder.LittleEndian, 16, 16, FrameSamplePacking.ByteAligned, ColorFilterArrayPattern.Rggb,
+            0, ushort.MaxValue, area * 2)
+        {
+            Readout = new(width, height, 0, 0, width, height, 1, 1, FrameBinningAlgorithm.IdentityV1, 0, 0)
+        };
+        GC.KeepAlive(new CenteredStackLinearInput.Decoder(layout));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var decoder = new CenteredStackLinearInput.Decoder(layout);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        GC.KeepAlive(decoder);
+
+        // One ushort source, three float channels and two boolean masks. Allow for array and object headers.
+        Assert.IsLessThanOrEqualTo(16L * area + 1024, allocated);
+    }
+
+    [TestMethod]
     [TestCategory("Manual")]
     [DataRow(false, false)]
     [DataRow(true, false)]

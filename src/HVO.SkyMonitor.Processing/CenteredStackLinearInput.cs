@@ -111,12 +111,13 @@ internal static class CenteredStackLinearInput
     /// <summary>One source's scratch, reused after the accumulator has consumed that source.</summary>
     internal sealed class Decoder(FrameLayoutDescriptor layout)
     {
-        private readonly double[] _values = new double[layout.Width * layout.Height];
+        private readonly ushort[] _values = new ushort[layout.Width * layout.Height];
         private readonly bool[] _valid = new bool[layout.Width * layout.Height];
         private readonly ColorPlanes? _color = Pattern(layout) is { } pattern ? new(layout.Width * layout.Height, pattern) : null;
 
-        internal LinearRegistrationImage Decode(ProcessingArtifact raw, ProcessingArtifact linear,
-            ProcessingArtifact mask, ProjectionContext? aperture, CancellationToken cancellationToken)
+        internal int Accumulate(LinearRegisteredMean accumulator, int slot, IImageRegistrationMap? map,
+            ProcessingArtifact raw, ProcessingArtifact linear, ProcessingArtifact mask, ProjectionContext? aperture,
+            CancellationToken cancellationToken)
         {
             var sourceWhite = StoredWhite(raw.Layout!);
             var linearWhite = StoredWhite(layout);
@@ -145,19 +146,19 @@ internal static class CenteredStackLinearInput
             }
             if (_color is not { } color)
             {
-                return new(layout.Width, layout.Height, _valid, _values);
+                return accumulator.Add(slot, _valid, _values, map, cancellationToken);
             }
             LinearBayerReconstruction.ReconstructInto(_values, _valid, layout.Width, layout.Height, color.Pattern,
                 color.Red, color.Green, color.Blue, color.Mask, cancellationToken);
-            return new(layout.Width, layout.Height, color.Mask, color.Red, color.Green, color.Blue);
+            return accumulator.Add(slot, color.Mask, color.Red, color.Green, color.Blue, map, cancellationToken);
         }
 
         private sealed class ColorPlanes(int size, BayerPattern pattern)
         {
             internal BayerPattern Pattern { get; } = pattern;
-            internal double[] Red { get; } = new double[size];
-            internal double[] Green { get; } = new double[size];
-            internal double[] Blue { get; } = new double[size];
+            internal float[] Red { get; } = new float[size];
+            internal float[] Green { get; } = new float[size];
+            internal float[] Blue { get; } = new float[size];
             internal bool[] Mask { get; } = new bool[size];
         }
     }

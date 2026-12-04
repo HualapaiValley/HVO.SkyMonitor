@@ -91,6 +91,55 @@ public sealed class LinearRegisteredMeanTests
     }
 
     [TestMethod]
+    [DataRow(BayerPattern.Rggb)]
+    [DataRow(BayerPattern.Bggr)]
+    [DataRow(BayerPattern.Grbg)]
+    [DataRow(BayerPattern.Gbrg)]
+    public void CompactBayerPlanesPreserveFractionalCodesAndRegistrationWhenReused(BayerPattern pattern)
+    {
+        const int width = 17, height = 11, count = width * height;
+        var valid = Enumerable.Repeat(true, count).ToArray();
+        var raw = Enumerable.Range(0, count).Select(static i => (ushort)(ushort.MaxValue - i * 97 % 211)).ToArray();
+        var red = new float[count];
+        var green = new float[count];
+        var blue = new float[count];
+        var support = new bool[count];
+        var expected = new LinearRegisteredMean(width, height, 3);
+        var actual = new LinearRegisteredMean(width, height, 3);
+        var shift = new TestMap(p => new(p.X - .31, p.Y + .73), p => new(p.X + .31, p.Y - .73));
+
+        Add(2, null);
+        valid[5 * width + 8] = false;
+        Array.Reverse(raw);
+        Add(3, shift);
+        var reference = expected.Finish();
+        var result = actual.Finish();
+        Assert.IsGreaterThan(0, result.ValidPixelCount);
+        Assert.AreEqual(reference.ValidPixelCount, result.ValidPixelCount);
+        CollectionAssert.AreEqual(reference.Codes.ToArray(), result.Codes.ToArray());
+        CollectionAssert.AreEqual(reference.Support.ToArray(), result.Support.ToArray());
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.ThrowsExactly<OperationCanceledException>(() => LinearBayerReconstruction.ReconstructInto(
+            raw, valid, width, height, pattern, red, green, blue, support, cancelled.Token));
+
+        void Add(int slot, IImageRegistrationMap? map)
+        {
+            var unpacked = Array.ConvertAll(raw, static value => (double)value);
+            var rgb = LinearBayerReconstruction.Reconstruct(unpacked, valid, width, height, pattern);
+            LinearBayerReconstruction.ReconstructInto(raw, valid, width, height, pattern, red, green, blue, support);
+            CollectionAssert.AreEqual(rgb.Red.ToArray(), Array.ConvertAll(red, static value => (double)value));
+            CollectionAssert.AreEqual(rgb.Green.ToArray(), Array.ConvertAll(green, static value => (double)value));
+            CollectionAssert.AreEqual(rgb.Blue.ToArray(), Array.ConvertAll(blue, static value => (double)value));
+            CollectionAssert.AreEqual(rgb.ValidMask.ToArray(), support);
+            Assert.AreEqual(
+                expected.Add(slot, new(width, height, rgb.ValidMask, rgb.Red, rgb.Green, rgb.Blue), map),
+                actual.Add(slot, support, red, green, blue, map));
+        }
+    }
+
+    [TestMethod]
     public void OddOriginMosaic_IsReconstructedBeforeCombiningAndWarping()
     {
         const int size = 8;

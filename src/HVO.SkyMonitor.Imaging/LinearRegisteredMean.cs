@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using HVO.SkyMonitor.Astronomy;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -64,24 +65,40 @@ public sealed class LinearRegisteredMean
     public int Add(int slot, LinearRegistrationImage image, IImageRegistrationMap? map, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(image);
+        return AddCore(slot, image.Width, image.Height, image.Valid.Span, image.First.Span, image.Green.Span, image.Blue.Span,
+            map, nameof(image), cancellationToken);
+    }
+
+    /// <summary>Adds a mono slot directly from unsigned sensor codes on the reference grid.</summary>
+    public int Add(int slot, ReadOnlySpan<bool> valid, ReadOnlySpan<ushort> codes, IImageRegistrationMap? map,
+        CancellationToken cancellationToken = default) =>
+        AddCore(slot, _width, _height, valid, codes, default, default, map, nameof(codes), cancellationToken);
+
+    /// <summary>Adds a color slot from exact single-precision RGB planes on the reference grid.</summary>
+    public int Add(int slot, ReadOnlySpan<bool> valid, ReadOnlySpan<float> red, ReadOnlySpan<float> green, ReadOnlySpan<float> blue,
+        IImageRegistrationMap? map, CancellationToken cancellationToken = default) =>
+        AddCore(slot, _width, _height, valid, red, green, blue, map, nameof(red), cancellationToken);
+
+    // The centered worker consumes complete source planes synchronously. Use the optimized loop even for the first window.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int AddCore<T>(int slot, int width, int height, ReadOnlySpan<bool> valid, ReadOnlySpan<T> first,
+        ReadOnlySpan<T> green, ReadOnlySpan<T> blue, IImageRegistrationMap? map, string planeParameterName,
+        CancellationToken cancellationToken)
+        where T : INumberBase<T>
+    {
         cancellationToken.ThrowIfCancellationRequested();
         if (slot is < 0 or >= SlotCount || (_added & (1 << slot)) != 0 || (map is null) != (slot == 2))
         {
             throw new ArgumentException("Each slot is added once and only the center uses identity.", nameof(slot));
         }
-        var size = (long)image.Width * image.Height;
-        if (image.Width != _width || image.Height != _height || size != image.First.Length ||
-            image.Valid.Length != size ||
-            (_channels == 3 ? image.Green.Length != size || image.Blue.Length != size : !image.Green.IsEmpty || !image.Blue.IsEmpty))
+        var size = _support.Length;
+        if (width != _width || height != _height || first.Length != size || valid.Length != size ||
+            (_channels == 3 ? green.Length != size || blue.Length != size : !green.IsEmpty || !blue.IsEmpty))
         {
-            throw new ArgumentException("Source planes must match the reference grid and channel count.", nameof(image));
+            throw new ArgumentException("Source planes must match the reference grid and channel count.", planeParameterName);
         }
 
         _added |= 1 << slot;
-        var first = image.First.Span;
-        var green = image.Green.Span;
-        var blue = image.Blue.Span;
-        var valid = image.Valid.Span;
         var supported = 0;
         var bit = (byte)(1 << slot);
         Span<int> indices = stackalloc int[4];
@@ -188,14 +205,15 @@ public sealed class LinearRegisteredMean
         return true;
     }
 
-    private static double Sample(ReadOnlySpan<double> plane, ReadOnlySpan<int> indices, ReadOnlySpan<double> weights)
+    private static double Sample<T>(ReadOnlySpan<T> plane, ReadOnlySpan<int> indices, ReadOnlySpan<double> weights)
+        where T : INumberBase<T>
     {
         var sum = 0.0;
         for (var tap = 0; tap < weights.Length; tap++)
         {
             if (weights[tap] > 0)
             {
-                var code = plane[indices[tap]];
+                var code = double.CreateChecked(plane[indices[tap]]);
                 if (!double.IsFinite(code) || code is < 0 or > ushort.MaxValue)
                 {
                     throw new ArgumentException("Linear samples must be finite unsigned code values.", nameof(plane));

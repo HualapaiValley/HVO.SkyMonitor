@@ -220,6 +220,67 @@ public sealed partial class SiloRetentionTests
     }
 
     [TestMethod]
+    public async Task IssuedExpiryAllowsIndependentRawAdmissionAndDefersCenteredPublication()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var expired = SiloDrafts.Capture(silo.Payloads, 1, rawRequired: false);
+        await silo.PublishAsync(expired).ConfigureAwait(false);
+        var target = silo.MemberLocator(expired.GroupId, SiloDrafts.Raw(1));
+        silo.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        var deleteStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new TestRemoval(silo.Local)
+        {
+            BeforeDelete = async ct =>
+            {
+                deleteStarted.SetResult();
+                await releaseDelete.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+        };
+        var retention = Open(silo, store);
+        silo.Publisher.RetentionFence = retention.ReadUnsettledTarget;
+        await retention.SetPolicyAsync(new(false, [new("raw", TimeSpan.Zero, true, true)]), token).ConfigureAwait(false);
+
+        var next = SiloDrafts.Capture(silo.Payloads, 2);
+        var raw = next with { GroupKind = "raw-capture", Members = [next.Members[0]] };
+        var centered = SiloDrafts.View(silo.Payloads, "registered", null, 1, [], [], publishPreview: true);
+        var sweep = retention.SweepAsync(true, NoHolds, null, token, locator => locator == target).AsTask();
+        try
+        {
+            await deleteStarted.Task.WaitAsync(token).ConfigureAwait(false);
+            Assert.AreEqual(target, retention.ReadUnsettledTarget());
+            Assert.IsTrue(SiloRetentionState.Read(silo.StateRoot.Root).Attempt?.Issued);
+
+            await silo.Publisher.StageAsync(raw, token).ConfigureAwait(false);
+            Assert.AreEqual(SiloStagedState.Visible,
+                (await silo.Publisher.PublishAsync(raw.GroupId, raw.RevisionId, token).ConfigureAwait(false)).State);
+            Assert.IsTrue((await silo.Catalog.ReopenAsync(raw.GroupId, raw.RevisionId, token).ConfigureAwait(false)).Reopenable);
+
+            await silo.Publisher.StageAsync(centered, token).ConfigureAwait(false);
+            var blocked = await silo.Publisher.PublishAsync(centered.GroupId, centered.RevisionId, token).ConfigureAwait(false);
+            Assert.AreEqual("silo-retention-delete-unsettled", blocked.BlockedCode);
+            Assert.AreEqual(SiloStagedState.Staged, blocked.State);
+            Assert.AreEqual(0, store.Deletes);
+        }
+        finally
+        {
+            releaseDelete.TrySetResult();
+            await ((Task)sweep).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        Assert.AreEqual("deleted", await sweep.ConfigureAwait(false));
+        Assert.AreEqual(1, store.Deletes);
+        Assert.IsNull(retention.ReadUnsettledTarget());
+        Assert.AreEqual(SiloStagedState.Visible,
+            (await silo.Publisher.PublishAsync(centered.GroupId, centered.RevisionId, token).ConfigureAwait(false)).State);
+        Assert.IsTrue((await silo.Catalog.ReopenAsync(raw.GroupId, raw.RevisionId, token).ConfigureAwait(false)).Reopenable);
+    }
+
+    [TestMethod]
     [DataRow(false, 2)]
     [DataRow(true, 2)]
     [DataRow(true, 3)]

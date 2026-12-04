@@ -223,8 +223,159 @@ Two separate isolated W1 satellite probes on 2026-12-03 verified the new fields 
 
 The final probe observed the `raw-1` manifest PUT at 834.2–7,010.0 ms from buffer return. Product-read completion followed the durable satellite observation by 10.0–524.7 ms. All 25 scored exposures completed, 11 missed their cadence deadline, and the run drained in 3.707 s. The centered observer reported a drawable reference layer and the pending causal satellite queue peaked at one. Docker container, volume and network inventories returned to their pre-probe state after cleanup in both runs.
 
+## Installed ServerGC requalification
+
+The comparison uses the sustained workload above in four fresh Release
+testhosts with `DOTNET_gcServer=1`. Each used the same Linux x64 environment,
+pinned stock image, versioned bucket, `MINIO_FS_OSYNC=on`, W1/W2 fixture,
+and 28-buffer schedule described above. The pre-fix production revision is
+`3e90048d5af78970e64ccd66a4d215aba655bb14`. The candidate uses the centered
+stack changes in this revision. The SHA-256 of `git diff --binary` from
+that parent over `src` and `tests` is
+`12c4a405c5c8541b481fbc0c0d20e75ae8a0154c46211771294107e2d6c591dd`.
+Expiry stayed held during the sustained arms.
+The run gate requires 25 on-time results and 28 exact raw reopens per arm,
+drain within 60 s, and both absolute RSS measures strictly below 1.500 GiB.
+The harness samples its own process working set at 250 ms intervals. A separate
+Linux process monitor reads the testhost's `VmHWM` to include bursts between
+samples and verifies the loaded 10.0.15 runtime. Compare integer byte counts
+against the limit before rounding.
+
+To reproduce, build Release, use a disposable Docker instance, and run each
+arm in a separate process. Record container, network and volume IDs before
+the runs and reconcile them after teardown.
+
+```bash
+project=tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj
+for arm in W1Baseline W1Satellite W2Baseline W2Satellite; do
+  env -u DOCKER_HOST DOTNET_gcServer=1 HVO_RUN_SILO_SUSTAINED_CADENCE_1395=1 \
+    dotnet test "$project" -c Release --no-build \
+    --filter "TestCategory=Manual&FullyQualifiedName~SiloStockStoreTests.SatelliteCadenceSustained1395${arm}" \
+    --logger 'console;verbosity=detailed'
+done
+```
+
+### Four-arm result, 2026-12-04
+
+All four candidate arms recorded 0/25 misses and verified 28/28 exact raw
+SHA-256 reopens after staging was reclaimed, for 112/112 overall. Every arm
+met the 1.450 GiB target on both RSS measurements. The separate kernel and
+process working-set measurements differed by about 1 MiB in W2 baseline.
+Latency ranges are from the 25 scored captures and include reader
+observation. Drain is measured from the final completed buffer.
+
+| Arm | Revision | Sampled / OS peak RSS (GiB) | Misses | Terminal (s) | Durable raw (s) | Drain (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 baseline | Before | 0.679176 / 0.698334 | 0/25 | 1.1308–1.2853 | 0.5262–0.6066 | 1.2384 |
+| W1 baseline | After | 0.666199 / 0.676170 | 0/25 | 1.0567–1.2888 | 0.4563–0.6079 | 1.4623 |
+| W1 satellite | Before | 0.730038 / 0.734699 | 0/25 | 1.8190–2.3630 | 0.5276–0.6795 | 2.6721 |
+| W1 satellite | After | 0.732311 / 0.735367 | 0/25 | 1.7449–2.2003 | 0.4530–0.6064 | 2.7526 |
+| W2 baseline | Before | 1.358135 / 1.378941 | 0/25 | 1.6617–2.1138 | 0.7513–1.1315 | 1.8485 |
+| W2 baseline | After | 1.297630 / 1.296635 | 0/25 | 1.5857–2.1916 | 0.7528–1.1313 | 2.2860 |
+| W2 satellite | Before | 1.475811 / 1.504341 | 0/25 | 2.4217–3.1068 | 0.7572–0.9863 | 3.2689 |
+| W2 satellite | After | 1.311424 / 1.336891 | 0/25 | 2.4970–3.2885 | 0.7548–1.2086 | 2.6711 |
+
+The W2 satellite OS peak fell by 171.5 MiB, leaving 167.0 MiB to the
+strict gate. Actual arrivals were 0.1994–0.1998 frames/s. All scored
+satellite assessments were `Compared` with a complete prediction. The
+centered observer followed a separate single-contributor base in each
+arm. W1/W2 satellite reached drawable reference layers 0.860/3.692 s
+after closure. The raw queue peaked at one exposure per arm, the standard
+lane at two, and causal satellite work at one. The queue and raw observers
+recorded zero busy reads. All Docker container, network and volume inventories
+reconciled after each arm.
+
+| Arm | CPU before → after (s) | Managed allocation before → after (GiB) | After Silo HTTP GET / HEAD / PUT | After versioned payload (bytes) | After oldest work (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| W1 baseline | 83.464 → 82.379 | 13.39 → 9.43 | 5758 / 886 / 1277 | 140,233,099 | 1.781 |
+| W1 satellite | 100.120 → 99.055 | 9.49 → 16.17 | 8034 / 1124 / 1854 | 144,417,510 | 2.783 |
+| W2 baseline | 140.545 → 142.857 | 24.37 → 27.50 | 6338 / 960 / 1404 | 477,519,982 | 3.097 |
+| W2 satellite | 156.708 → 173.924 | 35.11 → 32.30 | 9027 / 1280 / 2066 | 482,467,153 | 3.626 |
+
+W2 satellite completed 541 Silo publications versus 487 before. CPU and
+worst-case terminal latency rose in that run alongside the higher publication
+count, while median terminal latency fell from 2.719 to 2.660 s and drain
+fell by 0.598 s. Cumulative allocation changed in both directions despite
+the lower scratch bound. A separate alternating full-resolution
+reconstruction and registration comparison produced identical codes and
+support in six pairs at each resolution. With preallocated planes, both
+paths allocated zero managed bytes per warmed W1 pair and at most 248
+bytes per warmed W2 pair during reconstruction and accumulation. These
+process totals describe one run per arm on the declared machine.
+
+### Peak allocation
+
+The pre-fix W2 satellite run sampled 1.475811 GiB and reached 1.504341 GiB
+in Linux, 4.45 MiB over the gate. W2 baseline reached 1.378941 GiB. The
+1.498295 GiB satellite peak in a separate allocation-traced reproduction
+was 133.9 MiB above its traced baseline. At their respective peaks,
+anonymous RSS accounted for about 125 MiB of that delta. The trace recorded
+a 147.4 MiB RGB sum, four 49.1 MiB double planes and two 6.1 MiB masks
+within 6 ms. Roughly 600 ms later, the kernel recorded the peak with
+full-frame output, preview and raw-sized buffers allocated in the interim.
+LOH size was 919 MiB near the peak and 617 MiB after the overlapping
+background gen-2 collection. The historic high-water reading has
+one-second sampling of the kernel counter. The finer timing comes from the
+separate traced reproduction, which sampled Linux process status every
+40 ms and used .NET EventPipe allocation ticks and GC heap events alongside
+`System.Runtime` counters.
+
+Both modes build centered products, and both W2 traces recorded 25 RGB
+sum allocations. At W2 resolution the centered Bayer decoder alone
+allocated 208.8 MiB per window. The W2 satellite deadline lasts longer,
+so extra association and layer work changes when this allocation burst
+overlaps live processing, exact readback and GC. Silo's publication
+verification streams exact data, and centered inputs and subsequent product
+readers can materialize exact payloads. The dominant burst matches
+`LinearRegisteredMean` and `CenteredStackLinearInput.Decoder` by the
+distinctive sizes and order. Orbital prediction and SVG overlays produce
+small track and vector payloads. W1 stacks a single plane of 2.35 million
+mono samples.
+
+Centered decoding now keeps the source codes in a ushort plane and
+reconstructs Bayer RGB into three float planes. Every bilinear CFA value
+has at most two fractional bits and fits exactly in a float across the
+unsigned 16-bit range. Registration weights, sums and final rounding use
+double precision. The decoder reuses its own scratch across contributors
+and the accumulator consumes it synchronously. The W2 decoder footprint
+drops from 34 to 16 bytes per pixel, saving 110.5 MiB per window. Focused
+tests check this allocation bound, byte-for-byte codes and support after
+registration, reuse with changing masks across all four CFA phases, and
+cancellation. A separate deterministic Silo test pauses an issued expiry
+delete, verifies an independent raw admission reopens, and checks that
+centered publication resumes after the fence settles.
+
+### Short fault cases
+
+All four eight-buffer Docker integration cases passed with ServerGC. In
+both satellite cases, exposure 5 returned
+`Unavailable/TimeInputsUnavailable:Disabled` and `PredictionUnavailable`.
+Exposure 6 cancelled the held read after 2.0008 s on W1 and 2.0000 s on W2
+and recorded `Deadline`. Exposure 7 returned `Compared` on both arms.
+Every raw buffer remained readable through the fault cases. These explicit
+incomplete outcomes count as misses under the degraded-input scoring rule.
+
 ## Qualification boundary
 
-The isolated arms establish exact raw custody and bounded drain at 0.1967–0.1998 frames/s for this virtual ISS workload. All four arms missed the five-second publication gate and both W2 arms exceeded the RSS growth target under Workstation GC. For installed-mode RSS requalification, set `DOTNET_gcServer=1` on the test command and check that it reports `server_gc=True`, matching installed CameraAgent. #1395 remains open.
+The historical Workstation GC arms establish exact raw custody and bounded
+drain at 0.1967–0.1998 frames/s for this virtual ISS workload. All four arms
+missed the five-second publication gate and both W2 arms exceeded their RSS
+growth target. The installed ServerGC comparison above uses its own
+absolute peak gate. #1395 remains open.
 
-The November cases provide historical evidence for a shorter fault-injection workload. Full-population coverage, broader contention and recovery, Slice 1 linkage, held-out actual-sensor accuracy, physical cameras and Pi 5 ARM64 qualification remain tracked by #1395 and its dependencies. [Slice 1 handoff](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7267285595)
+The sustained run addresses one virtual configuration family. The original
+criteria and the December 2 ruling still apply. An incomplete result from
+deliberately degraded input counts as a deadline miss. [Issue acceptance](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395) · [Deadline ruling](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7341962493)
+
+| Criterion | Evidence and remaining scope |
+| --- | --- |
+| AC1 · Workload manifest | The isolated installed W1/W2 comparison pins both source revisions, fixture identities, workload, environment and scoring. Full-population, deployed hardware and active-retention workloads require their own manifests. |
+| AC2 · End-to-end timing | The installed fixture measures actual buffer return and the next buffer separately from shutter and readout. It follows durable admission, scene and detection through verified raw readback and the required capture-bound satellite result, with centered closure and drawability timed separately. |
+| AC3 · Five-second gate | The installed ordinary-input result applies to these 25 scored arrivals per arm, with exact custody, bounded drain and measured resource peaks. Broader degraded, full-population and contention coverage remains open. |
+| AC4 · Representative population | Installed baseline and ISS-enabled arms are measured. The separate crowded-sky run still has misses, including incomplete coverage. Installed full-population runs with dense and degraded geometry and inputs remain open. |
+| AC5 · Sensor cases and artifacts | The merged virtual sensor study publishes reproducible illustrative artifacts and checksums. Broader immutable actual-sensor cases and representative raw, prediction, detection and combined evidence remain separate. |
+| AC6 · Held-out accuracy | The fixed-threshold held-out VirtualSky cohort supplies software evidence. Broader held-out actual-sensor and supported-camera accuracy, including physical sensitivity and optics, retain their own evidence requirements. |
+
+The centered and causal clocks remain independent. Broader contention and
+recovery, cross-host provenance and review, and Pi 5 ARM64 qualification
+remain tracked by #1395 and its dependencies. [Population comparison](satellite-cadence-1395-population.md) · [Virtual accuracy cohort](satellite-cadence-1395-accuracy.md) · [Slice 1 handoff](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7267285595)

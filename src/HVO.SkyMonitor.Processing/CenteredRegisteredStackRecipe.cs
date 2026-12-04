@@ -282,8 +282,8 @@ public sealed class CenteredRegisteredStackRecipe(ICenteredStackInputReader read
             var reason = choice.Reason;
             if (reason == CenteredRegistrationReason.Contributed)
             {
-                var image = decoder.Decode(source.Raw, source.Linear, source.Mask, source.Aperture, cancellationToken);
-                supported = accumulator.Add(slot, image, choice.Map, cancellationToken);
+                supported = decoder.Accumulate(accumulator, slot, choice.Map, source.Raw, source.Linear, source.Mask,
+                    source.Aperture, cancellationToken);
                 reason = supported == 0 ? CenteredRegistrationReason.NoValidSamples : reason;
             }
             decisions[slot] = decisions[slot] with
