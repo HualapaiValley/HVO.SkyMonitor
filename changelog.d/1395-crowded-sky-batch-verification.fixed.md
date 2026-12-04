@@ -1,0 +1,1 @@
+- Reduced crowded-sky transient candidate persistence overhead under installed Silo storage by verifying each shared immutable raw source pair once per causal batch and serializing the extraction payload once per frame. (#1395)

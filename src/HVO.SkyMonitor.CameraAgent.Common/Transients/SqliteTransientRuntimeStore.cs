@@ -1044,12 +1044,21 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         return output.Distinct().ToArray();
     }
 
-    internal async ValueTask PersistCausalExtractionAsync(
+    internal ValueTask PersistCausalExtractionAsync(
         Guid candidateId,
         TransientCandidateExtractionDescriptorV1 extraction,
         CancellationToken cancellationToken)
     {
         var payload = TransientCandidateExtractionJson.Serialize(extraction);
+        return PersistCausalExtractionAsync(candidateId, payload, Convert.ToHexString(SHA256.HashData(payload)), cancellationToken);
+    }
+
+    internal async ValueTask PersistCausalExtractionAsync(
+        Guid candidateId,
+        byte[] payload,
+        string sha256,
+        CancellationToken cancellationToken)
+    {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -1059,7 +1068,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
               AND (causal_extraction_sha256 IS NULL OR causal_extraction_sha256 = $sha);
             """;
         command.Parameters.AddWithValue("$payload", payload);
-        command.Parameters.AddWithValue("$sha", Convert.ToHexString(SHA256.HashData(payload)));
+        command.Parameters.AddWithValue("$sha", sha256);
         command.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$candidate", candidateId.ToString("N"));
         _faultInjector.Inject(TransientRuntimeFaultPoint.BeforeCausalExtractionCommit);

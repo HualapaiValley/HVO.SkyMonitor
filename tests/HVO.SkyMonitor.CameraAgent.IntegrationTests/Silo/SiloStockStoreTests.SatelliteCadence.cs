@@ -467,7 +467,7 @@ public sealed partial class SiloStockStoreTests
         return config.ToJsonString();
     }
 
-    private static async Task<T> WaitCadenceAsync<T>(Func<CancellationToken, ValueTask<T?>> read, CancellationToken token)
+    internal static async Task<T> WaitCadenceAsync<T>(Func<CancellationToken, ValueTask<T?>> read, CancellationToken token)
         where T : class
     {
         while (true)
@@ -490,9 +490,9 @@ public sealed partial class SiloStockStoreTests
         public override DateTimeOffset GetUtcNow() => CadenceEpoch + Stopwatch.GetElapsedTime(started);
     }
 
-    private sealed record CadenceArrival(int Ordinal, long Available, CaptureAcquisitionTiming Timing);
+    internal sealed record CadenceArrival(int Ordinal, long Available, CaptureAcquisitionTiming Timing);
 
-    private sealed class CadenceArrivals
+    internal sealed class CadenceArrivals
     {
         private readonly TaskCompletionSource<CadenceArrival>[] captures = Enumerable.Range(0, CadenceCaptureCount)
             .Select(static _ => new TaskCompletionSource<CadenceArrival>(TaskCreationOptions.RunContinuationsAsynchronously))
@@ -738,14 +738,14 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
-    private static ReconstructionDescriptor CadenceDescriptor(RawIngressJournalEntry entry)
+    internal static ReconstructionDescriptor CadenceDescriptor(RawIngressJournalEntry entry)
     {
         var parsed = CaptureContractJson.ParseManifest(entry.ManifestJson);
         Assert.IsNotNull(parsed.Document);
         return parsed.Document.Manifest.Descriptor;
     }
 
-    private sealed class CadenceReadback(IServiceProvider services, SqliteRawCaptureJournal journal, string root,
+    internal sealed class CadenceReadback(IServiceProvider services, SqliteRawCaptureJournal journal, string root,
         string storeId, bool satellites)
     {
         private readonly SiloInstalledStorage storage = services.GetRequiredService<SiloInstalledStorage>();
@@ -1118,7 +1118,7 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
-    private static async Task<CadenceBucket> ReadCadenceBucketAsync(AmazonS3Client admin, string bucket, CancellationToken token)
+    internal static async Task<CadenceBucket> ReadCadenceBucketAsync(AmazonS3Client admin, string bucket, CancellationToken token)
     {
         var request = new ListVersionsRequest { BucketName = bucket };
         var versions = 0;
@@ -1139,19 +1139,19 @@ public sealed partial class SiloStockStoreTests
         return new(versions, bytes);
     }
 
-    private sealed record CadenceBucket(int Versions, long Bytes)
+    internal sealed record CadenceBucket(int Versions, long Bytes)
     {
         public static CadenceBucket operator -(CadenceBucket end, CadenceBucket start) =>
             new(end.Versions - start.Versions, end.Bytes - start.Bytes);
     }
 
-    private sealed record CadenceIo(long Reads, long Heads)
+    internal sealed record CadenceIo(long Reads, long Heads)
     {
         public static CadenceIo operator -(CadenceIo end, CadenceIo start) =>
             new(end.Reads - start.Reads, end.Heads - start.Heads);
     }
 
-    private sealed class CadenceStore(ISiloObjectStore store) : ISiloObjectStore, ISiloVersionMetadata
+    internal sealed class CadenceStore(ISiloObjectStore store) : ISiloObjectStore, ISiloVersionMetadata
     {
         private long reads;
         private long heads;
@@ -1186,15 +1186,15 @@ public sealed partial class SiloStockStoreTests
             store.ListKeysAsync(prefix, startAfter, cancellationToken);
     }
 
-    private sealed record CadenceRaw(long Published, long Retrieved, TimeSpan Retrieval);
-    private sealed record CadencePrediction(string InputSha256, string? PredictionSha256, string Status, string Reason, long Retrieved, TimeSpan? NodeDuration);
-    private sealed record CadenceAssessment(CausalSatelliteAssessmentV1 Value, long Retrieved);
-    private sealed record CadenceFrame(CadenceArrival Arrival, Guid CaptureId, string RawSha256, CadenceRaw Raw,
+    internal sealed record CadenceRaw(long Published, long Retrieved, TimeSpan Retrieval);
+    internal sealed record CadencePrediction(string InputSha256, string? PredictionSha256, string Status, string Reason, long Retrieved, TimeSpan? NodeDuration);
+    internal sealed record CadenceAssessment(CausalSatelliteAssessmentV1 Value, long Retrieved);
+    internal sealed record CadenceFrame(CadenceArrival Arrival, Guid CaptureId, string RawSha256, CadenceRaw Raw,
         CadencePrediction? Prediction, CadenceAssessment? Assessment);
-    private sealed record CadenceLayer(Guid Source, string Revision, TimeSpan ClosureToDrawable);
-    private sealed record CadenceCentered(Guid Reference, CenteredViewKind Kind, CenteredWindowSlotState? LaterSlotState,
+    internal sealed record CadenceLayer(Guid Source, string Revision, TimeSpan ClosureToDrawable);
+    internal sealed record CadenceCentered(Guid Reference, CenteredViewKind Kind, CenteredWindowSlotState? LaterSlotState,
         TimeSpan? ArrivedToClosure, TimeSpan ClosureToBase, Guid[] Contributors, List<CadenceLayer> Layers, List<CenteredView> Revisions);
-    private sealed record CadenceResources(long Timestamp, long LaneCount, long LaneBytes, int RawCount, long RawBytes,
+    internal sealed record CadenceResources(long Timestamp, long LaneCount, long LaneBytes, int RawCount, long RawBytes,
         long TransientCount, long CandidateCount, int SiloGroups, long SpoolBytes, TimeSpan Oldest, long WorkingSet)
     {
         public long ActiveCount => LaneCount + RawCount + TransientCount + SiloGroups;

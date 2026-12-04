@@ -31,14 +31,14 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Silo;
 
 public sealed partial class SiloStockStoreTests
 {
-    private const string LifecyclePrefix = "/api/internal/deployment/lifecycle";
+    internal const string LifecyclePrefix = "/api/internal/deployment/lifecycle";
     private const int BayerRestoreSize = 224;
     private const double BayerRestoreRadius = 109.76;
     private const double BayerRestoreLatitude = 35.347;
     private const double BayerRestoreLongitude = -113.878;
     private static readonly DateTimeOffset BayerRestoreSceneUtc = new(2026, 11, 20, 22, 30, 0, TimeSpan.Zero);
     private static readonly Uri VerifyHistoryRoute = new(LifecyclePrefix + "/silo/verify-history", UriKind.Relative);
-    private static readonly Uri VerifyInstallationRoute = new("/api/internal/owner-bootstrap/installation-verification", UriKind.Relative);
+    internal static readonly Uri VerifyInstallationRoute = new("/api/internal/owner-bootstrap/installation-verification", UriKind.Relative);
 
     [TestMethod]
     [TestCategory("Integration")]
@@ -934,7 +934,7 @@ public sealed partial class SiloStockStoreTests
         Assert.IsFalse(detail.Artifacts.Any(static artifact => artifact.ProcessingNodeId is "PackedPreview" or "PackedAnnotation"));
     }
 
-    private static Dictionary<string, string?> InstalledSettings(SiloStorageBinding binding, Uri endpoint,
+    internal static Dictionary<string, string?> InstalledSettings(SiloStorageBinding binding, Uri endpoint,
         (string Access, string Secret) writer, Guid pause, string token) => new(StringComparer.Ordinal)
         {
             ["LifecycleControl:Token"] = token,
@@ -950,7 +950,7 @@ public sealed partial class SiloStockStoreTests
             ["CameraAgent:Silo:SecretKey"] = writer.Secret
         };
 
-    private static async Task<(string Access, string Secret)> CreateWriterAsync(IContainer container, SiloStorageBinding binding,
+    internal static async Task<(string Access, string Secret)> CreateWriterAsync(IContainer container, SiloStorageBinding binding,
         CancellationToken token)
     {
         var script = $$"""
@@ -970,7 +970,7 @@ public sealed partial class SiloStockStoreTests
         return (document.RootElement.GetProperty("accessKey").GetString()!, document.RootElement.GetProperty("secretKey").GetString()!);
     }
 
-    private static async Task InstallBindingAsync(AmazonS3Client admin, SiloStorageBinding binding, string accessKey,
+    internal static async Task InstallBindingAsync(AmazonS3Client admin, SiloStorageBinding binding, string accessKey,
         CancellationToken token, string? dataRootIdentity = null)
     {
         var store = new SiloS3ObjectStore(admin,
@@ -997,7 +997,7 @@ public sealed partial class SiloStockStoreTests
         Assert.IsTrue((await store.PutCreateOnlyAsync(Put(CameraAgentSiloBinding.FenceKey, fence), token).ConfigureAwait(false)).Created);
     }
 
-    private static string RandomHex(int bytes) => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(bytes));
+    internal static string RandomHex(int bytes) => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(bytes));
 
     private sealed class InterruptManifestPublication : ISiloFaults
     {

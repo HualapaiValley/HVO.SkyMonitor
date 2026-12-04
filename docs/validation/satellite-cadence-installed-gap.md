@@ -12,9 +12,16 @@ Centered publication has its own clock starting at committed window closure.
 
 The [installed ServerGC requalification][installed-server-gc] covers the
 sustained ISS-only W1/W2 workload after the Silo and centered-stack
-remediations. The short installed runs and code audit below document the
-earlier gap. The integrated full-population, degraded-input and ordinary
-contention claims still require their own qualification.
+remediations. The [combined installed Linux x64 qualification][combined-qual]
+now adds paired W1/W2 measurements combining installed stock Silo
+(`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the full 16,754-object orbital
+survey, crowded-sky 64-track/48-candidate limits, six deliberately degraded
+exposures, and ordinary retention/refresh/planning contention—along with the
+bounded batch-verification fix that reduced `W2 satellite` healthy misses from
+5/19 to 0/19, terminal max from 9.473 s to 3.640 s, and OS `VmHWM` from
+1.559 GiB to 1.457 GiB (while recording an open W2 baseline `MINIO_FS_OSYNC=on`
+ext4 writeback tail sensitivity of 2–3/25 misses). The short installed runs and
+code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with
@@ -122,12 +129,13 @@ Source links pin the audited `development/v1` revision `c578a9a5e1477ad77df4a86b
 | 4 | Batch numerical work or reuse immutable SGP4 initialization across adjacent exposures, with bounded memory and independent mutable state. | Numerical and capacity risk. Key reusable state by record and model identity and time-dependent products by the exact shutter and applicable time/geometry identities. Test parity, invalidation and cancellation on snapshot rollover. Proceed if end-to-end tails improve within CPU and memory limits. | [Numerical and replay parity][propagation-issue] · [Association quality][association-issue] · [Cadence][cadence-issue] |
 | 5 | Allocate the remaining five-second budget from the measured storage and compute costs on each target. | Hardware and configuration risk. Qualify any faster storage, compute backend or narrower supported configuration with the same publication endpoint, exact raw custody, bounded backlog and zero scored misses under declared contention. Require real Pi 5 ARM64 measurements for Pi claims. | [Supported configurations][cadence-issue] · [Actual Pi performance and compatibility][pi-issue] |
 
-**#1395 remains open.** The remaining integrated gate combines the declared
-population, installed publication, ordinary contention and both independently
-timed products on supported hardware, with sustained resource evidence. #530's
-held-out synthetic cohort exercises software behavior. Supported-camera
-accuracy still needs independent real-sky evidence, including meteor and
-confuser cases. #1171 tracks qualification on actual Pi 5 hardware.
+**#1395 remains open.** The [combined Linux x64 software qualification][combined-qual]
+covers installed stock Silo, the 16,754-object batched survey, crowded-sky
+limits, six degraded-input cases, and ordinary contention on one x64 host.
+Remaining gates include W2 `MINIO_FS_OSYNC=on` synchronous-write tail behavior,
+full-population live spatial pre-selection, supported-camera real-sky optical
+evidence (including meteor and confuser cases beyond #530's synthetic cohort),
+and actual Raspberry Pi 5 ARM64 qualification tracked by #1171.
 [#1395][cadence-issue] · [#530][association-issue] · [Held-out qualification boundary][held-out] · [#1171][pi-issue]
 
 [cadence-issue]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395
@@ -138,6 +146,7 @@ confuser cases. #1171 tracks qualification on actual Pi 5 hardware.
 [installed-fixture]: satellite-cadence-1395-installed.md#workload
 [installed]: satellite-cadence-1395-installed.md#observed-linux-x64-docker-run
 [installed-server-gc]: satellite-cadence-1395-installed.md#installed-servergc-requalification
+[combined-qual]: satellite-cadence-1395-combined.md
 [contention]: satellite-cadence-1395-contention.md#measured-x64-results
 [held-out]: causal-satellite-association-530.md#qualification-boundary
 [installed-handoff]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7270971044

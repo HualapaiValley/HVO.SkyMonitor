@@ -221,6 +221,13 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         }
     }
 
+    internal readonly record struct VerifiedTransientSource(
+        long RawCaptureRowId,
+        string DescriptorSha256,
+        string ManifestSha256,
+        string PayloadSha256,
+        long PayloadLength);
+
     public async ValueTask<TransientCandidateReservationResult> ReserveAsync(
         TransientCandidateReservation reservation,
         CancellationToken cancellationToken)
@@ -230,7 +237,26 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await ReserveCoreAsync(reservation, cancellationToken).ConfigureAwait(false);
+            return await ReserveCoreAsync(reservation, verifiedSources: null, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
+    }
+
+    internal async ValueTask<TransientCandidateReservationResult> ReserveWithBatchVerificationAsync(
+        TransientCandidateReservation reservation,
+        ISet<VerifiedTransientSource> verifiedSources,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(verifiedSources);
+        EnsureEdgeMode();
+        var lifecycleGate = RawIngressLifecycleLock.ForRoot(_root);
+        await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ReserveCoreAsync(reservation, verifiedSources, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -240,6 +266,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
 
     private async ValueTask<TransientCandidateReservationResult> ReserveCoreAsync(
         TransientCandidateReservation reservation,
+        ISet<VerifiedTransientSource>? verifiedSources,
         CancellationToken cancellationToken)
     {
         ValidateReservationOwner(reservation);
@@ -278,12 +305,13 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             }
             _faultInjector.Inject(TransientCandidateFaultPoint.BeforeReservationValidation);
             IReadOnlyList<SourceRow> sourceRows = [];
+            List<VerifiedTransientSource>? newlyVerified = null;
             try
             {
                 if (snapshot.CandidateFacts.Rows.Count == 0 && snapshot.ConflictFacts.Rows.Count == 0)
                 {
-                    sourceRows = await ValidateReservationSnapshotAsync(
-                        reservation, snapshot.Sources, cancellationToken).ConfigureAwait(false);
+                    (sourceRows, newlyVerified) = await ValidateReservationSnapshotAsync(
+                        reservation, snapshot.Sources, verifiedSources, cancellationToken).ConfigureAwait(false);
                 }
             }
             catch (Exception exception) when (IsSourceEvidenceException(exception))
@@ -309,6 +337,15 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 cancellationToken).ConfigureAwait(false);
             if (!result.Retry)
             {
+                if (verifiedSources is not null && newlyVerified is not null &&
+                    result.Result!.Disposition == TransientCandidateReservationDisposition.Created &&
+                    result.Result.Entry.Phase != TransientCandidateWorkflowPhase.Quarantined)
+                {
+                    foreach (var verified in newlyVerified)
+                    {
+                        verifiedSources.Add(verified);
+                    }
+                }
                 return result.Result!;
             }
         }
@@ -972,12 +1009,14 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         return value;
     }
 
-    private async Task<IReadOnlyList<SourceRow>> ValidateReservationSnapshotAsync(
+    private async Task<(IReadOnlyList<SourceRow> Rows, List<VerifiedTransientSource>? NewlyVerified)> ValidateReservationSnapshotAsync(
         TransientCandidateReservation reservation,
         IReadOnlyList<SourceArtifactSnapshot?> snapshots,
+        ISet<VerifiedTransientSource>? verifiedSources,
         CancellationToken cancellationToken)
     {
         var rows = new List<SourceRow>(reservation.Sources.Count);
+        List<VerifiedTransientSource>? newlyVerified = verifiedSources is null ? null : new(reservation.Sources.Count);
         for (var index = 0; index < reservation.Sources.Count; index++)
         {
             var source = reservation.Sources[index];
@@ -1018,7 +1057,17 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             {
                 throw new InvalidDataException("Transient source manifest is invalid or altered.");
             }
-            await VerifySourcePairAsync(manifest.Descriptor, snapshot.ManifestJson, snapshot.PayloadLength, cancellationToken).ConfigureAwait(false);
+            var verifiedKey = new VerifiedTransientSource(
+                snapshot.RawCaptureRowId,
+                snapshot.DescriptorSha256,
+                snapshot.ManifestSha256,
+                snapshot.PayloadSha256,
+                snapshot.PayloadLength);
+            if (verifiedSources is null || !verifiedSources.Contains(verifiedKey))
+            {
+                await VerifySourcePairAsync(manifest.Descriptor, snapshot.ManifestJson, snapshot.PayloadLength, cancellationToken).ConfigureAwait(false);
+                newlyVerified?.Add(verifiedKey);
+            }
             if (!string.Equals(snapshot.AgentId, reservation.AgentId, StringComparison.Ordinal))
             {
                 throw new TransientCandidateIdentityConflictException(
@@ -1042,7 +1091,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             }
             rows.Add(new SourceRow(snapshot.RawCaptureRowId, snapshot.PayloadLength, snapshot.AgentId, manifest));
         }
-        return rows;
+        return (rows, newlyVerified);
     }
 
     private async Task<ReservationAttempt> HandleInvalidSourceEvidenceAsync(
