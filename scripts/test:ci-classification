@@ -2194,6 +2194,8 @@ release_scripts_paths=(
   "scripts/release:tag-latest"
   "scripts/test:release-install"
   "scripts/test:release-scripts"
+  "scripts/test:lib-github-api-releases"
+  "tests/scripts/test_lib_github_api_releases.py"
   "scripts/lib/deployment-installer-qualification.sh"
   "scripts/lib/github-api.sh"
   "scripts/lib/releases.sh"
