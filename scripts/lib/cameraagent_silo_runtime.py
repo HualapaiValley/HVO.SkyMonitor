@@ -65,6 +65,10 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _reject_non_json_constant(token):
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -146,9 +150,14 @@ class Docker:
                 "Docker inventory did not return unique full IDs")
         return items
 
-    def inspect(self, kind, identity):
-        value = json.loads(self.run(kind, "inspect", identity))
-        require(isinstance(value, list) and len(value) == 1 and value[0]["Id"] == identity,
+    def inspect(self, kind, identity, *, seconds=30):
+        output = self.run(kind, "inspect", identity, seconds=seconds)
+        try:
+            value = json.loads(output, parse_constant=_reject_non_json_constant)
+        except (json.JSONDecodeError, ValueError) as error:
+            raise QualificationError("Docker inspection returned malformed JSON") from error
+        require(isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict) and
+                value[0].get("Id") == identity,
                 "Docker inspection did not return the requested ID")
         return value[0]
 

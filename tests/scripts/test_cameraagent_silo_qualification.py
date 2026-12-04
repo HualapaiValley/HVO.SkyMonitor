@@ -2,12 +2,15 @@
 
 from contextlib import closing, redirect_stderr, redirect_stdout
 import datetime as dt
+import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -513,6 +516,269 @@ class StartupTests(unittest.TestCase):
         restart.assert_called_once()
         self.assertEqual((2, 10), (result["pages"], result["verifiedBytes"]))
 
+    def test_wait_healthy_retries_starting_until_healthy(self):
+        docker = Mock()
+        docker.inspect.side_effect = [
+            {"State": {"Running": True, "Health": {"Status": "starting"}}},
+            {"State": {"Running": True, "Health": {"Status": "starting"}}},
+            {"State": {"Running": True, "Health": {"Status": "healthy"}}},
+        ]
+        with patch.object(qualification.time, "sleep") as sleep:
+            qualification.wait_healthy(docker, "app", 30, "app never healthy")
+        self.assertEqual([("container", "app")] * 3, [entry.args for entry in docker.inspect.call_args_list])
+        for entry in docker.inspect.call_args_list:
+            self.assertGreater(entry.kwargs["seconds"], 0)
+            self.assertLessEqual(entry.kwargs["seconds"], 30)
+        self.assertEqual(2, sleep.call_count)
+
+    def test_wait_healthy_accepts_running_container_without_healthcheck(self):
+        for state in ({"Running": True}, {"Running": True, "Health": None},
+                      {"Running": True, "Health": {"Status": "none"}}):
+            with self.subTest(state=state):
+                docker = Mock()
+                docker.inspect.return_value = {"State": state}
+                with patch.object(qualification.time, "sleep") as sleep:
+                    qualification.wait_healthy(docker, "app", 30, "app never healthy")
+                docker.inspect.assert_called_once()
+                self.assertEqual(("container", "app"), docker.inspect.call_args.args)
+                self.assertGreater(docker.inspect.call_args.kwargs["seconds"], 0)
+                self.assertLessEqual(docker.inspect.call_args.kwargs["seconds"], 30)
+                sleep.assert_not_called()
+
+    def test_wait_healthy_fails_fast_when_unhealthy_stopped_or_invalid(self):
+        cases = (
+            ({"State": {"Running": True, "Health": {"Status": "unhealthy"}}}, "unhealthy"),
+            ({"State": {"Running": False, "Health": {"Status": "starting"}}}, "not running"),
+            ({"State": {"Running": False}}, "not running"),
+            ({"State": {"Running": True, "Health": {"Status": "bogus"}}}, "unexpected health status"),
+            ({"State": {"Running": True, "Health": "bad"}}, "invalid container health state"),
+            ({}, "missing container state"),
+            (None, "missing container state"),
+        )
+        for inspected, message in cases:
+            with self.subTest(inspected=inspected):
+                docker = Mock()
+                docker.inspect.return_value = inspected
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(QualificationError, message):
+                    qualification.wait_healthy(docker, "app", 30, "app health failed")
+                docker.inspect.assert_called_once()
+                self.assertEqual(("container", "app"), docker.inspect.call_args.args)
+                sleep.assert_not_called()
+
+    def test_wait_healthy_rejects_healthy_result_completed_after_deadline(self):
+        clock = [0.0]
+
+        def monotonic():
+            return clock[0]
+
+        def slow_inspect(kind, identity, *, seconds=30):
+            self.assertEqual(("container", "app"), (kind, identity))
+            self.assertAlmostEqual(1.0, seconds)
+            clock[0] = 1.5
+            return {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+
+        docker = Mock()
+        docker.inspect.side_effect = slow_inspect
+        with patch.object(qualification.time, "monotonic", side_effect=monotonic), \
+                patch.object(qualification.time, "sleep") as sleep, \
+                self.assertRaisesRegex(QualificationError, "app health deadline exceeded"):
+            qualification.wait_healthy(docker, "app", 1, "app health deadline exceeded")
+        docker.inspect.assert_called_once()
+        sleep.assert_not_called()
+
+        # Verify shrinking per-call timeout and post-deadline rejection across retries, plus TimeoutExpired.
+        clock[0] = 0.0
+        observed_timeouts = []
+        responses = iter([
+            (0.4, {"State": {"Running": True, "Health": {"Status": "starting"}}}),
+            (1.2, {"State": {"Running": True, "Health": {"Status": "healthy"}}}),
+        ])
+
+        def shrinking_inspect(kind, identity, *, seconds=30):
+            self.assertEqual(("container", "app"), (kind, identity))
+            observed_timeouts.append(seconds)
+            new_time, response = next(responses)
+            clock[0] = new_time
+            return response
+
+        def fake_sleep(delay):
+            clock[0] += delay
+
+        docker = Mock()
+        docker.inspect.side_effect = shrinking_inspect
+        with patch.object(qualification.time, "monotonic", side_effect=monotonic), \
+                patch.object(qualification.time, "sleep", side_effect=fake_sleep), \
+                self.assertRaisesRegex(QualificationError, "app health deadline exceeded"):
+            qualification.wait_healthy(docker, "app", 1, "app health deadline exceeded")
+        self.assertEqual(2, len(observed_timeouts))
+        self.assertAlmostEqual(1.0, observed_timeouts[0])
+        self.assertAlmostEqual(0.4, observed_timeouts[1])
+
+        clock[0] = 0.0
+
+        def timed_out_inspect(_kind, _identity, *, seconds=30):
+            clock[0] += seconds
+            raise subprocess.TimeoutExpired(["docker", "container", "inspect", "app"], seconds)
+
+        docker = Mock()
+        docker.inspect.side_effect = timed_out_inspect
+        with patch.object(qualification.time, "monotonic", side_effect=monotonic), \
+                patch.object(qualification.time, "sleep") as sleep, \
+                self.assertRaisesRegex(QualificationError, "app health timed out"):
+            qualification.wait_healthy(docker, "app", 1, "app health timed out")
+        sleep.assert_not_called()
+
+    def test_docker_inspect_and_wait_healthy_reject_malformed_json_envelopes(self):
+        for payload in ("[null]", "[]", "[{}]", '["bad"]', "null", "{}", "", "not-json"):
+            with self.subTest(payload=payload):
+                docker = Docker.__new__(Docker)
+                docker.env = {}
+                docker.command = Mock()
+                docker.command.run.return_value = payload
+                with self.assertRaises(QualificationError):
+                    docker.inspect("container", "app")
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaises(QualificationError):
+                    qualification.wait_healthy(docker, "app", 1, "app health failed")
+                sleep.assert_not_called()
+
+        for payload in (
+            '[{"Id": "app", "State": {"Running": true, "Health": {"Status": "healthy"}, "Score": NaN}}]',
+            '[{"Id": "app", "State": {"Running": true, "Health": {"Status": "healthy"}, "Score": Infinity}}]',
+            '[{"Id": "app", "State": {"Running": true, "Health": {"Status": "healthy"}, "Score": -Infinity}}]',
+        ):
+            with self.subTest(nonstandard=payload):
+                docker = Docker.__new__(Docker)
+                docker.env = {}
+                docker.command = Mock()
+                docker.command.run.return_value = payload
+                with self.assertRaisesRegex(QualificationError, "malformed JSON"):
+                    docker.inspect("container", "app")
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(QualificationError, "malformed JSON"):
+                    qualification.wait_healthy(docker, "app", 1, "app health failed")
+                sleep.assert_not_called()
+
+        docker = Docker.__new__(Docker)
+        docker.env = {}
+        docker.command = Mock()
+        docker.command.run.return_value = json.dumps([
+            {"Id": "app", "State": {"Running": True, "Health": {"Status": "healthy"}}}
+        ])
+        with patch.object(qualification.time, "sleep") as sleep:
+            qualification.wait_healthy(docker, "app", 1, "app health failed")
+        sleep.assert_not_called()
+        self.assertEqual(["docker", "container", "inspect", "app"], docker.command.run.call_args.args[0])
+        self.assertGreater(docker.command.run.call_args.kwargs["seconds"], 0)
+        self.assertLessEqual(docker.command.run.call_args.kwargs["seconds"], 1)
+
+    def test_wait_healthy_rejects_restarting_zero_pid_and_paused_containers_even_with_cached_healthy(self):
+        # Restarting container with cached healthy status keeps polling until stably running with Pid > 0.
+        docker = Mock()
+        docker.inspect.side_effect = [
+            {"State": {"Running": True, "Restarting": True, "Paused": False, "Status": "restarting",
+                       "Pid": 0, "Health": {"Status": "healthy"}}},
+            {"State": {"Running": True, "Restarting": False, "Paused": False, "Status": "running",
+                       "Pid": 0, "Health": {"Status": "healthy"}}},
+            {"State": {"Running": True, "Restarting": False, "Paused": False, "Status": "running",
+                       "Pid": 1234, "Health": {"Status": "healthy"}}},
+        ]
+        with patch.object(qualification.time, "sleep") as sleep:
+            qualification.wait_healthy(docker, "app", 30, "app never healthy")
+        self.assertEqual(3, docker.inspect.call_count)
+        self.assertEqual(2, sleep.call_count)
+
+        # Stuck restarting container times out at the deadline instead of returning healthy.
+        clock = [0.0]
+
+        def fake_sleep(delay):
+            clock[0] += delay
+
+        docker = Mock()
+        docker.inspect.return_value = {
+            "State": {"Running": True, "Restarting": True, "Status": "restarting",
+                      "Pid": 0, "Health": {"Status": "healthy"}}
+        }
+        with patch.object(qualification.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(qualification.time, "sleep", side_effect=fake_sleep), \
+                self.assertRaisesRegex(QualificationError, "stuck restarting"):
+            qualification.wait_healthy(docker, "app", 0.5, "stuck restarting")
+        self.assertGreaterEqual(docker.inspect.call_count, 2)
+
+        # Paused or non-running status fails fast even when Running=True and Health.Status="healthy".
+        fail_fast_cases = (
+            ({"State": {"Running": True, "Paused": True, "Status": "paused", "Pid": 1234,
+                        "Health": {"Status": "healthy"}}}, "paused"),
+            ({"State": {"Running": True, "Status": "paused", "Health": {"Status": "healthy"}}}, "paused"),
+            ({"State": {"Running": True, "Status": "exited", "Health": {"Status": "healthy"}}}, "status is exited"),
+            ({"State": {"Running": True, "Status": "dead", "Health": {"Status": "healthy"}}}, "status is dead"),
+            ({"State": {"Running": True, "Pid": True, "Health": {"Status": "healthy"}}}, "invalid container pid"),
+        )
+        for inspected, message in fail_fast_cases:
+            with self.subTest(inspected=inspected):
+                docker = Mock()
+                docker.inspect.return_value = inspected
+                with patch.object(qualification.time, "sleep") as sleep, \
+                        self.assertRaisesRegex(QualificationError, message):
+                    qualification.wait_healthy(docker, "app", 30, "app health failed")
+                docker.inspect.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_install_release_waits_for_docker_healthy_before_first_resume(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent)
+            boot = root / "boot-id"
+            boot.write_text("boot-1\n")
+            order = []
+            docker = Mock()
+            health_states = iter(("starting", "healthy"))
+
+            def docker_run(*args, **_kwargs):
+                if args[:3] == ("container", "start", "app"):
+                    order.append("start")
+                return ""
+
+            def docker_inspect(kind, identity, *, seconds=30):
+                self.assertEqual(("container", "app"), (kind, identity))
+                self.assertGreater(seconds, 0)
+                self.assertLessEqual(seconds, 30)
+                status = next(health_states)
+                order.append(f"inspect:{status}")
+                return {"State": {"Running": True, "Health": {"Status": status}}}
+
+            docker.run.side_effect = docker_run
+            docker.inspect.side_effect = docker_inspect
+            agent = Mock()
+            agent.sample.return_value = []
+
+            def ready():
+                order.append("ready")
+                return {"inForce": True, "resumed": False}
+
+            agent.ready.side_effect = ready
+
+            def run_installer(_runner, _docker, _path, args, _log):
+                order.append(f"installer:{args[0]}")
+
+            args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
+                                   archive_profile=None, phase="campaign", camera_config=str(root / "camera.json"))
+            with patch.multiple(
+                qualification,
+                verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                free_port=Mock(return_value=12345),
+                installer=Mock(side_effect=run_installer),
+                installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
+                installed_application=Mock(return_value="app"),
+                campaign_installation=Mock(return_value={}),
+                installed_camera_fixture=Mock(return_value={}),
+                BOOT_ID=boot,
+            ), patch.object(qualification.time, "sleep"):
+                qualification.install_release(args, Mock(), docker, root, "amd64",
+                                              "12345678-1234-1234-1234-123456789abc", "inv")
+            self.assertEqual(["installer:install", "start", "ready", "inspect:starting",
+                              "inspect:healthy", "installer:first-resume"], order)
+
 
 class InstalledFixtureTests(unittest.TestCase):
     instance = "12345678-1234-1234-1234-123456789abc"
@@ -569,7 +835,11 @@ class InstalledFixtureTests(unittest.TestCase):
         restored.ready.return_value = {"inForce": True, "resumed": False}
         steps = []
         backup_order = []
+        health_order = []
         write = qualification.write_camera_path
+        health_polls = {"primary": iter(("starting", "healthy", "starting", "healthy")),
+                        "replacement": iter(("starting", "healthy"))}
+        in_health_wait = {"primary": False, "replacement": False}
 
         def docker_run(*args, **_kwargs):
             if args[:3] == ("container", "stop", "primary"):
@@ -578,6 +848,20 @@ class InstalledFixtureTests(unittest.TestCase):
                 backup_order.append(("start", self.setting.read_text()))
             return "disposable-daemon"
 
+        def docker_inspect(kind, identity, *, seconds=30):
+            self.assertEqual("container", kind)
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 30)
+            if in_health_wait.get(identity):
+                status = next(health_polls[identity])
+                health_order.append((identity, status))
+                if status == "healthy":
+                    in_health_wait[identity] = False
+                    if identity == "primary":
+                        backup_order.append(("healthy", self.setting.read_text()))
+                return {"State": {"Running": True, "Health": {"Status": status}}}
+            return {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+
         def write_setting(path, value):
             if path == self.setting:
                 backup_order.append(("swap", value))
@@ -585,10 +869,17 @@ class InstalledFixtureTests(unittest.TestCase):
 
         def ready():
             backup_order.append(("ready", self.setting.read_text()))
+            in_health_wait["primary"] = True
             return {"seeded": True}
 
+        def replacement_ready():
+            in_health_wait["replacement"] = True
+            return {"inForce": True, "resumed": False}
+
         self.docker.run.side_effect = docker_run
+        self.docker.inspect.side_effect = docker_inspect
         agent.ready.side_effect = ready
+        restored.ready.side_effect = replacement_ready
 
         def run_installer(_runner, _docker, _executable, args, _log, *, read):
             command = args[0]
@@ -597,7 +888,7 @@ class InstalledFixtureTests(unittest.TestCase):
                 backup_order.append(("backup", self.setting.read_text()))
                 self.assertEqual([("stop", qualification.FIXTURE_CAMERA_PATH)] +
                                  [(step, qualification.INSTALLER_CAMERA_PATH)
-                                  for step in ("swap", "start", "ready", "backup")], backup_order)
+                                  for step in ("swap", "start", "ready", "healthy", "backup")], backup_order)
                 agent.api.assert_not_called()
                 backup = backup_path
                 backup.parent.mkdir(parents=True)
@@ -615,8 +906,8 @@ class InstalledFixtureTests(unittest.TestCase):
                 self.assertEqual(b"{}", (target / "backups/fixture.tar.gz.json").read_bytes())
                 return {"state": "restoring"}
             if command == "silo-retire-primary":
-                self.assertEqual([(step, qualification.FIXTURE_CAMERA_PATH) for step in ("swap", "start", "ready")],
-                                 backup_order[-3:])
+                self.assertEqual([(step, qualification.FIXTURE_CAMERA_PATH) for step in ("swap", "start", "ready", "healthy")],
+                                 backup_order[-4:])
                 self.assertEqual(qualification.FIXTURE_CAMERA_PATH, self.setting.read_text())
                 return {"retirementDirectory": str(retirement), "retirementSha256": "a" * 64,
                         "admissionsAfterCutoff": 0}
@@ -631,6 +922,9 @@ class InstalledFixtureTests(unittest.TestCase):
             self.assertEqual("first-resume", command)
             self.assertEqual(qualification.FIXTURE_CAMERA_PATH, target_setting.read_text())
             self.assertEqual(fixture["cameraFixtureSha256"], digest(target_instance / qualification.FIXTURE_CAMERA_FILE))
+            self.assertEqual([("primary", "starting"), ("primary", "healthy"),
+                              ("primary", "starting"), ("primary", "healthy"),
+                              ("replacement", "starting"), ("replacement", "healthy")], health_order)
             restored.ready.assert_called_once()
 
         backup_path = source / "backups/fixture.tar.gz"
@@ -638,7 +932,8 @@ class InstalledFixtureTests(unittest.TestCase):
                             installed_application=Mock(side_effect=["primary", "primary", "replacement"]),
                             installed_agent=Mock(return_value=(restored, None, None, None)),
                             read_sql=Mock(return_value=[{"cursor": 3}]), admissions=Mock(return_value=[{}]),
-                            verify_publication=Mock(), write_camera_path=Mock(side_effect=write_setting)):
+                            verify_publication=Mock(), write_camera_path=Mock(side_effect=write_setting)), \
+                patch.object(qualification.time, "sleep"):
             qualification.replacement_restore(Mock(), self.docker, self.root, "amd64",
                                               {"instance": self.instance, "source": fixture}, agent, {}, evidence)
         self.assertEqual(["backup", "silo-verify-backup", "silo-stage-recovery", "silo-retire-primary",
@@ -743,6 +1038,1101 @@ class ScopeTests(unittest.TestCase):
                 qualification.cleanup_run(docker, root, "instance")
             self.assertEqual([root / "retained-data"], list(root.rglob("retained-data")))
             self.assertEqual([], list(root.rglob("private")))
+
+    def test_cleanup_run_removes_read_only_catalog_and_credential_trees(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            version = root / "p/catalogs/hyg-v44-production/versions/hyg-v4.4-p4-s3-r1"
+            version.mkdir(parents=True)
+            database = version / "hyg_v44.sqlite"
+            manifest = version / "manifest.json"
+            database.write_bytes(b"sqlite")
+            manifest.write_text("{}")
+            database.chmod(0o444)
+            manifest.chmod(0o444)
+            version.chmod(0o555)
+            version.parent.chmod(0o555)
+            (root / "p/catalogs/hyg-v44-production/current").symlink_to("versions/hyg-v4.4-p4-s3-r1")
+
+            locked = root / "locked"
+            locked.mkdir()
+            (locked / "nested").write_text("x")
+            locked.chmod(0o000)
+
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            token = secrets / "LifecycleControl__Token"
+            token.write_text("secret")
+            token.chmod(0o400)
+            secrets.chmod(0o500)
+            secrets.parent.chmod(0o555)
+
+            qualification.cleanup_run(Mock(), root, "instance")
+            self.assertFalse(root.exists())
+
+    def test_cleanup_run_scrubs_read_only_credentials_when_docker_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            docker = Mock()
+            docker.cleanup.side_effect = QualificationError("Docker unavailable")
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            (secrets / "private").write_text("token")
+            (secrets / "private").chmod(0o400)
+            secrets.chmod(0o555)
+            secrets.parent.chmod(0o555)
+            secrets.parent.parent.chmod(0o555)
+            (root / "retained-data").write_text("keep")
+            with self.assertRaisesRegex(QualificationError, "Docker unavailable"):
+                qualification.cleanup_run(docker, root, "instance")
+            self.assertFalse((root / "p/cameraagents/instance/config").exists())
+            self.assertEqual("keep", (root / "retained-data").read_text())
+
+    def test_cleanup_run_never_follows_or_chmods_external_symlinks(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            outside = base / "outside"
+            outside.mkdir()
+            keep = outside / "keep.txt"
+            keep.write_text("keep")
+            keep.chmod(0o444)
+            outside.chmod(0o555)
+            try:
+                root = base / "run-leaf"
+                root.mkdir()
+                (root / "docker").symlink_to(outside)
+                (root / "escape").symlink_to(outside)
+                qualification.cleanup_run(Mock(), root, "instance")
+                self.assertFalse(root.exists())
+                self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+
+                escaped = base / "run-parent"
+                escaped.mkdir()
+                (escaped / "p").symlink_to(outside)
+                with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                    qualification.cleanup_run(Mock(), escaped, "instance")
+                self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+
+                with self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                    qualification.remove_tree(outside, escaped)
+                with self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                    qualification.remove_tree(escaped / "a/../outside", escaped)
+                symlink_root = base / "root-link"
+                symlink_root.symlink_to(outside)
+                with self.assertRaisesRegex(QualificationError, "absolute and canonical"):
+                    qualification.remove_tree(symlink_root, symlink_root)
+                self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+            finally:
+                outside.chmod(0o700)
+                keep.chmod(0o600)
+
+    def test_open_directory_recovers_0555_via_fchmod_and_0000_via_inode_without_following_symlinks(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            outside = base / "outside"
+            outside.mkdir()
+            outside.chmod(0o555)
+            run = base / "run"
+            run.mkdir()
+            ro_dir = run / "readonly-555"
+            ro_dir.mkdir()
+            ro_dir.chmod(0o555)
+            locked = run / "locked-000"
+            locked.mkdir()
+            locked.chmod(0o000)
+            moved = run / "moved"
+            other = run / "other"
+            try:
+                parent_fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    # 0555 directory opens directly with O_RDONLY and uses fchmod without any chmod-by-name.
+                    with patch.object(qualification.os, "chmod", side_effect=AssertionError("unexpected chmod")):
+                        fd = qualification._open_directory("readonly-555", dir_fd=parent_fd)
+                        try:
+                            self.assertEqual(0o700, stat.S_IMODE(os.fstat(fd).st_mode))
+                        finally:
+                            os.close(fd)
+
+                    # 0000 directory on Linux uses O_PATH + /proc/self/fd/<fd> bound to the directory inode.
+                    chmod_calls = []
+                    real_chmod = os.chmod
+
+                    def record_chmod(target, mode, **kwargs):
+                        chmod_calls.append((target, mode, kwargs))
+                        return real_chmod(target, mode, **kwargs)
+
+                    expected_stat = os.lstat("locked-000", dir_fd=parent_fd)
+                    with patch.object(qualification.os, "chmod", side_effect=record_chmod):
+                        fd = qualification._open_directory("locked-000", dir_fd=parent_fd)
+                        try:
+                            reopened = os.fstat(fd)
+                            self.assertEqual((expected_stat.st_dev, expected_stat.st_ino),
+                                             (reopened.st_dev, reopened.st_ino))
+                            self.assertEqual(0o700, stat.S_IMODE(reopened.st_mode))
+                        finally:
+                            os.close(fd)
+                    self.assertEqual(1, len(chmod_calls))
+                    if hasattr(os, "O_PATH"):
+                        self.assertTrue(str(chmod_calls[0][0]).startswith("/proc/self/fd/"))
+                        self.assertEqual({}, chmod_calls[0][2])
+                    else:
+                        self.assertIs(False, chmod_calls[0][2].get("follow_symlinks"))
+
+                    # TOCTOU race #1: entry swapped to symlink after O_RDONLY PermissionError, before O_PATH open.
+                    race1 = run / "race-before-opath"
+                    race1.mkdir()
+                    race1.chmod(0o000)
+                    real_open = os.open
+                    swapped = {"done": False}
+
+                    def open_swap_before_opath(path, flags, *args, **kwargs):
+                        try:
+                            return real_open(path, flags, *args, **kwargs)
+                        except PermissionError:
+                            if not swapped["done"] and path == "race-before-opath":
+                                swapped["done"] = True
+                                race1.rename(moved)
+                                race1.symlink_to(outside)
+                            raise
+
+                    with patch.object(qualification.os, "open", side_effect=open_swap_before_opath), \
+                            patch.object(qualification.os, "chmod", side_effect=AssertionError("must not chmod symlink")), \
+                            self.assertRaises(OSError) as raised:
+                        qualification._open_directory("race-before-opath", dir_fd=parent_fd)
+                    self.assertIn(raised.exception.errno, (errno.ENOTDIR, errno.ELOOP))
+                    self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                    moved.chmod(0o700)
+                    moved.rmdir()
+                    race1.unlink()
+
+                    # TOCTOU race #2: entry swapped to symlink between O_PATH open and /proc/self/fd chmod + reopen.
+                    if hasattr(os, "O_PATH"):
+                        race2 = run / "race-before-chmod"
+                        race2.mkdir()
+                        race2.chmod(0o000)
+
+                        def chmod_after_symlink_swap(target, mode, **kwargs):
+                            self.assertTrue(str(target).startswith("/proc/self/fd/"))
+                            race2.rename(moved)
+                            race2.symlink_to(outside)
+                            return real_chmod(target, mode, **kwargs)
+
+                        with patch.object(qualification.os, "chmod", side_effect=chmod_after_symlink_swap), \
+                                self.assertRaises(OSError) as raised:
+                            qualification._open_directory("race-before-chmod", dir_fd=parent_fd)
+                        self.assertIn(raised.exception.errno, (errno.ENOTDIR, errno.ELOOP))
+                        self.assertEqual(0o555, stat.S_IMODE(outside.stat().st_mode))
+                        self.assertEqual(0o700, stat.S_IMODE(moved.stat().st_mode))
+                        moved.rmdir()
+                        race2.unlink()
+
+                        # TOCTOU race #3: entry swapped to a different directory before reopen fails inode check.
+                        race3 = run / "race-dir-swap"
+                        race3.mkdir()
+                        race3.chmod(0o000)
+
+                        def chmod_after_dir_swap(target, mode, **kwargs):
+                            race3.rename(moved)
+                            other.mkdir()
+                            other.rename(race3)
+                            return real_chmod(target, mode, **kwargs)
+
+                        with patch.object(qualification.os, "chmod", side_effect=chmod_after_dir_swap), \
+                                self.assertRaisesRegex(QualificationError, "changed during permission recovery"):
+                            qualification._open_directory("race-dir-swap", dir_fd=parent_fd)
+                        moved.rmdir()
+                        race3.rmdir()
+
+                    # Non-O_PATH fallback uses follow_symlinks=False when supported, else fails closed.
+                    fallback = run / "fallback-000"
+                    fallback.mkdir()
+                    fallback.chmod(0o000)
+                    fallback_stat = os.lstat("fallback-000", dir_fd=parent_fd)
+                    fallback_calls = []
+
+                    def fake_nofollow_chmod(target, mode, *, dir_fd=None, follow_symlinks=True):
+                        fallback_calls.append((target, mode, dir_fd, follow_symlinks))
+                        self.assertIs(False, follow_symlinks)
+                        real_chmod(fallback, mode)
+
+                    with patch.object(qualification.os, "O_PATH", create=True), \
+                            patch.object(qualification.os, "chmod", side_effect=fake_nofollow_chmod) as mock_chmod:
+                        delattr(qualification.os, "O_PATH")
+                        with patch.object(qualification.os, "supports_follow_symlinks", {mock_chmod}):
+                            fd = qualification._open_directory("fallback-000", dir_fd=parent_fd)
+                            try:
+                                reopened = os.fstat(fd)
+                                self.assertEqual((fallback_stat.st_dev, fallback_stat.st_ino),
+                                                 (reopened.st_dev, reopened.st_ino))
+                            finally:
+                                os.close(fd)
+                    self.assertEqual([("fallback-000", stat.S_IRWXU, parent_fd, False)], fallback_calls)
+                    fallback.chmod(0o000)
+                    with patch.object(qualification.os, "O_PATH", create=True), \
+                            patch.object(qualification.os, "supports_follow_symlinks", set()), \
+                            self.assertRaises(PermissionError):
+                        delattr(qualification.os, "O_PATH")
+                        qualification._open_directory("fallback-000", dir_fd=parent_fd)
+                    fallback.chmod(0o700)
+                    fallback.rmdir()
+                finally:
+                    os.close(parent_fd)
+            finally:
+                outside.chmod(0o700)
+                for leftover in (moved, other):
+                    if leftover.exists():
+                        leftover.chmod(0o700)
+                for candidate in run.rglob("*"):
+                    if not candidate.is_symlink() and candidate.is_dir():
+                        candidate.chmod(0o700)
+
+    def test_cleanup_run_handles_deep_directory_tree_without_recursion_error_and_scrubs_later_targets(self):
+        depth = 1150
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            root.mkdir()
+            docker_dir = root / "docker"
+            docker_dir.mkdir()
+
+            # Build a 1,150-level nested tree using dir_fd so test setup does not depend on PATH_MAX.
+            current_fd = os.open(docker_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for level in range(depth):
+                    os.mkdir("d", dir_fd=current_fd)
+                    next_fd = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
+                    if level == depth - 1:
+                        file_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444, dir_fd=next_fd)
+                        os.close(file_fd)
+                        os.mkdir("locked", dir_fd=next_fd)
+                        os.chmod("locked", 0o000, dir_fd=next_fd)
+                        os.fchmod(next_fd, 0o555)
+                    os.close(current_fd)
+                    current_fd = next_fd
+            finally:
+                os.close(current_fd)
+
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            token = secrets / "LifecycleControl__Token"
+            token.write_text("secret")
+            token.chmod(0o400)
+            secrets.chmod(0o555)
+            secrets.parent.chmod(0o555)
+            (root / "retained-data").write_text("keep")
+
+            docker = Mock()
+            docker.cleanup.side_effect = QualificationError("Docker unavailable")
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+            with patch.object(qualification, "MAX_OPEN_CLEANUP_DIRS", 8), \
+                    self.assertRaisesRegex(QualificationError, "Docker unavailable"):
+                qualification.cleanup_run(docker, root, "instance")
+            self.assertFalse(docker_dir.exists())
+            self.assertFalse((root / "p/cameraagents/instance/config").exists())
+            self.assertEqual("keep", (root / "retained-data").read_text())
+
+            # Full cleanup with no Docker error removes the entire run root without leaking FDs.
+            qualification.cleanup_run(Mock(), root, "instance")
+            self.assertFalse(root.exists())
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_remove_tree_pins_ancestors_against_toctou_symlink_swap_and_verifies_evicted_inodes(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            outside_parent = base / "outside-parent"
+            outside_run = outside_parent / "run"
+            (outside_run / "docker").mkdir(parents=True)
+            keep = outside_run / "docker/keep.txt"
+            keep.write_text("keep")
+            keep.chmod(0o444)
+            (outside_run / "docker").chmod(0o555)
+            outside_run.chmod(0o555)
+            moved_parent = base / "moved-parent"
+            try:
+                # Ancestor swap right after canonical() verification is blocked for both target == root and target < root.
+                for target_rel in (None, "docker"):
+                    with self.subTest(target_rel=target_rel):
+                        real_parent = base / f"real-parent-{target_rel or 'root'}"
+                        run = real_parent / "run"
+                        (run / "docker").mkdir(parents=True)
+                        (run / "docker/file.txt").write_text("x")
+                        real_canonical = qualification.canonical
+                        swapped = {"done": False}
+
+                        def canonical_then_swap_ancestor(value, *, exists=True):
+                            result = real_canonical(value, exists=exists)
+                            if not swapped["done"] and result == run:
+                                swapped["done"] = True
+                                real_parent.rename(moved_parent)
+                                real_parent.symlink_to(outside_parent)
+                            return result
+
+                        target = run if target_rel is None else run / target_rel
+                        with patch.object(qualification, "canonical", side_effect=canonical_then_swap_ancestor), \
+                                self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                            qualification.remove_tree(target, run)
+                        self.assertEqual(0o555, stat.S_IMODE(outside_run.stat().st_mode))
+                        self.assertEqual("keep", keep.read_text())
+                        real_parent.unlink()
+                        qualification.remove_tree(moved_parent, moved_parent)
+
+                # Ancestor swap AFTER _open_boundary_parent pins parent_fd still unlinks the pinned original root.
+                pinned_parent = base / "pinned-parent"
+                pinned_run = pinned_parent / "run"
+                (pinned_run / "sub").mkdir(parents=True)
+                (pinned_run / "sub/file.txt").write_text("x")
+                real_clear = qualification._clear_directory
+
+                def clear_then_swap_parent(fd):
+                    real_clear(fd)
+                    pinned_parent.rename(moved_parent)
+                    pinned_parent.symlink_to(outside_parent)
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_swap_parent):
+                    qualification.remove_tree(pinned_run, pinned_run)
+                self.assertFalse((moved_parent / "run").exists())
+                self.assertEqual(0o555, stat.S_IMODE(outside_run.stat().st_mode))
+                self.assertEqual("keep", keep.read_text())
+                pinned_parent.unlink()
+                moved_parent.rmdir()
+
+                # Evicted frame swapped to a different directory inode fails closed on reopen without touching replacement.
+                evict_root = base / "evict-run"
+                current = evict_root
+                for level in range(6):
+                    current = current / f"d{level}"
+                    current.mkdir(parents=True)
+                (current / "leaf.txt").write_text("leaf")
+                evict_target = evict_root / "d0/d1"
+                evict_moved = base / "evict-moved"
+                replacement_dir = base / "evict-replacement"
+                replacement_dir.mkdir()
+                victim = replacement_dir / "victim.txt"
+                victim.write_text("do-not-delete")
+
+                real_reopen = qualification._reopen_stack_frame
+                did_swap = {"done": False}
+                before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+                def swap_before_reopen(stack, index, open_indices, budget):
+                    if not did_swap["done"]:
+                        did_swap["done"] = True
+                        evict_target.rename(evict_moved)
+                        replacement_dir.rename(evict_target)
+                    return real_reopen(stack, index, open_indices, budget)
+
+                with patch.object(qualification, "MAX_OPEN_CLEANUP_DIRS", 2), \
+                        patch.object(qualification, "_reopen_stack_frame", side_effect=swap_before_reopen), \
+                        self.assertRaisesRegex(QualificationError, "changed during traversal"):
+                    qualification.remove_tree(evict_root, evict_root)
+                self.assertTrue(did_swap["done"])
+                self.assertEqual("do-not-delete", (evict_target / "victim.txt").read_text())
+                if before_fds is not None:
+                    self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+                qualification.remove_tree(evict_moved, evict_moved)
+                qualification.remove_tree(evict_root, evict_root)
+            finally:
+                outside_run.chmod(0o700)
+                (outside_run / "docker").chmod(0o700)
+                keep.chmod(0o600)
+
+    def test_remove_tree_fails_loudly_when_proc_self_fd_is_unavailable_for_0000_dir(self):
+        if not hasattr(os, "O_PATH"):
+            self.skipTest("requires O_PATH")
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run"
+            secrets = root / "p/cameraagents/instance/config/secrets"
+            secrets.mkdir(parents=True)
+            token = secrets / "LifecycleControl__Token"
+            token.write_text("secret")
+            secrets.chmod(0o000)
+            try:
+                def missing_proc_chmod(target, mode, **kwargs):
+                    self.assertTrue(str(target).startswith("/proc/self/fd/"))
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", target)
+
+                with patch.object(qualification.os, "chmod", side_effect=missing_proc_chmod):
+                    with self.assertRaisesRegex(QualificationError, "/proc/self/fd"):
+                        qualification.remove_tree(secrets, root)
+                    with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                        qualification.cleanup_run(Mock(), root, "instance")
+                secrets.chmod(0o700)
+                self.assertEqual("secret", token.read_text())
+            finally:
+                secrets.chmod(0o700)
+
+    def test_remove_tree_cleans_100_level_0500_tree_under_64_fd_rlimit_with_production_budget(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "run-rlimit"
+            root.mkdir()
+            deep = root / "deep"
+            deep.mkdir()
+            depth = 100
+            current_fd = os.open(deep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for level in range(depth):
+                    os.mkdir("d", dir_fd=current_fd)
+                    next_fd = os.open("d", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
+                    try:
+                        if level == depth - 1:
+                            file_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444, dir_fd=next_fd)
+                            os.close(file_fd)
+                            os.mkdir("locked", dir_fd=next_fd)
+                            os.chmod("locked", 0o000, dir_fd=next_fd)
+                        os.fchmod(current_fd, 0o500)
+                    except BaseException:
+                        os.close(next_fd)
+                        raise
+                    os.close(current_fd)
+                    current_fd = next_fd
+                os.fchmod(current_fd, 0o500)
+            finally:
+                os.close(current_fd)
+
+            script = "\n".join((
+                "import os, resource, sys",
+                "from pathlib import Path",
+                f"sys.path.insert(0, {str(REPO / 'scripts' / 'lib')!r})",
+                "import cameraagent_silo_qualification as qualification",
+                "assert qualification.MAX_OPEN_CLEANUP_DIRS == 64",
+                "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)",
+                "resource.setrlimit(resource.RLIMIT_NOFILE, (64, min(64, hard) if hard != resource.RLIM_INFINITY else 64))",
+                "before = len(os.listdir('/proc/self/fd')) if Path('/proc/self/fd').is_dir() else None",
+                f"root = Path({str(root)!r})",
+                "qualification.remove_tree(root, root)",
+                "assert not root.exists()",
+                "if before is not None:",
+                "    after = len(os.listdir('/proc/self/fd'))",
+                "    assert after == before, f'fd leak: {before} -> {after}'",
+            ))
+            result = subprocess.run(
+                [sys.executable, "-W", "error", "-c", script],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, result.returncode, f"stdout={result.stdout!r}\nstderr={result.stderr!r}")
+            self.assertFalse(root.exists())
+
+    def test_remove_tree_rejects_cross_device_0500_and_0000_dirs_before_chmod(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+            real_fstat = os.fstat
+
+            def spoof_dev_for(target_dir):
+                target_stat = os.lstat(target_dir)
+                target_dev, target_ino = target_stat.st_dev, target_stat.st_ino
+
+                def fake_fstat(fd):
+                    result = real_fstat(fd)
+                    if result.st_dev == target_dev and result.st_ino == target_ino:
+                        values = list(result)
+                        values[stat.ST_DEV] = target_dev + 1
+                        return os.stat_result(values)
+                    return result
+
+                return fake_fstat
+
+            for mode in (0o500, 0o000):
+                # Recursive descent into a cross-device directory must fail before any chmod/fchmod.
+                with self.subTest(path="recursive", mode=oct(mode)):
+                    run = base / f"xdev-recursive-{mode:o}"
+                    mounted = run / "mounted"
+                    mounted.mkdir(parents=True)
+                    keep = mounted / "keep.txt"
+                    keep.write_text("do-not-delete")
+                    fake_fstat = spoof_dev_for(mounted)
+                    mounted.chmod(mode)
+                    try:
+                        with patch.object(qualification.os, "fstat", side_effect=fake_fstat), \
+                                self.assertRaisesRegex(QualificationError, "crossed filesystem boundary"):
+                            qualification.remove_tree(run, run)
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(mounted).st_mode))
+                    finally:
+                        mounted.chmod(0o700)
+                    self.assertEqual("do-not-delete", keep.read_text())
+
+                # Intermediate credential-path traversal into a cross-device directory must fail before chmod.
+                with self.subTest(path="credential-intermediate", mode=oct(mode)):
+                    run = base / f"xdev-cred-mid-{mode:o}"
+                    intermediate = run / "p/cameraagents"
+                    config = intermediate / "instance/config"
+                    config.mkdir(parents=True)
+                    keep = config / "secret.txt"
+                    keep.write_text("keep-secret")
+                    fake_fstat = spoof_dev_for(intermediate)
+                    intermediate.chmod(mode)
+                    try:
+                        with patch.object(qualification.os, "fstat", side_effect=fake_fstat), \
+                                self.assertRaisesRegex(QualificationError, "credential directory crossed filesystem boundary"):
+                            qualification.remove_tree(config, run)
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(intermediate).st_mode))
+                    finally:
+                        intermediate.chmod(0o700)
+                    self.assertEqual("keep-secret", keep.read_text())
+
+                # Leaf credential-path directory crossing devices (even if lstat matched) must fail before chmod.
+                with self.subTest(path="credential-leaf", mode=oct(mode)):
+                    run = base / f"xdev-cred-leaf-{mode:o}"
+                    leaf = run / "p/cameraagents/instance/config"
+                    leaf.mkdir(parents=True)
+                    keep = leaf / "secret.txt"
+                    keep.write_text("keep-leaf")
+                    fake_fstat = spoof_dev_for(leaf)
+                    leaf.chmod(mode)
+                    try:
+                        with patch.object(qualification.os, "fstat", side_effect=fake_fstat), \
+                                self.assertRaisesRegex(QualificationError, "credential directory crossed filesystem boundary"):
+                            qualification.remove_tree(leaf, run)
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(leaf).st_mode))
+                    finally:
+                        leaf.chmod(0o700)
+                    self.assertEqual("keep-leaf", keep.read_text())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_remove_tree_rejects_replacement_root_and_child_directory_inodes_before_chmod(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            for mode in (0o500, 0o000):
+                # Replacement root directory swapped between canonical() and _open_boundary_parent() fails before chmod.
+                with self.subTest(case="root-swap-after-canonical", mode=oct(mode)):
+                    run = base / f"swap-root-{mode:o}"
+                    moved = base / f"moved-root-{mode:o}"
+                    replacement = base / f"replacement-root-{mode:o}"
+                    run.mkdir()
+                    (run / "orig.txt").write_text("orig")
+                    replacement.mkdir()
+                    (replacement / "victim.txt").write_text("do-not-delete")
+                    replacement.chmod(mode)
+                    real_canonical = qualification.canonical
+                    swapped = {"done": False}
+
+                    def canonical_then_swap_root(value, *, exists=True):
+                        result = real_canonical(value, exists=exists)
+                        if not swapped["done"] and result == run:
+                            swapped["done"] = True
+                            run.rename(moved)
+                            replacement.rename(run)
+                        return result
+
+                    try:
+                        with patch.object(qualification, "canonical", side_effect=canonical_then_swap_root), \
+                                self.assertRaisesRegex(QualificationError, "changed before removal"):
+                            qualification.remove_tree(run, run)
+                        self.assertTrue(swapped["done"])
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(run).st_mode))
+                    finally:
+                        run.chmod(0o700)
+                    self.assertEqual("do-not-delete", (run / "victim.txt").read_text())
+
+                # Explicit expected_root_identity mismatch fails before chmod or deletion.
+                with self.subTest(case="explicit-root-identity-mismatch", mode=oct(mode)):
+                    run = base / f"explicit-root-{mode:o}"
+                    other = base / f"other-root-{mode:o}"
+                    run.mkdir()
+                    (run / "victim.txt").write_text("do-not-delete")
+                    other.mkdir()
+                    other_stat = os.lstat(other)
+                    run.chmod(mode)
+                    try:
+                        with self.assertRaisesRegex(QualificationError, "changed before removal"):
+                            qualification.remove_tree(run, run, expected_root_identity=(other_stat.st_dev, other_stat.st_ino))
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(run).st_mode))
+                    finally:
+                        run.chmod(0o700)
+                    self.assertEqual("do-not-delete", (run / "victim.txt").read_text())
+
+                # Child directory swapped between os.scandir() and _open_directory() fails before chmod or descent.
+                with self.subTest(case="child-swap-after-scandir", mode=oct(mode)):
+                    run = base / f"swap-child-{mode:o}"
+                    child = run / "child"
+                    moved_child = base / f"moved-child-{mode:o}"
+                    replacement_child = base / f"replacement-child-{mode:o}"
+                    child.mkdir(parents=True)
+                    (child / "orig.txt").write_text("orig")
+                    replacement_child.mkdir()
+                    (replacement_child / "victim.txt").write_text("do-not-delete")
+                    real_open_dir = qualification._open_directory
+                    swapped = {"done": False}
+
+                    def open_dir_after_child_swap(name, *args, **kwargs):
+                        if not swapped["done"] and name == "child":
+                            swapped["done"] = True
+                            child.rename(moved_child)
+                            replacement_child.rename(child)
+                            child.chmod(mode)
+                        return real_open_dir(name, *args, **kwargs)
+
+                    try:
+                        with patch.object(qualification, "_open_directory", side_effect=open_dir_after_child_swap), \
+                                self.assertRaisesRegex(QualificationError, "changed during traversal"):
+                            qualification.remove_tree(run, run)
+                        self.assertTrue(swapped["done"])
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(child).st_mode))
+                    finally:
+                        for candidate in (child, replacement_child):
+                            if candidate.exists():
+                                candidate.chmod(0o700)
+                    self.assertEqual("do-not-delete", (child / "victim.txt").read_text())
+
+            # cleanup_run pins root identity once so a swap during docker.cleanup() or before final removal is rejected.
+            with self.subTest(case="cleanup-run-root-swap-during-docker-cleanup"):
+                run = base / "cleanup-swap-docker"
+                moved = base / "cleanup-moved-docker"
+                replacement = base / "cleanup-replacement-docker"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                (replacement / "docker").mkdir(parents=True)
+                (replacement / "docker/victim.txt").write_text("do-not-delete")
+                replacement.chmod(0o500)
+
+                def swap_during_docker():
+                    run.rename(moved)
+                    replacement.rename(run)
+
+                docker = Mock()
+                docker.cleanup.side_effect = swap_during_docker
+                try:
+                    with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                        qualification.cleanup_run(docker, run, "instance")
+                    self.assertEqual(0o500, stat.S_IMODE(os.lstat(run).st_mode))
+                finally:
+                    run.chmod(0o700)
+                self.assertEqual("do-not-delete", (run / "docker/victim.txt").read_text())
+
+            with self.subTest(case="cleanup-run-root-swap-before-final-remove"):
+                run = base / "cleanup-swap-final"
+                moved = base / "cleanup-moved-final"
+                replacement = base / "cleanup-replacement-final"
+                run.mkdir()
+                replacement.mkdir()
+                (replacement / "victim.txt").write_text("do-not-delete")
+                replacement.chmod(0o500)
+                real_remove_tree = qualification.remove_tree
+                swapped = {"done": False}
+
+                def swap_before_final_remove(path, boundary, **kwargs):
+                    if not swapped["done"] and Path(path) == run and Path(boundary) == run:
+                        swapped["done"] = True
+                        run.rename(moved)
+                        replacement.rename(run)
+                    return real_remove_tree(path, boundary, **kwargs)
+
+                try:
+                    with patch.object(qualification, "remove_tree", side_effect=swap_before_final_remove), \
+                            self.assertRaisesRegex(QualificationError, "changed before removal"):
+                        qualification.cleanup_run(Mock(), run, "instance")
+                    self.assertTrue(swapped["done"])
+                    self.assertEqual(0o500, stat.S_IMODE(os.lstat(run).st_mode))
+                finally:
+                    run.chmod(0o700)
+                self.assertEqual("do-not-delete", (run / "victim.txt").read_text())
+
+            # Ancestor renamed after _open_boundary_parent() is caught by /proc/self/fd path check before chmod.
+            if Path("/proc/self/fd").is_dir():
+                with self.subTest(case="parent-renamed-after-boundary-open"):
+                    real_parent = base / "rename-parent"
+                    moved_parent = base / "rename-parent-moved"
+                    run = real_parent / "run"
+                    run.mkdir(parents=True)
+                    (run / "victim.txt").write_text("do-not-delete")
+                    run.chmod(0o500)
+                    real_open_parent = qualification._open_boundary_parent
+
+                    def open_parent_then_rename(boundary):
+                        fd, name = real_open_parent(boundary)
+                        real_parent.rename(moved_parent)
+                        return fd, name
+
+                    try:
+                        with patch.object(qualification, "_open_boundary_parent", side_effect=open_parent_then_rename), \
+                                self.assertRaisesRegex(QualificationError, "left the disposable root"):
+                            qualification.remove_tree(run, run)
+                        self.assertEqual(0o500, stat.S_IMODE(os.lstat(moved_parent / "run").st_mode))
+                    finally:
+                        (moved_parent / "run").chmod(0o700)
+                    self.assertEqual("do-not-delete", (moved_parent / "run/victim.txt").read_text())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_cleanup_fails_when_pinned_root_disappears_while_tolerating_missing_credential_subpaths(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            # Moving the pinned run root during Docker cleanup must fail cleanup_run loudly.
+            with self.subTest(case="root-moved-during-docker-cleanup"):
+                run = base / "moved-during-docker"
+                moved = base / "moved-during-docker-elsewhere"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                docker = Mock()
+                docker.cleanup.side_effect = lambda: run.rename(moved)
+                with self.assertRaisesRegex(QualificationError, "credential scrub did not complete"):
+                    qualification.cleanup_run(docker, run, "instance")
+                self.assertFalse(run.exists())
+                self.assertEqual("{}", (moved / "docker/config.json").read_text())
+
+            # Moving the pinned run root after credential scrub and before final removal must fail loudly.
+            with self.subTest(case="root-moved-before-final-remove"):
+                run = base / "moved-before-final"
+                moved = base / "moved-before-final-elsewhere"
+                run.mkdir()
+                (run / "retained.txt").write_text("still-here")
+                real_remove_tree = qualification.remove_tree
+                moved_flag = {"done": False}
+
+                def move_before_final(path, boundary, **kwargs):
+                    if not moved_flag["done"] and Path(path) == run and Path(boundary) == run:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+                    return real_remove_tree(path, boundary, **kwargs)
+
+                with patch.object(qualification, "remove_tree", side_effect=move_before_final), \
+                        self.assertRaisesRegex(QualificationError, "pinned cleanup root disappeared before removal"):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(moved_flag["done"])
+                self.assertEqual("still-here", (moved / "retained.txt").read_text())
+
+            # Moving the boundary's parent directory away makes _open_boundary_parent return None and must fail when pinned.
+            with self.subTest(case="boundary-parent-missing-when-pinned"):
+                holder = base / "missing-holder"
+                moved_holder = base / "moved-holder"
+                run = holder / "run"
+                run.mkdir(parents=True)
+                run_stat = os.lstat(run)
+                holder.rename(moved_holder)
+                with self.assertRaisesRegex(QualificationError, "pinned cleanup root disappeared before removal"):
+                    qualification.remove_tree(run, run, expected_root_identity=(run_stat.st_dev, run_stat.st_ino))
+
+            # Moving the pinned root between root lstat and _open_directory must fail loudly.
+            with self.subTest(case="root-moved-before-open-directory"):
+                run = base / "moved-before-open"
+                moved = base / "moved-before-open-elsewhere"
+                run.mkdir()
+                run_stat = os.lstat(run)
+                real_open_dir = qualification._open_directory
+                moved_flag = {"done": False}
+
+                def move_then_open(name, *args, **kwargs):
+                    if not moved_flag["done"] and name == run.name:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+                    return real_open_dir(name, *args, **kwargs)
+
+                with patch.object(qualification, "_open_directory", side_effect=move_then_open), \
+                        self.assertRaisesRegex(QualificationError, "pinned cleanup root disappeared before removal"):
+                    qualification.remove_tree(run, run, expected_root_identity=(run_stat.st_dev, run_stat.st_ino))
+                self.assertTrue(moved_flag["done"])
+                self.assertTrue(moved.is_dir())
+
+            # Unpinned absent root is still tolerated.
+            with self.subTest(case="unpinned-absent-root-tolerated"):
+                absent = base / "already-absent"
+                qualification.remove_tree(absent, absent)
+                qualification.cleanup_run(Mock(), absent, "instance")
+
+            # Missing optional credential subpaths inside a present pinned root still succeed.
+            with self.subTest(case="missing-credential-subpaths-in-present-pinned-root"):
+                run = base / "present-pinned-root"
+                run.mkdir()
+                (run / "docker").mkdir()
+                (run / "docker/config.json").write_text("{}")
+                run_stat = os.lstat(run)
+                qualification.remove_tree(
+                    run / "mono/store-secrets",
+                    run,
+                    expected_root_identity=(run_stat.st_dev, run_stat.st_ino),
+                )
+                qualification.cleanup_run(Mock(), run, "instance", expected_root_identity=(run_stat.st_dev, run_stat.st_ino))
+                self.assertFalse(run.exists())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_cleanup_translates_enoent_after_clear_directory_on_final_root_removal(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            # Root moved right after _clear_directory() raises ENOENT at final root os.lstat().
+            with self.subTest(case="cleanup-run-root-enoent-at-final-lstat"):
+                run = base / "moved-after-clear-lstat"
+                moved = base / "moved-after-clear-lstat-elsewhere"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                run_stat = os.lstat(run)
+                run_identity = (run_stat.st_dev, run_stat.st_ino)
+                real_clear_directory = qualification._clear_directory
+                moved_flag = {"done": False}
+
+                def clear_then_move(fd):
+                    fd_stat = os.fstat(fd)
+                    real_clear_directory(fd)
+                    if not moved_flag["done"] and (fd_stat.st_dev, fd_stat.st_ino) == run_identity:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_move), \
+                        self.assertRaises(QualificationError) as raised:
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertEqual("pinned cleanup root disappeared before removal", str(raised.exception))
+                self.assertNotIn(run.name, str(raised.exception))
+                self.assertTrue(moved_flag["done"])
+                self.assertFalse(run.exists())
+                self.assertTrue(moved.is_dir())
+
+            # Root moved between final root os.lstat() and os.rmdir() raises ENOENT at final root os.rmdir().
+            with self.subTest(case="cleanup-run-root-enoent-at-final-rmdir"):
+                run = base / "moved-before-final-rmdir"
+                moved = base / "moved-before-final-rmdir-elsewhere"
+                (run / "docker").mkdir(parents=True)
+                (run / "docker/config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                real_rmdir = qualification.os.rmdir
+                moved_flag = {"done": False}
+
+                def move_then_rmdir(target, *args, **kwargs):
+                    if not moved_flag["done"] and target == run.name and kwargs.get("dir_fd") is not None:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+                    return real_rmdir(target, *args, **kwargs)
+
+                with patch.object(qualification.os, "rmdir", side_effect=move_then_rmdir), \
+                        self.assertRaises(QualificationError) as raised:
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertEqual("pinned cleanup root disappeared before removal", str(raised.exception))
+                self.assertNotIn(run.name, str(raised.exception))
+                self.assertTrue(moved_flag["done"])
+                self.assertFalse(run.exists())
+                self.assertTrue(moved.is_dir())
+
+            # Direct remove_tree() on a root opened and pinned internally also translates post-clear ENOENT.
+            with self.subTest(case="remove-tree-direct-root-enoent-at-final-lstat"):
+                run = base / "direct-moved-after-clear"
+                moved = base / "direct-moved-after-clear-elsewhere"
+                run.mkdir()
+                (run / "leftover.txt").write_text("leftover")
+                real_clear_directory = qualification._clear_directory
+                moved_flag = {"done": False}
+
+                def clear_then_move_direct(fd):
+                    real_clear_directory(fd)
+                    if not moved_flag["done"]:
+                        moved_flag["done"] = True
+                        run.rename(moved)
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_move_direct), \
+                        self.assertRaises(QualificationError) as raised:
+                    qualification.remove_tree(run, run)
+                self.assertEqual("pinned cleanup root disappeared before removal", str(raised.exception))
+                self.assertNotIn(run.name, str(raised.exception))
+                self.assertTrue(moved_flag["done"])
+                self.assertFalse(run.exists())
+                self.assertTrue(moved.is_dir())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_cleanup_tolerates_concurrent_enoent_on_non_root_entries(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            # Optional docker credential directory removed right before its final os.lstat().
+            with self.subTest(case="docker-enoent-before-final-lstat"):
+                run = base / "docker-enoent-lstat"
+                docker_dir = run / "docker"
+                docker_dir.mkdir(parents=True)
+                (docker_dir / "config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                docker_stat = os.lstat(docker_dir)
+                docker_identity = (docker_stat.st_dev, docker_stat.st_ino)
+                real_clear_directory = qualification._clear_directory
+                triggered = {"done": False}
+
+                def clear_then_remove_docker(fd):
+                    fd_stat = os.fstat(fd)
+                    real_clear_directory(fd)
+                    if not triggered["done"] and (fd_stat.st_dev, fd_stat.st_ino) == docker_identity:
+                        triggered["done"] = True
+                        docker_dir.rmdir()
+
+                with patch.object(qualification, "_clear_directory", side_effect=clear_then_remove_docker):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(triggered["done"])
+                self.assertFalse(run.exists())
+
+            # Optional docker credential directory removed right before its final os.rmdir().
+            with self.subTest(case="docker-enoent-before-final-rmdir"):
+                run = base / "docker-enoent-rmdir"
+                docker_dir = run / "docker"
+                docker_dir.mkdir(parents=True)
+                (docker_dir / "config.json").write_text("{}")
+                (run / "leftover.txt").write_text("leftover")
+                real_rmdir = qualification.os.rmdir
+                triggered = {"done": False}
+
+                def remove_before_final_rmdir(target, *args, **kwargs):
+                    if not triggered["done"] and target == "docker" and kwargs.get("dir_fd") is not None:
+                        triggered["done"] = True
+                        real_rmdir(target, *args, **kwargs)
+                    return real_rmdir(target, *args, **kwargs)
+
+                with patch.object(qualification.os, "rmdir", side_effect=remove_before_final_rmdir):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(triggered["done"])
+                self.assertFalse(run.exists())
+
+            # Non-directory optional credential leaf removed right before os.unlink().
+            with self.subTest(case="docker-file-enoent-before-unlink"):
+                run = base / "docker-file-enoent-unlink"
+                run.mkdir()
+                docker_file = run / "docker"
+                docker_file.write_text("stale")
+                (run / "leftover.txt").write_text("leftover")
+                real_unlink = qualification.os.unlink
+                triggered = {"done": False}
+
+                def remove_before_leaf_unlink(target, *args, **kwargs):
+                    if not triggered["done"] and target == "docker" and kwargs.get("dir_fd") is not None:
+                        triggered["done"] = True
+                        real_unlink(target, *args, **kwargs)
+                    return real_unlink(target, *args, **kwargs)
+
+                with patch.object(qualification.os, "unlink", side_effect=remove_before_leaf_unlink):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertTrue(triggered["done"])
+                self.assertFalse(run.exists())
+
+            # Concurrent child removals inside _clear_directory(): unlink, _open_directory, lstat, rmdir, reopen.
+            with self.subTest(case="clear-directory-child-enoent"):
+                run = base / "clear-dir-child-enoent"
+                docker_dir = run / "docker"
+                (docker_dir / "vanish-open").mkdir(parents=True)
+                (docker_dir / "vanish-lstat").mkdir(parents=True)
+                (docker_dir / "vanish-rmdir").mkdir(parents=True)
+                (docker_dir / "vanish-file.txt").write_text("gone")
+                deep = docker_dir / "a" / "b" / "c" / "d"
+                deep.mkdir(parents=True)
+                (deep / "leaf.txt").write_text("deep")
+                (run / "leftover.txt").write_text("leftover")
+
+                real_open_dir = qualification._open_directory
+                real_unlink = qualification.os.unlink
+                real_lstat = qualification.os.lstat
+                real_rmdir = qualification.os.rmdir
+                real_reopen = qualification._reopen_stack_frame
+                triggered = {"open": False, "unlink": False, "lstat": False, "rmdir": False, "reopen": False}
+
+                def hooked_open_dir(name, *args, **kwargs):
+                    if not triggered["open"] and name == "vanish-open" and kwargs.get("dir_fd") is not None:
+                        triggered["open"] = True
+                        (docker_dir / "vanish-open").rmdir()
+                    return real_open_dir(name, *args, **kwargs)
+
+                def hooked_unlink(name, *args, **kwargs):
+                    if not triggered["unlink"] and name == "vanish-file.txt" and kwargs.get("dir_fd") is not None:
+                        triggered["unlink"] = True
+                        real_unlink(name, *args, **kwargs)
+                    return real_unlink(name, *args, **kwargs)
+
+                def hooked_lstat(name, *args, **kwargs):
+                    if not triggered["lstat"] and name == "vanish-lstat" and kwargs.get("dir_fd") is not None:
+                        triggered["lstat"] = True
+                        (docker_dir / "vanish-lstat").rmdir()
+                    return real_lstat(name, *args, **kwargs)
+
+                def hooked_rmdir(name, *args, **kwargs):
+                    if not triggered["rmdir"] and name == "vanish-rmdir" and kwargs.get("dir_fd") is not None:
+                        triggered["rmdir"] = True
+                        real_rmdir(name, *args, **kwargs)
+                    return real_rmdir(name, *args, **kwargs)
+
+                def hooked_reopen(stack, index, open_indices, budget):
+                    if not triggered["reopen"] and stack[index][0] == "b":
+                        triggered["reopen"] = True
+                        (docker_dir / "a" / "b" / "c").rmdir()
+                        (docker_dir / "a" / "b").rmdir()
+                    return real_reopen(stack, index, open_indices, budget)
+
+                with patch.object(qualification, "_cleanup_dir_budget", return_value=2), \
+                        patch.object(qualification, "_open_directory", side_effect=hooked_open_dir), \
+                        patch.object(qualification, "_reopen_stack_frame", side_effect=hooked_reopen), \
+                        patch.object(qualification.os, "unlink", side_effect=hooked_unlink), \
+                        patch.object(qualification.os, "lstat", side_effect=hooked_lstat), \
+                        patch.object(qualification.os, "rmdir", side_effect=hooked_rmdir):
+                    qualification.cleanup_run(Mock(), run, "instance")
+                self.assertEqual({"open": True, "unlink": True, "lstat": True, "rmdir": True, "reopen": True}, triggered)
+                self.assertFalse(run.exists())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
+
+    def test_remove_tree_pins_intermediate_credential_directory_identity_before_chmod(self):
+        with tempfile.TemporaryDirectory() as parent:
+            base = Path(parent)
+            before_fds = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+
+            for mode in (0o500, 0o000):
+                with self.subTest(case="intermediate-swap-before-open", mode=oct(mode)):
+                    run = base / f"cred-mid-swap-{mode:o}"
+                    intermediate = run / "p/cameraagents"
+                    config = intermediate / "instance/config"
+                    config.mkdir(parents=True)
+                    (config / "orig.txt").write_text("orig")
+                    moved = base / f"cred-mid-moved-{mode:o}"
+                    replacement = base / f"cred-mid-replacement-{mode:o}"
+                    (replacement / "instance/config").mkdir(parents=True)
+                    victim = replacement / "instance/config/secret.txt"
+                    victim.write_text("do-not-delete")
+                    orig_stat = os.lstat(intermediate)
+                    expected_identity = (orig_stat.st_dev, orig_stat.st_ino)
+                    real_open_dir = qualification._open_directory
+                    observed = {"swapped": False, "expected_identity": None}
+
+                    def swap_before_open(name, *args, **kwargs):
+                        if not observed["swapped"] and name == "cameraagents":
+                            observed["swapped"] = True
+                            observed["expected_identity"] = kwargs.get("expected_identity")
+                            intermediate.rename(moved)
+                            replacement.rename(intermediate)
+                            intermediate.chmod(mode)
+                        return real_open_dir(name, *args, **kwargs)
+
+                    try:
+                        with patch.object(qualification, "_open_directory", side_effect=swap_before_open), \
+                                self.assertRaisesRegex(QualificationError, "changed during traversal"):
+                            qualification.remove_tree(config, run)
+                        self.assertTrue(observed["swapped"])
+                        self.assertEqual(expected_identity, observed["expected_identity"])
+                        self.assertEqual(mode, stat.S_IMODE(os.lstat(intermediate).st_mode))
+                    finally:
+                        for candidate in (intermediate, replacement):
+                            if candidate.exists():
+                                candidate.chmod(0o700)
+                    self.assertEqual("do-not-delete", (intermediate / "instance/config/secret.txt").read_text())
+
+            with self.subTest(case="intermediate-non-directory-rejected"):
+                run = base / "cred-mid-file"
+                (run / "p").mkdir(parents=True)
+                (run / "p/cameraagents").write_text("not-a-dir")
+                with self.assertRaisesRegex(QualificationError, "credential directory left the disposable root"):
+                    qualification.remove_tree(run / "p/cameraagents/instance/config", run)
+                self.assertEqual("not-a-dir", (run / "p/cameraagents").read_text())
+
+            if before_fds is not None:
+                self.assertEqual(before_fds, len(os.listdir("/proc/self/fd")))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -1836,7 +3226,10 @@ class ReleaseTests(unittest.TestCase):
         verify_evidence = self.root / "verify-evidence"
         boot = self.root / "boot-id"
         boot.write_text("before-cut\n")
-        docker = Mock(native_arch=Mock(return_value="amd64"))
+        docker = Mock(native_arch=Mock(return_value="amd64"), inspect=Mock(side_effect=[
+            {"State": {"Running": True, "Health": {"Status": "starting"}}},
+            {"State": {"Running": True, "Health": {"Status": "healthy"}}},
+        ]))
         agent = Mock(admissions=run / "journal.db")
         agent.sample.side_effect = [[], KeyboardInterrupt]
         installed = Mock(return_value=(agent, "silo", {"osync": "on"}, "image"))
@@ -1848,6 +3241,7 @@ class ReleaseTests(unittest.TestCase):
             installer=Mock(), installed_agent=installed, installed_application=Mock(return_value="app"),
             campaign_installation=Mock(return_value={}), installed_camera_fixture=Mock(return_value={}),
             verify=verify, cleanup_run=cleanup))
+        self.enterContext(patch.object(qualification.time, "sleep"))
 
         arm_args = [*common, flag, "--phase", "arm", "--camera-config", "fixture", "--fault-window", "staging",
                     "--witness", "-", "--output", str(arm_evidence)]
