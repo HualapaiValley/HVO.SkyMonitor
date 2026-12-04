@@ -1570,3 +1570,38 @@ Review the centered acceptance evidence, archive and pressure cases,
 independent replacement-host evidence and Atlas's fault records before making
 a site decision. Record open pipeline reconciliation cases. The product owner
 gives the explicit site go-ahead and operations executes production work.
+
+### Pre-beta unattested power-loss qualification
+
+**Pre-beta unattested runs MUST NOT count toward #1975 canary sign-off. Re-confirm
+the power-loss results on the final attested `v0.10.0-beta.1` release.**
+
+For an authorized disposable trial, build the release assets from a clean
+checkout at the approved `development/v1` commit. Set `RELEASE_COMMIT` to the
+full SHA and `DEV_VERSION` to a development version such as `0.10.0-dev` or
+`0.10.0-dev.3`.
+
+```bash
+./scripts/release:assets --commit "$RELEASE_COMMIT" --version "$DEV_VERSION" \
+  --output "$RELEASE_DIR" --image-oci "$IMAGE_OCI"
+```
+
+Confirm `release.json` records the approved commit and the matching `v`-prefixed
+development tag before staging the full asset directory on the rig. Keep that
+directory outside the run root.
+
+Add `--pre-beta-unattested` to the installed qualification command. For power
+loss, supply the flag to **both** `--phase arm` and `--phase verify`. Use the
+same staged release, preserved run root and external witness for verification.
+The flag skips GitHub attestation checks. The qualifier still checks the exact
+`SHA256SUMS` inventory and every asset hash, the manifest identity, the pinned
+CameraAgent and Silo images, the catalog archive, and the disposable ext4/NVMe
+and witness requirements. Verification checks the release files again before
+starting the retained runtime.
+
+The run state, witness header and reports record `githubProvenance` as
+`unattested-pre-beta`, `qualificationMode` as `pre-beta-unattested`, and
+`canarySignOffEligible` as `false`. Read the results locally or use
+`aggregate --pre-beta-unattested` with reports from the same pinned build.
+The attested aggregate and Wave 4 populated export refuse these reports.
+Keep pre-beta results outside the exact-release Wave 4 evidence bundle.
