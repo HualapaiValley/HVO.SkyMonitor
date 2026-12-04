@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
@@ -15,6 +17,23 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 
 public sealed partial class ProcessingGraphOperationsTests
 {
+    [TestMethod]
+    [DataRow(33, true)]
+    [DataRow(64, true)]
+    [DataRow(65, false)]
+    public void CaptureSatelliteTrackOptionsUseTheSharedTrackBound(int count, bool accepted)
+    {
+        var defaults = new CaptureSatelliteTracksOptions();
+        Assert.AreEqual(64, defaults.Bounds.MaximumTracks);
+        Assert.AreEqual(64, defaults.Bounds.MaximumObjects);
+        var options = new CaptureSatelliteTracksOptions
+        {
+            CatalogNumbers = Enumerable.Range(1, count).Select(n => n.ToString(CultureInfo.InvariantCulture)).ToArray(),
+            Bounds = defaults.Bounds with { MaximumTracks = count, MaximumObjects = count }
+        };
+        Assert.AreEqual(accepted, Validator.TryValidateObject(options, new(options), [], validateAllProperties: true));
+    }
+
     [TestMethod]
     [DataRow("AstrometryPrediction")]
     [DataRow("MeasuredStellarAssociations")]

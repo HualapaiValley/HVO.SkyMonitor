@@ -27,16 +27,33 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection
             return new(captureId, "NoRecordedCandidate", [], false);
         }
 
+        var runtime = await RuntimeTableExistsAsync(connection, cancellationToken).ConfigureAwait(false);
         var ids = new List<Guid>();
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = """
-                SELECT DISTINCT s.candidate_id
-                FROM raw_captures raw
-                JOIN transient_candidate_sources s ON s.raw_capture_row_id = raw.raw_capture_row_id
-                WHERE raw.capture_id = $capture
-                ORDER BY s.candidate_id LIMIT $limit;
-                """;
+            if (runtime)
+            {
+                // Count a worker candidate against its measured capture, even when it also holds this capture as background.
+                command.CommandText = """
+                    SELECT DISTINCT s.candidate_id
+                    FROM raw_captures raw
+                    JOIN transient_candidate_sources s ON s.raw_capture_row_id = raw.raw_capture_row_id
+                    LEFT JOIN transient_worker_candidates w ON w.candidate_id = s.candidate_id
+                    WHERE raw.capture_id = $capture
+                      AND (w.candidate_id IS NULL OR w.target_raw_capture_row_id = raw.raw_capture_row_id)
+                    ORDER BY s.candidate_id LIMIT $limit;
+                    """;
+            }
+            else
+            {
+                command.CommandText = """
+                    SELECT DISTINCT s.candidate_id
+                    FROM raw_captures raw
+                    JOIN transient_candidate_sources s ON s.raw_capture_row_id = raw.raw_capture_row_id
+                    WHERE raw.capture_id = $capture
+                    ORDER BY s.candidate_id LIMIT $limit;
+                    """;
+            }
             command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
             command.Parameters.AddWithValue("$limit", CameraAgentCaptureTrails.MaximumTrails + 1);
             using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -56,7 +73,6 @@ internal sealed partial class SqliteCameraAgentTransientOperatorProjection
 
         var trails = new List<CameraAgentCaptureTrail>();
         var incomplete = false;
-        var runtime = await RuntimeTableExistsAsync(connection, cancellationToken).ConfigureAwait(false);
         foreach (var id in ids)
         {
             ProjectedRow row;

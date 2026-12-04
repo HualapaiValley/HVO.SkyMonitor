@@ -53,8 +53,8 @@ public static class CausalSatelliteAssociation
     internal const string PreviousAlgorithmVersion = "causal-satellite-polyline-v1";
     public const string ThresholdVersion = "causal-satellite-compatibility-v2";
     internal const string PreviousThresholdVersion = "causal-satellite-compatibility-v1";
-    public const int MaximumCandidates = 32;
-    public const int MaximumTracks = 32;
+    public const int MaximumCandidates = TransientCandidateExtractionProfiles.MaximumCrowdedCandidates;
+    public const int MaximumTracks = CaptureOrbitalPredictionInput.MaximumTracks;
     public const int MaximumSamplesPerTrack = 256;
     public const int MaximumMeasuredPoints = 64;
     public const int MaximumAlternatives = MaximumTracks;

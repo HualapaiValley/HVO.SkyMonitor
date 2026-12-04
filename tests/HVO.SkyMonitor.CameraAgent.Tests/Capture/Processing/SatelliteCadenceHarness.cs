@@ -662,13 +662,11 @@ internal static class SatelliteCadenceDetector
 
         Guid Identity(string kind, int index) => ProcessingIdentity.CreateArtifactId(
             CaptureContractJson.ComputeCanonicalJsonSha256(new { raw.CaptureId, kind, index }));
-        var slots = Enumerable.Range(0, (extractionOptions ?? TransientCandidateExtractionProfiles.EdgeV1).MaximumCandidates)
+        extractionOptions ??= TransientCandidateExtractionProfiles.EdgeV1;
+        var slots = Enumerable.Range(0, extractionOptions.MaximumCandidates)
             .Select(index => new TransientCandidateIdentitySlot(Identity("candidate", index), Identity("event", index))).ToArray();
         var agentId = window[^1].Descriptor.Capture.AgentId;
-        var extraction = extractionOptions is null
-            ? TransientDetectorRuntime.Extract(agentId, detectedUtc, product, sources, slots, centered: false, token)
-            : TransientCandidateExtractionFactory.Create(new(agentId, detectedUtc, sources[0], product,
-                [sources[-2], sources[-1], sources[0]], slots, extractionOptions), token);
+        var extraction = TransientDetectorRuntime.Extract(agentId, detectedUtc, product, sources, slots, extractionOptions, centered: false, token);
         if (extraction.Status == TransientCandidateExtractionStatus.NoCandidate)
             return ResultFor(SatelliteCadenceHarness.CausalState.Published, TransientCandidateExtractionReasonCodes.NoCandidate);
         if (extraction.Descriptor is not { } extracted || extraction.Status != TransientCandidateExtractionStatus.Produced)

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
@@ -27,6 +28,71 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients
     [TestProperty("Area", "Transients")]
     public sealed class CausalSatelliteReviewServiceTests
     {
+        [TestMethod]
+        public async Task DenseAssessmentReopensFromTheJournalAndReviewExposesEveryAlternative()
+        {
+            using var scenario = new CausalReviewScenario();
+            var source = scenario.Assessment;
+            var reference = source.Tracks[0];
+            var tracks = Enumerable.Range(1, 64).Select(i => reference with
+            {
+                TrackSha256 = i.ToString("X64", CultureInfo.InvariantCulture),
+                ObjectIdentity = new("norad", (90_000 + i).ToString(CultureInfo.InvariantCulture))
+            }).ToArray();
+            var template = scenario.Candidate;
+            var residual = template.Alternatives[0].Residuals with
+            {
+                MaximumPathPixels = .12345678901234567,
+                MaximumEndpointPixels = .12345678901234567,
+                RelativeLengthError = .12345678901234567
+            };
+            var alternatives = tracks.Select((track, index) =>
+                new CausalSatelliteAlternativeV1(track.TrackSha256, 900_000 - index, true, residual)).ToArray();
+            var candidates = Enumerable.Range(0, 48).Select(i => template with
+            {
+                CandidateId = i == 0 ? template.CandidateId : new Guid(i, 1, 530, new byte[8]),
+                ObservationId = i == 0 ? template.ObservationId : new Guid(i, 2, 530, new byte[8]),
+                EventId = i == 0 ? template.EventId : new Guid(i, 3, 530, new byte[8]),
+                Alternatives = alternatives,
+                PlausibleTrackCount = tracks.Length
+            }).ToArray();
+            var assessment = source with
+            {
+                Candidates = candidates,
+                CandidateCount = candidates.Length,
+                Tracks = tracks,
+                TrackCount = tracks.Length
+            };
+            var bytes = CausalSatelliteAssociationJson.Serialize(assessment);
+            Assert.IsGreaterThan(1024 * 1024, bytes.Length);
+            var id = await scenario.SaveAsync(assessment).ConfigureAwait(false);
+            Assert.AreEqual(id, await scenario.SaveAsync(assessment).ConfigureAwait(false));
+
+            using var reopened = new CausalSatelliteJournal(scenario.Root);
+            var restored = await reopened.ReadAssessmentAsync(id, default).ConfigureAwait(false);
+            Assert.IsNotNull(restored);
+            CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(restored));
+            var review = scenario.With(reopened);
+            var detail = await review.DetailAsync(template.CandidateId, id, default).ConfigureAwait(false);
+            CollectionAssert.AreEqual(tracks, detail.Tracks.ToArray());
+            CollectionAssert.AreEqual(alternatives, detail.Candidate.Alternatives.ToArray());
+
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(scenario.Root, "journal", "causal-satellite-v1.db"), Pooling = false }.ToString());
+            await connection.OpenAsync().ConfigureAwait(false);
+            using var corrupt = connection.CreateCommand();
+            corrupt.CommandText = "UPDATE assessment SET payload = zeroblob($size) WHERE identity = $id";
+            corrupt.Parameters.AddWithValue("$id", id);
+            corrupt.Parameters.AddWithValue("$size", CausalSatelliteAssociationJson.MaximumAssessmentBytes + 1);
+            Assert.AreEqual(1, await corrupt.ExecuteNonQueryAsync().ConfigureAwait(false));
+            var refusal = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                reopened.ReadAssessmentAsync(id, default).AsTask()).ConfigureAwait(false);
+            StringAssert.Contains(refusal.Message, "byte bound", StringComparison.Ordinal);
+            var history = await review.HistoryAsync(template.CandidateId, null, null, default).ConfigureAwait(false);
+            Assert.AreEqual("Unavailable", history.State);
+            Assert.IsEmpty(history.Items);
+        }
+
         [TestMethod]
         public async Task OnlyExactCaptureRawShutterEventObservationAndExtractionAreReadable()
         {

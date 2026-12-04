@@ -158,7 +158,7 @@ public sealed class TransientOperationsPageTests
         Assert.AreEqual("edge-v1", dialog.QuerySelector("#transients-profile-heading")!.TextContent);
         var text = dialog.TextContent;
         StringAssert.Contains(text, "50 ADU", StringComparison.Ordinal);
-        StringAssert.Contains(text, "Up to 32", StringComparison.Ordinal);
+        StringAssert.Contains(text, "Up to 48", StringComparison.Ordinal);
         StringAssert.Contains(text, "N-2..N+2", StringComparison.Ordinal);
         StringAssert.Contains(text, "adjacent-candidate-association-v1", StringComparison.Ordinal);
         StringAssert.Contains(text, "Optional lane", StringComparison.Ordinal);
@@ -187,7 +187,7 @@ public sealed class TransientOperationsPageTests
             false,
             new TransientDetectorProfileView(
                 CameraAgentTransientOperationsUiService.ExtractionProfileName,
-                TransientCandidateExtractionProfiles.EdgeV1,
+                TransientCandidateExtractionProfiles.EdgeCrowdedV1,
                 detection.CandidateTimeoutMinutes,
                 detection.MaximumAttempts,
                 detection.RetryInitialDelaySeconds,

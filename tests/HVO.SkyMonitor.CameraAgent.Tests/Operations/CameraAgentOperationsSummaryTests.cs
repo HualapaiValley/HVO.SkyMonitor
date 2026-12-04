@@ -124,7 +124,7 @@ public sealed class CameraAgentOperationsSummaryTests
         Assert.AreEqual("raw-ingress", summary.Storage.Value[0].Alias);
         Assert.IsFalse(summary.Storage.Value[0].ProbeSucceeded);
         Assert.AreEqual(9L, summary.TransientWorker.Value.PendingFrames);
-        Assert.AreEqual(32, summary.TransientWorker.Value.MaximumCandidates);
+        Assert.AreEqual(48, summary.TransientWorker.Value.MaximumCandidates);
         Assert.AreEqual(1, summary.CaptureTelemetry.Value.SampleCount);
         Assert.IsNotNull(summary.CaptureProcessing.ObservedUtc);
         Assert.AreEqual("agent-operations", summary.Configuration.Value.AgentId);

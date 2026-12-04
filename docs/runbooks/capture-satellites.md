@@ -233,9 +233,11 @@ this explicitly selected new graph node.
 
 ## Declared bounds and signals
 
-Default numerical budget: 32 explicitly requested objects, 120s exposure,
-100,000 propagation evaluations, 32 tracks, 8,192 samples, 200ms engine work,
-1s sample step and 0.1px chord tolerance. The #1640 hard maxima still apply.
+The default numerical budget allows 64 explicitly requested objects, a 120s
+exposure, 100,000 propagation evaluations, 64 tracks, 8,192 samples, 200ms engine
+work, a 1s sample step and 0.1px chord tolerance. Explicit bounds in saved graphs
+continue to apply. The [capture contract](../contracts/capture-orbital-prediction-v1.md#bounds-replay-and-consumer-responsibilities)
+defines the hard maxima.
 The compact producer uses the installed snapshot's existing bounds, a 4MiB
 plan and a 40MiB serialized input carrier; EOP/leap bytes retain their existing
 8MiB/64KiB limits. Portable callers may embed up to 16MiB of normalized snapshot
