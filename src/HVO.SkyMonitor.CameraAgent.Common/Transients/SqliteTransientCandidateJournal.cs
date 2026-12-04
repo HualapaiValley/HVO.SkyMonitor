@@ -238,6 +238,23 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         }
     }
 
+    internal bool ExceedsConfiguredBatchLimit(int candidateCount, long distinctSourceBytes, int distinctSourceCount)
+    {
+        var maximumCount = _required
+            ? _limits.RequiredMaximumPendingCount
+            : _limits.OptionalMaximumPendingCount;
+        var maximumBytes = _required
+            ? _limits.RequiredMaximumPendingBytes
+            : _limits.OptionalMaximumPendingBytes;
+        // Only short-circuit before allocation when candidateCount strictly exceeds the maximum number of
+        // charged capture-work rows its distinct sources could replace (guaranteeing increasesBacklog == true).
+        if (candidateCount <= distinctSourceCount)
+        {
+            return false;
+        }
+        return candidateCount > maximumCount || distinctSourceBytes > maximumBytes;
+    }
+
     internal async ValueTask<IReadOnlyList<TransientCandidateReservationResult>> ReserveBatchAsync(
         IReadOnlyList<TransientCandidateReservation> reservations,
         CancellationToken cancellationToken)
@@ -1980,9 +1997,11 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         var (count, bytes, oldest, quarantined, priorPressure, projection) = await ReadPressureTotalsAsync(
             connection, transaction, cancellationToken).ConfigureAwait(false);
         var additionalBytes = 0L;
+        var batchHeldBytes = 0L;
         var replacedCaptureWork = 0L;
         foreach (var source in sources.DistinctBy(static source => source.RawCaptureRowId))
         {
+            batchHeldBytes = checked(batchHeldBytes + source.PayloadLength);
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
             projection.Configure(command, _required, source.RawCaptureRowId);
@@ -2017,8 +2036,12 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
              CaptureLanePressureMath.ExceedsAfterAdding(bytes, additionalBytes, maximumBytes) ||
              age >= TimeSpan.FromMinutes(maximumAge)))
         {
+            var exceedsConfiguredLimit = newCandidateCount > maximumCount || batchHeldBytes > maximumBytes;
             throw new TransientCandidateJournalCapacityException(
-                "Transient candidate journal reached the configured capture-lane count, held-byte, or age limit.");
+                exceedsConfiguredLimit
+                    ? "Transient candidate batch exceeds the configured capture-lane count or held-byte limit."
+                    : "Transient candidate journal reached the configured capture-lane count, held-byte, or age limit.",
+                exceedsConfiguredLimit);
         }
     }
 
@@ -2723,6 +2746,8 @@ public sealed class TransientCandidateIdentityConflictException : InvalidOperati
 [Serializable]
 public sealed class TransientCandidateJournalCapacityException : IOException
 {
+    public bool ExceedsConfiguredLimit { get; }
+
     public TransientCandidateJournalCapacityException()
     {
     }
@@ -2730,6 +2755,12 @@ public sealed class TransientCandidateJournalCapacityException : IOException
     public TransientCandidateJournalCapacityException(string message)
         : base(message)
     {
+    }
+
+    public TransientCandidateJournalCapacityException(string message, bool exceedsConfiguredLimit)
+        : base(message)
+    {
+        ExceedsConfiguredLimit = exceedsConfiguredLimit;
     }
 
     public TransientCandidateJournalCapacityException(string message, Exception innerException)

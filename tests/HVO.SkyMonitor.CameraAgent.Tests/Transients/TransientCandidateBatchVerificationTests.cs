@@ -335,7 +335,8 @@ public sealed class TransientCandidateBatchVerificationTests
     {
         var token = TestContext.CancellationToken;
 
-        // Count capacity exceeded by a later candidate in the batch -> zero event identities, candidate rows, holds, or pressure updates written.
+        // Count capacity exceeded by a later candidate in the batch -> zero write statements even attempted
+        // (SQLite BEFORE INSERT/UPDATE/DELETE triggers raise PREWRITE_SENTINEL_VIOLATION before any rollback could hide writes).
         using var countFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
         {
             OptionalMaximumPendingCount = 2,
@@ -343,13 +344,17 @@ public sealed class TransientCandidateBatchVerificationTests
             OptionalMaximumOldestAgeMinutes = 60,
             PressureRecoveryPercent = 80
         }).ConfigureAwait(false);
+        var countDbPath = Path.Combine(countFixture.Root, "journal", "raw-ingress.db");
         var countSource = await countFixture.AddRawSourceAsync(1, 100).ConfigureAwait(false);
         var countBatch = Enumerable.Range(0, 3)
             .Select(_ => new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource]))
             .ToArray();
 
-        await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+        InstallPreWriteSentinelTriggers(countDbPath, includeConflictsAndPressure: true);
+        var countException = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
             countFixture.Journal.ReserveBatchAsync(countBatch, token).AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(countException.ExceedsConfiguredLimit,
+            "A 3-candidate batch under OptionalMaximumPendingCount=2 can never fit even on an empty queue.");
         Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
         Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
         Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
@@ -357,7 +362,31 @@ public sealed class TransientCandidateBatchVerificationTests
         Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
         Assert.AreEqual(0L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_conflicts;").ConfigureAwait(false));
 
-        // Held-byte capacity exceeded by a later candidate's distinct raw source -> zero writes across all tables.
+        // Positive control: a within-capacity batch MUST trip the installed pre-write sentinel before commit/rollback.
+        var singleValid = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource]);
+        var countSentinel = await Assert.ThrowsExactlyAsync<SqliteException>(() =>
+            countFixture.Journal.ReserveBatchAsync([singleValid], token).AsTask()).ConfigureAwait(false);
+        StringAssert.Contains(countSentinel.Message, "PREWRITE_SENTINEL_VIOLATION", StringComparison.Ordinal);
+
+        DropPreWriteSentinelTriggers(countDbPath);
+        var reservedSingle = await countFixture.Journal.ReserveBatchAsync([singleValid], token).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Created, Assert.ContainsSingle(reservedSingle).Disposition);
+
+        // Temporary backpressure (1 active + 2 new > cap 2, while batch size 2 <= cap 2): zero writes attempted and ExceedsConfiguredLimit == false.
+        InstallPreWriteSentinelTriggers(countDbPath, includeConflictsAndPressure: true);
+        var tempBatch = new[]
+        {
+            new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource]),
+            new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [countSource])
+        };
+        var tempException = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+            countFixture.Journal.ReserveBatchAsync(tempBatch, token).AsTask()).ConfigureAwait(false);
+        Assert.IsFalse(tempException.ExceedsConfiguredLimit,
+            "A 2-candidate batch under OptionalMaximumPendingCount=2 is temporary backpressure once active items drain.");
+        Assert.AreEqual(1L, await countFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
+        DropPreWriteSentinelTriggers(countDbPath);
+
+        // Held-byte capacity exceeded by a later candidate's distinct raw source -> zero write statements attempted across all tables.
         using var byteFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync(new CaptureDistributionOptions
         {
             OptionalMaximumPendingCount = 10,
@@ -365,6 +394,7 @@ public sealed class TransientCandidateBatchVerificationTests
             OptionalMaximumOldestAgeMinutes = 60,
             PressureRecoveryPercent = 80
         }).ConfigureAwait(false);
+        var byteDbPath = Path.Combine(byteFixture.Root, "journal", "raw-ingress.db");
         var firstSource = await byteFixture.AddRawSourceAsync(1, 100).ConfigureAwait(false);
         var secondSource = await byteFixture.AddRawSourceAsync(2, 100).ConfigureAwait(false);
         var byteBatch = new[]
@@ -373,14 +403,27 @@ public sealed class TransientCandidateBatchVerificationTests
             new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [secondSource])
         };
 
-        await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
+        InstallPreWriteSentinelTriggers(byteDbPath, includeConflictsAndPressure: true);
+        var byteException = await Assert.ThrowsExactlyAsync<TransientCandidateJournalCapacityException>(() =>
             byteFixture.Journal.ReserveBatchAsync(byteBatch, token).AsTask()).ConfigureAwait(false);
+        Assert.IsTrue(byteException.ExceedsConfiguredLimit,
+            "A batch requiring 200 distinct held bytes under OptionalMaximumPendingBytes=150 can never fit even on an empty queue.");
         Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
         Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
         Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
         Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM raw_captures WHERE retention_hold != 0;").ConfigureAwait(false));
         Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = 'transient';").ConfigureAwait(false));
         Assert.AreEqual(0L, await byteFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_conflicts;").ConfigureAwait(false));
+
+        // Positive control for byte fixture: within-capacity batch trips the sentinel, then succeeds once dropped.
+        var validByte = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent", [firstSource]);
+        var byteSentinel = await Assert.ThrowsExactlyAsync<SqliteException>(() =>
+            byteFixture.Journal.ReserveBatchAsync([validByte], token).AsTask()).ConfigureAwait(false);
+        StringAssert.Contains(byteSentinel.Message, "PREWRITE_SENTINEL_VIOLATION", StringComparison.Ordinal);
+
+        DropPreWriteSentinelTriggers(byteDbPath);
+        var reservedByte = await byteFixture.Journal.ReserveBatchAsync([validByte], token).ConfigureAwait(false);
+        Assert.AreEqual(TransientCandidateReservationDisposition.Created, Assert.ContainsSingle(reservedByte).Disposition);
     }
 
     [TestMethod]
@@ -390,6 +433,7 @@ public sealed class TransientCandidateBatchVerificationTests
 
         // Intra-batch event-agent conflict -> zero event identities, candidate rows, candidate sources, or retention holds written.
         using var intraFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync().ConfigureAwait(false);
+        var intraDbPath = Path.Combine(intraFixture.Root, "journal", "raw-ingress.db");
         var intraSourceA = await AddRawSourceForAgentAsync(intraFixture, "agent-a", 1, 256, token).ConfigureAwait(false);
         var intraSourceB = await AddRawSourceForAgentAsync(intraFixture, "agent-b", 2, 256, token).ConfigureAwait(false);
         var sharedEventId = Guid.NewGuid();
@@ -397,8 +441,10 @@ public sealed class TransientCandidateBatchVerificationTests
         var intraSecond = new TransientCandidateReservation(Guid.NewGuid(), sharedEventId, "agent-a", [intraSourceA]);
         var intraConflict = new TransientCandidateReservation(Guid.NewGuid(), sharedEventId, "agent-b", [intraSourceB]);
 
+        InstallPreWriteSentinelTriggers(intraDbPath, includeConflictsAndPressure: false);
         await Assert.ThrowsExactlyAsync<TransientCandidateIdentityConflictException>(() =>
             intraFixture.Journal.ReserveBatchAsync([intraFirst, intraSecond, intraConflict], token).AsTask()).ConfigureAwait(false);
+        DropPreWriteSentinelTriggers(intraDbPath);
         Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
         Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
         Assert.AreEqual(0L, await intraFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
@@ -409,6 +455,7 @@ public sealed class TransientCandidateBatchVerificationTests
 
         // Conflict against an already-stored event -> zero new event identities, candidate rows, sources, or holds written for earlier candidates in the batch.
         using var storedFixture = await SqliteTransientCandidateJournalTests.Fixture.CreateAsync().ConfigureAwait(false);
+        var storedDbPath = Path.Combine(storedFixture.Root, "journal", "raw-ingress.db");
         var storedSourceA = await AddRawSourceForAgentAsync(storedFixture, "agent-a", 1, 256, token).ConfigureAwait(false);
         var storedSourceB = await AddRawSourceForAgentAsync(storedFixture, "agent-b", 2, 256, token).ConfigureAwait(false);
         var storedEventId = Guid.NewGuid();
@@ -418,8 +465,10 @@ public sealed class TransientCandidateBatchVerificationTests
 
         var batchFirst = new TransientCandidateReservation(Guid.NewGuid(), Guid.NewGuid(), "agent-a", [storedSourceA]);
         var batchConflict = new TransientCandidateReservation(Guid.NewGuid(), storedEventId, "agent-b", [storedSourceB]);
+        InstallPreWriteSentinelTriggers(storedDbPath, includeConflictsAndPressure: false);
         await Assert.ThrowsExactlyAsync<TransientCandidateIdentityConflictException>(() =>
             storedFixture.Journal.ReserveBatchAsync([batchFirst, batchConflict], token).AsTask()).ConfigureAwait(false);
+        DropPreWriteSentinelTriggers(storedDbPath);
         Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_event_identities;").ConfigureAwait(false));
         Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidates;").ConfigureAwait(false));
         Assert.AreEqual(1L, await storedFixture.ScalarLongAsync("SELECT COUNT(*) FROM transient_candidate_sources;").ConfigureAwait(false));
@@ -658,6 +707,77 @@ public sealed class TransientCandidateBatchVerificationTests
             UPDATE raw_captures SET manifest_json = 'not-a-blob';
             """;
         command.ExecuteNonQuery();
+    }
+
+    private static readonly string[] SentinelTables =
+    [
+        "transient_event_identities",
+        "transient_candidates",
+        "transient_candidate_sources",
+        "raw_captures",
+        "transient_capture_work",
+        "capture_lane_definitions",
+        "transient_candidate_conflicts"
+    ];
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Test helper interpolates only private constant table and trigger names.")]
+    private static void InstallPreWriteSentinelTriggers(string databasePath, bool includeConflictsAndPressure)
+    {
+        SqliteConnection.ClearAllPools();
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        foreach (var table in SentinelTables)
+        {
+            if (!includeConflictsAndPressure &&
+                table is "transient_candidate_conflicts" or "capture_lane_definitions")
+            {
+                continue;
+            }
+            foreach (var (suffix, sqlOp) in SentinelOperations)
+            {
+                using var command = connection.CreateCommand();
+                command.CommandText = $"""
+                    CREATE TRIGGER IF NOT EXISTS trg_prewrite_sentinel_{table}_{suffix}
+                    BEFORE {sqlOp} ON {table}
+                    BEGIN
+                        SELECT RAISE(ABORT, 'PREWRITE_SENTINEL_VIOLATION:{table}:{sqlOp}');
+                    END;
+                    """;
+                command.ExecuteNonQuery();
+            }
+        }
+    }
+
+    private static readonly (string Suffix, string SqlOp)[] SentinelOperations =
+    [
+        ("insert", "INSERT"),
+        ("update", "UPDATE"),
+        ("delete", "DELETE")
+    ];
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Test helper interpolates only private constant table and trigger names.")]
+    private static void DropPreWriteSentinelTriggers(string databasePath)
+    {
+        SqliteConnection.ClearAllPools();
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        foreach (var table in SentinelTables)
+        {
+            foreach (var op in new[] { "insert", "update", "delete" })
+            {
+                using var command = connection.CreateCommand();
+                command.CommandText = $"DROP TRIGGER IF EXISTS trg_prewrite_sentinel_{table}_{op};";
+                command.ExecuteNonQuery();
+            }
+        }
     }
 
     private sealed class CorruptManifestAfterValidation(string databasePath) : ITransientCandidateFaultInjector

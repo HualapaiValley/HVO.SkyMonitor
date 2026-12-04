@@ -18,11 +18,14 @@ now adds paired W1/W2 measurements combining installed stock Silo
 survey, crowded-sky 64-track/48-candidate limits, six deliberately degraded
 exposures, and ordinary retention/refresh/planning contention—along with the
 atomic batch-reservation fix that reduced `W2 satellite` healthy misses from
-3/19 to 0/19 (both installed-only and strict combined-with-survey), terminal
-max from 6.667 s to 3.612 s, and `W2 baseline` healthy misses from 3/25 to
-0/25 (while recording strict combined-with-survey `IncompleteInterval` survey
-batches of 1/19 on `W1 satellite` and host-dependent `VmHWM` headroom). The
-short installed runs and code audit below document the earlier baseline gap.
+3/19 to 0/19 (both installed-only and strict combined-with-survey across two
+independent After runs), installed terminal max from 6.667 s to 3.423 s (Run 1)
+/ 3.339 s (Run 2) (crowded-sky max 2.445 s / 2.604 s), and `W2 baseline`
+healthy misses from 3/25 to 0/25 (while recording 1/19 healthy exposures
+affected by 1 `IncompleteInterval` survey batch across 22 scored surveys on
+`W1 satellite`, 0 incomplete survey batches across 24 surveys on `W2 satellite`,
+and host-dependent `VmHWM` headroom). The short installed runs and code audit
+below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with

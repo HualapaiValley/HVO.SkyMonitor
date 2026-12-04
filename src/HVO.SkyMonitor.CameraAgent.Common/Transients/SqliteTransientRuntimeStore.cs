@@ -1149,6 +1149,42 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         return await ReadCandidatesAsync(command, cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask CompleteCausalCapacityOverflowAsync(
+        long rawCaptureRowId,
+        string reason,
+        string retireHistoryForAgent,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginImmediate(connection);
+        using (var cleanup = connection.CreateCommand())
+        {
+            cleanup.Transaction = transaction;
+            cleanup.CommandText = """
+                DELETE FROM transient_worker_candidates
+                WHERE target_raw_capture_row_id = $raw
+                  AND NOT EXISTS (
+                      SELECT 1 FROM transient_candidates j
+                      WHERE j.candidate_id = transient_worker_candidates.candidate_id);
+                """;
+            cleanup.Parameters.AddWithValue("$raw", rawCaptureRowId);
+            await cleanup.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await SetFrameStateInTransactionAsync(
+            connection,
+            transaction,
+            rawCaptureRowId,
+            "history",
+            reason,
+            retry: null,
+            causalSucceeded: false,
+            cancellationToken,
+            TransientRuntimeFaultPoint.BeforeFrameHistoryCommit,
+            TransientRuntimeFaultPoint.AfterFrameHistoryCommit,
+            availableContext: null,
+            retireHistoryForAgent: retireHistoryForAgent).ConfigureAwait(false);
+    }
+
     internal ValueTask MarkCausalCompletionAsync(
         long rawCaptureRowId,
         string reason,
@@ -1543,6 +1579,33 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = BeginImmediate(connection);
+        await SetFrameStateInTransactionAsync(
+            connection,
+            transaction,
+            rawCaptureRowId,
+            state,
+            reason,
+            retry,
+            causalSucceeded,
+            cancellationToken,
+            beforeCommit,
+            afterCommit,
+            availableContext,
+            retireHistoryForAgent).ConfigureAwait(false);
+    }
+
+    private async ValueTask SetFrameStateInTransactionAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rawCaptureRowId,
+        string state,
+        string reason,
+        (int Attempt, DateTimeOffset Available)? retry,
+        bool? causalSucceeded,
+        CancellationToken cancellationToken,
+        TransientRuntimeFaultPoint? beforeCommit = null,
+        TransientRuntimeFaultPoint? afterCommit = null, string? availableContext = null, string? retireHistoryForAgent = null)
+    {
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;

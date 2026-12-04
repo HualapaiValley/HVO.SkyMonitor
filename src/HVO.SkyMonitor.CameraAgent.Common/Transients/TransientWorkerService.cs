@@ -196,6 +196,18 @@ internal sealed class TransientWorkerService(
             }
             failureStage = "allocation";
             allocations ??= await store.ReadAllocationsAsync(frame.RawCaptureRowId, cancellationToken).ConfigureAwait(false);
+            if (allocations.Count == 0 && candidateJournal is SqliteTransientCandidateJournal sqliteJournal)
+            {
+                var distinctSources = loaded.Values.DistinctBy(static item => item.Runtime.RawCaptureRowId).ToArray();
+                var distinctSourceBytes = distinctSources.Sum(static item => item.Manifest.Descriptor.Layout.ByteLength);
+                if (sqliteJournal.ExceedsConfiguredBatchLimit(probe.Candidates.Count, distinctSourceBytes, distinctSources.Length))
+                {
+                    const string reason = "transient-runtime.batch-capacity-exceeded";
+                    await CompleteFrameAsync(frame, reason, causalSucceeded: false, cancellationToken).ConfigureAwait(false);
+                    Record("causal", "capacity-exceeded", started, activity, reason);
+                    return true;
+                }
+            }
             if (allocations.Count == 0)
             {
                 allocations = await AllocateCandidatesAsync(frame, probe.Candidates, cancellationToken).ConfigureAwait(false);
@@ -266,6 +278,25 @@ internal sealed class TransientWorkerService(
             TransientWorkerLog.Outcome(logger, "causal", "quarantined", reason);
             Record("causal", "quarantined", started, activity);
             return true;
+        }
+        catch (TransientCandidateJournalCapacityException exception) when (exception.ExceedsConfiguredLimit)
+        {
+            const string reason = "transient-runtime.batch-capacity-exceeded";
+            await store.CompleteCausalCapacityOverflowAsync(
+                frame.RawCaptureRowId, reason, frame.AgentId, cancellationToken).ConfigureAwait(false);
+            Record("causal", "capacity-exceeded", started, activity, reason);
+            return true;
+        }
+        catch (TransientCandidateJournalCapacityException)
+        {
+            const string reason = "transient-runtime.capacity-backpressure";
+            telemetry.Record("causal", "capacity-backpressure", Stopwatch.GetElapsedTime(started));
+            activity?.SetTag("transient.stage", "causal");
+            activity?.SetTag("transient.outcome", "capacity-backpressure");
+            activity?.SetTag("transient.reason", reason);
+            activity?.SetStatus(ActivityStatusCode.Error, reason);
+            TransientWorkerLog.Outcome(logger, "causal", "capacity-backpressure", reason);
+            return false;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -866,14 +897,18 @@ internal sealed class TransientWorkerService(
                 : TransientEventState.Rejected;
     }
 
-    private void Record(string stage, string outcome, long started, Activity? activity)
+    private void Record(string stage, string outcome, long started, Activity? activity, string reason = "none")
     {
         var duration = Stopwatch.GetElapsedTime(started);
         telemetry.Record(stage, outcome, duration);
         activity?.SetTag("transient.stage", stage);
         activity?.SetTag("transient.outcome", outcome);
+        if (!string.Equals(reason, "none", StringComparison.Ordinal))
+        {
+            activity?.SetTag("transient.reason", reason);
+        }
         activity?.SetStatus(ActivityStatusCode.Ok);
-        TransientWorkerLog.Outcome(logger, stage, outcome, "none");
+        TransientWorkerLog.Outcome(logger, stage, outcome, reason);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Maintainability", "CA1508:Avoid dead conditional code", Justification = "The second check is required after asynchronous gate acquisition because another caller can initialize concurrently.")]
