@@ -16,17 +16,21 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-from cameraagent_silo_evidence import (CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, STATE, VERSION,
+from cameraagent_silo_evidence import (CADENCE, CAMERA_PIXEL_FORMATS, FORMAT, HASH, POWER_LOSS_WINDOWS, PRE_BETA_LABELS,
+                                      PRE_BETA_NOTICE, PRE_BETA_VERSION, STATE, VERSION,
                                       Ledger, Witness, admissions, aggregate_reports, export_populated, fixture,
                                       in_flight, normalize_admission_sha256,
-                                      percentile, publications, read_sql, report, restore_concurrency, verify_publication)
+                                      percentile, publications, read_sql, release_mode_matches, report,
+                                      restore_concurrency, verify_publication)
 from cameraagent_silo_runtime import (Commands, Docker, IMAGE, PIN, QualificationError, S3, canonical,
                                      check_silo, create_file, digest, encode, private, require, retry, sync_directory)
 
@@ -691,26 +695,64 @@ def compare_compression(docker, root, arch, invocation, agent, group, evidence, 
     metrics["stockCompression"] = comparison
 
 
-def full_fixture(path, scale):
+def full_fixture(path, scale, *, labels=None):
     """Record the reference UTC schedule. CameraAgent uses its installed configuration for capture."""
     hasher = hashlib.sha256()
     with path.open("x", encoding="utf-8") as output:
         for count, row in enumerate(fixture(scale), 1):
-            line = encode(row) + "\n"
+            line = encode({**row, **labels} if labels else row) + "\n"
             output.write(line)
             hasher.update(line.encode())
     return {"role": "reference-schedule", "rows": count, "cadenceSeconds": 20, "sha256": hasher.hexdigest()}
 
 
-def verified_release(path, runner, arch, work):
+def check_pre_beta_manifest(manifest, destination, sums):
+    require(isinstance(manifest, dict), "expected a schema-1 development prerelease manifest")
+    version, commit = manifest.get("version"), manifest.get("commit")
+    require(type(manifest.get("schemaVersion")) is int and manifest["schemaVersion"] == 1 and
+            isinstance(version, str) and len(version) <= 128 and PRE_BETA_VERSION.fullmatch(version) and
+            manifest.get("tag") == f"v{version}" and manifest.get("prerelease") is True and
+            manifest.get("repository") == f"https://github.com/{PROJECT}" and
+            isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit),
+            "expected a schema-1 development prerelease manifest with the pinned source commit and repository")
+    images = manifest.get("images")
+    require(isinstance(images, dict) and all(isinstance(images.get(name), dict) for name in ("cameraAgent", "silo")),
+            "release manifest must identify the CameraAgent and Silo images")
+    # The installer checks the complete schema and OCI archive before it loads the image.
+    assets = manifest.get("assets")
+    require(isinstance(assets, list), "release manifest must list its assets")
+    expected = sums.keys() - {"release.json"}
+    seen = set()
+    for asset in assets:
+        name = asset.get("name") if isinstance(asset, dict) else None
+        require(isinstance(name, str) and name in expected and name not in seen and
+                asset.get("sha256") == sums[name] and type(asset.get("size")) is int and
+                asset["size"] == (destination / name).stat().st_size and asset["size"] > 0,
+                "release manifest asset inventory differs from SHA256SUMS or the staged files")
+        seen.add(name)
+    require(seen == expected, "release manifest asset inventory differs from SHA256SUMS")
+
+
+def copy_pre_beta_asset(source, destination):
+    # Bind the regular-file check to the opened file even if the staging directory changes.
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as asset:
+        require(stat.S_ISREG(os.fstat(asset.fileno()).st_mode), "release asset must be a regular file")
+        with destination.open("xb") as copy:
+            shutil.copyfileobj(asset, copy)
+
+
+def verified_release(path, runner, arch, work, *, pre_beta_unattested=False):
     source = canonical(path)
     require(source.is_dir() and not work.is_relative_to(source), "release files must be staged outside the disposable root")
+    if pre_beta_unattested:
+        require(not source.is_relative_to(work), "release files must be staged outside the disposable root")
+    copy_asset = copy_pre_beta_asset if pre_beta_unattested else shutil.copyfile
     destination = work / "release"
     destination.mkdir()
     sums = {}
     checksum_file = source / "SHA256SUMS"
     require(checksum_file.is_file() and not checksum_file.is_symlink(), "SHA256SUMS must be a regular file")
-    shutil.copyfile(checksum_file, destination / checksum_file.name)
+    copy_asset(checksum_file, destination / checksum_file.name)
     checksum_body = (destination / checksum_file.name).read_text()
     require(checksum_body.endswith("\n"), "SHA256SUMS must end in a newline")
     for line in checksum_body.splitlines():
@@ -722,30 +764,44 @@ def verified_release(path, runner, arch, work):
     for name in sums:
         asset = source / name
         require(asset.is_file() and not asset.is_symlink(), "release asset must be a regular file")
-        shutil.copyfile(asset, destination / name)
+        copy_asset(asset, destination / name)
         require(digest(destination / name) == sums[name], "release SHA-256 mismatch")
     manifest = json.loads((destination / "release.json").read_text())
     tag = "v" + VERSION
+    if pre_beta_unattested:
+        check_pre_beta_manifest(manifest, destination, sums)
+    else:
+        require(manifest["version"] == VERSION and manifest["tag"] == tag and manifest["prerelease"] is True and
+                manifest["repository"] == f"https://github.com/{PROJECT}" and
+                re.fullmatch("[0-9a-f]{40}", manifest["commit"]), "expected the exact 0.10.0-beta.1 prerelease manifest")
     commit = manifest["commit"]
-    require(manifest["version"] == VERSION and manifest["tag"] == tag and manifest["prerelease"] is True and
-            manifest["repository"] == f"https://github.com/{PROJECT}" and
-            re.fullmatch("[0-9a-f]{40}", commit), "expected the exact 0.10.0-beta.1 prerelease manifest")
     image = manifest["images"]["cameraAgent"]
-    image_hash = image["digest"]
+    image_hash = image.get("digest")
     repository = f"ghcr.io/{PROJECT.lower().split('/')[0]}/skymonitor-cameraagent"
-    require(image["repository"] == repository and image_hash.startswith("sha256:") and HASH.fullmatch(image_hash[7:]) and
-            manifest["images"]["silo"]["digest"] == PIN, "release image digests do not match the qualification contract")
-    attest = ["--repo", PROJECT, "--cert-identity", f"https://github.com/{PROJECT}/.github/workflows/release.yml@refs/tags/{tag}",
-              "--source-ref", f"refs/tags/{tag}", "--source-digest", commit, "--deny-self-hosted-runners"]
-    for name in sorted([*sums, "SHA256SUMS"]):
-        runner.run(["gh", "attestation", "verify", str(destination / name), *attest], seconds=180)
-    runner.run(["gh", "attestation", "verify", f"oci://{repository}@{image_hash}", "--bundle-from-oci", *attest],
-               seconds=180)
+    require(image.get("repository") == repository and isinstance(image_hash, str) and
+            image_hash.startswith("sha256:") and HASH.fullmatch(image_hash[7:]) and
+            manifest["images"]["silo"].get("digest") == PIN, "release image digests do not match the qualification contract")
+    if pre_beta_unattested:
+        version = manifest["version"]
+        require(image.get("tag") == version and image.get("reference") == f"{repository}:{version}@{image_hash}",
+                "development CameraAgent image tag or pinned reference differs from the release manifest")
+    else:
+        attest = ["--repo", PROJECT, "--cert-identity", f"https://github.com/{PROJECT}/.github/workflows/release.yml@refs/tags/{tag}",
+                  "--source-ref", f"refs/tags/{tag}", "--source-digest", commit, "--deny-self-hosted-runners"]
+        for name in sorted([*sums, "SHA256SUMS"]):
+            runner.run(["gh", "attestation", "verify", str(destination / name), *attest], seconds=180)
+        runner.run(["gh", "attestation", "verify", f"oci://{repository}@{image_hash}", "--bundle-from-oci", *attest],
+                   seconds=180)
     rid = "linux-x64" if arch == "amd64" else "linux-arm64"
     install = destination / f"hvo-sky-install-{rid}"
     install.chmod(0o500)
     catalogs = [name for name in sums if name.endswith(".bundle.tar.gz") and not name.startswith("openngc-")]
     require(len(catalogs) == 1, "release requires exactly one star catalog")
+    catalog_root = work
+    if pre_beta_unattested:
+        # Keep catalog paths disjoint from the verified installer, manifest and run state.
+        catalog_root = work / "catalog"
+        catalog_root.mkdir()
     with tarfile.open(destination / catalogs[0], "r:gz") as bundle:
         members = bundle.getmembers()
         dirs = {Path(member.name).parts[0] for member in members if Path(member.name).parts}
@@ -753,11 +809,29 @@ def verified_release(path, runner, arch, work):
             (member.isdir() or member.isfile()) and all(SAFE_FILE.fullmatch(part) for part in Path(member.name).parts)
             and len(Path(member.name).parts) in (1, 2)
             for member in members), "unsafe star catalog archive")
-        bundle.extractall(work, filter="data")
-    return install, destination, work / dirs.pop(), {
-        "commit": commit, "version": VERSION, "imageIndexDigest": image_hash, "assetsSha256": dict(sorted(sums.items())),
+        if pre_beta_unattested:
+            paths = [Path(member.name) for member in members]
+            require(len(paths) == len(set(paths)) and all(
+                member.isdir() == (len(path.parts) == 1) for member, path in zip(members, paths)) and
+                any(member.isfile() for member in members), "unsafe star catalog archive")
+        bundle.extractall(catalog_root, filter="data")
+    identity = {
+        "commit": commit, "version": manifest["version"], "imageIndexDigest": image_hash,
+        "assetsSha256": dict(sorted(sums.items())),
         "checksumsSha256": digest(destination / "SHA256SUMS"), "githubProvenance": "verified",
     }
+    if pre_beta_unattested:
+        identity.update(PRE_BETA_LABELS)
+    return install, destination, catalog_root / dirs.pop(), identity
+
+
+def verify_pre_beta_release(args, runner, arch, root, source):
+    release = canonical(args.release_dir)
+    require(not release.is_relative_to(root), "release files must be staged outside the disposable root")
+    with tempfile.TemporaryDirectory(prefix=".verify-release-", dir=root) as work:
+        _, _, _, identity = verified_release(release, runner, arch, Path(work), pre_beta_unattested=True)
+    require(all(source.get(key) == value for key, value in identity.items()),
+            "verification requires the same pinned pre-beta release as arm")
 
 
 def installer(runner, docker, path, args, log, *, read=False):
@@ -837,7 +911,8 @@ def campaign_installation(release, install, source, docker, app, container, silo
     if descriptor:
         require(descriptor["digest"] == child and descriptor["platform"]["architecture"] == arch and
                 descriptor["platform"]["os"] == "linux" and image_id in (camera["digest"], child, config),
-                "running CameraAgent differs from its attested release child")
+                "running CameraAgent differs from its pinned release child"
+                if source.get("qualificationMode") else "running CameraAgent differs from its attested release child")
     else:
         require(image_id in (child, config), "running CameraAgent has no matching native release identity")
     label = docker.run("image", "inspect", "--format",
@@ -1044,10 +1119,13 @@ class Archive:
 
 
 def install_release(args, runner, docker, root, arch, instance, invocation):
-    install, release, catalog, source = verified_release(args.release_dir, runner, arch, root)
+    install, release, catalog, source = verified_release(args.release_dir, runner, arch, root,
+                                                         pre_beta_unattested=args.pre_beta_unattested)
     port = free_port()
     common = ["--instance-id", instance, "--product-root", str(root / "p"), "--json"]
     log = root / "installer.log"
+    if args.pre_beta_unattested:
+        create_file(log, PRE_BETA_NOTICE + "\n")
     archive = Archive(args.archive_profile, root) if args.archive_profile else None
     installer(runner, docker, install, ["install", *common, "--release", str(release),
               "--catalog-bundle", str(catalog), "--friendly-name", "Silo Qualification",
@@ -1061,9 +1139,9 @@ def install_release(args, runner, docker, root, arch, instance, invocation):
     state["appImageId"] = image
     require(not agent.sample(), "installed CameraAgent published before authorized resume")
     app = installed_application(docker)
-    if args.phase == "campaign":
+    if args.phase == "campaign" or args.pre_beta_unattested:
         source["installation"] = campaign_installation(release, install, source, docker, app, container, silo, arch)
-        if arch == "arm64":
+        if args.phase == "campaign" and arch == "arm64":
             source["installation"]["nvme"] = nvme_backed(root, runner)
     instance_root = root / "p" / "cameraagents" / state["instance"]
     source.update(installed_camera_fixture(args.camera_config, instance_root, docker, app))
@@ -1734,6 +1812,8 @@ def arguments(argv):
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--local-build", action="store_true")
     modes.add_argument("--release-dir")
+    parser.add_argument("--pre-beta-unattested", action="store_true",
+                        help="use pinned development release assets without attestations (ineligible for #1975)")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--camera-config", help="exact centered VirtualSky camera fixture for the installed release")
     parser.add_argument("--archive-profile", help="owner-only JSON for a dedicated stock Silo archive campaign")
@@ -1749,6 +1829,8 @@ def arguments(argv):
     parser.add_argument("--fault-utc", help="UTC time of the independently observed interruption")
     parser.add_argument("--max-seconds", type=int)
     args = parser.parse_args(argv)
+    require(not args.pre_beta_unattested or (args.release_dir and "--pre-beta-unattested" in argv),
+            "use the explicit --pre-beta-unattested option with --release-dir")
     args.max_seconds = args.max_seconds or (900 if args.smoke or args.phase != "campaign" else 8 * 86400)
     require(30 <= args.max_seconds <= 9 * 86400, "invalid qualification deadline")
     require(args.smoke == args.local_build and (not args.smoke or args.phase == "campaign"),
@@ -1824,6 +1906,9 @@ def main(argv):
                                          description=description, epilog=epilog)
         parser.add_argument("--output", required=True, help="fresh evidence directory under an owner-only parent")
         parser.add_argument("reports", nargs="+", help="absolute paths to owner-only native release report.json files")
+        if not exporting:
+            parser.add_argument("--pre-beta-unattested", action="store_true",
+                                help="combine only pre-beta unattested reports for one pinned development release")
         args = parser.parse_args(argv[1:])
         output = canonical(args.output, exists=False)
         private(output.parent)
@@ -1831,9 +1916,16 @@ def main(argv):
         if exporting:
             export_populated(output, paths)
         else:
-            aggregate_reports(output, paths)
+            require(not args.pre_beta_unattested or "--pre-beta-unattested" in argv,
+                    "use the explicit --pre-beta-unattested option")
+            if args.pre_beta_unattested:
+                print(PRE_BETA_NOTICE, file=sys.stderr)
+            aggregate_reports(output, paths, pre_beta_unattested=args.pre_beta_unattested)
         return 0
     args = arguments(argv)
+    labels = PRE_BETA_LABELS if args.pre_beta_unattested else None
+    if labels:
+        print(PRE_BETA_NOTICE, file=sys.stderr)
     runner = Commands(args.max_seconds)
     tooling_commit = runner.run(["git", "rev-parse", "HEAD"], cwd=REPO).strip() if args.phase == "campaign" else None
     fresh = args.phase != "verify"
@@ -1856,6 +1948,9 @@ def main(argv):
             "Docker socket must be an absolute local socket path")
     docker_socket = canonical(requested_socket.resolve(strict=True))
     state = None if fresh else json.loads(private(root / "state.json", directory=False).read_text())
+    if state is not None:
+        require(release_mode_matches(state["source"], args.pre_beta_unattested),
+                "verification qualification mode differs from arm. Repeat the same --pre-beta-unattested choice")
     invocation = uuid.uuid4().hex if fresh else state["invocation"]
     instance = str(uuid.uuid4()) if fresh else state["instance"]
     require(re.fullmatch("[0-9a-f]{32}", invocation) and str(uuid.UUID(instance)) == instance,
@@ -1871,10 +1966,11 @@ def main(argv):
         require(state["bootId"] != BOOT_ID.read_text().strip(), "verification must follow a different host boot")
         sums = canonical(args.release_dir) / "SHA256SUMS"
         require(sums.is_file() and not sums.is_symlink() and digest(sums) == state["source"]["checksumsSha256"],
+                "verification requires the same pinned pre-beta release as arm" if labels else
                 "verification requires the same attested release as arm")
         private(canonical(args.witness), directory=False)
     output.mkdir()
-    evidence = Ledger(output / "events.jsonl")
+    evidence = Ledger(output / "events.jsonl", labels=labels)
     keep = args.phase == "verify"
     try:
         signal.setitimer(signal.ITIMER_REAL, max(0.001, runner.deadline - time.monotonic()))
@@ -1882,7 +1978,7 @@ def main(argv):
         metrics, scenarios = {}, {}
         evidence.write({"kind": "platform", "architecture": arch, "filesystem": "ext4", "mode": args.phase})
         if args.phase == "campaign":
-            reference = full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1))
+            reference = full_fixture(output / "fixture.jsonl", args.scale or (0.0002 if args.smoke else 1), labels=labels)
             evidence.write({"kind": "fixture", **reference})
         if args.smoke:
             publish = root / "publish"
@@ -1957,6 +2053,8 @@ def main(argv):
                     metrics.update(replacement_restore(runner, docker, root, arch, state, agent, first, evidence))
                     scenarios["replacement-restore"] = "same-daemon-pass"
         else:
+            if args.pre_beta_unattested:
+                verify_pre_beta_release(args, runner, arch, root, state["source"])
             started = time.monotonic()
             agent, _, silo, image = installed_agent(root, docker, arch, state, start=True)
             evidence.write({"kind": "runtime", "silo": silo, "cameraAgentImage": image})
@@ -1991,7 +2089,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGALRM, deadline)
     try:
         sys.exit(main(sys.argv[1:]))
-    except (QualificationError, KeyError, ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired, KeyboardInterrupt) as failure:
+    except (QualificationError, KeyError, ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired, tarfile.TarError,
+            KeyboardInterrupt) as failure:
         # Command output, endpoints, file names and credentials are deliberately excluded from public evidence.
         message = str(failure) if isinstance(failure, QualificationError) else type(failure).__name__
         print(f"CameraAgent Silo qualification stopped: {message}", file=sys.stderr)

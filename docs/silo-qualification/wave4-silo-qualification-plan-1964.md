@@ -364,6 +364,13 @@ lowercase for comparison. Record the tool SHA and fix lineage.
 · [Verifier correction](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/2126#issuecomment-7314405335)
 · [Runbook](../runbooks/cameraagent-silo-runtime.md#abrupt-power-loss-evidence)
 
+The qualifier supports a [pre-beta unattested run](../runbooks/cameraagent-silo-runtime.md#pre-beta-unattested-power-loss-qualification)
+on an approved pinned `development/v1` build after Decision 1. Use
+`--pre-beta-unattested` for both arm and verify. **These results MUST NOT count
+toward #1975 canary sign-off.** Keep them outside this exact-release bundle and
+re-confirm all four windows on the final attested `v0.10.0-beta.1` release under
+Decisions 1 and 2.
+
 Prepare a fresh root, arm/verify output directories and off-device witness for
 each of the four windows. Use an owner-only fresh file on independent durable
 storage outside the power domain, with the parent mounted on a different

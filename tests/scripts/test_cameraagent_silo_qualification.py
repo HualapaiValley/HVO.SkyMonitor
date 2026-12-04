@@ -1,6 +1,6 @@
 """Off-host contract checks for the qualification tool."""
 
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import datetime as dt
 import hashlib
 import io
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -23,6 +24,10 @@ from cameraagent_silo_evidence import (BUDGETS, CADENCE, FORMAT, POWER_LOSS_WIND
                                       Witness, admissions, fixture, report, verify_publication, witness_lines)
 from cameraagent_silo_qualification import arguments, pressure_mount, restore_selection, verified_release
 from cameraagent_silo_runtime import CHILDREN, Docker, PIN, QualificationError, S3, check_silo, create_file, digest
+
+DEV_VERSION = "0.10.0-dev.3"
+PRE_BETA = {"githubProvenance": "unattested-pre-beta", "qualificationMode": "pre-beta-unattested",
+            "canarySignOffEligible": False}
 
 
 def setUpModule():
@@ -59,6 +64,14 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(14, len(rows))
             self.assertEqual({"role": "reference-schedule", "rows": 14, "cadenceSeconds": CADENCE,
                               "sha256": digest(path)}, evidence)
+
+    def test_pre_beta_fixture_rows_carry_the_same_provenance_as_the_report(self):
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "fixture.jsonl"
+            result = qualification.full_fixture(path, 0.0002, labels=PRE_BETA)
+            self.assertEqual(digest(path), result["sha256"])
+            self.assertEqual(14, len(list(witness_lines(path))))
+            self.assertTrue(all(evidence.pre_beta_labels_match(row) for row in witness_lines(path)))
 
 
 class EvidenceTests(unittest.TestCase):
@@ -159,7 +172,10 @@ class AggregateEvidenceTests(unittest.TestCase):
         report(output, mode, architecture, {**self.source, **source}, observations, scenarios)
         return output / "report.json"
 
-    def complete_reports(self):
+    def complete_reports(self, **source):
+        def make_report(name, arch, observations, scenarios, **fixture_source):
+            return self.release_report(name, arch, observations, scenarios, **{**source, **fixture_source})
+
         budgets = self.passing_budgets.copy()
         supplemental = {name: budgets.pop(name) for name in (
             "catalogRtoSeconds", "primaryLocalRtoSeconds", "primaryArchiveRtoSeconds", "sealedBackupIntervalSeconds",
@@ -170,27 +186,27 @@ class AggregateEvidenceTests(unittest.TestCase):
                                           "semantic-readiness", "compression-comparison")}
         archive = {"clean-archive": "pass", "degraded-cold-boot": "pass", "same-route-tcp": "pass"}
         reports = {
-            "amd64-local": self.release_report("amd64-local", "amd64", budgets,
+            "amd64-local": make_report("amd64-local", "amd64", budgets,
                                                {**local, "replacement-restore": "same-daemon-pass"}, **mono),
-            "arm64-local": self.release_report("arm64-local", "arm64", {"replacementSeconds": 8},
+            "arm64-local": make_report("arm64-local", "arm64", {"replacementSeconds": 8},
                                                local, **mono),
-            "pressure-disabled": self.release_report("pressure-disabled", "amd64", {},
+            "pressure-disabled": make_report("pressure-disabled", "amd64", {},
                                                      {"pressure-disabled": "pass"}, **mono),
-            "pressure-unreachable": self.release_report("pressure-unreachable", "amd64", {},
+            "pressure-unreachable": make_report("pressure-unreachable", "amd64", {},
                                                          {"pressure-unreachable": "pass"}, **mono),
-            "pressure-full": self.release_report("pressure-full", "arm64", {},
+            "pressure-full": make_report("pressure-full", "arm64", {},
                                                  {"pressure-full": "pass", "concurrent-restores": "insufficient-overlap"},
                                                  **mono),
-            "independent-recovery": self.release_report("independent-recovery", "arm64", supplemental,
+            "independent-recovery": make_report("independent-recovery", "arm64", supplemental,
                                                         {"replacement-restore": "pass"}),
         }
         for arch in ("amd64", "arm64"):
             for profile, scenarios, pixel_source in (("archive", archive, mono), ("local-bayer", local, bayer),
                                                       ("archive-bayer", archive, bayer)):
                 name = f"{arch}-{profile}"
-                reports[name] = self.release_report(name, arch, {}, scenarios, **pixel_source)
+                reports[name] = make_report(name, arch, {}, scenarios, **pixel_source)
         for window in POWER_LOSS_WINDOWS:
-            reports[window] = self.release_report(window, "arm64", {"recordedFaultWindow": window}, {"power-loss": "pass"})
+            reports[window] = make_report(window, "arm64", {"recordedFaultWindow": window}, {"power-loss": "pass"})
         return reports
 
     def aggregate(self, name, paths):
@@ -229,6 +245,49 @@ class AggregateEvidenceTests(unittest.TestCase):
         markdown = (self.root / "combined/report.md").read_text()
         self.assertIn("| arm64 clean-archive | pass |", markdown)
         self.assertIn("| arm64 BayerRggb16 clean-archive | pass |", markdown)
+
+    def test_pre_beta_aggregate_stays_ineligible_even_with_all_passes(self):
+        reports = self.complete_reports(version=DEV_VERSION, **PRE_BETA)
+        output = self.root / "pre-beta-aggregate"
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(0, qualification.main(["aggregate", "--pre-beta-unattested", "--output", str(output),
+                                                    *map(str, reports.values())]))
+        data = json.loads((output / "report.json").read_text())
+        self.assertEqual("pre-beta-only", data["decision"])
+        self.assertEqual("pass", data["scenarios"]["power-loss"])
+        self.assertNotIn("siteChecklist", data)
+        for key, value in PRE_BETA.items():
+            self.assertEqual(value, data[key])
+            self.assertEqual(value, data["source"][key])
+        self.assertIn("MUST NOT be counted toward #1975 canary sign-off", stderr.getvalue())
+        markdown = (output / "report.md").read_text()
+        self.assertIn("v0.10.0-beta.1", markdown.split("## Scenario results")[0])
+        self.assertNotIn("## Site decision", markdown)
+
+    def test_pre_beta_reports_require_matching_opt_in_and_cannot_be_exported(self):
+        attested = self.release_report("attested", "amd64", {}, {})
+        pre_beta = self.release_report("pre-beta", "arm64", {}, {}, version=DEV_VERSION, **PRE_BETA)
+        output = self.root / "refused"
+        for command, inputs in ((["aggregate"], [attested, pre_beta]),
+                                (["aggregate", "--pre-beta-unattested"], [pre_beta, attested]),
+                                (["export-populated"], [pre_beta])):
+            with self.subTest(command=command), redirect_stderr(io.StringIO()), \
+                    self.assertRaisesRegex(QualificationError, "qualification mode"):
+                qualification.main([*command, "--output", str(output), *map(str, inputs)])
+            self.assertFalse(output.exists())
+
+        data = json.loads(pre_beta.read_text())
+        data["canarySignOffEligible"] = True
+        pre_beta.write_text(json.dumps(data))
+        with self.assertRaisesRegex(QualificationError, "qualification mode"):
+            evidence.aggregate_reports(output, [pre_beta], pre_beta_unattested=True)
+        self.assertFalse(output.exists())
+
+    def test_report_generation_rejects_partial_pre_beta_labels(self):
+        with self.assertRaisesRegex(QualificationError, "inconsistent pre-beta qualification labels"):
+            report(self.root, "release", "amd64", {"version": DEV_VERSION, "githubProvenance": "unattested-pre-beta"}, {}, {})
+        self.assertFalse((self.root / "report.json").exists())
 
     def test_pressure_or_archive_reports_cannot_supply_clean_local_coverage(self):
         reports = self.complete_reports()
@@ -904,6 +963,14 @@ class PowerLossWitnessTests(unittest.TestCase):
                     self.db.execute("UPDATE raw_captures SET payload_sha256=?", (checksum,))
                 with self.assertRaisesRegex(QualificationError, "invalid.*SHA-256"):
                     admissions(self.agent.admissions)
+
+    def test_verify_requires_witness_and_state_to_record_the_same_qualification_mode(self):
+        self.write_witness(self.admission, self.publication, self.checkpoint)
+        self.state["source"].update(PRE_BETA, version=DEV_VERSION)
+        with self.assertRaisesRegex(QualificationError, "witness does not name this installation"):
+            self.verify()
+        self.write_witness(self.admission, self.publication, self.checkpoint)
+        self.assertEqual("staging", self.verify()["recordedFaultWindow"])
 
     def test_verify_rejects_invalid_sha256_in_witness_or_recovered_journal(self):
         for checksum in ("G" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n", None):
@@ -1593,6 +1660,260 @@ class RestoreTests(unittest.TestCase):
 
 
 class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.runner = Mock(deadline=qualification.time.monotonic() + 60)
+
+    def write_release(self, parent, version=DEV_VERSION, *, tar_members=None):
+        stage = parent / "staged"
+        stage.mkdir(parents=True)
+        install = stage / "hvo-sky-install-linux-x64"
+        install.write_text("fixture installer")
+        catalog = stage / "hyg.bundle.tar.gz"
+        with tarfile.open(catalog, "w:gz") as bundle:
+            for name, kind in tar_members or (("hyg", tarfile.DIRTYPE), ("hyg/manifest.json", tarfile.REGTYPE)):
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                if member.isfile():
+                    member.size = 2
+                    bundle.addfile(member, io.BytesIO(b"{}"))
+                else:
+                    member.linkname = "../release"
+                    bundle.addfile(member)
+        archive = stage / f"skymonitor-cameraagent-{version}-linux-amd64.oci.tar"
+        archive.write_text("fixture image archive")
+        assets = [{"name": path.name, "kind": kind, "platform": platform, "size": path.stat().st_size,
+                   "sha256": digest(path)} for path, kind, platform in (
+                       (install, "installer", "linux-x64"), (catalog, "catalog", None),
+                       (archive, "image-archive", "linux-x64"))]
+        repository = "ghcr.io/hualapaivalley/skymonitor-cameraagent"
+        image_digest = "sha256:" + "b" * 64
+        silo_child, silo_config = CHILDREN["amd64"]
+        manifest = {"schemaVersion": 1, "version": version, "tag": f"v{version}", "prerelease": True,
+                    "repository": "https://github.com/HualapaiValley/HVO.SkyMonitor", "commit": "a" * 40,
+                    "created": "2026-12-04T01:00:00Z", "upgradeNotes": [], "assets": assets,
+                    "stateContracts": {"cameraAgent": {}}, "images": {
+                        "cameraAgent": {"repository": repository, "tag": version, "digest": image_digest,
+                                        "reference": f"{repository}:{version}@{image_digest}", "platforms": ["linux/amd64"],
+                                        "offlineArchives": [{"platform": "linux/amd64", "name": archive.name,
+                                                             "size": archive.stat().st_size, "sha256": digest(archive),
+                                                             "manifestDigest": "sha256:" + "c" * 64,
+                                                             "configDigest": "sha256:" + "d" * 64}]},
+                        "silo": {"repository": "docker.io/pgsty/silo", "digest": PIN, "platforms": [
+                            {"platform": "linux/amd64", "manifestDigest": silo_child, "configDigest": silo_config}]}}}
+        self.write_manifest(stage, manifest)
+        return stage, manifest
+
+    def write_manifest(self, stage, manifest):
+        (stage / "release.json").write_text(json.dumps(manifest))
+        (stage / "SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in sorted(stage.iterdir())
+                                                 if path.name != "SHA256SUMS"))
+
+    def acquire(self, stage, *, pre_beta=False, name="run"):
+        work = self.root / name
+        work.mkdir()
+        return verified_release(stage, self.runner, "amd64", work, pre_beta_unattested=pre_beta)
+
+    def test_default_requires_the_exact_prerelease_and_all_asset_and_oci_attestations(self):
+        stage, _ = self.write_release(self.root / "dev")
+        with self.assertRaisesRegex(QualificationError, "exact 0.10.0-beta.1 prerelease"):
+            self.acquire(stage, name="refused-development")
+        self.runner.run.assert_not_called()
+
+        stage, manifest = self.write_release(self.root / "beta", qualification.VERSION)
+        self.runner.run.side_effect = QualificationError("attestation unavailable")
+        with self.assertRaisesRegex(QualificationError, "attestation unavailable"):
+            self.acquire(stage, name="unattested-beta")
+        self.assertFalse((self.root / "unattested-beta/hyg").exists())
+
+        self.runner.run.reset_mock(side_effect=True)
+        _, staged, _, source = self.acquire(stage)
+        tag_ref = "refs/tags/v0.10.0-beta.1"
+        attestation = ["--repo", qualification.PROJECT, "--cert-identity",
+                       f"https://github.com/{qualification.PROJECT}/.github/workflows/release.yml@{tag_ref}",
+                       "--source-ref", tag_ref, "--source-digest", manifest["commit"], "--deny-self-hosted-runners"]
+        image = manifest["images"]["cameraAgent"]
+        self.assertEqual(
+            [call(["gh", "attestation", "verify", str(path), *attestation], seconds=180) for path in sorted(staged.iterdir())]
+            + [call(["gh", "attestation", "verify", f"oci://{image['repository']}@{image['digest']}",
+                     "--bundle-from-oci", *attestation], seconds=180)], self.runner.run.call_args_list)
+        self.assertEqual("verified", source["githubProvenance"])
+        self.assertNotIn("qualificationMode", source)
+
+    def test_pre_beta_acquires_pinned_release_without_attestation_and_isolates_catalog(self):
+        stage, manifest = self.write_release(self.root, tar_members=(("release", tarfile.DIRTYPE),
+                                                                    ("release/release.json", tarfile.REGTYPE)))
+        install, staged, catalog, source = self.acquire(stage, pre_beta=True)
+        self.runner.run.assert_not_called()
+        self.assertEqual(manifest, json.loads((staged / "release.json").read_text()))
+        self.assertEqual("{}", (catalog / "release.json").read_text())
+        self.assertEqual(digest(install), source["assetsSha256"][install.name])
+        self.assertEqual(digest(stage / "SHA256SUMS"), source["checksumsSha256"])
+        self.assertEqual(DEV_VERSION, source["version"])
+        self.assertEqual(manifest["commit"], source["commit"])
+        self.assertEqual(PRE_BETA, {key: source[key] for key in PRE_BETA})
+
+    def test_pre_beta_refuses_bad_file_sets_checksums_and_file_types(self):
+        for case, message in (("missing", "exactly the files"), ("extra", "exactly the files"),
+                              ("modified", "SHA-256 mismatch"), ("bad-checksum-list", "invalid release checksum list"),
+                              ("symlink", "asset must be a regular file"), ("directory", "asset must be a regular file"),
+                              ("symlink-sums", "SHA256SUMS must be a regular file")):
+            with self.subTest(case=case):
+                stage, _ = self.write_release(self.root / case)
+                install = stage / "hvo-sky-install-linux-x64"
+                if case in ("missing", "symlink", "directory"):
+                    install.unlink()
+                if case == "extra":
+                    (stage / "extra").touch()
+                elif case == "modified":
+                    install.write_text("changed fixture installer")
+                elif case == "bad-checksum-list":
+                    (stage / "SHA256SUMS").write_text("bad checksum\n")
+                elif case == "symlink":
+                    install.symlink_to(stage / "release.json")
+                elif case == "directory":
+                    install.mkdir()
+                elif case == "symlink-sums":
+                    sums = stage / "SHA256SUMS"
+                    target = stage.parent / sums.name
+                    sums.rename(target)
+                    sums.symlink_to(target)
+                with self.assertRaisesRegex(QualificationError, message):
+                    self.acquire(stage, pre_beta=True, name=f"run-{case}")
+        self.runner.run.assert_not_called()
+
+    def test_pre_beta_refuses_manifest_identity_or_inventory_mismatches(self):
+        for path, value, message in (
+                (("commit",), "a" * 39, "pinned source commit"),
+                (("commit",), "g" * 40, "pinned source commit"),
+                (("repository",), "https://example.test/other", "pinned source commit"),
+                (("schemaVersion",), True, "schema-1"),
+                (("tag",), "v0.10.0-beta.1", "development prerelease"),
+                (("version",), "0.10.0-dev.03", "development prerelease"),
+                (("prerelease",), False, "development prerelease"),
+                (("images", "silo", "digest"), "sha256:" + "e" * 64, "image digests"),
+                (("images", "cameraAgent", "digest"), "sha256:" + "x" * 64, "image digests"),
+                (("images", "cameraAgent", "repository"), "example.test/skymonitor-cameraagent", "image digests"),
+                (("images", "cameraAgent", "tag"), "latest", "image tag or pinned reference"),
+                (("assets", 0, "sha256"), "b" * 64, "asset inventory"),
+                (("assets", 0, "size"), 9, "asset inventory"),
+                (("assets",), [], "asset inventory")):
+            with self.subTest(path=path, value=value):
+                directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+                stage, manifest = self.write_release(directory)
+                entry = manifest
+                for key in path[:-1]:
+                    entry = entry[key]
+                entry[path[-1]] = value
+                image = manifest["images"]["cameraAgent"]
+                image["reference"] = f"{image['repository']}:{manifest['version']}@{image['digest']}"
+                self.write_manifest(stage, manifest)
+                with self.assertRaisesRegex(QualificationError, message):
+                    self.acquire(stage, pre_beta=True, name=f"run-{directory.name}")
+        self.runner.run.assert_not_called()
+
+    def test_pre_beta_refuses_unsafe_catalog_members_even_with_matching_checksums(self):
+        for index, member in enumerate((("../manifest.json", tarfile.REGTYPE), ("/manifest.json", tarfile.REGTYPE),
+                                        ("hyg/link", tarfile.SYMTYPE), ("hyg/link", tarfile.LNKTYPE),
+                                        ("hyg/pipe", tarfile.FIFOTYPE), ("hyg/manifest.json", tarfile.REGTYPE))):
+            with self.subTest(member=member):
+                stage, _ = self.write_release(self.root / str(index), tar_members=(
+                    ("hyg", tarfile.DIRTYPE), ("hyg/manifest.json", tarfile.REGTYPE), member))
+                with self.assertRaisesRegex(QualificationError, "unsafe star catalog archive"):
+                    self.acquire(stage, pre_beta=True, name=f"run-{index}")
+        self.runner.run.assert_not_called()
+
+    def test_pre_beta_arm_and_verify_keep_mode_and_revalidate_assets_before_restart(self):
+        stage, _ = self.write_release(self.root)
+        run = self.root / "run"
+        socket = self.root / "docker.sock"
+        socket.touch()
+        common = ["--root", str(run), "--release-dir", str(stage), "--docker-socket", str(socket)]
+        flag = "--pre-beta-unattested"
+        witness = self.root / "witness.jsonl"
+        arm_evidence = self.root / "arm-evidence"
+        verify_evidence = self.root / "verify-evidence"
+        boot = self.root / "boot-id"
+        boot.write_text("before-cut\n")
+        docker = Mock(native_arch=Mock(return_value="amd64"))
+        agent = Mock(admissions=run / "journal.db")
+        agent.sample.side_effect = [[], KeyboardInterrupt]
+        installed = Mock(return_value=(agent, "silo", {"osync": "on"}, "image"))
+        verify = Mock(return_value={"recordedFaultWindow": "staging"})
+        cleanup = Mock()
+        self.enterContext(patch.multiple(
+            qualification, check_root=Mock(return_value=run), require_nvme=Mock(), BOOT_ID=boot,
+            Docker=Mock(return_value=docker), Commands=Mock(return_value=self.runner),
+            installer=Mock(), installed_agent=installed, installed_application=Mock(return_value="app"),
+            campaign_installation=Mock(return_value={}), installed_camera_fixture=Mock(return_value={}),
+            verify=verify, cleanup_run=cleanup))
+
+        arm_args = [*common, flag, "--phase", "arm", "--camera-config", "fixture", "--fault-window", "staging",
+                    "--witness", "-", "--output", str(arm_evidence)]
+        stderr = io.StringIO()
+        # Preserve the simulated interrupted installation for the post-boot checks.
+        with witness.open("x") as stream, redirect_stdout(stream), redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
+            qualification.main(arm_args)
+        state_path = run / "state.json"
+        state = json.loads(state_path.read_text())
+        original_source = state["source"].copy()
+        header = next(Witness.events(witness))
+        self.assertEqual(original_source, header["source"])
+        self.assertEqual(PRE_BETA, {key: original_source[key] for key in PRE_BETA})
+        self.assertIn("MUST NOT be counted toward #1975 canary sign-off", stderr.getvalue())
+        self.assertIn("unattested", (run / "installer.log").read_text())
+        self.assertTrue(all(evidence.pre_beta_labels_match(row) for row in witness_lines(arm_evidence / "events.jsonl")))
+
+        installed.reset_mock()
+        cleanup.reset_mock()
+        boot.write_text("after-cut\n")
+        verify_args = [*common, "--phase", "verify", "--fault-utc", "2026-12-04T01:01:00Z", "--witness", str(witness),
+                       "--output", str(verify_evidence)]
+        with self.assertRaisesRegex(QualificationError, "qualification mode differs from arm"):
+            qualification.main(verify_args)
+        state["source"] = {**{key: value for key, value in original_source.items() if key not in PRE_BETA},
+                           "githubProvenance": "verified", "version": qualification.VERSION}
+        state_path.write_text(json.dumps(state))
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(QualificationError, "qualification mode differs from arm"):
+            qualification.main([*verify_args, flag])
+        state["source"] = original_source
+        state_path.write_text(json.dumps(state))
+        self.assertFalse(verify_evidence.exists())
+        installed.assert_not_called()
+
+        install = stage / "hvo-sky-install-linux-x64"
+        original = install.read_bytes()
+        install.write_bytes(b"tampered after arm")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(QualificationError, "SHA-256 mismatch"):
+            qualification.main([*verify_args, flag])
+        installed.assert_not_called()
+        cleanup.assert_not_called()
+        self.assertTrue(state_path.is_file())
+        self.assertFalse(list(run.glob(".verify-release-*")))
+        self.assertTrue(all(evidence.pre_beta_labels_match(row) for row in witness_lines(verify_evidence / "events.jsonl")))
+
+        install.write_bytes(original)
+        verify_args[verify_args.index(str(verify_evidence))] = str(self.root / "retry-evidence")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(0, qualification.main([*verify_args, flag]))
+        self.assertTrue(installed.call_args.kwargs["start"])
+        self.assertEqual(original_source, verify.call_args.args[1]["source"])
+        cleanup.assert_called_once()
+        self.runner.run.assert_not_called()
+        data = json.loads((self.root / "retry-evidence/report.json").read_text())
+        self.assertEqual(PRE_BETA, {key: data[key] for key in PRE_BETA})
+        self.assertEqual("pre-beta-only", data["decision"])
+        self.assertIn("MUST NOT be counted toward #1975 canary sign-off", (self.root / "retry-evidence/report.md").read_text())
+
+    def test_pre_beta_opt_in_requires_full_flag_and_installed_release(self):
+        common = ["--root", "run", "--output", "results"]
+        for invocation in (("--local-build", "--smoke", "--pre-beta-unattested"),
+                           ("--release-dir", "assets", "--camera-config", "fixture", "--pre-beta")):
+            with self.subTest(invocation=invocation), self.assertRaisesRegex(QualificationError, "explicit"):
+                arguments([*common, *invocation])
+        self.assertFalse(arguments([*common, "--release-dir", "assets", "--camera-config", "fixture"]).pre_beta_unattested)
+
     def test_checksum_path_traversal_is_refused_before_attestation_or_install(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent)

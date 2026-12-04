@@ -66,6 +66,13 @@ SCENARIOS = ("clean-local", "clean-archive", "degraded-cold-boot", "concurrent-r
              "compression-comparison", "same-route-tcp")
 POWER_LOSS_WINDOWS = ("admission", "staging", "object-write", "group-commit")
 RELEASE_IDENTITY_FIELDS = ("version", "commit", "imageIndexDigest", "checksumsSha256", "githubProvenance")
+PRE_BETA_LABELS = {"githubProvenance": "unattested-pre-beta", "qualificationMode": "pre-beta-unattested",
+                   "canarySignOffEligible": False}
+PRE_BETA_MODE_FIELDS = {"qualificationMode", "canarySignOffEligible"}
+PRE_BETA_NOTICE = ("Pre-beta unattested run. MUST NOT be counted toward #1975 canary sign-off. "
+                   "Re-confirm on the final attested v0.10.0-beta.1 release.")
+_PRERELEASE_IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+PRE_BETA_VERSION = re.compile(rf"{re.escape(VERSION.split('-')[0])}-dev(?:\.{_PRERELEASE_IDENTIFIER})*")
 CAMERA_PIXEL_FORMATS = ("Mono16", "BayerRggb16")
 POPULATED_PROFILES = {
     ("Mono16", "clean-local"): "monoLocal",
@@ -105,15 +112,32 @@ def percentile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1] if values else None
 
 
+def pre_beta_labels_match(record):
+    return (record.get("githubProvenance") == PRE_BETA_LABELS["githubProvenance"] and
+            record.get("qualificationMode") == PRE_BETA_LABELS["qualificationMode"] and
+            record.get("canarySignOffEligible") is False)
+
+
+def release_mode_matches(source, pre_beta_unattested):
+    if not isinstance(source, dict):
+        return False
+    if pre_beta_unattested:
+        version = source.get("version")
+        return (isinstance(version, str) and len(version) <= 128 and PRE_BETA_VERSION.fullmatch(version) and
+                pre_beta_labels_match(source))
+    return source.get("githubProvenance") == "verified" and PRE_BETA_MODE_FIELDS.isdisjoint(source)
+
+
 class Ledger:
-    def __init__(self, path, *, stdout=False, exclusive=True):
+    def __init__(self, path, *, stdout=False, exclusive=True, labels=None):
         self.output = path.open("x" if exclusive else "a", encoding="utf-8") if path else None
         self.stdout = stdout
+        self.labels = labels
         if path:
             sync_directory(path.parent)
 
     def write(self, row):
-        line = encode(row) + "\n"
+        line = encode({**row, **self.labels} if self.labels else row) + "\n"
         if self.output:
             self.output.write(line)
             self.output.flush()
@@ -293,7 +317,7 @@ def report_data(mode, architecture, source, metrics, scenarios):
         meets = value is not None and (value <= limit if direction == "max" else value >= limit)
         checks[name] = {"value": value, "direction": direction, "limit": limit,
                         "status": "missing" if value is None else "pass" if meets else "fail"}
-    return {
+    result = {
         "format": FORMAT, "mode": mode, "architecture": architecture, "source": source,
         "budgets": checks, "observations": metrics,
         "scenarios": {name: scenarios.get(name, "missing") for name in SCENARIOS}, "baseline": BASELINE,
@@ -305,6 +329,12 @@ def report_data(mode, architecture, source, metrics, scenarios):
             "executeProductionWork": "operations",
         },
     }
+    if (not PRE_BETA_MODE_FIELDS.isdisjoint(source) or
+            source.get("githubProvenance") == PRE_BETA_LABELS["githubProvenance"]):
+        require(release_mode_matches(source, True), "report source has inconsistent pre-beta qualification labels")
+        result.update(PRE_BETA_LABELS, decision="pre-beta-only")
+        del result["siteChecklist"]
+    return result
 
 
 def report(output, mode, architecture, source, metrics, scenarios):
@@ -318,7 +348,7 @@ def combined_status(states):
     return next((state for state in ("pass", "same-daemon-pass", "insufficient-overlap") if state in observed), "missing")
 
 
-def native_reports(paths):
+def native_reports(paths, *, pre_beta_unattested=False):
     """Read each report once so its provenance and artifact hash describe the same bytes."""
     seen = set()
     source = None
@@ -334,11 +364,14 @@ def native_reports(paths):
                 all(isinstance(status, str) for status in run["scenarios"].values()),
                 "aggregate inputs must be native release reports")
         identity = {name: run["source"].get(name) for name in RELEASE_IDENTITY_FIELDS}
+        require(release_mode_matches(run["source"], pre_beta_unattested) and
+                (pre_beta_labels_match(run) if pre_beta_unattested else PRE_BETA_LABELS.keys().isdisjoint(run)),
+                "aggregate inputs must match the requested qualification mode (attested release or explicitly pre-beta unattested)")
         require(all(isinstance(value, str) and value for value in identity.values()) and
-                identity["githubProvenance"] == "verified" and re.fullmatch("[0-9a-f]{40}", identity["commit"]) and
+                re.fullmatch("[0-9a-f]{40}", identity["commit"]) and
                 HASH.fullmatch(identity["checksumsSha256"]) and
                 re.fullmatch("sha256:[0-9a-f]{64}", identity["imageIndexDigest"]),
-                "aggregate inputs must identify their attested release")
+                "aggregate inputs must identify their pinned release")
         if source is None:
             source = identity
         require(source == identity, "aggregate reports identify different releases")
@@ -597,14 +630,16 @@ def export_populated(output, paths):
         raise
 
 
-def aggregate_reports(output, paths):
-    """Combine exact-release reports, including supplemental measurements in the same format."""
+def aggregate_reports(output, paths, *, pre_beta_unattested=False):
+    """Combine reports for one release and qualification mode."""
     runs, fingerprints = [], []
-    for run, sha256, _ in native_reports(paths):
+    for run, sha256, _ in native_reports(paths, pre_beta_unattested=pre_beta_unattested):
         runs.append(run)
         fingerprints.append({"architecture": run["architecture"], "sha256": sha256,
                              "cameraPixelFormat": run["source"].get("cameraPixelFormat")})
     source = {name: runs[0]["source"][name] for name in RELEASE_IDENTITY_FIELDS}
+    if pre_beta_unattested:
+        source.update(PRE_BETA_LABELS)
     metrics = least_favorable([run["observations"] for run in runs], BUDGETS)
 
     scenarios = {name: combined_status(run["scenarios"].get(name) for run in runs) for name in SCENARIOS}
@@ -630,7 +665,7 @@ def aggregate_reports(output, paths):
     result.update(coverage=coverage, cameraPixelFormatCoverage=pixel_coverage, reports=fingerprints)
     pixel_statuses = (status for formats in pixel_coverage.values() for profiles in formats.values()
                       for status in profiles.values())
-    if (all(status == "pass" for status in scenarios.values()) and
+    if (not pre_beta_unattested and all(status == "pass" for status in scenarios.values()) and
             all(status == "pass" for cases in coverage.values() for status in cases.values()) and
             all(status == "pass" for status in pixel_statuses) and
             all(item["status"] == "pass" for item in result["budgets"].values())):
@@ -643,9 +678,12 @@ def aggregate_reports(output, paths):
 def write_report(output, result):
     create_file(output / "report.json", json.dumps(result, indent=2, sort_keys=True) + "\n")
     platform = f", native **{result['architecture']}**" if result["architecture"] else ""
-    lines = ["# CameraAgent Silo qualification", "", f"Mode **{result['mode']}**{platform}.",
-             f"Result **{result['decision']}**.", "", "## Scenario results", "",
-             "| Scenario | Result |", "| --- | --- |"]
+    pre_beta = pre_beta_labels_match(result)
+    lines = ["# CameraAgent Silo qualification", ""]
+    if pre_beta:
+        lines += [f"> **{PRE_BETA_NOTICE}**", ""]
+    lines += [f"Mode **{result['mode']}**{platform}.", f"Result **{result['decision']}**.", "",
+              "## Scenario results", "", "| Scenario | Result |", "| --- | --- |"]
     lines.extend(f"| {name} | {state} |" for name, state in result["scenarios"].items())
     if "coverage" in result:
         lines += ["", "## Architecture and fault coverage", "", "| Required evidence | Result |", "| --- | --- |"]
@@ -659,10 +697,12 @@ def write_report(output, result):
     lines.extend(observation_rows(result["observations"]))
     lines += ["", "## Epic baseline", "", "| Measurement | Recorded baseline |", "| --- | ---: |"]
     lines.extend(f"| {name} | {value if value is not None else 'unmeasured'} |" for name, value in sorted(BASELINE.items()))
-    lines += ["", "## Site decision", ""]
-    if result["mode"] != "aggregate":
-        lines.append("- Use `qualify:cameraagent-silo aggregate --help` to combine native reports for the same release.")
-    lines += ["- Link accepted centered-pipeline evidence and list open reconciliation cases.",
-              "- Obtain explicit site go-ahead from the product owner.",
-              "- Operations executes the production work after site go-ahead.", ""]
+    if not pre_beta:
+        lines += ["", "## Site decision", ""]
+        if result["mode"] != "aggregate":
+            lines.append("- Use `qualify:cameraagent-silo aggregate --help` to combine native reports for the same release.")
+        lines += ["- Link accepted centered-pipeline evidence and list open reconciliation cases.",
+                  "- Obtain explicit site go-ahead from the product owner.",
+                  "- Operations executes the production work after site go-ahead."]
+    lines.append("")
     create_file(output / "report.md", "\n".join(lines))
