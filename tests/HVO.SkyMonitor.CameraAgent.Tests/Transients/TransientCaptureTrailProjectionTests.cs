@@ -15,7 +15,7 @@ public sealed partial class TransientWorkerRuntimeTests
         try
         {
             using var provider = CreateProvider(root);
-            var config = CreateConfiguration(width: 192, height: 192);
+            var config = CreateConfiguration(width: 320, height: 320);
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(config);
             var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
             await StageVirtualFramesAsync(provider, config, epoch, 7, crowdedFrameCandidates: 48).ConfigureAwait(false);
@@ -41,6 +41,7 @@ public sealed partial class TransientWorkerRuntimeTests
             Assert.IsFalse(background.Incomplete);
             Assert.IsEmpty(background.Trails);
 
+            Assert.IsTrue(await store.IsCausalWindowCompleteAsync(config.AgentId!, 5, token).ConfigureAwait(false));
             Assert.IsTrue(await worker.ProcessCandidateAsync(token).ConfigureAwait(false));
             var allocations = await store.ReadAllocationsAsync(raw[0].Runtime.RawCaptureRowId, token).ConfigureAwait(false);
             var refined = Assert.ContainsSingle(allocations.Where(slot => slot.ObservationExtraction is not null)).ObservationExtraction!;

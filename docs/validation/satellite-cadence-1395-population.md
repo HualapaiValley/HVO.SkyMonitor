@@ -455,6 +455,112 @@ canonical parser and SQLite journal allow 2 MiB for 48 candidates × 64 tracks,
 including all 3,072 compared alternatives. Earlier V1 assessment and extraction
 receipts keep their canonical bytes. [Association contract](../contracts/causal-satellite-association-v1.md) · [Measured trails contract](../contracts/cameraagent-measured-transient-layer-v1.md)
 
+The paired W1 comparison uses the workload and deadline rule above on Linux
+x64 with the shared heavy-gate lock. Both revisions include the #2354 SGP4
+initialization cache. The candidate changes the association capacity on this
+workload, which already used the expanded prediction and extraction profiles.
+The timing endpoint is the fixture's verified local file readback. Installed
+worker, SQLite and review behavior have separate regression coverage.
+
+The dense Processing Unit fixture serialized 48 measured candidates against
+64 qualifying tracks into 1,659,103 canonical bytes. It reopened every one of
+the 3,072 comparisons byte-for-byte and exercised refusals at 49 candidates,
+65 tracks, and one byte above the 2 MiB limit. A separate SQLite regression
+reopens a dense assessment after restarting the journal and verifies that
+review exposes all 64 alternatives for the selected candidate.
+
+#### Same-host W1 results
+
+The pre-adoption revision was `3ae65f03438cd0beb50cc6e81ced7078325e2def`.
+The measured adoption source was `a021d1cf05241f8ca9510c5b7693b81d94e1e890`.
+Both ran Release with SDK 10.0.402 and runtime 10.0.15 on an Intel Core
+i9-14900K with 16 exposed logical CPUs, Ubuntu 24.04.5 LTS, Linux
+6.8.0-151-generic and ext4. The runtime reported 15,622,929,408 available
+memory bytes. All 28 raw frame hashes agreed within each run and across both
+revisions. Both active surveys visited 368,588 object-exposures with zero
+incomplete batches.
+
+| W1 measurement | Before, disabled | After, disabled | Before, enabled | After, enabled |
+| --- | ---: | ---: | ---: | ---: |
+| Terminal status before next arrival | 26/26 | 26/26 | 26/26 | 26/26 |
+| Complete result before next arrival | 26/26 | 26/26 | 12/26 | 12/26 |
+| Causal deadline misses | 0/26 | 0/26 | 14/26 | 14/26 |
+| Terminal p50 / p95 / max, ms | 622.4 / 799.1 / 810.1 | 546.8 / 581.0 / 618.0 | 1,272.0 / 1,466.8 / 1,539.5 | 1,105.2 / 1,235.2 / 1,301.2 |
+| Complete p50 / max, ms | 622.4 / 810.1 | 546.8 / 618.0 | 1,253.1 / 1,539.5 | 1,103.8 / 1,301.2 |
+| Actual inter-arrival range, ms | 4,921.1–5,035.3 | 4,938.0–5,006.9 | 4,979.9–5,029.2 | 4,977.0–5,008.2 |
+| Readout after the 1,000 ms shutter, ms | 64.8–164.1 | 57.2–133.3 | 56.2–95.1 | 52.3–86.4 |
+| Complete publications per second | 0.20017 | 0.20013 | 0.09234 | 0.09233 |
+| Process CPU, s | 24.15 | 19.46 | 38.14 | 32.46 |
+| Managed allocation volume, bytes | 2,005,430,856 | 2,002,202,040 | 29,440,243,736 | 29,541,134,744 |
+| Peak sampled working set, bytes | 474,017,792 | 458,358,784 | 467,320,832 | 561,594,368 |
+| Logical read / write bytes | 382,698,974 / 132,996,352 | 382,699,040 / 132,996,409 | 386,175,742 / 136,473,109 | 389,585,847 / 139,883,221 |
+| Admitted and unsettled, peak / oldest ms | 1 / 728.1 | 1 / 554.4 | 1 / 1,497.5 | 1 / 1,220.3 |
+| Drain after sentinel, ms | 3.59 | 3.68 | 0.51 | 0.61 |
+
+Each arm drained to zero. P95 uses 26 terminal samples. The enabled complete
+series has 12 samples, below the p95 minimum of 20. The disabled arm was also
+faster on the second run, so this comparison cannot isolate a latency gain from
+adoption. The enabled arm wrote 3,410,112 more logical bytes and used about
+90 MiB more peak sampled working set.
+
+| Crowded exposure | Survey visible / configured tracks (both runs) | Candidates (both runs) | Prior assessment | After compared alternatives / canonical bytes | Configured SVG and status readback before → after, ms |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 4 | 1,394 / 48 | 31 | `TrackLimit` | 1,488 / 838,522 | 1,331.9 → 1,225.5 |
+| 5 | 1,389 / 48 | 35 | `CandidateLimit` | 1,680 / 939,668 | 1,442.2 → 1,235.2 |
+| 17 | 1,394 / 48 | 24 | `TrackLimit` | 1,152 / 663,403 | 1,296.0 → 1,190.6 |
+| 18 | 1,392 / 48 | 37 | `CandidateLimit` | 1,776 / 998,826 | 1,386.6 → 1,198.4 |
+
+All four crowded exposures now reach `Compared` for the configured targets.
+They retain 6,096 ranked alternatives in total. Each crowded candidate returns
+`Unidentified / NoPlausibleTrack` under the existing geometric thresholds.
+Across measured exposures, both runs detected 164 of 204 optical signals and
+returned 7 correct satellite IDs out of 200, with zero false satellite IDs.
+The crowded subset detected 122 of 160 signals and returned zero correct IDs.
+The four crowded results remain `population-incomplete` because the survey's
+visible population exceeds the configured coverage. Ten deliberately degraded
+exposures also remain incomplete. All 14 count against the five-second gate.
+
+The Manual selection passed 1/1 at each revision. All 315 entries in each
+`SHA256SUMS` verified, including the four crowded diagnostic SVGs.
+
+| SHA-256 | Before adoption | After adoption |
+| --- | --- | --- |
+| `manifest.json` | `3D0F51F59A715502342391940312F5BD23416BC7BDF7D8CF3F16AB51CA4706C9` | `0BFF2B409D0F78AC57B4401F6FB7CD4B47907C55F5A7EA27DD4EF6F33888A38E` |
+| `results.json` | `D5CD654A3D56723F13138702FCE8104985EA8E0E684C059326EEFEE6E6C53395` | `A3C42B91C076E1640DA59D5948B2935265048E937305590FB91A9EFEF934A443` |
+| `SHA256SUMS` | `ED5C33F45A59AB2F2BF43E00CF8A3DE439DCB37DD1779B226F5749F55D1DAD5D` | `3E4C803B0C507D921CE27DB94986D0761B1C270C56C167AB183CE08962540F78` |
+| Release test assembly | `2D0FEF54892F896D84EFB64052C212FFD1F1F1C91A22F357936C14398D1DFD72` | `B1F0FA740C5EE035F8EB9D722BDCC834CF096CA4888E8A944D19986334E01830` |
+
+#### Reproduction
+
+Run the following from each measured source revision. The disabled and enabled
+arms of each run share its executable. The benchmark records the exact inputs,
+test assembly digest and runtime in its manifest.
+
+```bash
+(
+set -euo pipefail
+export TMPDIR="$(mktemp -d /tmp/pXXXXX)" MSBUILDDISABLENODEREUSE=1
+chmod 0700 "$TMPDIR"
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$TMPDIR"' EXIT
+test "${#TMPDIR}" -le 12
+test "$(dotnet --version)" = 10.0.402
+unset DOCKER_HOST
+export HVO_1395_EVIDENCE_ROOT="$TMPDIR/evidence"
+export HVO_1395_BASELINE=3ae65f03438cd0beb50cc6e81ced7078325e2def
+export HVO_1395_CANDIDATE="$(git rev-parse HEAD)"
+export HVO_1395_HARDWARE='Intel Core i9-14900K, 16 exposed logical CPUs, Linux x64, ext4'
+mkdir "$HVO_1395_EVIDENCE_ROOT"
+gate=/tmp/hvo-heavy-gate.lock
+flock --close "$gate" dotnet build HVO.SkyMonitor.v9.slnx -c Release -warnaserror
+flock --close "$gate" dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests -c Release --no-build \
+  --filter 'TestCategory=Manual&FullyQualifiedName~SatellitePopulationPerformanceTests' \
+  --results-directory "$HVO_1395_EVIDENCE_ROOT" --logger 'trx;LogFileName=population.trx'
+for run in "$HVO_1395_EVIDENCE_ROOT"/population-*; do
+  (cd "$run" && sha256sum -c SHA256SUMS)
+done
+)
+```
+
 ### Remaining dependencies
 
 - Full-catalog coverage requires a bounded selection or batching contract

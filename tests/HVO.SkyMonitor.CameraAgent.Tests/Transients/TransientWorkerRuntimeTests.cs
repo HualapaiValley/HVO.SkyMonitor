@@ -555,7 +555,7 @@ public sealed partial class TransientWorkerRuntimeTests
         {
             using var provider = CreateProvider(root, required: required);
             var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
-            var cameraConfiguration = CreateConfiguration(width: 192, height: 192);
+            var cameraConfiguration = CreateConfiguration(width: 320, height: 320);
             provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(cameraConfiguration);
             await StageVirtualFramesAsync(provider, cameraConfiguration, epoch, 7, crowdedFrameCandidates: 49).ConfigureAwait(false);
             var stagedBacklog = (await provider.GetRequiredService<ICaptureLaneStore>()
@@ -2049,8 +2049,9 @@ public sealed partial class TransientWorkerRuntimeTests
                         var horizontal = (column + row) % 2 == 0;
                         for (var sample = 0; sample < 4; sample++)
                         {
-                            var x = 32 + column * 16 + (horizontal ? sample + 1 : 3);
-                            var y = 48 + row * 16 + (horizontal ? 3 : sample + 1);
+                            // Keep the grid inside the circular field and each streak beyond the 24-pixel association gap.
+                            var x = 48 + column * 32 + (horizontal ? sample + 1 : 3);
+                            var y = 64 + row * 32 + (horizontal ? 3 : sample + 1);
                             BinaryPrimitives.WriteUInt16LittleEndian(
                                 new Span<byte>(pixels, y * strideBytes + x * 2, 2),
                                 10_000);

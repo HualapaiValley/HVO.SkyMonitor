@@ -387,7 +387,9 @@ public sealed class CausalSatelliteAssociationContract530Tests
         Assert.IsGreaterThan(1024 * 1024, bytes.Length);
         Assert.IsLessThanOrEqualTo(CausalSatelliteAssociationJson.MaximumAssessmentBytes, bytes.Length);
         CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(reopened));
-        CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(AssessProduct(Population(tracks.Reverse().ToArray()), input)));
+        var reordered = AssessProduct(Population(tracks.Reverse().ToArray()), input);
+        Assert.AreNotEqual(assessment.Prediction.PredictionSha256, reordered.Prediction.PredictionSha256);
+        CollectionAssert.AreEqual(bytes, CausalSatelliteAssociationJson.Serialize(reordered with { Prediction = assessment.Prediction }));
         TestContext.WriteLine($"48 observations × 64 tracks = 3,072 retained comparisons, {bytes.Length} canonical assessment bytes.");
 
         var over = AssessProduct(Population([.. tracks, Parallel(65, 0)]), input);

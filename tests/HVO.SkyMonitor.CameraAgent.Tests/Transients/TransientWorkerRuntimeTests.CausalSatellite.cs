@@ -1370,7 +1370,7 @@ public sealed partial class TransientWorkerRuntimeTests
         var root = Path.Combine(Path.GetTempPath(), "hvo530", Guid.NewGuid().ToString("N"));
         var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
         var clock = new ExposureTestTimeProvider(epoch.AddMinutes(1));
-        var config = CreateConfiguration(width: 192, height: 192);
+        var config = CreateConfiguration(width: 320, height: 320);
         var token = CancellationToken.None;
         try
         {
