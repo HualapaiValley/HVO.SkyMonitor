@@ -17,11 +17,12 @@ now adds paired W1/W2 measurements combining installed stock Silo
 (`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the full 16,754-object orbital
 survey, crowded-sky 64-track/48-candidate limits, six deliberately degraded
 exposures, and ordinary retention/refresh/planning contention—along with the
-bounded batch-verification fix that reduced `W2 satellite` healthy misses from
-5/19 to 0/19, terminal max from 9.473 s to 3.640 s, and OS `VmHWM` from
-1.559 GiB to 1.457 GiB (while recording an open W2 baseline `MINIO_FS_OSYNC=on`
-ext4 writeback tail sensitivity of 2–3/25 misses). The short installed runs and
-code audit below document the earlier baseline gap.
+atomic batch-reservation fix that reduced `W2 satellite` healthy misses from
+3/19 to 0/19 (both installed-only and strict combined-with-survey), terminal
+max from 7.595 s to 3.413 s, and `W2 baseline` healthy misses from 3/25 to
+0/25 (while recording strict combined-with-survey `IncompleteInterval` survey
+batches of 1–2/19 on `W1 satellite` and host-dependent `VmHWM` headroom). The
+short installed runs and code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with

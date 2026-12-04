@@ -294,24 +294,32 @@ internal sealed class TransientWorkerService(
         var sources = extraction.OrderedSources.Select(static item => item.Source).ToArray();
         var extractionPayload = TransientCandidateExtractionJson.Serialize(extraction);
         var extractionSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(extractionPayload));
-        var sqliteJournal = candidateJournal as SqliteTransientCandidateJournal;
-        var verifiedSources = sqliteJournal is null ? null : new HashSet<SqliteTransientCandidateJournal.VerifiedTransientSource>();
+        var reservations = new TransientCandidateReservation[allocations.Count];
         for (var index = 0; index < allocations.Count; index++)
         {
             var slot = allocations[index];
             var candidate = extraction.Candidates[index];
             if (slot.SlotOrdinal != index || slot.CandidateId != candidate.CandidateId || slot.EventId != candidate.EventId)
                 throw new InvalidDataException("Causal candidate does not match its allocated slot.");
-            var reservation = new TransientCandidateReservation(slot.CandidateId, slot.EventId, frame.AgentId, sources);
-            if (sqliteJournal is not null && verifiedSources is not null)
+            reservations[index] = new TransientCandidateReservation(slot.CandidateId, slot.EventId, frame.AgentId, sources);
+        }
+
+        if (candidateJournal is SqliteTransientCandidateJournal sqliteJournal)
+        {
+            await sqliteJournal.ReserveBatchAsync(reservations, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            for (var index = 0; index < reservations.Length; index++)
             {
-                await sqliteJournal.ReserveWithBatchVerificationAsync(reservation, verifiedSources, cancellationToken)
-                    .ConfigureAwait(false);
+                await candidateJournal.ReserveAsync(reservations[index], cancellationToken).ConfigureAwait(false);
             }
-            else
-            {
-                await candidateJournal.ReserveAsync(reservation, cancellationToken).ConfigureAwait(false);
-            }
+        }
+
+        for (var index = 0; index < allocations.Count; index++)
+        {
+            var slot = allocations[index];
+            var candidate = extraction.Candidates[index];
             await store.PersistCausalExtractionAsync(slot.CandidateId, extractionPayload, extractionSha256, cancellationToken)
                 .ConfigureAwait(false);
             await candidateJournal.PersistCandidateAsync(slot.CandidateId, slot.EventId, candidate, cancellationToken).ConfigureAwait(false);

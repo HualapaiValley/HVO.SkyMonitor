@@ -505,6 +505,29 @@ internal static class CombinedCadenceQualificationSupport
             started, completed, Stopwatch.GetElapsedTime(started, completed).TotalMilliseconds);
     }
 
+    internal static string ReadHardwareDescription()
+    {
+        if (Environment.GetEnvironmentVariable("HVO_1395_HARDWARE") is { Length: > 0 } configured)
+            return configured;
+        string? cpu = null;
+        const string cpuInfoPath = "/proc/cpuinfo";
+        if (File.Exists(cpuInfoPath))
+        {
+            foreach (var line in File.ReadLines(cpuInfoPath))
+            {
+                if (!line.StartsWith("model name", StringComparison.Ordinal)) continue;
+                var colon = line.IndexOf(':', StringComparison.Ordinal);
+                if (colon >= 0)
+                {
+                    cpu = line[(colon + 1)..].Trim();
+                    break;
+                }
+            }
+        }
+        return FormattableString.Invariant(
+            $"{cpu ?? System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString()} ({Environment.ProcessorCount} logical CPUs), {System.Runtime.InteropServices.RuntimeInformation.OSDescription}");
+    }
+
     internal static long? ReadLinuxVmHwmBytes()
     {
         const string statusPath = "/proc/self/status";
@@ -530,6 +553,59 @@ internal static class CombinedCadenceQualificationSupport
     internal static bool IsCausalMiss(bool scored, bool complete, double? elapsedMs, double? nextArrivalMs) =>
         scored && (!complete || !elapsedMs.HasValue || !nextArrivalMs.HasValue ||
             elapsedMs.Value >= nextArrivalMs.Value || elapsedMs.Value >= Cadence.TotalMilliseconds);
+
+    internal static bool IsInstalledFrameComplete(
+        bool terminalObserved,
+        bool rawPublished,
+        bool sceneCompleted,
+        bool detectionSucceeded,
+        bool satellites,
+        string? satelliteStatus,
+        bool layerNodeCompleted,
+        bool overlayVerified,
+        bool requiresAssessment,
+        CausalSatelliteReason? assessmentReason) =>
+        terminalObserved &&
+        rawPublished &&
+        sceneCompleted &&
+        detectionSucceeded &&
+        (!satellites || (string.Equals(satelliteStatus, "Complete", StringComparison.Ordinal) &&
+            layerNodeCompleted &&
+            overlayVerified &&
+            (!requiresAssessment || assessmentReason == CausalSatelliteReason.Compared)));
+
+    internal static CombinedSurveyScore EvaluateCombinedWithSurvey(
+        bool satellites,
+        bool scored,
+        bool installedComplete,
+        double? installedTerminalMs,
+        FullPopulationSurveySummary? survey,
+        double? surveyCompleteMs,
+        double? nextArrivalMs)
+    {
+        if (!satellites)
+        {
+            return new(false, false, null, false);
+        }
+
+        var surveyComplete = survey is not null &&
+            survey.Requested > 0 &&
+            survey.Visited == survey.Requested &&
+            survey.IncompleteBatches == 0 &&
+            surveyCompleteMs.HasValue;
+        var combinedMs = surveyComplete && installedTerminalMs.HasValue
+            ? Math.Max(installedTerminalMs.Value, surveyCompleteMs!.Value)
+            : (double?)null;
+        var completeWithSurvey = installedComplete && surveyComplete;
+        var missed = IsCausalMiss(scored, completeWithSurvey, combinedMs, nextArrivalMs);
+        return new(surveyComplete, completeWithSurvey, combinedMs, missed);
+    }
+
+    internal readonly record struct CombinedSurveyScore(
+        bool SurveyComplete,
+        bool CompleteWithSurvey,
+        double? CombinedWithSurveyMs,
+        bool MissedCombinedWithSurvey);
 
     internal static async Task<string> WriteJsonAsync<T>(string path, T value, CancellationToken token)
     {

@@ -53,6 +53,88 @@ public sealed class SatelliteCadenceCombinedQualificationUnitTests
     }
 
     [TestMethod]
+    public void InstalledFrameCompletenessRequiresReopenedOverlayArtifactWhenSatellitesEnabled()
+    {
+        Assert.IsTrue(IsInstalledFrameComplete(
+            terminalObserved: true, rawPublished: true, sceneCompleted: true, detectionSucceeded: true,
+            satellites: true, satelliteStatus: "Complete", layerNodeCompleted: true, overlayVerified: true,
+            requiresAssessment: true, assessmentReason: CausalSatelliteReason.Compared));
+
+        // Layer node Completed without reopening and validating the capture-bound overlay cannot be credited.
+        Assert.IsFalse(IsInstalledFrameComplete(
+            terminalObserved: true, rawPublished: true, sceneCompleted: true, detectionSucceeded: true,
+            satellites: true, satelliteStatus: "Complete", layerNodeCompleted: true, overlayVerified: false,
+            requiresAssessment: true, assessmentReason: CausalSatelliteReason.Compared));
+
+        // Baseline arm (satellites disabled) does not require a satellite overlay.
+        Assert.IsTrue(IsInstalledFrameComplete(
+            terminalObserved: true, rawPublished: true, sceneCompleted: true, detectionSucceeded: true,
+            satellites: false, satelliteStatus: null, layerNodeCompleted: false, overlayVerified: false,
+            requiresAssessment: false, assessmentReason: null));
+    }
+
+    [TestMethod]
+    public void CombinedWithSurveyScoreRejectsAbsentOrIncompleteSurveysWithoutInstalledFallback()
+    {
+        // Absent survey must NOT fall back to installedTerminalMs and must count as a scored miss.
+        var absent = EvaluateCombinedWithSurvey(
+            satellites: true, scored: true, installedComplete: true, installedTerminalMs: 2100d,
+            survey: null, surveyCompleteMs: null, nextArrivalMs: 5000d);
+        Assert.IsFalse(absent.SurveyComplete);
+        Assert.IsFalse(absent.CompleteWithSurvey);
+        Assert.IsNull(absent.CombinedWithSurveyMs);
+        Assert.IsTrue(absent.MissedCombinedWithSurvey);
+
+        // Survey with any incomplete batch must NOT be credited even if it finished quickly.
+        var incompleteBatch = new FullPopulationSurveySummary(PopulationCount, PopulationCount, 40_000, 12, 0, IncompleteBatches: 1, 0, 100, 650d);
+        var partial = EvaluateCombinedWithSurvey(
+            satellites: true, scored: true, installedComplete: true, installedTerminalMs: 2100d,
+            survey: incompleteBatch, surveyCompleteMs: 1800d, nextArrivalMs: 5000d);
+        Assert.IsFalse(partial.SurveyComplete);
+        Assert.IsFalse(partial.CompleteWithSurvey);
+        Assert.IsNull(partial.CombinedWithSurveyMs);
+        Assert.IsTrue(partial.MissedCombinedWithSurvey);
+
+        // Survey that visited fewer objects than requested must NOT be credited.
+        var underVisited = new FullPopulationSurveySummary(PopulationCount, PopulationCount - 1, 40_000, 12, 0, IncompleteBatches: 0, 0, 100, 650d);
+        var incompleteVisit = EvaluateCombinedWithSurvey(
+            satellites: true, scored: true, installedComplete: true, installedTerminalMs: 2100d,
+            survey: underVisited, surveyCompleteMs: 1800d, nextArrivalMs: 5000d);
+        Assert.IsFalse(incompleteVisit.SurveyComplete);
+        Assert.IsFalse(incompleteVisit.CompleteWithSurvey);
+        Assert.IsNull(incompleteVisit.CombinedWithSurveyMs);
+        Assert.IsTrue(incompleteVisit.MissedCombinedWithSurvey);
+
+        // Complete survey + complete installed within cutoff passes using max(installed, survey).
+        var completeSurvey = new FullPopulationSurveySummary(PopulationCount, PopulationCount, 40_000, 12, 0, IncompleteBatches: 0, 0, 100, 650d);
+        var passed = EvaluateCombinedWithSurvey(
+            satellites: true, scored: true, installedComplete: true, installedTerminalMs: 2100d,
+            survey: completeSurvey, surveyCompleteMs: 2450d, nextArrivalMs: 5000d);
+        Assert.IsTrue(passed.SurveyComplete);
+        Assert.IsTrue(passed.CompleteWithSurvey);
+        Assert.AreEqual(2450d, passed.CombinedWithSurveyMs);
+        Assert.IsFalse(passed.MissedCombinedWithSurvey);
+
+        // Complete survey on a degraded (installed-incomplete) exposure still counts as a combined miss.
+        var degraded = EvaluateCombinedWithSurvey(
+            satellites: true, scored: true, installedComplete: false, installedTerminalMs: 2100d,
+            survey: completeSurvey, surveyCompleteMs: 1800d, nextArrivalMs: 5000d);
+        Assert.IsTrue(degraded.SurveyComplete);
+        Assert.IsFalse(degraded.CompleteWithSurvey);
+        Assert.AreEqual(2100d, degraded.CombinedWithSurveyMs);
+        Assert.IsTrue(degraded.MissedCombinedWithSurvey);
+
+        // Baseline arm does not produce combined-with-survey scores.
+        var baseline = EvaluateCombinedWithSurvey(
+            satellites: false, scored: true, installedComplete: true, installedTerminalMs: 1500d,
+            survey: null, surveyCompleteMs: null, nextArrivalMs: 5000d);
+        Assert.IsFalse(baseline.SurveyComplete);
+        Assert.IsFalse(baseline.CompleteWithSurvey);
+        Assert.IsNull(baseline.CombinedWithSurveyMs);
+        Assert.IsFalse(baseline.MissedCombinedWithSurvey);
+    }
+
+    [TestMethod]
     public async Task CombinedPopulationCatalogMatchesPinned16754DigestAndCrowdedLimits()
     {
         var catalog = await LoadCatalogAsync(TestContext.CancellationToken).ConfigureAwait(false);

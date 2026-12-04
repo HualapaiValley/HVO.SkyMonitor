@@ -28,6 +28,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
 using HVO.SkyMonitor.Common.Configuration;
 using HVO.SkyMonitor.Deployment.Contracts;
+using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -225,19 +226,25 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             var storeAtStart = observedStore.ReadTotals();
             var cpuAtStart = process.TotalProcessorTime;
             var allocatedAtStart = GC.GetTotalAllocatedBytes(precise: true);
+            var gc0AtStart = GC.CollectionCount(0);
+            var gc1AtStart = GC.CollectionCount(1);
+            var gc2AtStart = GC.CollectionCount(2);
+            var testAssemblySha = HashFile(typeof(SatelliteCadenceCombinedQualificationTests).Assembly.Location);
+            var productAssemblySha = HashFile(typeof(SqliteTransientCandidateJournal).Assembly.Location);
+            var hardwareDescription = ReadHardwareDescription();
 
             string? manifestSha = null;
             if (evidenceDir is not null)
             {
                 var manifest = new
                 {
-                    schema = "satellite-combined-installed-cadence-v1",
+                    schema = "satellite-combined-installed-cadence-v2",
                     arm = armName,
                     workload = color ? "W2" : "W1",
                     satellites,
                     candidateCommit = Environment.GetEnvironmentVariable("HVO_1395_CANDIDATE") ?? "unspecified",
                     mergeBase = Environment.GetEnvironmentVariable("HVO_1395_BASELINE") ?? "unspecified",
-                    hardware = Environment.GetEnvironmentVariable("HVO_1395_HARDWARE") ?? "Intel Core Ultra 9 285H, Linux x64, ext4",
+                    hardware = hardwareDescription,
                     siloImage = SiloStockStoreTests.StockImage,
                     minioFsOsync = "on",
                     serverGc = GCSettings.IsServerGC,
@@ -247,7 +254,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                     architecture = RuntimeInformation.ProcessArchitecture.ToString(),
                     processors = Environment.ProcessorCount,
                     availableMemoryBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
-                    assemblySha256 = HashFile(typeof(SatelliteCadenceCombinedQualificationTests).Assembly.Location),
+                    assemblySha256 = testAssemblySha,
+                    productAssemblySha256 = productAssemblySha,
                     configurationSha256 = configurationSha,
                     scenarioSha256 = scenarioSha,
                     scenarioKeyframes = totalKeyframes,
@@ -352,6 +360,9 @@ public sealed class SatelliteCadenceCombinedQualificationTests
 
                 var storeTotals = observedStore.ReadTotals() - storeAtStart;
                 var allocated = GC.GetTotalAllocatedBytes(precise: true) - allocatedAtStart;
+                var gc0 = GC.CollectionCount(0) - gc0AtStart;
+                var gc1 = GC.CollectionCount(1) - gc1AtStart;
+                var gc2 = GC.CollectionCount(2) - gc2AtStart;
                 var cpu = process.TotalProcessorTime - cpuAtStart;
                 var added = await SiloStockStoreTests.ReadCadenceBucketAsync(admin, binding.Bucket, token).ConfigureAwait(false) - bucketAtStart;
                 var vmHwmBytes = ReadLinuxVmHwmBytes();
@@ -376,20 +387,25 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 }
 
                 string? retainedRecheckId = null;
+                int? retainedRecheckOrdinal = null;
+                string? retainedRecheckSceneCase = null;
                 if (satellites)
                 {
                     var crowdedFrame = completed.FirstOrDefault(f => KindForOrdinal(f.Ordinal) == CombinedExposureKind.Crowded48 &&
                         f.Satellite?.Assessment?.Value.Reason == CausalSatelliteReason.Compared);
                     if (crowdedFrame is not null)
                     {
+                        retainedRecheckOrdinal = crowdedFrame.Ordinal;
+                        retainedRecheckSceneCase = KindForOrdinal(crowdedFrame.Ordinal).ToString();
                         retainedRecheckId = await RecheckRetainedAsync(services, transientWork, crowdedFrame.Entry!,
                             crowdedFrame.Satellite!.Assessment!.Value, token).ConfigureAwait(false);
                     }
                 }
 
                 var report = BuildReport(armName, color, satellites, manifestSha, completed, surveys, window, samples, drain,
-                    added, storeTotals, cpu, allocated, vmHwmBytes, observer.QueueBusyReads, observer.RawBusyReads,
-                    verifiedRawCount, causalReader.CancelledReadDuration, retainedRecheckId, contentionJobs, metrics);
+                    added, storeTotals, cpu, allocated, gc0, gc1, gc2, vmHwmBytes, observer.QueueBusyReads, observer.RawBusyReads,
+                    verifiedRawCount, causalReader.CancelledReadDuration, retainedRecheckId, retainedRecheckOrdinal,
+                    retainedRecheckSceneCase, contentionJobs, metrics);
                 LogReport(report);
 
                 if (evidenceDir is not null)
@@ -664,12 +680,17 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         SiloStockStoreTests.CadenceIo io,
         TimeSpan cpu,
         long allocated,
+        int gcGen0,
+        int gcGen1,
+        int gcGen2,
         long? vmHwmBytes,
         int queueBusyReads,
         int rawBusyReads,
         int verifiedRawCount,
         TimeSpan cancelledRead,
         string? retainedRecheckId,
+        int? retainedRecheckOrdinal,
+        string? retainedRecheckSceneCase,
         ConcurrentQueue<ContentionJobRecord> jobs,
         SiloStockStoreTests.SustainedMetrics metrics)
     {
@@ -684,7 +705,7 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             {
                 rows.Add(new(frame.Ordinal, kind.ToString(), scored, degradedExpected, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null, null, null, 0, 0, null, null, null,
-                    null, null, null, null, null, null, null, null, null, 0, 0, null, null, "missing-buffer", false, scored, scored));
+                    null, null, null, null, null, null, null, null, null, 0, 0, null, null, "missing-buffer", false, scored, satellites && scored));
                 continue;
             }
 
@@ -699,19 +720,23 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 ? Elapsed(Math.Max(Math.Max(frame.Raw!.Observed, frame.Scene!.Observed),
                     Math.Max(frame.Detection!.Observed, sat?.ProductsRead ?? start)))
                 : null;
-            var complete = terminalObserved && frame.Raw is { Published: true } &&
-                frame.Scene?.Node.Status == DurableProcessingNodeStatus.Completed &&
-                frame.Detection?.Succeeded == true &&
-                (!satellites || sat is { Status: "Complete", Layer.Node.Status: DurableProcessingNodeStatus.Completed } &&
-                    (!requiresAssessment || sat.Assessment?.Value.Reason == CausalSatelliteReason.Compared));
+            var complete = IsInstalledFrameComplete(
+                terminalObserved,
+                frame.Raw is { Published: true },
+                frame.Scene?.Node.Status == DurableProcessingNodeStatus.Completed,
+                frame.Detection?.Succeeded == true,
+                satellites,
+                sat?.Status,
+                sat?.Layer.Node.Status == DurableProcessingNodeStatus.Completed,
+                sat?.OverlayVerified == true,
+                requiresAssessment,
+                sat?.Assessment?.Value.Reason);
 
             surveys.TryGetValue(frame.Ordinal, out var survey);
             var surveyCompleteMs = survey is null ? (double?)null : Elapsed(survey.CompletedTimestamp);
-            double? combinedWithSurveyMs = installedTerminalMs.HasValue
-                ? (surveyCompleteMs.HasValue ? Math.Max(installedTerminalMs.Value, surveyCompleteMs.Value) : installedTerminalMs.Value)
-                : null;
+            var surveyScore = EvaluateCombinedWithSurvey(
+                satellites, scored, complete, installedTerminalMs, survey, surveyCompleteMs, nextArrivalMs);
             var missedInstalled = IsCausalMiss(scored, complete, installedTerminalMs, nextArrivalMs);
-            var missedCombined = IsCausalMiss(scored, complete, combinedWithSurveyMs, nextArrivalMs);
             var contentPut = frame.Entry is null ? null : metrics.FindContentAddressPut(frame.Entry.PayloadSha256);
             var rawManifestPut = frame.Entry is null ? null : metrics.FindRawManifestPut(frame.Entry);
             var outcome = complete ? "complete" : frame.Entry is null ? "missing-admission" : terminalObserved ? "incomplete" : "unsettled";
@@ -744,7 +769,7 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 (sat?.Prediction.Node.StartedUtc - frame.AvailableUtc)?.TotalMilliseconds,
                 sat?.Prediction.Node.Duration?.TotalMilliseconds,
                 Elapsed(sat?.Prediction.Observed),
-                Elapsed(sat?.Layer.Observed),
+                Elapsed(sat?.OverlayReadObserved),
                 sat?.Status,
                 sat?.Reason,
                 survey is null ? null : Elapsed(survey.StartedTimestamp),
@@ -760,10 +785,15 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 outcome,
                 complete,
                 missedInstalled,
-                missedCombined)
+                surveyScore.MissedCombinedWithSurvey)
             {
                 InstalledTerminalMs = installedTerminalMs,
-                CombinedWithSurveyMs = combinedWithSurveyMs,
+                CombinedWithSurveyMs = surveyScore.CombinedWithSurveyMs,
+                CompleteWithSurvey = surveyScore.CompleteWithSurvey,
+                SurveyComplete = surveyScore.SurveyComplete,
+                OverlayVerified = sat?.OverlayVerified,
+                OverlayBytes = sat?.OverlayBytes,
+                OverlayNodeCompletedMs = Elapsed(sat?.Layer.Observed),
                 SatelliteDurableObservedMs = Elapsed(sat?.DurableObserved),
                 SatelliteProductsReadMs = Elapsed(sat?.ProductsRead),
                 FullSurveyIncompleteBatches = survey?.IncompleteBatches
@@ -800,11 +830,15 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             scoredRows.Count(static r => r.Complete),
             scoredRows.Count(static r => !r.Complete),
             scoredRows.Count(static r => r.MissedInstalled),
+            scoredRows.Count(static r => r.CompleteWithSurvey),
             scoredRows.Count(static r => r.MissedCombinedWithSurvey),
             healthyRows.Length,
             healthyRows.Count(static r => r.Complete),
             healthyRows.Count(static r => r.MissedInstalled),
+            healthyRows.Count(static r => r.CompleteWithSurvey),
             healthyRows.Count(static r => r.MissedCombinedWithSurvey),
+            scoredRows.Count(static r => r.FullSurveyIncompleteBatches > 0),
+            scoredRows.Select(static r => r.FullSurveyIncompleteBatches ?? 0).DefaultIfEmpty(0).Max(),
             degradedRows.Length,
             crowdedRows.Length,
             arrivalRate,
@@ -812,6 +846,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             SummarizeLatencies(scoredRows.Select(static r => r.ReadoutMs)),
             SummarizeLatencies(scoredRows.Select(static r => r.InstalledTerminalMs)),
             SummarizeLatencies(scoredRows.Where(static r => r.Complete).Select(static r => r.InstalledTerminalMs)),
+            SummarizeLatencies(healthyRows.Select(static r => r.InstalledTerminalMs)),
+            SummarizeLatencies(crowdedRows.Select(static r => r.InstalledTerminalMs)),
             SummarizeLatencies(scoredRows.Select(static r => r.CombinedWithSurveyMs)),
             SummarizeLatencies(healthyRows.Select(static r => r.CombinedWithSurveyMs)),
             SummarizeLatencies(crowdedRows.Select(static r => r.CombinedWithSurveyMs)),
@@ -839,6 +875,9 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 drain <= DrainBudget,
                 cpu.TotalMilliseconds,
                 allocated,
+                gcGen0,
+                gcGen1,
+                gcGen2,
                 first.Queues.WorkingSet,
                 peakSample.Queues.WorkingSet,
                 last.Queues.WorkingSet,
@@ -861,7 +900,9 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 queueBusyReads,
                 rawBusyReads,
                 cancelledRead.TotalMilliseconds,
-                retainedRecheckId),
+                retainedRecheckId,
+                retainedRecheckOrdinal,
+                retainedRecheckSceneCase),
             jobs.OrderBy(static j => j.StartOffsetMs).ToArray(),
             telemetry,
             rows);
@@ -874,22 +915,26 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             : FormattableString.Invariant($"{l.P50Ms:F1}/{(l.P95Ms.HasValue ? l.P95Ms.Value.ToString("F1", CultureInfo.InvariantCulture) : "-")}/{l.MaxMs:F1} (n={l.Count})");
 
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"combined_summary arm={report.Arm} scored={report.ScoredCount} complete={report.CompleteCount} " +
-            $"misses_installed={report.MissesInstalled} misses_with_survey={report.MissesCombinedWithSurvey} " +
-            $"healthy_complete={report.HealthyCompleteCount}/{report.HealthyCount} healthy_misses_installed={report.HealthyMissesInstalled} healthy_misses_with_survey={report.HealthyMissesCombinedWithSurvey} " +
-            $"arrival_fps={report.ArrivalRateFps:F4} installed_terminal_ms={Fmt(report.InstalledTerminalMs)} combined_survey_ms={Fmt(report.CombinedWithSurveyMs)} " +
-            $"crowded_ms={Fmt(report.CrowdedCombinedMs)} degraded_ms={Fmt(report.DegradedTerminalMs)}"));
+            $"combined_summary arm={report.Arm} scored={report.ScoredCount} complete_installed={report.CompleteCount} " +
+            $"misses_installed={report.MissesInstalled} complete_with_survey={report.CompleteWithSurveyCount} misses_with_survey={report.MissesCombinedWithSurvey} " +
+            $"healthy_installed={report.HealthyCompleteCount}/{report.HealthyCount} healthy_misses_installed={report.HealthyMissesInstalled} " +
+            $"healthy_with_survey={report.HealthyCompleteWithSurveyCount}/{report.HealthyCount} healthy_misses_with_survey={report.HealthyMissesCombinedWithSurvey} " +
+            $"survey_incomplete_scored={report.FullSurveyIncompleteScoredFrames} (max_batches={report.FullSurveyMaxIncompleteBatches}) " +
+            $"arrival_fps={report.ArrivalRateFps:F4} installed_terminal_ms={Fmt(report.InstalledTerminalMs)} crowded_installed_ms={Fmt(report.CrowdedInstalledMs)} " +
+            $"combined_survey_ms={Fmt(report.CombinedWithSurveyMs)} crowded_survey_ms={Fmt(report.CrowdedCombinedMs)} degraded_ms={Fmt(report.DegradedTerminalMs)}"));
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"combined_stages arm={report.Arm} admission={Fmt(report.Stages.AdmissionMs)} raw={Fmt(report.Stages.DurableSiloRawMs)} " +
             $"scene={Fmt(report.Stages.ProjectedSceneMs)} extraction={Fmt(report.Stages.RawPixelExtractionMs)} " +
             $"pred_run={Fmt(report.Stages.OrbitalPredictionRunMs)} pred_obs={Fmt(report.Stages.OrbitalPredictionMs)} " +
-            $"survey_run={Fmt(report.Stages.FullSurveyDurationMs)} layer={Fmt(report.Stages.PublicationLayerMs)} assoc={Fmt(report.Stages.CausalAssociationMs)}"));
+            $"survey_run={Fmt(report.Stages.FullSurveyDurationMs)} layer_readback={Fmt(report.Stages.PublicationLayerMs)} assoc={Fmt(report.Stages.CausalAssociationMs)}"));
         TestContext.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"combined_resources arm={report.Arm} drain_ms={report.Resources.DrainMs:F1} cpu_ms={report.Resources.CpuMs:F1} " +
-            $"alloc_bytes={report.Resources.AllocatedBytes} rss_peak_bytes={report.Resources.RssPeakSampledBytes} os_hwm_bytes={report.Resources.OsVmHwmBytes} " +
+            $"alloc_bytes={report.Resources.AllocatedBytes} gc={report.Resources.GcGen0Collections}/{report.Resources.GcGen1Collections}/{report.Resources.GcGen2Collections} " +
+            $"rss_peak_bytes={report.Resources.RssPeakSampledBytes} os_hwm_bytes={report.Resources.OsVmHwmBytes} " +
             $"raw_verified={report.Resources.ExactRawVerified}/{CaptureCount} new_versions={report.Resources.NewObjectVersions} new_bytes={report.Resources.NewObjectBytes} " +
             $"gets={report.Resources.ExactReadSeamGets} heads={report.Resources.ExactReadSeamHeads} busy={report.Resources.QueueBusyReads}/{report.Resources.RawBusyReads} " +
-            $"cancelled_read_ms={report.Resources.CancelledReadMs:F1} centered={report.Centered.Outcome}/{report.Centered.Kind}/contrib={report.Centered.Contributors}/base={report.Centered.ClosureToBaseMs:F1}/layer={report.Centered.ClosureToReferenceLayerMs:F1}"));
+            $"cancelled_read_ms={report.Resources.CancelledReadMs:F1} recheck={report.Resources.RetainedRecheckOrdinal}/{report.Resources.RetainedRecheckSceneCase} " +
+            $"centered={report.Centered.Outcome}/{report.Centered.Kind}/contrib={report.Centered.Contributors}/base={report.Centered.ClosureToBaseMs:F1}/layer={report.Centered.ClosureToReferenceLayerMs:F1}"));
     }
 
     private sealed class CombinedObserver(
@@ -1045,9 +1090,45 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                     Assert.AreEqual(ProcessingIdentity.ComputePayloadSha256(predictionBytes), assessment.Value.Prediction.PredictionSha256);
                 }
             }
+
+            // Reopen and strictly validate the capture-bound causal overlay artifact inside the timed causal endpoint.
+            var overlayVerified = false;
+            var overlayByteCount = 0;
+            long? overlayReadObserved = null;
+            var overlayProduct = await ReadProductWithRowAsync(entry.CaptureId, PresentationLayerPayloadV1.CurrentSchemaVersion,
+                PresentationLayerPayloadJson.MaximumPayloadBytes, token, variant: "capture-satellites-v1-layer",
+                verifyContentIdentityAsRawSha256: false).ConfigureAwait(false);
+            if (overlayProduct is { } overlayArtifact)
+            {
+                overlayByteCount = overlayArtifact.Bytes.Length;
+                var parsedOverlay = PresentationLayerPayloadJson.Parse(overlayArtifact.Bytes);
+                if (parsedOverlay.IsValid && parsedOverlay.Payload is { } overlay &&
+                    string.Equals(overlay.ContentIdentitySha256, overlayArtifact.Row.ContentIdentitySha256, StringComparison.Ordinal) &&
+                    overlay.WidthPixels == descriptor.Layout.Width &&
+                    overlay.HeightPixels == descriptor.Layout.Height)
+                {
+                    if (status?.Renderable == true)
+                    {
+                        var sourceBytes = await ReadProductAsync(entry.CaptureId, CaptureSatelliteProducts.SourceSchema,
+                            PresentationLayerPayloadJson.MaximumPayloadBytes, token, variant: "capture-satellites-v1-source").ConfigureAwait(false);
+                        overlayVerified = sourceBytes is not null &&
+                            string.Equals(overlay.SourceIdentitySha256, ProcessingIdentity.ComputePayloadSha256(sourceBytes), StringComparison.Ordinal) &&
+                            (overlay.Segments.Count > 0 || overlay.Markers.Count > 0);
+                    }
+                    else if (statusBytes is not null)
+                    {
+                        overlayVerified = string.Equals(overlay.SourceIdentitySha256, ProcessingIdentity.ComputePayloadSha256(statusBytes), StringComparison.Ordinal);
+                    }
+                }
+                if (overlayVerified)
+                {
+                    overlayReadObserved = Stopwatch.GetTimestamp();
+                }
+            }
+
             var assessmentBytes = assessment is null ? 0 : CausalSatelliteAssociationJson.Serialize(assessment.Value).Length;
             return new(result, layerResult, assessment, assessmentBytes, status?.Status, status?.Reason, status?.TrackCount ?? 0,
-                durableObserved, Stopwatch.GetTimestamp());
+                overlayVerified, overlayByteCount, overlayReadObserved, durableObserved, Stopwatch.GetTimestamp());
         }
 
         private async Task<CombinedAssessment?> ObserveAssessmentAsync(ReconstructionDescriptor descriptor,
@@ -1146,13 +1227,28 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             Assert.AreEqual(entry.DescriptorSha256, CaptureContractJson.ComputeDescriptorSha256(result.Content.Descriptor!));
         }
 
-        private async ValueTask<byte[]?> ReadProductAsync(Guid capture, string schema, int maximum, CancellationToken token)
+        private async ValueTask<byte[]?> ReadProductAsync(Guid capture, string schema, int maximum, CancellationToken token,
+            string? variant = null) =>
+            (await ReadProductWithRowAsync(capture, schema, maximum, token, variant, verifyContentIdentityAsRawSha256: true)
+                .ConfigureAwait(false))?.Bytes;
+
+        private async ValueTask<(DurableCaptureProduct Row, byte[] Bytes)?> ReadProductWithRowAsync(
+            Guid capture,
+            string schema,
+            int maximum,
+            CancellationToken token,
+            string? variant = null,
+            bool verifyContentIdentityAsRawSha256 = true)
         {
-            var rows = await processing.ReadCaptureProductsAsync(capture, schema, 2, token).ConfigureAwait(false);
+            var rows = await processing.ReadCaptureProductsAsync(capture, schema, 8, token).ConfigureAwait(false);
+            if (variant is not null)
+                rows = rows.Where(r => string.Equals(r.Variant, variant, StringComparison.Ordinal)).ToArray();
             if (rows.Count == 0) return null;
             var row = Assert.ContainsSingle(rows);
             if (row.AvailabilityState != "Available") return null;
-            return await silo.ReadMetadataAsync(row.ArtifactId, row.OutputIdentitySha256, maximum, row.ContentIdentitySha256, token).ConfigureAwait(false);
+            var bytes = await silo.ReadMetadataAsync(row.ArtifactId, row.OutputIdentitySha256, maximum,
+                verifyContentIdentityAsRawSha256 ? row.ContentIdentitySha256 : null, token).ConfigureAwait(false);
+            return bytes is null ? null : (row, bytes);
         }
 
         public async Task<TimeSpan> ObserveDrainAsync(long lastBuffer, CancellationToken token)
@@ -1275,7 +1371,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
     }
     private sealed record CombinedAssessment(CausalSatelliteAssessmentV1 Value, long Observed);
     private sealed record CombinedSatellite(CombinedNode Prediction, CombinedNode Layer, CombinedAssessment? Assessment,
-        int AssessmentBytes, string? Status, string? Reason, int TrackCount, long? DurableObserved, long ProductsRead);
+        int AssessmentBytes, string? Status, string? Reason, int TrackCount, bool OverlayVerified, int OverlayBytes,
+        long? OverlayReadObserved, long? DurableObserved, long ProductsRead);
     private sealed record CombinedFrame(int Ordinal, SiloStockStoreTests.CadenceArrival? Arrival, RawIngressJournalEntry? Entry,
         DateTimeOffset? AvailableUtc, CombinedRaw? Raw, CombinedNode? Scene, CombinedDetection? Detection, CombinedSatellite? Satellite);
 
@@ -1298,6 +1395,9 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         bool DrainTargetMet,
         double CpuMs,
         long AllocatedBytes,
+        int GcGen0Collections,
+        int GcGen1Collections,
+        int GcGen2Collections,
         long RssStartBytes,
         long RssPeakSampledBytes,
         long RssEndBytes,
@@ -1320,7 +1420,9 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         int QueueBusyReads,
         int RawBusyReads,
         double CancelledReadMs,
-        string? RetainedRecheckAssessmentId);
+        string? RetainedRecheckAssessmentId,
+        int? RetainedRecheckOrdinal,
+        string? RetainedRecheckSceneCase);
 
     private sealed record TelemetrySummary(string Operation, int Count, double TotalMs, double? P50Ms, double? P95Ms, double? MaxMs);
 
@@ -1372,6 +1474,11 @@ public sealed class SatelliteCadenceCombinedQualificationTests
     {
         public double? InstalledTerminalMs { get; init; }
         public double? CombinedWithSurveyMs { get; init; }
+        public bool CompleteWithSurvey { get; init; }
+        public bool SurveyComplete { get; init; }
+        public bool? OverlayVerified { get; init; }
+        public int? OverlayBytes { get; init; }
+        public double? OverlayNodeCompletedMs { get; init; }
         public double? SatelliteDurableObservedMs { get; init; }
         public double? SatelliteProductsReadMs { get; init; }
         public int? FullSurveyIncompleteBatches { get; init; }
@@ -1387,11 +1494,15 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         int CompleteCount,
         int IncompleteCount,
         int MissesInstalled,
+        int CompleteWithSurveyCount,
         int MissesCombinedWithSurvey,
         int HealthyCount,
         int HealthyCompleteCount,
         int HealthyMissesInstalled,
+        int HealthyCompleteWithSurveyCount,
         int HealthyMissesCombinedWithSurvey,
+        int FullSurveyIncompleteScoredFrames,
+        int FullSurveyMaxIncompleteBatches,
         int DegradedCount,
         int CrowdedCount,
         double ArrivalRateFps,
@@ -1399,6 +1510,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         LatencySummary ReadoutMs,
         LatencySummary InstalledTerminalMs,
         LatencySummary InstalledCompleteMs,
+        LatencySummary HealthyInstalledMs,
+        LatencySummary CrowdedInstalledMs,
         LatencySummary CombinedWithSurveyMs,
         LatencySummary HealthyCombinedMs,
         LatencySummary CrowdedCombinedMs,
