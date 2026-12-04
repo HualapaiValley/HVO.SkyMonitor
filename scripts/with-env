@@ -3,7 +3,12 @@
 
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$#" -eq 0 ]]; then
+    printf 'Usage: %s COMMAND [ARG ...]\n' "$0" >&2
+    exit 2
+fi
+
+repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo_root/.devcontainer/load-repo-env.sh"
 runtime_data_root="$(realpath -m "${HVO_RUNTIME_DATA_ROOT:-$repo_root/data}")"
 
