@@ -17,10 +17,12 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
+import uuid
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts" / "lib"))
@@ -3696,13 +3698,205 @@ class Wave4EvidenceTests(unittest.TestCase):
             qualification.campaign_installation(self.root, install, source, docker, "app", "silo", silo, "amd64")
 
 
+def _make_sample_fixture_config(*, color=False, camera_id="virtual-sky-1", exposure="00:00:00.250",
+                                capture_interval="00:00:20", same_rig_as_installer=False,
+                                module_options_override=None):
+    if same_rig_as_installer:
+        sensor = {
+            "name": "VirtualAsi174Mm",
+            "widthPixels": 1936,
+            "heightPixels": 1216,
+            "pixelSizeMicrons": 5.86,
+            "colorMode": "Mono",
+            "pixelFormat": "Mono16",
+            "responseMode": "Monochrome",
+            "strideBytes": 3872,
+            "byteOrder": "LittleEndian",
+            "sensorRecipeVersion": "virtual-asi174mm-electron-domain-v2",
+        }
+        readout = {
+            "roi": {"x": 0, "y": 0, "width": 1936, "height": 1216},
+            "binX": 1,
+            "binY": 1,
+            "binningAlgorithm": "IdentityV1",
+            "pixelFormat": "Mono16",
+            "sampleDepthBits": 12,
+            "containerDepthBits": 16,
+            "packing": "ByteAligned",
+            "storedCodeTransform": "RightAlignedV1",
+            "levelCodeSpace": "NativeSample",
+            "blackLevel": 64,
+            "whiteLevel": 4095,
+            "strideBytes": 3872,
+        }
+        optics = {
+            "projectionModel": "EquidistantFisheye",
+            "focalLengthMillimeters": 0.0,
+            "fieldOfViewDegrees": 180.0,
+            "rollDegrees": 0.0,
+            "lensKind": "Fisheye",
+            "principalPointX": 968.0,
+            "principalPointY": 608.0,
+            "imageCircleRadiusPixels": 595.84,
+            "horizontalFlip": True,
+            "calibrationVersion": "virtual-fisheye-180-equidistant-v1",
+        }
+        module_options = {"seed": 2025, "asi174Sensor": {"enabled": True, "blackLevelAdu": 64.0}}
+    else:
+        sensor = {
+            "name": "VirtualAsi174MmReduced",
+            "widthPixels": 484,
+            "heightPixels": 304,
+            "pixelSizeMicrons": 5.86,
+            "colorMode": "Color" if color else "Mono",
+            "pixelFormat": "BayerRggb16" if color else "Mono16",
+            "responseMode": "BayerRaw" if color else "Monochrome",
+            "strideBytes": 968,
+            "byteOrder": "LittleEndian",
+            "sensorRecipeVersion": "virtual-asi174mm-electron-domain-v2",
+        }
+        readout = None if color else {
+            "roi": {"x": 0, "y": 0, "width": 484, "height": 304},
+            "binX": 1,
+            "binY": 1,
+            "binningAlgorithm": "IdentityV1",
+            "pixelFormat": "Mono16",
+            "sampleDepthBits": 12,
+            "containerDepthBits": 16,
+            "packing": "ByteAligned",
+            "storedCodeTransform": "RightAlignedV1",
+            "levelCodeSpace": "NativeSample",
+            "blackLevel": 64,
+            "whiteLevel": 4095,
+            "strideBytes": 968,
+        }
+        optics = {
+            "projectionModel": "EquidistantFisheye",
+            "focalLengthMillimeters": 0.0,
+            "fieldOfViewDegrees": 180.0,
+            "rollDegrees": 0.0,
+            "lensKind": "Fisheye",
+            "principalPointX": 242.0,
+            "principalPointY": 152.0,
+            "imageCircleRadiusPixels": 148.96,
+            "horizontalFlip": False,
+            "calibrationVersion": "virtual-fisheye-180-equidistant-v1",
+        }
+        module_options = (
+            {"seed": 2025, "asi174Sensor": {"enabled": False}, "asi178Sensor": {"enabled": True}}
+            if color
+            else {"seed": 2025, "asi174Sensor": {"enabled": True, "blackLevelAdu": 64.0}}
+        )
+    if module_options_override is not None:
+        module_options = dict(module_options_override)
+    rig = {
+        "sensor": sensor,
+        "optics": optics,
+        "orientation": {
+            "boresightAltitudeDegrees": 90.0,
+            "boresightAzimuthDegrees": 0.0,
+            "rollAdjustmentDegrees": 0.0,
+        },
+    }
+    if readout is not None:
+        rig["readout"] = readout
+    return {
+        "module": {"type": "VirtualSky", "options": module_options},
+        "centeredExposure": {"cameraId": camera_id, "executionVersion": "cameraagent-centered-exposure-v1"},
+        "rig": rig,
+        "schedule": {
+            "schemaVersion": "capture-schedule-v1",
+            "setpointProfiles": [{
+                "id": "continuous",
+                "exposure": exposure,
+                "gain": 150.0,
+                "captureInterval": capture_interval,
+                "cadenceMode": "MinimumStartInterval",
+            }],
+            "weeklyWindows": [{
+                "id": "continuous-sunday",
+                "day": "Sunday",
+                "start": {"kind": "FixedLocalTime", "localTime": "00:00:00"},
+                "end": {"kind": "FixedLocalTime", "localTime": "00:00:00", "dayOffset": 1},
+                "setpointProfileId": "continuous",
+            }],
+        },
+    }
+
+
+def _to_wire_profile(config, *, centered=True):
+    rig = config["rig"]
+    wire_rig = {
+        "sensor": qualification._encode_sensor_for_equipment_api(rig["sensor"]),
+        "readout": qualification._encode_readout_for_equipment_api(rig.get("readout")),
+        "optics": qualification._encode_optics_for_equipment_api(rig["optics"]),
+        "orientation": dict(rig["orientation"]),
+    }
+    schedule = config["schedule"]
+    wire_profiles = []
+    for entry in schedule["setpointProfiles"]:
+        exposure = entry["exposure"]
+        if "." in exposure and len(exposure.split(".", 1)[1]) < 7:
+            head, frac = exposure.split(".", 1)
+            exposure = f"{head}.{frac.ljust(7, '0')}"
+        wire_profiles.append({
+            "id": entry["id"],
+            "exposure": exposure,
+            "gain": float(entry["gain"]),
+            "captureInterval": entry["captureInterval"],
+            "cadenceMode": qualification.CAPTURE_CADENCE_MODES[entry.get("cadenceMode", "MinimumStartInterval").lower()],
+        })
+    wire_windows = []
+    for win in schedule["weeklyWindows"]:
+        def _wire_boundary(boundary):
+            return {
+                "kind": qualification.SCHEDULE_BOUNDARY_KINDS[boundary["kind"].lower()],
+                "localTime": boundary.get("localTime"),
+                "dayOffset": boundary.get("dayOffset", 0),
+            }
+        wire_windows.append({
+            "id": win["id"],
+            "day": qualification.DAYS_OF_WEEK[win["day"].lower()],
+            "start": _wire_boundary(win["start"]),
+            "end": _wire_boundary(win["end"]),
+            "setpointProfileId": win["setpointProfileId"],
+        })
+    profile = {
+        "schemaVersion": "cameraagent-local-profile-v2",
+        "module": {"type": config["module"]["type"], "options": None},
+        "rig": wire_rig,
+        "schedule": {
+            "schemaVersion": schedule.get("schemaVersion", "capture-schedule-v1"),
+            "setpointProfiles": wire_profiles,
+            "weeklyWindows": wire_windows,
+        },
+    }
+    if centered and "centeredExposure" in config:
+        profile["centeredExposure"] = dict(config["centeredExposure"])
+    return profile
+
+
+def _equipment_signature(module, wire_rig):
+    return json.dumps({
+        "module": module,
+        "sensor": qualification._normalize_sensor(wire_rig["sensor"], "mock.sensor"),
+        "readout": qualification._normalize_readout(wire_rig.get("readout"), "mock.readout"),
+        "optics": qualification._normalize_optics(wire_rig["optics"], "mock.optics"),
+        "orientation": qualification._normalize_orientation(wire_rig["orientation"], "mock.orientation"),
+    }, sort_keys=True)
+
+
 class _MockCameraAgentState:
     def __init__(self, *, email=qualification.OWNER_EMAIL, password="Q1!initial-secret-passwordAa",
                  password_change_required=True, already_active=False, missing_pending=False,
                  pending_source="file-draft", active_centered=False, pending_centered=True,
                  login_redirect_override=None, replace_redirect_override=None,
                  activate_status=200, activate_mismatch=False, reread_mismatch=False,
-                 post_replace_still_required=False, malformed_schedule_body=None):
+                 post_replace_still_required=False, malformed_schedule_body=None,
+                 fixture_config=None, server_fixture_config=None, admissions_db=None,
+                 attach_centered_worker=True, transient_503_counts=None, slow_drip_path=None,
+                 absolute_redirects=False, pending_runtime_failure_on_restart=None,
+                 active_runtime_failure=None, runtime_availability="Available"):
         self.email = email
         self.password = password
         self.replacement_password = None
@@ -3723,20 +3917,32 @@ class _MockCameraAgentState:
         self.reread_mismatch = reread_mismatch
         self.post_replace_still_required = post_replace_still_required
         self.malformed_schedule_body = malformed_schedule_body
+        self.admissions_db = Path(admissions_db) if admissions_db is not None else None
+        self.attach_centered_worker = attach_centered_worker
+        self.transient_503_counts = dict(transient_503_counts or {})
+        self.slow_drip_path = slow_drip_path
+        self.absolute_redirects = absolute_redirects
+        self.pending_runtime_failure_on_restart = pending_runtime_failure_on_restart
+        self.pending_runtime_failure = None
+        self.active_runtime_failure = active_runtime_failure
+        self.runtime_availability = runtime_availability
+        self.agent_id = "12345678-1234-1234-1234-123456789abc"
         self.requests = []
         self.activation_calls = []
+        self.rig_stage_calls = []
+        self.restarts = 0
 
-        default_profile = {
-            "schemaVersion": "cameraagent-local-profile-v2",
-            "module": {"type": "VirtualSky", "options": None},
-            "schedule": {"setpointProfiles": [{"id": "night", "captureInterval": "00:01:00"}]},
-        }
-        fixture_profile = {
-            "schemaVersion": "cameraagent-local-profile-v2",
-            "module": {"type": "VirtualSky", "options": None},
-            "centeredExposure": {"cameraId": "virtual-sky-1", "executionVersion": "cameraagent-centered-exposure-v1"},
-            "schedule": {"setpointProfiles": [{"id": "all-day", "captureInterval": "00:00:20"}]},
-        }
+        self.installer_config = _make_sample_fixture_config(same_rig_as_installer=True, capture_interval="00:00:25")
+        self.installer_config.pop("centeredExposure", None)
+        self.fixture_config = fixture_config if fixture_config is not None else _make_sample_fixture_config(
+            same_rig_as_installer=True,
+        )
+        effective_server_fixture = server_fixture_config if server_fixture_config is not None else self.fixture_config
+
+        default_profile = _to_wire_profile(self.installer_config, centered=False)
+        fixture_profile = _to_wire_profile(effective_server_fixture, centered=True)
+        non_centered_fixture = _to_wire_profile(effective_server_fixture, centered=False)
+
         self.default_revision = {
             "revisionId": "profile-00000001-default",
             "revisionNumber": 1,
@@ -3750,15 +3956,113 @@ class _MockCameraAgentState:
         self.pending_revision = None if (already_active or missing_pending) else {
             "revisionId": "profile-00000002-fixture",
             "revisionNumber": 2,
-            "profile": fixture_profile if pending_centered else default_profile,
+            "profile": fixture_profile if pending_centered else non_centered_fixture,
             "profileSha256": self.fixture_sha,
             "scheduleSha256": "b" * 64,
             "source": pending_source,
             "actor": "system",
             "reason": "configuration file differs from active revision",
         }
+        self.revisions_by_id = {self.default_revision["revisionId"]: self.default_revision}
+        self.revision_modules = {
+            self.default_revision["revisionId"]: (
+                effective_server_fixture["module"] if active_centered else self.installer_config["module"]
+            ),
+        }
+        if self.pending_revision is not None:
+            self.revisions_by_id[self.pending_revision["revisionId"]] = self.pending_revision
+            self.revision_modules[self.pending_revision["revisionId"]] = effective_server_fixture["module"]
+        self.next_revision_number = 3 if self.pending_revision is not None else 2
         self.active_revision = self.default_revision
         self.file_sha = self.fixture_sha
+
+        initial_rig_module = effective_server_fixture["module"] if active_centered else self.installer_config["module"]
+        initial_rig_wire = fixture_profile["rig"] if active_centered else default_profile["rig"]
+        self.rig_selection_version = 1
+        self.active_rig_revision_id = "rig-rev-installed-1"
+        self.pending_rig_revision_id = None
+        self.pending_rig_schedule_revision_id = None
+        self.rig_profiles = {"rig-profile-installed": "Installed rig"}
+        self.equipment_revisions = {}
+        self.rig_revisions = {
+            self.active_rig_revision_id: {
+                "revisionId": self.active_rig_revision_id,
+                "profileId": "rig-profile-installed",
+                "revisionNumber": 1,
+                "module": initial_rig_module,
+                "rig": initial_rig_wire,
+                "signature": _equipment_signature(initial_rig_module, initial_rig_wire),
+            },
+        }
+        if self.admissions_db is not None:
+            self._init_admissions_db()
+            if already_active and active_centered and self.attach_centered_worker:
+                self._record_centered_owner(self.active_revision)
+
+    def _init_admissions_db(self):
+        self.admissions_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.admissions_db) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS centered_acquisition_owners (
+                    agent_id TEXT PRIMARY KEY,
+                    camera_id TEXT,
+                    attachment_id TEXT NOT NULL,
+                    profile_identity TEXT,
+                    device_identity TEXT,
+                    active_flag INTEGER NOT NULL CHECK (active_flag IN (0, 1))
+                )
+            """)
+            conn.commit()
+
+    def _record_centered_owner(self, revision):
+        if self.admissions_db is None or not self.attach_centered_worker:
+            return
+        centered = revision.get("profile", {}).get("centeredExposure")
+        if not isinstance(centered, dict):
+            return
+        with sqlite3.connect(self.admissions_db) as conn:
+            conn.execute("""
+                INSERT INTO centered_acquisition_owners(
+                    agent_id, camera_id, attachment_id, profile_identity, device_identity, active_flag)
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    camera_id = excluded.camera_id,
+                    attachment_id = excluded.attachment_id,
+                    profile_identity = excluded.profile_identity,
+                    device_identity = excluded.device_identity,
+                    active_flag = excluded.active_flag
+            """, (
+                self.agent_id,
+                centered["cameraId"],
+                uuid.uuid4().hex,
+                hashlib.sha256(revision["revisionId"].encode("utf-8")).hexdigest(),
+                f"virtualsky:{centered['cameraId']}",
+            ))
+            conn.commit()
+
+    def simulate_restart(self):
+        self.restarts += 1
+        if self.pending_rig_revision_id is None:
+            return
+        if self.pending_runtime_failure_on_restart:
+            self.pending_runtime_failure = self.pending_runtime_failure_on_restart
+            return
+        staged_schedule = self.revisions_by_id[self.pending_rig_schedule_revision_id]
+        self.active_rig_revision_id = self.pending_rig_revision_id
+        self.pending_rig_revision_id = None
+        self.pending_rig_schedule_revision_id = None
+        self.rig_selection_version += 1
+        self.active_revision = staged_schedule
+        self.pending_revision = None
+        self.state_version += 1
+        self.pending_runtime_failure = None
+
+    def equipment_matches_active_rig(self, revision_id):
+        rev = self.revisions_by_id[revision_id]
+        module = self.revision_modules[revision_id]
+        sig = _equipment_signature(module, rev["profile"]["rig"])
+        active_rig = self.rig_revisions[self.active_rig_revision_id]
+        return sig == active_rig["signature"]
 
 
 def _start_mock_cameraagent(state):
@@ -3803,8 +4107,38 @@ def _start_mock_cameraagent(state):
                 return "temp"
             return None
 
+        def _check_antiforgery(self, cookies):
+            return (
+                cookies.get(".AspNetCore.Antiforgery.Test") == state.antiforgery_cookie
+                and self.headers.get("RequestVerificationToken") == state.ready_af_token
+            )
+
+        def _format_location(self, path):
+            if state.absolute_redirects and path.startswith("/"):
+                port = self.server.server_address[1]
+                return f"http://127.0.0.1:{port}{path}"
+            return path
+
         def do_GET(self):
             state.requests.append(("GET", self.path))
+            if state.slow_drip_path == self.path:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "4096")
+                self.end_headers()
+                try:
+                    for _ in range(4096):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+                return
+            remaining_503 = state.transient_503_counts.get(self.path, 0)
+            if remaining_503 > 0:
+                state.transient_503_counts[self.path] = remaining_503 - 1
+                self._send_json(503, {"title": "starting up"})
+                return
             auth_state = self._current_auth_state()
             if self.path == "/Account/Login":
                 token = state.ready_af_token if auth_state == "ready" else state.pre_auth_token
@@ -3817,7 +4151,7 @@ def _start_mock_cameraagent(state):
                 return
             if self.path == "/Account/ReplaceTemporaryPassword":
                 if auth_state != "temp":
-                    self._send(302, headers=[("Location", "/Account/Login")])
+                    self._send(302, headers=[("Location", self._format_location("/Account/Login"))])
                     return
                 html_body = (
                     f'<form method="post"><input type="hidden" value="{state.temp_replace_token}" '
@@ -3860,6 +4194,80 @@ def _start_mock_cameraagent(state):
                     "fileConfigurationProfileSha256": state.file_sha,
                 })
                 return
+            if self.path == "/api/v1/operations/rig-profiles/":
+                if auth_state != "ready":
+                    self._send(403 if auth_state == "temp" else 401)
+                    return
+                self._send_json(200, {
+                    "selection": {
+                        "activeRevisionId": state.active_rig_revision_id,
+                        "pendingRevisionId": state.pending_rig_revision_id,
+                        "version": state.rig_selection_version,
+                        "pendingScheduleRevisionId": state.pending_rig_schedule_revision_id,
+                    },
+                    "pendingRuntimeFailure": state.pending_runtime_failure,
+                    "activeRuntimeFailure": state.active_runtime_failure,
+                    "revisions": [
+                        {
+                            "revisionId": rev["revisionId"],
+                            "profileId": rev["profileId"],
+                            "revisionNumber": rev["revisionNumber"],
+                            "moduleType": rev["module"]["type"],
+                            "sensorName": rev["rig"]["sensor"]["name"],
+                        }
+                        for rev in state.rig_revisions.values()
+                    ],
+                })
+                return
+            if self.path.startswith("/api/v1/operations/rig-profiles/preview/"):
+                if auth_state != "ready":
+                    self._send(403 if auth_state == "temp" else 401)
+                    return
+                rig_rev_id = self.path.rsplit("/", 1)[-1]
+                if rig_rev_id not in state.rig_revisions:
+                    self._send_json(404, {"title": "Rig revision was not found."})
+                    return
+                if state.pending_rig_revision_id is not None or state.pending_revision is not None:
+                    self._send_json(200, {
+                        "scheduleRevisionId": state.active_revision["revisionId"],
+                        "scheduleProfileSha256": state.active_revision["profileSha256"],
+                        "rigRevisionId": rig_rev_id,
+                        "valid": False,
+                        "failure": "pending-named-rig" if state.pending_rig_revision_id else "pending-schedule-draft",
+                        "runtimeVerified": False,
+                    })
+                    return
+                self._send_json(200, {
+                    "scheduleRevisionId": state.active_revision["revisionId"],
+                    "scheduleProfileSha256": state.active_revision["profileSha256"],
+                    "rigRevisionId": rig_rev_id,
+                    "valid": True,
+                    "failure": None,
+                    "runtimeVerified": False,
+                })
+                return
+            if self.path == "/api/v1/operations/summary":
+                if auth_state != "ready":
+                    self._send(403 if auth_state == "temp" else 401)
+                    return
+                self._send_json(200, {
+                    "captureRuntime": {
+                        "source": "capture-runtime-state",
+                        "freshness": "fresh",
+                        "value": {"availability": state.runtime_availability},
+                    },
+                    "configuration": {
+                        "source": "validated-configuration",
+                        "freshness": "static",
+                        "value": {
+                            "isCurrent": True,
+                            "validationStatus": "validated",
+                            "agentId": state.agent_id,
+                            "moduleType": state.active_revision["profile"]["module"]["type"],
+                        },
+                    },
+                })
+                return
             self._send(404)
 
         def do_POST(self):
@@ -3869,13 +4277,18 @@ def _start_mock_cameraagent(state):
             state.requests.append(("POST", self.path))
             if self.path == "/Account/Login":
                 form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8"), keep_blank_values=True).items()}
+                valid_password = (
+                    state.replacement_password
+                    if (not state.password_change_required and state.replacement_password is not None)
+                    else state.password
+                )
                 valid = (
                     cookies.get(".AspNetCore.Antiforgery.Test") == state.antiforgery_cookie
                     and form.get("__RequestVerificationToken") == state.pre_auth_token
                     and form.get("_handler") == "login"
                     and form.get("Input.RememberMe") == "false"
                     and form.get("Input.Email") == state.email
-                    and form.get("Input.Password") == state.password
+                    and form.get("Input.Password") == valid_password
                 )
                 if not valid:
                     self._send(200, f'<input name="Input.Password" value="{form.get("Input.Password", "")}" />',
@@ -3884,7 +4297,9 @@ def _start_mock_cameraagent(state):
                 cookie_val = state.temp_auth_cookie if state.password_change_required else state.ready_auth_cookie
                 location = state.login_redirect_override
                 if location is None:
-                    location = "/Account/ReplaceTemporaryPassword" if state.password_change_required else "/"
+                    location = self._format_location(
+                        "/Account/ReplaceTemporaryPassword" if state.password_change_required else "/"
+                    )
                 self._send(302, headers=[
                     ("Location", location),
                     ("Set-Cookie", f"HvoCameraAgent.Auth={cookie_val}; path=/; httponly"),
@@ -3913,13 +4328,45 @@ def _start_mock_cameraagent(state):
                 state.replacement_password = new_pw
                 if not state.post_replace_still_required:
                     state.password_change_required = False
-                location = state.replace_redirect_override if state.replace_redirect_override is not None else "/"
+                location = (
+                    state.replace_redirect_override
+                    if state.replace_redirect_override is not None
+                    else self._format_location("/")
+                )
                 self._send(302, headers=[
                     ("Location", location),
                     ("Set-Cookie", f"HvoCameraAgent.Auth={state.ready_auth_cookie}; path=/; httponly"),
                 ])
                 return
-            if self.path == "/api/v1/operations/schedule/activate":
+            if self.path == "/api/v1/operations/schedule/stage":
+                if self._current_auth_state() != "ready":
+                    self._send(403)
+                    return
+                if not self._check_antiforgery(cookies):
+                    self._send_json(400, {"title": "antiforgery validation failed"})
+                    return
+                idem_key = self.headers.get("Idempotency-Key")
+                if not idem_key or len(idem_key) > 128:
+                    self._send_json(400, {"title": "invalid idempotency key"})
+                    return
+                payload = json.loads(raw.decode("utf-8"))
+                if payload.get("expectedVersion") != state.state_version:
+                    self._send_json(409, {"title": "version conflict"})
+                    return
+                if payload.get("basisRevisionId") == state.active_revision["revisionId"]:
+                    if state.pending_revision is not None:
+                        state.pending_revision = None
+                        state.state_version += 1
+                    self._send_json(200, {
+                        "activeRevision": state.active_revision,
+                        "pendingRevision": state.pending_revision,
+                        "version": state.state_version,
+                    })
+                    return
+                self._send_json(409, {"title": "unsupported basis"})
+                return
+            if self.path in ("/api/v1/operations/schedule/activate", "/api/v1/operations/schedule/rollback"):
+                is_rollback = self.path.endswith("/rollback")
                 if self._current_auth_state() != "ready":
                     self._send(403)
                     return
@@ -3927,14 +4374,14 @@ def _start_mock_cameraagent(state):
                 idem_key = self.headers.get("Idempotency-Key")
                 payload = json.loads(raw.decode("utf-8"))
                 state.activation_calls.append({
+                    "route": self.path,
                     "cookies": dict(cookies),
                     "antiforgery": af_header,
                     "idempotencyKey": idem_key,
                     "contentType": self.headers.get("Content-Type"),
                     "payload": payload,
                 })
-                if (cookies.get(".AspNetCore.Antiforgery.Test") != state.antiforgery_cookie or
-                        af_header != state.ready_af_token):
+                if not self._check_antiforgery(cookies):
                     self._send_json(400, {"title": "antiforgery validation failed"})
                     return
                 if not idem_key or len(idem_key) > 128:
@@ -3943,19 +4390,151 @@ def _start_mock_cameraagent(state):
                 if state.activate_status != 200:
                     self._send_json(state.activate_status, {"title": "activation refused"})
                     return
-                if (state.pending_revision is None or
-                        payload.get("revisionId") != state.pending_revision["revisionId"] or
-                        payload.get("expectedVersion") != state.state_version):
+                target_id = payload.get("revisionId")
+                if (state.pending_rig_revision_id is not None or
+                        payload.get("expectedVersion") != state.state_version or
+                        target_id not in state.revisions_by_id):
                     self._send_json(409, {"title": "conflict"})
+                    return
+                target = state.revisions_by_id[target_id]
+                # Enforce the real C# SqliteCaptureScheduleStore VerifyNamedRigAsync + revisionNumber guards!
+                if not state.equipment_matches_active_rig(target_id):
+                    self._send_json(409, {"title": "The schedule equipment differs from the selected named rig."})
+                    return
+                if is_rollback and target["revisionNumber"] >= state.active_revision["revisionNumber"]:
+                    self._send_json(409, {"title": "A rollback target must be older than the active revision."})
+                    return
+                if not is_rollback and target["revisionNumber"] <= state.active_revision["revisionNumber"]:
+                    self._send_json(409, {"title": "An activation target must be newer than the active revision."})
                     return
                 state.state_version += 1
                 if not state.activate_mismatch:
-                    state.active_revision = state.pending_revision
-                    state.pending_revision = None
+                    state.active_revision = target
+                    if state.pending_revision and state.pending_revision["revisionId"] == target_id:
+                        state.pending_revision = None
+                    state._record_centered_owner(state.active_revision)
                 self._send_json(200, {
                     "activeRevision": state.active_revision,
                     "pendingRevision": state.pending_revision,
                     "version": state.state_version,
+                })
+                return
+            if self.path == "/api/v1/operations/rig-profiles/profiles":
+                if self._current_auth_state() != "ready" or not self._check_antiforgery(cookies):
+                    self._send_json(400, {"title": "invalid"})
+                    return
+                payload = json.loads(raw.decode("utf-8"))
+                profile_id = payload.get("profileId") or f"rig-profile-{uuid.uuid4().hex[:8]}"
+                state.rig_profiles[profile_id] = payload["displayName"]
+                self._send_json(200, {"profileId": profile_id, "displayName": payload["displayName"]})
+                return
+            if self.path == "/api/v1/operations/rig-profiles/equipment":
+                if self._current_auth_state() != "ready" or not self._check_antiforgery(cookies):
+                    self._send_json(400, {"title": "invalid"})
+                    return
+                payload = json.loads(raw.decode("utf-8"))
+                kind = payload["kind"]
+                definition = payload["definition"]
+                # Enforce integer enum requirement matching C# EquipmentJson (JsonSerializerDefaults.Web)!
+                if kind == "camera":
+                    sensor = definition["sensor"]
+                    if not all(type(sensor[k]) is int for k in ("colorMode", "pixelFormat")):
+                        self._send_json(400, {"title": "Invalid equipment definition."})
+                        return
+                elif kind == "optics":
+                    if "lensKind" in definition and type(definition["lensKind"]) is not int:
+                        self._send_json(400, {"title": "Invalid equipment definition."})
+                        return
+                rev_id = f"eq-{kind}-{uuid.uuid4().hex[:8]}"
+                state.equipment_revisions[rev_id] = {"kind": kind, "definition": definition}
+                self._send_json(200, {
+                    "definitionId": f"def-{uuid.uuid4().hex[:8]}",
+                    "kind": kind,
+                    "displayName": payload["displayName"],
+                    "revisionNumber": 1,
+                    "revisionId": rev_id,
+                })
+                return
+            if self.path == "/api/v1/operations/rig-profiles/compose":
+                if self._current_auth_state() != "ready" or not self._check_antiforgery(cookies):
+                    self._send_json(400, {"title": "invalid"})
+                    return
+                payload = json.loads(raw.decode("utf-8"))
+                cam = state.equipment_revisions[payload["cameraRevisionId"]]["definition"]
+                optics = state.equipment_revisions[payload["opticsRevisionId"]]["definition"]
+                mount = state.equipment_revisions[payload["mountRevisionId"]]["definition"]
+                wire_rig = {
+                    "sensor": cam["sensor"],
+                    "readout": cam.get("readout"),
+                    "optics": optics,
+                    "orientation": mount,
+                }
+                rev_id = f"rig-rev-{uuid.uuid4().hex[:8]}"
+                state.rig_revisions[rev_id] = {
+                    "revisionId": rev_id,
+                    "profileId": payload["profileId"],
+                    "revisionNumber": 1,
+                    "module": cam["module"],
+                    "rig": wire_rig,
+                    "signature": _equipment_signature(cam["module"], wire_rig),
+                }
+                self._send_json(200, {
+                    "revisionId": rev_id,
+                    "profileId": payload["profileId"],
+                    "revisionNumber": 1,
+                    "cameraRevisionId": payload["cameraRevisionId"],
+                    "opticsRevisionId": payload["opticsRevisionId"],
+                    "mountRevisionId": payload["mountRevisionId"],
+                })
+                return
+            if self.path == "/api/v1/operations/rig-profiles/stage":
+                if self._current_auth_state() != "ready" or not self._check_antiforgery(cookies):
+                    self._send_json(400, {"title": "invalid"})
+                    return
+                idem_key = self.headers.get("Idempotency-Key")
+                if not idem_key or len(idem_key) > 128:
+                    self._send_json(400, {"title": "invalid idempotency key"})
+                    return
+                payload = json.loads(raw.decode("utf-8"))
+                state.rig_stage_calls.append(payload)
+                if (state.pending_revision is not None or
+                        state.pending_rig_revision_id is not None or
+                        payload.get("expectedVersion") != state.rig_selection_version or
+                        payload.get("expectedScheduleRevisionId") != state.active_revision["revisionId"] or
+                        payload.get("expectedScheduleProfileSha256") != state.active_revision["profileSha256"] or
+                        not payload.get("acknowledgeUnvalidated")):
+                    self._send_json(409, {"title": "rig stage conflict"})
+                    return
+                rig_rev = state.rig_revisions[payload["revisionId"]]
+                staged_profile = json.loads(json.dumps(state.active_revision["profile"]))
+                staged_profile["module"] = {"type": rig_rev["module"]["type"], "options": None}
+                staged_profile["rig"] = dict(rig_rev["rig"])
+                staged_schedule_id = f"profile-{state.next_revision_number:08d}-rigstage"
+                staged_schedule = {
+                    "revisionId": staged_schedule_id,
+                    "revisionNumber": state.next_revision_number,
+                    "profile": staged_profile,
+                    "profileSha256": "3" * 64,
+                    "scheduleSha256": state.active_revision["scheduleSha256"],
+                    "source": "named-rig-stage",
+                    "actor": "owner",
+                    "reason": "restart required",
+                }
+                state.next_revision_number += 1
+                state.revisions_by_id[staged_schedule_id] = staged_schedule
+                state.revision_modules[staged_schedule_id] = rig_rev["module"]
+                state.pending_revision = staged_schedule
+                state.state_version += 1
+                state.pending_rig_revision_id = rig_rev["revisionId"]
+                state.pending_rig_schedule_revision_id = staged_schedule_id
+                state.rig_selection_version += 1
+                self._send_json(200, {
+                    "receiptId": uuid.uuid4().hex,
+                    "revisionId": rig_rev["revisionId"],
+                    "version": state.rig_selection_version,
+                    "disposition": "restart_required",
+                    "acknowledgedUnvalidated": True,
+                    "scheduleRevisionId": staged_schedule_id,
                 })
                 return
             self._send(404)
@@ -3967,6 +4546,11 @@ def _start_mock_cameraagent(state):
 
 
 class FixtureActivationTests(unittest.TestCase):
+    def make_db(self):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        return Path(parent.name) / "journal" / "raw-ingress.db"
+
     def start_server(self, state):
         server, thread = _start_mock_cameraagent(state)
 
@@ -3979,14 +4563,19 @@ class FixtureActivationTests(unittest.TestCase):
         return server.server_address[1]
 
     def test_activate_camera_fixture_happy_path_and_exact_contract(self):
-        state = _MockCameraAgentState()
+        db_path = self.make_db()
+        state = _MockCameraAgentState(admissions_db=db_path)
         port = self.start_server(state)
-        result = qualification.activate_camera_fixture(port, state.email, state.password)
-        self.assertEqual({
-            "revisionId": "profile-00000002-fixture",
-            "profileSha256": state.fixture_sha,
-            "alreadyActive": False,
-        }, result)
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=state.fixture_config, admissions_db=db_path,
+        )
+        self.assertEqual("profile-00000002-fixture", result["revisionId"])
+        self.assertEqual(state.fixture_sha, result["profileSha256"])
+        self.assertFalse(result["alreadyActive"])
+        self.assertFalse(result["rigReconciled"])
+        self.assertEqual("virtual-sky-1", result["centeredAttachment"]["cameraId"])
+        self.assertEqual(state.agent_id, result["centeredAttachment"]["agentId"])
         self.assertIsNotNone(state.replacement_password)
         self.assertNotEqual(state.password, state.replacement_password)
         self.assertEqual([
@@ -3999,6 +4588,9 @@ class FixtureActivationTests(unittest.TestCase):
             ("GET", "/api/v1/operations/schedule"),
             ("GET", "/Account/Login"),
             ("POST", "/api/v1/operations/schedule/activate"),
+            ("GET", "/api/v1/operations/schedule"),
+            ("GET", "/api/v1/operations/rig-profiles/"),
+            ("GET", "/api/v1/operations/summary"),
             ("GET", "/api/v1/operations/schedule"),
         ], state.requests)
         self.assertEqual(1, len(state.activation_calls))
@@ -4015,68 +4607,221 @@ class FixtureActivationTests(unittest.TestCase):
             "reason": "Activate qualification camera fixture",
         }, activation["payload"])
 
-    def test_install_release_end_to_end_activates_fixture_before_first_resume_without_leaking_secrets(self):
-        state = _MockCameraAgentState()
+    def test_activate_camera_fixture_cross_rig_bayer_rggb16_stages_named_rig_restarts_and_activates(self):
+        db_path = self.make_db()
+        bayer_fixture = _make_sample_fixture_config(color=True, camera_id="virtual-sky-bayer-1")
+        state = _MockCameraAgentState(fixture_config=bayer_fixture, admissions_db=db_path)
+        # Verify the real C# equipment guard would reject direct activation before rig reconciliation.
+        self.assertFalse(state.equipment_matches_active_rig("profile-00000002-fixture"))
         port = self.start_server(state)
-        with tempfile.TemporaryDirectory() as parent:
-            root = Path(parent)
-            boot = root / "boot-id"
-            boot.write_text("boot-1\n")
-            order = []
-            docker = Mock()
-            docker.inspect.return_value = {"State": {"Running": True, "Health": {"Status": "healthy"}}}
-            agent = Mock()
-            agent.sample.return_value = []
-            agent.ready.return_value = {"inForce": True, "resumed": False}
-            password_files = []
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=bayer_fixture, admissions_db=db_path,
+            restart_host=state.simulate_restart,
+        )
+        self.assertEqual("profile-00000002-fixture", result["revisionId"])
+        self.assertEqual(state.fixture_sha, result["profileSha256"])
+        self.assertFalse(result["alreadyActive"])
+        self.assertTrue(result["rigReconciled"])
+        self.assertEqual("virtual-sky-bayer-1", result["centeredAttachment"]["cameraId"])
+        self.assertEqual(1, state.restarts)
+        self.assertEqual(1, len(state.rig_stage_calls))
+        self.assertTrue(state.equipment_matches_active_rig("profile-00000002-fixture"))
+        self.assertEqual("profile-00000002-fixture", state.active_revision["revisionId"])
+        self.assertIsNone(state.pending_revision)
+        self.assertEqual(1, len(state.activation_calls))
+        self.assertEqual("/api/v1/operations/schedule/rollback", state.activation_calls[0]["route"])
+        self.assertIn(("POST", "/api/v1/operations/schedule/stage"), state.requests)
+        self.assertIn(("POST", "/api/v1/operations/rig-profiles/stage"), state.requests)
 
-            def run_installer(_runner, _docker, _path, args, log):
-                order.append(f"installer:{args[0]}")
-                if args[0] == "install":
-                    self.assertNotIn("--generate-password", args)
-                    pw_path = Path(args[args.index("--password-file") + 1])
-                    self.assertEqual(0o600, stat.S_IMODE(pw_path.lstat().st_mode))
-                    password_files.append(pw_path)
-                    # Seed our mock server with the exact password written for the installer.
-                    state.password = pw_path.read_text().strip()
-                elif args[0] == "first-resume":
-                    self.assertEqual("profile-00000002-fixture", state.active_revision["revisionId"])
-                    self.assertIsNone(state.pending_revision)
-                with log.open("a") as output:
-                    output.write(f"command:{args[0]}\n")
+    def test_activate_camera_fixture_cross_rig_module_options_only_diff_falls_back_on_409(self):
+        db_path = self.make_db()
+        options_diff_fixture = _make_sample_fixture_config(
+            same_rig_as_installer=True,
+            camera_id="virtual-sky-opts-1",
+            module_options_override={"seed": 9999, "asi174Sensor": {"enabled": True, "blackLevelAdu": 64.0}},
+        )
+        state = _MockCameraAgentState(fixture_config=options_diff_fixture, admissions_db=db_path)
+        self.assertFalse(state.equipment_matches_active_rig("profile-00000002-fixture"))
+        port = self.start_server(state)
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=options_diff_fixture, admissions_db=db_path,
+            restart_host=state.simulate_restart,
+        )
+        self.assertTrue(result["rigReconciled"])
+        self.assertEqual(1, state.restarts)
+        self.assertEqual(2, len(state.activation_calls))
+        self.assertEqual("/api/v1/operations/schedule/activate", state.activation_calls[0]["route"])
+        self.assertEqual("/api/v1/operations/schedule/rollback", state.activation_calls[1]["route"])
 
-            args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
-                                   archive_profile=None, phase="campaign", camera_config=str(root / "camera.json"))
-            with patch.multiple(
-                qualification,
-                verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
-                free_port=Mock(return_value=port),
-                installer=Mock(side_effect=run_installer),
-                installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
-                installed_application=Mock(return_value="app"),
-                campaign_installation=Mock(return_value={}),
-                installed_camera_fixture=Mock(return_value={"cameraFixtureSha256": "c" * 64, "cameraPixelFormat": "Mono16"}),
-                BOOT_ID=boot,
-            ):
-                qualification.install_release(args, Mock(), docker, root, "amd64",
-                                              "12345678-1234-1234-1234-123456789abc", "inv")
-            self.assertEqual(["installer:install", "installer:first-resume"], order)
-            self.assertEqual(1, len(state.activation_calls))
-            self.assertFalse(password_files[0].exists())
-            secrets_to_hide = (
-                state.password,
-                state.replacement_password,
-                state.antiforgery_cookie,
-                state.temp_auth_cookie,
-                state.ready_auth_cookie,
-                state.pre_auth_token,
-                state.temp_replace_token,
-                state.ready_af_token,
+    def test_activate_camera_fixture_fails_closed_when_centered_worker_never_attaches_despite_healthy(self):
+        db_path = self.make_db()
+        state = _MockCameraAgentState(admissions_db=db_path, attach_centered_worker=False)
+        port = self.start_server(state)
+        with self.assertRaisesRegex(QualificationError, "centered worker attachment deadline elapsed"):
+            qualification.activate_camera_fixture(
+                port, state.email, state.password,
+                fixture_config=state.fixture_config, admissions_db=db_path,
+                deadline=time.monotonic() + 0.35,
             )
-            for path in (root / "state.json", root / "installer.log"):
-                content = path.read_text()
-                for secret in secrets_to_hide:
-                    self.assertNotIn(secret, content)
+
+    def test_activate_camera_fixture_rejects_different_valid_centered_fixture_even_with_matching_file_sha(self):
+        expected_fixture = _make_sample_fixture_config(same_rig_as_installer=True, camera_id="expected-cam")
+        wrong_fixtures = (
+            ("different-camera-id", _make_sample_fixture_config(same_rig_as_installer=True, camera_id="other-cam")),
+            ("different-pixel-format", _make_sample_fixture_config(color=True, camera_id="expected-cam")),
+            ("different-exposure", _make_sample_fixture_config(
+                same_rig_as_installer=True, camera_id="expected-cam", exposure="00:00:01.000",
+            )),
+            ("different-dimensions", _make_sample_fixture_config(same_rig_as_installer=False, camera_id="expected-cam")),
+        )
+        for name, server_fixture in wrong_fixtures:
+            with self.subTest(case=name):
+                db_path = self.make_db()
+                state = _MockCameraAgentState(
+                    fixture_config=expected_fixture,
+                    server_fixture_config=server_fixture,
+                    admissions_db=db_path,
+                )
+                port = self.start_server(state)
+                with self.assertRaisesRegex(QualificationError, "does not match the supplied camera fixture"):
+                    qualification.activate_camera_fixture(
+                        port, state.email, state.password,
+                        fixture_config=expected_fixture, admissions_db=db_path,
+                        restart_host=state.simulate_restart,
+                    )
+
+    def test_activate_camera_fixture_slow_drip_response_enforces_elapsed_deadline(self):
+        db_path = self.make_db()
+        state = _MockCameraAgentState(admissions_db=db_path, slow_drip_path="/api/v1/operations/schedule")
+        port = self.start_server(state)
+        started = time.monotonic()
+        with self.assertRaisesRegex(QualificationError, "deadline elapsed"):
+            qualification.activate_camera_fixture(
+                port, state.email, state.password,
+                fixture_config=state.fixture_config, admissions_db=db_path,
+                deadline=started + 0.5,
+            )
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+
+    def test_activate_camera_fixture_retries_transient_503_on_login_and_accepts_absolute_same_origin_redirects(self):
+        db_path = self.make_db()
+        state = _MockCameraAgentState(
+            admissions_db=db_path,
+            transient_503_counts={"/Account/Login": 2, "/api/v1/operations/schedule": 1},
+            absolute_redirects=True,
+        )
+        port = self.start_server(state)
+        result = qualification.activate_camera_fixture(
+            port, state.email, state.password,
+            fixture_config=state.fixture_config, admissions_db=db_path,
+        )
+        self.assertEqual("profile-00000002-fixture", result["revisionId"])
+        self.assertEqual(0, state.transient_503_counts["/Account/Login"])
+        self.assertEqual(0, state.transient_503_counts["/api/v1/operations/schedule"])
+
+    def test_activate_camera_fixture_cross_rig_pending_runtime_failure_fails_closed(self):
+        db_path = self.make_db()
+        bayer_fixture = _make_sample_fixture_config(color=True, camera_id="virtual-sky-bayer-fail")
+        state = _MockCameraAgentState(
+            fixture_config=bayer_fixture,
+            admissions_db=db_path,
+            pending_runtime_failure_on_restart="Pending rig failed startup validation (InvalidOperationException).",
+        )
+        port = self.start_server(state)
+        with self.assertRaisesRegex(QualificationError, "pending rig failed startup reconciliation"):
+            qualification.activate_camera_fixture(
+                port, state.email, state.password,
+                fixture_config=bayer_fixture, admissions_db=db_path,
+                restart_host=state.simulate_restart,
+            )
+
+    def test_install_release_end_to_end_activates_fixture_before_first_resume_without_leaking_secrets(self):
+        for name, fixture_cfg, expected_reconciled in (
+            ("mono16-same-rig", _make_sample_fixture_config(same_rig_as_installer=True), False),
+            ("bayer-rggb16-cross-rig", _make_sample_fixture_config(color=True, camera_id="virtual-sky-bayer"), True),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as parent:
+                root = Path(parent)
+                db_path = root / "journal" / "raw-ingress.db"
+                state = _MockCameraAgentState(fixture_config=fixture_cfg, admissions_db=db_path)
+                port = self.start_server(state)
+                boot = root / "boot-id"
+                boot.write_text("boot-1\n")
+                camera_path = root / "camera.json"
+                camera_path.write_text(json.dumps(fixture_cfg))
+                order = []
+                docker = Mock()
+                docker.owns.return_value = True
+                docker.inspect.return_value = {"State": {"Running": True, "Health": {"Status": "healthy"}}}
+
+                def docker_run(*cmd_args, **_kwargs):
+                    if cmd_args[:3] == ("container", "start", "app") and state.pending_rig_revision_id is not None:
+                        state.simulate_restart()
+                    return ""
+
+                docker.run.side_effect = docker_run
+                agent = Mock(admissions=db_path)
+                agent.sample.return_value = []
+                agent.ready.return_value = {"inForce": True, "resumed": False}
+                password_files = []
+
+                def run_installer(_runner, _docker, _path, args, log):
+                    order.append(f"installer:{args[0]}")
+                    if args[0] == "install":
+                        self.assertNotIn("--generate-password", args)
+                        pw_path = Path(args[args.index("--password-file") + 1])
+                        self.assertEqual(0o600, stat.S_IMODE(pw_path.lstat().st_mode))
+                        password_files.append(pw_path)
+                        state.password = pw_path.read_text().strip()
+                    elif args[0] == "first-resume":
+                        self.assertEqual("profile-00000002-fixture", state.active_revision["revisionId"])
+                        self.assertIsNone(state.pending_revision)
+                        owners = qualification._read_centered_owners(db_path)
+                        self.assertEqual(1, len(owners))
+                        self.assertEqual(1, owners[0]["active_flag"])
+                        self.assertEqual(fixture_cfg["centeredExposure"]["cameraId"], owners[0]["camera_id"])
+                    with log.open("a") as output:
+                        output.write(f"command:{args[0]}\n")
+
+                args = SimpleNamespace(release_dir=str(root / "release"), pre_beta_unattested=False,
+                                       archive_profile=None, phase="campaign", camera_config=str(camera_path))
+                with patch.multiple(
+                    qualification,
+                    verified_release=Mock(return_value=(root / "installer", root / "rel", root / "cat", {"commit": "a" * 40})),
+                    free_port=Mock(return_value=port),
+                    installer=Mock(side_effect=run_installer),
+                    installed_agent=Mock(return_value=(agent, "silo", {"osync": "on"}, "img")),
+                    installed_application=Mock(return_value="app"),
+                    campaign_installation=Mock(return_value={}),
+                    installed_camera_fixture=Mock(return_value={
+                        "cameraFixtureSha256": "c" * 64,
+                        "cameraPixelFormat": fixture_cfg["rig"]["sensor"]["pixelFormat"],
+                    }),
+                    BOOT_ID=boot,
+                ):
+                    qualification.install_release(args, Mock(), docker, root, "amd64",
+                                                  "12345678-1234-1234-1234-123456789abc", "inv")
+                self.assertEqual(["installer:install", "installer:first-resume"], order)
+                self.assertEqual(1 if expected_reconciled else 0, state.restarts)
+                self.assertEqual(1, len(state.activation_calls))
+                self.assertFalse(password_files[0].exists())
+                secrets_to_hide = (
+                    state.password,
+                    state.replacement_password,
+                    state.antiforgery_cookie,
+                    state.temp_auth_cookie,
+                    state.ready_auth_cookie,
+                    state.pre_auth_token,
+                    state.temp_replace_token,
+                    state.ready_af_token,
+                )
+                for path in (root / "state.json", root / "installer.log"):
+                    content = path.read_text()
+                    for secret in secrets_to_hide:
+                        self.assertNotIn(secret, content)
 
     def test_private_password_file_cleans_up_when_installer_fails(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -4091,66 +4836,82 @@ class FixtureActivationTests(unittest.TestCase):
             self.assertFalse(seen[0].exists())
 
     def test_activate_camera_fixture_accepts_already_active_centered_fixture_and_rejects_non_centered(self):
-        ready_state = _MockCameraAgentState(password_change_required=False, already_active=True, active_centered=True)
+        db_path = self.make_db()
+        ready_state = _MockCameraAgentState(
+            password_change_required=False, already_active=True, active_centered=True, admissions_db=db_path,
+        )
         port = self.start_server(ready_state)
-        result = qualification.activate_camera_fixture(port, ready_state.email, ready_state.password)
-        self.assertEqual({
-            "revisionId": "profile-00000001-default",
-            "profileSha256": ready_state.fixture_sha,
-            "alreadyActive": True,
-        }, result)
+        result = qualification.activate_camera_fixture(
+            port, ready_state.email, ready_state.password,
+            fixture_config=ready_state.fixture_config, admissions_db=db_path,
+        )
+        self.assertEqual("profile-00000001-default", result["revisionId"])
+        self.assertEqual(ready_state.fixture_sha, result["profileSha256"])
+        self.assertTrue(result["alreadyActive"])
         self.assertEqual([], ready_state.activation_calls)
 
-        non_centered = _MockCameraAgentState(password_change_required=False, already_active=True, active_centered=False)
+        bad_db = self.make_db()
+        non_centered = _MockCameraAgentState(
+            password_change_required=False, already_active=True, active_centered=False, admissions_db=bad_db,
+        )
         bad_port = self.start_server(non_centered)
-        with self.assertRaisesRegex(QualificationError, "centered 20-second VirtualSky"):
-            qualification.activate_camera_fixture(bad_port, non_centered.email, non_centered.password)
+        with self.assertRaisesRegex(QualificationError, "centeredExposure does not match"):
+            qualification.activate_camera_fixture(
+                bad_port, non_centered.email, non_centered.password,
+                fixture_config=non_centered.fixture_config, admissions_db=bad_db,
+            )
 
     def test_activate_camera_fixture_failure_modes_and_secret_hygiene(self):
         cases = (
-            ("wrong-password", _MockCameraAgentState(), "wrong-secret-password-XYZ", "owner sign-in failed"),
-            ("login-redirect-to-login", _MockCameraAgentState(login_redirect_override="/Account/Login"), None,
+            ("wrong-password", {}, "wrong-secret-password-XYZ", "owner sign-in failed"),
+            ("login-redirect-to-login", {"login_redirect_override": "/Account/Login"}, None,
              "unexpected location"),
-            ("login-external-redirect", _MockCameraAgentState(login_redirect_override="https://evil.example/"), None,
+            ("login-external-redirect", {"login_redirect_override": "https://evil.example/"}, None,
              "invalid redirect"),
-            ("login-protocol-relative-redirect", _MockCameraAgentState(login_redirect_override="//evil.example/"), None,
+            ("login-protocol-relative-redirect", {"login_redirect_override": "//evil.example/"}, None,
              "invalid redirect"),
-            ("login-backslash-redirect", _MockCameraAgentState(login_redirect_override="\\\\evil.example\\p"), None,
+            ("login-backslash-redirect", {"login_redirect_override": "\\\\evil.example\\p"}, None,
              "invalid redirect"),
-            ("login-wrong-port-redirect", _MockCameraAgentState(login_redirect_override="http://127.0.0.1:1/"), None,
+            ("login-wrong-port-redirect", {"login_redirect_override": "http://127.0.0.1:1/"}, None,
              "invalid redirect"),
-            ("login-userinfo-redirect", _MockCameraAgentState(login_redirect_override="http://user@127.0.0.1:80/"), None,
+            ("login-userinfo-redirect", {"login_redirect_override": "http://user@127.0.0.1:80/"}, None,
              "invalid redirect"),
-            ("replace-external-redirect", _MockCameraAgentState(replace_redirect_override="https://evil.example/"), None,
+            ("replace-external-redirect", {"replace_redirect_override": "https://evil.example/"}, None,
              "invalid redirect"),
-            ("replace-unexpected-path", _MockCameraAgentState(replace_redirect_override="/Account/InvalidUser"), None,
+            ("replace-unexpected-path", {"replace_redirect_override": "/Account/InvalidUser"}, None,
              "did not redirect to the root page"),
-            ("replace-still-required", _MockCameraAgentState(post_replace_still_required=True), None,
+            ("replace-still-required", {"post_replace_still_required": True}, None,
              "did not reach owner-ready"),
-            ("missing-pending-revision", _MockCameraAgentState(missing_pending=True), None,
+            ("missing-pending-revision", {"missing_pending": True}, None,
              "neither active nor staged"),
-            ("non-file-draft-pending", _MockCameraAgentState(pending_source="operator-draft"), None,
+            ("non-file-draft-pending", {"pending_source": "operator-draft"}, None,
              "not staged from the installed camera fixture"),
-            ("non-centered-pending", _MockCameraAgentState(pending_centered=False), None,
-             "centered 20-second VirtualSky"),
-            ("activation-http-conflict", _MockCameraAgentState(activate_status=409), None,
+            ("non-centered-pending", {"pending_centered": False}, None,
+             "centeredExposure does not match"),
+            ("activation-http-conflict", {"activate_status": 409}, None,
              "schedule activation failed \\(HTTP 409\\)"),
-            ("activation-response-mismatch", _MockCameraAgentState(activate_mismatch=True), None,
+            ("activation-response-mismatch", {"activate_mismatch": True}, None,
              "pending revision active"),
-            ("reread-active-mismatch", _MockCameraAgentState(reread_mismatch=True), None,
+            ("reread-active-mismatch", {"reread_mismatch": True}, None,
              "does not match the installed camera fixture digest"),
-            ("malformed-nan-schedule-json", _MockCameraAgentState(malformed_schedule_body='{"stateVersion": NaN}'), None,
+            ("malformed-nan-schedule-json", {"malformed_schedule_body": '{"stateVersion": NaN}'}, None,
              "malformed JSON"),
-            ("malformed-infinity-schedule-json",
-             _MockCameraAgentState(malformed_schedule_body='{"stateVersion": Infinity}'), None,
+            ("malformed-infinity-schedule-json", {"malformed_schedule_body": '{"stateVersion": Infinity}'}, None,
              "malformed JSON"),
+            ("cross-rig-without-restart-hook", {"fixture_config": _make_sample_fixture_config(color=True)}, None,
+             "requires a supported container restart"),
         )
-        for name, state, override_password, pattern in cases:
+        for name, kwargs, override_password, pattern in cases:
             with self.subTest(case=name):
+                db_path = self.make_db()
+                state = _MockCameraAgentState(admissions_db=db_path, **kwargs)
                 port = self.start_server(state)
                 supplied_password = override_password or state.password
                 with self.assertRaisesRegex(QualificationError, pattern) as raised:
-                    qualification.activate_camera_fixture(port, state.email, supplied_password)
+                    qualification.activate_camera_fixture(
+                        port, state.email, supplied_password,
+                        fixture_config=state.fixture_config, admissions_db=db_path,
+                    )
                 message = str(raised.exception)
                 for secret in (
                     supplied_password,
@@ -4167,21 +4928,30 @@ class FixtureActivationTests(unittest.TestCase):
                         self.assertNotIn(secret, message)
 
     def test_activate_camera_fixture_password_replacement_failure_hides_echoed_passwords(self):
-        state = _MockCameraAgentState()
+        db_path = self.make_db()
+        state = _MockCameraAgentState(admissions_db=db_path)
         port = self.start_server(state)
         with patch.object(qualification, "_generate_owner_password", return_value="skymonitor"):
             with self.assertRaisesRegex(QualificationError, "password replacement failed \\(HTTP 200\\)") as raised:
-                qualification.activate_camera_fixture(port, state.email, state.password)
+                qualification.activate_camera_fixture(
+                    port, state.email, state.password,
+                    fixture_config=state.fixture_config, admissions_db=db_path,
+                )
         message = str(raised.exception)
         self.assertNotIn(state.password, message)
         self.assertNotIn("skymonitor", message)
         self.assertNotIn(state.temp_replace_token, message)
 
     def test_activate_camera_fixture_enforces_deadline(self):
-        state = _MockCameraAgentState()
+        db_path = self.make_db()
+        state = _MockCameraAgentState(admissions_db=db_path)
         port = self.start_server(state)
         with self.assertRaisesRegex(QualificationError, "deadline elapsed"):
-            qualification.activate_camera_fixture(port, state.email, state.password, deadline=qualification.time.monotonic() - 1)
+            qualification.activate_camera_fixture(
+                port, state.email, state.password,
+                fixture_config=state.fixture_config, admissions_db=db_path,
+                deadline=qualification.time.monotonic() - 1,
+            )
 
 
 if __name__ == "__main__":
