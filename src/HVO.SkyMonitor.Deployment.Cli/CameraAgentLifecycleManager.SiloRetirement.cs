@@ -144,7 +144,7 @@ internal sealed partial class CameraAgentLifecycleManager
                 .ConfigureAwait(false));
         }
         var providerFiles = await SnapshotOrbitalContentAsync(paths.StateRoot, directory, cancellationToken).ConfigureAwait(false);
-        using var raw = OpenColdDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
+        using var raw = OpenSiloStateDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
         using var command = raw.CreateCommand();
         command.CommandText = "SELECT COUNT(*), MAX(durable_ingress_unix_ms) FROM raw_captures WHERE capture_sequence > $cutoff";
         command.Parameters.AddWithValue("$cutoff", receipt.Silo.HighestCaptureSequence);
@@ -241,7 +241,7 @@ internal sealed partial class CameraAgentLifecycleManager
     private static async Task<string> BindRetirementWitnessAsync(string stateRoot, string witness, SiloRetirementIntent intent,
         CancellationToken cancellationToken)
     {
-        await using var database = OpenColdDatabase(stateRoot, SiloPublicationDatabase);
+        await using var database = OpenSiloStateDatabase(stateRoot, SiloPublicationDatabase);
         await using var genesis = database.CreateCommand();
         genesis.CommandText = "SELECT sha256 FROM journal_operations WHERE generation = 1 AND sequence = 1";
         var opening = await genesis.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;

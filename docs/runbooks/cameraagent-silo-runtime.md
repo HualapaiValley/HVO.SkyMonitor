@@ -739,7 +739,8 @@ Never disable the old key before step 6 shows the new key ready.
   can resume. An operator resume is refused.
 - If an operator pauses later, even a pause that changes nothing, the first resume is refused. The operator who paused
   then decides when to resume.
-- An installer lifecycle command can only lift a pause its own operation placed.
+- Installer lifecycle commands check who owns the current pause before lifting it. Reinstall can act for the preceding
+  uninstall while that operation still owns the pause.
 - **Device allocation.** The installer maps no camera device. Map the real camera into the candidate only after the
   former owner's container is removed and no process holds the device (`fuser`/`lsof` on the device node). Keep that
   mapping the only one until the handoff ends. Run the first resume only after that.
@@ -878,7 +879,8 @@ Comparison with the [#1964 Pi baseline](https://github.com/HualapaiValley/HVO.Sk
   `cameraagent rollback` starts the retained compatible image on the live state.
 - `cameraagent uninstall` pauses and drains a running CameraAgent, then removes both containers and networks with
   `compose down`. It keeps the state root, Silo data root and Docker images. Use `cameraagent reinstall` to start the
-  preserved instance.
+  preserved instance. Reinstall resumes capture if uninstall still owns the pause. An operator pause or a first-boot
+  pause stays in force.
 - After a completed uninstall, `cameraagent purge` requires `--confirm-instance-id` to match `--instance-id` before
   deleting the instance root, including the Silo data root.
 - `catalog select` and `catalog rollback` manage the instance's catalog selection.

@@ -351,7 +351,7 @@ schema version. The members are those `--config` reads, under the same names:
 - The other members are `productRoot`, `release` and `imageSource` (`Archive` or
   `Registry`, as `--release` and `--image-source`; see [Release Install](#release-install)),
   `imageArchive`, `imageArchiveSha256`, `passwordFile`, `acknowledgePlaintextHttp`,
-  `generatePassword`, `noDownload` and `replayProfile` (`InProcess` or `LocalRunner`).
+  `generatePassword`, `noDownload` and `replayProfile` (`InProcess` for new installs).
   The Silo members are `storageLayout`, `siloImageArchive`, `siloArchiveEndpoint`,
   `siloArchiveBucket`, `siloArchiveCaFile` and `siloArchiveCredentialFile`.
   For a release install, set `release` and omit `imageReference`. The installer
@@ -1703,6 +1703,9 @@ pulling an image, stopping the instance or changing its stores.
 
 ## CameraAgent State Reset
 
+This procedure applies to the retired filesystem layout with a compatible
+installer. For Silo, use the [Silo lifecycle procedures](cameraagent-silo-runtime.md#silo-lifecycle-operations).
+
 Reset deletes CameraAgent-owned local runtime state only. It never touches deployment configuration, secrets,
 credentials, installation identity, shared catalogs, another instance, or a shared service. It requires an
 explicit confirmation that repeats the instance UUID, and it refuses to run until the instance has completed a
@@ -1800,7 +1803,6 @@ hvo-sky-install cameraagent rollback --instance-id <uuid>
 hvo-sky-install cameraagent uninstall --instance-id <uuid>
 hvo-sky-install cameraagent reinstall --instance-id <uuid>
 hvo-sky-install cameraagent backup --instance-id <uuid>
-hvo-sky-install cameraagent restore <archive> --instance-id <uuid>
 ```
 
 `status --instance-id <uuid>` reports Docker's running state as `running` and
@@ -1835,6 +1837,12 @@ to seal a backup, stage it after loss, and activate a replacement.
 
 ```bash
 hvo-sky-install cameraagent backup --instance-id <uuid> [--plan] [--json] [--resume] [--abort] [--allow-quarantined-readiness]
+```
+
+The direct restore command and the direct restore procedures below describe
+the retired filesystem layout. Silo backups require verified writer takeover.
+
+```bash
 hvo-sky-install cameraagent restore <archive> --instance-id <uuid> [--plan] [--json] [--resume]
 ```
 
@@ -2492,17 +2500,20 @@ future lifecycle scope.
 Exercise a current published CameraAgent image in a disposable Silo-layout
 install from the release directory. [Silo runtime installation](cameraagent-silo-runtime.md#install)
 
-The legacy `scripts/test:deployment-installer` harness accepts
-`HVO_INSTALLER_RELEASE_ARCHIVE` in place of a locally built image. It explicitly
-selects filesystem storage and LocalRunner replay, which require an image
-compatible with that layout.
+The `scripts/test:deployment-installer` harness accepts
+`HVO_INSTALLER_RELEASE_ARCHIVE` in place of a locally built image. Set
+`HVO_PRODUCTION_CATALOG_BUNDLE` to the exact production catalog bundle and use
+a short `TMPDIR` on local ext4. The harness prepares the native pinned Silo image
+on Docker before it installs from the CameraAgent archive with `--no-download`.
+It exercises in-process replay configuration, Silo lifecycle recovery and
+backup staging on the disposable instance.
 
 The `scripts/test:cameraagent-dual-standalone-smoke` runner accepts a prebuilt
 image for diagnostics via `HVO_CAMERAAGENT_SMOKE_IMAGE`. The checked-in Compose
 file lacks the Silo service and binding needed to start a current image.
 [Two isolated standalone CameraAgents](smoke-test.md#two-isolated-standalone-cameraagents)
 
-The legacy installer harness derives its native platform from `uname -m`.
+The installer harness derives its native platform from `uname -m`.
 `x86_64` selects
 `linux/amd64` and the `linux-x64` deployment CLI, while `aarch64` or `arm64`
 selects `linux/arm64` and the `linux-arm64` CLI. Any other architecture is

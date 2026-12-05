@@ -291,14 +291,14 @@ internal sealed partial class CameraAgentLifecycleManager
     private static SiloBackupPoint ReadSiloBackupPoint(
         string stateRoot, SiloInstallationIdentity silo, IReadOnlyList<SiloBackupVersion> versions, DateTimeOffset cutoff, SiloBackupVersion? fence, string? archiveReplicationKey)
     {
-        using var state = OpenColdDatabase(stateRoot, SiloPublicationDatabase);
+        using var state = OpenSiloStateDatabase(stateRoot, SiloPublicationDatabase);
         using var head = state.CreateCommand();
         head.CommandText = "SELECT writer_generation, generation, sequence, sha256, version_id FROM journal_head WHERE head_key = 1";
         using var reader = head.ExecuteReader();
         if (!reader.Read() || reader.GetInt64(0) != silo.WriterGeneration || reader.IsDBNull(3) || reader.IsDBNull(4))
             throw new InstallerException("The stopped application has no committed head for its installed Silo writer.");
 
-        using var raw = OpenColdDatabase(stateRoot, "raw/journal/raw-ingress.db");
+        using var raw = OpenSiloStateDatabase(stateRoot, "raw/journal/raw-ingress.db");
         using var admissions = raw.CreateCommand();
         admissions.CommandText = "SELECT MAX(durable_ingress_unix_ms), COALESCE(MAX(capture_sequence), 0) FROM raw_captures";
         using var admitted = admissions.ExecuteReader();
@@ -317,10 +317,10 @@ internal sealed partial class CameraAgentLifecycleManager
         return point;
     }
 
-    private static SqliteConnection OpenColdDatabase(string state, string relative)
+    private static SqliteConnection OpenSiloStateDatabase(string state, string relative)
     {
         var path = CameraAgentStateSnapshot.StorePath(state, relative);
-        // Read the live database and any committed WAL left by the exited process. The cold tree includes that WAL.
+        // SQLite resolves the current database and any committed WAL.
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = path,
