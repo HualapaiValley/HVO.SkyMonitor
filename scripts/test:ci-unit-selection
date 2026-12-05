@@ -47,7 +47,15 @@ done
 mutate missing-aggregate-condition 's/if: always\(\) \&\& needs.changes.outputs.complete/if: needs.changes.outputs.complete/'
 expect_fail 'Unit Tests must gate' --workflow "$scratch/missing-aggregate-condition.yml"
 mutate wrong-result 's/UNIT_SHARD_RESULT: \$\{\{ needs.unit-shards.result/UNIT_SHARD_RESULT: ${{ needs.changes.result/'
-expect_fail 'Require successful Unit shards: unexpected' --workflow "$scratch/wrong-result.yml"
+expect_fail 'Require successful Unit producers: unexpected' --workflow "$scratch/wrong-result.yml"
+mutate missing-architecture-need 's/needs: \[changes, unit-shards, architecture\]/needs: [changes, unit-shards]/'
+expect_fail 'Unit Tests must gate' --workflow "$scratch/missing-architecture-need.yml"
+mutate wrong-architecture-download '/- name: Download architecture Unit evidence/,+4 s/name: architecture-unit-evidence/name: architecture-test-evidence/'
+expect_fail 'Download architecture Unit evidence: unexpected' --workflow "$scratch/wrong-architecture-download.yml"
+mutate wrong-architecture-upload 's|path: TestResults/architecture-unit/|path: TestResults/architecture/|'
+expect_fail 'Upload architecture unit evidence: unexpected' --workflow "$scratch/wrong-architecture-upload.yml"
+mutate wrong-architecture-coverage 's/needs: \[changes, unit, integration, architecture\]/needs: [changes, unit, integration]/'
+expect_fail 'Coverage must depend' --workflow "$scratch/wrong-architecture-coverage.yml"
 mutate missing-provenance '/- name: Bind Unit shard evidence/,+2d'
 expect_fail 'unexpected steps or step order' --workflow "$scratch/missing-provenance.yml"
 mutate artifact-collision 's/^          name: unit-test-evidence-.*$/          name: unit-test-evidence/'
@@ -76,14 +84,16 @@ expect_fail 'Upload Integration shard evidence: unexpected' --workflow "$scratch
 mutate integration-dropped-result '/^            integration-shards=/d'
 expect_fail 'Required CI must evaluate the integration-shards result' --workflow "$scratch/integration-dropped-result.yml"
 
-# Execute the actual result gate with every Actions job outcome.
-gate="$(awk '/- name: Require successful Unit shards/{on=1} on && /run: /{sub(/.*run: /,""); print; exit}' "$workflow")"
-UNIT_SHARD_RESULT=success bash -ec "$gate"
-for result in failure cancelled skipped ''; do
-  if UNIT_SHARD_RESULT="$result" bash -ec "$gate"; then
-    printf 'Unit aggregate accepted matrix outcome %q.\n' "$result" >&2
-    exit 1
-  fi
+# Execute the actual result gate with every Actions job outcome for each producer.
+gate="$(awk '/- name: Require successful Unit producers/{on=1} on && /run: /{sub(/.*run: /,""); print; exit}' "$workflow")"
+UNIT_SHARD_RESULT=success ARCHITECTURE_RESULT=success bash -ec "$gate"
+for producer in UNIT_SHARD_RESULT ARCHITECTURE_RESULT; do
+  for result in failure cancelled skipped ''; do
+    if env UNIT_SHARD_RESULT=success ARCHITECTURE_RESULT=success "$producer=$result" bash -ec "$gate"; then
+      printf 'Unit aggregate accepted %s outcome %q.\n' "$producer" "$result" >&2
+      exit 1
+    fi
+  done
 done
 
 # Both job scratch paths and browser-cache paths are unique and cleaned independently.
@@ -108,6 +118,7 @@ if ! "$yaml_python" -c 'import yaml' >/dev/null 2>&1; then
   yaml_python="${PIPX_HOME:-/opt/pipx}/venvs/yamllint/bin/python"
 fi
 "$yaml_python" - "$repo_root/scripts/ci:full-unit" "$workflow" "$scratch" <<'PY'
+import json
 import os
 import runpy
 import subprocess
@@ -177,6 +188,34 @@ for shard in camera_plan:
     argv = driver["integration_command"](shard, camera_plan[shard][1], Path("results"))
     assert argv[-5:] == ["--blame-hang", "--blame-hang-timeout", "10m", "--blame-hang-dump-type", "mini"]
     assert "console;verbosity=detailed" in argv
+
+
+def reject(call, message):
+    try:
+        call()
+    except ValueError as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"Expected rejection: {message}")
+
+
+repo = driver["ROOT"]
+scratch = Path(sys.argv[3])
+plan_file = scratch / "full-unit-shards.json"
+owner = driver["ARCHITECTURE_OWNER"]
+arch_slot, arch_project = next(iter(driver["ARCHITECTURE_UNIT"].items()))
+ownership = json.loads((repo / "scripts/ci/full-unit-shards.json").read_text())
+ownership.pop(owner)
+plan_file.write_text(json.dumps(ownership))
+reject(lambda: driver["shard_plan"](repo / "tests", plan_file), "Architecture & Publish must own")
+ownership[owner] = {arch_slot: arch_project}
+ownership["shared-contracts"]["duplicate-architecture"] = arch_project
+plan_file.write_text(json.dumps(ownership))
+reject(lambda: driver["shard_plan"](repo / "tests", plan_file), "cannot also appear in a Unit shard")
+
+shards, _ = driver["shard_plan"](repo / "tests")
+coverage_slots = driver["coverage_slots"](shards)
+assert "architecture" in coverage_slots and f"unit/{arch_slot}" not in coverage_slots
 PY
 
 # Check the driver inventory independently of the workflow matrix.

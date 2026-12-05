@@ -46,6 +46,10 @@ SUPPLEMENTS = {
     "cameraagent-integration": "HVO.SkyMonitor.CameraAgent.IntegrationTests",
     "catalog-sqlite-performance": "HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests",
 }
+ARCHITECTURE_OWNER = "architecture"
+ARCHITECTURE_UNIT = {"architecture-unit": "HVO.SkyMonitor.Architecture.Tests"}
+ARCHITECTURE_UNIT_ARTIFACT = "architecture-unit-evidence"
+TRX_ONLY_UNIT_SLOTS = SUPPLEMENTS.keys() | ARCHITECTURE_UNIT.keys()
 # Match the discovered method, exact VSTest display name (including data rows),
 # and MSTest's skip message. These are the only optional cases in Linux Unit CI.
 OPENNGC_INSTALLER = "HVO.SkyMonitor.Deployment.Cli.Tests.InstallerFlowTests"
@@ -91,7 +95,7 @@ def project_path(project):
     return Path("tests") / project / f"{project}.csproj"
 
 
-def shard_plan(tests_root):
+def shard_plan(tests_root, plan_path=ROOT / "scripts/ci/full-unit-shards.json"):
     inventory = read_json(tests_root / "unit-test-projects.json")
     if (not isinstance(inventory, list) or not inventory
             or any(not isinstance(project, str) or not PROJECT.fullmatch(project) for project in inventory)
@@ -103,18 +107,23 @@ def shard_plan(tests_root):
 
     camera_map = read_json(ROOT / V1["SHARD_MAP"])
     camera_shards = V1["shard_areas"](camera_map)
-    shards = read_json(ROOT / "scripts/ci/full-unit-shards.json")
+    shards = read_json(plan_path)
     if not isinstance(shards, dict) or not shards or shards.keys() & camera_shards.keys():
         raise ValueError("invalid or overlapping full Unit shard IDs")
+    if (shards.pop(ARCHITECTURE_OWNER, None) != ARCHITECTURE_UNIT
+            or not set(ARCHITECTURE_UNIT.values()) <= set(inventory)):
+        raise ValueError("Architecture & Publish must own Architecture.Tests in the full Unit plan")
     for shard, slots in shards.items():
         if (not SLUG.fullmatch(shard) or not isinstance(slots, dict) or not slots
                 or any(not SLUG.fullmatch(slot) or not isinstance(project, str) for slot, project in slots.items())):
             raise ValueError(f"invalid Unit slots for {shard}")
     slots = [slot for group in shards.values() for slot in group]
-    if len(slots) != len(set(slots)) or set(slots) & camera_shards.keys():
+    if len(slots) != len(set(slots)) or set(slots) & (camera_shards.keys() | ARCHITECTURE_UNIT.keys()):
         raise ValueError("repeated Unit evidence slot")
     projects = Counter(project for group in shards.values() for project in group.values())
-    expected = Counter(project for project in inventory if project != CAMERA_AGENT)
+    if projects.keys() & set(ARCHITECTURE_UNIT.values()):
+        raise ValueError("Architecture & Publish Unit projects cannot also appear in a Unit shard")
+    expected = Counter(set(inventory) - {CAMERA_AGENT} - set(ARCHITECTURE_UNIT.values()))
     if CAMERA_AGENT not in inventory or projects != expected:
         raise ValueError(f"Unit membership mismatch; missing: {sorted((expected - projects).elements())}; "
                          f"extra or duplicate: {sorted((projects - expected).elements())}")
@@ -124,6 +133,10 @@ def shard_plan(tests_root):
 
     shards.update({shard: {shard: CAMERA_AGENT} for shard in camera_shards})
     return shards, camera_map
+
+
+def build_audit():
+    subprocess.run(["dotnet", "build", str(AUDIT), "--configuration", "Release"], cwd=ROOT, check=True)
 
 
 def build(slots):
@@ -136,7 +149,7 @@ def build(slots):
         subprocess.run(["dotnet", "restore", str(selection)], cwd=ROOT, check=True)
         subprocess.run(["dotnet", "build", str(selection), "--no-restore", "--configuration", "Release"],
                        cwd=ROOT, check=True)
-    subprocess.run(["dotnet", "build", str(AUDIT), "--configuration", "Release"], cwd=ROOT, check=True)
+    build_audit()
 
 
 def selected_cases(discovered, category, excluded):
@@ -171,7 +184,7 @@ def inventory_digest(cases):
 
 def report_path(directory, slot):
     reports = list(directory.glob("*/coverage.cobertura.xml"))
-    expected = 0 if slot in SUPPLEMENTS else 1
+    expected = 0 if slot in TRX_ONLY_UNIT_SLOTS else 1
     if len(reports) != expected or any(not report.is_file() or not report.stat().st_size for report in reports):
         raise ValueError(f"{slot}: expected {expected} nonempty Cobertura report(s), found {len(reports)}")
     return reports[0] if reports else None
@@ -250,7 +263,7 @@ def run(shard, slots, camera_map, output):
         item = {"assembly": str(assembly), "cases": cases, "inventorySha256": inventory_digest(full)}
         plan[slot] = item
 
-        settings = [] if slot in SUPPLEMENTS else [
+        settings = [] if slot in TRX_ONLY_UNIT_SLOTS else [
             "--settings", "tests/coverage.runsettings", "--collect:XPlat Code Coverage",
         ]
         subprocess.run(
@@ -353,19 +366,24 @@ def provenance(directory, artifact, job):
     return receipt
 
 
-def assemble(shards, downloads, output, kind="unit"):
+def assemble(shards, downloads, output, kind="unit", *, architecture=None):
     prefix = f"{kind}-test-evidence-"
     if {path.name for path in downloads.iterdir()} != {prefix + shard for shard in shards}:
         raise ValueError(f"downloaded {kind} shard artifact inventory differs from the matrix")
+    sources = [(shard, slots, downloads / (prefix + shard), prefix + shard, f"{kind}-shards")
+               for shard, slots in shards.items()]
+    if kind == "unit":
+        sources.append((ARCHITECTURE_OWNER, ARCHITECTURE_UNIT, architecture,
+                        ARCHITECTURE_UNIT_ARTIFACT, ARCHITECTURE_OWNER))
     output.mkdir(parents=True, exist_ok=False)
     receipts = {}
     total = 0
     project_cases = {}
     project_digests = {}
+    unit_case_ids = set()
     plan_name = f"{kind}-plan.json"
-    for shard, slots in shards.items():
-        source = downloads / (prefix + shard)
-        receipt = provenance(source, prefix + shard, f"{kind}-shards")
+    for shard, slots, source, artifact, job in sources:
+        receipt = provenance(source, artifact, job)
         plan = read_json(source / plan_name)
         if set(source.iterdir()) != {source / name for name in (*slots, plan_name, "ci-artifact-provenance.json")}:
             raise ValueError(f"{shard}: unexpected or missing {kind} evidence slots")
@@ -378,6 +396,11 @@ def assemble(shards, downloads, output, kind="unit"):
             if union & results.keys():
                 raise ValueError(f"{shard}: duplicate {project} cases across shards")
             union.update(results)
+            if kind == "unit":
+                duplicates = unit_case_ids & results.keys()
+                if duplicates:
+                    raise ValueError(f"{shard}: duplicate Unit case IDs across evidence: {sorted(duplicates)[:5]}")
+                unit_case_ids.update(results)
             project_digests.setdefault(project, set()).add(plan[slot]["inventorySha256"])
             shutil.copytree(source / slot, output / slot)
         receipts[shard] = {"producer": receipt, "plan": plan}
@@ -385,7 +408,8 @@ def assemble(shards, downloads, output, kind="unit"):
         if project_digests[project] != {inventory_digest(union)}:
             raise ValueError(f"{project}: shard union differs from unpartitioned {kind} discovery")
     (output / f"{kind}-shard-provenance.json").write_text(json.dumps(receipts, sort_keys=True))
-    print(f"All {total} planned {kind} cases accounted for across {len(shards)} shards with zero duplicates or omissions.")
+    producers = f"{len(shards)} shards" + (" and Architecture & Publish" if kind == "unit" else "")
+    print(f"All {total} planned {kind} cases accounted for across {producers} with zero duplicates or omissions.")
 
 
 def normalize_report(report, destination):
@@ -482,8 +506,11 @@ def main():
         command.add_argument("shard")
         if name == "run":
             command.add_argument("output", type=Path)
+    architecture_unit = commands.add_parser("architecture-unit-run")
+    architecture_unit.add_argument("output", type=Path)
     aggregate = commands.add_parser("assemble")
     aggregate.add_argument("downloads", type=Path)
+    aggregate.add_argument("architecture", type=Path)
     aggregate.add_argument("output", type=Path)
     for name in ("integration-build", "integration-run", "integration-plan"):
         command = commands.add_parser(name)
@@ -511,8 +538,11 @@ def main():
         build(shards[args.shard])
     elif args.command == "run":
         run(args.shard, shards[args.shard], camera_map, args.output.resolve())
+    elif args.command == "architecture-unit-run":
+        build_audit()
+        run(ARCHITECTURE_OWNER, ARCHITECTURE_UNIT, camera_map, args.output.resolve())
     elif args.command == "assemble":
-        assemble(shards, args.downloads, args.output)
+        assemble(shards, args.downloads, args.output, architecture=args.architecture)
     elif args.command == "integration-build":
         build({args.shard: INTEGRATION_SHARDS[args.shard][0]})
     elif args.command == "integration-plan":

@@ -1517,18 +1517,24 @@ The supplemental step uses the positive Unit filter with
 When `complete=false`, the Shared Libraries and CameraAgent jobs run the
 corresponding supplemental selection before uploading their component evidence.
 
-The full-qualification shard groups are in `scripts/ci/full-unit-shards.json`.
+The full-qualification Unit owners are in `scripts/ci/full-unit-shards.json`.
+Architecture & Publish owns `Architecture.Tests` and runs its Unit selection
+after a full Release solution build. Its `architecture-unit-evidence` artifact
+contains the Unit case plan and TRX, with no coverage collection.
 CameraAgent.Tests uses the four Area groups and method reassignment in
 `scripts/ci/cameraagent-unit-shards.json`, shared with Development v1. Each
 shard discovers cases from its own Release assemblies, applies the full
 qualification category filter, and compares its expected case IDs with its
 TRX results. The delivery shard restores the verified catalog bundle before it
-runs. The aggregate checks each shard's run and producer provenance, TRX
-membership, and Cobertura slot. The disjoint CameraAgent TRX union must match
-the independently discovered unpartitioned Unit inventory. The aggregate
+runs. The aggregate waits for the shards and Architecture & Publish, checks
+each producer's run provenance and TRX case IDs, and rejects overlap across
+Unit inputs. It also checks which slots supply Cobertura. The disjoint
+CameraAgent TRX union must match the independently discovered unpartitioned
+Unit inventory. The aggregate
 publishes `unit-test-evidence` with the per-slot TRX and coverage files and the
-shard producer records. Coverage rebases source paths to its checkout before
-merging reports from hosted and self-hosted jobs.
+producer records. Coverage rebases source paths to its checkout before
+merging reports from hosted and self-hosted jobs. Architecture & Publish
+supplies its separate Integration coverage through `architecture-test-evidence`.
 
 `./scripts/ci:unit-selection` checks the workflow wiring against
 `tests/unit-test-projects.json` and both shard maps. It also checks that each

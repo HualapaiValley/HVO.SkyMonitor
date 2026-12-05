@@ -35,6 +35,7 @@ printf 'CI artifact producer provenance contract passed.\n'
 GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2 GITHUB_SHA="$head" \
   GITHUB_WORKFLOW_REF='example/fixture/.github/workflows/ci.yml@refs/heads/candidate' \
   python3 - "$script" "$root" <<'PY'
+from copy import deepcopy
 from itertools import count
 import json
 import os
@@ -112,12 +113,30 @@ for shard, slots in shards.items():
     subprocess.run([str(provenance), artifact, "unit-shards", str(source)], check=True,
                    env=dict(os.environ, GITHUB_JOB="unit-shards", GITHUB_RUN_ATTEMPT="1"))
 
+architecture_unit = scratch / "architecture-unit"
+arch_slot, arch_project = next(iter(driver["ARCHITECTURE_UNIT"].items()))
+arch_assembly = str(scratch / "checkout" / f"{arch_project}.dll")
+arch_cases = {next_id(): f"{arch_project}.Fixture.Case{index}" for index in (1, 2)}
+arch_trx = architecture_unit / arch_slot / f"unit-{arch_slot}.trx"
+arch_trx.parent.mkdir(parents=True)
+
+
+def write_architecture_plan(planned):
+    (architecture_unit / "unit-plan.json").write_text(json.dumps({
+        arch_slot: {"assembly": arch_assembly, "cases": planned, "inventorySha256": driver["inventory_digest"](planned)},
+    }))
+
+
+write_architecture_plan(arch_cases)
+write_trx(arch_trx, arch_assembly, arch_cases, {})
+subprocess.run([str(provenance), driver["ARCHITECTURE_UNIT_ARTIFACT"], "architecture", str(architecture_unit)],
+               check=True, env=dict(os.environ, GITHUB_JOB="architecture"))
 aggregate = scratch / "aggregate"
-driver["assemble"](shards, downloads, aggregate)
+driver["assemble"](shards, downloads, aggregate, architecture=architecture_unit)
 subprocess.run([str(provenance), "unit-test-evidence", "unit", str(aggregate)], check=True,
                env=dict(os.environ, GITHUB_JOB="unit"))
 driver["provenance"](aggregate, "unit-test-evidence", "unit")
-assert len(list(aggregate.glob("*/*.trx"))) == 3
+assert len(list(aggregate.glob("*/*.trx"))) == 4
 assert len(list(aggregate.glob("*/*/coverage.cobertura.xml"))) == 2
 
 first, second = (downloads / f"unit-test-evidence-cameraagent-shard-{index}" for index in (1, 2))
@@ -128,7 +147,7 @@ def reject(label, path, mutate, diagnostic):
     original = path.read_bytes() if path.exists() else None
     try:
         mutate(path)
-        driver["assemble"](shards, downloads, scratch / label)
+        driver["assemble"](shards, downloads, scratch / label, architecture=architecture_unit)
     except (OSError, ValueError) as error:
         assert diagnostic in str(error), (label, error)
     else:
@@ -162,6 +181,31 @@ reject("lost-coverage", first / "cameraagent-shard-1/collector/coverage.cobertur
 reject("extra-shard", downloads / "unit-test-evidence-extra",
        lambda path: path.write_text("unexpected artifact"), "artifact inventory differs")
 print("Unit shard evidence assembly passed with seven negative controls.")
+
+
+def add_duplicate_result(path):
+    tree = ET.parse(path)
+    results = tree.find(f"{{{namespace}}}Results")
+    results.append(deepcopy(results[0]))
+    tree.write(path)
+
+
+def add_cross_producer_case(path):
+    duplicate, = cases["cameraagent-shard-1"]
+    planned = {**arch_cases, duplicate: f"{arch_project}.Fixture.CrossProducerCase"}
+    write_architecture_plan(planned)
+    write_trx(path, arch_assembly, planned, {})
+
+
+one_case = dict([next(iter(arch_cases.items()))])
+reject("missing-architecture-case", arch_trx,
+       lambda path: write_trx(path, arch_assembly, one_case, {}), "1 missing and 0 unexpected Unit cases")
+reject("duplicate-architecture-result", arch_trx, add_duplicate_result, "invalid or repeated execution")
+reject("duplicate-architecture-producer", arch_trx, add_cross_producer_case, "duplicate Unit case IDs across evidence")
+write_architecture_plan(arch_cases)
+reject("foreign-architecture-producer", architecture_unit / "ci-artifact-provenance.json",
+       lambda path: change_json(path, "jobKey", "unit-shards"), "provenance disagrees")
+print("Architecture Unit assembly rejected missing, duplicate, cross-producer and foreign-provenance evidence.")
 
 slot = "skip-controls"
 folder = scratch / slot
