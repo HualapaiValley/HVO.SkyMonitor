@@ -43,6 +43,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from unittest.mock import Mock, patch
 from uuid import UUID
 import xml.etree.ElementTree as ET
 
@@ -65,6 +66,33 @@ camera_digest = driver["inventory_digest"]({key for slot, tests in cases.items()
 downloads = scratch / "downloads"
 namespace = driver["V1"]["TRX"]["trx"]
 
+
+def write_trx(path, assembly, planned, skips):
+    run = ET.Element("TestRun", xmlns=namespace)
+    definitions = ET.SubElement(run, "TestDefinitions")
+    entries = ET.SubElement(run, "TestEntries")
+    results = ET.SubElement(run, "Results")
+    for identifier, qualified_name in planned.items():
+        class_name, _, name = qualified_name.rpartition(".")
+        execution = next_id()
+        test = ET.SubElement(definitions, "UnitTest", id=identifier)
+        ET.SubElement(test, "TestMethod", codeBase=assembly, className=class_name, name=name)
+        ET.SubElement(test, "Execution", id=execution)
+        ET.SubElement(entries, "TestEntry", testId=identifier, executionId=execution)
+        outcome = "NotExecuted" if identifier in skips else "Passed"
+        display_name, message = skips.get(identifier, (name, None))
+        result = ET.SubElement(results, "UnitTestResult", testId=identifier, executionId=execution,
+                               outcome=outcome, testName=display_name)
+        if message is not None:
+            output = ET.SubElement(result, "Output")
+            error = ET.SubElement(output, "ErrorInfo")
+            ET.SubElement(error, "Message").text = message
+    summary = ET.SubElement(run, "ResultSummary", outcome="Completed")
+    passed = str(len(planned) - len(skips))
+    ET.SubElement(summary, "Counters", total=str(len(planned)), passed=passed, executed=passed)
+    ET.ElementTree(run).write(path)
+
+
 for shard, slots in shards.items():
     artifact = "unit-test-evidence-" + shard
     source = downloads / artifact
@@ -76,20 +104,7 @@ for shard, slots in shards.items():
         planned = cases[slot]
         plan[slot] = {"assembly": assembly, "cases": planned,
                       "inventorySha256": camera_digest if project == camera else driver["inventory_digest"](planned)}
-        identifier = next(iter(planned))
-        execution = next_id()
-        run = ET.Element("TestRun", xmlns=namespace)
-        definitions = ET.SubElement(run, "TestDefinitions")
-        test = ET.SubElement(definitions, "UnitTest", id=identifier)
-        ET.SubElement(test, "TestMethod", codeBase=assembly)
-        ET.SubElement(test, "Execution", id=execution)
-        entries = ET.SubElement(run, "TestEntries")
-        ET.SubElement(entries, "TestEntry", testId=identifier, executionId=execution)
-        results = ET.SubElement(run, "Results")
-        ET.SubElement(results, "UnitTestResult", testId=identifier, executionId=execution, outcome="Passed")
-        summary = ET.SubElement(run, "ResultSummary", outcome="Completed")
-        ET.SubElement(summary, "Counters", total="1", passed="1", executed="1")
-        ET.ElementTree(run).write(folder / f"unit-{slot}.trx")
+        write_trx(folder / f"unit-{slot}.trx", assembly, planned, {})
         if slot != supplement:
             (folder / "collector").mkdir()
             (folder / "collector/coverage.cobertura.xml").write_text("<coverage><sources/><packages/></coverage>")
@@ -148,6 +163,52 @@ reject("extra-shard", downloads / "unit-test-evidence-extra",
        lambda path: path.write_text("unexpected artifact"), "artifact inventory differs")
 print("Unit shard evidence assembly passed with seven negative controls.")
 
+slot = "skip-controls"
+folder = scratch / slot
+folder.mkdir()
+(folder / "collector").mkdir()
+(folder / "collector/coverage.cobertura.xml").write_text("<coverage><sources/><packages/></coverage>")
+
+
+def verify_skip(kind, project, qualified, display_name, message, diagnostic=None, *, with_pass=True):
+    identifier = next_id()
+    assembly = str(scratch / "checkout" / f"{project}.dll")
+    planned = {identifier: qualified}
+    if with_pass:
+        planned[next_id()] = project + ".Fixture.PassingCase"
+    write_trx(folder / f"{kind}-{slot}.trx", assembly, planned, {identifier: (display_name, message)})
+    try:
+        driver["verify_slot"](folder, slot, project, {"assembly": assembly, "cases": planned}, kind)
+    except ValueError as error:
+        assert diagnostic and diagnostic in str(error), error
+        if "NotExecuted" in diagnostic:
+            assert identifier in str(error) and qualified in str(error), error
+    else:
+        assert diagnostic is None, f"{kind} unexpectedly accepted {qualified}"
+    finally:
+        (folder / f"{kind}-{slot}.trx").unlink()
+
+
+osx_name = "InitializeOnMacOsRejectsBeforeRuntimeAccess"
+osx_method = f"{camera}.ZwoAsiCameraModuleTests.{osx_name}"
+osx_message = "Test is only supported on OSX"
+verify_skip("unit", camera, osx_method, osx_name, osx_message)
+verify_skip("unit", camera, f"{camera}.OtherTests.{osx_name}", osx_name, osx_message,
+            "unapproved unit NotExecuted")
+verify_skip("unit", camera, osx_method, osx_name, "Different skip reason", "unapproved unit NotExecuted")
+verify_skip("unit", camera, osx_method, osx_name, osx_message, "expected at least one Passed unit case",
+            with_pass=False)
+verify_skip("integration", camera, osx_method, osx_name, osx_message, "unapproved integration NotExecuted")
+cli = "HVO.SkyMonitor.Deployment.Cli.Tests"
+opt_in_name = "InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite"
+opt_in_method = f"{cli}.InstallerFlowTests.{opt_in_name}"
+opt_in_message = (
+    "Assert.Inconclusive. HVO_OPENNGC_CATALOG_BUNDLE is required for the public OpenNGC installer flow contract."
+)
+verify_skip("unit", cli, opt_in_method, f"{opt_in_name} (False)", opt_in_message)
+verify_skip("unit", cli, opt_in_method, f"{opt_in_name} (Other)", opt_in_message, "unapproved unit NotExecuted")
+print("Strict TRX outcomes accepted approved Unit skips and rejected unexpected skips and all-skipped slots.")
+
 absolute = driver["ROOT"] / "src/HVO.SkyMonitor.AgentCore/AgentRigConfig.cs"
 for index, (source_root, filename) in enumerate([
     (scratch / "hosted", "src/HVO.SkyMonitor.AgentCore/AgentRigConfig.cs"),
@@ -178,8 +239,33 @@ driver["assemble"](integration_shards, integration_downloads, integration_aggreg
 subprocess.run([str(provenance), "integration-test-evidence", "integration", str(integration_aggregate)], check=True,
                env=dict(os.environ, GITHUB_JOB="integration"))
 driver["provenance"](integration_aggregate, "integration-test-evidence", "integration")
-assert len(list(integration_aggregate.glob("*/*.trx"))) == 2
-assert len(list(integration_aggregate.glob("*/*/coverage.cobertura.xml"))) == 2
+assert len(list(integration_aggregate.glob("*/*.trx"))) == len(integration_shards)
+assert len(list(integration_aggregate.glob("*/*/coverage.cobertura.xml"))) == len(integration_shards)
+
+architecture = scratch / "architecture"
+(architecture / "collector").mkdir(parents=True)
+architecture_report = architecture / "collector/coverage.cobertura.xml"
+architecture_report.write_text("<coverage><sources/><packages/></coverage>")
+subprocess.run([str(provenance), "architecture-test-evidence", "architecture", str(architecture)], check=True,
+               env=dict(os.environ, GITHUB_JOB="architecture"))
+coverage = driver["coverage"]
+coverage_output = scratch / "coverage"
+merge = Mock()
+with patch.dict(coverage.__globals__, INTEGRATION_SHARDS=integration_shards, merge_coverage=merge):
+    coverage(shards, aggregate, integration_aggregate, architecture, coverage_output)
+    change_json(architecture / "ci-artifact-provenance.json", "jobKey", "integration")
+    try:
+        coverage(shards, aggregate, integration_aggregate, architecture, coverage_output)
+    except ValueError as error:
+        assert "architecture-test-evidence: test evidence provenance disagrees" in str(error), error
+    else:
+        raise AssertionError("Coverage accepted Architecture evidence from the wrong producer")
+merge.assert_called_once_with([
+    aggregate / "cameraagent-shard-1/collector/coverage.cobertura.xml",
+    aggregate / "cameraagent-shard-2/collector/coverage.cobertura.xml",
+    *(integration_aggregate / slot / "collector/coverage.cobertura.xml" for slot in integration_shards),
+    architecture_report,
+], coverage_output)
 
 large = scratch / "large.dmp"
 with large.open("wb") as stream:

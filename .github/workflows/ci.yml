@@ -458,6 +458,10 @@ jobs:
     env:
       INTEGRATION_SHARD: ${{ matrix.shard }}
     steps:
+      - name: Set Integration shard deadline
+        run: |
+          now=$(date +%s)
+          printf 'INTEGRATION_DEADLINE_EPOCH=%s\n' "$((now + 30 * 60))" >> "$GITHUB_ENV"
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -477,7 +481,17 @@ jobs:
         if: matrix.shard == 'cameraagent-standalone'
         run: pwsh tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/bin/Release/net10.0/playwright.ps1 install --only-shell chromium
       - name: Run Integration shard with hang diagnostics
-        run: timeout --signal=TERM --kill-after=30s 25m ./scripts/ci:full-unit integration-run "$INTEGRATION_SHARD" TestResults/integration-shard
+        run: |
+          now=$(date +%s)
+          remaining=$((INTEGRATION_DEADLINE_EPOCH - now - 30))
+          if (( remaining <= 0 )); then
+            printf 'Integration shard deadline exhausted during setup.\n' >&2
+            exit 1
+          fi
+          if (( remaining > 25 * 60 )); then
+            remaining=$((25 * 60))
+          fi
+          timeout --signal=TERM --kill-after=30s "${remaining}s" ./scripts/ci:full-unit integration-run "$INTEGRATION_SHARD" TestResults/integration-shard
       - name: Limit retained Integration dumps
         if: always()
         run: ./scripts/ci:full-unit bound-dumps TestResults/integration-shard

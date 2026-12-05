@@ -40,6 +40,10 @@ mutate wrong-docker 's/^      DOCKER_HOST: unix:\/\/\/tmp\/hvo-no-docker.sock$/ 
 expect_fail 'must use the Docker-disabled endpoint' --workflow "$scratch/wrong-docker.yml"
 mutate duplicate-env '/^      UNIT_SHARD:/p'
 expect_fail 'duplicate workflow mapping key' --workflow "$scratch/duplicate-env.yml"
+for job in unit-shards unit integration; do
+  mutate "$job-self-hosted" "/^  $job:/,/^  [a-z][a-z-]*:/ { s/runs-on: ubuntu-24.04/runs-on: self-hosted/; }"
+  expect_fail "$job must run on ubuntu-24.04" --workflow "$scratch/$job-self-hosted.yml"
+done
 mutate missing-aggregate-condition 's/if: always\(\) \&\& needs.changes.outputs.complete/if: needs.changes.outputs.complete/'
 expect_fail 'Unit Tests must gate' --workflow "$scratch/missing-aggregate-condition.yml"
 mutate wrong-result 's/UNIT_SHARD_RESULT: \$\{\{ needs.unit-shards.result/UNIT_SHARD_RESULT: ${{ needs.changes.result/'
@@ -61,7 +65,9 @@ expect_fail 'Integration shard matrix differs' --workflow "$scratch/missing-inte
 mutate integration-serial '/^  integration-shards:/,/^  integration:/ { /^      fail-fast:/a\      max-parallel: 1
 }'
 expect_fail 'Integration shard matrix differs' --workflow "$scratch/integration-serial.yml"
-mutate integration-no-cap 's/timeout --signal=TERM --kill-after=30s 25m //'
+mutate integration-no-deadline '/- name: Set Integration shard deadline/,+3d'
+expect_fail 'unexpected steps or step order' --workflow "$scratch/integration-no-deadline.yml"
+mutate integration-no-cap '/^          remaining=/ s/ - now - 30//'
 expect_fail 'Run Integration shard with hang diagnostics: unexpected' --workflow "$scratch/integration-no-cap.yml"
 mutate integration-no-dump 's/ --blame-hang-dump-type mini//'
 expect_fail 'must retain mini-dump hang protection' --workflow "$scratch/integration-no-dump.yml"
@@ -89,16 +95,50 @@ second="$(sed -n 's/^HVO_INTEGRATION_SCRATCH=//p' "$scratch/second.env")"
 [[ -d "$first" && -d "$second" && "$first" != "$second" ]]
 grep -Fxq "PLAYWRIGHT_BROWSERS_PATH=$first/browser" "$scratch/first.env"
 grep -Fxq "PLAYWRIGHT_BROWSERS_PATH=$second/browser" "$scratch/second.env"
+mkdir -p "$first/unsearchable/child" "$first/unreadable/child"
+touch "$first/unsearchable/child/evidence" "$first/unreadable/child/evidence"
+chmod 0000 "$first/unsearchable"
+chmod 0200 "$first/unreadable"
 HVO_INTEGRATION_SCRATCH="$first" "$scratch_script" remove
 [[ ! -e "$first" && -d "$second" ]]
 HVO_INTEGRATION_SCRATCH="$second" "$scratch_script" remove
 
-python3 - "$repo_root/scripts/ci:full-unit" <<'PY'
+yaml_python=python3
+if ! "$yaml_python" -c 'import yaml' >/dev/null 2>&1; then
+  yaml_python="${PIPX_HOME:-/opt/pipx}/venvs/yamllint/bin/python"
+fi
+"$yaml_python" - "$repo_root/scripts/ci:full-unit" "$workflow" "$scratch" <<'PY'
+import os
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 driver = runpy.run_path(sys.argv[1])
+workflow = yaml.safe_load(Path(sys.argv[2]).read_text())
+steps = {step["name"]: step["run"] for step in workflow["jobs"]["integration-shards"]["steps"] if "run" in step}
+clock = 'date() { printf "%s\\n" "$FAKE_NOW"; }\n'
+env_file = Path(sys.argv[3]) / "deadline.env"
+subprocess.run(["bash", "-ec", clock + steps["Set Integration shard deadline"]], check=True,
+               env=dict(os.environ, GITHUB_ENV=str(env_file), FAKE_NOW="1000"))
+key, deadline = env_file.read_text().strip().split("=")
+assert key == "INTEGRATION_DEADLINE_EPOCH" and deadline == "2800"
+
+run_step = clock + 'timeout() { printf "%s\\n" "$*"; }\n' + steps["Run Integration shard with hang diagnostics"]
+for now, seconds in ((1005, 1500), (2400, 370), (2770, 0), (2801, 0)):
+    result = subprocess.run(["bash", "-ec", run_step], capture_output=True, text=True,
+                            env=dict(os.environ, INTEGRATION_DEADLINE_EPOCH=deadline,
+                                     INTEGRATION_SHARD="cameraagent", FAKE_NOW=str(now)))
+    if seconds:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == (f"--signal=TERM --kill-after=30s {seconds}s "
+                                         "./scripts/ci:full-unit integration-run cameraagent TestResults/integration-shard")
+    else:
+        assert result.returncode == 1 and not result.stdout, result
+        assert "deadline exhausted during setup" in result.stderr
+
 excluded = ["Integration", "Manual", "Soak", "External", "Hardware", "Performance"]
 assert driver["UNIT_FILTER"] == "TestCategory=Unit" + "".join(f"&TestCategory!={tag}" for tag in excluded)
 case = {"Id": "e376adc7-7c33-4f07-b3f4-24ef7b05d60b", "Name": "Fixture.Case", "Categories": ["unit"]}

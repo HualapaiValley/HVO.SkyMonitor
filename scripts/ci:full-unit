@@ -46,6 +46,38 @@ SUPPLEMENTS = {
     "cameraagent-integration": "HVO.SkyMonitor.CameraAgent.IntegrationTests",
     "catalog-sqlite-performance": "HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests",
 }
+# Match the discovered method, exact VSTest display name (including data rows),
+# and MSTest's skip message. These are the only optional cases in Linux Unit CI.
+OPENNGC_INSTALLER = "HVO.SkyMonitor.Deployment.Cli.Tests.InstallerFlowTests"
+OPENNGC_INSTALLER_SKIP = (
+    "Assert.Inconclusive. HVO_OPENNGC_CATALOG_BUNDLE is required for the public OpenNGC installer flow contract."
+)
+BOOLEAN_ROWS = (" (False)", " (True)")
+UNIT_SKIP_ALLOWLIST = {
+    f"{CAMERA_AGENT}.ZwoAsiCameraModuleTests.InitializeOnMacOsRejectsBeforeRuntimeAccess":
+        (("",), "Test is only supported on OSX"),
+    ("HVO.SkyMonitor.Catalog.Sqlite.Tests.IndependentOpenNgcCatalogTests."
+     "PublicOpenNgcArtifactMatchesTheApprovedIndependentSpecification"):
+        (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE to verify a temporary public-source build."),
+    ("HVO.SkyMonitor.Deployment.Distribution.Tests.ReleaseCatalogBoundaryTests."
+     "StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices"):
+        (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE for temporary public-source packaging evidence."),
+    ("HVO.SkyMonitor.Deployment.Cli.Tests.LifecycleContractTests."
+     "PublicOpenNgcBundleInstallsAndSelectsThroughTheCatalogCommands"):
+        (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE for temporary public-source artifact evidence."),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcLimitsReRunKeepsTheStartedMountAndRemainsIdempotent":
+        (("",), OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcCrossImageResetRefusesWithoutChangingState":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcPendingPlanAndRunRefuseTheSameInvalidSelection":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcPendingPlanReportsTheRetainedSelectionWithoutWriting":
+        (("",), OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcExplicitDisableAfterTwoVersionsAllowsResetRecovery":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+}
 AUDIT = Path("scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj")
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
 PROJECT = re.compile(r"[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+")
@@ -152,12 +184,44 @@ def trx_path(directory, slot, kind="unit"):
     return trx
 
 
+def unapproved_unit_skips(trx, skipped):
+    namespace = V1["TRX"]
+    case_id = V1["case_id"]
+    run = ET.parse(trx).getroot()
+    methods = {case_id(test.attrib["id"]): test.find("trx:TestMethod", namespace)
+               for test in run.findall("trx:TestDefinitions/trx:UnitTest", namespace)}
+    unapproved = []
+    for result in run.findall("trx:Results/trx:UnitTestResult[@outcome='NotExecuted']", namespace):
+        identifier = case_id(result.attrib["testId"])
+        qualified_name = skipped[identifier]
+        class_name, _, method_name = qualified_name.rpartition(".")
+        display_name = result.get("testName")
+        message = result.findtext("trx:Output/trx:ErrorInfo/trx:Message", namespaces=namespace)
+        suffixes, approved_message = UNIT_SKIP_ALLOWLIST.get(qualified_name, ((), None))
+        method = methods[identifier]
+        if (method.get("className") != class_name or method.get("name") != method_name
+                or display_name not in {method_name + suffix for suffix in suffixes}
+                or message != approved_message):
+            unapproved.append(f"{qualified_name} ({identifier}, testName={display_name!r})")
+    return unapproved
+
+
 def verify_slot(directory, slot, project, item, kind="unit"):
     assembly = Path(item["assembly"])
     if not assembly.is_absolute() or assembly.name != f"{project}.dll" or not item["cases"]:
         raise ValueError(f"{slot}: invalid {kind} execution plan")
-    results = V1["read_results"](trx_path(directory, slot, kind), item["cases"], assembly)
+    trx = trx_path(directory, slot, kind)
+    results = V1["read_results"](trx, item["cases"], assembly)
     counts = Counter(results.values())
+    if counts["NotExecuted"]:
+        skipped = {identifier: item["cases"][identifier] for identifier, outcome in results.items()
+                   if outcome == "NotExecuted"}
+        unapproved = ([f"{name} ({identifier})" for identifier, name in skipped.items()]
+                      if kind == "integration" else unapproved_unit_skips(trx, skipped))
+        if unapproved:
+            raise ValueError(f"{slot}: unapproved {kind} NotExecuted cases: " + ", ".join(unapproved))
+    if not counts["Passed"]:
+        raise ValueError(f"{slot}: expected at least one Passed {kind} case")
     report_path(directory, slot)
     print(f"{slot}: {len(results)} planned, {counts['Passed']} passed, {counts['NotExecuted']} runner-reported skips.",
           flush=True)
@@ -390,6 +454,7 @@ def coverage_slots(shards):
 def coverage(shards, unit, integration, architecture, output):
     provenance(unit, "unit-test-evidence", "unit")
     provenance(integration, "integration-test-evidence", "integration")
+    provenance(architecture, "architecture-test-evidence", "architecture")
     for slots in shards.values():
         for slot in slots:
             trx_path(unit / slot, slot)

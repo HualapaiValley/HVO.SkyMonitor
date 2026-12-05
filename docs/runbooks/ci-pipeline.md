@@ -1184,7 +1184,16 @@ review: a base-sync review verifies that the merge preserved both sides'
 behaviour, which is the wrong instrument for a classifier lane that each side
 satisfied separately and their union does not.
 
-Use a fresh result root for every collection. Set `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, and `GITHUB_SHA` to the qualification run identity before replaying its Unit and Integration evidence locally. The coverage command requires exactly one report from each configured coverage slot and merges the reports with the pinned ReportGenerator tool. Enforce and publish that same canonical result.
+Use a fresh result root for every collection. Set `GITHUB_RUN_ID`,
+`GITHUB_RUN_ATTEMPT`, and `GITHUB_SHA` to the qualification run identity before
+replaying evidence locally. The coverage command verifies the Unit, Integration,
+and Architecture producer records against that run, requires exactly one report
+from each configured coverage slot, and merges the reports with the pinned
+ReportGenerator tool. Enforce and publish that same canonical result.
+
+Every Unit and Integration slot must report at least one passing case.
+Integration rejects any reported skip. Unit accepts skips only for the
+allowlisted macOS and OpenNGC opt-in cases with their expected runner messages.
 
 ```bash
 ./scripts/ci:full-unit coverage TestResults/unit TestResults/integration TestResults/architecture coverage-report
@@ -1205,9 +1214,12 @@ assembly matches its unpartitioned discovery. The `integration-test-evidence`
 artifact contains the original TRX files, Cobertura reports, and producer
 records. Each shard also uploads diagnostic evidence when its tests fail.
 
-VSTest uses a per-test hang timer and mini dumps. The shard command has a
-25-minute outer deadline so a stalled test host or teardown leaves time for
-diagnostics and artifact upload within the existing 35-minute job budget.
+VSTest uses a per-test hang timer and mini dumps. The first step sets a
+30-minute deadline for setup and test execution, including a 30-second
+termination grace period. The test command runs for up to 25 minutes within
+that deadline and fails before launching if setup uses the available time.
+This reserves five minutes of the 35-minute job budget for dump bounding,
+provenance, artifact upload, and scratch cleanup.
 Logs record individual cases and dumps have a 256 MiB retention budget per
 shard. `CameraAgent.IntegrationTests` has a 10-minute per-test hang timer.
 

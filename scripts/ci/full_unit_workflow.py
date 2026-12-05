@@ -57,6 +57,8 @@ def validate(workflow, shards):
     }, "unexpected inherited Unit execution context")
     for component in ("shared-libraries", "cameraagent-component"):
         require("defaults" not in jobs[component], f"{component}: unexpected supplemental Unit defaults")
+    for job in ("unit-shards", "unit", "integration"):
+        require(jobs[job].get("runs-on") == "ubuntu-24.04", f"{job} must run on ubuntu-24.04")
     common = {"name", "needs", "if", "runs-on", "timeout-minutes", "steps"}
     require(matrix.keys() == (common - {"name"}) | {"strategy", "env"} and matrix["timeout-minutes"] == 45
             and matrix["needs"] == ["changes", "catalog-contracts"] and matrix["if"] == complete,
@@ -114,12 +116,15 @@ def validate(workflow, shards):
     require(integration_matrix["strategy"] == {"fail-fast": False, "matrix": {
         "shard": list(FULL_UNIT["INTEGRATION_SHARDS"]),
     }}, "Integration shard matrix differs from the complete partition")
-    get_checkout, setup, scratch, build, sandbox, browser, run, bound, bind, publish, cleanup = steps(integration_matrix, [
-        "Checkout", "Setup .NET from global.json", "Isolate Integration scratch and browser cache",
+    (deadline, get_checkout, setup, scratch, build, sandbox, browser, run, bound, bind, publish,
+     cleanup) = steps(integration_matrix, [
+        "Set Integration shard deadline", "Checkout", "Setup .NET from global.json", "Isolate Integration scratch and browser cache",
         "Restore and build shard projects", "Provision required script sandbox qualification",
         "Install pinned Playwright Chromium", "Run Integration shard with hang diagnostics", "Limit retained Integration dumps",
         "Bind Integration shard evidence", "Upload Integration shard evidence", "Remove Integration scratch",
     ])
+    command(deadline, 'now=$(date +%s)\n'
+            'printf \'INTEGRATION_DEADLINE_EPOCH=%s\\n\' "$((now + 30 * 60))" >> "$GITHUB_ENV"\n')
     action(get_checkout, checkout, {"persist-credentials": False})
     action(setup, "actions/setup-dotnet@", {"global-json-file": "global.json"})
     command(scratch, "./scripts/ci:integration-scratch create")
@@ -128,7 +133,17 @@ def validate(workflow, shards):
             **{"if": "matrix.shard == 'cameraagent-sandbox'"})
     command(browser, "pwsh tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/bin/Release/net10.0/playwright.ps1 install --only-shell chromium",
             **{"if": "matrix.shard == 'cameraagent-standalone'"})
-    command(run, 'timeout --signal=TERM --kill-after=30s 25m ./scripts/ci:full-unit integration-run "$INTEGRATION_SHARD" TestResults/integration-shard')
+    command(run, 'now=$(date +%s)\n'
+            'remaining=$((INTEGRATION_DEADLINE_EPOCH - now - 30))\n'
+            'if (( remaining <= 0 )); then\n'
+            "  printf 'Integration shard deadline exhausted during setup.\\n' >&2\n"
+            '  exit 1\n'
+            'fi\n'
+            'if (( remaining > 25 * 60 )); then\n'
+            '  remaining=$((25 * 60))\n'
+            'fi\n'
+            'timeout --signal=TERM --kill-after=30s "${remaining}s" '
+            './scripts/ci:full-unit integration-run "$INTEGRATION_SHARD" TestResults/integration-shard\n')
     command(bound, "./scripts/ci:full-unit bound-dumps TestResults/integration-shard", **{"if": "always()"})
     command(bind, './scripts/ci:artifact-provenance "integration-test-evidence-$INTEGRATION_SHARD" integration-shards TestResults/integration-shard',
             **{"if": "always()"})
