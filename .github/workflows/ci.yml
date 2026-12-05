@@ -634,6 +634,7 @@ jobs:
           name: architecture-unit-evidence
           path: TestResults/architecture-unit/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
       - name: Upload architecture coverage
         if: always()
@@ -642,6 +643,7 @@ jobs:
           name: architecture-test-evidence
           path: TestResults/architecture/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
       - name: Upload publish evidence
         if: always()
@@ -654,6 +656,7 @@ jobs:
             TestResults/publish/*capabilities.json
             TestResults/publish/ci-artifact-provenance.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
   migrations-cameraagent:

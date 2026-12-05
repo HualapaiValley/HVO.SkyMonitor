@@ -479,10 +479,10 @@ def coverage(shards, unit, integration, architecture, output):
     provenance(unit, "unit-test-evidence", "unit")
     provenance(integration, "integration-test-evidence", "integration")
     provenance(architecture, "architecture-test-evidence", "architecture")
-    for slots in shards.values():
+    for slots in (*shards.values(), ARCHITECTURE_UNIT):
         for slot in slots:
             trx_path(unit / slot, slot)
-    for slot in SUPPLEMENTS:
+    for slot in sorted(TRX_ONLY_UNIT_SLOTS):
         report_path(unit / slot, slot)
     for slot in INTEGRATION_SHARDS:
         trx_path(integration / slot, slot, "integration")

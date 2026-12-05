@@ -113,7 +113,7 @@ def validate(workflow, shards):
     require(architecture.keys() == common and architecture["name"] == "Architecture & Publish"
             and architecture["needs"] == "changes" and architecture["if"] == "needs.changes.outputs.mode == 'full'",
             "Architecture & Publish must provide Unit evidence for full qualification")
-    (get_checkout, setup, build, run, _, _, _, bind, publish, coverage_publish, _) = steps(architecture, [
+    (get_checkout, setup, build, run, _, _, _, bind, unit_upload, coverage_upload, publish_upload) = steps(architecture, [
         "Checkout", "Setup .NET from global.json", "Restore and build Release", "Validate architecture unit contracts",
         "Validate architecture graph and publish outputs", "Create retained publish manifests",
         "Limit retained Integration dumps", "Bind architecture and publish evidence", "Upload architecture unit evidence",
@@ -129,11 +129,18 @@ def validate(workflow, shards):
     command(bind, "./scripts/ci:artifact-provenance architecture-unit-evidence architecture TestResults/architecture-unit\n"
             "./scripts/ci:artifact-provenance architecture-test-evidence architecture TestResults/architecture\n"
             "./scripts/ci:artifact-provenance publish-evidence architecture TestResults/publish\n", **{"if": "always()"})
-    architecture_upload = {"if-no-files-found": "error", "retention-days": 30}
-    action(publish, upload, {"name": architecture_unit_artifact, "path": "TestResults/architecture-unit/", **architecture_upload},
+    action(unit_upload, upload, {"name": architecture_unit_artifact, "path": "TestResults/architecture-unit/", **upload_inputs},
            **{"if": "always()"})
-    action(coverage_publish, upload, {"name": "architecture-test-evidence", "path": "TestResults/architecture/", **architecture_upload},
+    action(coverage_upload, upload, {"name": "architecture-test-evidence", "path": "TestResults/architecture/", **upload_inputs},
            **{"if": "always()"})
+    action(publish_upload, upload, {
+        "name": "publish-evidence",
+        "path": "TestResults/publish/*.sha256\n"
+                "TestResults/publish/summary.txt\n"
+                "TestResults/publish/*capabilities.json\n"
+                "TestResults/publish/ci-artifact-provenance.json\n",
+        **upload_inputs,
+    }, **{"if": "always()"})
 
     integration_matrix = jobs["integration-shards"]
     integration = jobs["integration"]

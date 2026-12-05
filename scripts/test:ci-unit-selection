@@ -54,6 +54,11 @@ mutate wrong-architecture-download '/- name: Download architecture Unit evidence
 expect_fail 'Download architecture Unit evidence: unexpected' --workflow "$scratch/wrong-architecture-download.yml"
 mutate wrong-architecture-upload 's|path: TestResults/architecture-unit/|path: TestResults/architecture/|'
 expect_fail 'Upload architecture unit evidence: unexpected' --workflow "$scratch/wrong-architecture-upload.yml"
+for upload_step in 'Upload architecture unit evidence' 'Upload architecture coverage' 'Upload publish evidence'; do
+  mutation="missing-overwrite-${upload_step// /-}"
+  mutate "$mutation" "/- name: $upload_step\$/,/retention-days:/ { /overwrite: true/d; }"
+  expect_fail "$upload_step: unexpected" --workflow "$scratch/$mutation.yml"
+done
 mutate wrong-architecture-coverage 's/needs: \[changes, unit, integration, architecture\]/needs: [changes, unit, integration]/'
 expect_fail 'Coverage must depend' --workflow "$scratch/wrong-architecture-coverage.yml"
 mutate missing-provenance '/- name: Bind Unit shard evidence/,+2d'
