@@ -37,7 +37,9 @@ REDUCED_RESULTS = {
     "architecture": "skipped",
     "coverage-policy": "skipped",
     "migrations-cameraagent": "skipped",
+    "unit-shards": "skipped",
     "unit": "skipped",
+    "integration-shards": "skipped",
     "integration": "skipped",
     "coverage": "skipped",
     "shared-libraries": "skipped",
@@ -54,7 +56,7 @@ def succeeded(results, *jobs):
 FULL_RESULTS = succeeded(
     REDUCED_RESULTS, "catalog-contracts", "build", "architecture", "coverage-policy", "migrations-cameraagent"
 )
-COMPLETE_RESULTS = succeeded(FULL_RESULTS, "unit", "integration", "coverage")
+COMPLETE_RESULTS = succeeded(FULL_RESULTS, "unit-shards", "unit", "integration-shards", "integration", "coverage")
 NON_PR_RESULTS = succeeded(COMPLETE_RESULTS, "catalog-reproducibility", "deployment-contracts")
 SHARED_RESULTS = succeeded(FULL_RESULTS, *COMPONENT_JOBS)
 CAMERA_RESULTS = succeeded(FULL_RESULTS, "cameraagent-component")

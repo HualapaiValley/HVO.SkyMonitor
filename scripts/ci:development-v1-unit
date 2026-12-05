@@ -61,7 +61,7 @@ def shard_areas(manifest):
     return shards
 
 
-def partition(manifest, discovered):
+def partition(manifest, discovered, unit_filter=UNIT_FILTER):
     shards = shard_areas(manifest)
     owners = {area: shard for shard, areas in shards.items() for area in areas}
     predicates = {shard: {area: f"Area={area}" for area in areas} for shard, areas in shards.items()}
@@ -97,6 +97,7 @@ def partition(manifest, discovered):
         predicates[owners[moved_area]][moved_area] = f"(Area={moved_area}&{exclude})"
 
     planned = {shard: {} for shard in shards}
+    excluded = {category.casefold() for category in re.findall(r"TestCategory!=([A-Za-z]+)", unit_filter)}
     seen_cases = set()
     seen_areas = set()
     seen_methods = set()
@@ -112,7 +113,7 @@ def partition(manifest, discovered):
         area = areas[0]
         seen_areas.add(area)
         categories = {category.casefold() for category in test["Categories"]}
-        if "unit" in categories and "performance" not in categories:
+        if "unit" in categories and not categories & excluded:
             shard = owners[area]
             if area == moved_area and name.casefold() in moved_methods:
                 shard = target
@@ -125,7 +126,7 @@ def partition(manifest, discovered):
         raise ValueError(f"CameraAgent method group contains undiscovered Unit methods {sorted(moved_methods[key] for key in missing)}")
     if not all(planned.values()):
         raise ValueError("each CameraAgent shard must select Unit cases")
-    filters = {shard: f"{UNIT_FILTER}&({'|'.join(criteria.values())})" for shard, criteria in predicates.items()}
+    filters = {shard: f"{unit_filter}&({'|'.join(criteria.values())})" for shard, criteria in predicates.items()}
     return planned, filters
 
 

@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 var categories = new[] { "Unit", "Integration", "Manual", "Soak", "External", "Hardware", "Performance" };
-const string usage = "Usage: hvo-test-category-audit [--emit-matrix | --emit-cameraagent-discovery]";
+const string usage = "Usage: hvo-test-category-audit [--emit-matrix | --emit-cameraagent-discovery | --emit-unit-discovery PROJECT | --emit-project-discovery PROJECT]";
 const string solutionName = "HVO.SkyMonitor.v9.slnx";
 if (args is ["--help"])
 {
@@ -16,8 +16,13 @@ if (args is ["--help"])
 }
 
 var emitMatrix = args is ["--emit-matrix"];
-var emitCameraAgentDiscovery = args is ["--emit-cameraagent-discovery"];
-if (args.Length != 0 && !emitMatrix && !emitCameraAgentDiscovery)
+var discoveryProject = args switch
+{
+    ["--emit-cameraagent-discovery"] => "HVO.SkyMonitor.CameraAgent.Tests",
+    ["--emit-unit-discovery" or "--emit-project-discovery", var project] => project,
+    _ => null
+};
+if (args.Length != 0 && !emitMatrix && discoveryProject is null)
 {
     await Console.Error.WriteLineAsync(usage).ConfigureAwait(false);
     return 2;
@@ -28,15 +33,19 @@ try
     var root = FindRepositoryRoot();
     var projects = LoadProjects(root);
     var unitProjects = LoadUnitProjects(root, projects);
-    if (emitCameraAgentDiscovery)
+    if (discoveryProject is not null)
     {
-        const string cameraAgent = "HVO.SkyMonitor.CameraAgent.Tests";
-        if (!unitProjects.Contains(cameraAgent))
+        if (args[0] != "--emit-project-discovery" && !unitProjects.Contains(discoveryProject))
         {
-            throw new InvalidDataException($"{cameraAgent} is missing from the Unit project inventory.");
+            throw new InvalidDataException($"{discoveryProject} is missing from the Unit project inventory.");
         }
 
-        var tests = await DiscoverAsync(root, cameraAgent, projects[cameraAgent]).ConfigureAwait(false);
+        if (!projects.TryGetValue(discoveryProject, out var projectPath))
+        {
+            throw new InvalidDataException($"{discoveryProject} is missing from the solution test projects.");
+        }
+
+        var tests = await DiscoverAsync(root, discoveryProject, projectPath).ConfigureAwait(false);
         await Console.Out.WriteLineAsync(JsonSerializer.Serialize(tests.OrderBy(static test => test.Id))).ConfigureAwait(false);
         return 0;
     }

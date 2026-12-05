@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Negative controls for scripts/ci:unit-selection (issue #1255): the checked-in
-# workflow must pass, and each way of leaving an active Unit-bearing project out of the
-# Unit job -- or of letting a supplemental run reach the canonical coverage
-# merge -- must fail, so the check cannot report success without selecting.
-# Issue #1261 adds focused component selection, build-root and TRX boundaries.
+# Negative controls for full-qualification Unit shards and the component supplements.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 checker="$repo_root/scripts/ci:unit-selection"
@@ -32,224 +28,158 @@ mutate() { # mutate <name> <sed-script>
 expect_pass
 expect_pass --workflow "$workflow" --tests-root "$repo_root/tests"
 
-# Removing any one Unit-bearing selection fails and names the project.
-for slot in cameraagent-integration catalog-sqlite-performance astronomy cameraagent deployment-cli; do
-  mutate "drop-$slot" "/dotnet test .* --results-directory TestResults\/unit\/$slot --logger/d"
-  expect_fail 'Unit job command(s) select it' --workflow "$scratch/drop-$slot.yml"
+mutate missing-shard 's/, cameraagent-shard-4]$/]/'
+expect_fail 'matrix differs from the complete partition' --workflow "$scratch/missing-shard.yml"
+mutate duplicate-shard 's/, cameraagent-shard-4]$/, cameraagent-shard-3]/'
+expect_fail 'matrix differs from the complete partition' --workflow "$scratch/duplicate-shard.yml"
+mutate conditional-run '/- name: Run Docker-disabled Unit shard/a\        if: false'
+expect_fail 'unexpected command or execution context' --workflow "$scratch/conditional-run.yml"
+mutate mask-failure '/- name: Run Docker-disabled Unit shard/a\        continue-on-error: true'
+expect_fail 'unexpected command or execution context' --workflow "$scratch/mask-failure.yml"
+mutate wrong-docker 's/^      DOCKER_HOST: unix:\/\/\/tmp\/hvo-no-docker.sock$/      DOCKER_HOST: unix:\/\/\/tmp\/docker.sock/'
+expect_fail 'must use the Docker-disabled endpoint' --workflow "$scratch/wrong-docker.yml"
+mutate duplicate-env '/^      UNIT_SHARD:/p'
+expect_fail 'duplicate workflow mapping key' --workflow "$scratch/duplicate-env.yml"
+for job in unit-shards unit integration; do
+  mutate "$job-self-hosted" "/^  $job:/,/^  [a-z][a-z-]*:/ { s/runs-on: ubuntu-24.04/runs-on: self-hosted/; }"
+  expect_fail "$job must run on ubuntu-24.04" --workflow "$scratch/$job-self-hosted.yml"
 done
-for name in LogicHost.Tests CameraAgent.LogicHost.Tests; do
-  mutate "retired-$name" "/^  unit:/,/^  integration:/ {
-    /dotnet test .* --results-directory TestResults\/unit\/cameraagent --logger/ { p; s#HVO.SkyMonitor.CameraAgent.Tests#HVO.SkyMonitor.$name#g; }
-  }"
-  expect_fail "the Unit job selects tests/HVO.SkyMonitor.$name/HVO.SkyMonitor.$name.csproj" \
-    --workflow "$scratch/retired-$name.yml"
+mutate missing-aggregate-condition 's/if: always\(\) \&\& needs.changes.outputs.complete/if: needs.changes.outputs.complete/'
+expect_fail 'Unit Tests must gate' --workflow "$scratch/missing-aggregate-condition.yml"
+mutate wrong-result 's/UNIT_SHARD_RESULT: \$\{\{ needs.unit-shards.result/UNIT_SHARD_RESULT: ${{ needs.changes.result/'
+expect_fail 'Require successful Unit shards: unexpected' --workflow "$scratch/wrong-result.yml"
+mutate missing-provenance '/- name: Bind Unit shard evidence/,+2d'
+expect_fail 'unexpected steps or step order' --workflow "$scratch/missing-provenance.yml"
+mutate artifact-collision 's/^          name: unit-test-evidence-.*$/          name: unit-test-evidence/'
+expect_fail 'Upload Unit shard evidence: unexpected' --workflow "$scratch/artifact-collision.yml"
+mutate merged-download '/^          pattern: unit-test-evidence-\*/a\          merge-multiple: true'
+expect_fail 'Download Unit shard evidence: unexpected' --workflow "$scratch/merged-download.yml"
+mutate missing-coverage 's#ci:full-unit coverage TestResults/unit#false#'
+expect_fail 'Enforce exact-path coverage baseline: unexpected' --workflow "$scratch/missing-coverage.yml"
+mutate missing-required 's/, unit-shards, unit, integration-shards/, unit, integration-shards/'
+expect_fail 'Required CI must depend' --workflow "$scratch/missing-required.yml"
+mutate dropped-result '/^            unit-shards=/d'
+expect_fail 'Required CI must evaluate the unit-shards result' --workflow "$scratch/dropped-result.yml"
+mutate missing-integration-shard 's/, cameraagent-long-running]$/]/'
+expect_fail 'Integration shard matrix differs' --workflow "$scratch/missing-integration-shard.yml"
+mutate integration-serial '/^  integration-shards:/,/^  integration:/ { /^      fail-fast:/a\      max-parallel: 1
+}'
+expect_fail 'Integration shard matrix differs' --workflow "$scratch/integration-serial.yml"
+mutate integration-no-deadline '/- name: Set Integration shard deadline/,+3d'
+expect_fail 'unexpected steps or step order' --workflow "$scratch/integration-no-deadline.yml"
+mutate integration-no-cap '/^          remaining=/ s/ - now - 30//'
+expect_fail 'Run Integration shard with hang diagnostics: unexpected' --workflow "$scratch/integration-no-cap.yml"
+mutate integration-no-dump 's/ --blame-hang-dump-type mini//'
+expect_fail 'must retain mini-dump hang protection' --workflow "$scratch/integration-no-dump.yml"
+mutate integration-no-upload '/- name: Upload Integration shard evidence/,+1 s/always\(\)/success()/g'
+expect_fail 'Upload Integration shard evidence: unexpected' --workflow "$scratch/integration-no-upload.yml"
+mutate integration-dropped-result '/^            integration-shards=/d'
+expect_fail 'Required CI must evaluate the integration-shards result' --workflow "$scratch/integration-dropped-result.yml"
+
+# Execute the actual result gate with every Actions job outcome.
+gate="$(awk '/- name: Require successful Unit shards/{on=1} on && /run: /{sub(/.*run: /,""); print; exit}' "$workflow")"
+UNIT_SHARD_RESULT=success bash -ec "$gate"
+for result in failure cancelled skipped ''; do
+  if UNIT_SHARD_RESULT="$result" bash -ec "$gate"; then
+    printf 'Unit aggregate accepted matrix outcome %q.\n' "$result" >&2
+    exit 1
+  fi
 done
 
-# A duplicate selection, a non-positive filter and a non-Release/--no-build command all fail.
-mutate duplicate '/--results-directory TestResults\/unit\/astronomy /{p}'
-expect_fail 'expected exactly 1' --workflow "$scratch/duplicate.yml"
-# The sed script matches the literal text "$UNIT_FILTER" in the workflow.
-# shellcheck disable=SC2016
-mutate filter '/unit\/cameraagent-integration/ s#--filter "\$UNIT_FILTER"#--filter "TestCategory=Integration"#'
-expect_fail 'lacks --filter' --workflow "$scratch/filter.yml"
-mutate performance '/^  unit:/,/^  integration:/ s/&TestCategory!=Performance//'
-expect_fail 'the Unit job must use the positive Unit filter' --workflow "$scratch/performance.yml"
-mutate nobuild '/unit\/cameraagent-integration/ s# --no-build##'
-expect_fail 'lacks --no-build' --workflow "$scratch/nobuild.yml"
+# Both job scratch paths and browser-cache paths are unique and cleaned independently.
+scratch_script="$repo_root/scripts/ci:integration-scratch"
+GITHUB_ENV="$scratch/first.env" "$scratch_script" create
+GITHUB_ENV="$scratch/second.env" "$scratch_script" create
+first="$(sed -n 's/^HVO_INTEGRATION_SCRATCH=//p' "$scratch/first.env")"
+second="$(sed -n 's/^HVO_INTEGRATION_SCRATCH=//p' "$scratch/second.env")"
+[[ -d "$first" && -d "$second" && "$first" != "$second" ]]
+grep -Fxq "PLAYWRIGHT_BROWSERS_PATH=$first/browser" "$scratch/first.env"
+grep -Fxq "PLAYWRIGHT_BROWSERS_PATH=$second/browser" "$scratch/second.env"
+mkdir -p "$first/unsearchable/child" "$first/unreadable/child"
+touch "$first/unsearchable/child/evidence" "$first/unreadable/child/evidence"
+chmod 0000 "$first/unsearchable"
+chmod 0200 "$first/unreadable"
+HVO_INTEGRATION_SCRATCH="$first" "$scratch_script" remove
+[[ ! -e "$first" && -d "$second" ]]
+HVO_INTEGRATION_SCRATCH="$second" "$scratch_script" remove
 
-# Supplemental runs are TRX-only; a canonical slot must keep collecting coverage.
-mutate collect '/unit\/catalog-sqlite-performance/ s#--logger#--collect:"XPlat Code Coverage" --logger#'
-expect_fail 'collects coverage that the Coverage job never merges' --workflow "$scratch/collect.yml"
-mutate uncollected '/unit\/imaging --logger/ s#--settings tests/coverage.runsettings --collect:"XPlat Code Coverage" ##'
-expect_fail 'canonical coverage slot but its command does not collect' --workflow "$scratch/uncollected.yml"
-
-# A selection that exists but may never execute, or whose evidence is not its own, fails.
-mutate stepif '/- name: Run Docker-disabled supplemental Unit suites/ a\        if: needs.changes.outputs.complete == '"'"'false'"'"''
-expect_fail 'outside the supported grammar' --workflow "$scratch/stepif.yml"
-mutate stepcoe '/- name: Run Docker-disabled supplemental Unit suites/ a\        continue-on-error: true'
-expect_fail 'outside the supported grammar' --workflow "$scratch/stepcoe.yml"
-# Reordered keys, a spaced colon and a first-key spelling do not slip past the key check.
-mutate stepiffirst 's#^      - name: Run Docker-disabled supplemental Unit suites#      - if: needs.changes.outputs.complete == '"'"'false'"'"'\n        name: Run Docker-disabled supplemental Unit suites#'
-expect_fail 'outside the supported grammar' --workflow "$scratch/stepiffirst.yml"
-mutate stepifspaced '/- name: Run Docker-disabled supplemental Unit suites/ a\        if : needs.changes.outputs.complete == '"'"'false'"'"''
-expect_fail 'outside the supported grammar' --workflow "$scratch/stepifspaced.yml"
-mutate stepcoefirst 's#^      - name: Run Docker-disabled supplemental Unit suites#      - continue-on-error: true\n        name: Run Docker-disabled supplemental Unit suites#'
-expect_fail 'outside the supported grammar' --workflow "$scratch/stepcoefirst.yml"
-mutate stepflow 's#^      - name: Run Docker-disabled supplemental Unit suites#      - { name: Run Docker-disabled supplemental Unit suites, if: false }#'
-expect_fail 'outside the supported grammar' --workflow "$scratch/stepflow.yml"
-# Indentation and shell structure cannot turn a selection into one that never runs.
-mutate reindent '/^      - name: Run Docker-disabled supplemental Unit suites/,/^      - name: Bind Unit evidence/ { /Bind Unit evidence/! s/^/    / }'
-expect_fail 'outside the supported grammar' --workflow "$scratch/reindent.yml"
-mutate heredoc '/dotnet test tests\/HVO.SkyMonitor.CameraAgent.IntegrationTests\// i\          : <<'"'"'SKIP'"'"'
-/dotnet test tests\/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests\// a\          SKIP'
-expect_fail 'outside the supported grammar' --workflow "$scratch/heredoc.yml"
-mutate inertenv '/- name: Run Docker-disabled supplemental Unit suites/,/- name: Bind Unit evidence/ { /^        env:$/d; /DOCKER_HOST: unix:\/\/\/tmp\/hvo-no-docker.sock/d }; /dotnet test tests\/HVO.SkyMonitor.CameraAgent.IntegrationTests\// i\          : <<'"'"'DOC'"'"'\n            DOCKER_HOST: unix:///tmp/hvo-no-docker.sock\n          DOC'
-expect_fail 'outside the supported grammar' --workflow "$scratch/inertenv.yml"
-mutate swallow '/unit\/catalog-sqlite-performance/ s#$# || true#'
-expect_fail 'outside the supported grammar' --workflow "$scratch/swallow.yml"
-
-mutate envfilter '/DOCKER_HOST: unix:\/\/\/tmp\/hvo-no-docker.sock/ a\          UNIT_FILTER: FullyQualifiedName~MatchesTheGlobalClearByDeclaringTypeAndNotByMethodNameAlone'
-expect_fail 'outside the supported grammar' --workflow "$scratch/envfilter.yml"
-mutate listtests '/unit\/cameraagent-integration/ s# --no-build# --list-tests --no-build#'
-expect_fail 'outside the supported grammar' --workflow "$scratch/listtests.yml"
-# Harmless trailing whitespace on the block header is not a reason to reject.
-mutate trailing '/- name: Run Docker-disabled supplemental Unit suites/,/- name: Bind Unit evidence/ s#^        run: \|$#        run: | #'
-expect_pass --workflow "$scratch/trailing.yml"
-# Anything outside the selecting step that changes what the Unit job executes fails too:
-# an earlier step exporting through GITHUB_ENV/GITHUB_PATH, inherited defaults or shell,
-# job or workflow env beyond the supported keys, and a selection that runs after the
-# evidence is bound and uploaded.
-# shellcheck disable=SC2016
-mutate githubenv '/^      - name: Run Docker-disabled supplemental Unit suites/ i\      - name: Narrow filter\n        run: echo "UNIT_FILTER=FullyQualifiedName~MatchesTheGlobalClearByDeclaringTypeAndNotByMethodNameAlone" >> "$GITHUB_ENV"'
-expect_fail 'exports environment through GITHUB_ENV or GITHUB_PATH' --workflow "$scratch/githubenv.yml"
-# shellcheck disable=SC2016
-mutate githubpath '/^      - name: Run Docker-disabled supplemental Unit suites/ i\      - name: Shadow dotnet\n        run: echo "/tmp/shadow" >> "$GITHUB_PATH"'
-expect_fail 'exports environment through GITHUB_ENV or GITHUB_PATH' --workflow "$scratch/githubpath.yml"
-mutate jobdefaults '/^  unit:/,/^  integration:/ { /^    runs-on:/ a\    defaults:\n      run:\n        shell: bash --noprofile --norc -n {0}
-}'
-expect_fail 'workflow must not set defaults' --workflow "$scratch/jobdefaults.yml"
-mutate workflowdefaults '/^concurrency:/ i\defaults:\n  run:\n    shell: bash --noprofile --norc -n {0}'
-expect_fail 'workflow must not set defaults' --workflow "$scratch/workflowdefaults.yml"
-mutate jobenv '/^  unit:/,/^  integration:/ { /^      UNIT_FILTER:/ a\      BASH_ENV: /tmp/narrow.sh
-}'
-expect_fail 'Unit job env may set only DOCKER_HOST and UNIT_FILTER' --workflow "$scratch/jobenv.yml"
-mutate workflowenv '/^  DOTNET_NOLOGO: true$/ a\  BASH_ENV: /tmp/narrow.sh'
-expect_fail 'workflow env may set only' --workflow "$scratch/workflowenv.yml"
-# R1255-6: alternate spellings and a folded continuation of the validated values.
-mutate defaultsflow '/^  unit:/,/^  integration:/ { /^    runs-on:/ a\    defaults : {run: {shell: "bash --noprofile --norc -n {0}"}}
-}'
-expect_fail 'workflow must not set defaults' --workflow "$scratch/defaultsflow.yml"
-mutate defaultsquoted '/^concurrency:/ i\"defaults": {run: {shell: "bash --noprofile --norc -n {0}"}}'
-expect_fail 'workflow must not set defaults' --workflow "$scratch/defaultsquoted.yml"
-mutate shellflow '/^  unit:/,/^  integration:/ { /^    runs-on:/ a\    steps-shell: x\n    "shell" : bash -n
-}'
-expect_fail 'Unit job must not set a shell' --workflow "$scratch/shellflow.yml"
-mutate filtercont '/^  unit:/,/^  integration:/ { /^      UNIT_FILTER:/ a\        \&FullyQualifiedName~MatchesTheGlobalClearByDeclaringTypeAndNotByMethodNameAlone
-}'
-expect_fail 'Unit job env may set only DOCKER_HOST and UNIT_FILTER as plain single-line' --workflow "$scratch/filtercont.yml"
-mutate dockercont '/^  unit:/,/^  integration:/ { /^      DOCKER_HOST:/ a\        x
-}'
-expect_fail 'Unit job env may set only DOCKER_HOST and UNIT_FILTER as plain single-line' --workflow "$scratch/dockercont.yml"
-mutate quotedenv '/^  unit:/,/^  integration:/ { /^      UNIT_FILTER:/ a\      "BASH_ENV": /tmp/narrow.sh
-}'
-expect_fail 'Unit job env may set only DOCKER_HOST and UNIT_FILTER as plain single-line' --workflow "$scratch/quotedenv.yml"
-# A word at the end of a run line and a colon on the next line are not a key.
-for word in defaults shell; do
-  mutate "log-$word" "/^  unit:/,/^  integration:/ { /- name: Setup .NET from global.json/ i\      - name: Log selection mode\n        run: |\n          echo $word\n          :
-}"
-  expect_pass --workflow "$scratch/log-$word.yml"
-done
-# Removing the sole supported export is a clean no-match, an accepted catalog gap.
-mutate noexport '/printf .*HVO_PRODUCTION_CATALOG_BUNDLE=.*GITHUB_ENV/d'
-expect_pass --workflow "$scratch/noexport.yml"
-
-# #1265: a failed input inspection is not clean absence of defaults/shell.
-# Inject independent read failures into the two existing comment-filter reads;
-# the otherwise valid workflow must fail with an explicit inspection diagnostic.
-mkdir "$scratch/inspection-bin"
-real_grep="$(command -v grep)"
-cat > "$scratch/inspection-bin/grep" <<'GREP'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1-}" == -vE && "${2-}" == '^[[:space:]]*#' ]]; then
-  case "${HVO_UNIT_INSPECTION_SCOPE-}:$#" in
-    workflow:3|unit:2) printf 'Simulated input read failure.\n' >&2; exit 2 ;;
-  esac
+yaml_python=python3
+if ! "$yaml_python" -c 'import yaml' >/dev/null 2>&1; then
+  yaml_python="${PIPX_HOME:-/opt/pipx}/venvs/yamllint/bin/python"
 fi
-case "${HVO_UNIT_INSPECTION_SCOPE-}:${1-}:${2-}" in
-  exports:-E:'GITHUB_(ENV|PATH)'| \
-  bind:-nxF:'      - name: Bind Unit evidence'| \
-  upload:-nxF:'      - name: Upload Unit evidence'| \
-  commands:-E:'^[[:space:]]+dotnet test tests/'| \
-  coverage:-oE:'TestResults/unit/[a-z0-9-]+/\*/coverage\.cobertura\.xml'| \
-  unsupported:'^BAD ':*| \
-  component-count:-cxF:*| \
-  component-build:-nxF:'        run: ./scripts/ci:component-build '*| \
-  component-upload:-nE:'^      - name: Upload .* component evidence$'| \
-  writers:-Ec:*)
-    printf 'Simulated scan read failure.\n' >&2; exit "${HVO_UNIT_INSPECTION_STATUS:-2}" ;;
-esac
-exec "$HVO_UNIT_REAL_GREP" "$@"
-GREP
-chmod +x "$scratch/inspection-bin/grep"
-inspection_failures=0
-for scope in workflow unit; do
-  needle='could not inspect workflow settings'
-  [[ "$scope" != unit ]] || needle='could not inspect Unit job settings'
-  if ! (PATH="$scratch/inspection-bin:$PATH" HVO_UNIT_INSPECTION_SCOPE="$scope" \
-      HVO_UNIT_REAL_GREP="$real_grep" expect_fail "$needle" --workflow "$workflow"); then
-    inspection_failures=$((inspection_failures + 1))
-  fi
-done
-((inspection_failures == 0)) || exit 1
+"$yaml_python" - "$repo_root/scripts/ci:full-unit" "$workflow" "$scratch" <<'PY'
+import os
+import runpy
+import subprocess
+import sys
+from pathlib import Path
 
-# Exercise each formerly suppressed scan independently. A status other than 0/1
-# must not become absence, even when it would hide a narrowed filter export.
-for scope in exports bind upload commands coverage unsupported component-count component-build component-upload writers; do
-  PATH="$scratch/inspection-bin:$PATH" HVO_UNIT_INSPECTION_SCOPE="$scope" \
-    HVO_UNIT_REAL_GREP="$real_grep" expect_fail 'could not inspect input' --workflow "$workflow"
-done
-for status in 2 7; do
-  PATH="$scratch/inspection-bin:$PATH" HVO_UNIT_INSPECTION_SCOPE=exports \
-    HVO_UNIT_INSPECTION_STATUS="$status" HVO_UNIT_REAL_GREP="$real_grep" \
-    expect_fail 'could not inspect input' --workflow "$scratch/githubenv.yml"
-done
+import yaml
 
-# Failure to deliver input must also fail when grep itself returns clean absence.
-cat > "$scratch/fail-delivery.bash" <<'DELIVERY'
-printf() {
-  if [[ "${1-}" == '%s\n' && "${2-}" == *'DOCKER_HOST: unix:///tmp/hvo-unit-docker-must-not-exist.sock'* ]]; then
-    return 9
-  fi
-  builtin printf "$@"
-}
-DELIVERY
-BASH_ENV="$scratch/fail-delivery.bash" expect_fail 'could not inspect input (delivery=9, grep=1)' --workflow "$workflow"
+driver = runpy.run_path(sys.argv[1])
+workflow = yaml.safe_load(Path(sys.argv[2]).read_text())
+steps = {step["name"]: step["run"] for step in workflow["jobs"]["integration-shards"]["steps"] if "run" in step}
+clock = 'date() { printf "%s\\n" "$FAKE_NOW"; }\n'
+env_file = Path(sys.argv[3]) / "deadline.env"
+subprocess.run(["bash", "-ec", clock + steps["Set Integration shard deadline"]], check=True,
+               env=dict(os.environ, GITHUB_ENV=str(env_file), FAKE_NOW="1000"))
+key, deadline = env_file.read_text().strip().split("=")
+assert key == "INTEGRATION_DEADLINE_EPOCH" and deadline == "2800"
 
-# A failed inventory read can still emit complete-looking output. Check the
-# reader's status before using any project names.
-real_jq="$(command -v jq)"
-cat > "$scratch/inspection-bin/jq" <<'JQ'
-#!/usr/bin/env bash
-set -euo pipefail
-"$HVO_UNIT_REAL_JQ" "$@"
-printf 'Simulated inventory read failure.\n' >&2
-exit 2
-JQ
-chmod +x "$scratch/inspection-bin/jq"
-PATH="$scratch/inspection-bin:$PATH" HVO_UNIT_REAL_JQ="$real_jq" HVO_UNIT_REAL_GREP="$real_grep" \
-  expect_fail 'invalid Unit project membership' --workflow "$workflow"
-# Keep ordinary workflow mutations on the real reader again.
-unlink "$scratch/inspection-bin/jq"
+run_step = clock + 'timeout() { printf "%s\\n" "$*"; }\n' + steps["Run Integration shard with hang diagnostics"]
+for now, seconds in ((1005, 1500), (2400, 370), (2770, 0), (2801, 0)):
+    result = subprocess.run(["bash", "-ec", run_step], capture_output=True, text=True,
+                            env=dict(os.environ, INTEGRATION_DEADLINE_EPOCH=deadline,
+                                     INTEGRATION_SHARD="cameraagent", FAKE_NOW=str(now)))
+    if seconds:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == (f"--signal=TERM --kill-after=30s {seconds}s "
+                                         "./scripts/ci:full-unit integration-run cameraagent TestResults/integration-shard")
+    else:
+        assert result.returncode == 1 and not result.stdout, result
+        assert "deadline exhausted during setup" in result.stderr
 
-mutate noupload '/^  unit:/,/^  integration:/ s#^          path: TestResults/unit/$#          path: TestResults/unit/astronomy/#'
-expect_fail 'must upload TestResults/unit/' --workflow "$scratch/noupload.yml"
-# The supplemental step moved after the upload keeps a complete list but loses its evidence.
-awk '
-  /^      - name: Run Docker-disabled supplemental Unit suites/ { hold = 1 }
-  /^      - name: Bind Unit evidence/ { hold = 0 }
-  hold { held = held $0 "\n"; next }
-  /^  integration:/ { printf "%s\n", held; held = "" }
-  { print }
-' "$workflow" | awk 'BEGIN { RS = "\0" } { sub(/\n\n\n  integration:/, "\n\n  integration:"); printf "%s", $0 }' > "$scratch/latesupplemental.yml"
-cmp -s "$workflow" "$scratch/latesupplemental.yml" && { printf 'Mutation latesupplemental changed nothing.\n' >&2; exit 1; }
-expect_fail 'runs after the evidence is bound and uploaded' --workflow "$scratch/latesupplemental.yml"
-mutate settings '/unit\/catalog-sqlite-performance/ s#--logger#--settings tests/coverage.runsettings --logger#'
-expect_fail 'passes --settings' --workflow "$scratch/settings.yml"
-mutate sharedslot '/unit\/catalog-sqlite-performance/ s#unit/catalog-sqlite-performance#unit/cameraagent-integration#; /unit-catalog-sqlite-performance.trx/ s#unit-catalog-sqlite-performance.trx#unit-cameraagent-integration.trx#'
-expect_fail 'share result slot cameraagent-integration' --workflow "$scratch/sharedslot.yml"
-mutate trxname '/unit\/catalog-sqlite-performance/ s#unit-catalog-sqlite-performance.trx#unit-other.trx#'
-expect_fail 'must write TRX unit-catalog-sqlite-performance.trx' --workflow "$scratch/trxname.yml"
-mutate stepdocker '/^          DOCKER_HOST: unix:\/\/\/tmp\/hvo-no-docker.sock/d'
-expect_fail 'DOCKER_HOST unix:///tmp/hvo-no-docker.sock' --workflow "$scratch/stepdocker.yml"
+excluded = ["Integration", "Manual", "Soak", "External", "Hardware", "Performance"]
+assert driver["UNIT_FILTER"] == "TestCategory=Unit" + "".join(f"&TestCategory!={tag}" for tag in excluded)
+case = {"Id": "e376adc7-7c33-4f07-b3f4-24ef7b05d60b", "Name": "Fixture.Case", "Categories": ["unit"]}
+assert driver["unit_cases"]([case]) == {case["Id"]: case["Name"]}
+for tag in excluded:
+    try:
+        driver["unit_cases"]([{**case, "Categories": ["Unit", tag.lower()]}])
+    except ValueError as error:
+        assert "discovered zero cases" in str(error)
+    else:
+        raise AssertionError(f"Unit case also tagged {tag} was accepted")
 
-# The Docker-disabled Unit environment is part of the contract.
-mutate docker '/hvo-unit-docker-must-not-exist/{0,/hvo-unit-docker-must-not-exist/ s#hvo-unit-docker-must-not-exist#hvo-docker#}'
-expect_fail 'invalid Docker endpoint' --workflow "$scratch/docker.yml"
+integration_filter = "TestCategory=Integration&TestCategory!=Soak&TestCategory!=Manual&TestCategory!=External&TestCategory!=Hardware"
+assert driver["INTEGRATION_FILTER"] == integration_filter
+camera = driver["CAMERA_AGENT"]
+durable = driver["DURABLE"]
+sandbox = driver["SANDBOX"]
+cases = {"a": camera + ".StorageTests.One", "b": sandbox + "SandboxIntegrationTests.Two",
+         "c": durable + "CurrentSkyThree", "d": durable + "Four", "e": sandbox + "MissedOccurrencesIntegrationTests.Five"}
+plan = driver["integration_partition"](camera, cases)
+assert [set(cases) for cases, _ in plan.values()] == [{"a"}, {"b", "e"}, {"c"}, {"d"}]
+for shard, (_, selection) in plan.items():
+    assert selection.startswith(integration_filter + "&")
+    argv = driver["integration_command"](shard, selection, Path("results"))
+    assert argv[-5] == "--blame-hang" and argv[-2:] == ["--blame-hang-dump-type", "mini"]
+    assert "console;verbosity=detailed" in argv
+project = driver["CAMERA_INTEGRATION"]
+long = driver["LONG_CAMERA_INTEGRATION"]
+cases = {"a": long[0], "b": long[1], "c": project + ".OtherTests.Third"}
+camera_plan = driver["integration_partition"](project, cases)
+assert list(camera_plan["cameraagent"][0]) == ["c"]
+assert list(camera_plan["cameraagent-long-running"][0]) == ["a", "b"]
+assert camera_plan["cameraagent"][1] == integration_filter + "&" + "&".join(f"FullyQualifiedName!~{method}" for method in long)
+assert camera_plan["cameraagent-long-running"][1] == integration_filter + "&(" + "|".join(f"FullyQualifiedName~{method}" for method in long) + ")"
+for shard in camera_plan:
+    argv = driver["integration_command"](shard, camera_plan[shard][1], Path("results"))
+    assert argv[-5:] == ["--blame-hang", "--blame-hang-timeout", "10m", "--blame-hang-dump-type", "mini"]
+    assert "console;verbosity=detailed" in argv
+PY
 
-# Inventory-driven: a new project that owns Unit cases must be selected, and a
-# selected project that owns none is stale. The fixture mirrors the real
-# project membership without copying any test source.
+# Check the driver inventory independently of the workflow matrix.
 fixture="$scratch/tests"
 mkdir "$fixture"
 inventory="$repo_root/tests/unit-test-projects.json"
@@ -258,23 +188,15 @@ while IFS= read -r name; do
   mkdir -p "$fixture/$name"
   : > "$fixture/$name/$name.csproj"
 done < <(jq -r '.[]' "$inventory")
-expect_pass --workflow "$workflow" --tests-root "$fixture"
-printf '{"Unit":3}\n' > "$fixture/unit-test-projects.json"
-expect_fail 'invalid Unit project membership' --workflow "$workflow" --tests-root "$fixture"
-cat "$inventory" "$inventory" > "$fixture/unit-test-projects.json"
-expect_fail 'invalid Unit project membership' --workflow "$workflow" --tests-root "$fixture"
+expect_pass --tests-root "$fixture"
 jq '. + [.[0]]' "$inventory" > "$fixture/unit-test-projects.json"
-expect_fail 'invalid Unit project membership' --workflow "$workflow" --tests-root "$fixture"
-jq '. + ["HVO.SkyMonitor.New.Tests"]' "$inventory" > "$fixture/unit-test-projects.json"
-expect_fail 'unknown Unit project: HVO.SkyMonitor.New.Tests' --workflow "$workflow" --tests-root "$fixture"
+expect_fail 'invalid Unit project membership' --tests-root "$fixture"
 mkdir -p "$fixture/HVO.SkyMonitor.New.Tests"
 : > "$fixture/HVO.SkyMonitor.New.Tests/HVO.SkyMonitor.New.Tests.csproj"
-expect_fail 'tests/HVO.SkyMonitor.New.Tests/HVO.SkyMonitor.New.Tests.csproj owns Unit cases' --workflow "$workflow" --tests-root "$fixture"
-# A Performance-only project can exist without a Unit selection.
-cp "$inventory" "$fixture/unit-test-projects.json"
-expect_pass --workflow "$workflow" --tests-root "$fixture"
+jq '. + ["HVO.SkyMonitor.New.Tests"]' "$inventory" > "$fixture/unit-test-projects.json"
+expect_fail 'Unit membership mismatch' --tests-root "$fixture"
 jq 'map(select(. != "HVO.SkyMonitor.Astronomy.Tests"))' "$inventory" > "$fixture/unit-test-projects.json"
-expect_fail 'selects tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj, which owns no Unit cases' --workflow "$workflow" --tests-root "$fixture"
+expect_fail 'Unit membership mismatch' --tests-root "$fixture"
 
 # Each component's supplemental command is independently protected. Mutations
 # stay within one job, so a full-unit selection cannot mask a missing lane.
@@ -295,7 +217,7 @@ while IFS='|' read -r job component name slot; do
       trx) edit="s#unit-$slot.trx#unit-other.trx#" ;;
       duplicate) edit='p' ;;
       endpoint) edit='s#hvo-no-docker.sock#hvo-unit-docker-must-not-exist.sock#' ;;
-      condition) edit='s#        run: |#        if: false\n        run: |#' ;;
+      condition) edit='s#        run: \|#        if: false\n        run: |#' ;;
     esac
     if [[ "$mutation" == endpoint ]]; then
       mutate "$component-$mutation" "$range { /DOCKER_HOST: unix:\\/\\/\\/tmp\\/hvo-no-docker.sock/ { $edit; }; }"

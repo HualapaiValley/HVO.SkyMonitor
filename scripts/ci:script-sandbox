@@ -4,8 +4,13 @@ set -euo pipefail
 # Only the disposable Linux Integration runner uses --provision. Runtime/installer profiles are unchanged.
 case "${1:---verify}" in
   --provision)
-    sudo apt-get update -qq
-    sudo apt-get install -y --no-install-recommends bubblewrap busybox-static gcc libc6-dev linux-libc-dev
+    # Other qualification runners can share this host's package manager.
+    for attempt in {1..6}; do
+      if sudo apt-get update -qq; then break; fi
+      if [[ "$attempt" == 6 ]]; then exit 1; fi
+      sleep 5
+    done
+    sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends bubblewrap busybox-static gcc libc6-dev linux-libc-dev
     sudo systemctl start "user@$(id -u).service"
     ;;
   --verify) ;;

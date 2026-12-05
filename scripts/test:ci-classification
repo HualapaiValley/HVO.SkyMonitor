@@ -318,7 +318,9 @@ result_jobs=(
   architecture
   coverage-policy
   migrations-cameraagent
+  unit-shards
   unit
+  integration-shards
   integration
   coverage
   shared-libraries
@@ -3201,7 +3203,7 @@ expect_required_reject() {
 complete_success="$(results changes=success quality=success catalog-contracts=success \
   build=success architecture=success coverage-policy=success \
   migrations-cameraagent=success \
-  unit=success integration=success coverage=success)"
+  unit-shards=success unit=success integration-shards=success integration=success coverage=success)"
 complete_plan_deployed="$(plan full true true true true true)"
 complete_plan_undeployed="$(plan full true true true true false)"
 event_plan="$(plan full true true true true true true)"
@@ -3210,7 +3212,7 @@ reduced_success="$(results changes=success quality=success)"
 event_success="$(results changes=success quality=success catalog-contracts=success catalog-reproducibility=success \
   deployment-contracts=success build=success architecture=success coverage-policy=success \
   migrations-cameraagent=success \
-  unit=success integration=success coverage=success)"
+  unit-shards=success unit=success integration-shards=success integration=success coverage=success)"
 cameraagent_plan="$(plan full false false true false false)"
 cameraagent_success="$(results changes=success quality=success catalog-contracts=success \
   build=success architecture=success coverage-policy=success \
@@ -3243,11 +3245,11 @@ run_required_ci_part_0() {
   catalog_scripts_success="$(results changes=success quality=success catalog-contracts=success \
     catalog-reproducibility=success deployment-contracts=success build=success architecture=success \
     coverage-policy=success migrations-cameraagent=success \
-    unit=success integration=success coverage=success)"
+    unit-shards=success unit=success integration-shards=success integration=success coverage=success)"
   catalog_fixtures_success="$(results changes=success quality=success catalog-contracts=success \
     catalog-reproducibility=success build=success architecture=success \
     coverage-policy=success migrations-cameraagent=success \
-    unit=success integration=success coverage=success)"
+    unit-shards=success unit=success integration-shards=success integration=success coverage=success)"
   expect_required_accept "catalog builder change" pull_request "$catalog_scripts_plan" "$catalog_scripts_success"
   expect_required_accept "catalog fixture change" pull_request "$catalog_fixtures_plan" "$catalog_fixtures_success"
   for outcome in failure cancelled skipped; do
@@ -3303,7 +3305,7 @@ run_required_ci_part_1() {
   expect_required_reject "cancelled unit in the complete matrix" pull_request "$complete_plan_undeployed" \
     "$(results changes=success quality=success catalog-contracts=success build=success \
       architecture=success coverage-policy=success migrations-cameraagent=success \
-      unit=cancelled integration=success coverage=success)"
+      unit-shards=success unit=cancelled integration-shards=success integration=success coverage=success)"
   for consumer in cameraagent delivery; do
     expect_required_reject "shared plan dropping the $consumer lane" pull_request \
       "${shared_plan/$consumer=true/$consumer=false}" \
@@ -3312,7 +3314,7 @@ run_required_ci_part_1() {
   expect_required_reject "missing deployment contracts result" pull_request "$complete_plan_deployed" \
     "$(results changes=success quality=success catalog-contracts=success build=success \
       architecture=success coverage-policy=success migrations-cameraagent=success \
-      unit=success integration=success coverage=success)"
+      unit-shards=success unit=success integration-shards=success integration=success coverage=success)"
 
   local -a invalid_plans=(
     "reduced|$(plan reduced false false false false false true)|push"
@@ -3565,10 +3567,17 @@ run_workflow_shape() {
     printf 'Architecture & Publish must run the Architecture Integration selection.\n' >&2
     exit 1
   }
-  for job in unit integration coverage; do
+  for job in unit-shards integration-shards coverage; do
     job_body="$(extract_workflow_job "$job")"
     grep -Fxq "    if: needs.changes.outputs.complete == 'true'" <<< "$job_body" || {
       printf 'Complete solution gate must follow the complete classifier output: %s\n' "$job" >&2
+      exit 1
+    }
+  done
+  for job in unit integration; do
+    job_body="$(extract_workflow_job "$job")"
+    grep -Fxq "    if: always() && needs.changes.outputs.complete == 'true'" <<< "$job_body" || {
+      printf 'The %s aggregate must evaluate the complete matrix even after a shard failure.\n' "$job" >&2
       exit 1
     }
   done
@@ -3729,6 +3738,8 @@ run_workflow_shape() {
   fi
   local -A slot_owner=()
   local slot_count=0
+  local aggregate_slots aggregate_slot
+  aggregate_slots="$("$repo_root/scripts/ci:full-unit" coverage-slots)"
   while IFS= read -r component; do
     while IFS= read -r slot; do
       ((slot_count += 1))
@@ -3737,9 +3748,19 @@ run_workflow_shape() {
         exit 1
       fi
       slot_owner["$slot"]="$component"
-      if ! grep -Fq "'$slot/*/coverage.cobertura.xml'" "$workflow"; then
-        printf 'Component coverage slot is missing from the aggregate rollup: %s\n' "$slot" >&2
-        exit 1
+      aggregate_slot="${slot#TestResults/}"
+      if [[ "$aggregate_slot" == unit/cameraagent ]]; then
+        for shard in {1..4}; do
+          grep -Fxq "unit/cameraagent-shard-$shard" <<< "$aggregate_slots" || {
+            printf 'CameraAgent shard %s is missing from the aggregate coverage rollup.\n' "$shard" >&2
+            exit 1
+          }
+        done
+      else
+        grep -Fxq "$aggregate_slot" <<< "$aggregate_slots" || {
+          printf 'Component coverage slot is missing from the aggregate rollup: %s\n' "$slot" >&2
+          exit 1
+        }
       fi
     done < <("$repo_root/scripts/coverage:component" --list-slots "$component")
   done < <("$repo_root/scripts/coverage:component" --list-components)

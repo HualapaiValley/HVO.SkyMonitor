@@ -1,38 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Prove the full-qualification Unit job lists every test project that owns Unit
-# cases (issue #1255), plus the two supplemental component selections (#1261).
-#
-# Bounded guarantee: for each inventory-derived Unit-bearing project, the full
-# `unit` job holds exactly one supported selecting command, whose arguments and
-# report boundaries (positive filter, TRX slot, coverage and Docker endpoint) are
-# checked, in a step of a closed grammar, ahead of the evidence bind and upload.
-# Component checks use that grammar for the two explicitly named supplemental
-# commands, with the same strict TRX-only arguments and their own build roots.
-# It is not proof of arbitrary shell execution, of whole-job artifact membership
-# or publication, of installed catalog availability, or of checkout trust: those
-# remain accepted gaps requiring workflow review; Required CI alone does not prove
-# supplemental TRX publication, catalog availability or checkout trust (see the
-# Supplemental Unit selections section of docs/runbooks/ci-pipeline.md).
-#
-# tests/unit-test-projects.json declares Unit membership independently of the
-# workflow commands. Full CI compares it to VSTest discovery, including projects
-# that compile-link shared Unit cases alongside their Integration tests.
-#
-# A project whose command collects coverage must be a canonical slot of the
-# Coverage job, and a command without --collect is a supplemental run that must
-# not be one, so a supplemental TRX-only run can neither add a duplicate report
-# to the canonical merge nor drop a canonical one. A supplemental run also takes
-# no --settings, writes a result directory and TRX of its own, and runs under the
-# Docker endpoint the assembly hooks recognize as disabled.
-#
-# Every selecting command must sit in a step that always runs: an `if:` or
-# `continue-on-error:` on its step would let the list stay complete while the
-# selection never executes. Component checks below cover only their two named
-# supplemental selecting commands and the corresponding component build roots.
-#
-# Usage: scripts/ci:unit-selection [--workflow <path>] [--tests-root <dir>] [--component-build <path>]
+# Verify the full-qualification test matrices and the two component Unit supplements.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 workflow="$repo_root/.github/workflows/ci.yml"
@@ -59,34 +28,14 @@ job_block() {
   ' "$workflow"
 }
 
-unit_job="$(job_block unit)"
-coverage_job="$(job_block coverage)"
+yaml_python=python3
+if ! "$yaml_python" -c 'import yaml' >/dev/null 2>&1; then
+  yaml_python="${PIPX_HOME:-/opt/pipx}/venvs/yamllint/bin/python"
+fi
+"$yaml_python" "$repo_root/scripts/ci/full_unit_workflow.py" "$workflow" "$tests_root"
+
 errors=0
 fail() { printf 'Unit selection: %s\n' "$1" >&2; errors=$((errors + 1)); }
-
-# Split captured output without another input delivery (including a here-string
-# temporary file). Command substitutions already remove trailing newlines.
-split_lines() {
-  local -n result="$1"
-  local text="$2"
-  result=()
-  [[ -n "$text" ]] || return 0
-  while [[ "$text" == *$'\n'* ]]; do
-    result+=("${text%%$'\n'*}")
-    text="${text#*$'\n'}"
-  done
-  result+=("$text")
-}
-
-matches_line() {
-  local pattern="$1" line
-  local -a lines=()
-  split_lines lines "$2"
-  for line in "${lines[@]}"; do
-    [[ "$line" =~ $pattern ]] && return 0
-  done
-  return 1
-}
 
 # Optional grep scans distinguish clean absence (1) from an inspection error.
 # Check both pipeline statuses: failed input delivery is never clean absence.
@@ -111,21 +60,6 @@ optional_grep() {
   return 2
 }
 
-declare -a export_lines=() commands=() coverage_slots=() projects=()
-
-[[ -n "$unit_job" ]] || { printf 'Unit selection: the unit job is missing from %s\n' "$workflow" >&2; exit 1; }
-[[ -n "$coverage_job" ]] || { printf 'Unit selection: the coverage job is missing from %s\n' "$workflow" >&2; exit 1; }
-
-grep -qxF '      DOCKER_HOST: unix:///tmp/hvo-unit-docker-must-not-exist.sock' <<<"$unit_job" ||
-  fail 'the Unit job must run with the intentionally invalid Docker endpoint'
-grep -qxF '      UNIT_FILTER: TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance' <<<"$unit_job" ||
-  fail 'the Unit job must use the positive Unit filter'
-
-# Anything that changes how the Unit job's steps execute is part of the selection: a
-# `defaults:` block (an inherited `shell:` such as `bash -n` runs no test), job-level or
-# workflow-level env beyond the supported keys, or an earlier step exporting a variable
-# through GITHUB_ENV or GITHUB_PATH (a narrowed UNIT_FILTER, a different PATH) would
-# leave every selecting step in the grammar while changing what it runs.
 mapping_keys() { # mapping_keys <env-line-regex> <indent-of-keys>: keys of the mapping that follows
   # Prints each key; a line inside the mapping that is not a plain `KEY: value` (a quoted
   # key, a flow mapping, a continuation of a value) is printed as BAD so it fails the check
@@ -138,61 +72,6 @@ mapping_keys() { # mapping_keys <env-line-regex> <indent-of-keys>: keys of the m
     on { exit }
   '
 }
-# A defaults key in any spelling (spaced colon, quoted, flow mapping) at any scope would be
-# inherited by the selecting steps, and so would a shell key anywhere in the Unit job.
-# shellcheck disable=SC2016
-key_pattern='(^|[^A-Za-z0-9_-])["'"'"']?%s["'"'"']?[[:space:]]*:'
-# Read failures are fatal. Optional-key matching stays in memory: a large
-# here-string can fail to create its temporary file inside an if condition and
-# otherwise be mistaken for a key that is absent (#1265). Match each line with
-# the original grep grammar: [[:space:]] must not consume a newline before `:`.
-if ! workflow_text="$(grep -vE '^[[:space:]]*#' "$workflow")"; then
-  fail 'could not inspect workflow settings'
-  exit 1
-fi
-if ! unit_text="$(job_block unit | grep -vE '^[[:space:]]*#')"; then
-  fail 'could not inspect Unit job settings'
-  exit 1
-fi
-# shellcheck disable=SC2059
-printf -v defaults_pattern "$key_pattern" defaults
-if matches_line "$defaults_pattern" "$workflow_text"; then
-  fail 'the workflow must not set defaults (workflow or job scope), which the selecting steps would inherit'
-fi
-# shellcheck disable=SC2059
-printf -v shell_pattern "$key_pattern" shell
-if matches_line "$shell_pattern" "$unit_text"; then
-  fail 'the Unit job must not set a shell, which could stop a selecting command executing'
-fi
-workflow_env="$(mapping_keys '^env:[[:space:]]*$' '  ' < "$workflow" | sort | paste -sd, -)"
-[[ "$workflow_env" == 'DOTNET_CLI_TELEMETRY_OPTOUT,DOTNET_NOLOGO' ]] ||
-  fail "the workflow env may set only DOTNET_NOLOGO and DOTNET_CLI_TELEMETRY_OPTOUT as plain single-line KEY: value entries, found: ${workflow_env:-none}"
-job_env="$(mapping_keys '^    env:[[:space:]]*$' '      ' <<<"$unit_job" | sort | paste -sd, -)"
-[[ "$job_env" == 'DOCKER_HOST,UNIT_FILTER' ]] ||
-  fail "the Unit job env may set only DOCKER_HOST and UNIT_FILTER as plain single-line KEY: value entries, found: ${job_env:-none}"
-# The one supported export is the catalog bundle path that the restore step verifies.
-# shellcheck disable=SC2016
-bundle_export='          printf '"'"'HVO_PRODUCTION_CATALOG_BUNDLE=%s\n'"'"' "$bundle_path" >> "$GITHUB_ENV"'
-exports="$(optional_grep "$unit_job" -E 'GITHUB_(ENV|PATH)')"
-split_lines export_lines "$exports"
-for exporting in "${export_lines[@]}"; do
-  [[ "$exporting" == "$bundle_export" ]] ||
-    fail "the Unit job exports environment through GITHUB_ENV or GITHUB_PATH beyond the catalog bundle, which could change the selection: ${exporting# }"
-done
-
-# Evidence is bound and uploaded from TestResults/unit, so a selection that runs after
-# those steps passes while its TRX never reaches the artifact.
-bind_line="$(optional_grep "$unit_job" -nxF '      - name: Bind Unit evidence' | cut -d: -f1)"
-upload_line="$(optional_grep "$unit_job" -nxF '      - name: Upload Unit evidence' | cut -d: -f1)"
-if [[ -z "$bind_line" || -z "$upload_line" ]] || ((bind_line > upload_line)); then
-  fail 'the Unit job must bind its evidence and then upload it, as steps named Bind Unit evidence and Upload Unit evidence'
-fi
-grep -qxF '          path: TestResults/unit/' <<<"$unit_job" ||
-  fail 'the Unit evidence artifact must upload TestResults/unit/, where every selection writes its TRX'
-
-command_text="$(optional_grep "$unit_job" -E '^[[:space:]]+dotnet test tests/')"
-split_lines commands "$command_text"
-
 # Tag each line of a step read from stdin: ENV <entry> for its DOCKER_HOST scalar (the
 # only env a selecting step may set, so no step-level UNIT_FILTER or PATH override),
 # BAD <line> for anything outside the selecting-step grammar described at its use.
@@ -234,105 +113,12 @@ step_of() {
     END { flush() }
   ' <<<"$unit_job"
 }
-coverage_text="$(optional_grep "$coverage_job" -oE "TestResults/unit/[a-z0-9-]+/\*/coverage\.cobertura\.xml" | sed -E 's#TestResults/unit/([a-z0-9-]+)/.*#\1#')"
-split_lines coverage_slots "$coverage_text"
-
-declare -A expected=()
-if ! inventory_text="$(jq -ser '
-  select(length == 1) | .[0]
-  | select(type == "array" and length > 0 and length == (unique | length))
-  | select(all(.[]; type == "string" and test("\\A[A-Za-z0-9]+(\\.[A-Za-z0-9]+)+\\z")))
-  | .[]
-' "$tests_root/unit-test-projects.json")"; then
-  fail 'invalid Unit project membership in unit-test-projects.json'
-  exit 1
-fi
-split_lines projects "$inventory_text"
-for name in "${projects[@]}"; do
-  [[ -f "$tests_root/$name/$name.csproj" ]] || { fail "unknown Unit project: $name"; continue; }
-  project="tests/$name/$name.csproj"
-  expected["$project"]=1
-done
-
-((${#expected[@]} > 0)) || { printf 'Unit selection: no Unit-bearing inventory found under %s\n' "$tests_root" >&2; exit 1; }
-
-declare -A slot_owner=()
-for project in "${!expected[@]}"; do
-  matches=()
-  for command in "${commands[@]}"; do
-    [[ "$command" == *"dotnet test $project "* ]] && matches+=("$command")
-  done
-  if ((${#matches[@]} != 1)); then
-    fail "$project owns Unit cases but ${#matches[@]} Unit job command(s) select it (expected exactly 1)"
-    continue
-  fi
-  command="${matches[0]}"
-  step="$(step_of "$command")"
-  command_line="$(grep -nF -- "$command" <<<"$unit_job" | sed -n '1p' | cut -d: -f1)"
-  if [[ -n "$bind_line" ]] && ((command_line > bind_line)); then
-    fail "$project command runs after the evidence is bound and uploaded, so its results never reach the artifact"
-  fi
-  # A selecting step must match a closed grammar: its `- name:` opening line, an
-  # optional `env:` mapping holding only DOCKER_HOST, then one `run: |` block of
-  # `dotnet test tests/<project>.csproj` lines using only the options checked
-  # below. Anything else -- an `if:` or `continue-on-error:` key in any spelling, a reindented or flow-style step, a
-  # shell structure that could stop a line executing (heredoc, `||`, `;`, `&`) --
-  # is rejected rather than interpreted, so a complete list cannot hide a selection
-  # that never runs and an env-looking line inside a script is never read as env.
-  parsed="$(validate_step <<<"$step")"
-  unsupported="$(optional_grep "$parsed" '^BAD ' | sed -n '1p')"
-  if [[ -n "$unsupported" ]]; then
-    fail "$project command sits in a step outside the supported grammar, so its selection may not run: ${unsupported#BAD }"
-  fi
-  # The needles are literal command text, including the unexpanded $UNIT_FILTER.
-  # shellcheck disable=SC2016
-  for required in ' --no-build ' ' --configuration Release ' ' --filter "$UNIT_FILTER" ' ' --logger "trx;'; do
-    [[ "$command" == *"$required"* ]] || fail "$project command lacks${required% }"
-  done
-  slot="$(sed -nE 's#.* --results-directory TestResults/unit/([a-z0-9-]+)( .*|$)#\1#p' <<<"$command")"
-  if [[ -z "$slot" ]]; then
-    fail "$project command does not write to TestResults/unit/<slot>"
-    continue
-  fi
-  canonical=false
-  for covered in "${coverage_slots[@]}"; do
-    [[ "$covered" == "$slot" ]] && canonical=true
-  done
-  collects=false
-  [[ "$command" == *' --collect:"XPlat Code Coverage"'* && "$command" == *' --settings tests/coverage.runsettings '* ]] && collects=true
-  if $canonical && ! $collects; then
-    fail "$project slot $slot is a canonical coverage slot but its command does not collect coverage"
-  fi
-  if ! $canonical && [[ "$command" == *' --collect'* ]]; then
-    fail "$project slot $slot collects coverage that the Coverage job never merges"
-  fi
-  if ! $canonical; then
-    [[ "$command" != *' --settings'* ]] || fail "$project slot $slot passes --settings; supplemental runs take none"
-    grep -qxF 'ENV DOCKER_HOST: unix:///tmp/hvo-no-docker.sock' <<<"$parsed" ||
-      fail "$project slot $slot must run in a step with DOCKER_HOST unix:///tmp/hvo-no-docker.sock, the endpoint its assembly hook treats as Docker-disabled"
-  fi
-  [[ "$command" == *" --logger \"trx;LogFileName=unit-$slot.trx\""* ]] ||
-    fail "$project slot $slot must write TRX unit-$slot.trx"
-  if [[ -n "${slot_owner[$slot]:-}" ]]; then
-    fail "$project and ${slot_owner[$slot]} share result slot $slot, so one overwrites the other's evidence"
-  fi
-  slot_owner[$slot]="$project"
-done
-
-for command in "${commands[@]}"; do
-  project="$(sed -nE 's#^[[:space:]]+dotnet test (tests/[^ ]+) .*#\1#p' <<<"$command")"
-  if [[ -z "${expected[$project]:-}" ]]; then
-    fail "the Unit job selects $project, which owns no Unit cases"
-  fi
-done
-
 # These compile-linked Unit-bearing assemblies supplement existing component
 # coverage runs. This is a selecting-command/build-plan contract, not a whole-job
 # YAML interpreter or proof of checkout, prerequisites or artifact publication.
 while IFS='|' read -r job component name slot; do
   unit_job="$(job_block "$job")" # step_of reads the current job.
   project="tests/$name/$name.csproj"
-  [[ -n "${expected[$project]:-}" ]] || fail "$job supplemental project owns no Unit cases: $project"
   grep -qxF '      UNIT_FILTER: TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance' <<<"$unit_job" ||
     fail "$job must use the complete positive Unit filter"
   component_env="$(mapping_keys '^    env:[[:space:]]*$' '      ' <<<"$unit_job" | sort | paste -sd, -)"
@@ -360,9 +146,6 @@ while IFS='|' read -r job component name slot; do
   # A second writer to this directory can overwrite the supplemental report.
   writers="$(optional_grep "$unit_job" -Ec -- "^[[:space:]]+dotnet test .* --results-directory TestResults/unit/$slot( |$)")"
   [[ "$writers" == 1 ]] || fail "$job supplemental result slot $slot must have exactly one writer"
-  for covered in "${coverage_slots[@]}"; do
-    [[ "$covered" != "$slot" ]] || fail "$job supplemental result slot $slot collides with canonical coverage"
-  done
   # List mode is the very array restore/build executes, with no solution-wide
   # build or foreign-lane output assumed.
   if ! plan="$("$component_build" "$component" --list-projects)"; then
@@ -379,4 +162,4 @@ if ((errors)); then
   printf 'Unit selection failed with %d error(s).\n' "$errors" >&2
   exit 1
 fi
-printf 'Unit selection passed: the full-qualification unit job lists one supported selecting command for each of %d active Unit-bearing project(s) plus two component supplemental commands and their build roots (whole-job execution context and artifact publication are not asserted).\n' "${#expected[@]}"
+printf 'Test selection passed: Unit and Integration shards, component supplements and their build roots.\n'

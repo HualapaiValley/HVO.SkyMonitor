@@ -42,6 +42,7 @@ except ImportError:
 print(f"Workflow YAML parser: PyYAML {yaml.__version__} ({sys.executable})")
 
 root = pathlib.Path(sys.argv[1])
+subprocess.run([str(root / "scripts/ci:unit-selection")], cwd=root, check=True)
 
 
 def read_queue_source(path):
