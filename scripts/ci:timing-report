@@ -156,12 +156,24 @@ report="$(jq -n \
     ($job.status == "completed" and epoch($job.completed_at) != null);
   def job_by_name($jobs; $name): [$jobs[] | select(.name == $name)][0] // null;
   ($run[0]) as $r | ($jobPayload[0].jobs) as $jobs |
+  [$jobs[].name | select(. == "unit-shards" or startswith("unit-shards ("))] as $unitShards |
+  [$jobs[].name | select(. == "integration-shards" or startswith("integration-shards ("))] as $integrationShards |
   ["LogicHost Migrations", "LogicHost Component", "Combined Protocol & Integration"] as $retired |
   ($dependencies |
     if ($plan | (.logichost != null or .combined != null)) or
        any($jobs[]; .name as $name | $retired | index($name) != null)
     then .
     else .["Required CI"] -= $retired
+    end |
+    if ($unitShards | length) == 0 then .
+    else .["Unit Tests"] = (["Change Classification"] + $unitShards) |
+         .["Required CI"] += $unitShards |
+         reduce $unitShards[] as $name (.; .[$name] = ["Change Classification", "Catalog Contracts"])
+    end |
+    if ($integrationShards | length) == 0 then .
+    else .["Integration Tests"] = (["Change Classification"] + $integrationShards) |
+         .["Required CI"] += $integrationShards |
+         reduce $integrationShards[] as $name (.; .[$name] = ["Change Classification"])
     end) as $runDependencies |
   ([ $jobs[] | select(.name == "Change Classification") ][0] // null) as $changes |
   ([ $jobs[] | select(.name == "Required CI") ][0] // null) as $required |

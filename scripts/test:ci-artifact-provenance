@@ -30,3 +30,163 @@ for reference in .github/workflows/release.yml@refs/heads/main .github/workflows
   fi
 done
 printf 'CI artifact producer provenance contract passed.\n'
+
+# Replay the downloaded-artifact layout with multiple independent producer jobs.
+GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=2 GITHUB_SHA="$head" \
+  GITHUB_WORKFLOW_REF='example/fixture/.github/workflows/ci.yml@refs/heads/candidate' \
+  python3 - "$script" "$root" <<'PY'
+from itertools import count
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+from uuid import UUID
+import xml.etree.ElementTree as ET
+
+provenance, scratch = map(Path, sys.argv[1:])
+driver = runpy.run_path(str(provenance.with_name("ci:full-unit")))
+camera = driver["CAMERA_AGENT"]
+supplement = "cameraagent-integration"
+shards = {
+    "cameraagent-shard-1": {"cameraagent-shard-1": camera},
+    "cameraagent-shard-2": {"cameraagent-shard-2": camera},
+    "supplements": {supplement: driver["SUPPLEMENTS"][supplement]},
+}
+ids = count(1)
+def next_id():
+    return str(UUID(int=next(ids)))
+
+
+cases = {slot: {next_id(): project + ".TestCase"} for shard in shards.values() for slot, project in shard.items()}
+camera_digest = driver["inventory_digest"]({key for slot, tests in cases.items() if slot != supplement for key in tests})
+downloads = scratch / "downloads"
+namespace = driver["V1"]["TRX"]["trx"]
+
+for shard, slots in shards.items():
+    artifact = "unit-test-evidence-" + shard
+    source = downloads / artifact
+    plan = {}
+    for slot, project in slots.items():
+        folder = source / slot
+        folder.mkdir(parents=True)
+        assembly = str(scratch / "checkout" / f"{project}.dll")
+        planned = cases[slot]
+        plan[slot] = {"assembly": assembly, "cases": planned,
+                      "inventorySha256": camera_digest if project == camera else driver["inventory_digest"](planned)}
+        identifier = next(iter(planned))
+        execution = next_id()
+        run = ET.Element("TestRun", xmlns=namespace)
+        definitions = ET.SubElement(run, "TestDefinitions")
+        test = ET.SubElement(definitions, "UnitTest", id=identifier)
+        ET.SubElement(test, "TestMethod", codeBase=assembly)
+        ET.SubElement(test, "Execution", id=execution)
+        entries = ET.SubElement(run, "TestEntries")
+        ET.SubElement(entries, "TestEntry", testId=identifier, executionId=execution)
+        results = ET.SubElement(run, "Results")
+        ET.SubElement(results, "UnitTestResult", testId=identifier, executionId=execution, outcome="Passed")
+        summary = ET.SubElement(run, "ResultSummary", outcome="Completed")
+        ET.SubElement(summary, "Counters", total="1", passed="1", executed="1")
+        ET.ElementTree(run).write(folder / f"unit-{slot}.trx")
+        if slot != supplement:
+            (folder / "collector").mkdir()
+            (folder / "collector/coverage.cobertura.xml").write_text("<coverage><sources/><packages/></coverage>")
+    (source / "unit-plan.json").write_text(json.dumps(plan))
+    subprocess.run([str(provenance), artifact, "unit-shards", str(source)], check=True,
+                   env=dict(os.environ, GITHUB_JOB="unit-shards", GITHUB_RUN_ATTEMPT="1"))
+
+aggregate = scratch / "aggregate"
+driver["assemble"](shards, downloads, aggregate)
+subprocess.run([str(provenance), "unit-test-evidence", "unit", str(aggregate)], check=True,
+               env=dict(os.environ, GITHUB_JOB="unit"))
+driver["provenance"](aggregate, "unit-test-evidence", "unit")
+assert len(list(aggregate.glob("*/*.trx"))) == 3
+assert len(list(aggregate.glob("*/*/coverage.cobertura.xml"))) == 2
+
+first, second = (downloads / f"unit-test-evidence-cameraagent-shard-{index}" for index in (1, 2))
+supplement_dir = downloads / "unit-test-evidence-supplements" / supplement
+
+
+def reject(label, path, mutate, diagnostic):
+    original = path.read_bytes() if path.exists() else None
+    try:
+        mutate(path)
+        driver["assemble"](shards, downloads, scratch / label)
+    except (OSError, ValueError) as error:
+        assert diagnostic in str(error), (label, error)
+    else:
+        raise AssertionError(f"{label} unexpectedly assembled")
+    finally:
+        if original is not None:
+            path.write_bytes(original)
+        elif path.exists():
+            path.unlink()
+
+
+def change_json(path, key, value):
+    document = json.loads(path.read_text())
+    document[key] = value
+    path.write_text(json.dumps(document))
+
+
+reject("foreign-head", second / "ci-artifact-provenance.json",
+       lambda path: change_json(path, "headSha", "0" * 40), "provenance disagrees")
+reject("future-attempt", second / "ci-artifact-provenance.json",
+       lambda path: change_json(path, "attempt", 3), "provenance disagrees")
+reject("lost-supplement", supplement_dir / f"unit-{supplement}.trx", Path.unlink, "expected exactly")
+reject("wrong-union", second / "unit-plan.json",
+       lambda path: change_json(path, "cameraagent-shard-2", {
+           **json.loads(path.read_text())["cameraagent-shard-2"], "inventorySha256": "0" * 64,
+       }), "union differs")
+reject("duplicate-case", second / "cameraagent-shard-2/unit-cameraagent-shard-2.trx",
+       lambda path: shutil.copyfile(first / "cameraagent-shard-1/unit-cameraagent-shard-1.trx", path),
+       "1 missing and 1 unexpected")
+reject("lost-coverage", first / "cameraagent-shard-1/collector/coverage.cobertura.xml", Path.unlink, "expected 1 nonempty")
+reject("extra-shard", downloads / "unit-test-evidence-extra",
+       lambda path: path.write_text("unexpected artifact"), "artifact inventory differs")
+print("Unit shard evidence assembly passed with seven negative controls.")
+
+absolute = driver["ROOT"] / "src/HVO.SkyMonitor.AgentCore/AgentRigConfig.cs"
+for index, (source_root, filename) in enumerate([
+    (scratch / "hosted", "src/HVO.SkyMonitor.AgentCore/AgentRigConfig.cs"),
+    (scratch / "self-hosted/src", "HVO.SkyMonitor.AgentCore/AgentRigConfig.cs"),
+]):
+    source = scratch / f"source-{index}.xml"
+    rebased = scratch / f"rebased-{index}.xml"
+    source.write_text(f"<coverage><sources><source>{source_root}</source></sources><packages>"
+                      f'<package><classes><class filename="{filename}"/></classes></package></packages></coverage>')
+    driver["normalize_report"](source, rebased)
+    assert ET.parse(rebased).find(".//class").get("filename") == str(absolute)
+print("Unit and Integration coverage sources rebase to the same repository path.")
+
+integration_shards = {shard: slots for shard, slots in shards.items() if shard != "supplements"}
+integration_downloads = scratch / "integration-downloads"
+for shard in integration_shards:
+    artifact = "integration-test-evidence-" + shard
+    source = integration_downloads / artifact
+    shutil.copytree(downloads / ("unit-test-evidence-" + shard), source)
+    (source / "ci-artifact-provenance.json").unlink()
+    (source / "unit-plan.json").rename(source / "integration-plan.json")
+    (source / shard / f"unit-{shard}.trx").rename(source / shard / f"integration-{shard}.trx")
+    subprocess.run([str(provenance), artifact, "integration-shards", str(source)], check=True,
+                   env=dict(os.environ, GITHUB_JOB="integration-shards"))
+
+integration_aggregate = scratch / "integration-aggregate"
+driver["assemble"](integration_shards, integration_downloads, integration_aggregate, "integration")
+subprocess.run([str(provenance), "integration-test-evidence", "integration", str(integration_aggregate)], check=True,
+               env=dict(os.environ, GITHUB_JOB="integration"))
+driver["provenance"](integration_aggregate, "integration-test-evidence", "integration")
+assert len(list(integration_aggregate.glob("*/*.trx"))) == 2
+assert len(list(integration_aggregate.glob("*/*/coverage.cobertura.xml"))) == 2
+
+large = scratch / "large.dmp"
+with large.open("wb") as stream:
+    stream.truncate(256 * 1024 * 1024 + 1)
+mini = scratch / "mini.dmp"
+mini.write_bytes(b"mini")
+driver["bound_dumps"](scratch)
+assert mini.is_file() and not large.exists()
+print("Integration aggregate provenance, coverage inputs and dump budget passed.")
+PY

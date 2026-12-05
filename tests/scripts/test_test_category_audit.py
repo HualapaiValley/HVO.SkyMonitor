@@ -19,7 +19,8 @@ SOLUTION = "HVO.SkyMonitor.v9.slnx"
 UNIT = "Fixture.Unit.Tests"
 ACCEPTANCE = "Fixture.Acceptance.Tests"
 CAMERA_AGENT = "HVO.SkyMonitor.CameraAgent.Tests"
-USAGE = "Usage: hvo-test-category-audit [--emit-matrix | --emit-cameraagent-discovery]\n"
+USAGE = ("Usage: hvo-test-category-audit [--emit-matrix | --emit-cameraagent-discovery | "
+         "--emit-unit-discovery PROJECT | --emit-project-discovery PROJECT]\n")
 CATEGORIES = ("Unit", "Integration", "Manual", "Soak", "External", "Hardware", "Performance")
 RESET_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
@@ -289,6 +290,7 @@ class ManualFixture
             ("--emit-matrix", "--emit-matrix"),
             ("--emit-cameraagent-discovery", "--emit-cameraagent-discovery"),
             ("--emit-matrix", "--emit-cameraagent-discovery"), ("--help", "--emit-matrix"),
+            ("--emit-unit-discovery",), ("--emit-project-discovery",),
         ):
             with self.subTest(args=args):
                 result = self.audit(*args, cwd=outside)
@@ -609,6 +611,18 @@ class ManualFixture
         self.assert_rejected("null Area trait", mode)
         self.assembly(CAMERA_AGENT).unlink()
         self.assert_rejected(f"Release assembly missing for {CAMERA_AGENT}.", mode)
+
+    def test_named_discovery_preserves_unit_membership_boundary(self):
+        result = self.audit("--emit-project-discovery", ACCEPTANCE)
+        self.assert_success(result)
+        self.assertIn(["Integration"], [case["Categories"] for case in json.loads(result.stdout)])
+        self.assert_rejected(f"{ACCEPTANCE} is missing from the Unit project inventory.",
+                             "--emit-unit-discovery", ACCEPTANCE)
+        self.assert_rejected("Fixture.Unknown.Tests is missing from the solution test projects.",
+                             "--emit-project-discovery", "Fixture.Unknown.Tests")
+        result = self.audit("--emit-unit-discovery", UNIT)
+        self.assert_success(result)
+        self.assertIn(["Unit"], [case["Categories"] for case in json.loads(result.stdout)])
 
 
 @unittest.skipUnless(os.environ.get("HVO_TEST_CATEGORY_AUDIT_LIVE") == "1",

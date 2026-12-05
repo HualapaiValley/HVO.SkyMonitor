@@ -27,7 +27,9 @@ result_keys=(
   architecture
   coverage-policy
   migrations-cameraagent
+  unit-shards
   unit
+  integration-shards
   integration
   coverage
   shared-libraries
@@ -187,7 +189,9 @@ expected[architecture]="$(expected_when "$full_mode")"
 expected[coverage-policy]="$(expected_when "$full_mode")"
 expected[deployment-contracts]="$(expected_when "${plan[deployment]}")"
 expected[migrations-cameraagent]="$(expected_when "$full_mode")"
+expected[unit-shards]="$(expected_when "${plan[complete]}")"
 expected[unit]="$(expected_when "${plan[complete]}")"
+expected[integration-shards]="$(expected_when "${plan[complete]}")"
 expected[integration]="$(expected_when "${plan[complete]}")"
 expected[coverage]="$(expected_when "${plan[complete]}")"
 expected[shared-libraries]="$(expected_when "$(component_lane shared)")"

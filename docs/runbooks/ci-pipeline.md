@@ -439,8 +439,8 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 | **Quality** | The full-history [secret scan](#secret-scan), workflow lint, syntax and documentation audits, the Unit-selection completeness control, lightweight environment/classification contracts, and Compose validation run in every selected Quality job. The classifier selects the [Wave 4 offline contract tests](#wave-4-offline-contract-tests) for affected inputs. Full mode also enforces formatting, package vulnerability and deprecation policy, and pinned .NET tools. The 45-minute qualification job budget covers formatting, the control contracts, and the package audit. |
 | **Deployment Contracts** | The installer qualification checks and Silo qualifier containment fixture run whenever the classifier selects deployment. The classifier also selects the exhaustive catalog and disposable offline installer suites for affected paths. Pushes, merge groups and manual full qualification run both suites. |
 | **Build** | Warning-clean solution Debug and Release builds plus complete, disjoint behavioral category discovery. The discovery audit checks Unit project membership against `tests/unit-test-projects.json` across the solution, including for component plans. Skipped only in classified reduced mode. |
-| **Unit Tests** | Unit cases in the active assemblies with an intentionally invalid Docker endpoint. Two [supplemental Unit selections](#supplemental-unit-selections) write TRX only. The complete solution plan runs this job. Component plans run the selections in their active lanes. A 45-minute full-qualification job budget covers restore/build, the serial test/coverage selections and evidence upload. |
-| **Integration Tests** | The complete solution plan runs Integration cases across Astronomy and CameraAgent assemblies. The Integration step attempts every selected assembly and reports failure if any fail. Architecture & Publish runs the repository graph, provider-boundary and publish cases. |
+| **Unit Tests** | Unit cases in the active assemblies with an intentionally invalid Docker endpoint. Two [supplemental Unit selections](#supplemental-unit-selections) write TRX only. The complete plan runs nine parallel Unit shards with 45-minute job budgets. The stable Unit Tests check requires every shard to succeed and publishes the verified aggregate artifact. Component plans run the selections in their active lanes. |
+| **Integration Tests** | The complete plan runs eight parallel Integration shards with 35-minute job budgets. The stable Integration Tests check requires every shard and publishes their verified aggregate. Architecture & Publish runs the repository graph, provider-boundary and publish cases. |
 | **Architecture & Publish** | Both category selections of the architecture project cover Unit-category boundary cases, including the host `Dockerfile` and CameraAgent event-ID uniqueness contracts, and Integration-category repository graph, provider-boundary, MSBuild and publish cases. Retains SHA-256 publish manifests for CameraAgent and for ReplayRunner and the installer on Linux x64 and ARM64. Runs for every full-mode head. |
 | **CameraAgent Migrations** | Exactly one canonical initial migration source for CameraAgent Identity plus zero pending CameraAgent EF model changes, built from the CameraAgent project root. Runs for every full-mode head. |
 | **Coverage Policy** | Validates every aggregate and component baseline and enforces coverage non-regression against the merge target. Runs for every full-mode head. |
@@ -453,8 +453,9 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 Each test invocation owns a category/project-specific result directory and TRX name. Coverage requires exactly one report from each configured slot to detect missing or overwritten evidence.
 
 Change Classification, Catalog Contracts, Catalog Reproducibility, Quality,
-Coverage Policy, and Required CI run on pinned `ubuntu-24.04` hosted runners. Deployment Contracts, Build, Unit
-Tests, Integration Tests, Architecture & Publish, CameraAgent Migrations, active
+Coverage Policy, Unit shards, Unit Tests, the Integration Tests aggregate, and
+Required CI run on pinned `ubuntu-24.04` hosted runners. Deployment Contracts,
+Build, Integration shards, Architecture & Publish, CameraAgent Migrations, active
 component lanes, Coverage, and Coverage Badges run on the labeled self-hosted
 runners and also require `hvo-qualification`. Two x64 runners stay without that
 label so ready `development/v1` checks are not queued behind a qualification
@@ -1183,40 +1184,39 @@ review: a base-sync review verifies that the merge preserved both sides'
 behaviour, which is the wrong instrument for a classifier lane that each side
 satisfied separately and their union does not.
 
-Use a fresh result root for every collection. Before merging, require exactly one report from each configured category/project slot as shown in `.github/workflows/ci.yml`; never merge every historical GUID directory under a reused result root. Merge those explicit reports once with the pinned ReportGenerator tool, then enforce and publish that same canonical result:
+Use a fresh result root for every collection. Set `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, and `GITHUB_SHA` to the qualification run identity before replaying its Unit and Integration evidence locally. The coverage command requires exactly one report from each configured coverage slot and merges the reports with the pinned ReportGenerator tool. Enforce and publish that same canonical result.
 
 ```bash
-patterns=(
-  'TestResults/unit/astronomy/*/coverage.cobertura.xml'
-  'TestResults/unit/imaging/*/coverage.cobertura.xml'
-  'TestResults/unit/processing/*/coverage.cobertura.xml'
-  'TestResults/unit/catalog-sqlite/*/coverage.cobertura.xml'
-  'TestResults/unit/deployment-cli/*/coverage.cobertura.xml'
-  'TestResults/unit/deployment-distribution/*/coverage.cobertura.xml'
-  'TestResults/unit/agent-core/*/coverage.cobertura.xml'
-  'TestResults/unit/common/*/coverage.cobertura.xml'
-  'TestResults/unit/test-support/*/coverage.cobertura.xml'
-  'TestResults/unit/architecture/*/coverage.cobertura.xml'
-  'TestResults/unit/cameraagent/*/coverage.cobertura.xml'
-  'TestResults/unit/cameraagent-acceptance/*/coverage.cobertura.xml'
-  'TestResults/integration/cameraagent-storage/*/coverage.cobertura.xml'
-  'TestResults/integration/cameraagent-standalone/*/coverage.cobertura.xml'
-  'TestResults/integration/astronomy/*/coverage.cobertura.xml'
-  'TestResults/integration/cameraagent/*/coverage.cobertura.xml'
-  'TestResults/architecture/*/coverage.cobertura.xml'
-)
-reports=()
-for pattern in "${patterns[@]}"; do
-  mapfile -t matches < <(compgen -G "$pattern" || true)
-  if [[ "${#matches[@]}" -ne 1 ]]; then
-    printf 'Expected one coverage report for %s, found %s\n' "$pattern" "${#matches[@]}" >&2
-    exit 1
-  fi
-  reports+=("${matches[0]}")
-done
-dotnet reportgenerator "-reports:$(IFS=';'; echo "${reports[*]}")" -targetdir:coverage-report -reporttypes:"Html;TextSummary;MarkdownSummaryGithub;Badges;Cobertura"
+./scripts/ci:full-unit coverage TestResults/unit TestResults/integration TestResults/architecture coverage-report
 ./scripts/coverage:enforce --merged coverage-report/Cobertura.xml
 ```
+
+### Full-qualification Integration shards
+
+The Integration selector in `scripts/ci:full-unit` retains the full
+qualification category filter. It separates the script sandbox classes and the
+durable capture processing class from `CameraAgent.Tests` storage. Methods in
+the durable class that start with `CurrentSky` have their own shard.
+`CameraAgent.IntegrationTests` runs the satellite cadence and listing overflow
+methods in a dedicated shard and its remaining cases in a second shard. The
+Astronomy and Acceptance assemblies each have a dedicated shard. Each shard reconciles its TRX against
+VSTest discovery, and `Integration Tests` checks that the union for each
+assembly matches its unpartitioned discovery. The `integration-test-evidence`
+artifact contains the original TRX files, Cobertura reports, and producer
+records. Each shard also uploads diagnostic evidence when its tests fail.
+
+VSTest uses a per-test hang timer and mini dumps. The shard command has a
+25-minute outer deadline so a stalled test host or teardown leaves time for
+diagnostics and artifact upload within the existing 35-minute job budget.
+Logs record individual cases and dumps have a 256 MiB retention budget per
+shard. `CameraAgent.IntegrationTests` has a 10-minute per-test hang timer.
+
+Qualification runners provide separate workspaces even when they share a host.
+Each Integration job creates a private temporary root and Playwright browser
+cache. Kestrel fixtures acquire loopback ports from the OS, and Docker fixtures
+use random host ports and per-test resources. The sandbox shard is the sole
+full-matrix consumer that prepares sandbox packages. It verifies existing
+prerequisites first and uses native package-manager locking during installation.
 
 The CameraAgent pending-model check uses the pinned `dotnet-ef` tool.
 
@@ -1505,19 +1505,27 @@ The supplemental step uses the positive Unit filter with
 When `complete=false`, the Shared Libraries and CameraAgent jobs run the
 corresponding supplemental selection before uploading their component evidence.
 
-`./scripts/ci:unit-selection` uses the membership declared in `tests/unit-test-projects.json`. Every active project in that file must be selected by exactly one Unit-job `dotnet test` command that uses `--no-build`, Release, `--filter "$UNIT_FILTER"` and a TRX logger `unit-<slot>.trx` under its own `TestResults/unit/<slot>`; the command's step must match a closed grammar (a `- name:` opening line, an optional `env:` mapping holding only `DOCKER_HOST`, one `run: |` block of `dotnet test tests/<project>.csproj` lines that use only `--no-build`, `--configuration Release`, `--filter "$UNIT_FILTER"`, `--settings`, `--collect`, `--results-directory` and the TRX `--logger`) so an `if:` or `continue-on-error:` key in any spelling, a reindented step, a heredoc or shell operator, a step-level `UNIT_FILTER` override, or an option such as `--list-tests` that stops a line executing the cases is rejected, as is anything around the step that changes what it runs (workflow or job `defaults:` or `shell:`, workflow or job env beyond `DOTNET_*` and `DOCKER_HOST`/`UNIT_FILTER`, an earlier step exporting through `GITHUB_ENV` or `GITHUB_PATH` other than the catalog bundle path, a selection placed after `Bind Unit evidence`/`Upload Unit evidence`, or an upload path other than `TestResults/unit/`), a command that selects a retired project or one owning no Unit cases, a slot shared by two commands, a slot that is a canonical Coverage slot without collecting coverage, and supplemental coverage collection or `--settings`, or a supplemental step without the Docker-disabled endpoint, all fail. Job-level `env:` and workflow-level `env:` must hold only plain single-line `KEY: value` entries (a quoted key, a flow mapping or a folded continuation under `UNIT_FILTER` is rejected), and a `defaults` key in any spelling is rejected anywhere in the workflow and a `shell` key anywhere in the Unit job.
+The full-qualification shard groups are in `scripts/ci/full-unit-shards.json`.
+CameraAgent.Tests uses the four Area groups and method reassignment in
+`scripts/ci/cameraagent-unit-shards.json`, shared with Development v1. Each
+shard discovers cases from its own Release assemblies, applies the full
+qualification category filter, and compares its expected case IDs with its
+TRX results. The delivery shard restores the verified catalog bundle before it
+runs. The aggregate checks each shard's run and producer provenance, TRX
+membership, and Cobertura slot. The disjoint CameraAgent TRX union must match
+the independently discovered unpartitioned Unit inventory. The aggregate
+publishes `unit-test-evidence` with the per-slot TRX and coverage files and the
+shard producer records. Coverage rebases source paths to its checkout before
+merging reports from hosted and self-hosted jobs.
 
-Bounded guarantee: the control proves that, for each active project listed in `tests/unit-test-projects.json`, the full `unit` job holds one supported selecting command whose arguments and report boundaries (positive filter, TRX slot, coverage, Docker endpoint) are checked, ahead of the evidence bind and upload. It is not proof of arbitrary future shell execution, of whole-job artifact membership or publication (an upload condition, a cleanup step, a second upload), of installed catalog availability, or of checkout trust (a `ref:` input). #1265 accepts the following bounded gaps with the existing workflow-review control, rather than adding a whole-job parser or changing the workflow:
+`./scripts/ci:unit-selection` checks the workflow wiring against
+`tests/unit-test-projects.json` and both shard maps. It also checks that each
+component supplemental command uses the full Unit filter, Release with
+`--no-build`, its dedicated TRX-only slot, and the Docker-disabled endpoint.
+Each component also needs the supplemental assembly in its build plan.
 
-- **Publication and supplemental TRX membership.** Review must keep the effective upload condition and inputs valid for every qualification event, include both supplemental TRX directories in the actual `unit-test-evidence` upload, and reject TRX-deleting steps between selection and publication or later uploads that overwrite that artifact. Finding `path: TestResults/unit/` somewhere in the job does not prove those effective inputs. Canonical Coverage slot checks catch lost canonical reports; **Required CI alone does not prove supplemental TRX membership in the uploaded artifact**.
-- **Catalog prerequisite.** Review must preserve the required-and-executing restore, missing-bundle failure and `HVO_PRODUCTION_CATALOG_BUNDLE` export before the affected full-qualification Unit selections, including on pull requests. Removing the export or making the restore conditional can make the catalog-dependent subset Inconclusive instead of executing; it does not affect every selection equally. The selection guard does not prove bundle availability. The separate `development/v1` Unit selection runs without this bundle.
-- **Checkout trust.** Review must keep the Unit checkout on the revision validated by Quality, without a source or `ref:` override that builds another revision and omits newly added or changed Unit cases. The selection guard does not prove checkout identity.
-
-Required CI and artifact-provenance checks remain required controls. They do not extend the selection guard's bounded claim into proof of the accepted gaps above. Changes to checkout, catalog preparation, evidence binding or upload therefore retain these explicit review responsibilities. The inherited-defaults/shell inspection rejects failed reads and matches optional keys in memory, so an input-delivery failure cannot count as clean key absence.
-
-For both component supplements, the same control checks exactly one supported TRX-only selecting command with the complete positive Unit filter, Release/`--no-build`, its distinct result directory and TRX name, the exact `unix:///tmp/hvo-no-docker.sock` endpoint and the closed step grammar. It checks that the command follows the named component build and precedes the named component upload, and that `scripts/ci:component-build <component> --list-projects` includes the owned assembly. List mode reads the same root array used by restore/build; a recorder control proves the real invocations agree. These are bounded selection/build-plan/report checks, not whole-job checkout, prerequisite or publication assurance; #1265 records the accepted full-job gaps above.
-
-Quality runs it beside `./scripts/test:ci-unit-selection`, whose negative controls prove that each way of dropping a selection fails. Both are Docker-free and need no build:
+Quality runs both checks below. They need Python with PyYAML and run without
+Docker or a build.
 
 ```bash
 ./scripts/ci:unit-selection

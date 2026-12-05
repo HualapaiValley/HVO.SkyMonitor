@@ -202,6 +202,9 @@ jobs:
           export HVO_SHELLCHECK_BIN="$RUNNER_TEMP/shellcheck-v0.9.0/shellcheck"
           ./scripts/ci:shellcheck
           ./scripts/docs:audit-operations
+          python3 -m pip install --require-hashes --only-binary=:all: --no-deps \
+            --target "$RUNNER_TEMP/hvo-pyyaml" -r scripts/ci/pyyaml-requirements.txt
+          export PYTHONPATH="$RUNNER_TEMP/hvo-pyyaml"
           ./scripts/ci:unit-selection
           ./scripts/test:ci-unit-selection
           ./scripts/test:coordination-guard
@@ -351,26 +354,31 @@ jobs:
       - name: Test category discovery contracts
         run: ./scripts/test:test-category-audit
 
-  unit:
-    name: Unit Tests
+  unit-shards:
     needs: [changes, catalog-contracts]
     if: needs.changes.outputs.complete == 'true'
-    runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [astronomy-imaging, processing, shared-contracts, delivery, cameraagent-supplemental, cameraagent-shard-1, cameraagent-shard-2, cameraagent-shard-3, cameraagent-shard-4]
     env:
-      DOCKER_HOST: unix:///tmp/hvo-unit-docker-must-not-exist.sock
-      UNIT_FILTER: TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance
+      DOCKER_HOST: unix:///tmp/hvo-no-docker.sock
+      UNIT_SHARD: ${{ matrix.shard }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Download exact production catalog contracts
+        if: matrix.shard == 'delivery'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: hyg-v44-contracts
           path: ${{ runner.temp }}/hyg-v44-contract-artifact
       - name: Restore exact production catalog contract
+        if: matrix.shard == 'delivery'
         run: |
           catalog_root="$RUNNER_TEMP/hyg-v44-contracts"
           mkdir -m 700 "$catalog_root"
@@ -388,53 +396,67 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: Restore and build Release
-        run: |
-          dotnet restore HVO.SkyMonitor.v9.slnx
-          dotnet build HVO.SkyMonitor.v9.slnx --no-restore --configuration Release
-      - name: Run Docker-disabled Unit suites
-        run: |
-          dotnet test tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/astronomy --logger "trx;LogFileName=unit-astronomy.trx"
-          dotnet test tests/HVO.SkyMonitor.Imaging.Tests/HVO.SkyMonitor.Imaging.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/imaging --logger "trx;LogFileName=unit-imaging.trx"
-          dotnet test tests/HVO.SkyMonitor.Processing.Tests/HVO.SkyMonitor.Processing.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/processing --logger "trx;LogFileName=unit-processing.trx"
-          dotnet test tests/HVO.SkyMonitor.Catalog.Sqlite.Tests/HVO.SkyMonitor.Catalog.Sqlite.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/catalog-sqlite --logger "trx;LogFileName=unit-catalog-sqlite.trx"
-          dotnet test tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.SkyMonitor.Deployment.Cli.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/deployment-cli --logger "trx;LogFileName=unit-deployment-cli.trx"
-          dotnet test tests/HVO.SkyMonitor.Deployment.Distribution.Tests/HVO.SkyMonitor.Deployment.Distribution.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/deployment-distribution --logger "trx;LogFileName=unit-deployment-distribution.trx"
-          dotnet test tests/HVO.SkyMonitor.AgentCore.Tests/HVO.SkyMonitor.AgentCore.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/agent-core --logger "trx;LogFileName=unit-agent-core.trx"
-          dotnet test tests/HVO.SkyMonitor.Common.Tests/HVO.SkyMonitor.Common.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/common --logger "trx;LogFileName=unit-common.trx"
-          dotnet test tests/HVO.SkyMonitor.TestSupport.Tests/HVO.SkyMonitor.TestSupport.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/test-support --logger "trx;LogFileName=unit-test-support.trx"
-          dotnet test tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/architecture --logger "trx;LogFileName=unit-architecture.trx"
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/cameraagent --logger "trx;LogFileName=unit-cameraagent.trx"
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/unit/cameraagent-acceptance --logger "trx;LogFileName=unit-cameraagent-acceptance.trx"
-      - name: Run Docker-disabled supplemental Unit suites
-        # tests/Directory.Build.props compile-links the ConnectionPoolClearContract Unit cases into
-        # these assemblies, whose remaining cases are Integration or Manual. They run TRX-only: their
-        # coverage is not a canonical Coverage slot, and scripts/ci:unit-selection enforces that.
-        env:
-          DOCKER_HOST: unix:///tmp/hvo-no-docker.sock
-        run: |
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --results-directory TestResults/unit/cameraagent-integration --logger "trx;LogFileName=unit-cameraagent-integration.trx"
-          dotnet test tests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --results-directory TestResults/unit/catalog-sqlite-performance --logger "trx;LogFileName=unit-catalog-sqlite-performance.trx"
-      - name: Bind Unit evidence
+      - name: Restore and build shard projects
+        run: ./scripts/ci:full-unit build "$UNIT_SHARD"
+      - name: Run Docker-disabled Unit shard
+        run: ./scripts/ci:full-unit run "$UNIT_SHARD" TestResults/unit-shard
+      - name: Bind Unit shard evidence
         if: always()
+        run: ./scripts/ci:artifact-provenance "unit-test-evidence-$UNIT_SHARD" unit-shards TestResults/unit-shard
+      - name: Upload Unit shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unit-test-evidence-${{ matrix.shard }}
+          path: TestResults/unit-shard/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  unit:
+    name: Unit Tests
+    needs: [changes, unit-shards]
+    if: always() && needs.changes.outputs.complete == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Require successful Unit shards
+        env:
+          UNIT_SHARD_RESULT: ${{ needs.unit-shards.result }}
+        run: test "$UNIT_SHARD_RESULT" = success
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Unit shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: unit-test-evidence-*
+          path: TestResults/unit-shards
+      - name: Verify and assemble Unit evidence
+        run: ./scripts/ci:full-unit assemble TestResults/unit-shards TestResults/unit
+      - name: Bind Unit evidence
         run: ./scripts/ci:artifact-provenance unit-test-evidence unit TestResults/unit
       - name: Upload Unit evidence
-        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unit-test-evidence
           path: TestResults/unit/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
-  integration:
-    name: Integration Tests
+  integration-shards:
     needs: changes
     if: needs.changes.outputs.complete == 'true'
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cameraagent-storage, cameraagent-sandbox, cameraagent-durable-current-sky, cameraagent-durable-processing, cameraagent-standalone, astronomy, cameraagent, cameraagent-long-running]
     env:
-      INTEGRATION_FILTER: TestCategory=Integration&TestCategory!=Soak&TestCategory!=Manual&TestCategory!=External&TestCategory!=Hardware
+      INTEGRATION_SHARD: ${{ matrix.shard }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -444,34 +466,68 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
-      - name: Restore and build Release
-        run: |
-          dotnet restore HVO.SkyMonitor.v9.slnx
-          dotnet build HVO.SkyMonitor.v9.slnx --no-restore --configuration Release
+      - name: Isolate Integration scratch and browser cache
+        run: ./scripts/ci:integration-scratch create
+      - name: Restore and build shard projects
+        run: ./scripts/ci:full-unit integration-build "$INTEGRATION_SHARD"
       - name: Provision required script sandbox qualification
-        run: ./scripts/ci:script-sandbox --provision
+        if: matrix.shard == 'cameraagent-sandbox'
+        run: ./scripts/ci:script-sandbox --verify || ./scripts/ci:script-sandbox --provision
       - name: Install pinned Playwright Chromium
+        if: matrix.shard == 'cameraagent-standalone'
         run: pwsh tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/bin/Release/net10.0/playwright.ps1 install --only-shell chromium
-      - name: Run Integration suites
-        run: |
-          # Run every selected assembly even after an earlier failure so available
-          # TRX and coverage evidence survives a failed run.
-          failed=0
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent-storage --logger "trx;LogFileName=integration-cameraagent-storage.trx" || failed=1
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent-standalone --logger "trx;LogFileName=integration-cameraagent-standalone.trx" || failed=1
-          dotnet test tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/astronomy --logger "trx;LogFileName=integration-astronomy.trx" || failed=1
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent --logger "trx;LogFileName=integration-cameraagent.trx" || failed=1
-          exit "$failed"
-      - name: Bind Integration evidence
+      - name: Run Integration shard with hang diagnostics
+        run: timeout --signal=TERM --kill-after=30s 25m ./scripts/ci:full-unit integration-run "$INTEGRATION_SHARD" TestResults/integration-shard
+      - name: Limit retained Integration dumps
         if: always()
+        run: ./scripts/ci:full-unit bound-dumps TestResults/integration-shard
+      - name: Bind Integration shard evidence
+        if: always()
+        run: ./scripts/ci:artifact-provenance "integration-test-evidence-$INTEGRATION_SHARD" integration-shards TestResults/integration-shard
+      - name: Upload Integration shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: integration-test-evidence-${{ matrix.shard }}
+          path: TestResults/integration-shard/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Remove Integration scratch
+        if: always()
+        run: ./scripts/ci:integration-scratch remove
+
+  integration:
+    name: Integration Tests
+    needs: [changes, integration-shards]
+    if: always() && needs.changes.outputs.complete == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Require successful Integration shards
+        env:
+          INTEGRATION_SHARD_RESULT: ${{ needs.integration-shards.result }}
+        run: test "$INTEGRATION_SHARD_RESULT" = success
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Integration shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: integration-test-evidence-*
+          path: TestResults/integration-shards
+      - name: Verify and assemble Integration evidence
+        run: ./scripts/ci:full-unit integration-assemble TestResults/integration-shards TestResults/integration
+      - name: Bind Integration evidence
         run: ./scripts/ci:artifact-provenance integration-test-evidence integration TestResults/integration
       - name: Upload Integration evidence
-        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: integration-test-evidence
           path: TestResults/integration/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
   architecture:
@@ -502,7 +558,7 @@ jobs:
         env:
           HVO_PUBLISH_EVIDENCE_ROOT: ${{ github.workspace }}/TestResults/publish
         run: |
-          dotnet test tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj --no-build --configuration Release --filter "TestCategory=Integration&FullyQualifiedName~ArchitectureBoundaryTests" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/architecture --logger "trx;LogFileName=architecture-publish.trx"
+          dotnet test tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj --no-build --configuration Release --filter "TestCategory=Integration&FullyQualifiedName~ArchitectureBoundaryTests" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/architecture --logger "trx;LogFileName=architecture-publish.trx" --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type mini
           dotnet publish src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj --no-restore --configuration Release --runtime linux-x64 --output TestResults/publish/installer/linux-x64
           dotnet publish src/HVO.SkyMonitor.Deployment.Cli/HVO.SkyMonitor.Deployment.Cli.csproj --no-restore --configuration Release --runtime linux-arm64 --output TestResults/publish/installer/linux-arm64
           dotnet publish src/HVO.SkyMonitor.CameraAgent.ReplayRunner/HVO.SkyMonitor.CameraAgent.ReplayRunner.csproj --no-restore --configuration Release --runtime linux-x64 --output TestResults/publish/replay-runner/linux-x64
@@ -542,6 +598,9 @@ jobs:
             "$installer_x64_bytes" "$installer_arm64_bytes" \
             "$replay_runner_x64_bytes" "$replay_runner_arm64_bytes" \
             > TestResults/publish/summary.txt
+      - name: Limit retained Integration dumps
+        if: always()
+        run: ./scripts/ci:full-unit bound-dumps TestResults/architecture
       - name: Bind architecture and publish evidence
         if: always()
         run: |
@@ -658,11 +717,14 @@ jobs:
           dotnet test tests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests/HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --results-directory TestResults/unit/catalog-sqlite-performance --logger "trx;LogFileName=unit-catalog-sqlite-performance.trx"
       - name: Run shared Integration suites
         run: |
-          dotnet test tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/astronomy --logger "trx;LogFileName=integration-astronomy.trx"
+          dotnet test tests/HVO.SkyMonitor.Astronomy.Tests/HVO.SkyMonitor.Astronomy.Tests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/astronomy --logger "trx;LogFileName=integration-astronomy.trx" --blame-hang --blame-hang-timeout 3m --blame-hang-dump-type mini
       - name: Restore coverage tool
         run: dotnet tool restore
       - name: Enforce shared component coverage
         run: ./scripts/coverage:component shared
+      - name: Limit retained Integration dumps
+        if: always()
+        run: ./scripts/ci:full-unit bound-dumps TestResults/integration
       - name: Upload shared component evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -706,21 +768,28 @@ jobs:
           DOCKER_HOST: unix:///tmp/hvo-no-docker.sock
         run: |
           dotnet test tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --results-directory TestResults/unit/cameraagent-integration --logger "trx;LogFileName=unit-cameraagent-integration.trx"
+      - name: Isolate Integration scratch and browser cache
+        run: ./scripts/ci:integration-scratch create
       - name: Provision required script sandbox qualification
-        run: ./scripts/ci:script-sandbox --provision
+        run: ./scripts/ci:script-sandbox --verify || ./scripts/ci:script-sandbox --provision
       - name: Install pinned Playwright Chromium
         run: pwsh tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/bin/Release/net10.0/playwright.ps1 install --only-shell chromium
       - name: Run CameraAgent Integration suites
         run: |
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent-storage --logger "trx;LogFileName=integration-cameraagent-storage.trx"
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent-standalone --logger "trx;LogFileName=integration-cameraagent-standalone.trx"
-          dotnet test tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent --logger "trx;LogFileName=integration-cameraagent.trx"
+          dotnet test tests/HVO.SkyMonitor.CameraAgent.Tests/HVO.SkyMonitor.CameraAgent.Tests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent-storage --logger "trx;LogFileName=integration-cameraagent-storage.trx" --blame-hang --blame-hang-timeout 8m --blame-hang-dump-type mini
+          dotnet test tests/HVO.SkyMonitor.CameraAgent.AcceptanceTests/HVO.SkyMonitor.CameraAgent.AcceptanceTests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent-standalone --logger "trx;LogFileName=integration-cameraagent-standalone.trx" --blame-hang --blame-hang-timeout 6m --blame-hang-dump-type mini
+          mkdir -p TestResults/integration/cameraagent
+          set -o pipefail
+          dotnet test tests/HVO.SkyMonitor.CameraAgent.IntegrationTests/HVO.SkyMonitor.CameraAgent.IntegrationTests.csproj --no-build --configuration Release --filter "$INTEGRATION_FILTER" --settings tests/coverage.runsettings --collect:"XPlat Code Coverage" --results-directory TestResults/integration/cameraagent --logger "trx;LogFileName=integration-cameraagent.trx" --blame-hang --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "console;verbosity=detailed" 2>&1 | tee TestResults/integration/cameraagent/console.log
       - name: Publish CameraAgent outputs
         run: ./scripts/ci:component-publish cameraagent
       - name: Restore coverage tool
         run: dotnet tool restore
       - name: Enforce CameraAgent component coverage
         run: ./scripts/coverage:component cameraagent
+      - name: Limit retained Integration dumps
+        if: always()
+        run: ./scripts/ci:full-unit bound-dumps TestResults/integration
       - name: Upload CameraAgent component evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -733,6 +802,9 @@ jobs:
             coverage-report/cameraagent/
           if-no-files-found: error
           retention-days: 30
+      - name: Remove Integration scratch
+        if: always()
+        run: ./scripts/ci:integration-scratch remove
 
   delivery-component:
     name: Delivery Component
@@ -834,35 +906,7 @@ jobs:
           path: TestResults/architecture
       - name: Enforce exact-path coverage baseline
         run: |
-          patterns=(
-            'TestResults/unit/astronomy/*/coverage.cobertura.xml'
-            'TestResults/unit/imaging/*/coverage.cobertura.xml'
-            'TestResults/unit/processing/*/coverage.cobertura.xml'
-            'TestResults/unit/catalog-sqlite/*/coverage.cobertura.xml'
-            'TestResults/unit/deployment-cli/*/coverage.cobertura.xml'
-            'TestResults/unit/deployment-distribution/*/coverage.cobertura.xml'
-            'TestResults/unit/agent-core/*/coverage.cobertura.xml'
-            'TestResults/unit/common/*/coverage.cobertura.xml'
-            'TestResults/unit/test-support/*/coverage.cobertura.xml'
-            'TestResults/unit/architecture/*/coverage.cobertura.xml'
-            'TestResults/unit/cameraagent/*/coverage.cobertura.xml'
-            'TestResults/unit/cameraagent-acceptance/*/coverage.cobertura.xml'
-            'TestResults/integration/cameraagent-storage/*/coverage.cobertura.xml'
-            'TestResults/integration/cameraagent-standalone/*/coverage.cobertura.xml'
-            'TestResults/integration/astronomy/*/coverage.cobertura.xml'
-            'TestResults/integration/cameraagent/*/coverage.cobertura.xml'
-            'TestResults/architecture/*/coverage.cobertura.xml'
-          )
-          reports=()
-          for pattern in "${patterns[@]}"; do
-            mapfile -t matches < <(compgen -G "$pattern" || true)
-            if [[ "${#matches[@]}" -ne 1 ]]; then
-              printf 'Expected one coverage report for %s, found %s\n' "$pattern" "${#matches[@]}" >&2
-              exit 1
-            fi
-            reports+=("${matches[0]}")
-          done
-          dotnet reportgenerator "-reports:$(IFS=';'; echo "${reports[*]}")" -targetdir:coverage-report -reporttypes:"Html;TextSummary;MarkdownSummaryGithub;Badges;Cobertura"
+          ./scripts/ci:full-unit coverage TestResults/unit TestResults/integration TestResults/architecture coverage-report
           ./scripts/coverage:enforce --merged coverage-report/Cobertura.xml
           cat coverage-report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
       - name: Read coverage metrics
@@ -986,7 +1030,7 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit, integration, coverage, shared-libraries, cameraagent-component, delivery-component]
+    needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit-shards, unit, integration-shards, integration, coverage, shared-libraries, cameraagent-component, delivery-component]
     steps:
       - name: Block merge while review is in progress
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
@@ -1020,7 +1064,9 @@ jobs:
             architecture=${{ needs.architecture.result }}
             coverage-policy=${{ needs.coverage-policy.result }}
             migrations-cameraagent=${{ needs.migrations-cameraagent.result }}
+            unit-shards=${{ needs.unit-shards.result }}
             unit=${{ needs.unit.result }}
+            integration-shards=${{ needs.integration-shards.result }}
             integration=${{ needs.integration.result }}
             coverage=${{ needs.coverage.result }}
             shared-libraries=${{ needs.shared-libraries.result }}
