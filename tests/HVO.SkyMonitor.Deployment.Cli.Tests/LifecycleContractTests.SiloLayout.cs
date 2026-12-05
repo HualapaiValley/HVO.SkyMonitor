@@ -17,22 +17,8 @@ public sealed partial class LifecycleContractTests
     public async Task SiloReinstall_ResumesOnlyTheLatestOwnedPause(bool superseded, bool resumeRetry)
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
-        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
-        fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
-            fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId, fixture.Uid, fixture.Gid);
-        var lifecycle = new FakeLifecycleClient();
-        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Running" };
-        var uninstalled = await RunAsync(fixture.Request(LifecycleOperationKind.Uninstall));
-        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Paused", CaptureVersion = 42 };
-        var uninstallId = uninstalled.OperationId!.Value;
-        ExecuteSql(RawIngressPath(fixture.Paths), FormattableString.Invariant($"""
-            UPDATE capture_control_state SET state = 'paused', version = 42 WHERE state_key = 1;
-            INSERT INTO capture_control_commands
-              (idempotency_key, target_state, actor, payload_sha256, status, result_state, result_version, changed,
-               requested_unix_ms, completed_unix_ms)
-            VALUES ('uninstall-pause', 'paused', 'installer-lifecycle:{uninstallId:D}', '{new string('0', 64)}',
-              'completed', 'paused', 42, 1, 1, 2);
-            """));
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        var uninstallId = await UninstallSiloWithOwnedPauseAsync(fixture, lifecycle);
         if (superseded)
             ExecuteSql(RawIngressPath(fixture.Paths), $"""
                 INSERT INTO capture_control_commands
@@ -45,20 +31,172 @@ public sealed partial class LifecycleContractTests
         if (resumeRetry)
         {
             lifecycle.RejectNextResume = true;
-            await Assert.ThrowsExactlyAsync<HttpRequestException>(() => RunAsync(reinstall));
+            await Assert.ThrowsExactlyAsync<HttpRequestException>(() => RunSiloLifecycleAsync(fixture, lifecycle, reinstall));
             reinstall = reinstall with { Resume = true };
         }
-        var installed = await RunAsync(reinstall);
+        var installed = await RunSiloLifecycleAsync(fixture, lifecycle, reinstall);
         Assert.AreEqual("completed", installed.Outcome);
         Assert.AreEqual(InstanceLifecycleCondition.Installed, installed.LifecycleCondition);
         Assert.AreEqual(1, lifecycle.PauseCount, "Reinstall should preserve the current pause command.");
         Assert.AreEqual(superseded ? 0 : resumeRetry ? 2 : 1, lifecycle.ResumeCount);
         Assert.AreEqual(superseded ? null : uninstallId, lifecycle.LastResumeOwner);
-
-        Task<LifecycleResult> RunAsync(LifecycleRequest request) => CameraAgentLifecycleManager.ExecuteAsync(
-            request, fixture.Runner, _ => lifecycle, _ => new FakeOwnerClient(fixture.ApplicationIdentity),
-            fixture.Uid, fixture.Gid, CancellationToken.None);
     }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloReinstall_InitializationPreservesAndResumesUninstallOwnedPause()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        var uninstallId = await UninstallSiloWithOwnedPauseAsync(fixture, lifecycle);
+        var pausesBeforeReinstall = lifecycle.PauseCount;
+        lifecycle.ContinuityReads.Enqueue(lifecycle.RecoveryContinuity with { CaptureState = "Initializing", CaptureInitialized = false });
+
+        var installed = await RunSiloLifecycleAsync(fixture, lifecycle, fixture.Request(LifecycleOperationKind.Reinstall));
+
+        Assert.AreEqual("completed", installed.Outcome);
+        Assert.AreEqual(pausesBeforeReinstall, lifecycle.PauseCount, "Reinstall must issue zero pause commands.");
+        Assert.AreEqual(1, lifecycle.ConfirmCount);
+        Assert.AreEqual(1, lifecycle.ResumeCount);
+        Assert.AreEqual(uninstallId, lifecycle.LastResumeOwner);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SiloUninstall_ConfirmsOperatorPauseAndReinstallLeavesItPaused(bool initializing)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        SeedSiloPause(fixture, "operator-pause", "operator", 42);
+        if (initializing)
+            lifecycle.ContinuityReads.Enqueue(lifecycle.RecoveryContinuity with { CaptureState = "Unavailable", CaptureInitialized = false });
+
+        var uninstalled = await RunSiloLifecycleAsync(fixture, lifecycle, fixture.Request(LifecycleOperationKind.Uninstall));
+
+        Assert.AreEqual(InstanceLifecycleCondition.Uninstalled, uninstalled.LifecycleCondition);
+        Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(1, lifecycle.ConfirmCount);
+
+        var installed = await RunSiloLifecycleAsync(fixture, lifecycle, fixture.Request(LifecycleOperationKind.Reinstall));
+
+        Assert.AreEqual("completed", installed.Outcome);
+        Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(2, lifecycle.ConfirmCount);
+        Assert.AreEqual(0, lifecycle.ResumeCount);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloReinstall_PreservesFirstBootPauseAndFirstResumeRemainsAvailable()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        using var harness = new SiloHarness(fixture.Paths, fixture.InstanceId, architecture: fixture.Manifest.DockerDaemon.Architecture).Defaults();
+        harness.SiloImage = harness.Identity.ImageId;
+        harness.CameraAgentImageId = fixture.Manifest.Image.ImageId;
+        await WriteSiloManifestAsync(fixture, harness.Identity);
+        await WriteInstallationStateAsync(fixture, InstallationStatus.Completed);
+        var pauseId = harness.Identity.FirstBootPauseId;
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        lifecycle.ConfirmedCaptureVersion = 1;
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureVersion = 1 };
+        SeedSiloPause(fixture, $"installer:first-boot:{pauseId:D}:pause", $"installer-first-boot:{pauseId:D}", 1);
+
+        var uninstalled = await RunSiloLifecycleAsync(fixture, lifecycle, fixture.Request(LifecycleOperationKind.Uninstall));
+
+        Assert.AreEqual(InstanceLifecycleCondition.Uninstalled, uninstalled.LifecycleCondition);
+        Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(1, lifecycle.ConfirmCount);
+        await SiloInstallation.VerifyPersistedFirstBootPauseAsync(fixture.Paths.StateRoot, pauseId, requireInForce: true, CancellationToken.None);
+
+        var installed = await RunSiloLifecycleAsync(fixture, lifecycle, fixture.Request(LifecycleOperationKind.Reinstall));
+
+        Assert.AreEqual("completed", installed.Outcome);
+        Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(2, lifecycle.ConfirmCount);
+        Assert.AreEqual(0, lifecycle.ResumeCount);
+        await SiloInstallation.VerifyPersistedFirstBootPauseAsync(fixture.Paths.StateRoot, pauseId, requireInForce: true, CancellationToken.None);
+
+        using var camera = new FirstBootCamera(pauseId);
+        var (outcome, failure, _, _) = await FirstResumeAsync(fixture, harness, camera);
+
+        Assert.IsNull(failure, failure?.Message);
+        Assert.AreEqual("resumed", outcome!["outcome"]!.GetValue<string>());
+        Assert.AreEqual(1L, camera.ResumedFromVersion);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public async Task SiloReinstall_RetryAfterAppliedResumeWithLostAcknowledgementDoesNotResumeAgain()
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        var lifecycle = ConfigureSiloLifecycle(fixture);
+        var uninstallId = await UninstallSiloWithOwnedPauseAsync(fixture, lifecycle);
+        var reinstall = fixture.Request(LifecycleOperationKind.Reinstall);
+        lifecycle.LoseNextAppliedResumeAcknowledgement = true;
+
+        await Assert.ThrowsExactlyAsync<HttpRequestException>(() => RunSiloLifecycleAsync(fixture, lifecycle, reinstall));
+
+        Assert.AreEqual("Running", lifecycle.RecoveryContinuity.CaptureState);
+        Assert.AreEqual(1, lifecycle.ResumeCount);
+        Assert.AreEqual(uninstallId, lifecycle.LastResumeOwner);
+
+        var installed = await RunSiloLifecycleAsync(fixture, lifecycle, reinstall with { Resume = true });
+
+        Assert.AreEqual("completed", installed.Outcome);
+        Assert.AreEqual(InstanceLifecycleCondition.Installed, installed.LifecycleCondition);
+        Assert.AreEqual(1, lifecycle.ResumeCount);
+    }
+
+    [TestMethod]
+    public async Task SiloCaptureInitialization_FailsAtDrainDeadlineWhileStillInitializing()
+    {
+        var lifecycle = new FakeLifecycleClient();
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Initializing", CaptureInitialized = false };
+        var budgets = LifecycleBudgets.Default with { DrainDeadline = TimeSpan.FromMilliseconds(100) };
+
+        var failure = await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentLifecycleManager.ReadInitializedSiloCaptureAsync(
+            lifecycle, "lifecycle-token", budgets, CancellationToken.None));
+
+        StringAssert.Contains(failure.Message, "did not initialize before the lifecycle drain deadline", StringComparison.Ordinal);
+        Assert.AreEqual(0, lifecycle.PauseCount);
+        Assert.AreEqual(0, lifecycle.ConfirmCount);
+    }
+
+    private static FakeLifecycleClient ConfigureSiloLifecycle(LifecycleFixture fixture)
+    {
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
+            fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId, fixture.Uid, fixture.Gid);
+        var lifecycle = new FakeLifecycleClient();
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureVersion = 42 };
+        return lifecycle;
+    }
+
+    private static async Task<Guid> UninstallSiloWithOwnedPauseAsync(LifecycleFixture fixture, FakeLifecycleClient lifecycle)
+    {
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Running" };
+        var uninstalled = await RunSiloLifecycleAsync(fixture, lifecycle, fixture.Request(LifecycleOperationKind.Uninstall));
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Paused" };
+        var uninstallId = uninstalled.OperationId!.Value;
+        SeedSiloPause(fixture, "uninstall-pause", $"installer-lifecycle:{uninstallId:D}", 42);
+        return uninstallId;
+    }
+
+    private static void SeedSiloPause(LifecycleFixture fixture, string key, string actor, long version)
+        => ExecuteSql(RawIngressPath(fixture.Paths), FormattableString.Invariant($"""
+            UPDATE capture_control_state SET state = 'paused', version = {version} WHERE state_key = 1;
+            INSERT INTO capture_control_commands
+              (idempotency_key, target_state, expected_version, actor, payload_sha256, status, result_state, result_version,
+               changed, requested_unix_ms, completed_unix_ms)
+            VALUES ('{key}', 'paused', {version - 1}, '{actor}', '{new string('0', 64)}', 'completed', 'paused', {version}, 1, 1, 2);
+            """));
+
+    private static Task<LifecycleResult> RunSiloLifecycleAsync(
+        LifecycleFixture fixture, FakeLifecycleClient lifecycle, LifecycleRequest request)
+        => CameraAgentLifecycleManager.ExecuteAsync(request, fixture.Runner, _ => lifecycle,
+            _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None);
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]

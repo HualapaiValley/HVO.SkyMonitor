@@ -1112,12 +1112,8 @@ internal sealed partial class CameraAgentLifecycleManager
             if (before!.Running)
             {
                 var lifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
-                if (manifest.Silo is not null &&
-                    (await lifecycle.ReadContinuityAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false)).CaptureState
-                        is "Paused" or "PauseRequested")
-                    await lifecycle.ConfirmDrainedAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false);
-                else
-                    await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+                await DrainForUninstallOrReinstallAsync(lifecycle, manifest, operation.OperationId, lifecycleControlToken, cancellationToken)
+                    .ConfigureAwait(false);
             }
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
@@ -1207,11 +1203,8 @@ internal sealed partial class CameraAgentLifecycleManager
             owner, docker, compose, paths, manifest, installationResult, manifest.Image, verificationToken,
             manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken).ConfigureAwait(false);
         var lifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
-        var postMutation = manifest.Silo is not null &&
-            (await lifecycle.ReadContinuityAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false)).CaptureState
-                is "Paused" or "PauseRequested"
-            ? await lifecycle.ConfirmDrainedAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false)
-            : await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+        var postMutation = await DrainForUninstallOrReinstallAsync(
+            lifecycle, manifest, operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
         // A Silo reinstall can finish an uninstall's pause only while the preceding
         // uninstall or this reinstall still owns the latest changed command.
         var resumeOwner = manifest.Silo is null ? null :
@@ -1240,6 +1233,44 @@ internal sealed partial class CameraAgentLifecycleManager
         await SettleInstallRecordAsync(request, paths, committed, operation.Kind, cancellationToken).ConfigureAwait(false);
         await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         return Result(operation.Kind, "completed", operation.OperationId, paths, committed, daemon, true, true);
+    }
+
+    private static async Task<LifecycleContinuity> DrainForUninstallOrReinstallAsync(
+        ICameraAgentLifecycleClient lifecycle, InstanceManifest manifest, Guid operationId, string token, CancellationToken cancellationToken)
+    {
+        if (manifest.Silo is not null)
+        {
+            var state = await ReadInitializedSiloCaptureAsync(lifecycle, token, LifecycleBudgets.Default, cancellationToken)
+                .ConfigureAwait(false);
+            if (state.CaptureState is "Paused" or "PauseRequested")
+                return await lifecycle.ConfirmDrainedAsync(token, cancellationToken).ConfigureAwait(false);
+        }
+        return await lifecycle.PauseAndDrainAsync(operationId, token, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<LifecycleContinuity> ReadInitializedSiloCaptureAsync(
+        ICameraAgentLifecycleClient lifecycle, string token, LifecycleBudgets budgets, CancellationToken cancellationToken)
+    {
+        // A ready host can still be loading the persisted capture state. A pause issued here could
+        // supersede the existing owner's command as soon as capture control finishes initializing.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(budgets.DrainDeadline);
+        try
+        {
+            while (true)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                var state = await lifecycle.ReadContinuityAsync(token, deadline.Token).ConfigureAwait(false);
+                deadline.Token.ThrowIfCancellationRequested();
+                if (state.CaptureInitialized && state.CaptureState != "Initializing")
+                    return state;
+                await Task.Delay(budgets.DrainPollInterval, deadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new InstallerException("CameraAgent capture control did not initialize before the lifecycle drain deadline.");
+        }
     }
 
     private static async Task ResumeReinstallAsync(

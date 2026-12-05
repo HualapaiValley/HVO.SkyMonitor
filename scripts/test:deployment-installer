@@ -463,7 +463,7 @@ receipt_sha256="$(jq -er '.warnings[] | select(.code == "silo-backup-receipt") |
 test "$receipt_sha256" = "$(sha256sum "$backup_path.json" | cut -d' ' -f1)"
 backup_arguments=(--backup "$backup_archive" --receipt-sha256 "$receipt_sha256")
 "$installer" cameraagent silo-verify-backup "${instance_arguments[@]}" "${backup_arguments[@]}" >"$root/verified-backup.json"
-jq -e --arg digest "$backup_sha256" --argjson sequence "$after_recovery_sequence" '
+jq -e --arg digest "$backup_sha256" --argjson sequence "$post_reinstall_sequence" '
   .archiveSha256 == $digest and .highestCaptureSequence >= $sequence and .exactVersions > 0
 ' "$root/verified-backup.json" >/dev/null
 wait_healthy

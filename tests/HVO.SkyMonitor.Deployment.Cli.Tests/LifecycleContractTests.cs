@@ -2828,6 +2828,8 @@ public sealed partial class LifecycleContractTests
     private sealed class FakeLifecycleClient : ICameraAgentLifecycleClient
     {
         public bool RejectNextResume { get; set; }
+        public bool LoseNextAppliedResumeAcknowledgement { get; set; }
+        public long ConfirmedCaptureVersion { get; set; } = 42;
         public long DrainedProcessingPending { get; set; }
         public long DrainedReplayPending { get; set; }
         public long DrainedReplayLeased { get; set; }
@@ -2840,6 +2842,7 @@ public sealed partial class LifecycleContractTests
         public bool RejectRecoveryRead { get; set; }
         public TimeSpan RecoveryReceiptClockOffset { get; set; }
         public HashSet<Guid> RecoveryCommands { get; } = [];
+        public Queue<LifecycleContinuity> ContinuityReads { get; } = new();
         public LifecycleContinuity RecoveryContinuity { get; set; } =
             new("Paused", 2, 1812, 0, 0, 0, 0, 0, 0, ReplayCatalogIndependent: true);
 
@@ -2847,7 +2850,7 @@ public sealed partial class LifecycleContractTests
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
             if (RejectRecoveryRead) throw new InstallerException("CameraAgent rejected the lifecycle state read with status 401.");
-            return Task.FromResult(RecoveryContinuity);
+            return Task.FromResult(ContinuityReads.TryDequeue(out var state) ? state : RecoveryContinuity);
         }
 
         public bool SupportsOwnedUpgradeResume { get; set; } = true;
@@ -2891,7 +2894,7 @@ public sealed partial class LifecycleContractTests
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
             ConfirmCount++;
-            return Task.FromResult(new LifecycleContinuity("Paused", 42, 100, 0, 0, 0, 0, 0, 0,
+            return Task.FromResult(new LifecycleContinuity("Paused", ConfirmedCaptureVersion, 100, 0, 0, 0, 0, 0, 0,
                 ReplayPending: DrainedReplayPending, ReplayLeased: DrainedReplayLeased));
         }
 
@@ -2900,6 +2903,12 @@ public sealed partial class LifecycleContractTests
             Assert.AreEqual("lifecycle-token", verificationToken);
             ResumeCount++;
             LastResumeOwner = operationId;
+            if (LoseNextAppliedResumeAcknowledgement)
+            {
+                LoseNextAppliedResumeAcknowledgement = false;
+                RecoveryContinuity = RecoveryContinuity with { CaptureState = "Running", CaptureVersion = RecoveryContinuity.CaptureVersion + 1 };
+                throw new HttpRequestException("simulated lost acknowledgement after resume applied");
+            }
             if (RejectNextResume)
             {
                 RejectNextResume = false;
