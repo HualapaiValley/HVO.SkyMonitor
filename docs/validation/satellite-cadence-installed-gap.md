@@ -37,20 +37,25 @@ all runs), and `W1 satellite` crowded-sky max from 3.885 s / 3.854 s to
 recorded two sub-1.62 s `ClippedTrack` horizon-crossing assessments on ordinals
 `13` and `26`, while survey-specific `IncompleteInterval` dropped from `6/44`
 Before to `3/44` After, and centered instrumentation distinguishes two clocks—observer-polled
-(`75 ms` `CadencePoll` loop) centered metrics vs. DI-decorator pre-commit hook
-sub-intervals (which do not sum identically to observer-polled
-`closureToSettledMs` or `settledToBaseMs` due to poll-observation offsets, e.g.,
-`2,065.7 ms` hook-clock sum vs. `2,056.0 ms` observer-polled
-`closureToSettledMs` in W2 satellite After R1, and where observer-polled
-`arrivalToClosureMs` ends when the `75 ms` poll observes committed closure, by
-which time post-closure registration may already have started)—observing
-`11.5–30.3 ms` from base-publish start to durable-commit watcher observation
-across all eight After runs without isolating pure publisher CPU work or
-separating initial `N-2`/`N-1` reads preceding the first decorated matching
-target-capture read (`RecordRegistrationPickup`, which identifies only capture
+(`75 ms` `CadencePoll` loop) centered metrics vs. DI-decorator pre-commit
+hook-clock intervals (`closureToRegistrationPickupMs`, `registrationWorkMs`, and
+`settledJournalToBaseMs`, which do not sum identically to observer-polled
+`closureToSettledMs` or `settledToBaseMs` due to poll-observation offsets: e.g.,
+`2,065.7 ms` hook-clock sum `closureToRegistrationPickupMs + registrationWorkMs`
+vs. `2,056.0 ms` observer-polled `closureToSettledMs` in W2 satellite After R1;
+`settledJournalToBaseMs` starts at the pre-commit settlement hook whereas
+observer-polled `settledToBaseMs` starts when the `75 ms` `CadencePoll` observer
+observes settled state; and observer-polled `arrivalToClosureMs` ends when the
+`75 ms` poll observes committed closure, by which time post-closure registration
+may already have started)—observing `11.5–30.3 ms` from base-publish start to
+durable-commit watcher observation across all eight After runs without isolating
+pure publisher CPU work or separating initial `N-2`/`N-1` reads preceding
+`RecordRegistrationPickup` (which records the first decorated read matching the
+target capture ID after the pre-commit closure hook and identifies only capture
 ID—not a specific slot or window—while `CenteredRegisteredStackRecipe` reads
 eligible predecessor captures again during stacking so subsequent predecessor
-reads remain inside `registrationWorkMs`) from worker timer/queue wait).
+reads remain inside hook-clock `registrationWorkMs`) from worker timer/queue
+wait).
 Pre-existing W1 batched-survey `IncompleteInterval` occurrences, host-dependent
 `VmHWM` headroom, every `> +250 ms` centered pair and arm mean under the
 combined report's `250 ms` rule—W1 baseline hook-clock
