@@ -1,0 +1,1 @@
+- Operators can reassess a retained transient with a later orbital snapshot or accepted astrometric fit and revisit the original match and each revision’s decisions. (#530)

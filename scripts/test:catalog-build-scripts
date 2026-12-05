@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+exec env -u PYTHONPATH python3 -P -B "$script_dir/../tests/scripts/test_catalog_build_scripts.py" "$@"

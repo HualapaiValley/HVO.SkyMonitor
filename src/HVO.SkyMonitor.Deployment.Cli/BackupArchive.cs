@@ -312,6 +312,7 @@ internal static class BackupArchive
         if (manifest.SchemaVersion != SchemaVersion || manifest.Product != Product || manifest.Component != Component ||
             manifest.InstanceId == Guid.Empty || manifest.OperationId == Guid.Empty || manifest.Entries is null ||
             manifest.Omitted is null || manifest.StateSnapshot is null || manifest.TotalBytes < 0 ||
+            manifest.Silo is { } silo && !silo.IsValid() ||
             manifest.Entries.Any(static entry => entry is null || NameProblem(
                 entry.Path, entry.Type == BackupArchiveEntry.DirectoryType ? TarEntryType.Directory : TarEntryType.RegularFile) is not null ||
                 entry.Type is not (BackupArchiveEntry.DirectoryType or BackupArchiveEntry.FileType) || entry.Size < 0 ||
@@ -349,7 +350,11 @@ internal sealed record BackupArchiveManifest(
     LifecycleStateSnapshot StateSnapshot,
     IReadOnlyList<BackupArchiveEntry> Entries,
     IReadOnlyList<string> Omitted,
-    long TotalBytes);
+    long TotalBytes)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SiloBackupInventory? Silo { get; init; }
+}
 
 /// <summary>One entry of a backup's manifest: its archive name, its type, its permission bits and, for a file, its size and SHA-256.</summary>
 internal sealed record BackupArchiveEntry(string Path, string Type, string Mode, long Size, string? Sha256)

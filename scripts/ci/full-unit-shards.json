@@ -1,0 +1,27 @@
+{
+  "architecture": {
+    "architecture-unit": "HVO.SkyMonitor.Architecture.Tests"
+  },
+  "astronomy-imaging": {
+    "astronomy": "HVO.SkyMonitor.Astronomy.Tests",
+    "imaging": "HVO.SkyMonitor.Imaging.Tests"
+  },
+  "processing": {
+    "processing": "HVO.SkyMonitor.Processing.Tests"
+  },
+  "shared-contracts": {
+    "catalog-sqlite": "HVO.SkyMonitor.Catalog.Sqlite.Tests",
+    "agent-core": "HVO.SkyMonitor.AgentCore.Tests",
+    "common": "HVO.SkyMonitor.Common.Tests",
+    "test-support": "HVO.SkyMonitor.TestSupport.Tests",
+    "catalog-sqlite-performance": "HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests"
+  },
+  "delivery": {
+    "deployment-cli": "HVO.SkyMonitor.Deployment.Cli.Tests",
+    "deployment-distribution": "HVO.SkyMonitor.Deployment.Distribution.Tests"
+  },
+  "cameraagent-supplemental": {
+    "cameraagent-acceptance": "HVO.SkyMonitor.CameraAgent.AcceptanceTests",
+    "cameraagent-integration": "HVO.SkyMonitor.CameraAgent.IntegrationTests"
+  }
+}

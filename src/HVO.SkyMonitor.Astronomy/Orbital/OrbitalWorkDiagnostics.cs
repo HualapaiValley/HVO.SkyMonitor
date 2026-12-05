@@ -15,6 +15,10 @@ public sealed class OrbitalWorkDiagnostics
     public int InitializationAttemptedObjects { get; }
     /// <summary>SGP4 initialization (including its internal epoch call) and separate epoch-state validation calls.</summary>
     public int InitializationCoreCalls { get; }
+    /// <summary>Budgeted initialization and epoch-validation slots served by an existing template.</summary>
+    public int ReusedInitializationEvaluations { get; }
+    /// <summary>Fully excluded exposures after the same adaptive geometry checks used for tracks.</summary>
+    public int GeometricallyExcludedObjects { get; }
     /// <summary>Objects with at least one actual query-time SGP4 point call, regardless of success.</summary>
     public int PointPropagationAttemptedObjects { get; }
     public int PointPropagationCoreCalls { get; }
@@ -33,6 +37,8 @@ public sealed class OrbitalWorkDiagnostics
         RequestedObjectSlots = requested; VisitedObjectSlots = work.VisitedObjectSlots;
         SelectedObjectSlots = work.SelectedObjectSlots; StaticSupportRejectedObjects = work.StaticSupportRejectedObjects;
         InitializationAttemptedObjects = work.InitializationAttemptedObjects; InitializationCoreCalls = work.InitializationCoreCalls;
+        ReusedInitializationEvaluations = work.ReusedInitializationEvaluations;
+        GeometricallyExcludedObjects = work.GeometricallyExcludedObjects;
         PointPropagationAttemptedObjects = work.PointPropagationAttemptedObjects; PointPropagationCoreCalls = work.PointPropagationCoreCalls;
         PointPropagationSuccesses = work.PointPropagationSuccesses; PointPropagationFailures = work.PointPropagationFailures;
         ProjectionAttemptedObjects = work.ProjectionAttemptedObjects;
@@ -68,7 +74,7 @@ public sealed partial class OrbitalPredictionResult<T>
         ArgumentNullException.ThrowIfNull(diagnostics);
         OrbitalContract.Require(diagnostics.RequestedObjectSlots == RequestedObjects &&
             diagnostics.VisitedObjectSlots == EvaluatedObjects &&
-            diagnostics.InitializationCoreCalls + diagnostics.PointPropagationCoreCalls == PropagationEvaluations &&
+            diagnostics.InitializationCoreCalls + diagnostics.ReusedInitializationEvaluations + diagnostics.PointPropagationCoreCalls == PropagationEvaluations &&
             diagnostics.PointPropagationSuccesses + diagnostics.PointPropagationFailures == diagnostics.PointPropagationCoreCalls,
             "result-work-diagnostics");
         return diagnostics;
@@ -84,6 +90,8 @@ internal sealed class OrbitalWorkCounter
     internal int StaticSupportRejectedObjects { get; private set; }
     internal int InitializationAttemptedObjects { get; private set; }
     internal int InitializationCoreCalls { get; private set; }
+    internal int ReusedInitializationEvaluations { get; private set; }
+    internal int GeometricallyExcludedObjects { get; private set; }
     internal int PointPropagationAttemptedObjects { get; private set; }
     internal int PointPropagationCoreCalls { get; private set; }
     internal int PointPropagationSuccesses { get; private set; }
@@ -100,6 +108,8 @@ internal sealed class OrbitalWorkCounter
 
     internal void SelectObject() => SelectedObjectSlots++;
     internal void RejectStaticSupport() => StaticSupportRejectedObjects++;
+    internal void ReuseInitialization() => ReusedInitializationEvaluations++;
+    internal void ExcludeGeometry() => GeometricallyExcludedObjects++;
 
     internal void Initialize()
     {

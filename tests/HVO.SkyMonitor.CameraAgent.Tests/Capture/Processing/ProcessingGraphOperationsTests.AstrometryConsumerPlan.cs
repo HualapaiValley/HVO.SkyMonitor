@@ -4,7 +4,6 @@ using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.Processing;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
@@ -95,27 +94,6 @@ public sealed partial class ProcessingGraphOperationsTests
         var afterReplay = await store.ReadRevisionAsync(expected.State.RevisionId, token).ConfigureAwait(false);
         Assert.IsTrue(SqliteCaptureProcessingStore.HasSameRevisionContent(afterReplay, expected));
         Console.WriteLine($"Historical revision {expected.State.RevisionId} retained all plan bytes and fit/replay identities.");
-    }
-
-    private static async Task UsePreviousAstrometryLookupSchemaAsync(string root, CancellationToken token)
-    {
-        using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")};Pooling=False");
-        await connection.OpenAsync(token).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        // The schema-10 layout added this index and advanced the processing marker.
-        // Restore the predecessor layout in the disposable fixture without modifying any plan or evidence rows.
-        command.CommandText = """
-            BEGIN IMMEDIATE;
-            DROP INDEX ix_processing_outputs_astrometry_lookup;
-            DROP TABLE capture_processing_schema;
-            CREATE TABLE capture_processing_schema(
-                schema_key INTEGER PRIMARY KEY CHECK(schema_key = 1),
-                version INTEGER NOT NULL CHECK(version = 9)
-            ) STRICT;
-            INSERT INTO capture_processing_schema(schema_key, version) VALUES (1, 9);
-            COMMIT;
-            """;
-        await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
     }
 
     // Feed the production journal an independently compiled predecessor definition.

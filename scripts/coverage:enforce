@@ -4,13 +4,24 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 baseline="$repo_root/scripts/coverage/baseline.json"
 profile_args=()
+development_v1=false
 if [[ "${1:-}" == "--development-v1" ]]; then
+  development_v1=true
   profile_args+=(--development-v1)
   shift
 fi
 
+if [[ "${1:-}" == "--skip-deployment-cli" ]]; then
+  if [[ "$development_v1" != true ]]; then
+    echo "--skip-deployment-cli is only supported with --development-v1." >&2
+    exit 2
+  fi
+  profile_args+=(--skip-deployment-cli)
+  shift
+fi
+
 if [[ "${1:-}" == "--baseline" ]]; then
-  if [[ "$#" -lt 2 ]]; then
+  if (( $# < 2 )) || [[ -z "$2" || "$2" == -* ]]; then
     echo "--baseline requires a coverage baseline file." >&2
     exit 2
   fi
@@ -30,23 +41,105 @@ if [[ ! -f "$baseline" ]]; then
   exit 2
 fi
 
+already_merged=false
 if [[ "$1" == "--merged" ]]; then
-  if [[ "$#" -ne 2 ]]; then
+  if (( $# != 2 )) || [[ -z "$2" || "$2" == -* ]]; then
     echo "--merged requires exactly one canonical Cobertura report." >&2
     exit 2
   fi
-  merged_report="$2"
+  already_merged=true
+  shift
+fi
+
+for report in "$@"; do
+  case "$report" in
+    '') echo 'Expected a Cobertura report path.' >&2; exit 2 ;;
+    -*) printf 'Unexpected coverage argument: %s\n' "$report" >&2; exit 2 ;;
+  esac
+  if [[ ! -f "$report" ]]; then
+    printf 'Coverage report is missing: %s\n' "$report" >&2
+    exit 2
+  fi
+  # ReportGenerator splits on semicolons and commas, strips double quotes,
+  # expands globs and braces, and trims paths. Control characters also break receipts.
+  if [[ "$already_merged" == false &&
+        ( "$report" == *[';,*?[]"{}']* || "$report" == *[[:cntrl:]]* ||
+          "$report" == [[:space:]]* || "$report" == *[[:space:]] ) ]]; then
+    printf 'Coverage report path cannot be passed literally to ReportGenerator: %s\n' "$report" >&2
+    exit 2
+  fi
+done
+
+run_coverage_gate() {
+  dotnet run --project "$repo_root/scripts/coverage/HVO.SkyMonitor.CoverageGate.csproj" --disable-build-servers -p:UseSharedCompilation=false -- "$@"
+}
+
+if [[ "$already_merged" == true ]]; then
+  merged_report="$1"
 else
-  reports=("$@")
-  temporary_dir="$(mktemp -d)"
-  trap 'rm -rf "$temporary_dir"' EXIT
-  report_list="$(IFS=';'; echo "${reports[*]}")"
+  # ReportGenerator can log a receipt without recognizing the input format.
+  python3 -B - "$@" <<'PYVALIDATE'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+seen = set()
+for report in sys.argv[1:]:
+    try:
+        path = Path(report).resolve(strict=True)
+        if path in seen:
+            print(f"Duplicate report path: {report}", file=sys.stderr)
+            sys.exit(2)
+        seen.add(path)
+
+        contents = path.read_bytes()
+        # Reject non-UTF-8 bytes, including NULs in BOM-less UTF-16.
+        contents.decode("utf-8")
+        if b"\0" in contents:
+            raise ValueError("NUL byte in UTF-8 XML")
+        root = ET.fromstring(contents)
+        if root.tag != "coverage" or len(root.findall("packages")) != 1:
+            raise ValueError("expected a <coverage> root with exactly one <packages> child")
+    except (OSError, ValueError, LookupError, ET.ParseError) as error:
+        raise SystemExit(f"Invalid Cobertura report '{report}': {error}")
+PYVALIDATE
+
+  if [[ "$development_v1" == true ]]; then
+    # This validator requires source roots under src/.
+    run_coverage_gate --validate-reports "$baseline" "$@"
+  fi
+  temporary_dir="$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")"
+  trap 'rm -rf -- "$temporary_dir"' EXIT
+  report_list="$(IFS=';'; printf '%s' "$*")"
   dotnet reportgenerator \
     "-reports:$report_list" \
     "-targetdir:$temporary_dir" \
-    "-reporttypes:Cobertura"
+    '-reporttypes:Cobertura' '-verbosity:Verbose' 2>&1 | tee "$temporary_dir/merge.log"
+
+  # As in coverage:development-v1, a successful merge can omit a corrupt input.
+  python3 - "$temporary_dir/merge.log" "$@" <<'PYMERGE'
+from collections import Counter
+import pathlib
+import re
+import sys
+
+log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+errors = [line for line in log.splitlines() if re.search(r"^(?:\S+:\s+)?(?:error|fatal)\b", line, re.IGNORECASE)]
+parsed = re.findall(r"^(?:\S+:[ \t]+)?Finished parsing '(.*)' \d+/\d+[ \t]*$", log, re.MULTILINE)
+expected = Counter(str(pathlib.Path(path).resolve()) for path in sys.argv[2:])
+actual = Counter(str(pathlib.Path(path).resolve()) for path in parsed)
+if errors or actual != expected:
+    raise SystemExit("ReportGenerator input integrity failed: " +
+                     f"errors={errors}; missing={list((expected-actual).elements())}; " +
+                     f"unexpected={list((actual-expected).elements())}. Restore intact reports; every input must be read.")
+print(f"Verified ReportGenerator parsed all {sum(expected.values())} expected reports without read errors.")
+PYMERGE
+
   merged_report="$temporary_dir/Cobertura.xml"
+  if [[ ! -f "$merged_report" || ! -s "$merged_report" ]]; then
+    printf 'ReportGenerator did not produce a non-empty Cobertura report at %s.\n' "$merged_report" >&2
+    exit 1
+  fi
 fi
 
-dotnet run --project "$repo_root/scripts/coverage/HVO.SkyMonitor.CoverageGate.csproj" --disable-build-servers -p:UseSharedCompilation=false -- \
-  "${profile_args[@]}" "$baseline" "$merged_report"
+run_coverage_gate "${profile_args[@]}" "$baseline" "$merged_report"

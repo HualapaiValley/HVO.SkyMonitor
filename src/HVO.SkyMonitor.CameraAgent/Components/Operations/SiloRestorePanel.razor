@@ -1,0 +1,93 @@
+@using HVO.SkyMonitor.CameraAgent.Components.Pages
+
+@if (_silo is not null)
+{
+    <section class="silo-restore" aria-labelledby="silo-restore-heading">
+        <h2 id="silo-restore-heading">Retained revisions and restore</h2>
+        <div class="silo-actions">
+            <button type="button" class="button secondary" disabled="@(_operation is not null)" @onclick="InspectCaptureAsync">Inspect capture revisions</button>
+            @if (BaseId is not null && RevisionId is not null)
+            {
+                <button type="button" class="button secondary" disabled="@(_operation is not null)" @onclick="InspectViewAsync">Inspect selected exact view</button>
+            }
+            @if (_operation is not null)
+            {
+                <button type="button" class="button secondary" @onclick="CancelAsync">@(_restoring ? "Cancel restore" : "Cancel inspection")</button>
+            }
+        </div>
+        @if (_message is not null)
+        {
+            <p role="status">@_message</p>
+        }
+        @if (_plan is { } plan)
+        {
+            <p>
+                @if (_request?.Selection.BaseId is { } exactBase)
+                {
+                    <span>Base <code>@exactBase</code> · revision <code>@_request.Selection.RevisionId</code>.</span>
+                }
+                <span>Estimated online bytes for this page: @OperationsPage.FormatBytes(plan.OnlineBytes).</span>
+                <span>Selection: @SiloStorageStatus.StateLabel(plan.SelectionState).</span>
+            </p>
+            @if (plan.Publications.Count > 0)
+            {
+                <details open>
+                    <summary>Published groups and revisions</summary>
+                    <ul>
+                        @foreach (var publication in plan.Publications)
+                        {
+                            <li>
+                                @SiloStorageStatus.StateLabel(publication.Kind) ·
+                                @if (publication.Kind == "centered-view")
+                                {
+                                    <a href="@ExactUrl(publication.GroupId, publication.RevisionId)"><code>@publication.GroupId</code> / <code>@publication.RevisionId</code></a>
+                                }
+                                else
+                                {
+                                    <code>@publication.GroupId</code><span> / </span><code>@publication.RevisionId</code>
+                                }
+                                · @SiloStorageStatus.StateLabel(publication.State)
+                            </li>
+                        }
+                    </ul>
+                </details>
+            }
+            @if ((_result?.Objects ?? plan.Objects) is { Count: > 0 } objects)
+            {
+                <div class="silo-inputs">
+                    <table>
+                        <thead><tr><th scope="col">Role</th><th scope="col">Exact identity</th><th scope="col">Availability</th><th scope="col">Bytes</th></tr></thead>
+                        <tbody>
+                            @foreach (var item in objects)
+                            {
+                                @foreach (var input in item.Inputs)
+                                {
+                                    <tr>
+                                        <th scope="row">@SiloStorageStatus.StateLabel(input.Role)</th>
+                                        <td><code>@input.Id</code> / <code>@input.Revision</code></td>
+                                        <td>@Availability(item)@if (item.Reused) { <span> · reused from cache</span> }</td>
+                                        <td>@(item.Bytes is { } bytes ? OperationsPage.FormatBytes(bytes) : "Unknown")</td>
+                                    </tr>
+                                }
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            <div class="silo-actions">
+                <button type="button" class="button primary" disabled="@(_operation is not null || !plan.Objects.Any(static item => item.State == "transfer-ready"))" @onclick="RestoreAsync">Restore this page</button>
+                @if ((_result is null ? plan.Next : _result.Next) is { } next)
+                {
+                    <button type="button" class="button secondary" disabled="@(_operation is not null)" @onclick="() => NextAsync(next)">Next revisions</button>
+                }
+            </div>
+        }
+        @if (_progress is { } progress)
+        {
+            <div role="status">
+                <progress aria-label="Restore object checks" value="@progress.CompletedObjects" max="@progress.TotalObjects"></progress>
+                @progress.CompletedObjects of @progress.TotalObjects objects checked · @OperationsPage.FormatBytes(progress.VerifiedBytes) verified
+            </div>
+        }
+    </section>
+}

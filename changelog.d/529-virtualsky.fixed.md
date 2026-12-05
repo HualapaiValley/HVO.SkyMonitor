@@ -1,0 +1,1 @@
+- Fixed named VirtualSky pass validation so packages with canonical configured-rig calibration hashes load successfully. (#529)

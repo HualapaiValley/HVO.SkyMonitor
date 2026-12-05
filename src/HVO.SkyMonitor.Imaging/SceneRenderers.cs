@@ -31,6 +31,8 @@ public record LinearSceneRenderOptions
     public VirtualTransientRenderContext? Transient { get; init; }
     /// <summary>Optional camera-aware temporal stellar admission; null retains instantaneous legacy rendering.</summary>
     public StellarExposureRenderPlan? StellarExposure { get; init; }
+    /// <summary>Optional bounded parametric extended deep-sky sources, integrated through the same optical/sensor path.</summary>
+    public DeepSkyRenderPlan? DeepSkySources { get; init; }
 
     internal double BackgroundRate(int x, int y, int channel)
     {
@@ -42,6 +44,15 @@ public record LinearSceneRenderOptions
     }
 
     internal double DiskRate(int x, int y, int channel) => SolarDisks is null ? 0 : SolarDisks.ElectronRate(x, y) *
+        (this is BayerRggb16RenderOptions bayer ? StellarExposureRenderPlan.Channel(bayer.ChannelResponse, channel) : 1);
+
+    internal double DeepSkyRate(int x, int y, int channel) => DeepSkySources is null ? 0 : DeepSkySources.ElectronRate(x, y, channel) *
+        (this is BayerRggb16RenderOptions bayer ? StellarExposureRenderPlan.Channel(bayer.ChannelResponse, channel) : 1);
+
+    internal double DeepSkyPreCloudRate(int x, int y, int channel) => DeepSkySources is null ? 0 : DeepSkySources.PreCloudElectronRate(x, y, channel) *
+        (this is BayerRggb16RenderOptions bayer ? StellarExposureRenderPlan.Channel(bayer.ChannelResponse, channel) : 1);
+
+    internal double DeepSkyTemporalRate(int x, int y, int channel) => DeepSkySources is null ? 0 : DeepSkySources.TemporalPointSourceElectronRate(x, y, channel) *
         (this is BayerRggb16RenderOptions bayer ? StellarExposureRenderPlan.Channel(bayer.ChannelResponse, channel) : 1);
 
     private double MaximumChannelResponse => this is BayerRggb16RenderOptions bayer
@@ -86,6 +97,9 @@ public record LinearSceneRenderOptions
         if ((SkyIllumination is not null || SolarDisks is not null) && (!double.IsFinite(MaximumBackgroundRate) || MaximumSkyRate > 1e12 ||
             !double.IsFinite(MaximumBackgroundRate * ExposureSeconds * Gain)))
             throw new ArgumentOutOfRangeException(nameof(BackgroundElectronsPerSecond));
+        if (DeepSkySources is not null && (!double.IsFinite(DeepSkySources.MaximumElectronRate) ||
+            !double.IsFinite(DeepSkySources.MaximumElectronRate * ExposureSeconds * Gain)))
+            throw new ArgumentOutOfRangeException(nameof(DeepSkySources));
         if (Transient is not null && MagnitudeZeroElectronsPerSecond > 1_000_000_000_000)
         {
             throw new ArgumentOutOfRangeException(nameof(MagnitudeZeroElectronsPerSecond),
@@ -380,6 +394,13 @@ public sealed record SceneRenderResult(
     /// before digital readout and noise. It must not be treated as image detections.
     /// </summary>
     public IReadOnlyList<StellarExposurePrediction>? StellarPredictions { get; init; }
+    /// <summary>Gets aggregate work and admission counters when extended deep-sky rendering is enabled.</summary>
+    public DeepSkyRenderStatistics? DeepSkyStatistics { get; init; }
+    /// <summary>
+    /// Gets conditional per-source extended deep-sky diagnostics in the native projection used for integration.
+    /// These diagnostics support scoring and verification and are never treated as measured detections.
+    /// </summary>
+    public IReadOnlyList<DeepSkySourceDiagnostic>? DeepSkyDiagnostics { get; init; }
 }
 
 /// <summary>Deterministic linear Mono16 rendering from frozen visible-scene geometry.</summary>
@@ -429,7 +450,9 @@ public static class Mono16SceneRenderer
             geometry)
         {
             StellarStatistics = options.StellarExposure?.Statistics(1, stellarVisits),
-            StellarPredictions = options.StellarExposure?.Predictions
+            StellarPredictions = options.StellarExposure?.Predictions,
+            DeepSkyStatistics = options.DeepSkySources?.Statistics,
+            DeepSkyDiagnostics = options.DeepSkySources?.Diagnostics
         };
     }
 
@@ -445,13 +468,23 @@ public static class Mono16SceneRenderer
         int transientChannel = 1,
         double transientSkyScale = 1,
         Func<CelestialCatalogObject, double>? stellarScale = null,
+        double[]? rates = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         stellarCellVisits = 0;
         options.StellarExposure?.ValidateFor(scene, layout, options);
-        var length = checked(layout.Width * layout.Height);
-        var rates = new double[length];
+        options.DeepSkySources?.ValidateFor(scene, layout, options);
+        var rateCount = checked(layout.Width * layout.Height);
+        if (rates is null)
+        {
+            rates = new double[rateCount];
+        }
+        else if (rates.Length < rateCount)
+        {
+            throw new ArgumentException("The rate plane must have at least one element per pixel.", nameof(rates));
+        }
+
         var projection = scene.Request.Projection;
         var skyChannel = options is Mono16SceneRenderOptions ? -1 : transientChannel;
         for (var y = 0; y < layout.Height; y++)
@@ -459,11 +492,17 @@ public static class Mono16SceneRenderer
             cancellationToken.ThrowIfCancellationRequested();
             for (var x = 0; x < layout.Width; x++)
             {
-                if (InsideAperture(x, y, projection))
-                {
-                    rates[y * layout.Width + x] = options.BackgroundRate(x, y, skyChannel) + options.DiskRate(x, y, skyChannel);
-                }
+                rates[y * layout.Width + x] = InsideAperture(x, y, projection)
+                    ? options.BackgroundRate(x, y, skyChannel) + options.DiskRate(x, y, skyChannel)
+                    : 0;
             }
+        }
+        if (options.DeepSkySources is { } deepSkyPreCloud)
+        {
+            var deepSkyScale = options is BayerRggb16RenderOptions bayer
+                ? StellarExposureRenderPlan.Channel(bayer.ChannelResponse, skyChannel)
+                : 1d;
+            deepSkyPreCloud.AddPreCloudRates(rates, projection, skyChannel, deepSkyScale);
         }
 
         var footprints = new List<RenderedObjectGeometry>(scene.Objects.Count);
@@ -481,10 +520,12 @@ public static class Mono16SceneRenderer
             footprints.Add(AddPsf(rates, layout.Width, layout.Height, projection, item, flux, options));
         }
 
-        if (options.StellarExposure is { } stellar)
+        var hasTemporalDeepSky = options.DeepSkySources?.HasTemporalPointSources == true;
+        var cloudAppliedInCore = false;
+        if (options.StellarExposure is not null || hasTemporalDeepSky)
         {
-            // Background and instantaneous non-stellar objects use the existing exposure-average
-            // cloud field. Temporal stars carry their own matched source-time transmission.
+            // Background, extended deep-sky, and instantaneous non-stellar objects use the existing exposure-average
+            // cloud field. Temporal stars and unresolved deep-sky point emitters carry their own matched source-time transmission.
             if (options.Cloud?.RequiresEvaluation == true)
             {
                 var projector = cloudEffects is null ? ProjectorFactory.Create(projection) : null;
@@ -499,33 +540,44 @@ public static class Mono16SceneRenderer
                         rates[index] = rates[index] * effect.Transmission + options.BackgroundRate(x, y, skyChannel) * effect.Scatter;
                     }
                 }
+                cloudAppliedInCore = true;
             }
-            var visits = 0L;
-            foreach (var source in stellar.Sources)
+            if (options.StellarExposure is { } stellar)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var raster = TemporalPointSpreadRaster.Rasterize(source.Samples, projection,
-                    options.PsfSigmaPixels, options.PsfRadiusPixels,
-                    StellarExposureRenderPlan.Remaining(stellar.Settings, visits),
-                    stellar.Settings.MaximumSparsePixels, cancellationToken);
-                visits += raster.KernelCellVisits;
-                stellarCellVisits += raster.KernelCellVisits;
-                var flux = RelativeFlux(source.Source.Source.Magnitude) * options.MagnitudeZeroElectronsPerSecond *
-                    (stellarScale?.Invoke(source.Source.Source) ?? 1);
-                foreach (var pixel in raster.Pixels) rates[pixel.Index] += flux * pixel.AfterTransmission;
-                footprints.Add(source.Prediction.Footprint);
+                var visits = 0L;
+                foreach (var source in stellar.Sources)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var raster = TemporalPointSpreadRaster.Rasterize(source.Samples, projection,
+                        options.PsfSigmaPixels, options.PsfRadiusPixels,
+                        StellarExposureRenderPlan.Remaining(stellar.Settings, visits),
+                        stellar.Settings.MaximumSparsePixels, cancellationToken);
+                    visits += raster.KernelCellVisits;
+                    stellarCellVisits += raster.KernelCellVisits;
+                    var flux = RelativeFlux(source.Source.Source.Magnitude) * options.MagnitudeZeroElectronsPerSecond *
+                        (stellarScale?.Invoke(source.Source.Source) ?? 1);
+                    foreach (var pixel in raster.Pixels) rates[pixel.Index] += flux * pixel.AfterTransmission;
+                    footprints.Add(source.Prediction.Footprint);
+                }
+            }
+            if (hasTemporalDeepSky)
+            {
+                var deepSkyScale = options is BayerRggb16RenderOptions bayer
+                    ? StellarExposureRenderPlan.Channel(bayer.ChannelResponse, skyChannel)
+                    : 1d;
+                options.DeepSkySources!.AddTemporalPointSourceRates(rates, projection, skyChannel, deepSkyScale);
             }
         }
 
         if (transient is null)
         {
-            RenderSensorPlane(scene, layout, options, rates, cloudEffects, skyChannel, cancellationToken);
+            RenderSensorPlane(scene, layout, options, rates, cloudEffects, skyChannel, cloudAppliedInCore, cancellationToken);
         }
         else
         {
             RenderSensorPlaneWithTransient(
                 scene, layout, options, rates, cloudEffects, transient, transientChannel, transientSkyScale,
-                cancellationToken);
+                cloudAppliedInCore, cancellationToken);
         }
 
         ApplyDefects(rates, layout.Width, layout.Height, projection, options.Defects);
@@ -540,13 +592,14 @@ public static class Mono16SceneRenderer
         double[] rates,
         CloudPixelEffect[]? cloudEffects,
         int skyChannel,
+        bool cloudAppliedInCore,
         CancellationToken cancellationToken)
     {
         var projection = scene.Request.Projection;
         var random = new StableRandom(options.Seed);
         var darkExpected = options.DarkCurrentElectronsPerSecond * options.ExposureSeconds;
         var cloud = options.Cloud;
-        var requiresCloudEvaluation = options.StellarExposure is null && cloud?.RequiresEvaluation == true;
+        var requiresCloudEvaluation = !cloudAppliedInCore && cloud?.RequiresEvaluation == true;
         var cloudProjector = !requiresCloudEvaluation || cloudEffects is not null
             ? null
             : ProjectorFactory.Create(projection);
@@ -606,13 +659,14 @@ public static class Mono16SceneRenderer
         VirtualTransientFrameSignal transient,
         int transientChannel,
         double transientSkyScale,
+        bool cloudAppliedInCore,
         CancellationToken cancellationToken)
     {
         var projection = scene.Request.Projection;
         var random = new StableRandom(options.Seed);
         var darkExpected = options.DarkCurrentElectronsPerSecond * options.ExposureSeconds;
         var cloud = options.Cloud;
-        var requiresCloudEvaluation = options.StellarExposure is null && cloud?.RequiresEvaluation == true;
+        var requiresCloudEvaluation = !cloudAppliedInCore && cloud?.RequiresEvaluation == true;
         var cloudProjector = !requiresCloudEvaluation || cloudEffects is not null
             ? null
             : ProjectorFactory.Create(projection);
@@ -867,6 +921,14 @@ public static class Mono16SceneRenderer
             bound.Settings.PsfRadiusPixels != options.PsfRadiusPixels ||
             bound.Settings.HorizonPolicy != scene.Request.HorizonPolicy || bound.Settings.Refraction != scene.Request.Refraction))
             throw new ArgumentException("Solar disks must bind the rendered PSF, horizon policy and refraction.", nameof(options));
+        if (options.DeepSkySources is { } deepSky && (deepSky.Projection != projection ||
+            deepSky.Utc != scene.Request.Utc ||
+            deepSky.Observer != scene.Request.Observer ||
+            deepSky.Settings.PsfSigmaPixels != options.PsfSigmaPixels ||
+            deepSky.Settings.PsfRadiusPixels != options.PsfRadiusPixels ||
+            deepSky.Settings.HorizonPolicy != scene.Request.HorizonPolicy ||
+            deepSky.Settings.Refraction != scene.Request.Refraction))
+            throw new ArgumentException("Deep-sky sources must bind the rendered projection, instant, observer, PSF, horizon policy and refraction.", nameof(options));
     }
 
     internal static bool InsideAperture(int x, int y, ProjectionContext projection)
@@ -876,6 +938,7 @@ public static class Mono16SceneRenderer
     {
         if (options.SkyIllumination is not null) algorithmVersion += "+" + SolarSkyIllumination.AlgorithmVersion;
         if (options.SolarDisks is not null) algorithmVersion += "+" + SolarDiskRenderPlan.AlgorithmVersion;
+        if (options.DeepSkySources is not null) algorithmVersion += "+" + DeepSkyRenderPlan.AlgorithmVersion;
         if (options.StellarExposure is not null) algorithmVersion += "+" + StellarExposureRenderPlan.AlgorithmVersion;
         if (options.Cloud is not null)
         {
@@ -966,7 +1029,9 @@ public static class Rgb24CompatibilityRenderer
         return new SceneRenderResult(pixels, algorithmVersion, CompatibilityLabel, statistics.Create(), geometry!)
         {
             StellarStatistics = options.StellarExposure?.Statistics(3, stellarVisits),
-            StellarPredictions = options.StellarExposure?.Predictions
+            StellarPredictions = options.StellarExposure?.Predictions,
+            DeepSkyStatistics = options.DeepSkySources?.Statistics,
+            DeepSkyDiagnostics = options.DeepSkySources?.Diagnostics
         };
     }
 
@@ -1011,17 +1076,23 @@ public static class BayerRggb16Renderer
         cancellationToken.ThrowIfCancellationRequested();
         Mono16SceneRenderer.Validate(scene, layout, CameraPixelFormat.BayerRggb16, options ??= new());
         var responses = new[] { options.ChannelResponse.Red, options.ChannelResponse.Green, options.ChannelResponse.Blue };
-        var channels = new double[3][];
         var cloudEffects = options.Cloud is null || !options.Cloud.RequiresEvaluation
             ? null
             : Mono16SceneRenderer.CreateCloudEffects(scene, layout, options.Cloud, cancellationToken);
         var transient = Mono16SceneRenderer.CreateTransientSignal(scene, layout, options, cancellationToken);
+        byte[]? pixels = null;
+        var statistics = new StatisticsAccumulator();
+        var maximum = checked((ushort)options.SensorResponse.MaximumAdu);
+        var codeMapper = new StoredCodeMapper(
+            options.StoredCodeTransform, options.SensorResponse.AdcBitDepth, options.ContainerDepthBits);
+        double[]? rates = null;
         IReadOnlyList<RenderedObjectGeometry>? geometry = null;
         var stellarVisits = 0L;
-        for (var channel = 0; channel < channels.Length; channel++)
+        for (var channel = 0; channel < responses.Length; channel++)
         {
             var selected = channel;
-            channels[channel] = Mono16SceneRenderer.RenderCore(
+            // Render the full channel in sensor order so every seeded noise draw is preserved.
+            rates = Mono16SceneRenderer.RenderCore(
                 scene,
                 layout,
                 options with { Seed = unchecked(options.Seed + channel * 104729) },
@@ -1035,40 +1106,14 @@ public static class BayerRggb16Renderer
                 responses[selected],
                 stellarScale: item => Rgb24CompatibilityRenderer.ColorFactors(item.ColorIndex ?? options.FallbackColorIndex)[selected] *
                     responses[selected],
+                rates: rates,
                 cancellationToken: cancellationToken);
             geometry ??= currentGeometry;
             stellarVisits += channelVisits;
-        }
-
-        var pixels = new byte[layout.RequiredByteLength];
-        var statistics = new StatisticsAccumulator();
-        var projection = scene.Request.Projection;
-        var maximum = checked((ushort)options.SensorResponse.MaximumAdu);
-        var codeMapper = new StoredCodeMapper(
-            options.StoredCodeTransform, options.SensorResponse.AdcBitDepth, options.ContainerDepthBits);
-        for (var y = 0; y < layout.Height; y++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            for (var x = 0; x < layout.Width; x++)
-            {
-                var index = y * layout.Width + x;
-                if (!Mono16SceneRenderer.InsideAperture(x, y, projection) &&
-                    (transient?.TryGet(index, out var signal) != true || signal.SensorElectrons <= 0))
-                {
-                    continue;
-                }
-
-                var channel = (y & 1, x & 1) switch
-                {
-                    (0, 0) => 0,
-                    (1, 1) => 2,
-                    _ => 1
-                };
-                var sample = statistics.AddAndQuantize(channels[channel][index], maximum, codeMapper);
-                var offset = y * layout.StrideBytes + x * 2;
-                pixels[offset] = (byte)sample;
-                pixels[offset + 1] = (byte)(sample >> 8);
-            }
+            // RenderCore validates the plans before the first packed output buffer is allocated.
+            pixels ??= new byte[layout.RequiredByteLength];
+            PackChannel(channel, rates, pixels, layout, scene.Request.Projection, transient, statistics,
+                maximum, codeMapper, cancellationToken);
         }
 
         var algorithmVersion = Mono16SceneRenderer.AppendScenarioVersions(AlgorithmVersion, options);
@@ -1085,11 +1130,40 @@ public static class BayerRggb16Renderer
         {
             algorithmVersion += "+right-aligned-v1";
         }
-        return new SceneRenderResult(pixels, algorithmVersion, CompatibilityLabel, statistics.Create(), geometry!)
+        return new SceneRenderResult(pixels!, algorithmVersion, CompatibilityLabel, statistics.Create(), geometry!)
         {
             StellarStatistics = options.StellarExposure?.Statistics(3, stellarVisits),
-            StellarPredictions = options.StellarExposure?.Predictions
+            StellarPredictions = options.StellarExposure?.Predictions,
+            DeepSkyStatistics = options.DeepSkySources?.Statistics,
+            DeepSkyDiagnostics = options.DeepSkySources?.Diagnostics
         };
+    }
+
+    private static void PackChannel(int channel, double[] rates, byte[] pixels, ImageLayout layout,
+        ProjectionContext projection, VirtualTransientFrameSignal? transient, StatisticsAccumulator statistics,
+        ushort maximum, StoredCodeMapper codeMapper, CancellationToken cancellationToken)
+    {
+        for (var y = 0; y < layout.Height; y++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // In RGGB, channel = (x & 1) + (y & 1). Only green occurs on both row parities.
+            var firstX = channel - (y & 1);
+            if (firstX is < 0 or > 1) continue;
+            for (var x = firstX; x < layout.Width; x += 2)
+            {
+                var index = y * layout.Width + x;
+                if (!Mono16SceneRenderer.InsideAperture(x, y, projection) &&
+                    (transient?.TryGet(index, out var signal) != true || signal.SensorElectrons <= 0))
+                {
+                    continue;
+                }
+
+                var sample = statistics.AddAndQuantize(rates[index], maximum, codeMapper);
+                var offset = y * layout.StrideBytes + x * 2;
+                pixels[offset] = (byte)sample;
+                pixels[offset + 1] = (byte)(sample >> 8);
+            }
+        }
     }
 }
 

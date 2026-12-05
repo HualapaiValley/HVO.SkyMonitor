@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Isolated mode ignores PYTHONWARNINGS, so set the warning policy explicitly.
+exec python3 -I -B -W error -m unittest discover -s "$script_dir/../tests/scripts" \
+    -p test_atomic_publish_dotnet_home.py "$@"

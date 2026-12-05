@@ -1,0 +1,1 @@
+- Export native CameraAgent Silo qualification reports as a Wave 4 evidence bundle with per-platform measurements and SHA-256 artifact hashes. (#1974)

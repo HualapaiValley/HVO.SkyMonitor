@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+  create)
+    : "${GITHUB_ENV:?GitHub job environment file is required}"
+    scratch="$(mktemp -d /tmp/XXXXXX)"
+    {
+      printf 'HVO_INTEGRATION_SCRATCH=%s\n' "$scratch"
+      printf 'TMPDIR=%s\n' "$scratch"
+      printf 'PLAYWRIGHT_BROWSERS_PATH=%s/browser\n' "$scratch"
+    } >> "$GITHUB_ENV"
+    ;;
+  remove)
+    scratch="${HVO_INTEGRATION_SCRATCH:-}"
+    [[ -n "$scratch" ]] || exit 0
+    [[ "$scratch" =~ ^/tmp/[A-Za-z0-9]{6}$ && ! -L "$scratch" && -O "$scratch" ]]
+    chmod -R u+rwX -- "$scratch" 2>/dev/null || true
+    rm -rf -- "$scratch"
+    ;;
+  *) printf 'Usage: %s create|remove\n' "${0##*/}" >&2; exit 2 ;;
+esac

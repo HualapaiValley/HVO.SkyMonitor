@@ -6,6 +6,29 @@ neutral; CameraAgent owns source admission, publication, catalog and automation
 adoption. Video encoding, custom scripts, the general wizard and archive page
 adoption retain their separate issues.
 
+## Optional measured deep-sky assessment
+
+For centered capture, enable **Assess measured deep sky on centered stacks** in
+the active pipeline's **Projected scene query** settings. This setting defaults
+to off. Admission freezes the graph selection and the installed OpenNGC snapshot
+identity for the run. Profile changes affect subsequent admissions. Each retained
+assessment identifies its catalog, frozen stack and analysis recipe.
+
+On startup, assessment follows recent and new revisions and checks older
+revisions in separate bounded pages. It settles previously admitted work against
+its original run. A missing snapshot at admission or incompatible retained input
+has an explicit disposition. Archive views and their saved layer selections stay
+available by revision.
+
+The expected OpenNGC layer is separately selectable. A measured control appears
+on the stack revision only when a qualified identification fits the preview.
+The exact revision exposes the assessment artifact under the measured layer's
+evidence pin. Use the artifact content endpoint to inspect a retained result,
+including explicit insufficient evidence and assessed-empty dispositions.
+Absolute association needs an independently accepted map on the actual reference
+exposure. The default centered astrometry stride selects attempt ordinals 1,
+61, 121 and so on, so many references have no accepted map.
+
 ## Source configuration and preset identity
 
 The configured `Preview` graph alias can produce an absolute fixed transfer:
@@ -74,11 +97,11 @@ definition version/revision, site, time-zone rules and solar-event identities.
 The starting-sunrise date labels the day: October 12 covers sunrise October 12
 through sunrise October 13. Unavailable sunrise remains unavailable.
 
-Admission uses available, published outputs from the configured node, selecting
-one latest output per capture by actual exposure start in `[start, end)`. Capture
-contracts retain millisecond exposure facts; fractional window endpoints round
-up for the indexed half-open source query. Processing and commit clocks never
-select the window. Sources must match the pinned fixed transfer and rig and the
+Admission looks up available, published previews from the configured node for
+captures whose actual exposure start falls in `[start, end)`. It takes the most
+recently committed eligible preview per capture. Capture contracts retain
+millisecond exposure facts, so fractional window endpoints round up for the
+indexed half-open source query. Sources must match the pinned fixed transfer and rig and the
 retained site. Missing or unresolved locations are excluded. Star trails
 additionally require geometric Sun altitude at or below −18° at each actual
 exposure; day and twilight sources remain eligible for keograms.
@@ -111,27 +134,29 @@ lighten composition of actual eligible frames, preserving any missing interval.
 | Presentation lineage | Distinct preview frames, at most the 4,096 window-candidate bound; excess fails explicitly |
 | Other outputs for one span | 1,024; larger listings fail explicitly |
 
-The still store has schema version 3. Schema 2 upgrades atomically by extending
-the product-kind constraints; existing product rows, lineage, pointers and files
-are preserved and foreign keys are checked before commit. An interrupted upgrade
-rolls back as one SQLite transaction. Other earlier, newer or corrupt stores fail
-closed. Packed payload,
-JPEG rendition and canonical provenance are durably written before the SQLite
-publication transaction. Immutable product IDs bind recipe and occurrence.
+The SQLite catalog uses schema version 1 at `.nightly-products/nightly-products.db`
+under `CameraAgent:RawIngressRoot` and refuses unsupported schemas or corrupt
+catalogs. CameraAgent publishes the packed payload, JPEG rendition and canonical
+provenance as a Silo `nightly-product` group before committing the SQLite publication
+row. Their retention classes are `Full`, `Display` and `Metadata`, respectively.
+The retention worker holds those members for matching products in an active still
+run's retained source window. Immutable product IDs bind recipe and occurrence.
 Ordered lineage identifies actual preview outputs and intermediate products.
 Keogram assembly recipe 3.0.0 retains each segment’s original source IDs and
 orders actual sampled columns by exposure time then original source identity,
-including equal-time sources split across segments. The window fingerprint
-version is 3; earlier candidate evaluations are re-evaluated, with immutable
-outputs reused only when their current recipe identity still matches.
+including equal-time sources split across segments. Keogram and star-trail window
+fingerprints use version 3. A fingerprint change triggers re-evaluation, with
+immutable outputs reused when their current output identities match.
 Current pointers belong to the occurrence, including definition revision, and
-are updated transactionally. Unchanged retries verify checksums of all three
-files before reusing publication; missing or corrupt files fail the run.
-Selected sources that become unavailable fail restoration rather than produce
-a silently thinner result. Payload and sidecar reads are bounded by their
-committed journal lengths before allocation; excess, truncation or growth fails
-restoration. Candidate layout and length must still match the selected facts. Rejected and empty windows retain their reason and
-exclusion counts in the catalog.
+are updated transactionally. Unchanged retries verify the length and checksum of
+all three Silo members before reusing a publication. A missing or corrupt member
+fails the run.
+
+Source restoration reads each selected preview and its manifest from Silo using
+the lengths and checksums recorded by the processing journal. Restoration fails
+if a selected source becomes unavailable or its layout, length or output identity
+differs from the selected facts. The catalog records dispositions and exclusion
+counts for rejected and empty windows, with a reason code when supplied.
 
 Authenticated `OperationsReadV1` endpoints under
 `/api/v1/operations/still-products` are:
@@ -142,7 +167,7 @@ Authenticated `OperationsReadV1` endpoints under
 | `/dates/{yyyy-MM-dd}` | Bounded product and evaluated-window listing |
 | `/days/{yyyy-MM-dd}` | Every recorded evaluation for the date joined to its current products |
 | `/{productId}` | Detail, retained occurrence and ordered lineage |
-| `/{productId}/presentation` | Detail, recorded algorithms, lineage frame count, the keogram time axis and gaps rebuilt from retained recipe options, and every other published output of the same retained period, window and part |
+| `/{productId}/presentation` | Detail, recorded algorithms, lineage frame count, the keogram time axis and gaps rebuilt from retained recipe options, and other published outputs of the same kind, scope, retained period, window and part |
 | `/{productId}/preview` | Checksum-verified JPEG (`GET` or `HEAD`) |
 | `/{productId}/provenance` | Checksum-verified canonical JSON (`GET` or `HEAD`) |
 
@@ -153,11 +178,12 @@ Within one period a summary prefers a produced evaluation, then the latest
 evaluated one, so a date with a product never reports an older rejection. A planned
 (final) keogram's axis is the retained planned axis; a segment keogram's axis is
 recomputed from its retained gap options and lineage. Star trails have no axis.
-Other outputs are every other published output of the same retained period,
-window and part: other definitions, revisions or reevaluations, current or not.
-They are not predecessors, and no predecessor or successor is recorded or
-inferred. A product without a current pointer is only "not current". A later
-evaluation can record no product, and a publication can precede its
+Other outputs share the kind, scope, retained period, window and part.
+They can come from other definitions, revisions or re-evaluations and include
+both current and superseded publications. The catalog records these outputs
+without a predecessor or successor relationship. A product without a current
+pointer is only "not current". A later evaluation can record no product, and a
+publication can precede its
 evaluation, so the detail page claims another current output only when one is
 listed.
 
@@ -171,36 +197,37 @@ unchanged product answers `If-None-Match` with 304. Byte ranges are supported.
 
 ## Archive pages
 
-The archive pages read the same projections and require `OperationsReadV1`.
-They never start, retry or regenerate a product.
+The archive pages require `OperationsReadV1` and use the same read-only
+still-product projections.
 
 | Page | Nightly product behavior |
 | --- | --- |
 | `/archive/calendar` | In the sunrise-period view, S (star trail), K (keogram) and D (daily summary) show produced, partial, evaluated without a product, recorded only under another period, pending, not generated or unavailable. An S or K badge is partial when only hourly products exist, and it then also keeps a recorded daily evaluation's disposition and reason; a D badge is partial when the summary was produced with gaps in its sampled coverage or with excluded sources. A badge counts only the sunrise period its date resolves to now; evaluations retained under another period of that date are named, never counted. T (time-lapse) is read from the time-lapse store of that date: produced when the daily video is published, partial when hourly videos exist without a final daily video, pending while a job is queued or working, evaluated without a video, not yet generated when no job is recorded, or unavailable when that store cannot be read. The month summary counts the nights with a produced daily video. The legacy noon view hides these badges and links to the sunrise view. |
 | `/archive/day/{yyyy-MM-dd}` | One equal-sized thumbnail tile per kind, built from the recorded daily evaluation of the displayed period; the preview keeps its aspect ratio inside the tile. A produced tile opens a viewer with the larger preview beside its details: recorded facts, hourly evaluations, and the product detail and download links. A tile without a nightly product but with hourly evaluations opens their list, and an unproduced tile states the recorded disposition. A preview that cannot be read is stated in the tile and the viewer, with nothing substituted. Frame spans that cross a local date carry both dates, and a span or hour that crosses a daylight-saving change carries its offsets. Evaluations retained under another period of the same report date are listed separately with that period's site and UTC boundaries. No capture image is substituted for a product. |
-| `/archive/products` | The generated products library: one card per recorded daily evaluation, or retained generation attempt, of a whole sunrise period, star trails first within a report date, newest report date first. A card shows the exact preview kept at its aspect ratio, or a placeholder and the recorded reason when the period has no nightly product, which a partial card keeps beside its hourly count; its sources, frame span (or period span) in the period's own time zone, state, hourly counts, observing-day link and automation definition and revision. A card whose period is not the one the calendar resolves its date to names that period's site and UTC boundaries and says so; the product is still listed as recorded. Hourly products and periods still in progress stay on the observing day page. Product type, status and observing day filters and the page position are URL state. The type filter offers time-lapses, star trails, keograms and daily summaries, and the status filter offers produced, partial, not produced, running and stalled. Running is recorded generation that is queued or executing; a card for it shows the attempt and its start time in place of a product, even when an earlier evaluation of the period produced one. Stalled is a retained attempt that was interrupted or that failed without a settled evaluation, or queued work whose automation or definition is disabled. A daily summary produced with gaps in its sampled coverage or with excluded sources is partial. Daily time-lapses are listed from the time-lapse store in their own section of the page, shown when the time-lapse type or no type is selected, with the same statuses: a published daily video links to its detail page, a queued daily job says how many of its hourly segments have finished, and that store is paged by its own position in the URL ([time-lapse generation](time-lapse-generation.md)). A filter value that is not a generated product type or a recorded state is named in a notice and lists nothing. An empty older page returns to the newest page rather than claiming no product matches. The retained outputs table is the second view, `?view=retained`; links that carry its role, kind, availability, recipe, cursor or page size open it unchanged, and a retained output's detail page returns to it. |
-| `/archive/products/nightly/{productId}` | The exact published product: preview, source period and window, admitted frame span, selection, lineage and direct-source counts, integration, recipe, variant, automation run, algorithms, whether a current pointer names it, and every other published output of its period, window and part. A planned keogram axis is linear in clock time and hatches its gaps; a segment axis labels only actual frame columns; a keogram without a recorded axis draws no markers. Long source and gap lists name how many they omit. |
+| `/archive/products` | The generated products library: one card per product kind and retained sunrise period, showing the preferred daily evaluation or a retained generation attempt, star trails first within a report date, newest report date first. A card shows the exact preview kept at its aspect ratio, or a placeholder and the recorded reason when the period has no nightly product, which a partial card keeps beside its hourly count; its sources, frame span (or period span) in the period's own time zone, state, hourly counts, observing-day link and automation definition and revision. A card whose period is not the one the calendar resolves its date to names that period's site and UTC boundaries and says so; the product is still listed as recorded. Hourly products and periods still in progress stay on the observing day page. Product type, status and observing day filters and the page position are URL state. The type filter offers time-lapses, star trails, keograms and daily summaries, and the status filter offers produced, partial, not produced, running and stalled. Running is recorded generation that is queued or executing; a card for it shows the attempt and its start time when available, even when an earlier evaluation of the period produced a product. Stalled is a retained attempt that was interrupted or that failed without a settled evaluation, or queued work whose automation or definition is disabled. A daily summary produced with gaps in its sampled coverage or with excluded sources is partial. Daily time-lapses are listed from the time-lapse store in their own section of the page, shown when the time-lapse type or no type is selected, with the same statuses: a published daily video links to its detail page, a queued daily job says how many of its hourly segments have finished, and that store is paged by its own position in the URL ([time-lapse generation](time-lapse-generation.md)). Unsupported product types and statuses show a notice in place of results. When the search reaches an empty older page, it offers a **Newest products** link. The retained outputs table is the second view, `?view=retained`; links that carry its role, kind, availability, recipe, cursor or page size open it unchanged, and a retained output's detail page returns to it. |
+| `/archive/products/nightly/{productId}` | The exact published product: preview, source period and window, admitted frame span, selection, lineage and direct-source counts, integration, recipe, variant, automation run, algorithms, whether a current pointer names it, and other published outputs of the same kind, scope, period, window and part. A planned keogram axis is linear in clock time and hatches its gaps; a segment axis labels only actual frame columns; a keogram without a recorded axis draws no markers. Long source and gap lists name how many they omit. |
 
 When the store cannot be read, the calendar and day page say the nightly status
 is unavailable rather than showing the products as missing, and the library says
-generated products are unavailable and offers a retry. Final cards count
-the segment products they composed; frame counts come from the lineage on the
-detail page.
+generated products are unavailable and offers a retry. Final keogram and
+star-trail cards count segment products. Daily-summary cards count admitted
+previews. Frame counts on the detail page come from lineage.
 
 ## Time-lapses and the time-lapse sample
 
 Hourly and daily time-lapses are generated products with their own store,
 detail page and runbook: see [time-lapse generation](time-lapse-generation.md).
-The observing-day page lists the recorded time-lapse jobs of the displayed
-period with each job's state, a link to every published video and a retry for a
-failed or unavailable job. The calendar's T badge and the library's time-lapse
-section read the same store. A period with no recorded job says whether no
-time-lapse was requested, generation is disabled on this CameraAgent, or the
-state could not be read.
+The observing-day page lists time-lapse jobs for the report date. Each
+top-level job shows its state and links to its published video when available.
+Failed or unavailable top-level jobs offer **Retry retained inputs**, which
+requires local owner access and `OperationsMutateV1`. The page lists hourly
+segments created for a daily video separately. The calendar's T badge and the
+library's time-lapse section read the same store. The page also reports whether
+a time-lapse was requested, generation is disabled or its state is unavailable.
 
-For player development an operator may also configure a stand-in file. It is
-offered only for a period with no recorded time-lapse job, or when the
-time-lapse state cannot be read:
+For player development an operator may also configure a stand-in file. The
+sunrise day page offers it when the loaded day view has no time-lapse jobs to
+display.
 
 ```json
 "CameraAgent": {
@@ -227,7 +254,7 @@ and never cached as one. Its tile opens the player in the same viewer. Large sam
 ## Reproducible qualification
 
 `FullDayStillProductQualificationTests` uses actual 640×640 RGGB VirtualSky
-output and the verified 119,625-row production catalog. Its fixed site is
+output and the verified 119,613-row production catalog. Its fixed site is
 35.347° N, 113.878° W, America/Phoenix, starting October 12, 2026. It resolves
 both sunrise boundaries through shared Astronomy and retains every actual raw
 capture and published fixed preview. The bounded exposure recipe is documented
@@ -313,12 +340,11 @@ count is null and presented as unavailable, never as zero, because no verified
 event-classification input feeds this summary; local detection candidates are
 not confirmed events.
 
-Before a linked keogram or star-trail enters the summary, the generator verifies
-its publication. If verification fails, generation records no summary and does
-not publish one with the link omitted. The error log identifies the report date
-and product id. No final failure status is persisted, so each later scheduled
-or manual run retries the summary and rechecks the same linked product until its
-publication verifies.
+Before a linked keogram or star trail enters the summary, the generator verifies
+its Silo publication. A verification failure fails the automation attempt before
+it can publish a summary or settle a new window evaluation. The error log
+identifies the report date and product ID. A later scheduled or manual run
+verifies the linked publications selected for that run.
 
 Coverage counts five-minute bins containing an admitted exposure start, including
 a possible shorter final bin. This measures sampling, not continuous exposure,
@@ -326,28 +352,20 @@ expected cadence or quality. The denominator is the whole sunrise-to-sunrise
 period, so a night-only capture schedule normally produces Partial sampling
 even when every planned night exposure succeeded. Missing bins or excluded sources make the produced
 summary Partial in all archive views. Empty admission records Not produced with
-no substitute image. Every bin populated is Produced, without a claim of
-continuous capture. The representative exposure duration is labeled separately.
+no substitute image. Produced requires an exposure start in every bin and zero
+excluded sources. The representative exposure duration is labeled separately.
 
 Only the representative payload is restored; metadata is bounded at 4,096
 candidates and 1,024 linked products. More than 4,096 preview candidates rejects
 the whole window; it does not downsample or silently truncate. For a 24-hour
-period this bound corresponds to an average interval of about 21.1 seconds;
-the 25-second sample cadence has limited headroom, especially if each capture
-publishes multiple matching previews. Re-evaluating unchanged over-bound input
-remains Rejected. Higher-cadence support needs a separately bounded metadata
+period this bound corresponds to an average interval of about 21.1 seconds.
+The 25-second sample cadence has limited headroom at one candidate per capture.
+Re-evaluating unchanged over-bound input remains Rejected. Higher-cadence
+support needs a separately bounded metadata
 strategy, not an arbitrary increase to the guard. Capture and linked-product identities form
 the ordered immediate lineage. Facts, sources and occurrence bind the output
 identity. Unchanged retries verify the immutable publication; changed captures,
 exclusions or linked products publish a new identity while preserving prior
 outputs. A link is a snapshot of a published product, not a mutable latest pointer.
 
-The schema-3 reader advances the existing `minimum-compatible-revision` image
-boundary to `ead49e46a3705a507f7a08aa5c8a2a46dcb58e3c`. This makes existing
-installers take their paired SQLite checkpoint before adoption; `state-contracts`
-alone is descriptive in the current installer. The frozen previous-release SQL
-images are unchanged. Only the nightly catalog version marker and the two
-extended table constraints are declared as snapshot-rollback exceptions. Rollback
-restores the paired schema-2 checkpoint; a schema-2 binary does not open schema 3.
-This preserves the existing upgrade-checkpoint policy and its documented scope,
-without adding reverse migrations or changing the filesystem layout.
+The installer lifecycle starts with the [0.10.0-beta.1 state contract](../hvo-install-contract.md#cameraagent-state-contract-baseline).

@@ -5,6 +5,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.TimeSync;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "TimeSync")]
 public sealed class GpsTimeReaderTests
 {
     private static readonly DateTimeOffset Now = new(2026, 11, 12, 12, 0, 0, TimeSpan.Zero);
@@ -180,13 +181,88 @@ public sealed class GpsTimeReaderTests
         using var cancellation = new CancellationTokenSource();
         var second = reader.ReadAsync(queued, cancellation.Token);
         await cancellation.CancelAsync().ConfigureAwait(false);
-        await Assert.ThrowsAsync<OperationCanceledException>(() => second).ConfigureAwait(false);
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => second).ConfigureAwait(false);
         Assert.AreEqual(0L, queued.Position);
         time.Advance(GpsTimeReader.ReadTimeout);
         await first.ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
         Assert.AreEqual(GpsSignalState.Missing, reader.GetStatus().State);
         await reader.ReadAsync(queued, CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(GpsSignalState.Available, reader.GetStatus().State);
+    }
+
+    [TestMethod]
+    public async Task ReadAfterDispose_ThrowsWithoutConsumingOrDisposingCallerStream()
+    {
+        using var reader = CreateReader(new FakeTimeProvider(Now));
+        using var seed = Source(Rmc(), Gga());
+        await reader.ReadAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        reader.ObserveSimulatedPps();
+        var before = reader.GetStatus();
+        Assert.AreEqual(GpsSignalState.Available, before.State);
+        reader.Dispose();
+
+        foreach (var token in new[] { CancellationToken.None, new CancellationToken(canceled: true) })
+        {
+            using var source = Source(Rmc());
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => reader.ReadAsync(source, token)).ConfigureAwait(false);
+            AssertUnavailable(reader.GetStatus());
+            Assert.AreEqual(0L, source.Position);
+            Assert.IsTrue(source.CanRead);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DisposeWithOutstandingReads_ReleasesActiveAndAllQueuedWithoutTouchingTheirStreams(bool callerCancels)
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        using var cancellation = new CancellationTokenSource();
+        using var active = new DelayedCancellationStream();
+        using var queued = Source(Rmc());
+        var first = reader.ReadAsync(active, cancellation.Token);
+        var waiters = Enumerable.Range(0, 8).Select(_ => reader.ReadAsync(queued, CancellationToken.None)).ToArray();
+        Assert.IsFalse(first.IsCompleted);
+        Assert.IsTrue(waiters.All(task => !task.IsCompleted));
+        if (callerCancels) await cancellation.CancelAsync().ConfigureAwait(false);
+        reader.Dispose();
+        active.Finish.TrySetResult();
+        if (callerCancels)
+        {
+            var canceled = await Assert.ThrowsAsync<OperationCanceledException>(
+                () => first.WaitAsync(GpsTimeReader.ReadTimeout)).ConfigureAwait(false);
+            Assert.AreEqual(cancellation.Token, canceled.CancellationToken);
+        }
+        else
+        {
+            var disposed = await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => first.WaitAsync(GpsTimeReader.ReadTimeout)).ConfigureAwait(false);
+            Assert.EndsWith(nameof(GpsTimeReader), disposed.ObjectName, StringComparison.Ordinal);
+        }
+        foreach (var waiter in waiters)
+        {
+            var disposed = await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => waiter.WaitAsync(GpsTimeReader.ReadTimeout)).ConfigureAwait(false);
+            Assert.EndsWith(nameof(GpsTimeReader), disposed.ObjectName, StringComparison.Ordinal);
+        }
+        Assert.AreEqual(0L, queued.Position);
+        Assert.IsTrue(active.CanRead);
+        AssertUnavailable(reader.GetStatus());
+    }
+
+    [TestMethod]
+    public async Task DisposeWithOutstandingReads_PreservesIndependentStreamFailure()
+    {
+        using var reader = CreateReader(new FakeTimeProvider(Now));
+        using var active = new DelayedCancellationStream();
+        var read = reader.ReadAsync(active, CancellationToken.None);
+        reader.Dispose();
+        var original = new InvalidOperationException("Independent stream failure during cancellation.");
+        active.Finish.SetException(original);
+        var result = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => read.WaitAsync(GpsTimeReader.ReadTimeout)).ConfigureAwait(false);
+        Assert.AreSame(original, result);
+        AssertUnavailable(reader.GetStatus());
     }
 
     [TestMethod]
@@ -406,48 +482,101 @@ public sealed class GpsTimeReaderTests
     }
 
     [TestMethod]
-    [DataRow("io")]
-    [DataRow("timeout")]
-    [DataRow("access")]
-    [DataRow("disposed")]
-    [DataRow("canceled")]
-    public async Task ExpectedTransportFailure_ClearsEveryEvidenceFieldAndReadGateRecovers(string failure)
-    {
-        using var reader = CreateReader(new FakeTimeProvider(Now));
-        await reader.ReadAsync(Source(Rmc(), Gga()), CancellationToken.None).ConfigureAwait(false);
-        reader.ObserveSimulatedPps();
-        using var broken = new FaultingStream(TransportFailure(failure));
-        await reader.ReadAsync(broken, CancellationToken.None).ConfigureAwait(false);
-        var status = reader.GetStatus();
-        Assert.AreEqual(GpsSignalState.Unavailable, status.State);
-        Assert.IsNull(status.Utc);
-        Assert.IsNull(status.LastSentenceUtc);
-        Assert.IsNull(status.ArrivalOffset);
-        Assert.IsNull(status.FixQuality);
-        Assert.IsNull(status.Satellites);
-        Assert.IsNull(status.LastPpsUtc);
-        Assert.AreEqual(GpsSignalState.Missing, status.PpsState);
-        Assert.IsFalse(status.CanVerifyClock);
-        Assert.IsTrue(broken.CanRead, "The caller still owns the stream.");
-        await reader.ReadAsync(Source(Gga()), CancellationToken.None).ConfigureAwait(false);
-        Assert.AreEqual(GpsSignalState.Missing, reader.GetStatus().State);
-        await reader.ReadAsync(Source(Rmc()), CancellationToken.None).ConfigureAwait(false);
-        Assert.AreEqual(GpsSignalState.Available, reader.GetStatus().State);
-        Assert.AreEqual(TimeSpan.Zero, reader.GetStatus().ArrivalOffset);
-    }
-
-    [TestMethod]
-    [DataRow("canceled", false)]
-    [DataRow("canceled", true)]
     [DataRow("io", false)]
     [DataRow("timeout", false)]
     [DataRow("access", false)]
     [DataRow("disposed", false)]
-    public async Task CallerCancellation_WinsOverTransportCancellationAndDeadline(string failure, bool deadlineAlsoExpires)
+    [DataRow("canceled", false)]
+    [DataRow("io", true)]
+    [DataRow("disposed", true)]
+    public async Task ExpectedTransportFailure_ClearsEveryEvidenceFieldAndReadGateRecovers(string failure, bool deadlineAlsoExpires)
     {
         var time = new FakeTimeProvider(Now);
         using var reader = CreateReader(time);
+        await reader.ReadAsync(Source(Rmc(), Gga()), CancellationToken.None).ConfigureAwait(false);
+        reader.ObserveSimulatedPps();
+        using var broken = new FaultingStream(TransportFailure(failure), () =>
+        {
+            if (deadlineAlsoExpires)
+            {
+                time.Advance(GpsTimeReader.ReadTimeout);
+            }
+        });
+        await reader.ReadAsync(broken, CancellationToken.None).ConfigureAwait(false);
+        AssertUnavailable(reader.GetStatus());
+        Assert.IsTrue(broken.CanRead, "The caller still owns the stream.");
+        await reader.ReadAsync(Source(Gga()), CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(GpsSignalState.Missing, reader.GetStatus().State);
         await reader.ReadAsync(Source(Rmc()), CancellationToken.None).ConfigureAwait(false);
+        var recovered = reader.GetStatus();
+        Assert.AreEqual(GpsSignalState.Available, recovered.State);
+        Assert.AreEqual(Now - time.GetUtcNow(), recovered.ArrivalOffset);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CallerCancellation_WithoutIndependentFaultRetainsEvidence(bool deadlineAlsoExpires)
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        using var seed = Source(Rmc(), Gga());
+        await reader.ReadAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        reader.ObserveSimulatedPps();
+        var before = reader.GetStatus();
+        using var cancellation = new CancellationTokenSource();
+        using var canceled = new WaitingStream(() =>
+        {
+            cancellation.Cancel();
+            if (deadlineAlsoExpires)
+            {
+                time.Advance(GpsTimeReader.ReadTimeout);
+            }
+        });
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => reader.ReadAsync(canceled, cancellation.Token)).ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        Assert.AreEqual(before, reader.GetStatus());
+        Assert.IsTrue(canceled.CanRead);
+
+        using var followUp = Source(Gga());
+        var followUpRead = reader.ReadAsync(followUp, CancellationToken.None);
+        Assert.IsTrue(followUpRead.IsCompleted, "Caller cancellation should release the read gate.");
+        await followUpRead.ConfigureAwait(false);
+        Assert.AreEqual(followUp.Length, followUp.Position);
+    }
+
+    [TestMethod]
+    public async Task CallerCancellation_BetweenReadsStopsBeforeReadingAgain()
+    {
+        using var reader = CreateReader(new FakeTimeProvider(Now));
+        using var seed = Source(Rmc(), Gga());
+        await reader.ReadAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        reader.ObserveSimulatedPps();
+        var before = reader.GetStatus();
+        using var cancellation = new CancellationTokenSource();
+        using var source = new CancelAfterReadStream(cancellation.Cancel);
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => reader.ReadAsync(source, cancellation.Token)).ConfigureAwait(false);
+
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        Assert.AreEqual(1L, source.Position);
+        Assert.AreEqual(before, reader.GetStatus());
+    }
+
+    [TestMethod]
+    [DataRow("io", false)]
+    [DataRow("io", true)]
+    [DataRow("timeout", false)]
+    [DataRow("access", false)]
+    [DataRow("disposed", false)]
+    public async Task CallerCancellation_WithIndependentTransportFaultClearsEvidence(string failure, bool deadlineAlsoExpires)
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        using var seed = Source(Rmc(), Gga());
+        await reader.ReadAsync(seed, CancellationToken.None).ConfigureAwait(false);
+        reader.ObserveSimulatedPps();
         using var cancellation = new CancellationTokenSource();
         using var broken = new FaultingStream(TransportFailure(failure), () =>
         {
@@ -457,9 +586,12 @@ public sealed class GpsTimeReaderTests
                 time.Advance(GpsTimeReader.ReadTimeout);
             }
         });
-        await Assert.ThrowsAsync<OperationCanceledException>(() => reader.ReadAsync(broken, cancellation.Token)).ConfigureAwait(false);
-        Assert.AreEqual(GpsSignalState.Available, reader.GetStatus().State);
-        await reader.ReadAsync(Source(Rmc()), CancellationToken.None).ConfigureAwait(false);
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() => reader.ReadAsync(broken, cancellation.Token)).ConfigureAwait(false);
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        AssertUnavailable(reader.GetStatus());
+        Assert.IsTrue(broken.CanRead, "The caller still owns the stream.");
+        using var recovery = Source(Rmc());
+        await reader.ReadAsync(recovery, CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(GpsSignalState.Available, reader.GetStatus().State);
     }
 
@@ -478,6 +610,19 @@ public sealed class GpsTimeReaderTests
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => reader.ReadAsync(unexpected, CancellationToken.None)).ConfigureAwait(false);
         await reader.ReadAsync(Source(Rmc()), CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(GpsSignalState.Available, reader.GetStatus().State);
+    }
+
+    private static void AssertUnavailable(GpsTimeStatus status)
+    {
+        Assert.AreEqual(GpsSignalState.Unavailable, status.State);
+        Assert.IsNull(status.Utc);
+        Assert.IsNull(status.LastSentenceUtc);
+        Assert.IsNull(status.ArrivalOffset);
+        Assert.IsNull(status.FixQuality);
+        Assert.IsNull(status.Satellites);
+        Assert.IsNull(status.LastPpsUtc);
+        Assert.AreEqual(GpsSignalState.Missing, status.PpsState);
+        Assert.IsFalse(status.CanVerifyClock);
     }
 
     private static Exception TransportFailure(string failure) => failure switch
@@ -556,6 +701,86 @@ public sealed class GpsTimeReaderTests
     public void ScriptedUtcWindow_RefusesReversedBounds()
         => Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new GpsUtcWindow(Now, Now.AddTicks(-1)));
 
+    [TestMethod]
+    public void PpsUncertaintyIncludesTimeSpentSamplingHostUtc()
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        var low = time.GetTimestamp();
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        reader.ObserveRisingEdge(low, time.GetTimestamp());
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Rmc() + "\n"));
+
+        time.UtcReadDuration = TimeSpan.FromMilliseconds(7);
+        Assert.AreEqual(TimeSpan.FromMilliseconds(22), reader.GetStatus().PpsUncertainty);
+    }
+
+    [TestMethod]
+    public void FractionalFixesUpdateNmeaWithoutRebasingOrRefreshingThePairedPulse()
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        var low = time.GetTimestamp();
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        reader.ObserveRisingEdge(low, time.GetTimestamp());
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Rmc() + "\n"));
+        var whole = reader.GetStatus();
+        Assert.AreEqual(TimeSpan.FromMilliseconds(-10), whole.PpsOffset);
+
+        foreach (var (utc, advance) in new[] { ("120000.2", 250), ("120000.4", 200) })
+        {
+            time.Advance(TimeSpan.FromMilliseconds(advance));
+            reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Sentence($"GNRMC,{utc},A,,,,,,,121126,,,A") + "\n"));
+            var fractional = reader.GetStatus();
+            Assert.IsTrue(fractional.CanVerifyClock);
+            Assert.AreEqual(time.GetUtcNow(), fractional.LastSentenceUtc);
+            Assert.AreEqual(TimeSpan.FromMilliseconds(-60), fractional.ArrivalOffset);
+            Assert.AreEqual(whole.PpsOffset, fractional.PpsOffset);
+            Assert.AreEqual(whole.PpsUncertainty, fractional.PpsUncertainty);
+            Assert.AreEqual(whole.PpsMeasuredUtc, fractional.PpsMeasuredUtc);
+        }
+        Assert.AreEqual(Now.AddMilliseconds(400), reader.GetStatus().Utc);
+
+        time.Advance(GpsTimeReader.StaleAfter - TimeSpan.FromMilliseconds(450));
+        var expired = reader.GetStatus();
+        Assert.AreEqual(GpsSignalState.Available, expired.State);
+        Assert.IsFalse(expired.CanVerifyClock);
+    }
+
+    [TestMethod]
+    [DataRow("120000.2", "V")]
+    [DataRow("120001.2", "A")]
+    public void FractionalRmcWithoutAValidFixForThePairedSecondRevokesPps(string utc, string fix)
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        reader.ObserveRisingEdge(time.GetTimestamp(), time.GetTimestamp());
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Rmc() + "\n"));
+        Assert.IsTrue(reader.GetStatus().CanVerifyClock);
+
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Sentence($"GNRMC,{utc},{fix},,,,,,,121126,,,A") + "\n"));
+        Assert.IsFalse(reader.GetStatus().CanVerifyClock);
+    }
+
+    [TestMethod]
+    public void PpsExpiresFromTheEdgeWhileTheFollowingRmcIsStillFresh()
+    {
+        var time = new FakeTimeProvider(Now);
+        using var reader = CreateReader(time);
+        reader.ObserveRisingEdge(time.GetTimestamp(), time.GetTimestamp());
+        time.Advance(TimeSpan.FromMilliseconds(400));
+        reader.ConsumeSerialBytes(Encoding.ASCII.GetBytes(Rmc() + "\n"));
+        time.Advance(GpsTimeReader.StaleAfter - TimeSpan.FromMilliseconds(401));
+        Assert.IsTrue(reader.GetStatus().CanVerifyClock);
+
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        var gps = reader.GetStatus();
+        Assert.AreEqual(GpsSignalState.Available, gps.State);
+        Assert.AreEqual(GpsSignalState.Stale, gps.PpsState);
+        Assert.IsNull(gps.PpsOffset);
+        Assert.IsFalse(gps.CanVerifyClock);
+    }
+
     private static GpsTimeReader CreateReader(TimeProvider time)
         => new(time, new GpsUtcWindow(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
             new DateTimeOffset(2027, 12, 31, 23, 59, 59, TimeSpan.Zero)));
@@ -582,7 +807,12 @@ public sealed class GpsTimeReaderTests
         private readonly ExposureTestTimeProvider _inner = new(start);
         private TimeSpan _wallOffset;
         public override long TimestampFrequency => _inner.TimestampFrequency;
-        public override DateTimeOffset GetUtcNow() => _inner.GetUtcNow() + _wallOffset;
+        internal TimeSpan UtcReadDuration { get; set; }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (UtcReadDuration > TimeSpan.Zero) Advance(UtcReadDuration);
+            return _inner.GetUtcNow() + _wallOffset;
+        }
         public override long GetTimestamp() => _inner.GetTimestamp();
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
             => _inner.CreateTimer(callback, state, dueTime, period);
@@ -590,12 +820,42 @@ public sealed class GpsTimeReaderTests
         internal void AdjustTime(DateTimeOffset utc) => _wallOffset = utc - _inner.GetUtcNow();
     }
 
-    private sealed class WaitingStream : MemoryStream
+    private sealed class DelayedCancellationStream : MemoryStream
+    {
+        internal TaskCompletionSource Finish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+                return 0;
+            }
+            finally
+            {
+                // Hold the read gate during cancellation until the test has also disposed the reader.
+                await Finish.Task.ConfigureAwait(false);
+            }
+        }
+    }
+
+    private sealed class WaitingStream(Action? beforeWait = null) : MemoryStream
     {
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            beforeWait?.Invoke();
             await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
             return 0;
+        }
+    }
+
+    private sealed class CancelAfterReadStream(Action cancel) : MemoryStream("xx"u8.ToArray())
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var count = Read(buffer.Span);
+            cancel();
+            return ValueTask.FromResult(count);
         }
     }
 

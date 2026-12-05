@@ -1,0 +1,1 @@
+- Silo CameraAgent reinstall resumes capture when uninstall still owns the pause and preserves operator and first-boot pauses. New installations create owner-only certificate directories so confirmed purge can remove the instance. (#2075)

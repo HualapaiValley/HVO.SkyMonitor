@@ -1,0 +1,64 @@
+{
+  "areaGroups": [
+    [
+      "Capture",
+      "Capture.Processing",
+      "Configuration",
+      "Options",
+      "Services",
+      "Sqlite",
+      "Storage",
+      "Telemetry",
+      "TimeLapses",
+      "Ui"
+    ],
+    [
+      "Automation",
+      "Capture.Focus",
+      "Diagnostics",
+      "Endpoints",
+      "Modules.Zwo",
+      "Orbital",
+      "OrbitalPlanning",
+      "SiteProfile"
+    ],
+    [
+      "Capture.Calibration",
+      "Capture.Exposure",
+      "Deployment",
+      "DeploymentLocation",
+      "Environmental",
+      "Hosting",
+      "NightlyProducts",
+      "Operations",
+      "RawIngress",
+      "Scheduling",
+      "TestInfrastructure",
+      "Transients"
+    ],
+    [
+      "Capture.Distribution",
+      "Cli",
+      "Gallery",
+      "Modules.VirtualSky",
+      "OpticalCalibration",
+      "Silo",
+      "SkyMap",
+      "SpaceWeather",
+      "TimeSync"
+    ]
+  ],
+  "methodGroup": {
+    "area": "Capture.Processing",
+    "shard": "cameraagent-shard-2",
+    "class": "HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing.ProcessingGraphOperationsTests",
+    "methods": [
+      "AnnotationScalarActivationChangesPixelsAndRollbackReconstructsOldRevision",
+      "FailedRetryHistoryDownloadsOnlyWhileItsOriginalOutputsAreProvenRetained",
+      "LegacyVirtualSkyFitUsesPredictionAndPreservesExistingConsumers",
+      "RequiredTelemetryReportsUnavailableAstrometryAndKeepsSiloProducts",
+      "SceneScalarEditChangesItsExistingOutputAndRollbackReconstructsOriginal",
+      "ShippedCloudProfileRetainsVirtualSkyEvidenceAndIsolatesUnavailableReference"
+    ]
+  }
+}

@@ -12,7 +12,7 @@ public sealed record CameraAgentCaptureTrails(
     string? Reason = null)
 {
     public const string SchemaVersion = "cameraagent-capture-trails-v1";
-    public const int MaximumTrails = 32;
+    public const int MaximumTrails = TransientTrailPresentation.MaximumTrails;
 }
 
 /// <summary>Geometry and conversion are authenticated by their retained extraction/source identities.</summary>

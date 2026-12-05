@@ -8,9 +8,26 @@ namespace HVO.SkyMonitor.Processing.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Transients")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 public sealed class TransientTrailPresentationTests
 {
+    [TestMethod]
+    public void Retains48MeasuredTrailsAndRejects49()
+    {
+        var source = TransientTestData.CreateDetectorSource(CameraPixelFormat.Mono16);
+        var input = TransientDetectorInputFactory.Create(source.Artifact, source.Source, source.Levels).Input!;
+        var geometry = new TransientGeometryV1(source.Source.EvidenceId, input.Descriptor.Layout.Width,
+            input.Descriptor.Layout.Height, new(0, 0, 2, 2), [new(0.5, 0.5), new(1.5, 1.5)]);
+        var trail = new TransientMeasuredTrail(geometry, input.Descriptor, false);
+        var identity = new string('A', 64);
+        var payload = TransientTrailPresentation.CreatePayload(identity, input.Descriptor.Layout.Width,
+            input.Descriptor.Layout.Height, Enumerable.Repeat(trail, 48).ToArray());
+        Assert.HasCount(48, payload.Segments);
+        Assert.ThrowsExactly<ArgumentException>(() => TransientTrailPresentation.CreatePayload(identity,
+            input.Descriptor.Layout.Width, input.Descriptor.Layout.Height, Enumerable.Repeat(trail, 49).ToArray()));
+    }
+
     [TestMethod]
     [DataRow("single-point")]
     [DataRow("duplicate")]

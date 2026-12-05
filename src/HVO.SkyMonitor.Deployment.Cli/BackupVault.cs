@@ -26,13 +26,19 @@ internal sealed record BackupRecord(
 {
     public const int CurrentSchemaVersion = 1;
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SiloBackupPoint? Silo { get; init; }
+
     /// <summary>Whether this is a record this installer writes, for the archive it names.</summary>
     public bool IsValid(string name)
         => SchemaVersion == CurrentSchemaVersion && string.Equals(Name, name, StringComparison.Ordinal) &&
            BackupVaultFiles.IsName(name) && InstanceId != Guid.Empty && OperationId != Guid.Empty &&
-           ArchiveLength > 0 && TotalBytes >= 0 && Entries >= 0 && RuntimeUid != 0 &&
+           ArchiveLength > 0 && TotalBytes >= 0 && Entries >= 0 && RuntimeUid != 0 && (Silo is null || Silo.IsValid()) &&
            ArchiveSha256 is { Length: 64 } && ArchiveSha256.All(static character => character is (>= '0' and <= '9') or (>= 'a' and <= 'f')) &&
            string.Equals(Name, BackupVaultFiles.NameFor(InstanceId, CreatedUtc, OperationId), StringComparison.Ordinal);
+
+    public string ReceiptSha256() => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+        JsonSerializer.SerializeToUtf8Bytes(this, BackupVaultJsonContext.Default.BackupRecord)));
 }
 
 /// <summary>An unfinished archive, its byte count, and whether its publication record already exists.</summary>
@@ -91,19 +97,32 @@ internal interface IBackupVault
 
 internal static class BackupVault
 {
+    private static readonly AsyncLocal<Func<string, IBackupVault>?> VaultOverride = new();
+
     /// <summary>The vault's folder under the product root.</summary>
     public const string FolderName = "backups";
 
-    /// <summary>Replaces the vault a lifecycle command uses, given the product root. Tests set it; production leaves it unset.</summary>
-    internal static Func<string, IBackupVault>? Override { get; set; }
+    /// <summary>Lets tests replace the backup vault factory, which receives the product root.</summary>
+    /// <remarks>
+    /// <see cref="AsyncLocal{T}"/> isolates override changes across sibling async flows. Child tasks started within the
+    /// override scope inherit its value through normal <see cref="ExecutionContext"/> flow. Reset the override to
+    /// <see langword="null"/> in a <c>finally</c> block to restore the default.
+    /// </remarks>
+    internal static Func<string, IBackupVault>? Override
+    {
+        get => VaultOverride.Value;
+        set => VaultOverride.Value = value;
+    }
 
     /// <summary>The vault of <paramref name="request"/>'s product root, <c>&lt;product-root&gt;/backups</c>.</summary>
     public static IBackupVault For(LifecycleRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return Override?.Invoke(request.ProductRoot)
-               ?? new OwnerBackupVault(new BackupVaultFiles(Path.Combine(request.ProductRoot, FolderName)));
+        return ForProductRoot(request.ProductRoot);
     }
+
+    internal static IBackupVault ForProductRoot(string root) =>
+        Override?.Invoke(root) ?? new OwnerBackupVault(new BackupVaultFiles(Path.Combine(root, FolderName)));
 }
 
 /// <summary>

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.Processing;
@@ -59,21 +60,8 @@ internal sealed record DurableCaptureProduct(
     string? ProductSchemaVersion,
     string? ContentIdentitySha256,
     string AvailabilityState = "Available",
-    string? AvailabilityReason = null);
-
-internal sealed record DurableProcessingEvidence(
-    string OutputIdentitySha256,
-    Guid ArtifactId,
-    Guid CaptureId,
-    FrameArtifactRole Role,
-    string PayloadRelativePath,
-    string SidecarRelativePath,
-    byte[] EvidenceJson,
-    long CommittedUnixMilliseconds,
-    string AvailabilityState,
-    string? AvailabilityReason,
-    long? UnavailableUnixMilliseconds = null,
-    string? QuarantineRelativePath = null);
+    string? AvailabilityReason = null,
+    DateTimeOffset CommittedUtc = default);
 
 internal sealed record ProcessingLifecycleOperation(
     string OperationId,
@@ -87,22 +75,7 @@ internal sealed record ProcessingLifecycleOperation(
     long PlannedUnixMilliseconds = 0,
     string Phase = "planned");
 
-internal sealed record ProcessingEvidencePage(
-    IReadOnlyList<DurableProcessingEvidence> Items,
-    string? NextOutputIdentitySha256);
-
-internal sealed record ProcessingExpirationPage(
-    IReadOnlyList<DurableProcessingEvidence> Items,
-    long? NextTimestamp,
-    string? NextOutputIdentitySha256);
-
-internal sealed record ProcessingLifecyclePage(
-    IReadOnlyList<ProcessingLifecycleOperation> Items,
-    string? NextOperationId);
-
 internal sealed record ProcessingAvailabilityInventory(long MissingCount, long QuarantinedCount);
-internal sealed record ProcessingDiagnostic(long DiagnosticId, string? QuarantineRelativePath, long RecordedUnixMilliseconds);
-internal sealed record ProcessingDiagnosticPage(IReadOnlyList<ProcessingDiagnostic> Items, long? NextRecordedUnixMilliseconds, long? NextDiagnosticId);
 
 internal enum UnavailableNodeResolution { None, Reexecute, Terminal }
 internal sealed record UnavailableOutputTransition(bool Reactivated);
@@ -168,10 +141,6 @@ internal sealed record DurableGalleryProcessingNodeDetail(
     IReadOnlyList<DurableProcessingNodeInput>? Inputs,
     bool InputsTruncated);
 
-internal sealed record DurableRawProcessingInput(
-    ReconstructionDescriptor Descriptor,
-    string PayloadRelativePath);
-
 internal sealed record CaptureProcessingOperationalState(
     long PendingCount,
     long LeasedCount,
@@ -189,8 +158,7 @@ internal sealed record CaptureProcessingOperationalState(
 
 internal sealed partial class SqliteCaptureProcessingStore : IDisposable
 {
-    internal const int CurrentSchemaVersion = 10;
-    private const string AstrometryLookupIndexPrefix = "CREATE INDEX ix_processing_outputs_astrometry_lookup";
+    internal const int CurrentSchemaVersion = 1;
     internal const int MaximumGalleryInputsPerNode = 8;
     internal const int MaximumProductQueryCount = 128;
     internal const int MaximumOutputSourceCount = LayeredPresentationJson.MaximumSourceArtifactCount;
@@ -249,23 +217,9 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         LIMIT $maximum_candidates;
         """;
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
-    private static readonly string LegacySchema9Sql = CreateLegacySchema9Sql();
-    private static readonly string LegacySchema8Sql = CreateLegacySchema8Sql();
-    private static readonly string LegacySchema5Sql = CreateLegacySchema5Sql();
-    private static readonly string LegacySchema6Sql = CreateLegacySchema6Sql();
-    private static readonly string LegacySchema7Sql = CreateLegacySchema7Sql();
+    private const string AstrometryLookupIndexSql = AstrometryJournalSchema.LookupIndexDefinition + ";";
     private static readonly Lazy<Dictionary<string, string>> CanonicalSchemaDefinitions =
         new(CreateCanonicalSchemaDefinitions);
-    private static readonly Lazy<Dictionary<string, string>> CanonicalSchema5Definitions =
-        new(CreateCanonicalSchema5Definitions);
-    private static readonly Lazy<Dictionary<string, string>> CanonicalSchema6Definitions =
-        new(CreateCanonicalSchema6Definitions);
-    private static readonly Lazy<Dictionary<string, string>> CanonicalSchema9Definitions =
-        new(CreateCanonicalSchema9Definitions);
-    private static readonly Lazy<Dictionary<string, string>> CanonicalSchema8Definitions =
-        new(CreateCanonicalSchema8Definitions);
-    private static readonly Lazy<Dictionary<string, string>> CanonicalSchema7Definitions =
-        new(CreateCanonicalSchema7Definitions);
     private readonly string _root;
     private readonly string _databasePath;
     private readonly int _busyTimeoutSeconds;
@@ -286,21 +240,25 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         MinimumProcessingRetentionHoldSafetyCount *
         ((ProcessingOutputRetentionCount + MinimumProcessingOutputRetentionCount - 1) /
          MinimumProcessingOutputRetentionCount));
-    internal static string LegacySchema5SqlForTests => LegacySchema5Sql;
-    internal static string LegacySchema6SqlForTests => LegacySchema6Sql;
-    internal static string LegacySchema7SqlForTests => LegacySchema7Sql;
-    internal static string LegacySchema8SqlForTests => LegacySchema8Sql;
-    internal static string LegacySchema9SqlForTests => LegacySchema9Sql;
-
     private readonly Microsoft.Extensions.Logging.ILogger? _logger;
+
+    private readonly CenteredExposureProductChanges? _centeredProductChanges;
+    private readonly CenteredWindowWakeup? _centeredWindowWakeup;
+    private readonly SiloArtifactStorage? _silo;
 
     public SqliteCaptureProcessingStore(
         IOptions<CameraAgentHostOptions> options,
         TimeProvider? timeProvider = null,
         ICaptureProcessingFaultInjector? faultInjector = null,
-        Microsoft.Extensions.Logging.ILogger<SqliteCaptureProcessingStore>? logger = null)
+        Microsoft.Extensions.Logging.ILogger<SqliteCaptureProcessingStore>? logger = null,
+        CenteredExposureProductChanges? centeredProductChanges = null,
+        CenteredWindowWakeup? centeredWindowWakeup = null,
+        SiloArtifactStorage? silo = null)
     {
         _logger = logger;
+        _centeredProductChanges = centeredProductChanges;
+        _centeredWindowWakeup = centeredWindowWakeup;
+        _silo = silo;
         ArgumentNullException.ThrowIfNull(options);
         var values = options.Value;
         _root = Path.GetFullPath(values.RawIngressRoot);
@@ -331,42 +289,22 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                     $"Raw ingress schema {SqliteRawCaptureJournal.CurrentSchemaVersion} must be initialized before capture processing schema {CurrentSchemaVersion}.");
             }
             EnsureDatabaseFilesArePhysical();
-            var inspection = await InspectExistingDatabaseAsync(cancellationToken).ConfigureAwait(false);
-            if (inspection.RawIngressVersion != SqliteRawCaptureJournal.CurrentSchemaVersion)
-            {
-                throw new InvalidOperationException(
-                    $"Raw ingress schema {inspection.RawIngressVersion} is unsupported; schema {SqliteRawCaptureJournal.CurrentSchemaVersion} must initialize before capture processing.");
-            }
-            var initializeSchema = inspection.ProcessingObjectCount == 0;
-            var migrateSchema5 = !initializeSchema && inspection.ProcessingVersion == 5;
-            var migrateSchema6 = !initializeSchema && inspection.ProcessingVersion == 6;
-            var migrateSchema7 = !initializeSchema && inspection.ProcessingVersion == 7;
-            var migrateSchema8 = !initializeSchema && inspection.ProcessingVersion == 8;
-            var migrateSchema9 = !initializeSchema && inspection.ProcessingVersion == 9;
-            if (!initializeSchema && !migrateSchema5 && !migrateSchema6 && !migrateSchema7 && !migrateSchema8 && !migrateSchema9 &&
-                inspection.ProcessingVersion != CurrentSchemaVersion)
-            {
-                var version = inspection.ProcessingVersion ?? 0;
-                var relationship = version > CurrentSchemaVersion ? "newer than supported" : "unsupported";
-                throw new InvalidOperationException(
-                    $"Capture processing schema {version} is {relationship}; archive the database and complete an explicit state-disposition procedure before starting this CameraAgent.");
-            }
-            using var connection = await OpenUnconfiguredAsync(cancellationToken).ConfigureAwait(false);
+            var initializeSchema = await InspectExistingDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            var currentSchemaRestart = !initializeSchema;
+            using var connection = await OpenUnconfiguredAsync(disableCheckpointOnClose: currentSchemaRestart, cancellationToken)
+                .ConfigureAwait(false);
+            if (currentSchemaRestart && _silo is null)
+                await CheckRestartDatabaseAsync(connection, cancellationToken).ConfigureAwait(false);
             if (initializeSchema)
             {
 #pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
                 using var transaction = connection.BeginTransaction(deferred: false);
 #pragma warning restore CA1849
                 _faultInjector.Inject(CaptureProcessingFaultPoint.AfterSchemaTransactionBegan, "schema");
-                var writableRawVersion = await ExecuteScalarLongAsync(
-                    connection, "PRAGMA user_version;", cancellationToken, transaction).ConfigureAwait(false);
                 var writableProcessingObjectCount = await CountProcessingSchemaObjectsAsync(
                     connection, cancellationToken, transaction).ConfigureAwait(false);
-                if (writableRawVersion != SqliteRawCaptureJournal.CurrentSchemaVersion || writableProcessingObjectCount != 0)
-                {
-                    throw new InvalidOperationException(
-                        "Capture processing schema changed during initialization; restart after completing an explicit state-disposition procedure.");
-                }
+                if (writableProcessingObjectCount != 0)
+                    throw new InvalidOperationException("Capture processing schema changed during initialization; retry startup.");
                 await SqliteRawCaptureJournal.ValidateCanonicalSchemaDefinitionsAsync(
                     connection, transaction, cancellationToken).ConfigureAwait(false);
                 using var command = connection.CreateCommand();
@@ -377,67 +315,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeSchemaCommit, "schema");
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
-            else if (migrateSchema5)
-            {
-#pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
-                using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-                await ValidateSchema5Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await MigrateSchema5Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await MigrateManifestLedgersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await ValidateSchemaAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else if (migrateSchema6)
-            {
-#pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
-                using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-                await ValidateSchema6Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await MigrateSchema6Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await ExecuteSchemaStatementsAsync(connection, transaction, cancellationToken, AstrometryLookupIndexPrefix).ConfigureAwait(false);
-                await MigrateManifestLedgersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await ValidateSchemaAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else if (migrateSchema7)
-            {
-#pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
-                using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-                await ValidateSchema7Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await MigrateSchema7Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await ExecuteSchemaStatementsAsync(connection, transaction, cancellationToken, AstrometryLookupIndexPrefix).ConfigureAwait(false);
-                await MigrateManifestLedgersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await ValidateSchemaAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else if (migrateSchema8 || migrateSchema9)
-            {
-#pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
-                using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-                _faultInjector.Inject(CaptureProcessingFaultPoint.AfterSchemaTransactionBegan, "schema");
-                if (migrateSchema8) await ValidateSchema8Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                else await ValidateSchema9Async(connection, transaction, cancellationToken).ConfigureAwait(false);
-                using (var marker = connection.CreateCommand())
-                {
-                    marker.Transaction = transaction;
-                    marker.CommandText = "DROP TABLE capture_processing_schema;";
-                    await marker.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                }
-                await ExecuteSchemaStatementsAsync(connection, transaction, cancellationToken,
-                    "CREATE TABLE capture_processing_schema(", "INSERT INTO capture_processing_schema(", AstrometryLookupIndexPrefix).ConfigureAwait(false);
-                if (migrateSchema8) await MigrateManifestLedgersAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                await ValidateSchemaAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-                _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeSchemaCommit, "schema");
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
             else
             {
-                await ValidateSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
+                await ValidateSchemaAsync(connection, cancellationToken, verifyDatabase: false).ConfigureAwait(false);
             }
             await ConfigureConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
+            if (currentSchemaRestart)
+                SetCheckpointOnClose(connection, enabled: true); // every startup check passed
             Volatile.Write(ref _initialized, true);
         }
         finally
@@ -531,6 +415,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             ProjectedSceneV1.IsSupportedSchemaVersion(output.Schema));
         foreach (var output in unavailable)
         {
+            if (deterministic)
+                await PreserveCenteredSceneHeaderAsync(transaction, output.Output, cancellationToken).ConfigureAwait(false);
             using var history = connection.CreateCommand();
             history.Transaction = transaction;
             history.CommandText = """
@@ -623,7 +509,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         IReadOnlyList<DurableProcessingOutput> outputs,
         ProcessingExecutionContext? execution,
         ProcessingNodeExecutionRoute executionRoute,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<CenteredProductSettlement>? centeredProducts = null)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -639,6 +526,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             await EnsureExecutionLeaseAsync(connection, transaction, execution, cancellationToken).ConfigureAwait(false);
         }
         var outputPublication = new bool[outputs.Count];
+        List<long>? restoredAvailability = null;
         var outputInserted = false;
         for (var index = 0; index < outputs.Count; index++)
         {
@@ -646,8 +534,14 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 connection, transaction, captureId, node.Id, outputs[index], execution is not null, cancellationToken)
                 .ConfigureAwait(false);
             outputInserted |= inserted;
+            if (inserted && ProjectedSceneV1.IsSupportedSchemaVersion(outputs[index].ProductSchemaVersion) &&
+                await RecordCenteredAvailabilityChangeAsync(transaction, outputs[index].OutputIdentitySha256, "Available", null,
+                    cancellationToken).ConfigureAwait(false) is { } restored)
+                (restoredAvailability ??= []).Add(restored);
             outputPublication[index] = execution is null ||
-                execution.ExecutionClass != ProcessingGraphExecutionClass.Live && execution.AllowAutomaticPublication ||
+                execution.AllowAutomaticPublication &&
+                (execution.ExecutionClass != ProcessingGraphExecutionClass.Live ||
+                 centeredProducts?.Any(product => product.OutputIdentity == outputs[index].OutputIdentitySha256) == true) ||
                 !inserted && await IsOutputPublishedAsync(
                     connection, transaction, outputs[index].OutputIdentitySha256, cancellationToken)
                     .ConfigureAwait(false);
@@ -712,8 +606,12 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 await InsertInputAsync(connection, transaction, captureId, node.Id, input, cancellationToken).ConfigureAwait(false);
             }
         }
+        List<long>? centeredRevisions = null;
         if (execution is not null)
         {
+            centeredRevisions = await PublishCenteredProductsAsync(connection, transaction, execution,
+                centeredProducts, cancellationToken).ConfigureAwait(false);
+
             await CompleteExecutionNodeCoreAsync(
                 connection,
                 transaction,
@@ -735,6 +633,15 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             NotifyAstrometryOutputsCommitted(captureId,
                 outputs.Any(static output => output.ProductSchemaVersion == MeasuredAstrometrySolutionV1.CurrentSchemaVersion),
                 outputInserted || execution is { ExecutionClass: ProcessingGraphExecutionClass.Live, AllowAutomaticPublication: true });
+        if (restoredAvailability is not null)
+            foreach (var change in restoredAvailability)
+                await ObserveCenteredAvailabilityChangeAsync(connection, change).ConfigureAwait(false);
+        if (centeredRevisions is { Count: > 0 })
+            await ObserveCommittedCenteredProductsAsync(connection, centeredRevisions).ConfigureAwait(false);
+        else if (outputs.Count == 0)
+        {
+            NotifyCenteredOutputlessMeasurement(execution, node, status);
+        }
     }
 
     /// <summary>
@@ -868,7 +775,10 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         string? productSchemaVersion,
         int maximumCount,
         CancellationToken cancellationToken,
-        string? recipeName = null)
+        string? recipeName = null,
+        bool excludeExposurePrediction = false,
+        string? contentIdentitySha256 = null,
+        bool includeReassessments = false)
     {
         ArgumentOutOfRangeException.ThrowIfEqual(captureId, Guid.Empty);
         if (maximumCount is < 1 or > MaximumProductQueryCount) throw new ArgumentOutOfRangeException(nameof(maximumCount));
@@ -880,10 +790,12 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.CommandText = productSchemaVersion is null ? """
              SELECT output_identity_sha256, artifact_id, capture_id, node_id, role, variant,
                     product_kind, product_schema_version, content_identity_sha256,
-                    availability_state, availability_reason
+                    availability_state, availability_reason, committed_unix_ms
             FROM processing_outputs AS output
             WHERE capture_id = $capture_id
+              AND ($content IS NULL OR (content_identity_sha256 = $content AND availability_state = 'Available'))
               AND ($recipe IS NULL OR json_extract(descriptor_json, '$.artifact.recipe.name') = $recipe)
+              AND ($exclude_prediction = 0 OR NOT (node_id = $prediction_node COLLATE NOCASE AND variant = $prediction_variant))
               AND (NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
                                WHERE association.output_identity_sha256 = output.output_identity_sha256)
                    OR EXISTS (SELECT 1 FROM processing_execution_outputs association
@@ -894,12 +806,14 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             """ : """
              SELECT output_identity_sha256, artifact_id, capture_id, node_id, role, variant,
                     product_kind, product_schema_version, content_identity_sha256,
-                    availability_state, availability_reason
+                    availability_state, availability_reason, committed_unix_ms
             FROM processing_outputs AS output
             WHERE capture_id = $capture_id AND product_schema_version = $schema
+              AND ($content IS NULL OR (content_identity_sha256 = $content AND availability_state = 'Available'))
               AND ($recipe IS NULL OR json_extract(descriptor_json, '$.artifact.recipe.name') = $recipe)
-              AND (NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
-                               WHERE association.output_identity_sha256 = output.output_identity_sha256)
+              AND ($exclude_prediction = 0 OR NOT (node_id = $prediction_node COLLATE NOCASE AND variant = $prediction_variant))
+              AND (($allow_on_demand AND NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
+                               WHERE association.output_identity_sha256 = output.output_identity_sha256))
                    OR EXISTS (SELECT 1 FROM processing_execution_outputs association
                               WHERE association.output_identity_sha256 = output.output_identity_sha256
                                 AND association.published_flag = 1))
@@ -909,6 +823,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.Parameters.AddWithValue("$capture_id", captureId.ToString("N"));
         command.Parameters.AddWithValue("$schema", (object?)productSchemaVersion ?? DBNull.Value);
         command.Parameters.AddWithValue("$recipe", (object?)recipeName ?? DBNull.Value);
+        command.Parameters.AddWithValue("$exclude_prediction", excludeExposurePrediction);
+        command.Parameters.AddWithValue("$prediction_node", ExposureCatalogPredictionProducts.StepAlias);
+        command.Parameters.AddWithValue("$prediction_variant", ExposureCatalogPredictionProducts.Variant);
+        // Original satellite inputs and results are published graph outputs. Review packets are explicitly requested on demand.
+        command.Parameters.AddWithValue("$allow_on_demand", includeReassessments ||
+            productSchemaVersion is not (CaptureSatelliteProducts.InputSchema or CaptureOrbitalPredictionJson.SchemaVersion));
+        command.Parameters.AddWithValue("$content", (object?)contentIdentitySha256 ?? DBNull.Value);
         command.Parameters.AddWithValue("$limit", maximumCount);
         var products = new List<DurableCaptureProduct>(maximumCount);
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -926,7 +847,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 await reader.IsDBNullAsync(7, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(7),
                  await reader.IsDBNullAsync(8, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(8),
                  reader.GetString(9),
-                 await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(10)));
+                 await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(10),
+                 DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(11))));
         }
         return products;
     }
@@ -938,7 +860,14 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         ArgumentOutOfRangeException.ThrowIfEqual(artifactId, Guid.Empty);
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadOutputByArtifactIdAsync(connection, null, artifactId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<DurableProcessingOutput?> ReadOutputByArtifactIdAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, Guid artifactId, CancellationToken cancellationToken)
+    {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             SELECT output_identity_sha256, artifact_id, payload_relative_path, sidecar_relative_path,
                    descriptor_json, capture_id, agent_id, node_id, role, variant, recipe_identity_sha256,
@@ -1024,214 +953,6 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         return values;
     }
 
-    internal async ValueTask<bool> IsCurrentProcessingEvidenceAsync(
-        DurableProcessingEvidence row, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT COUNT(*) FROM processing_outputs
-            WHERE output_identity_sha256 = $id AND artifact_id = $artifact
-              AND payload_relative_path = $payload AND sidecar_relative_path = $sidecar
-              AND CAST(descriptor_json AS BLOB) = $evidence AND availability_state = $availability
-              AND committed_unix_ms = $committed;
-            """;
-        command.Parameters.AddWithValue("$id", row.OutputIdentitySha256);
-        command.Parameters.AddWithValue("$artifact", row.ArtifactId.ToString("N"));
-        command.Parameters.AddWithValue("$payload", row.PayloadRelativePath);
-        command.Parameters.AddWithValue("$sidecar", row.SidecarRelativePath);
-        command.Parameters.AddWithValue("$evidence", row.EvidenceJson);
-        command.Parameters.AddWithValue("$availability", row.AvailabilityState);
-        command.Parameters.AddWithValue("$committed", row.CommittedUnixMilliseconds);
-        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    internal async ValueTask<ProcessingLifecycleOperation?> ReadOrphanLifecycleOperationAsync(
-        string operationId, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT planned_unix_ms FROM processing_lifecycle_operations WHERE operation_id = $id AND kind = 'orphan';";
-        command.Parameters.AddWithValue("$id", operationId);
-        var planned = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return planned is null or DBNull ? null : new(operationId, "orphan", null, null, null, string.Empty,
-            "awaiting-deterministic-retry", 0, Convert.ToInt64(planned, System.Globalization.CultureInfo.InvariantCulture));
-    }
-
-    internal async ValueTask<ProcessingEvidencePage> ReadProcessingEvidencePageAsync(
-        string? afterOutputIdentitySha256,
-        int maximumCount,
-        CancellationToken cancellationToken)
-    {
-        if (maximumCount is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(maximumCount));
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output_identity_sha256, artifact_id, capture_id, role, payload_relative_path,
-                   sidecar_relative_path, descriptor_json, committed_unix_ms,
-                   availability_state, availability_reason, unavailable_unix_ms,
-                   quarantine_relative_path
-            FROM processing_outputs
-            WHERE $after IS NULL OR output_identity_sha256 > $after
-            ORDER BY output_identity_sha256
-            LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$after", (object?)afterOutputIdentitySha256 ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<DurableProcessingEvidence>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            values.Add(new(
-                reader.GetString(0), Guid.ParseExact(reader.GetString(1), "N"),
-                Guid.ParseExact(reader.GetString(2), "N"), Enum.Parse<FrameArtifactRole>(reader.GetString(3)),
-                reader.GetString(4), reader.GetString(5),
-                await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false),
-                reader.GetInt64(7), reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(9),
-                await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetInt64(10),
-                await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11)));
-        }
-        return new(values, values.Count == maximumCount ? values[^1].OutputIdentitySha256 : null);
-    }
-
-    internal async ValueTask<string?> ReadReconciliationCursorAsync(CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT output_identity_sha256 FROM processing_reconciliation_state WHERE state_key = 1;";
-        var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return value is null or DBNull ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    internal async ValueTask SetReconciliationCursorAsync(string? cursor, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            INSERT INTO processing_reconciliation_state(state_key, output_identity_sha256)
-            VALUES(1, $cursor)
-            ON CONFLICT(state_key) DO UPDATE SET output_identity_sha256 = excluded.output_identity_sha256;
-            """;
-        command.Parameters.AddWithValue("$cursor", (object?)cursor ?? DBNull.Value);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask<string?> ReadFileCursorAsync(string column, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        if (column == "modern") command.CommandText = "SELECT modern_sidecar_relative_path FROM processing_reconciliation_state WHERE state_key = 1;";
-        else if (column == "payload") command.CommandText = "SELECT payload_relative_path FROM processing_reconciliation_state WHERE state_key = 1;";
-        else throw new ArgumentOutOfRangeException(nameof(column));
-        var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return value is null or DBNull ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    internal async ValueTask SetFileCursorAsync(string column, string? cursor, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        if (column == "modern") command.CommandText = "UPDATE processing_reconciliation_state SET modern_sidecar_relative_path = $cursor WHERE state_key = 1;";
-        else if (column == "payload") command.CommandText = "UPDATE processing_reconciliation_state SET payload_relative_path = $cursor WHERE state_key = 1;";
-        else throw new ArgumentOutOfRangeException(nameof(column));
-        command.Parameters.AddWithValue("$cursor", (object?)cursor ?? DBNull.Value);
-        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
-        {
-            await SetReconciliationCursorAsync(null, cancellationToken).ConfigureAwait(false);
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    internal async ValueTask<ProcessingExpirationPage> ReadAvailableExpirationPageAsync(
-        DateTimeOffset cutoffUtc,
-        long? afterTimestamp,
-        string? afterOutputIdentitySha256,
-        int maximumCount,
-        CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output_identity_sha256, artifact_id, capture_id, role, payload_relative_path,
-                   sidecar_relative_path, descriptor_json, committed_unix_ms,
-                   availability_state, availability_reason, unavailable_unix_ms,
-                   quarantine_relative_path,
-                   committed_unix_ms AS expiration_unix_ms
-            FROM processing_outputs INDEXED BY ix_processing_outputs_retention_available
-            WHERE availability_state = 'Available' AND committed_unix_ms < $cutoff
-              AND ($after_timestamp IS NULL OR
-                   committed_unix_ms > $after_timestamp OR
-                   (committed_unix_ms = $after_timestamp AND output_identity_sha256 > $after_output))
-            ORDER BY committed_unix_ms, output_identity_sha256
-            LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUnixTimeMilliseconds());
-        command.Parameters.AddWithValue("$after_timestamp", afterTimestamp.HasValue ? afterTimestamp.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$after_output", (object?)afterOutputIdentitySha256 ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<DurableProcessingEvidence>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetString(0), Guid.ParseExact(reader.GetString(1), "N"),
-                Guid.ParseExact(reader.GetString(2), "N"), Enum.Parse<FrameArtifactRole>(reader.GetString(3)),
-                reader.GetString(4), reader.GetString(5),
-                await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false),
-                reader.GetInt64(7), reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(9),
-                await reader.IsDBNullAsync(10, cancellationToken).ConfigureAwait(false) ? null : reader.GetInt64(10),
-                await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11)));
-        var last = values.LastOrDefault();
-        return new(values,
-            values.Count == maximumCount ? last!.CommittedUnixMilliseconds : null,
-            values.Count == maximumCount ? last!.OutputIdentitySha256 : null);
-    }
-
-    internal async ValueTask<ProcessingExpirationPage> ReadUnavailableExpirationPageAsync(
-        DateTimeOffset cutoffUtc, long? afterTimestamp, string? afterOutputIdentitySha256,
-        int maximumCount, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT output_identity_sha256, artifact_id, capture_id, role, payload_relative_path,
-                   sidecar_relative_path, descriptor_json, committed_unix_ms,
-                   availability_state, availability_reason, unavailable_unix_ms,
-                   quarantine_relative_path
-            FROM processing_outputs INDEXED BY ix_processing_outputs_retention_unavailable
-            WHERE availability_state <> 'Available' AND unavailable_unix_ms < $cutoff
-              AND ($after_timestamp IS NULL OR unavailable_unix_ms > $after_timestamp OR
-                   (unavailable_unix_ms = $after_timestamp AND output_identity_sha256 > $after_output))
-            ORDER BY unavailable_unix_ms, output_identity_sha256 LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUnixTimeMilliseconds());
-        command.Parameters.AddWithValue("$after_timestamp", afterTimestamp.HasValue ? afterTimestamp.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$after_output", (object?)afterOutputIdentitySha256 ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<DurableProcessingEvidence>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetString(0), Guid.ParseExact(reader.GetString(1), "N"), Guid.ParseExact(reader.GetString(2), "N"),
-                Enum.Parse<FrameArtifactRole>(reader.GetString(3)), reader.GetString(4), reader.GetString(5),
-                await reader.GetFieldValueAsync<byte[]>(6, cancellationToken).ConfigureAwait(false),
-                reader.GetInt64(7), reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(9),
-                reader.GetInt64(10), await reader.IsDBNullAsync(11, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(11)));
-        var last = values.LastOrDefault();
-        return new(values, values.Count == maximumCount ? last!.UnavailableUnixMilliseconds : null,
-            values.Count == maximumCount ? last!.OutputIdentitySha256 : null);
-    }
-
     internal async ValueTask SetOutputAvailabilityAsync(
         string outputIdentitySha256,
         string state,
@@ -1240,7 +961,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+#pragma warning disable CA1849 // Microsoft.Data.Sqlite exposes immediate transactions only through the synchronous overload.
+        using var transaction = connection.BeginTransaction(deferred: false);
+#pragma warning restore CA1849
+        var change = await RecordCenteredAvailabilityChangeAsync(transaction, outputIdentitySha256, state, reason, cancellationToken)
+            .ConfigureAwait(false);
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             WITH prior AS MATERIALIZED (
                 SELECT output_identity_sha256, availability_state
@@ -1265,7 +992,9 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         var affected = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         if (affected is null)
             throw new InvalidDataException("Processing output availability target is missing.");
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (affected is string captureId) MarkAstrometryCaptureChanged(Guid.ParseExact(captureId, "N"));
+        await ObserveCenteredAvailabilityChangeAsync(connection, change).ConfigureAwait(false);
     }
 
     internal async ValueTask<bool> RestoreMissingOutputAvailableAsync(
@@ -1301,6 +1030,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return false;
         }
+        var change = await RecordCenteredAvailabilityChangeAsync(transaction, outputIdentitySha256, "Available", null, cancellationToken)
+            .ConfigureAwait(false);
         using (var output = connection.CreateCommand())
         {
             output.Transaction = transaction;
@@ -1333,6 +1064,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (astrometry) MarkAstrometryCaptureChanged(Guid.ParseExact(captureId, "N"));
+        await ObserveCenteredAvailabilityChangeAsync(connection, change).ConfigureAwait(false);
         return completed;
     }
 
@@ -1380,6 +1112,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             return new(false);
         }
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        var availabilityChange = await RecordCenteredAvailabilityChangeAsync(transaction, outputIdentitySha256, state, reason,
+            cancellationToken).ConfigureAwait(false);
         var unchanged = string.Equals(currentState, state, StringComparison.Ordinal) &&
             string.Equals(currentReason, reason, StringComparison.Ordinal);
         if (!unchanged)
@@ -1456,6 +1190,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         if ((!unchanged && productSchema == MeasuredAstrometrySolutionV1.CurrentSchemaVersion) ||
             (currentState == "Quarantined" && (state != "Quarantined" || deterministic)))
             MarkAstrometryCaptureChanged(Guid.ParseExact(captureId, "N"));
+        await ObserveCenteredAvailabilityChangeAsync(connection, availabilityChange).ConfigureAwait(false);
         return new(deterministic);
     }
 
@@ -1476,118 +1211,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) ? 0 : reader.GetInt64(1));
     }
 
-    internal async ValueTask<ProcessingDiagnosticPage> ReadDiagnosticExpirationPageAsync(
-        DateTimeOffset cutoffUtc, long? afterRecorded, long? afterId, int maximumCount, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT diagnostic_id, quarantine_relative_path, recorded_unix_ms
-            FROM processing_output_diagnostics
-            WHERE recorded_unix_ms < $cutoff AND
-                  ($after IS NULL OR recorded_unix_ms > $after OR
-                   (recorded_unix_ms = $after AND diagnostic_id > $id))
-            ORDER BY recorded_unix_ms, diagnostic_id LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUnixTimeMilliseconds());
-        command.Parameters.AddWithValue("$after", afterRecorded.HasValue ? afterRecorded.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$id", afterId.HasValue ? afterId.Value : DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<ProcessingDiagnostic>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetInt64(0), await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(1), reader.GetInt64(2)));
-        var last = values.LastOrDefault();
-        return new(values, values.Count == maximumCount ? last!.RecordedUnixMilliseconds : null,
-            values.Count == maximumCount ? last!.DiagnosticId : null);
-    }
-
-    internal async ValueTask DeleteDiagnosticAsync(long diagnosticId, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM processing_output_diagnostics WHERE diagnostic_id = $id;";
-        command.Parameters.AddWithValue("$id", diagnosticId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask<bool> MatchesRawSourceAsync(
-        Guid captureId,
-        Guid artifactId,
-        string descriptorIdentitySha256,
-        CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT EXISTS(
-                SELECT 1 FROM raw_captures
-                WHERE capture_id = $capture AND raw_artifact_id = $artifact
-                  AND descriptor_sha256 = $descriptor);
-            """;
-        command.Parameters.AddWithValue("$capture", captureId.ToString("N"));
-        command.Parameters.AddWithValue("$artifact", artifactId.ToString("N"));
-        command.Parameters.AddWithValue("$descriptor", descriptorIdentitySha256);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    internal async ValueTask<bool> IsProcessingPathClaimedAsync(string relativePath, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT EXISTS(SELECT 1 FROM processing_outputs
-                WHERE payload_relative_path = $path OR sidecar_relative_path = $path);
-            """;
-        command.Parameters.AddWithValue("$path", relativePath);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
-    }
-
-    internal ValueTask<ProcessingLifecyclePage> ReadActionableLifecyclePageAsync(
-        string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-        => ReadLifecyclePageAsync(orphan: false, afterOperationId, maximumCount, cancellationToken);
-
-    internal ValueTask<ProcessingLifecyclePage> ReadOrphanLifecyclePageAsync(
-        string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-        => ReadLifecyclePageAsync(orphan: true, afterOperationId, maximumCount, cancellationToken);
-
-    private async ValueTask<ProcessingLifecyclePage> ReadLifecyclePageAsync(
-        bool orphan, string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-    {
-        if (maximumCount is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(maximumCount));
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT operation_id, kind, output_identity_sha256, source_relative_path,
-                   companion_relative_path, destination_relative_path, reason, observed_bytes,
-                   planned_unix_ms, phase
-            FROM processing_lifecycle_operations
-            WHERE (($orphan = 1 AND kind = 'orphan') OR ($orphan = 0 AND kind <> 'orphan'))
-              AND ($after IS NULL OR operation_id > $after)
-            ORDER BY operation_id LIMIT $limit;
-            """;
-        command.Parameters.AddWithValue("$orphan", orphan ? 1 : 0);
-        command.Parameters.AddWithValue("$after", (object?)afterOperationId ?? DBNull.Value);
-        command.Parameters.AddWithValue("$limit", maximumCount);
-        var values = new List<ProcessingLifecycleOperation>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            values.Add(new(reader.GetString(0), reader.GetString(1),
-                await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(2),
-                await reader.IsDBNullAsync(3, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(3),
-                await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false) ? null : reader.GetString(4),
-                reader.GetString(5), reader.GetString(6), reader.GetInt64(7), reader.GetInt64(8), reader.GetString(9)));
-        return new(values, values.Count == maximumCount ? values[^1].OperationId : null);
-    }
-
-    internal async ValueTask PlanLifecycleOperationAsync(
+    internal async ValueTask<bool> PlanLifecycleOperationAsync(
         ProcessingLifecycleOperation operation,
         CancellationToken cancellationToken)
     {
@@ -1598,7 +1222,10 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             INSERT INTO processing_lifecycle_operations(
                 operation_id, kind, output_identity_sha256, source_relative_path,
                 companion_relative_path, destination_relative_path, reason, observed_bytes, planned_unix_ms, phase)
-            VALUES($id, $kind, $output, $source, $companion, $destination, $reason, $bytes, $now, $phase)
+            SELECT $id, $kind, $output, $source, $companion, $destination, $reason, $bytes, $now, $phase
+            WHERE $kind <> 'delete' OR NOT EXISTS (
+                SELECT 1 FROM centered_exposure_holds
+                WHERE output_identity = $output AND expires_unix_ms > $now)
             ON CONFLICT(operation_id) DO NOTHING;
             """;
         command.Parameters.AddWithValue("$id", operation.OperationId);
@@ -1611,19 +1238,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.Parameters.AddWithValue("$bytes", operation.ObservedBytes);
         command.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$phase", operation.Phase);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask SetLifecyclePhaseAsync(string operationId, string phase, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE processing_lifecycle_operations SET phase = $phase WHERE operation_id = $id;";
-        command.Parameters.AddWithValue("$phase", phase);
-        command.Parameters.AddWithValue("$id", operationId);
-        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
-            throw new InvalidDataException("Processing lifecycle operation is missing.");
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 0;
     }
 
     internal async ValueTask CompleteLifecycleOperationAsync(
@@ -1635,9 +1250,12 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
 #pragma warning disable CA1849
         using var transaction = connection.BeginTransaction(deferred: false);
 #pragma warning restore CA1849
+        long? availabilityChange = null;
         Guid? changedAstrometryCapture = null;
         if (operation.OutputIdentitySha256 is { } output)
         {
+            availabilityChange = await RecordCenteredAvailabilityChangeAsync(transaction, output,
+                operation.Kind == "delete" ? "Expired" : "Quarantined", operation.Reason, cancellationToken).ConfigureAwait(false);
             string? owningCapture = null;
             string? owningNode = null;
             {
@@ -1660,7 +1278,13 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             update.Transaction = transaction;
             if (operation.Kind == "delete")
             {
-                update.CommandText = "DELETE FROM processing_outputs WHERE output_identity_sha256 = $output;";
+                await PreserveCenteredProductSemanticsBeforeDeleteAsync(transaction, output, cancellationToken)
+                    .ConfigureAwait(false);
+                update.CommandText = """
+                    UPDATE centered_exposure_products SET disposition = 'Expired', reason = 'retention-expired'
+                    WHERE output_identity = $output;
+                    DELETE FROM processing_outputs WHERE output_identity_sha256 = $output;
+                    """;
             }
             else
             {
@@ -1709,72 +1333,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (changedAstrometryCapture is { } captureId) MarkAstrometryCaptureChanged(captureId);
-    }
-
-    internal async ValueTask DeleteLifecycleOperationAsync(string operationId, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM processing_lifecycle_operations WHERE operation_id = $id;";
-        command.Parameters.AddWithValue("$id", operationId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    internal async ValueTask<int> DeleteClaimedOrphanOperationsAsync(
-        string sidecarRelativePath, CancellationToken cancellationToken)
-    {
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-#pragma warning disable CA1849
-        using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = """
-            DELETE FROM processing_lifecycle_operations
-            WHERE kind = 'orphan' AND companion_relative_path = $sidecar
-              AND EXISTS (
-                  SELECT 1 FROM processing_outputs output
-                  WHERE output.payload_relative_path = processing_lifecycle_operations.source_relative_path
-                    AND output.sidecar_relative_path = $sidecar);
-            """;
-        command.Parameters.AddWithValue("$sidecar", sidecarRelativePath);
-        var deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return deleted;
-    }
-
-    internal async ValueTask<int> DeleteReclaimedOrphanPageAsync(
-        string? afterOperationId, int maximumCount, CancellationToken cancellationToken)
-    {
-        var page = await ReadOrphanLifecyclePageAsync(afterOperationId, maximumCount, cancellationToken).ConfigureAwait(false);
-        if (page.Items.Count == 0) return 0;
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-#pragma warning disable CA1849
-        using var transaction = connection.BeginTransaction(deferred: false);
-#pragma warning restore CA1849
-        var deleted = 0;
-        foreach (var operation in page.Items)
-        {
-            if (operation.SourceRelativePath is null || operation.CompanionRelativePath is null) continue;
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = """
-                DELETE FROM processing_lifecycle_operations
-                WHERE operation_id = $id AND kind = 'orphan' AND EXISTS (
-                    SELECT 1 FROM processing_outputs output
-                    WHERE output.payload_relative_path = $payload
-                      AND output.sidecar_relative_path = $sidecar);
-                """;
-            command.Parameters.AddWithValue("$id", operation.OperationId);
-            command.Parameters.AddWithValue("$payload", operation.SourceRelativePath);
-            command.Parameters.AddWithValue("$sidecar", operation.CompanionRelativePath);
-            deleted += await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return deleted;
+        await ObserveCenteredAvailabilityChangeAsync(connection, availabilityChange).ConfigureAwait(false);
     }
 
     internal async ValueTask DeleteOutputlessNodeAsync(
@@ -2421,6 +1980,16 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         }
     }
 
+    internal const string CenteredPublicationRetentionSql = """
+        SELECT lower(replace(artifact.value, '-', ''))
+        FROM processing_centered_windows window
+        LEFT JOIN processing_centered_view_window_work work ON work.window_sha256 = window.window_sha256
+        JOIN json_each(CAST(window.publication_json AS TEXT), '$.registrationArtifactIds') artifact
+        WHERE window.terminal = 1 AND window.publication_json IS NOT NULL
+            AND window.registration_deadline_utc_ticks > $centered_ticks
+            AND (work.window_sha256 IS NULL OR work.retry_utc IS NOT NULL AND work.live_base_id IS NULL)
+        """;
+
     internal async ValueTask<IReadOnlyList<ProcessingRetentionHold>> ReadRetentionHoldsAsync(
         CancellationToken cancellationToken)
     {
@@ -2452,7 +2021,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         }
         await PopulateLiveOutputWindowCandidateHoldsAsync(connection, cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = """
+        command.CommandText = $$"""
             WITH RECURSIVE ranked AS (
                 SELECT artifact_id, capture_id, availability_state,
                        ROW_NUMBER() OVER (PARTITION BY agent_id, node_id ORDER BY capture_sequence DESC, output_identity_sha256 DESC) AS rank
@@ -2476,6 +2045,32 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 SELECT raw_artifact_id FROM raw_ranked WHERE rank <= 100
                 UNION
                 SELECT output.artifact_id
+                FROM centered_exposure_holds hold
+                JOIN processing_outputs output ON output.output_identity_sha256 = hold.output_identity
+                WHERE hold.expires_unix_ms > $centered_now
+                UNION
+                SELECT output.artifact_id
+                FROM centered_exposure_holds hold
+                JOIN centered_exposure_products product ON product.capture_id = hold.capture_id
+                JOIN processing_outputs output ON output.output_identity_sha256 = product.output_identity
+                WHERE hold.expires_unix_ms > $centered_now AND hold.output_identity GLOB 'raw:*'
+                UNION
+                SELECT lower(replace(json_extract(revision.manifest, '$.baseProduct.artifactId'), '-', ''))
+                FROM processing_centered_view_intervals live
+                JOIN processing_centered_view_revisions revision ON revision.base_id = live.base_id
+                    AND revision.revision_id = live.revision_id
+                WHERE live.ended_order IS NULL
+                UNION
+                SELECT lower(replace(json_extract(layer.value, '$.sourceProduct.artifactId'), '-', ''))
+                FROM processing_centered_view_intervals live
+                JOIN processing_centered_view_revisions revision ON revision.base_id = live.base_id
+                    AND revision.revision_id = live.revision_id
+                JOIN json_each(revision.manifest, '$.layers') layer
+                WHERE live.ended_order IS NULL
+                UNION
+                {{CenteredPublicationRetentionSql}}
+                UNION
+                SELECT output.artifact_id
                 FROM processing_execution_output_input_pins pin
                 JOIN processing_outputs output ON output.output_identity_sha256 = pin.output_identity_sha256
                 WHERE pin.released_flag = 0
@@ -2488,30 +2083,29 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 JOIN processing_output_sources source
                   ON source.output_identity_sha256 = output.output_identity_sha256
             )
-            SELECT artifact_id, payload_relative_path, sidecar_relative_path
+            SELECT artifact_id
             FROM processing_outputs WHERE artifact_id IN held AND availability_state = 'Available'
             UNION
-            SELECT raw_artifact_id, payload_relative_path, sidecar_relative_path
+            SELECT raw_artifact_id
             FROM raw_captures WHERE raw_artifact_id IN held
             LIMIT $maximum_holds_plus_one;
             """;
         command.Parameters.AddWithValue("$maximum_outputs", ProcessingOutputRetentionCount);
+        command.Parameters.AddWithValue("$centered_now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$centered_ticks", _timeProvider.GetUtcNow().UtcTicks);
         command.Parameters.AddWithValue("$maximum_holds_plus_one", ProcessingRetentionHoldSafetyCount + 1);
         var holds = new List<ProcessingRetentionHold>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            holds.Add(new ProcessingRetentionHold(
-                Guid.ParseExact(reader.GetString(0), "N"),
-                reader.GetString(1),
-                reader.GetString(2)));
+            holds.Add(new(Guid.ParseExact(reader.GetString(0), "N")));
         }
         if (holds.Count > ProcessingRetentionHoldSafetyCount)
             throw new InvalidDataException("Processing retention lineage exceeds its safety bound.");
         return holds;
     }
 
-    internal async ValueTask<IReadOnlyList<DurableRawProcessingInput>> ReadRecentRawInputsAsync(
+    internal async ValueTask<IReadOnlyList<ReconstructionDescriptor>> ReadRecentRawInputsAsync(
         string agentId,
         long currentCaptureSequence,
         int maximumCount,
@@ -2521,7 +2115,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT raw_capture_row_id, manifest_json, manifest_sha256, payload_relative_path
+            SELECT raw_capture_row_id, manifest_json, manifest_sha256
             FROM raw_captures
             WHERE state = 'committed' AND agent_id = $agent_id
               AND capture_sequence <= $current_capture_sequence
@@ -2531,7 +2125,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         command.Parameters.AddWithValue("$agent_id", agentId);
         command.Parameters.AddWithValue("$current_capture_sequence", currentCaptureSequence);
         command.Parameters.AddWithValue("$maximum_count", maximumCount);
-        var candidates = new List<(long RawRowId, byte[] ManifestJson, string ManifestSha256, string PayloadPath)>(maximumCount);
+        var candidates = new List<(long RawRowId, byte[] ManifestJson, string ManifestSha256)>(maximumCount);
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -2539,12 +2133,11 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 candidates.Add((
                     reader.GetInt64(0),
                     await reader.GetFieldValueAsync<byte[]>(1, cancellationToken).ConfigureAwait(false),
-                    reader.GetString(2),
-                    reader.GetString(3)));
+                    reader.GetString(2)));
             }
         }
 
-        var entries = new List<DurableRawProcessingInput>(candidates.Count);
+        var entries = new List<ReconstructionDescriptor>(candidates.Count);
         foreach (var candidate in candidates)
         {
             if (!string.Equals(
@@ -2561,7 +2154,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 await QuarantineRawInputAsync(connection, candidate.RawRowId, cancellationToken).ConfigureAwait(false);
                 throw new InvalidDataException("Durable raw rolling input manifest is invalid.");
             }
-            entries.Add(new DurableRawProcessingInput(descriptor, candidate.PayloadPath));
+            entries.Add(descriptor);
         }
         return entries;
     }
@@ -2796,7 +2389,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         return inserted;
     }
 
-    private static bool OutputEvidenceMatches(
+    internal static bool OutputEvidenceMatches(
         byte[] existing,
         byte[] requested,
         bool allowProducerAlias)
@@ -2810,6 +2403,17 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                 CaptureContractJson.Serialize(requestedManifest with { ProducerStepId = null }));
     }
 
+    // "output" is the exact processing_outputs row selected by the caller.
+    internal const string OutputPublicationPredicate = """
+        (EXISTS (SELECT 1 FROM processing_execution_outputs association
+                 WHERE association.output_identity_sha256 = output.output_identity_sha256 AND association.published_flag = 1)
+         OR (NOT EXISTS (SELECT 1 FROM processing_execution_outputs association
+                         WHERE association.output_identity_sha256 = output.output_identity_sha256)
+             AND EXISTS (SELECT 1 FROM processing_nodes node
+                         WHERE node.capture_id = output.capture_id AND node.node_id = output.node_id
+                           AND node.status = 'Completed')))
+        """;
+
     private static async ValueTask<bool> IsOutputPublishedAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -2818,20 +2422,9 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = """
-            SELECT CASE WHEN
-                EXISTS (SELECT 1 FROM processing_execution_outputs
-                        WHERE output_identity_sha256 = $output AND published_flag = 1)
-                OR (NOT EXISTS (SELECT 1 FROM processing_execution_outputs
-                                WHERE output_identity_sha256 = $output)
-                    AND EXISTS (
-                        SELECT 1
-                        FROM processing_outputs output
-                        JOIN processing_nodes node ON node.capture_id = output.capture_id
-                                                  AND node.node_id = output.node_id
-                        WHERE output.output_identity_sha256 = $output
-                          AND node.status = 'Completed'))
-                THEN 1 ELSE 0 END;
+        command.CommandText = $$"""
+            SELECT EXISTS (SELECT 1 FROM processing_outputs output
+                           WHERE output.output_identity_sha256 = $output AND {{OutputPublicationPredicate}});
             """;
         command.Parameters.AddWithValue("$output", outputIdentitySha256);
         return Convert.ToInt64(
@@ -3033,25 +2626,117 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                  frameArtifactRecipeVersion));
     }
 
-    private sealed record ProcessingSchemaInspection(
-        long RawIngressVersion,
-        long ProcessingObjectCount,
-        int? ProcessingVersion);
-
-    private async ValueTask<ProcessingSchemaInspection> InspectExistingDatabaseAsync(
+    private async ValueTask<bool> InspectExistingDatabaseAsync(
         CancellationToken cancellationToken)
     {
         EnsureDatabaseFilesArePhysical();
         try
         {
-            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            using var connection = await OpenReadOnlyWithoutCheckpointAsync(cancellationToken).ConfigureAwait(false);
+            using (var begin = connection.CreateCommand())
             {
-                DataSource = _databasePath,
-                Mode = SqliteOpenMode.ReadOnly,
-                Cache = SqliteCacheMode.Private,
-                Pooling = false,
-                DefaultTimeout = _busyTimeoutSeconds
-            }.ToString());
+                begin.CommandText = "BEGIN DEFERRED;";
+                await begin.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            await SqliteRawCaptureJournal.ValidateIdentityAsync(connection, null, cancellationToken).ConfigureAwait(false);
+            var initializeSchema = !await ValidateExistingProcessingVersionAsync(connection, cancellationToken).ConfigureAwait(false);
+            if (initializeSchema)
+                _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeDatabaseValidation, "inspection");
+            await SqliteRawCaptureJournal.ValidateSchemaAsync(connection, cancellationToken, verifyDatabase: initializeSchema)
+                .ConfigureAwait(false);
+            if (!initializeSchema)
+                await ValidateSchemaAsync(connection, cancellationToken, verifyDatabase: false).ConfigureAwait(false);
+            return initializeSchema;
+        }
+        catch (SqliteException exception)
+        {
+            throw new InvalidDataException("Capture processing SQLite schema inspection failed.", exception);
+        }
+    }
+
+    /// <summary>
+    /// Validates the shared journal's canonical schema. With <paramref name="verifyDatabase"/> enabled,
+    /// <see cref="CheckDatabaseAsync"/> also runs the whole-database checks on the supplied connection.
+    /// Current-schema restart runs those checks separately on its writable connection.
+    /// </summary>
+    private async ValueTask ValidateSchemaAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken,
+        SqliteTransaction? transaction = null,
+        bool verifyDatabase = true)
+    {
+        await SqliteRawCaptureJournal.ValidateIdentityAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (verifyDatabase)
+            await CheckDatabaseAsync(connection, "schema", transaction, cancellationToken).ConfigureAwait(false);
+        if (await ExecuteScalarLongAsync(
+                connection,
+                $"SELECT COUNT(*) FROM capture_processing_schema WHERE schema_key = 1 AND version = {CurrentSchemaVersion};",
+                cancellationToken,
+                transaction).ConfigureAwait(false) != 1 ||
+            await ExecuteScalarLongAsync(
+                connection, "SELECT COUNT(*) FROM capture_processing_schema;", cancellationToken, transaction).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidDataException("Capture processing SQLite schema marker is invalid; fresh install required.");
+        }
+        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
+        if (!MatchesSchemaDefinitions(actual, CanonicalSchemaDefinitions.Value))
+        {
+            throw new InvalidDataException($"Capture processing SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
+        }
+    }
+
+    /// <summary>
+    /// A current-schema restart checks the whole database once (#1914). The writable handle runs
+    /// <c>integrity_check</c> and then <c>foreign_key_check</c> as its first two statements. Each statement
+    /// takes its own snapshot. Checkpoint-on-close stays disabled until initialization succeeds.
+    /// </summary>
+    private async ValueTask CheckRestartDatabaseAsync(SqliteConnection writable, CancellationToken cancellationToken)
+    {
+        _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeDatabaseValidation, "restart/writable-open");
+        try
+        {
+            await CheckDatabaseAsync(writable, "restart", null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqliteException exception)
+        {
+            throw FailClosed(exception, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// A SQLite failure during a scan fails closed as invalid data, as inspection's does. Once the caller has requested
+    /// cancellation the failure is the interrupted scan, so it surfaces as cancellation rather than as damage.
+    /// </summary>
+    private static Exception FailClosed(SqliteException exception, CancellationToken cancellationToken) =>
+        cancellationToken.IsCancellationRequested
+            ? new OperationCanceledException("Capture processing SQLite whole-database validation was cancelled.", exception, cancellationToken)
+            : new InvalidDataException("Capture processing SQLite whole-database validation failed.", exception);
+
+    private static void SetCheckpointOnClose(SqliteConnection connection, bool enabled)
+    {
+        const int sqliteDbConfigNoCheckpointOnClose = 1006;
+        var requested = enabled ? 0 : 1;
+        var result = SQLitePCL.raw.sqlite3_db_config(connection.Handle, sqliteDbConfigNoCheckpointOnClose, requested, out var applied);
+        if (result != SQLitePCL.raw.SQLITE_OK || applied != requested)
+        {
+            throw new InvalidOperationException("Capture processing SQLite could not set checkpoint-on-close.");
+        }
+    }
+
+    /// <summary>A read-only, unpooled connection for schema inspection. It never checkpoints.</summary>
+    private async ValueTask<SqliteConnection> OpenReadOnlyWithoutCheckpointAsync(CancellationToken cancellationToken)
+    {
+        EnsureDatabaseFilesArePhysical();
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = _databasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false,
+            DefaultTimeout = _busyTimeoutSeconds
+        }.ToString());
+        try
+        {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             const int sqliteDbConfigNoCheckpointOnClose = 1006;
             var configurationResult = SQLitePCL.raw.sqlite3_db_config(
@@ -3065,500 +2750,65 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                     "Capture processing SQLite inspection could not disable checkpoint-on-close.");
             }
             EnsureDatabaseFilesArePhysical();
-            using (var begin = connection.CreateCommand())
-            {
-                begin.CommandText = "BEGIN DEFERRED;";
-                await begin.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-            var rawVersion = await ExecuteScalarLongAsync(
-                connection, "PRAGMA user_version;", cancellationToken).ConfigureAwait(false);
-            if (rawVersion == SqliteRawCaptureJournal.CurrentSchemaVersion)
-            {
-                await SqliteRawCaptureJournal.ValidateSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
-            }
-            var processingObjectCount = await CountProcessingSchemaObjectsAsync(
-                connection, cancellationToken).ConfigureAwait(false);
-            var processingVersion = processingObjectCount == 0
-                ? null
-                : await ReadProcessingVersionAsync(connection, cancellationToken).ConfigureAwait(false);
-            if (processingVersion == CurrentSchemaVersion)
-            {
-                await ValidateSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
-            }
-            return new(rawVersion, processingObjectCount, processingVersion);
+            return connection;
         }
-        catch (SqliteException exception)
+        catch
         {
-            throw new InvalidDataException("Capture processing SQLite schema inspection failed.", exception);
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
-    private static async ValueTask ValidateSchemaAsync(
-        SqliteConnection connection,
-        CancellationToken cancellationToken,
-        SqliteTransaction? transaction = null)
+    /// <summary>
+    /// <c>integrity_check</c> reads and verifies every page of the shared database, so its cost grows with the
+    /// retained history and dominates startup (#1914). <c>foreign_key_check</c> looks up the parent of every
+    /// child row and costs far less.
+    /// </summary>
+    private async ValueTask CheckDatabaseAsync(
+        SqliteConnection connection, string scope, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
-        var rawVersion = await ExecuteScalarLongAsync(
-            connection, "PRAGMA user_version;", cancellationToken, transaction).ConfigureAwait(false);
-        if (rawVersion != SqliteRawCaptureJournal.CurrentSchemaVersion)
-        {
-            throw new InvalidDataException(
-                $"Capture processing SQLite does not share canonical raw ingress schema {SqliteRawCaptureJournal.CurrentSchemaVersion}.");
-        }
+        await CheckIntegrityAsync(connection, scope, transaction, cancellationToken).ConfigureAwait(false);
+        await CheckForeignKeysAsync(connection, scope, transaction, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask CheckIntegrityAsync(
+        SqliteConnection connection, string scope, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeDatabaseValidation, scope);
         var integrity = await ExecuteScalarStringAsync(
             connection, "PRAGMA integrity_check;", cancellationToken, transaction).ConfigureAwait(false);
         if (!string.Equals(integrity, "ok", StringComparison.Ordinal))
         {
             throw new InvalidDataException("Capture processing SQLite integrity check failed.");
         }
+    }
+
+    private async ValueTask CheckForeignKeysAsync(
+        SqliteConnection connection, string scope, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        _faultInjector.Inject(CaptureProcessingFaultPoint.BeforeDatabaseValidation, scope + "/foreign-keys");
         if (await ExecuteScalarLongAsync(
                 connection, "SELECT COUNT(*) FROM pragma_foreign_key_check;", cancellationToken, transaction).ConfigureAwait(false) != 0)
         {
             throw new InvalidDataException("Capture processing SQLite foreign-key validation failed.");
         }
-        if (await ExecuteScalarLongAsync(
-                connection,
-                $"SELECT COUNT(*) FROM capture_processing_schema WHERE schema_key = 1 AND version = {CurrentSchemaVersion};",
-                cancellationToken,
-                transaction).ConfigureAwait(false) != 1 ||
-            await ExecuteScalarLongAsync(
-                connection, "SELECT COUNT(*) FROM capture_processing_schema;", cancellationToken, transaction).ConfigureAwait(false) != 1)
-        {
-            throw new InvalidDataException("Capture processing SQLite schema marker is invalid.");
-        }
-        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (CanonicalSchemaDefinitions.Value.Any(expected =>
-                !actual.TryGetValue(expected.Key, out var definition) ||
-                !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
-            actual.Keys.Any(name => !CanonicalSchemaDefinitions.Value.ContainsKey(name)))
-        {
-            throw new InvalidDataException("Capture processing SQLite schema is not the canonical schema 10 definition.");
-        }
     }
 
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only the internal constant schema statement is executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchemaDefinitions()
+    private static bool MatchesSchemaDefinitions(Dictionary<string, string> actual, Dictionary<string, string> expected)
+        => actual.Count == expected.Count && expected.All(item =>
+            actual.TryGetValue(item.Key, out var definition) && definition == item.Value);
+
+    private static Dictionary<string, string> CreateCanonicalSchemaDefinitions() => CreateSchemaDefinitions(SchemaSql);
+
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only an internal constant schema statement is executed.")]
+    private static Dictionary<string, string> CreateSchemaDefinitions(string schema)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
         using var command = connection.CreateCommand();
-        command.CommandText = SchemaSql;
+        command.CommandText = schema;
         command.ExecuteNonQuery();
         return ReadSchemaDefinitions(connection);
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements generated from internal constants are executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchema5Definitions()
-    {
-        using var connection = new SqliteConnection("Data Source=:memory:");
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = LegacySchema5Sql;
-        command.ExecuteNonQuery();
-        return ReadSchemaDefinitions(connection);
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements generated from internal constants are executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchema7Definitions()
-    {
-        using var connection = new SqliteConnection("Data Source=:memory:");
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = LegacySchema7Sql;
-        command.ExecuteNonQuery();
-        return ReadSchemaDefinitions(connection);
-    }
-
-    /// <summary>Schema 9 has the same durable rows as schema 10 and lacks the retained-astrometry index.</summary>
-    private static string CreateLegacySchema9Sql()
-    {
-        var statements = SchemaSql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(static statement => !statement.StartsWith(AstrometryLookupIndexPrefix, StringComparison.Ordinal))
-            .Select(static statement => statement.StartsWith("CREATE TABLE capture_processing_schema(", StringComparison.Ordinal) ||
-                    statement.StartsWith("INSERT INTO capture_processing_schema(", StringComparison.Ordinal)
-                ? statement.Replace("version = 10", "version = 9", StringComparison.Ordinal)
-                    .Replace("VALUES (1, 10)", "VALUES (1, 9)", StringComparison.Ordinal)
-                : statement);
-        return string.Join(";\n", statements) + ";";
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only internal schema statements are executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchema9Definitions()
-    {
-        using var connection = new SqliteConnection("Data Source=:memory:");
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = LegacySchema9Sql;
-        command.ExecuteNonQuery();
-        return ReadSchemaDefinitions(connection);
-    }
-
-    private static async ValueTask ValidateSchema9Async(SqliteConnection connection,
-        SqliteTransaction transaction, CancellationToken cancellationToken)
-    {
-        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (CanonicalSchema9Definitions.Value.Any(expected =>
-                !actual.TryGetValue(expected.Key, out var definition) || definition != expected.Value) ||
-            actual.Keys.Any(name => !CanonicalSchema9Definitions.Value.ContainsKey(name)))
-            throw new InvalidDataException("Capture processing SQLite schema is not the canonical schema 9 definition.");
-    }
-
-    /// <summary>
-    /// Schema 8 is schema 9 without the independent manifest ledger table.
-    /// Derive it from the canonical definition so unchanged objects cannot drift.
-    /// </summary>
-    private static string CreateLegacySchema8Sql()
-    {
-        var statements = LegacySchema9Sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(static statement => !statement.StartsWith(ManifestLedgerTablePrefix, StringComparison.Ordinal))
-            .Select(static statement => statement.StartsWith("CREATE TABLE capture_processing_schema(", StringComparison.Ordinal) ||
-                    statement.StartsWith("INSERT INTO capture_processing_schema(", StringComparison.Ordinal)
-                ? statement.Replace("version = 9", "version = 8", StringComparison.Ordinal)
-                    .Replace("VALUES (1, 9)", "VALUES (1, 8)", StringComparison.Ordinal)
-                : statement);
-        return string.Join(";\n", statements) + ";";
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only the internal legacy schema constant is executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchema8Definitions()
-    {
-        using var connection = new SqliteConnection("Data Source=:memory:");
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = LegacySchema8Sql;
-        command.ExecuteNonQuery();
-        return ReadSchemaDefinitions(connection);
-    }
-
-    private static async ValueTask ValidateSchema8Async(SqliteConnection connection,
-        SqliteTransaction transaction, CancellationToken cancellationToken)
-    {
-        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (CanonicalSchema8Definitions.Value.Any(expected =>
-                !actual.TryGetValue(expected.Key, out var definition) || definition != expected.Value) ||
-            actual.Keys.Any(name => !CanonicalSchema8Definitions.Value.ContainsKey(name)))
-            throw new InvalidDataException("Capture processing SQLite schema is not the canonical schema 8 definition.");
-    }
-
-    private static string CreateLegacySchema7Sql()
-    {
-        var statements = LegacySchema8Sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(static statement =>
-                statement.StartsWith("CREATE TABLE capture_processing_schema(", StringComparison.Ordinal) ||
-                statement.StartsWith("INSERT INTO capture_processing_schema(", StringComparison.Ordinal)
-                    ? statement.Replace("version = 8", "version = 7", StringComparison.Ordinal)
-                        .Replace("VALUES (1, 8)", "VALUES (1, 7)", StringComparison.Ordinal)
-                    : RemoveExecutionRouteColumn(statement));
-        return string.Join(";\n", statements) + ";";
-    }
-
-    private static string RemoveExecutionRouteColumn(string statement) =>
-        statement.StartsWith("CREATE TABLE processing_node_attempts(", StringComparison.Ordinal)
-            ? string.Join(
-                '\n',
-                statement.Split('\n').Where(static line =>
-                    !line.TrimStart().StartsWith("execution_route ", StringComparison.Ordinal)))
-            : statement;
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements generated from internal constants are executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchema6Definitions()
-    {
-        using var connection = new SqliteConnection("Data Source=:memory:");
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = LegacySchema6Sql;
-        command.ExecuteNonQuery();
-        return ReadSchemaDefinitions(connection);
-    }
-
-    private static string CreateLegacySchema6Sql()
-    {
-        var statements = LegacySchema8Sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(static statement =>
-                !statement.StartsWith("CREATE TABLE processing_graph_delivery_", StringComparison.Ordinal) &&
-                !statement.StartsWith("CREATE INDEX ix_processing_graph_delivery_", StringComparison.Ordinal) &&
-                !statement.StartsWith("CREATE UNIQUE INDEX ix_processing_graph_delivery_", StringComparison.Ordinal))
-            .Select(static statement => statement.StartsWith("CREATE TABLE capture_processing_schema(", StringComparison.Ordinal) ||
-                    statement.StartsWith("INSERT INTO capture_processing_schema(", StringComparison.Ordinal)
-                ? statement.Replace("version = 8", "version = 6", StringComparison.Ordinal)
-                    .Replace("VALUES (1, 8)", "VALUES (1, 6)", StringComparison.Ordinal)
-                : RemoveExecutionRouteColumn(statement));
-        return string.Join(";\n", statements) + ";";
-    }
-
-    private static string CreateLegacySchema5Sql()
-    {
-        var selectedPrefixes = new[]
-        {
-            "CREATE TABLE capture_processing_schema(",
-            "INSERT INTO capture_processing_schema(",
-            "CREATE TABLE processing_nodes(",
-            "CREATE TABLE processing_node_inputs(",
-            "CREATE TABLE processing_outputs(",
-            "CREATE TABLE processing_output_sources(",
-            "CREATE TABLE processing_lifecycle_operations(",
-            "CREATE TABLE processing_reconciliation_state(",
-            "CREATE TABLE processing_output_diagnostics(",
-            "CREATE INDEX ix_processing_outputs_",
-            "CREATE INDEX ix_processing_nodes_",
-            "CREATE INDEX ix_processing_output_sources_artifact",
-            "CREATE INDEX ix_processing_node_inputs_artifact"
-        };
-        var statements = LegacySchema8Sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(statement => selectedPrefixes.Any(prefix => statement.StartsWith(prefix, StringComparison.Ordinal)))
-            .Select(statement =>
-            {
-                if (statement.StartsWith("CREATE TABLE capture_processing_schema(", StringComparison.Ordinal) ||
-                    statement.StartsWith("INSERT INTO capture_processing_schema(", StringComparison.Ordinal))
-                {
-                    return statement.Replace("version = 8", "version = 5", StringComparison.Ordinal)
-                        .Replace("VALUES (1, 8)", "VALUES (1, 5)", StringComparison.Ordinal);
-                }
-                if (statement.StartsWith("CREATE TABLE processing_outputs(", StringComparison.Ordinal))
-                {
-                    return statement.Replace(
-                        "\n        ) STRICT",
-                        """
-                        ,
-                            FOREIGN KEY(capture_id, node_id) REFERENCES processing_nodes(capture_id, node_id)
-                                DEFERRABLE INITIALLY DEFERRED
-                        ) STRICT
-                        """,
-                        StringComparison.Ordinal);
-                }
-                return statement;
-            });
-        return string.Join(";\n", statements) + ";";
-    }
-
-    private static async ValueTask ValidateSchema5Async(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (CanonicalSchema5Definitions.Value.Any(expected =>
-                !actual.TryGetValue(expected.Key, out var definition) ||
-                !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
-            actual.Keys.Any(name => !CanonicalSchema5Definitions.Value.ContainsKey(name)))
-        {
-            throw new InvalidDataException("Capture processing SQLite schema is not the canonical schema 5 definition.");
-        }
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements selected from an internal constant are executed.")]
-    private static async ValueTask MigrateSchema5Async(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        using (var preserve = connection.CreateCommand())
-        {
-            preserve.Transaction = transaction;
-            preserve.CommandText = """
-                CREATE TEMP TABLE migration_processing_outputs AS SELECT * FROM processing_outputs;
-                CREATE TEMP TABLE migration_processing_output_sources AS SELECT * FROM processing_output_sources;
-                DROP TABLE processing_output_sources;
-                DROP TABLE processing_outputs;
-                DROP TABLE capture_processing_schema;
-                """;
-            await preserve.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        var selectedPrefixes = new[]
-        {
-            "CREATE TABLE capture_processing_schema(",
-            "INSERT INTO capture_processing_schema(",
-            "CREATE TABLE processing_graph_revisions(",
-            "CREATE UNIQUE INDEX ix_processing_graph_revisions_active",
-            "CREATE TABLE processing_graph_registry_state(",
-            "CREATE TABLE processing_graph_commands(",
-            "CREATE TABLE processing_graph_delivery_proposals(",
-            "CREATE TABLE processing_graph_delivery_facts(",
-            "CREATE TABLE processing_executions(",
-            "CREATE TABLE processing_execution_nodes(",
-            "CREATE TABLE processing_node_attempts(",
-            "CREATE TABLE processing_execution_inputs(",
-            "CREATE TABLE processing_execution_input_pins(",
-            "CREATE TABLE processing_execution_output_input_pins(",
-            "CREATE TABLE processing_execution_outputs(",
-            "CREATE TABLE processing_replay_work(",
-            "CREATE TABLE processing_outputs(",
-            "CREATE TABLE processing_output_sources(",
-            "CREATE INDEX ix_processing_outputs_",
-            "CREATE INDEX ix_processing_output_sources_artifact",
-            "CREATE INDEX ix_processing_graph_revisions_name",
-            "CREATE UNIQUE INDEX ix_processing_executions_live_capture",
-            "CREATE INDEX ix_processing_executions_status",
-            "CREATE INDEX ix_processing_replay_work_claim",
-            "CREATE INDEX ix_processing_node_attempts_history",
-            "CREATE INDEX ix_processing_execution_inputs_window",
-            "CREATE INDEX ix_processing_execution_pins_active",
-            "CREATE INDEX ix_processing_execution_output_pins_active",
-            "CREATE INDEX ix_processing_execution_outputs_publication",
-            "CREATE INDEX ix_processing_graph_delivery_proposals_lookup",
-            "CREATE INDEX ix_processing_graph_delivery_facts_pending",
-            "CREATE INDEX ix_processing_graph_delivery_facts_lifecycle",
-            "CREATE UNIQUE INDEX ix_processing_graph_delivery_facts_settlement"
-        };
-        foreach (var statement in SchemaSql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                     .Where(statement => selectedPrefixes.Any(prefix => statement.StartsWith(prefix, StringComparison.Ordinal))))
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = statement + ";";
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        using var restore = connection.CreateCommand();
-        restore.Transaction = transaction;
-        restore.CommandText = """
-            INSERT INTO processing_outputs SELECT * FROM migration_processing_outputs;
-            INSERT INTO processing_output_sources SELECT * FROM migration_processing_output_sources;
-            DROP TABLE migration_processing_output_sources;
-            DROP TABLE migration_processing_outputs;
-            """;
-        await restore.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async ValueTask ValidateSchema6Async(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (CanonicalSchema6Definitions.Value.Any(expected =>
-                !actual.TryGetValue(expected.Key, out var definition) ||
-                !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
-            actual.Keys.Any(name => !CanonicalSchema6Definitions.Value.ContainsKey(name)))
-        {
-            throw new InvalidDataException("Capture processing SQLite schema is not the canonical schema 6 definition.");
-        }
-    }
-
-    private static async ValueTask ValidateSchema7Async(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        var actual = await ReadSchemaDefinitionsAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
-        if (CanonicalSchema7Definitions.Value.Any(expected =>
-                !actual.TryGetValue(expected.Key, out var definition) ||
-                !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
-            actual.Keys.Any(name => !CanonicalSchema7Definitions.Value.ContainsKey(name)))
-        {
-            throw new InvalidDataException("Capture processing SQLite schema is not the canonical schema 7 definition.");
-        }
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements selected from an internal constant are executed.")]
-    private static async ValueTask MigrateSchema7Async(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        using (var dropMarker = connection.CreateCommand())
-        {
-            dropMarker.Transaction = transaction;
-            dropMarker.CommandText = "DROP TABLE capture_processing_schema;";
-            await dropMarker.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        await ExecuteSchemaStatementsAsync(
-            connection,
-            transaction,
-            cancellationToken,
-            "CREATE TABLE capture_processing_schema(",
-            "INSERT INTO capture_processing_schema(").ConfigureAwait(false);
-        await RebuildNodeAttemptsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Rebuilds the node attempt table from the canonical schema constant and copies every existing row by explicit
-    /// column, so the added execution route takes its column default rather than a value the historical attempt
-    /// never recorded. The table is rebuilt rather than altered because the store validates the live schema against
-    /// the canonical constant, and SQLite's add-column rewrite appends the column after the table's foreign-key
-    /// clause; matching that would order the canonical constant for the validator instead of for the reader.
-    /// </summary>
-    private static async ValueTask RebuildNodeAttemptsAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        using (var preserve = connection.CreateCommand())
-        {
-            preserve.Transaction = transaction;
-            preserve.CommandText = """
-                CREATE TEMP TABLE migration_processing_node_attempts AS SELECT * FROM processing_node_attempts;
-                DROP TABLE processing_node_attempts;
-                """;
-            await preserve.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        await ExecuteSchemaStatementsAsync(
-            connection,
-            transaction,
-            cancellationToken,
-            "CREATE TABLE processing_node_attempts(",
-            "CREATE INDEX ix_processing_node_attempts_history").ConfigureAwait(false);
-        using var restore = connection.CreateCommand();
-        restore.Transaction = transaction;
-        restore.CommandText = """
-            INSERT INTO processing_node_attempts(
-                execution_id, node_id, attempt_number, lease_owner, lease_token,
-                started_unix_ms, completed_unix_ms, status, outcome, reason, duration_ticks)
-            SELECT execution_id, node_id, attempt_number, lease_owner, lease_token,
-                   started_unix_ms, completed_unix_ms, status, outcome, reason, duration_ticks
-            FROM migration_processing_node_attempts;
-            DROP TABLE migration_processing_node_attempts;
-            """;
-        await restore.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements selected from an internal constant are executed.")]
-    private static async ValueTask ExecuteSchemaStatementsAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken,
-        params string[] prefixes)
-    {
-        foreach (var statement in SchemaSql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                     .Where(statement => prefixes.Any(prefix => statement.StartsWith(prefix, StringComparison.Ordinal))))
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = statement + ";";
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only schema statements selected from an internal constant are executed.")]
-    private static async ValueTask MigrateSchema6Async(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        using (var dropMarker = connection.CreateCommand())
-        {
-            dropMarker.Transaction = transaction;
-            dropMarker.CommandText = "DROP TABLE capture_processing_schema;";
-            await dropMarker.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        foreach (var statement in SchemaSql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                     .Where(static statement =>
-                         statement.StartsWith("CREATE TABLE capture_processing_schema(", StringComparison.Ordinal) ||
-                          statement.StartsWith("INSERT INTO capture_processing_schema(", StringComparison.Ordinal) ||
-                          statement.StartsWith("CREATE TABLE processing_graph_delivery_", StringComparison.Ordinal) ||
-                          statement.StartsWith("CREATE INDEX ix_processing_graph_delivery_", StringComparison.Ordinal) ||
-                          statement.StartsWith("CREATE UNIQUE INDEX ix_processing_graph_delivery_", StringComparison.Ordinal)))
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = statement + ";";
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        // A schema 6 database reaches the current schema in one step, so it needs the attempt-table rebuild schema 7
-        // introduces as well. Without it the marker would advance while the execution route column stayed
-        // absent, and the validation that follows this migration in the same transaction would reject it.
-        await RebuildNodeAttemptsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
     }
 
     private static async ValueTask<Dictionary<string, string>> ReadSchemaDefinitionsAsync(
@@ -3634,7 +2884,18 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
                OR name LIKE 'ix_processing_%';
             """, cancellationToken, transaction).ConfigureAwait(false);
 
-    private static async ValueTask<int?> ReadProcessingVersionAsync(
+    internal static async ValueTask<bool> ValidateExistingProcessingVersionAsync(
+        SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        if (await CountProcessingSchemaObjectsAsync(connection, cancellationToken).ConfigureAwait(false) == 0)
+            return false;
+        var version = await ReadProcessingVersionAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (version != CurrentSchemaVersion)
+            throw new InvalidOperationException($"Capture processing SQLite schema {version ?? 0} is unsupported; fresh install required.");
+        return true;
+    }
+
+    private static async ValueTask<long?> ReadProcessingVersionAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken)
     {
@@ -3648,9 +2909,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT version FROM capture_processing_schema WHERE schema_key = 1;";
         var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return value is null or DBNull
-            ? 0
-            : Convert.ToInt32(value, System.Globalization.CultureInfo.InvariantCulture);
+        return value as long?;
     }
 
     private static async ValueTask<long> ExecuteScalarLongAsync(
@@ -3684,17 +2943,9 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    internal static bool IsCanonicalRelativePath(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || path.Contains('\\', StringComparison.Ordinal) ||
-            Path.IsPathRooted(path) || path.Contains('\0', StringComparison.Ordinal)) return false;
-        var parts = path.Split('/');
-        return parts.All(static part => part.Length > 0 && part is not "." and not "..");
-    }
-
     private async ValueTask<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
     {
-        var connection = await OpenUnconfiguredAsync(cancellationToken).ConfigureAwait(false);
+        var connection = await OpenUnconfiguredAsync(disableCheckpointOnClose: false, cancellationToken).ConfigureAwait(false);
         try
         {
             await ConfigureConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -3707,7 +2958,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         }
     }
 
-    private async ValueTask<SqliteConnection> OpenUnconfiguredAsync(CancellationToken cancellationToken)
+    private async ValueTask<SqliteConnection> OpenUnconfiguredAsync(bool disableCheckpointOnClose, CancellationToken cancellationToken)
     {
         EnsureDatabaseFilesArePhysical();
         // Every processing connection uses its own page cache. With a shared cache the availability reader's
@@ -3715,9 +2966,10 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         // ("database table is locked") instead of coexisting with it under WAL, which stalled capture admission (#698).
         // Private caches are still pooled, as the raw journal and lane store pooling the same file already are: an
         // unpooled open re-read and re-parsed the whole schema before its first PRAGMA, which was the largest single
-        // CPU cost per frame (#1170). Pooled reuse carries no state between callers: the gallery rank function is
-        // re-registered per open, the window-candidate temp table is emptied before each use, and the migration temp
-        // tables are created and dropped inside the migration transaction.
+        // CPU cost per frame (#1170). The gallery rank function is re-registered per open, the window-candidate
+        // temp table is emptied before each use, and the migration temp tables are created and dropped inside the
+        // migration transaction. The native checkpoint-on-close flag survives pool reuse. A rejected restart can
+        // return a handle with the flag disabled. A successful restart using that handle restores it.
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = _databasePath,
@@ -3729,6 +2981,8 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            if (disableCheckpointOnClose)
+                SetCheckpointOnClose(connection, enabled: false);
             EnsureDatabaseFilesArePhysical();
             return connection;
         }
@@ -3797,12 +3051,12 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         }
     }
 
-    private const string SchemaSql = """
+    private const string SchemaCoreBeforeCenteredRuntimeSql = """
         CREATE TABLE capture_processing_schema(
             schema_key INTEGER PRIMARY KEY CHECK(schema_key = 1),
-            version INTEGER NOT NULL CHECK(version = 10)
+            version INTEGER NOT NULL CHECK(version = 1)
         ) STRICT;
-        INSERT INTO capture_processing_schema(schema_key, version) VALUES (1, 10);
+        INSERT INTO capture_processing_schema(schema_key, version) VALUES (1, 1);
         CREATE TABLE processing_graph_revisions(
             revision_id TEXT PRIMARY KEY CHECK(length(revision_id) = 64),
             graph_name TEXT NOT NULL CHECK(length(graph_name) BETWEEN 1 AND 128),
@@ -4136,9 +3390,7 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
             ON processing_outputs(recipe_identity_sha256, capture_id);
         CREATE INDEX ix_processing_outputs_product
             ON processing_outputs(capture_id, product_schema_version, output_identity_sha256);
-        CREATE INDEX ix_processing_outputs_astrometry_lookup
-            ON processing_outputs(role, product_schema_version, capture_id, artifact_id, content_identity_sha256, availability_state)
-            WHERE role = 'Metadata' AND product_schema_version = 'measured-astrometry-solution-v1';
+        """ + "\n" + AstrometryLookupIndexSql + "\n" + """
         CREATE INDEX ix_processing_outputs_retention_available
             ON processing_outputs(committed_unix_ms, output_identity_sha256) WHERE availability_state = 'Available';
         CREATE INDEX ix_processing_outputs_retention_unavailable
@@ -4175,6 +3427,10 @@ internal sealed partial class SqliteCaptureProcessingStore : IDisposable
         CREATE UNIQUE INDEX ix_processing_graph_delivery_facts_settlement
             ON processing_graph_delivery_facts(proposal_id)
             WHERE fact_kind IN ('Accepted', 'Rejected', 'Expired');
-        """;
+        """ + "\n" + CenteredWindowSchemaSql + "\n" + CenteredViewSchemaSql;
+
+    private const string SchemaSql =
+        SchemaCoreBeforeCenteredRuntimeSql + "\n" + CenteredViewRuntimeSchemaSql + "\n" +
+        CenteredRegistrationStateSchemaSql + "\n" + CenteredViewRetentionSchema.IndexSql;
 
 }

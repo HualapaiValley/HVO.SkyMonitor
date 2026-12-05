@@ -125,16 +125,12 @@ internal static partial class Program
                     }
                     if (repetition == 1) seenProducts.Add(track.Lineage.ObjectIdentity);
                 }
-                var failureIds = result.Failures.Select(f => f.ObjectIdentity).ToHashSet();
                 var productIds = result.Products.Select(t => t.Lineage.ObjectIdentity).ToHashSet();
                 var work = result.WorkDiagnostics ?? throw new InvalidOperationException("Engine omitted actual work diagnostics.");
                 if (work.RequestedObjectSlots != result.RequestedObjects || work.VisitedObjectSlots != result.EvaluatedObjects ||
-                    work.InitializationCoreCalls + work.PointPropagationCoreCalls != result.PropagationEvaluations ||
+                    work.InitializationCoreCalls + work.ReusedInitializationEvaluations + work.PointPropagationCoreCalls != result.PropagationEvaluations ||
                     work.PointPropagationSuccesses + work.PointPropagationFailures != work.PointPropagationCoreCalls)
                     throw new InvalidOperationException("Actual work counters disagree with the query result.");
-                // Successful no-product outcomes are resolved exclusions; explicit failures are not exclusions.
-                var geometricExclusions = scenario.Query.Request.Objects.Take(result.EvaluatedObjects)
-                    .Count(id => !failureIds.Contains(id) && !productIds.Contains(id));
                 measurements.Add(new
                 {
                     scenario = scenario.Name,
@@ -154,14 +150,15 @@ internal static partial class Program
                     actualNumericalDomainRejected = work.StaticSupportRejectedObjects,
                     actualInitializationAttemptedObjects = work.InitializationAttemptedObjects,
                     actualInitializationCoreCalls = work.InitializationCoreCalls,
+                    reusedInitializationEvaluations = work.ReusedInitializationEvaluations,
                     actualPointPropagatedObjects = work.PointPropagationAttemptedObjects,
                     actualPointPropagationCoreCalls = work.PointPropagationCoreCalls,
                     actualPointPropagationSuccesses = work.PointPropagationSuccesses,
                     actualPointPropagationFailures = work.PointPropagationFailures,
-                    pointPropagatedObjectsLowerBound = productIds.Count + geometricExclusions,
+                    pointPropagatedObjectsLowerBound = productIds.Count + work.GeometricallyExcludedObjects,
                     actualPointPropagatedObjectsExplanation = "Actual query-time SGP4 attempt objects, including failed points. Initialization is separately counted; cached points do not add core attempts. The retained product/exclusion lower bound is a cross-check only.",
-                    geometricallyExcludedObjects = geometricExclusions,
-                    geometricallyExcludedDerivation = "Visited prefix minus distinct failed and returned objects; engine only has a successful no-product path for resolved geometric exclusion",
+                    geometricallyExcludedObjects = work.GeometricallyExcludedObjects,
+                    geometricallyExcludedDerivation = "Engine count of fully resolved geometric exclusions.",
                     projectedObjects = work.ProjectionAttemptedObjects,
                     projectionAttempts = work.ProjectionAttempts,
                     projectionSuccesses = work.ProjectionSuccesses,
@@ -172,7 +169,7 @@ internal static partial class Program
                     emittedSamples = result.Products.Sum(t => t.Samples.Count),
                     emittedProjectedSamples = result.Products.Sum(t => t.Samples.Count(s => s.Pixel is not null)),
                     cacheHits = (int?)null,
-                    cacheHitsScope = "Not collected; cached reuse does not increment actual core-call counters.",
+                    cacheHitsScope = "Cache hits are not collected. Reused initialization budget slots are reported as reusedInitializationEvaluations.",
                     failureGroups = result.Failures.GroupBy(f => new { f.Reason, f.Detail }).Select(g => new { g.Key, count = g.Count() }),
                     propagationEvaluationsPerSecond = result.PropagationEvaluations * 1000 / measured.Resources.ElapsedMilliseconds,
                     visitedObjectsPerSecond = result.EvaluatedObjects * 1000 / measured.Resources.ElapsedMilliseconds,

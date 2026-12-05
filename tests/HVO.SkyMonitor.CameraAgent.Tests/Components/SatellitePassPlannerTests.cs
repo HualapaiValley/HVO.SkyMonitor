@@ -1,16 +1,20 @@
 using System.Globalization;
 using Bunit;
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.CameraAgent.Tests.OrbitalPlanning;
 using HVO.SkyMonitor.CameraAgent.Tests.Services;
+using HVO.SkyMonitor.Processing;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Ui")]
 public sealed class SatellitePassPlannerTests
 {
     [TestMethod]
@@ -117,6 +121,99 @@ public sealed class SatellitePassPlannerTests
     }
 
     [TestMethod]
+    [DataRow("USSF public GP via CelesTrak", "US Space Force / Space-Track public GP data via CelesTrak")]
+    [DataRow("USSF/Space-Track public GP via CelesTrak", "US Space Force / Space-Track public GP data via CelesTrak")]
+    [DataRow("Custom provider credit", "Custom provider credit")]
+    public void ProvenanceRowsShowRetainedIdentitiesAndNormalizeLegacyCredit(string credit, string displayedCredit)
+    {
+        var snapshot = Fixture.Query.SearchQuery.Request.Snapshot;
+        var source = snapshot.Manifest.Sources.Single() with { UnderlyingLineage = credit };
+        var pass = Fixture.Search.Passes.Single();
+        var search = Fixture.Search with { Passes = [pass with { Source = source }], SnapshotProfileVersion = snapshot.Manifest.ProfileVersion };
+        using var context = Context(new Adapter { SearchView = search, ArcView = Fixture.Detail });
+        var cut = Render(context);
+        SearchFixture(cut);
+        cut.Find(".satellite-select").Click();
+
+        var provenance = cut.FindAll(".satellite-provenance dl");
+        Assert.HasCount(2, provenance);
+        var searchRows = provenance[0].QuerySelectorAll("dt").ToDictionary(row => row.TextContent, row => row.NextElementSibling!.TextContent);
+        Assert.AreEqual(search.Prediction.SnapshotManifestSha256, searchRows["Snapshot SHA256"]);
+        Assert.AreEqual(snapshot.Manifest.ProfileVersion, searchRows["Snapshot format"]);
+        Assert.AreEqual(search.SearchIdentitySha256, searchRows["Search identity SHA256"]);
+        Assert.AreEqual(search.Prediction.SelectionPolicySha256, searchRows["Selection policy SHA256"]);
+        var model = search.Prediction.Model;
+        Assert.AreEqual($"{model.Propagator.Name} / {model.Propagator.Version} / {model.Propagator.ImplementationSha256}", searchRows["Propagator"]);
+        Assert.AreEqual($"{model.GravityModel} / {model.TemeConversionVersion} / {model.Refraction}", searchRows["Model"]);
+        Assert.AreEqual($"{model.EarthOrientationStatus} / {model.EarthOrientationSha256}", searchRows["Earth orientation"]);
+        Assert.AreEqual(model.LeapSecondsSha256, searchRows["Leap-second table SHA256"]);
+        Assert.Contains(search.Context.Rig.RigProfileHashSha256, searchRows["Geometry basis"], StringComparison.Ordinal);
+
+        var passRows = provenance[1].QuerySelectorAll("dt").ToDictionary(row => row.TextContent, row => row.NextElementSibling!.TextContent);
+        Assert.AreEqual(pass.Pass.Lineage.SourceDataset, passRows["Source dataset"]);
+        Assert.AreEqual(displayedCredit, passRows["Source attribution"]);
+        Assert.AreEqual(source.RawSha256, passRows["Provider payload SHA256"]);
+        Assert.AreEqual(pass.Pass.Lineage.RecordSha256, passRows["Record SHA256"]);
+        Assert.AreEqual(pass.Pass.ProductSha256, passRows["Pass SHA256"]);
+        Assert.Contains(source.RetrievedUtc.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture),
+            passRows["Source retrieval UTC"], StringComparison.Ordinal);
+        Assert.Contains(pass.Pass.Lineage.EpochUtc.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture),
+            passRows["Element epoch"], StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow(true, "ready")]
+    [DataRow(true, "empty")]
+    [DataRow(true, "missing")]
+    [DataRow(false, "missing")]
+    public void SiteHorizonCheckboxAndProfileTextRequireProfileAndProduct(bool hasProfile, string productState)
+    {
+        var rig = new PlanningTestInputs.Config().Value.Rig;
+        var observer = Fixture.Context.Observer;
+        var profile = new HorizonObstructionProfile(HorizonObstructionProfile.CurrentSchemaVersion, "site-test", 3, "installation",
+            HorizonObstructionProfile.ComputeSiteIdentitySha256(observer.LatitudeDegrees, observer.LongitudeDegrees, observer.ElevationMeters),
+            HorizonObstructionProfile.ComputeGeometryIdentitySha256(rig), HorizonObstructionSource.Synthetic, 90,
+            [new(0, 0), new(90, 0), new(180, 0), new(270, 0)]);
+        var profileHash = profile.ComputeIdentitySha256();
+        var horizon = new HorizonObstructionPredictionProduct(new(HorizonObstructionProducts.SchemaVersion,
+            Fixture.Arc.ProductSha256, profileHash, observer.CanonicalSha256, Fixture.Context.Rig.RigProfileVersion,
+            RigProjectionContextFactory.AlgorithmVersion, ProjectedSceneImageTransformV1.Identity(100, 100)), new string('C', 64),
+            Enumerable.Repeat(HorizonObstructionEligibility.Clear, Fixture.Arc.Samples.Count).ToArray(),
+            new bool[Fixture.Arc.Samples.Count - 1]);
+        var planningContext = Fixture.Context with { ObstructionRig = hasProfile ? rig with { HorizonObstruction = profile } : null };
+        var detail = Fixture.Detail with
+        {
+            Context = planningContext,
+            Obstruction = productState switch { "ready" => [horizon], "empty" => [], _ => null }
+        };
+        var service = new Adapter { SearchView = Fixture.Search with { Context = planningContext }, ArcView = detail };
+        using var context = Context(service);
+        var cut = Render(context);
+        SearchFixture(cut);
+        cut.Find(".satellite-select").Click();
+
+        if (!hasProfile || productState != "ready")
+        {
+            Assert.IsEmpty(cut.FindAll("#satellite-apply-horizon"));
+            Assert.Contains("Site obstruction is unknown for this arc. The path uses the geometric horizon.", cut.Markup, StringComparison.Ordinal);
+            Assert.DoesNotContain(profileHash, cut.Markup, StringComparison.Ordinal);
+            return;
+        }
+
+        var checkbox = cut.Find("#satellite-apply-horizon");
+        Assert.IsTrue(checkbox.HasAttribute("checked"));
+        Assert.Contains("Apply site horizon to angular view", checkbox.ParentElement!.TextContent, StringComparison.Ordinal);
+        Assert.Contains("Site horizon site-test revision 3", cut.Markup, StringComparison.Ordinal);
+        Assert.Contains(profileHash, cut.Markup, StringComparison.Ordinal);
+        Assert.Contains("angular view omits obstructed, unknown and incompatible path segments", cut.Markup, StringComparison.Ordinal);
+        checkbox.Change(false);
+        Assert.IsFalse(cut.Find("#satellite-apply-horizon").HasAttribute("checked"));
+        Assert.Contains("angular view shows the full geometric arc", cut.Markup, StringComparison.Ordinal);
+        Assert.Contains("configured-rig preview applies the site horizon", cut.Markup, StringComparison.Ordinal);
+        Assert.HasCount(1, service.ArcRequests);
+    }
+
+    [TestMethod]
     public void Search_PresentsEmptyPartialUnavailableAndStaleWithoutVisibilityClaims()
     {
         var query = Fixture.Query.SearchQuery;
@@ -167,6 +264,81 @@ public sealed class SatellitePassPlannerTests
         cut.FindAll("nav button")[1].Click();
         Assert.Contains("Object 8", cut.Find("tbody").TextContent, StringComparison.Ordinal);
         Assert.Contains("Page 2 of 16", cut.Find("nav").TextContent, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public void Search_ShowsAnchorDirectionsAndSolarContextBeforeSelectionAndAfterTimezoneChange()
+    {
+        var arc = Fixture.Arc;
+        var start = arc.Samples[arc.Anchors.StartSampleIndex!.Value];
+        var peak = arc.Samples[arc.Anchors.PeakSampleIndex!.Value];
+        var end = arc.Samples[arc.Anchors.EndSampleIndex!.Value];
+        var row = Fixture.Search.Passes.Single() with { AnchorDirections = new(start.Horizontal, peak.Horizontal, end.Horizontal) };
+        var search = Fixture.Search with { Passes = [row] };
+        var service = new Adapter { SearchView = search, ArcView = Fixture.Detail };
+        var ephemeris = new RecordingSunEphemeris();
+        using var context = Context(service);
+        context.Services.AddSingleton<IPlanetEphemeris>(ephemeris);
+        var cut = Render(context);
+        SearchFixture(cut);
+
+        var directions = cut.FindAll(".pass-anchor-direction").Select(element => element.TextContent).ToArray();
+        CollectionAssert.AreEqual(new[] { start, peak, end }.Select(sample => FormattableString.Invariant(
+            $"Azimuth {sample.Horizontal.AzimuthDegrees:0.###}° · Altitude {sample.Horizontal.AltitudeDegrees:0.###}°")).ToArray(), directions);
+        var solar = cut.FindAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray();
+        Assert.HasCount(3, solar);
+        Assert.IsTrue(solar.All(value => !value.Contains("Unknown", StringComparison.Ordinal)));
+        CollectionAssert.AreEqual(new[] { start.Utc, peak.Utc, end.Utc }, ephemeris.Calls);
+        Assert.IsEmpty(service.ArcRequests);
+        Assert.Contains("-07:00 (America/Phoenix)", cut.Find("tbody").TextContent, StringComparison.Ordinal);
+
+        cut.Find(".satellite-select").Click();
+        CollectionAssert.AreEqual(solar, cut.FindAll(".anchor-solar-context").Select(element => element.TextContent).ToArray());
+        cut.Find("#satellite-show-path").Change(false);
+        Assert.HasCount(6, ephemeris.Calls, "Re-rendering the list and detail must reuse their solar facts.");
+
+        var observer = Fixture.Context.Observer with { TimeZoneId = "America/New_York", CanonicalSha256 = new('C', 64) };
+        service.SearchView = search with { Context = Fixture.Context with { Observer = observer } };
+        cut.Render(parameters => parameters.Add(component => component.Observer, observer));
+        Assert.IsEmpty(cut.FindAll(".satellite-table"));
+        Assert.IsEmpty(cut.FindAll(".satellite-detail"));
+        SearchFixture(cut);
+        var newTimes = cut.Find("tbody").TextContent;
+        Assert.Contains("-04:00 (America/New_York)", newTimes, StringComparison.Ordinal);
+        foreach (var sample in new[] { start, peak, end })
+            Assert.Contains(sample.Utc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture), newTimes, StringComparison.Ordinal);
+        CollectionAssert.AreEqual(directions, cut.FindAll(".pass-anchor-direction").Select(element => element.TextContent).ToArray());
+        CollectionAssert.AreEqual(solar, cut.FindAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray());
+        Assert.HasCount(1, service.ArcRequests);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Search_ShowsUnknownForUnresolvedAnchorsOrMissingEphemeris(bool hasEphemeris)
+    {
+        var peak = Fixture.Arc.Samples[Fixture.Arc.Anchors.PeakSampleIndex!.Value];
+        var row = Fixture.Search.Passes.Single() with { AnchorDirections = new(null, peak.Horizontal, null) };
+        using var context = Context(new Adapter { SearchView = Fixture.Search with { Passes = [row] } });
+        var ephemeris = new RecordingSunEphemeris();
+        if (hasEphemeris) context.Services.AddSingleton<IPlanetEphemeris>(ephemeris);
+        var cut = Render(context);
+        SearchFixture(cut);
+
+        var directions = cut.FindAll(".pass-anchor-direction").Select(element => element.TextContent).ToArray();
+        CollectionAssert.AreEqual(new[]
+        {
+            "Azimuth Unknown · Altitude Unknown",
+            FormattableString.Invariant($"Azimuth {peak.Horizontal.AzimuthDegrees:0.###}° · Altitude {peak.Horizontal.AltitudeDegrees:0.###}°"),
+            "Azimuth Unknown · Altitude Unknown"
+        }, directions);
+        var solar = cut.FindAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray();
+        Assert.HasCount(3, solar);
+        Assert.Contains("sky context Unknown", solar[0], StringComparison.Ordinal);
+        Assert.AreEqual(!hasEphemeris, solar[1].Contains("sky context Unknown", StringComparison.Ordinal));
+        Assert.Contains("sky context Unknown", solar[2], StringComparison.Ordinal);
+        Assert.DoesNotContain("Unknown°", cut.Find("tbody").TextContent, StringComparison.Ordinal);
+        CollectionAssert.AreEqual(hasEphemeris ? new[] { peak.Utc } : [], ephemeris.Calls);
     }
 
     [TestMethod]
@@ -552,6 +724,20 @@ public sealed class SatellitePassPlannerTests
 
     private static OperatorUiResult<CameraAgentSatellitePlanningResponse<T>> Success<T>(T value) where T : class
         => OperatorUiResult<CameraAgentSatellitePlanningResponse<T>>.Success(new(CameraAgentSatellitePlanningOutcome.Ready, "Planning result available.", value));
+
+    private sealed class RecordingSunEphemeris : IPlanetEphemeris
+    {
+        private readonly AstronomyEnginePlanetEphemeris _inner = new();
+        internal List<DateTimeOffset> Calls { get; } = [];
+        public string ModelVersion => _inner.ModelVersion;
+
+        public SolarSystemPosition GetPosition(SolarSystemBody body, DateTimeOffset utc)
+        {
+            Assert.AreEqual(SolarSystemBody.Sun, body);
+            Calls.Add(utc);
+            return _inner.GetPosition(body, utc);
+        }
+    }
 
     private sealed class Adapter : ICameraAgentSatellitePlanningUiService
     {

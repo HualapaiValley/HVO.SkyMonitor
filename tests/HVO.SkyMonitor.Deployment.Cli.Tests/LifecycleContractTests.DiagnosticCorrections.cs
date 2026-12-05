@@ -29,9 +29,9 @@ public sealed partial class LifecycleContractTests
     [DataRow(true, "multiple")]
     public async Task Diagnostic1476R1_SqliteQuotedVariants(bool json, string variant)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(target, "review-agent", 1);
         var quoted = variant switch
         {

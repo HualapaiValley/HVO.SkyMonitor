@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 umask 022
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_parent="$(dirname -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$script_parent" && pwd -P)"
 readonly SCRIPT_DIR
+# shellcheck source=scripts/catalog/build-hyg-v44.sh
+source "$SCRIPT_DIR/build-hyg-v44.sh"
 # shellcheck source=scripts/catalog/hyg-v44-openngc-common.sh
 source "$SCRIPT_DIR/hyg-v44-openngc-common.sh"
 
 usage() {
-    cat >&2 <<USAGE
+    command cat >&2 <<USAGE
 Usage: $0 --hyg-bundle BUNDLE_DIRECTORY --openngc-source CHECKOUT_DIRECTORY OUTPUT_DIRECTORY
 
 --hyg-bundle names a verified $HYG44_PACKAGE_VERSION bundle; its database becomes the unchanged stars component.
@@ -17,104 +24,77 @@ The build performs no network I/O. Install the resulting bundle with the deploym
 USAGE
 }
 
+if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+    usage
+    exit 0
+fi
+
 hyg_bundle=""
 openngc_source=""
 output_argument=""
-
-while [[ $# -gt 0 ]]; do
+while (( $# > 0 )); do
     case "$1" in
         --hyg-bundle)
-            [[ $# -ge 2 && -z "$hyg_bundle" ]] || { usage; exit 2; }
+            [[ $# -ge 2 && -n "$2" && "$2" != -* && -z "$hyg_bundle" ]] || catalog_usage_error
             hyg_bundle="$2"
             shift 2
             ;;
         --openngc-source)
-            [[ $# -ge 2 && -z "$openngc_source" ]] || { usage; exit 2; }
+            [[ $# -ge 2 && -n "$2" && "$2" != -* && -z "$openngc_source" ]] || catalog_usage_error
             openngc_source="$2"
             shift 2
             ;;
-        --help|-h)
-            usage
-            exit 0
-            ;;
         --)
             shift
+            if [[ $# -eq 1 && -z "$output_argument" && "$1" != -* ]]; then
+                output_argument="$1"
+                shift
+            fi
             break
             ;;
-        -*)
-            usage
-            exit 2
-            ;;
+        -*) catalog_usage_error ;;
         *)
-            [[ -z "$output_argument" ]] || { usage; exit 2; }
+            [[ -n "$1" && -z "$output_argument" ]] || catalog_usage_error
             output_argument="$1"
             shift
             ;;
     esac
 done
+[[ $# -eq 0 && -n "$output_argument" && -n "$hyg_bundle" && -n "$openngc_source" ]] || catalog_usage_error
 
-if [[ $# -ne 0 || -z "$output_argument" || -z "$hyg_bundle" || -z "$openngc_source" ]]; then
-    usage
-    exit 2
-fi
-
-hyg_require_commands chmod cmp cp find mkdir mktemp mv realpath rm sha256sum sort sqlite3 sync wc
-# Name the tool before anything is staged or built, and before the version gate can reject it (Refs #1774).
+hyg_require_commands cat chmod cmp cp find mkdir mktemp mv realpath rm sha256sum sort sqlite3 sync wc
+# Keep the identity line first, including when the version gate rejects the tool.
 hyg_print_sqlite_identity
 hyg_check_sqlite_version
 
-hyg_bundle="$(realpath "$hyg_bundle")"
-openngc_source="$(realpath "$openngc_source")"
-OUTPUT="$(realpath -m "$output_argument")"
-readonly OUTPUT
-OUTPUT_PARENT="$(dirname "$OUTPUT")"
-readonly OUTPUT_PARENT
-readonly BUNDLE_NAME="$HYGNGC_PACKAGE_VERSION.bundle"
+hyg_bundle="$(catalog_operand "$hyg_bundle")"
+openngc_source="$(catalog_operand "$openngc_source")"
 
-[[ "$OUTPUT" != "/" ]] || hyg_fail "refusing root as the output directory"
-[[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || hyg_fail "output directory already exists: $OUTPUT"
-mkdir -p "$OUTPUT_PARENT"
-[[ -d "$OUTPUT_PARENT" && ! -L "$OUTPUT_PARENT" ]] || hyg_fail "output parent is not a safe directory: $OUTPUT_PARENT"
+build_hygngc() {
+    local staging="$1"
+    local stars="$staging/stars-input.sqlite" openngc="$staging/openngc"
+    local database="$staging/$HYGNGC_DATABASE_FILE" length sha256
 
-staging="$(mktemp -d "$OUTPUT_PARENT/.hyg-openngc-build.XXXXXX")"
-cleanup() {
-    local status=$?
-    trap - EXIT
-    if [[ -n "$staging" ]]; then
-        chmod -R u+w "$staging" 2>/dev/null || true
-        rm -rf -- "$staging"
-    fi
-    exit "$status"
+    # The stars component is the approved HYG 4.4 package database, byte for byte.
+    catalog_phase hyg44_validate_bundle "$hyg_bundle"
+    cp -- "$hyg_bundle/$HYG44_DATABASE_FILE" "$stars"
+    catalog_phase hyg44_validate_database "$stars"
+    catalog_phase hygngc_stage_openngc_source "$openngc_source" "$openngc"
+
+    cp -- "$stars" "$database"
+    chmod 0644 -- "$database"
+    catalog_phase hygngc_compose_database "$openngc" "$database"
+    catalog_phase hygngc_validate_composition "$database" "$stars"
+    hygngc_finish_database "$database"
+    length="$(hyg_file_length "$database")"
+    sha256="$(hyg_sha256 "$database")"
+    printf 'Composed database: %s bytes, SHA-256 %s\n' "$length" "$sha256"
+
+    catalog_phase hygngc_validate_database "$database"
+    catalog_phase "$SCRIPT_DIR/bundle-hyg-v44-openngc.sh" "$database" "$staging/$HYGNGC_PACKAGE_VERSION.bundle"
+    chmod -R u+w -- "$openngc"
+    rm -rf -- "$openngc"
+    rm -f -- "$stars" "$database"
 }
-trap cleanup EXIT
 
-stars="$staging/stars-input.sqlite"
-openngc="$staging/openngc"
-database="$staging/$HYGNGC_DATABASE_FILE"
-
-# The stars component is the approved HYG 4.4 package database, byte for byte.
-hyg44_validate_bundle "$hyg_bundle"
-cp -- "$hyg_bundle/$HYG44_DATABASE_FILE" "$stars"
-hyg44_validate_database "$stars"
-hygngc_stage_openngc_source "$openngc_source" "$openngc"
-
-cp -- "$stars" "$database"
-chmod 0644 "$database"
-hygngc_compose_database "$openngc" "$database"
-hygngc_validate_composition "$database" "$stars"
-hygngc_finish_database "$database"
-printf 'Composed database: %s bytes, SHA-256 %s\n' "$(hyg_file_length "$database")" "$(hyg_sha256 "$database")"
-
-hygngc_validate_database "$database"
-"$SCRIPT_DIR/bundle-hyg-v44-openngc.sh" "$database" "$staging/$BUNDLE_NAME"
-chmod -R u+w "$openngc"
-rm -rf -- "$openngc"
-rm -f -- "$stars" "$database"
-sync -f "$staging"
-mv -T -- "$staging" "$OUTPUT"
-staging=""
-sync -f "$OUTPUT_PARENT"
-trap - EXIT
-
-printf 'Built deterministic HYG 4.4 + OpenNGC artifacts: %s\n' "$OUTPUT"
-printf 'Installable bundle: %s\n' "$OUTPUT/$BUNDLE_NAME"
+catalog_publish_build "$output_argument" .hyg-openngc-build "HYG 4.4 + OpenNGC" "$HYGNGC_PACKAGE_VERSION.bundle" build_hygngc

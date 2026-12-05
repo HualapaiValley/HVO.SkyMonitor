@@ -1,0 +1,1 @@
+- Wait for Docker container health status `healthy` after starting CameraAgent before invoking `hvo-sky-install` lifecycle commands during Silo qualification, and restore owner permissions on read-only directories inside the disposable qualification root during cleanup without following symlinks. (#2126)

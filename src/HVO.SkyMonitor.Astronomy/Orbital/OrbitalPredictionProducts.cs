@@ -1,4 +1,6 @@
+using System.Collections.ObjectModel;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace HVO.SkyMonitor.Astronomy;
 
@@ -78,11 +80,36 @@ public sealed class OrbitalExposureQuery
 
 public sealed record OrbitalPassQuery(OrbitalPredictionRequest Request, double MinimumElevationDegrees)
 {
+    public const string IdentityVersion = "hvo-orbital-pass-search-identity-v1";
+
     public void Validate()
     {
         ArgumentNullException.ThrowIfNull(Request);
+        OrbitalContract.Require(Request.Interval.StartUtc < Request.Interval.EndUtc, "pass-search-window");
         OrbitalContract.Require(double.IsFinite(MinimumElevationDegrees) && MinimumElevationDegrees is >= 0 and < 90, "pass-elevation");
     }
+
+    /// <summary>Canonical identity of the angular search, available even when no pass is returned.</summary>
+    public string ComputeIdentitySha256()
+    {
+        Validate();
+        return OrbitalContract.Hash(IdentityContent());
+    }
+
+    internal object IdentityContent() => new
+    {
+        SchemaVersion = IdentityVersion,
+        Request.Use,
+        SnapshotManifestSha256 = Request.Snapshot.Manifest.ManifestSha256,
+        Request.Snapshot.Manifest.NormalizedPayloadSha256,
+        SelectionPolicySha256 = Request.SelectionPolicy.IdentitySha256,
+        Request.Interval,
+        Request.Objects,
+        Request.Observer,
+        Request.Model,
+        Request.Bounds,
+        MinimumElevationDegrees
+    };
 }
 
 public enum OrbitalIllumination { Unknown, Sunlit, Penumbra, Umbra }
@@ -125,6 +152,9 @@ public sealed record OrbitalPassSummaryV1(string SchemaVersion, string ProductSh
     OrbitalPassBoundary EndBoundary, ObserverLocation Observer, OrbitalPredictionModelFacts Model,
     OrbitalExecutionStatus Status, OrbitalPredictionReason Reason);
 
+/// <summary>Geometric directions at the exact pass anchor times. An unevaluated anchor has no direction.</summary>
+public sealed record OrbitalPassAnchorDirections(AltAzPoint? Start, AltAzPoint? Peak, AltAzPoint? End);
+
 public sealed record OrbitalObjectFailure(OrbitalObjectIdentity ObjectIdentity, OrbitalPredictionReason Reason, string Detail);
 
 /// <summary>Computational completion is independent of population completeness. Counts cover this query only.</summary>
@@ -147,6 +177,11 @@ public sealed partial class OrbitalPredictionResult<T>
     public IReadOnlyList<OrbitalObjectFailure> Failures { get; }
     public OrbitalPopulationCoverage PopulationCoverage { get; }
 
+    /// <summary>Already-evaluated pass anchor directions keyed by canonical pass SHA256.</summary>
+    [JsonIgnore]
+    public IReadOnlyDictionary<string, OrbitalPassAnchorDirections> PassAnchorDirections { get; } =
+        ReadOnlyDictionary<string, OrbitalPassAnchorDirections>.Empty;
+
     public OrbitalPredictionResult(OrbitalExposureQuery query, OrbitalExecutionStatus status, OrbitalPredictionReason reason,
         int evaluatedObjects, int propagationEvaluations, double elapsedMilliseconds, IEnumerable<T> products,
         IEnumerable<OrbitalObjectFailure> failures)
@@ -160,6 +195,13 @@ public sealed partial class OrbitalPredictionResult<T>
         : this(query?.Request ?? throw new ArgumentNullException(nameof(query)), null, query, status, reason,
             evaluatedObjects, propagationEvaluations, elapsedMilliseconds, products, failures)
     { }
+
+    internal OrbitalPredictionResult(OrbitalPassQuery query, OrbitalExecutionStatus status, OrbitalPredictionReason reason,
+        int evaluatedObjects, int propagationEvaluations, double elapsedMilliseconds, IEnumerable<T> products,
+        IEnumerable<OrbitalObjectFailure> failures, OrbitalWorkDiagnostics diagnostics,
+        Dictionary<string, OrbitalPassAnchorDirections> passAnchorDirections)
+        : this(query, status, reason, evaluatedObjects, propagationEvaluations, elapsedMilliseconds, products, failures, diagnostics)
+        => PassAnchorDirections = passAnchorDirections.AsReadOnly();
 
     private OrbitalPredictionResult(OrbitalPredictionRequest request, OrbitalExposureQuery? exposureQuery, OrbitalPassQuery? passQuery,
         OrbitalExecutionStatus status, OrbitalPredictionReason reason, int evaluatedObjects, int propagationEvaluations,
@@ -192,7 +234,6 @@ public sealed partial class OrbitalPredictionResult<T>
         PropagationEvaluations = propagationEvaluations; ElapsedMilliseconds = elapsedMilliseconds;
         var frozen = items.Select(FreezeProduct).ToArray();
         var requestedIds = request.Objects.ToHashSet();
-        var records = request.Snapshot.Records.ToDictionary(static r => r.RecordSha256, StringComparer.Ordinal);
         var choices = new Dictionary<OrbitalObjectIdentity, OrbitalRecordSelection>();
         var returnedIds = new HashSet<OrbitalObjectIdentity>();
         var productIds = new HashSet<string>(StringComparer.Ordinal);
@@ -213,15 +254,16 @@ public sealed partial class OrbitalPredictionResult<T>
                 _ => throw new ArgumentException("Unsupported orbital product type.")
             };
             OrbitalContract.Require(requestedIds.Contains(lineage.ObjectIdentity) && productIds.Add(identity) &&
-                records.TryGetValue(lineage.RecordSha256, out var record) && record.ObjectIdentity == lineage.ObjectIdentity &&
-                record.SourceDataset == lineage.SourceDataset && record.EpochUtc == lineage.EpochUtc &&
                 lineage.SnapshotManifestSha256 == SnapshotManifestSha256 && lineage.NormalizedPayloadSha256 == request.Snapshot.Manifest.NormalizedPayloadSha256 &&
                 lineage.SelectionPolicySha256 == SelectionPolicySha256 && interval == RequestedInterval && observer == Observer && model == Model &&
                 OrbitalContract.Hash(lineage.PopulationCoverage) == OrbitalContract.Hash(populationCoverage) &&
                 (lineage.Freshness != OrbitalElementFreshness.Stale || request.Use == OrbitalPredictionUse.Diagnostic && request.SelectionPolicy.AllowStaleDiagnostics), "result-query-provenance");
             if (!choices.TryGetValue(lineage.ObjectIdentity, out var choice))
                 choices.Add(lineage.ObjectIdentity, choice = OrbitalRecordSelector.Select(request.Snapshot, lineage.ObjectIdentity, RequestedInterval, request.SelectionPolicy));
-            OrbitalContract.Require(choice.SelectedRecord?.RecordSha256 == lineage.RecordSha256 &&
+            // Selection uses the snapshot's per-object index. No whole-catalog dictionary is needed
+            // to validate a bounded batch of returned products.
+            OrbitalContract.Require(choice.SelectedRecord is { } record && record.RecordSha256 == lineage.RecordSha256 &&
+                record.ObjectIdentity == lineage.ObjectIdentity && record.SourceDataset == lineage.SourceDataset && record.EpochUtc == lineage.EpochUtc &&
                 choice.Candidates.Single(c => c.RecordSha256 == lineage.RecordSha256).SourceValidity == lineage.SourceValidity, "result-record-selection");
             if (typeof(T) == typeof(OrbitalExposureTrackV1)) OrbitalContract.Require(returnedIds.Add(lineage.ObjectIdentity), "duplicate-object-track");
             else returnedIds.Add(lineage.ObjectIdentity);

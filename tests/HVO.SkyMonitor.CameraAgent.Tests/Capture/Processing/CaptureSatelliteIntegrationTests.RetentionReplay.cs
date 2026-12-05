@@ -6,6 +6,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Orbital;
+using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
 using HVO.SkyMonitor.Processing.Tests;
 using Microsoft.Data.Sqlite;
@@ -16,69 +17,6 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 
 public sealed partial class CaptureSatelliteIntegrationTests
 {
-    [TestMethod]
-    public async Task ArchivedProductsKeepTheReferenceWhenCanonicalFilesDisappear()
-    {
-        var root = CreateRoot();
-        try
-        {
-            var f = new CaptureSatelliteFixture();
-            using var provider = CreateProvider(root, f, new Clock(f.Descriptor.Timing.DurableIngressUtc));
-            var archive = Path.Combine(root, "archive");
-            var config = Configuration(root, f);
-            config = config with
-            {
-                Pipeline = config.Pipeline with
-                {
-                    Steps = config.Pipeline.Steps.Select(step => step.Id == "storage"
-                ? step with
-                {
-                    Options = System.Text.Json.JsonSerializer.SerializeToElement(new FileStorageCaptureProcessingStepOptions
-                    { StorageRoot = archive, QueueForUpload = false, UpdateLatestFrame = false })
-                } : step).ToArray()
-                }
-            };
-            var raw = await CaptureAsync(provider, config, f).ConfigureAwait(false);
-            var handled = await ProcessAsync(provider, config).ConfigureAwait(false);
-            Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, handled.Outcome, handled.Reason);
-            var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
-            var node = await store.ReadNodeAsync(raw.Manifest.Descriptor.Capture.CaptureId, "satellite", CancellationToken.None).ConfigureAwait(false);
-            var input = CaptureSatelliteProducts.ParseInput(await File.ReadAllBytesAsync(Path.Combine(root,
-                node!.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema).PayloadRelativePath)).ConfigureAwait(false));
-            // Durable-local publication owns its canonical copy. Exercise an already retained archive consumer
-            // through the existing immutable metadata-copy primitive, rather than expecting Storage to duplicate it.
-            var retained = node.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema);
-            var product = new ProcessingProduct(retained.Artifact.Role, retained.Artifact.Variant, retained.OutputIdentitySha256,
-                retained.Artifact.MediaType, null, await File.ReadAllBytesAsync(Path.Combine(root, retained.PayloadRelativePath)).ConfigureAwait(false),
-                retained.Artifact.ChecksumSha256, new(retained.Artifact.Recipe, retained.RecipeIdentitySha256), retained.Algorithms,
-                retained.Artifact.SourceArtifactIds, retained.TotalIntegration, retained.Compatibility)
-            { Kind = ProcessingProductKind.Metadata, SchemaVersion = retained.ProductSchemaVersion, ContentIdentitySha256 = retained.ContentIdentitySha256 };
-            await CaptureProcessingPersistence.CopyMetadataProductAsync(archive, raw.Manifest.Descriptor, "satellite", product,
-                CancellationToken.None).ConfigureAwait(false);
-            Assert.IsNotEmpty(Directory.EnumerateFiles(archive, "*.manifest.json", SearchOption.AllDirectories));
-            // A canonical-root loss must not authorize release while the recorded archive still has consumers.
-            foreach (var file in await store.ReadSatelliteConsumersAsync(raw.Manifest.Descriptor.Capture.CaptureId,
-                "satellite", CancellationToken.None).ConfigureAwait(false))
-            {
-                File.Delete(Path.Combine(root, file.PayloadRelativePath));
-                File.Delete(Path.Combine(root, file.SidecarRelativePath));
-            }
-            File.Delete(raw.StoredFrame.AbsolutePath);
-            File.Delete(Path.ChangeExtension(raw.StoredFrame.AbsolutePath, ".json"));
-            var work = provider.GetRequiredService<CaptureSatelliteWorkStore>();
-            await work.ReconcileAsync(root, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(1L, await ReferenceCountAsync(root, input.InputManifest()).ConfigureAwait(false));
-            Directory.Delete(archive, true);
-            await Assert.ThrowsExactlyAsync<IOException>(() => work.ReconcileAsync(root, CancellationToken.None).AsTask()).ConfigureAwait(false);
-            Assert.AreEqual(1L, await ReferenceCountAsync(root, input.InputManifest()).ConfigureAwait(false),
-                "A missing archive root may be disconnected storage, so release remains deferred.");
-            Directory.CreateDirectory(archive); // A known empty root permits the existing bounded archive scan.
-            await work.ReconcileAsync(root, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(0L, await ReferenceCountAsync(root, input.InputManifest()).ConfigureAwait(false));
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
     [TestMethod]
     public async Task CorruptIntentCannotRedirectRetentionAwayFromItsActualRawCapture()
     {
@@ -92,8 +30,9 @@ public sealed partial class CaptureSatelliteIntegrationTests
             Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, (await ProcessAsync(provider, config).ConfigureAwait(false)).Outcome);
             var node = await provider.GetRequiredService<SqliteCaptureProcessingStore>().ReadNodeAsync(
                 raw.Manifest.Descriptor.Capture.CaptureId, "satellite", CancellationToken.None).ConfigureAwait(false);
-            var input = CaptureSatelliteProducts.ParseInput(await File.ReadAllBytesAsync(Path.Combine(root,
-                node!.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema).PayloadRelativePath)).ConfigureAwait(false));
+            var retained = node!.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema);
+            var input = CaptureSatelliteProducts.ParseInput(await SiloInfrastructureFixture.ReadArtifactBytesAsync(
+                provider, retained.ArtifactId, CancellationToken.None).ConfigureAwait(false));
             var path = Directory.GetFiles(Path.Combine(root, "journal", "capture-satellites"), "header.json", SearchOption.AllDirectories).Single();
             var header = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false))!;
             header["rawPayloadPath"] = "missing.bin";
@@ -108,76 +47,97 @@ public sealed partial class CaptureSatelliteIntegrationTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task RetentionProtectsRawAndSupportUntilConsumersExpireThenReleasesOrbitalReference(bool trailingRoot)
+    [DataRow(false, false, "absent")]
+    [DataRow(true, false, "absent")]
+    [DataRow(true, true, "absent")]
+    [DataRow(true, false, "actual")]
+    [DataRow(true, false, "estimated")]
+    [DataRow(true, false, "reported")]
+    [DataRow(true, false, "unknown")]
+    [DataRow(true, false, "clock-only")]
+    [DataRow(true, false, "invalid")]
+    public async Task ArchivedReplayPinsOriginalProductsAndIgnoresChangedCurrentSiteAndSources(
+        bool csvSnapshot, bool hideObjectLabels, string timingProfile)
     {
         var root = CreateRoot();
         try
         {
             var f = new CaptureSatelliteFixture();
             var clock = new Clock(f.Descriptor.Timing.DurableIngressUtc);
-            using var provider = CreateProvider(root, f, clock);
-            var config = Configuration(root, f);
-            var raw = await CaptureAsync(provider, config, f).ConfigureAwait(false);
-            Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, (await ProcessAsync(provider, config).ConfigureAwait(false)).Outcome);
-            var work = provider.GetRequiredService<CaptureSatelliteWorkStore>();
-            var store = provider.GetRequiredService<SqliteCaptureProcessingStore>();
-            var retentionRoot = trailingRoot ? root + Path.DirectorySeparatorChar : root;
-            var node = await store.ReadNodeAsync(raw.Manifest.Descriptor.Capture.CaptureId, "satellite", CancellationToken.None).ConfigureAwait(false);
-            Assert.IsNotNull(node);
-            var inputs = node.Outputs.Single(static p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema);
-            var evidence = CaptureSatelliteProducts.ParseInput(await File.ReadAllBytesAsync(Path.Combine(root, inputs.PayloadRelativePath)).ConfigureAwait(false));
-            var source = evidence.InputManifest();
-            var sceneOutput = await RetainCanonicalSceneAsync(root, provider, raw, f).ConfigureAwait(false);
-            var holds = await work.GetRetentionHoldsAsync(root, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(holds.Any(h => h.ArtifactId == raw.Manifest.Descriptor.Artifact.ArtifactId));
-            Assert.IsTrue(node.Outputs.All(output => holds.Any(hold => hold.ArtifactId == output.ArtifactId)),
-                "The retained manifest holds every reconstruction input and typed product.");
-            var persistence = provider.GetRequiredService<CaptureProcessingPersistence>();
-            await persistence.ExpireOutputsAsync(root, DateTimeOffset.UtcNow.AddYears(1), Absolute(holds), CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(node.Outputs.All(p => File.Exists(Path.Combine(root, p.PayloadRelativePath))));
-            Assert.IsTrue(File.Exists(Path.Combine(root, sceneOutput.PayloadRelativePath)), "The existing scene guard retains support while raw exists.");
-            holds = await work.GetRetentionHoldsAsync(root, CancellationToken.None).ConfigureAwait(false);
-            Assert.HasCount(1, holds, "Independent scene support must not form a scene/raw/satellite retention cycle.");
-            await persistence.ExpireOutputsAsync(root, DateTimeOffset.UtcNow.AddYears(1), Absolute(holds), CancellationToken.None).ConfigureAwait(false);
-            Assert.IsTrue(node.Outputs.All(p => !File.Exists(Path.Combine(root, p.PayloadRelativePath))));
-            await work.ReconcileAsync(retentionRoot, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(1L, await ReferenceCountAsync(root, source).ConfigureAwait(false), "The raw still needs its frozen prediction inputs.");
-            File.Delete(raw.StoredFrame.AbsolutePath);
-            File.Delete(Path.ChangeExtension(raw.StoredFrame.AbsolutePath, ".json"));
-            await persistence.ExpireOutputsAsync(root, DateTimeOffset.UtcNow.AddYears(1), new HashSet<string>(), CancellationToken.None).ConfigureAwait(false);
-            Assert.IsFalse(File.Exists(Path.Combine(root, sceneOutput.PayloadRelativePath)), "Scene support can expire after raw and its other consumers.");
-            await work.ReconcileAsync(retentionRoot, CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(0L, await ReferenceCountAsync(root, source).ConfigureAwait(false));
-            await work.ReconcileAsync(retentionRoot, CancellationToken.None).ConfigureAwait(false);
-            Assert.IsEmpty(Directory.EnumerateDirectories(Path.Combine(root, "journal", "capture-satellites")));
-
-            HashSet<string> Absolute(IReadOnlyList<ProcessingRetentionHold> values) => values.SelectMany(h => new[]
-                { Path.Combine(root, h.PayloadRelativePath), Path.Combine(root, h.SidecarRelativePath) }).ToHashSet(StringComparer.Ordinal);
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
-    [TestMethod]
-    public async Task ArchivedReplayPinsOriginalProductsAndIgnoresChangedCurrentSiteAndSources()
-    {
-        var root = CreateRoot();
-        try
-        {
-            var f = new CaptureSatelliteFixture();
-            var clock = new Clock(f.Descriptor.Timing.DurableIngressUtc);
+            var (provenance, expectedTiming) = TimingEvidence(f.Descriptor.Timing, timingProfile);
+            var expectedProvenance = timingProfile == "invalid" ? null : provenance;
+            var capture = Submission(f);
+            var frame = capture.Result.Frame!;
+            capture = capture with
+            {
+                Result = capture.Result with
+                {
+                    Frame = frame with { Metadata = frame.Metadata with { TimingProvenance = provenance } }
+                }
+            };
             HVO.SkyMonitor.CameraAgent.Common.RawIngress.RawCaptureReceipt raw;
             string originalChecksum;
+            string originalLayerChecksum;
+            string originalInputChecksum;
+            string originalStatusChecksum;
+            byte[] originalPrediction;
             string revision;
             using (var provider = CreateProvider(root, f, clock))
             {
-                var config = Configuration(root, f);
-                raw = await CaptureAsync(provider, config, f).ConfigureAwait(false);
+                var config = Configuration(root, f, hideObjectLabels: hideObjectLabels);
+                if (csvSnapshot)
+                    await InstallCsvSnapshotAsync(provider, TestContext.CancellationToken).ConfigureAwait(false);
+                raw = await CaptureAsync(provider, config, f, submission: capture).ConfigureAwait(false);
+                Assert.AreEqual(expectedProvenance, raw.Manifest.Descriptor.Timing.Provenance);
+                await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, TestContext.CancellationToken).ConfigureAwait(false);
                 Assert.AreEqual(CaptureLaneHandlerOutcome.Completed, (await ProcessAsync(provider, config).ConfigureAwait(false)).Outcome);
                 var original = await provider.GetRequiredService<SqliteCaptureProcessingStore>().ReadNodeAsync(
                     raw.Manifest.Descriptor.Capture.CaptureId, "satellite", CancellationToken.None).ConfigureAwait(false);
-                originalChecksum = original!.Outputs.Single(p => p.ProductSchemaVersion == CaptureOrbitalPredictionJson.SchemaVersion).Artifact.ChecksumSha256;
+                var prediction = original!.Outputs.Single(p => p.ProductSchemaVersion == CaptureOrbitalPredictionJson.SchemaVersion);
+                originalChecksum = prediction.Artifact.ChecksumSha256;
+                originalPrediction = await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, prediction.ArtifactId,
+                    TestContext.CancellationToken).ConfigureAwait(false);
+                var inputs = original.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema);
+                originalInputChecksum = inputs.Artifact.ChecksumSha256;
+                var evidence = CaptureSatelliteProducts.ParseInput(await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider,
+                    inputs.ArtifactId, TestContext.CancellationToken).ConfigureAwait(false));
+                var manifest = CaptureSatelliteProducts.ReadSnapshotManifest(evidence)!;
+                var snapshot = await provider.GetRequiredService<IOrbitalSnapshotReader>()
+                    .ReadExactAsync(manifest.ManifestSha256, TestContext.CancellationToken).ConfigureAwait(false);
+                var plan = CaptureSatelliteProducts.Restore(evidence, snapshot);
+                var product = CaptureOrbitalPredictionJson.Parse(originalPrediction, plan);
+                var track = Assert.ContainsSingle(product.Tracks);
+                Assert.AreEqual(expectedTiming, plan.Plan.Timing);
+                Assert.AreEqual(expectedTiming, product.Input.Timing);
+                Assert.AreEqual(expectedTiming, track.Timing);
+                Assert.AreEqual(expectedTiming.Exposure, track.RequestedInterval);
+                Assert.AreEqual(expectedTiming.Clock.Synchronization == AstrometricClockSynchronization.Synchronized
+                    ? expectedTiming.Clock.MaximumErrorSeconds : null, track.Uncertainty.Clock.Value);
+                var statusOutput = original.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.StatusSchema);
+                originalStatusChecksum = statusOutput.Artifact.ChecksumSha256;
+                var status = CaptureSatelliteProducts.ParseStatus(await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider,
+                    statusOutput.ArtifactId, TestContext.CancellationToken).ConfigureAwait(false));
+                Assert.AreEqual(expectedTiming.Exposure, status.Exposure);
+                var layerNode = await provider.GetRequiredService<SqliteCaptureProcessingStore>().ReadNodeAsync(
+                    raw.Manifest.Descriptor.Capture.CaptureId, "satellite-layer", TestContext.CancellationToken).ConfigureAwait(false);
+                var layerOutput = layerNode!.Outputs.Single(p => p.ProductSchemaVersion == PresentationLayerPayloadV1.CurrentSchemaVersion);
+                originalLayerChecksum = layerOutput.Artifact.ChecksumSha256;
+                var layer = PresentationLayerPayloadJson.Parse(await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, layerOutput.ArtifactId,
+                    TestContext.CancellationToken).ConfigureAwait(false)).Payload;
+                Assert.IsNotNull(layer);
+                Assert.IsNotEmpty(layer.Segments);
+                var sourceOutput = layerNode.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.SourceSchema);
+                using var layerSource = JsonDocument.Parse(await SiloInfrastructureFixture.ReadArtifactBytesAsync(provider, sourceOutput.ArtifactId,
+                    TestContext.CancellationToken).ConfigureAwait(false));
+                Assert.AreEqual(hideObjectLabels, layerSource.RootElement.TryGetProperty("ObjectLabelsHidden", out var flag) && flag.GetBoolean());
+                if (hideObjectLabels) Assert.HasCount(1, layer.TextBlocks);
+                if (csvSnapshot)
+                {
+                    Assert.AreEqual(CsvFixtureManifest, manifest.ManifestSha256);
+                    Assert.AreEqual("US Space Force / Space-Track public GP data via CelesTrak",
+                        Assert.ContainsSingle(manifest.Sources).UnderlyingLineage);
+                    Assert.AreEqual("25544", track.Lineage.ObjectIdentity.CatalogNumber);
+                }
                 using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")}");
                 await connection.OpenAsync().ConfigureAwait(false);
                 using var command = connection.CreateCommand();
@@ -212,6 +172,7 @@ public sealed partial class CaptureSatelliteIntegrationTests
                 Assert.AreEqual(requested.Execution.ExecutionId, duplicate.Execution.ExecutionId);
                 var lease = await store.ClaimReplayAsync("satellite-replay", CancellationToken.None).ConfigureAwait(false);
                 Assert.IsNotNull(lease);
+                Assert.AreEqual(expectedProvenance, lease.RawCapture.Manifest.Descriptor.Timing.Provenance);
                 var execution = new ProcessingExecutionContext(lease.Execution.ExecutionId, ProcessingGraphExecutionClass.Replay,
                     lease.Execution.GraphRevisionId, lease.Execution.LocalPlanIdentitySha256, false, lease.WorkId,
                     lease.LeaseToken, lease.LeaseOwner, lease.Execution.DeadlineUtc, lease.ClaimCount);
@@ -228,7 +189,19 @@ public sealed partial class CaptureSatelliteIntegrationTests
                     var node = await store.ReadExecutionNodeAsync(execution.ExecutionId, raw.Manifest.Descriptor.Capture.CaptureId,
                         "satellite", CancellationToken.None).ConfigureAwait(false);
                     Assert.IsNotNull(node);
-                    Assert.AreEqual(originalChecksum, node.Outputs.Single(p => p.ProductSchemaVersion == CaptureOrbitalPredictionJson.SchemaVersion).Artifact.ChecksumSha256);
+                    var replayed = node.Outputs.Single(p => p.ProductSchemaVersion == CaptureOrbitalPredictionJson.SchemaVersion);
+                    Assert.AreEqual(originalChecksum, replayed.Artifact.ChecksumSha256);
+                    Assert.AreEqual(originalInputChecksum, node.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.InputSchema)
+                        .Artifact.ChecksumSha256);
+                    Assert.AreEqual(originalStatusChecksum, node.Outputs.Single(p => p.ProductSchemaVersion == CaptureSatelliteProducts.StatusSchema)
+                        .Artifact.ChecksumSha256);
+                    CollectionAssert.AreEqual(originalPrediction, await SiloInfrastructureFixture.ReadArtifactBytesAsync(restarted,
+                        replayed.ArtifactId, TestContext.CancellationToken).ConfigureAwait(false));
+                    var layerNode = await store.ReadExecutionNodeAsync(execution.ExecutionId, raw.Manifest.Descriptor.Capture.CaptureId,
+                        "satellite-layer", TestContext.CancellationToken).ConfigureAwait(false);
+                    Assert.IsNotNull(layerNode);
+                    Assert.AreEqual(originalLayerChecksum, layerNode.Outputs.Single(p =>
+                        p.ProductSchemaVersion == PresentationLayerPayloadV1.CurrentSchemaVersion).Artifact.ChecksumSha256);
                 }
                 finally { graph.DisposeSteps(); }
             }
@@ -236,67 +209,62 @@ public sealed partial class CaptureSatelliteIntegrationTests
         finally { Directory.Delete(root, true); }
     }
 
-    private static async Task<DurableProcessingOutput> RetainCanonicalSceneAsync(string root, ServiceProvider provider,
-        HVO.SkyMonitor.CameraAgent.Common.RawIngress.RawCaptureReceipt raw, CaptureSatelliteFixture f)
+    private static (CaptureTimingProvenance? Provenance, OrbitalTimingFacts Expected) TimingEvidence(
+        CaptureTimingDescriptor timing, string profile)
     {
-        // Seed the existing compact-scene retained state after ordinary capture processing. The stage may already
-        // have expired; this is a real canonical scene product and a valid compact raw manifest, not a renderer stub.
-        var descriptor = raw.Manifest.Descriptor;
-        var visible = await new VisibleSceneBuilder(new InMemoryCelestialCatalog([])).BuildAsync(new VisibleSceneRequest(
-            descriptor.Timing.ExposureStartedUtc, f.Input.Plan.Observer, RigProjectionContextFactory.Create(f.Configuration.Rig),
-            new CatalogQuery(6.5, 10), new CatalogMetadata("satellite-retention", "1", new Uri("https://example.invalid"),
-                new string('A', 64), "fixture", "1"), projectionVersion: "fixture-scene-v1")).ConfigureAwait(false);
-        var scene = ProjectedSceneJson.Create(ProjectedSceneKind.Predicted, visible,
-            ProjectedSceneImageTransformV1.Identity(descriptor.Layout.Width, descriptor.Layout.Height),
-            new ProjectedSceneSource(descriptor.Capture.CaptureId, descriptor.Artifact.ArtifactId,
-                CaptureContractJson.ComputeDescriptorSha256(descriptor)), "configured-rig", "fixture-scene-v1");
-        var payload = ProjectedSceneJson.Serialize(scene);
-        var recipe = ProcessingIdentity.CreateRecipeIdentity(RecipeIdentityDescriptor.Create(BuiltInProcessingRecipes.ProjectedScene,
-            "1.0.0", "retention-fixture-v1", JsonSerializer.SerializeToElement(new { })));
-        var sources = new[] { descriptor.Artifact.ArtifactId };
-        var product = new ProcessingProduct(FrameArtifactRole.Metadata, "projected-scene-v1",
-            ProcessingIdentity.CreateOutputIdentity(FrameArtifactRole.Metadata, "projected-scene-v1", recipe.IdentitySha256, sources),
-            "application/json", null, payload, ProcessingIdentity.ComputePayloadSha256(payload), recipe,
-            [new("retained-scene-fixture", "v1")], sources, TimeSpan.Zero, CameraAgentRecipeExecutionAdapter.CreateCompatibility(descriptor))
-        { Kind = ProcessingProductKind.Metadata, SchemaVersion = scene.SchemaVersion, ContentIdentitySha256 = scene.SceneIdentitySha256 };
-        var output = await CaptureProcessingPersistence.CopyMetadataProductAsync(root, descriptor, "retained-scene", product,
-            CancellationToken.None).ConfigureAwait(false);
-        var node = new CaptureProcessingGraphNode("retained-scene", new RetainedSceneStep(product), ["$raw"], true,
-            BuiltInProcessingRecipes.ProjectedScene, FrameArtifactRole.Metadata, product.Variant, new string('F', 64));
-        await provider.GetRequiredService<SqliteCaptureProcessingStore>().WriteNodeAsync(descriptor.Capture.CaptureId, node,
-            DurableProcessingNodeStatus.Completed, null, 1, null, null, descriptor.Timing.DurableIngressUtc, TimeSpan.Zero,
-            ProcessingOutcomeStatus.Produced, [], 0, null, [output], CancellationToken.None).ConfigureAwait(false);
-        var manifest = raw.Manifest with
+        const string evidence = "test-capture-timing-v1";
+        const string clockSource = "test-capture-clock";
+        var reported = new OrbitalUtcInterval(IngressPrecision(timing.ExposureStartedUtc), IngressPrecision(timing.ExposureEndedUtc));
+        var reportedReadout = IngressPrecision(timing.ReadoutCompletedUtc);
+        var fallback = new OrbitalTimingFacts(reported, OrbitalTimingBasis.Reported, reportedReadout,
+            OrbitalTimingBasis.Reported, "capture-descriptor-command-status-observations-v1", AstrometricClockFacts.NotSupplied);
+        var actual = new OrbitalUtcInterval(reported.StartUtc.AddTicks(1_234), reported.EndUtc.AddTicks(-4_321));
+        var actualReadout = reportedReadout.AddTicks(6_789);
+        var estimated = new OrbitalUtcInterval(reported.StartUtc.AddMilliseconds(-5), reported.EndUtc.AddMilliseconds(-10));
+        var estimatedReadout = reportedReadout.AddMilliseconds(-3);
+        return profile switch
         {
-            Scene = new(scene.SceneIdentitySha256, "fixture-rig", "satellite-retention", "1",
-            new string('A', 64), "configured-rig", "fixture-scene-v1", "fixture-v1", "fixture-v1",
-            RigProfileHashSha256: descriptor.Profiles.Rig.Sha256, SceneUtc: descriptor.Timing.ExposureStartedUtc,
-            ProjectedSceneStageSchemaVersion: "projected-scene-stage-v1", ProjectedSceneStageKey: new string('B', 64),
-            ProjectedSceneSchemaVersion: scene.SchemaVersion)
+            "absent" => (null, fallback),
+            "actual" => (new(evidence, new(CaptureSensorTimingBasis.Actual, actual.StartUtc, actual.EndUtc),
+                new(CaptureSensorTimingBasis.Actual, actualReadout), new(clockSource, CaptureClockSynchronization.Synchronized, .003, .001)),
+                new(actual, OrbitalTimingBasis.Actual, actualReadout, OrbitalTimingBasis.Actual, evidence,
+                    new(clockSource, AstrometricClockSynchronization.Synchronized, .003, .001))),
+            "estimated" => (new(evidence, new(CaptureSensorTimingBasis.Estimated, estimated.StartUtc, estimated.EndUtc),
+                new(CaptureSensorTimingBasis.Estimated, estimatedReadout), new(clockSource, CaptureClockSynchronization.Unsynchronized, null, .02)),
+                new(estimated, OrbitalTimingBasis.Estimated, estimatedReadout, OrbitalTimingBasis.Estimated, evidence,
+                    new(clockSource, AstrometricClockSynchronization.Unsynchronized, null, .02))),
+            "reported" => (new(evidence, new(CaptureSensorTimingBasis.Reported, reported.StartUtc, reported.EndUtc),
+                new(CaptureSensorTimingBasis.Reported, reportedReadout), new("not-supplied", CaptureClockSynchronization.NotSupplied)),
+                fallback with { EvidenceReference = evidence }),
+            "unknown" => (new(evidence, new(CaptureSensorTimingBasis.Unknown), new(CaptureSensorTimingBasis.Unknown),
+                new(clockSource, CaptureClockSynchronization.Unknown)),
+                new(reported, OrbitalTimingBasis.Unknown, null, OrbitalTimingBasis.Unknown, evidence,
+                    new(clockSource, AstrometricClockSynchronization.Unknown, null, null))),
+            "clock-only" => (new(evidence, Clock: new(clockSource, CaptureClockSynchronization.Synchronized, null, -0d)),
+                fallback with { EvidenceReference = evidence, Clock = new(clockSource, AstrometricClockSynchronization.Synchronized, null, 0d) }),
+            "invalid" => (new(evidence, new(CaptureSensorTimingBasis.Actual, actual.StartUtc, actual.EndUtc),
+                new(CaptureSensorTimingBasis.Actual, actual.EndUtc.AddTicks(-1))), fallback),
+            _ => throw new ArgumentOutOfRangeException(nameof(profile))
         };
-        Assert.IsTrue(manifest.Validate().IsValid);
-        var bytes = CaptureContractJson.Serialize(manifest);
-        await File.WriteAllBytesAsync(Path.ChangeExtension(raw.StoredFrame.AbsolutePath, ".json"), bytes).ConfigureAwait(false);
-        using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")}");
-        await connection.OpenAsync().ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE raw_captures SET manifest_json = $body, manifest_sha256 = $hash WHERE capture_id = $capture;";
-        command.Parameters.AddWithValue("$body", bytes);
-        command.Parameters.AddWithValue("$hash", CaptureContractJson.ComputeManifestSha256(manifest));
-        command.Parameters.AddWithValue("$capture", descriptor.Capture.CaptureId.ToString("N"));
-        Assert.AreEqual(1, await command.ExecuteNonQueryAsync().ConfigureAwait(false));
-        return output;
+
+        static DateTimeOffset IngressPrecision(DateTimeOffset utc) => DateTimeOffset.FromUnixTimeMilliseconds(utc.ToUnixTimeMilliseconds());
     }
 
-    private sealed class RetainedSceneStep(ProcessingProduct product) : ICaptureProcessingStep
+    private const string CsvFixtureManifest = "519862B7B1E16722A01210710C0D17B3E9D60B3CEE8D33D997AC4F330719FA72";
+
+    private static async Task InstallCsvSnapshotAsync(ServiceProvider provider, CancellationToken token)
     {
-        public string Name => "retained-scene";
-        public int Order => 0;
-        public ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
-        {
-            context.RegisterProcessingProduct(product);
-            return ValueTask.CompletedTask;
-        }
+        var directory = Path.Combine(AppContext.BaseDirectory, "Fixtures", "orbital", "csv-omm-v1");
+        var parsed = OrbitalSnapshot.Parse(await File.ReadAllBytesAsync(Path.Combine(directory, "manifest.json"), token).ConfigureAwait(false),
+            await File.ReadAllBytesAsync(Path.Combine(directory, "records.json"), token).ConfigureAwait(false));
+        Assert.IsNotNull(parsed.Snapshot, parsed.Reason);
+        Assert.AreEqual(CsvFixtureManifest, parsed.Snapshot.Manifest.ManifestSha256);
+        var store = provider.GetRequiredService<IOrbitalElementsStore>();
+        await store.InitializeAsync(token).ConfigureAwait(false);
+        var attempt = await store.TryBeginAttemptAsync("retained-csv-fixture", OrbitalAttemptTrigger.Manual, token).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalAdmissionStatus.Admitted, attempt.Status);
+        await store.PublishAndActivateAsync(attempt.AttemptId!, parsed.Snapshot,
+            await File.ReadAllBytesAsync(Path.Combine(directory, "source.csv"), token).ConfigureAwait(false), token).ConfigureAwait(false);
     }
 
     private static async Task<long> ReferenceCountAsync(string root, string source)

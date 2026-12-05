@@ -12,11 +12,83 @@ namespace HVO.SkyMonitor.Processing.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Presentation")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 public sealed class OrbitalTrackPresentationTests
 {
     private static readonly DateTimeOffset Epoch = new(2026, 10, 19, 4, 0, 0, TimeSpan.Zero);
     private static readonly OrbitalSnapshot SyntheticSnapshot = CreateSyntheticSnapshot();
+
+    [TestMethod]
+    public void OptionalLabelSettingOmitsALabelThatWouldFit()
+    {
+        var track = Track(pixels: [new(250, 300), new(280, 297)]);
+        var labelled = OrbitalTrackPresentation.CreatePayloadAndSourceFacts(640, 480, [track], null,
+            queryIncomplete: true, hideObjectLabels: false);
+        var hidden = OrbitalTrackPresentation.CreatePayloadAndSourceFacts(640, 480, [track], null,
+            queryIncomplete: true, hideObjectLabels: true);
+        Assert.HasCount(2, labelled.Payload.TextBlocks);
+        Assert.HasCount(1, hidden.Payload.TextBlocks);
+        CollectionAssert.Contains(hidden.Payload.TextBlocks[0].Lines.ToArray(), OrbitalTrackPresentation.PartialLegend);
+        CollectionAssert.AreEqual(labelled.Payload.Segments.ToArray(), hidden.Payload.Segments.ToArray());
+        CollectionAssert.AreEqual(labelled.Payload.Markers.ToArray(), hidden.Payload.Markers.ToArray());
+        Assert.AreNotEqual(labelled.Payload.SourceIdentitySha256, hidden.Payload.SourceIdentitySha256);
+        using var facts = JsonDocument.Parse(labelled.SourceFactsJson);
+        Assert.IsFalse(facts.RootElement.TryGetProperty("ObjectLabelsHidden", out _), "Existing default source bytes keep their shape.");
+    }
+
+    [TestMethod]
+    public void CenteredPreviewSuppressesOverlappingAndOffscreenObjectLabelsAcrossExposureLayers()
+    {
+        var original = Payload(Track(pixels: [new(250, 300), new(280, 297)]));
+        var caption = original.TextBlocks.Single(block => block.Anchor != PresentationTextAnchor.Point);
+        var label = original.TextBlocks.Single(block => block.Anchor == PresentationTextAnchor.Point);
+        var offscreen = label with { Point = new(639, 300) };
+        var first = PresentationLayerPayloadJson.Create(Sha('A'), 640, 480, segments: original.Segments, textBlocks: [caption, label]);
+        var second = PresentationLayerPayloadJson.Create(Sha('B'), 640, 480, segments: original.Segments, textBlocks: [caption, label, offscreen]);
+        XNamespace ns = "http://www.w3.org/2000/svg";
+        var groups = RenderCenteredGroups(first, second);
+        Assert.HasCount(caption.Lines.Count + label.Lines.Count, groups[0].Elements(ns + "path"));
+        Assert.HasCount(caption.Lines.Count, groups[1].Elements(ns + "path"));
+        Assert.HasCount(original.Segments.Count, groups[0].Elements(ns + "line"));
+        Assert.HasCount(original.Segments.Count, groups[1].Elements(ns + "line"));
+        Assert.HasCount(3, second.TextBlocks);
+    }
+
+    [TestMethod]
+    public void CenteredPreviewLimitsOptionalNamesAcrossContributingExposures()
+    {
+        var label = Payload(Track(pixels: [new(250, 300), new(280, 297)])).TextBlocks.Single(block => block.Anchor == PresentationTextAnchor.Point);
+        var labels = Enumerable.Range(0, 20).Select(index => label with
+        {
+            Point = new(30 + index % 5 * 100, 30 + index / 5 * 90),
+            Lines = ["NORAD " + index.ToString(CultureInfo.InvariantCulture)]
+        }).ToArray();
+        var first = PresentationLayerPayloadJson.Create(Sha('A'), 640, 480, textBlocks: labels[..10]);
+        var second = PresentationLayerPayloadJson.Create(Sha('B'), 640, 480, textBlocks: labels[10..]);
+        XNamespace ns = "http://www.w3.org/2000/svg";
+        var groups = RenderCenteredGroups(first, second);
+        Assert.HasCount(10, groups[0].Elements(ns + "path"));
+        Assert.HasCount(OrbitalTrackPresentation.MaximumLabels - 10, groups[1].Elements(ns + "path"));
+    }
+
+    private static XElement[] RenderCenteredGroups(params PresentationLayerPayloadV1[] payloads)
+    {
+        var compatibility = new PresentationCompatibilityDescriptor(640, 480, Sha('D'), Sha('E'));
+        var image = new PresentationProductReference(new Guid("a3cef608-1c82-495c-9411-dff431ccc3e3"), Sha('C'), "image/jpeg", compatibility);
+        var layers = payloads.Select((payload, index) =>
+        {
+            var productId = new Guid(index + 1, 0, 0, new byte[8]);
+            var product = new PresentationProductReference(productId, payload.ContentIdentitySha256, PresentationLayerPayloadJson.MediaType, compatibility);
+            return LayeredPresentationJson.CreateLayer(OrbitalTrackPresentation.CenteredLayerKind, product, null,
+                PresentationCoordinateSpace.ScenePixels, PresentationLayerCompositor.AlgorithmVersion, "centered-view-layer-mapping-v1",
+                index + 1, PresentationBlendMode.Normal, 1_000_000, false, default);
+        });
+        var manifest = LayeredPresentationJson.CreateManifest(image, null, layers);
+        var svg = GroupedSvgPresentationRenderer.Render(manifest, payloads, Sha('C'));
+        XNamespace ns = "http://www.w3.org/2000/svg";
+        return XDocument.Parse(Encoding.UTF8.GetString(svg.Svg.Span)).Root!.Elements(ns + "g").ToArray();
+    }
 
     [TestMethod]
     public void SourceIdentityBytesCanBeRetainedWithExactTracksThroughExistingLayerProductLineage()
@@ -417,7 +489,7 @@ public sealed class OrbitalTrackPresentationTests
     [TestMethod]
     public void MandatoryWarningsRemainFixedAndBoundedWhileAllSourceIdentitiesAndNamesAreRetained()
     {
-        var tracks = Enumerable.Range(1, OrbitalTrackPresentation.MaximumTracks).Select(index => WithQualifications(
+        var tracks = Enumerable.Range(1, 64).Select(index => WithQualifications(
             Track(index.ToString(CultureInfo.InvariantCulture), [new(640, 0)], partial: true),
             index % 2 == 0 ? OrbitalSourceValidity.PartlyKnown : OrbitalSourceValidity.Unknown, stale: index % 2 != 0)).ToArray();
         var names = tracks.ToDictionary(static t => t.Lineage.ObjectIdentity,
@@ -437,7 +509,8 @@ public sealed class OrbitalTrackPresentationTests
         CollectionAssert.AreEqual(JsonSerializer.SerializeToUtf8Bytes(minimal.TextBlocks.Single()), JsonSerializer.SerializeToUtf8Bytes(caption));
         Assert.IsTrue(caption.Lines.Count <= PresentationLayerPayloadV1.MaximumLinesPerBlock);
         Assert.IsTrue(caption.Lines.All(static line => line.Length <= PresentationLayerPayloadV1.MaximumLineCharacters));
-        Assert.AreEqual(OrbitalTrackPresentation.MaximumTracks, converted.Payload.Markers.Count);
+        Assert.AreEqual(64, converted.Payload.Markers.Count);
+        Assert.ThrowsExactly<ArgumentException>(() => Payload([.. tracks, Track("65", [new(640, 0)], partial: true)]));
         using var facts = JsonDocument.Parse(converted.SourceFactsJson);
         var retained = facts.RootElement.GetProperty("Tracks").EnumerateArray().ToArray();
         Assert.AreEqual(tracks.Length, retained.Length);
@@ -628,7 +701,7 @@ public sealed class OrbitalTrackPresentationTests
     {
         var parser = new OrbitalSoftwareIdentity("synthetic-parser", "1", Sha('A'));
         var normalizer = new OrbitalSoftwareIdentity("synthetic-normalizer", "1", Sha('B'));
-        var records = Enumerable.Range(1, 64).Select(index => OrbitalContract.CreateRecord(new("",
+        var records = Enumerable.Range(1, 65).Select(index => OrbitalContract.CreateRecord(new("",
             new("norad", index.ToString(CultureInfo.InvariantCulture)), "celestrak:gp:active", null, "Synthetic", null, null, null,
             Epoch, null, null,
             new("EARTH", "TEME", "UTC", "SGP4", OrbitalContract.GpDerivativeConvention, OrbitalContract.CelesTrakGpProfile, parser, normalizer),

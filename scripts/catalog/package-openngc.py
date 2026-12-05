@@ -26,17 +26,30 @@ def main():
     database = verify(Path(sys.argv[1]), spec["database"])
     license_data = verify(repo / "docs/catalog/openngc-license.md", spec["license"]["file"])
     attribution = verify(repo / "docs/catalog/openngc-attribution.md", spec["license"]["attribution"])
+    files = (
+        (spec["database"]["relativePath"], database),
+        (spec["license"]["file"]["relativePath"], license_data),
+        (spec["license"]["attribution"]["relativePath"], attribution),
+    )
+    manifest_name = "manifest.json"
+    names = [name for name, _ in files]
+    if any(
+        not isinstance(name, str) or not name.strip()
+        or name in (".", "..") or "/" in name or "\\" in name
+        for name in names
+    ) or len({manifest_name, *names}) != len(names) + 1:
+        raise ValueError("Bundle files must have distinct plain file names")
+
     output = Path(sys.argv[2])
     output.mkdir(mode=0o755)
     try:
-        (output / spec["database"]["relativePath"]).write_bytes(database)
-        (output / spec["license"]["file"]["relativePath"]).write_bytes(license_data)
-        (output / spec["license"]["attribution"]["relativePath"]).write_bytes(attribution)
+        for name, data in files:
+            (output / name).write_bytes(data)
         manifest = {key: value for key, value in spec.items()
                     if key not in ("catalogId", "packageLineage", "packageVersionPrefix")}
         manifest["package"] = {"kind": "production", "version": spec["packageVersionPrefix"] + "1"}
         manifest["catalog"] = {"id": spec["catalogId"], **spec["catalog"]}
-        (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (output / manifest_name).write_text(json.dumps(manifest, indent=2) + "\n")
         for path in output.iterdir():
             path.chmod(0o444)
     except BaseException:

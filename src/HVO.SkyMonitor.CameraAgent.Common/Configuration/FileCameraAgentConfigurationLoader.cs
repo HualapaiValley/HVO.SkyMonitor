@@ -11,6 +11,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Logging;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
+using HVO.SkyMonitor.CameraAgent.Common.Modules;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -22,12 +23,14 @@ public sealed class FileCameraAgentConfigurationLoader(
     IDeploymentLocationStore? deploymentLocationStore = null,
     ICaptureAgentIdentityProvider? captureAgentIdentityProvider = null,
     IHostApplicationLifetime? hostLifetime = null,
-    TimeProvider? timeProvider = null) : ICameraAgentConfigurationLoader
+    TimeProvider? timeProvider = null,
+    ICameraModuleConfigurationValidator? moduleConfigurationValidator = null) : ICameraAgentConfigurationLoader
 {
     // Opt-in attribution only: no listener means no activities or measurement state.
     internal const string ActivitySourceName = "HVO.SkyMonitor.CameraAgent.Configuration";
     internal static ActivitySource ActivitySource { get; } = new(ActivitySourceName);
-    private const string SampleAgentId = "replace-with-registered-device-id";
+    private const string SampleAgentId = "use-local-device-id";
+    private const string StorageOptionsMustBeObject = "Storage.Options must be a JSON object.";
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = false,
@@ -187,6 +190,7 @@ public sealed class FileCameraAgentConfigurationLoader(
             configurationSha256 = CaptureContractJson.ComputeCanonicalJsonSha256(snapshot.RootElement);
             _lastConfigurationSha256 = configurationSha256;
             document = snapshot.RootElement.Deserialize<CameraModuleDocument>(SerializerOptions);
+            RejectExplicitNullStorageOptions(snapshot.RootElement, document?.Pipeline?.Steps);
         }
 
         if (document is null)
@@ -195,33 +199,10 @@ public sealed class FileCameraAgentConfigurationLoader(
             throw new InvalidOperationException("Camera agent configuration is invalid.");
         }
 
-        var configuredAgentId = string.IsNullOrWhiteSpace(_options.AgentId) ? document.AgentId : _options.AgentId;
-        var agentId = configuredAgentId;
-        if (_options.CentralIntegration.Mode == CentralIntegrationMode.Enabled)
+        var agentId = string.IsNullOrWhiteSpace(_options.AgentId) ? document.AgentId : _options.AgentId;
+        if ((string.IsNullOrWhiteSpace(agentId) || agentId == SampleAgentId) && captureAgentIdentityProvider is not null)
         {
-            if (captureAgentIdentityProvider is null)
-            {
-                throw new InvalidOperationException(
-                    "Central integration requires a persistent CameraAgent device identity provider.");
-            }
-
-            var provisionedAgentId = await captureAgentIdentityProvider.GetAgentIdAsync(cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(provisionedAgentId))
-            {
-                throw new InvalidOperationException(
-                    "The persistent CameraAgent device identity does not contain a valid device identifier.");
-            }
-
-            if (string.IsNullOrWhiteSpace(configuredAgentId) ||
-                string.Equals(configuredAgentId, SampleAgentId, StringComparison.Ordinal))
-            {
-                agentId = provisionedAgentId;
-            }
-            else if (!string.Equals(configuredAgentId, provisionedAgentId, StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    "Configured AgentId does not match the persistent CameraAgent device identity.");
-            }
+            agentId = await captureAgentIdentityProvider.GetAgentIdAsync(cancellationToken).ConfigureAwait(false);
         }
         var locationSeed = new DeploymentLocationSeed(
             _options.DeploymentLocation.LocationId,
@@ -250,11 +231,14 @@ public sealed class FileCameraAgentConfigurationLoader(
             AgentId: agentId)
         {
             DeploymentLocation = location,
-            Schedule = document.Schedule
+            Schedule = document.Schedule,
+            CenteredExposure = document.CenteredExposure
         };
 
         ValidateCurrentFileContract(config);
         var validatedSchedule = ValidateConfigCore(config);
+        if (config.CenteredExposure is not null)
+            moduleConfigurationValidator?.Validate(config);
         if (_deploymentLocationStore is not null)
         {
             bool ConfigurationStillCurrent() => File.Exists(path) &&
@@ -276,6 +260,22 @@ public sealed class FileCameraAgentConfigurationLoader(
         return new InstallationConfigurationSnapshot(config, configurationSha256);
     }
 
+    private static void RejectExplicitNullStorageOptions(JsonElement configuration, IReadOnlyList<CaptureProcessingStepConfig>? steps)
+    {
+        if (steps is not { Count: > 0 }) return;
+
+        // The nullable JSON element treats an omitted options member and explicit JSON null alike.
+        var sourceSteps = configuration.GetProperty("pipeline").GetProperty("steps");
+        for (var index = 0; index < steps.Count; index++)
+        {
+            if (steps[index] is { Options: null } step && IsStorageStep(step) && sourceSteps[index].TryGetProperty("options", out _))
+                throw new InvalidOperationException(StorageOptionsMustBeObject);
+        }
+    }
+
+    private static bool IsStorageStep(CaptureProcessingStepConfig step) =>
+        string.Equals(step.Type, "Storage", StringComparison.OrdinalIgnoreCase);
+
     internal static void ValidateConfig(CameraModuleConfig config)
         => _ = ValidateConfigCore(config);
 
@@ -289,7 +289,25 @@ public sealed class FileCameraAgentConfigurationLoader(
 
         if (string.IsNullOrWhiteSpace(config.AgentId))
         {
-            throw new InvalidOperationException("AgentId must be specified and match the registered device identity.");
+            throw new InvalidOperationException("An AgentId or a local device identity is required.");
+        }
+
+        foreach (var step in config.Pipeline.Steps)
+        {
+            if (!IsStorageStep(step) || step.Options is not { } storage)
+                continue;
+            if (storage.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException(StorageOptionsMustBeObject);
+
+            foreach (var option in storage.EnumerateObject())
+            {
+                var key = option.Name.ToUpperInvariant();
+                if (key is "STORAGEROOT" or "RETENTIONDAYS" or "QUEUEFORUPLOAD" or "POLICIES")
+                    throw new InvalidOperationException($"Storage option '{option.Name}' is a retired filesystem setting. Configure capture publication for Silo and set retention through the Silo policy.");
+                if (key is not ("UPDATELATESTFRAME" or "PUBLISHARCHIVE") ||
+                    option.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    throw new InvalidOperationException("Storage accepts only the Silo publication options updateLatestFrame and publishArchive, both boolean.");
+            }
         }
 
         var locationValidation = config.DeploymentLocation?.Validate()
@@ -298,6 +316,11 @@ public sealed class FileCameraAgentConfigurationLoader(
         {
             throw new InvalidOperationException(
                 $"Deployment location is invalid ({locationValidation.ReasonCode}, {locationValidation.FieldPath}).");
+        }
+
+        if (config.CenteredExposure is { } centered && !centered.IsValid())
+        {
+            throw new InvalidOperationException("Centered exposure requires a valid camera identity and supported execution version.");
         }
 
         var scheduleValidation = CaptureScheduleContract.Validate(config.Schedule);
@@ -564,4 +587,5 @@ internal sealed record CameraModuleDocument(
     CameraModuleDescriptor Module,
     CameraRigConfig Rig,
     [property: JsonRequired] CapturePipelineConfig Pipeline,
-    [property: JsonRequired] CaptureScheduleDefinition Schedule);
+    [property: JsonRequired] CaptureScheduleDefinition Schedule,
+    CenteredExposureProfile? CenteredExposure = null);

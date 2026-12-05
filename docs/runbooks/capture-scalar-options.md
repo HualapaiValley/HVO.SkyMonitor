@@ -1,41 +1,41 @@
 # Image quality, telemetry and simulated cloud options
 
-In CameraAgent, open **Operations → Pipeline → Graphs**, then create a draft
-from the desired retained revision. The node panel now describes these existing
-registered steps:
+In CameraAgent, open **Operations → Pipeline → Named graphs**. Open a retained
+revision and choose **Draft a new revision from this one** to edit the graph.
+To edit a single node, choose **Configure** next to it in the revision detail.
 
-| Registered alias | Exact shared graph version | Controls and defaults |
+| Registered alias | Exact graph step version | Controls and defaults |
 | --- | --- | --- |
-| `ImageQuality` | `integer-image-statistics-v1` | Enabled `true`; output variant `image-quality-v1` |
-| `Telemetry` | `cameraagent-step-v2:Telemetry` | Enabled `true` |
-| `VirtualSkyCloudObservation` | `cameraagent-step-v2:VirtualSkyCloudObservation` | Enabled `true` |
+| `ImageQuality` | `integer-image-statistics-v1` | Enable image quality (`true`), Quality output variant (`image-quality-v1`) |
+| `Telemetry` | `cameraagent-step-v2:Telemetry` | Enable telemetry (`true`) |
+| `VirtualSkyCloudObservation` | `cameraagent-step-v2:VirtualSkyCloudObservation` | Enable simulated cloud observations (`true`) |
 
-For v2 graphs, the panel's enable switch edits the existing **node enabled**
-field, also shown in the node row. It never writes `options.enabled`, which v2
-rejects. The runtime option defaults remain `true`; legacy options are not moved
-or migrated. An enabled dependent cannot consume a disabled producer: disable
-the dependent or change its inputs explicitly before validation.
+In v2 graphs, the panel's enable switch edits the top-level `enabled` field,
+also shown as **Enabled** in the full graph editor. An enabled dependent
+requires an enabled producer. To disable a producer, also disable its dependent
+nodes or update their inputs in the full graph editor before previewing the plan.
 
-The quality output variant is a graph identifier: 1–128 characters, trimmed,
-with no control characters. It routes the existing statistics metadata; changing
-it does not change the analysis. Update any variant-specific input selectors
-separately. There are no other numeric ranges in this slice.
+The quality output variant routes the image statistics metadata. Use a trimmed
+graph identifier of 1–128 characters without control characters. Update any
+variant-specific dependent inputs separately.
 
-Telemetry reports existing capture samples, metrics and completion logs.
-Simulated cloud observations require a VirtualSky frame with valid cloud-scenario
-provenance, and remain labelled simulated. A physical or cloudless frame does
-not gain cloud evidence from this toggle. Neither step publishes automatically
-for archived replay. A descriptor does not register a step or qualify a physical
-capability; LogicHost resolves the same host-neutral catalog without acquiring
-CameraAgent execution support. Central `image-quality` at
-`central-image-quality-v1` is a different contract and remains undescribed here.
+Telemetry reports capture samples, metrics and completion logs. A simulated
+cloud observation requires valid cloud-scenario provenance matching the
+configured VirtualSky scenario and is marked as simulated. Both steps suppress
+publication during archived replay.
 
-Preview and save create a draft only. **Validate**, then explicitly **Activate**
-with the current registry version. To restore previous behavior, use the existing
-**Rollback** action on a retained eligible revision. Retained captures keep their
-original graph and product identities. Opening, previewing, saving unchanged
-values, or restoring absent defaults does not create a revision or materialize
-defaults. Unknown JSON members and their source formatting are carried forward.
+The editor preserves unknown JSON members and the formatting of untouched
+options. An absent option stays omitted when set back to its default. Saving
+requires a graph change.
 
-This is partial delivery of #1386 through #1563. It adds no analysis, telemetry
-protocol, cloud algorithm, producer version, profile activation or profile default.
+Use **Preview plan** to check the proposed graph, then **Save immutable draft**
+to create the draft revision. In **Named graphs**, choose **Validate** and
+**Confirm validate** on the draft. On the validated revision, choose
+**Review activate** and **Confirm activate**. To restore an eligible retained
+revision, choose **Review rollback** and **Confirm rollback** on its row.
+Activation and rollback use the expected registry version shown in the
+confirmation and take effect at a capture boundary.
+
+Retained captures keep their original graph and product identities.
+
+This covers #1563 as part of #1386.

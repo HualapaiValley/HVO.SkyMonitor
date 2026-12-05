@@ -8,6 +8,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Modules.VirtualSky")]
 public sealed class ProjectedSceneStageReconciliationServiceTests
 {
     [TestMethod]
@@ -62,6 +63,47 @@ public sealed class ProjectedSceneStageReconciliationServiceTests
         var resumed = await service.ReconcileOnceAsync(CancellationToken.None).ConfigureAwait(false);
         Assert.AreEqual(1, resumed.Deleted);
         Assert.AreEqual(1, owners.CallCount);
+    }
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "Resume wakes held reconciliation without advancing the clock")]
+    [DataRow(true, DisplayName = "A hold timeout leaves reconciliation running until resume")]
+    public async Task ExecuteAsync_ResumesHeldReconciliation(bool timeOut)
+    {
+        using var hold = new Capture.MaintenanceHoldRoot();
+        using var admission = await hold.AdmissionAsync(paused: true).ConfigureAwait(false);
+        var clock = new ExposureTestTimeProvider(DateTimeOffset.UnixEpoch);
+        var state = new RawIngressState(clock);
+        using var telemetry = new RawIngressTelemetry(state);
+        using var lifecycle = new ProjectedSceneStageLifecycleCoordinator();
+        var reconciler = new BarrierReconciler();
+        using var service = new ProjectedSceneStageReconciliationService(
+            new StubIngress(), new RecordingOwnerProvider(), reconciler, state, telemetry, clock, lifecycle,
+            NullLogger<ProjectedSceneStageReconciliationService>.Instance, admission);
+        var timeout = TimeSpan.FromSeconds(10);
+
+        await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await clock.TimerCreated.Task.WaitAsync(timeout).ConfigureAwait(false);
+            Assert.AreEqual(1, clock.ActiveTimers);
+            Assert.IsFalse(reconciler.Entered.Task.IsCompleted);
+            if (timeOut)
+            {
+                clock.Advance(TimeSpan.FromMinutes(5));
+            }
+
+            await admission.ResumeAsync("stage-worker-resume", null, "test", null, CancellationToken.None).ConfigureAwait(false);
+
+            var completed = await Task.WhenAny(reconciler.Entered.Task, service.ExecuteTask!).WaitAsync(timeout).ConfigureAwait(false);
+            Assert.AreSame(reconciler.Entered.Task, completed);
+            reconciler.Release.SetResult();
+        }
+        finally
+        {
+            using var stopTimeout = new CancellationTokenSource(timeout);
+            await service.StopAsync(stopTimeout.Token).ConfigureAwait(false);
+        }
     }
 
     [TestMethod]

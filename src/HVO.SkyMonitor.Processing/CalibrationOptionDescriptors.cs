@@ -16,7 +16,9 @@ public static class CalibrationOptionDescriptors
             ProcessingOptionDescriptor.Toggle("enabled", "enabled", "Enable calibration",
                 "Run calibration when this graph node is enabled. Enabled dependent nodes still require their producer.", true),
             ProcessingOptionDescriptor.Choice("strategy", "strategy", "Calibration strategy",
-                "None normalizes raw samples without reference correction. SyntheticReferences requires an existing matching SyntheticCalibration model; a retained model cannot be used with None or CalibrationLibrary. CalibrationLibrary uses the existing active compatible masters and fails closed when unavailable. This panel does not create or remove models.",
+                "None normalizes raw samples without reference correction. SyntheticReferences requires an existing matching SyntheticCalibration model. " +
+                "A retained model can only be used with SyntheticReferences. CalibrationLibrary uses active, compatible masters. " +
+                "Calibration is skipped when the library selection is missing or inactive. Manage models separately from this panel.",
                 "None", ["None", "SyntheticReferences", "CalibrationLibrary"]),
             ProcessingOptionDescriptor.Text("outputVariant", "outputVariant", "Calibration output variant",
                 "Calibrated output route. Update variant-specific dependent inputs separately.", "none", 128, isIdentifier: true)

@@ -1,84 +1,34 @@
-# GPS time-source preparation
+# CameraAgent GPS/PPS time source
 
-Refs #1710. Roy authorized this fakes-only preparation slice on November 12,
-2026, at 3:09 PM PST through Kepler. It does not complete the parent issue's
-production reader, settings persistence, UI, or physical validation acceptance.
+The **Time** panel on System control configures a read-only serial receiver on Linux x64 or ARM64. Network time remains enabled. When no time server answers, a compatible local receiver can verify the host clock offline. The host operating system owns clock discipline.
 
-`GpsTimeReader` accepts only a caller-owned in-process `Stream`. No production
-registration, device adapter, settings keys, UI enablement, or host clock writes
-are added. Scripts supply checksummed GP/GN RMC and GGA sentences and invoke
-`ObserveSimulatedPps` to model edge receipt. The injected `TimeProvider` supplies
-receipt timestamps and monotonic freshness. The reader never opens a path.
+Choose **Network and GPS receiver**, enter the device path as seen inside CameraAgent, select the receiver baud rate, and save. CameraAgent opens only that tty. Use a numbered `/dev/ttyS`, `/dev/ttyUSB`, `/dev/ttyACM` or `/dev/ttyAMA` device, or a numbered `/dev/pts/` pseudo-terminal. Dedicate the tty to CameraAgent. Sharing it with `gpsd` or `chronyd` can split the serial data between readers and change the tty configuration. The final path component must be a device node. The deployment must already provide access to it. The reader uses raw 8N1 at 4800, 9600, 38400 or 115200 baud. Choose **Network time servers** to release the receiver.
 
-Each read has a 4096-byte budget and a two-second deadline, including waiting
-for another read. Streams must honor asynchronous read cancellation. Caller
-cancellation propagates; an internal deadline ends a round normally. Each line
-is limited to 82 characters including its optional CR, excluding LF. LF ends a
-physical line; one CR is allowed only immediately before that LF. Non-ASCII,
-DEL, other control characters, invalid checksums, unsupported sentences, and
-malformed supported data are ignored. Overlong or invalid lines are discarded
-through the next LF. Partial lines are not buffered across rounds: their tails
-remain discarded through LF when the same source continues, even after a byte
-budget, timeout, cancellation, EOF, or an intervening read from another source.
-Framing state uses weak stream identities, so it does not retain caller-owned
-streams. Continuations assume forward reads; use a fresh stream for a new script.
+The operator file stores `Enabled`, `Device`, `BaudRate` and `UsePps` under `CameraAgent:TimeSync:Gps`. Missing settings default to GPS off, an empty device, 9600 baud and PPS off. The host checks configuration every second. An invalid setting prevents device access. Saving requires operations-change access, an editable settings file and its current version. A higher-precedence GPS setting makes the form read-only. A host without the reader keeps its unsupported explanation.
 
-RMC supplies dated UTC and A/V validity. When a mode field is present, only
-measured modes A (autonomous), D (differential), P (precise), R (fixed RTK),
-and F (float RTK) allow a diagnostic fix. N (invalid), E (estimated), M (manual),
-S (simulated), empty and unsupported modes report NoFix, even with status A;
-a legacy sentence without a mode field still uses A/V validity. GGA supplies fix quality (0..8) and
-satellite count (0..99), with its own freshness; a fresh quality of zero
-suppresses an otherwise valid RMC offset until recovery or expiry; it cannot supply a UTC date.
-The fake workload explicitly interprets two-digit years as 2000..2099, accepts
-up to seven fractional-second digits, and rejects leap-second timestamps.
-Fresh evidence expires at five seconds. Invalid traffic, new GGA data, and PPS
-edges cannot refresh dated RMC evidence. Expected stream failures (IOException,
-TimeoutException, UnauthorizedAccessException, ObjectDisposedException, or an
-OperationCanceledException without a requested caller/deadline cancellation)
-clear all evidence and report Unavailable. Caller cancellation propagates,
-including when the internal deadline also expires; the reader's own deadline
-ends the round normally and retains completed evidence. Unexpected programming
-exceptions propagate. A subsequent valid sentence permits recovery. EOF simply ends a
-scripted round; it is not interpreted as a real-device unplug indication.
+## Receiver evidence
 
-`ReportInto` returns an immutable `ClockSyncSnapshot` copy with `Gps` diagnostics.
-It preserves network selection and kernel evidence. `ArrivalOffset` is NMEA UTC
-advanced by its monotonic age minus the current host wall clock, including
-unknown transport latency. It reconstructs receipt time in the current host-clock
-frame, so a wall-clock step changes the offset immediately without extending
-freshness; a later GGA receipt cannot replace the RMC anchor. It is hidden
-when dated fix evidence is absent, invalid, stale, or unavailable. Simulated PPS
-reports its last receipt and freshness independently; it never establishes a
-UTC association. `CanVerifyClock` is always false, so none of this slice's
-GPS diagnostics can establish a healthy clock offline or override existing
-clock-health semantics. Stale UTC/receipt timestamps are retained as history,
-with explicit stale state; they are not current offset evidence.
+Checksummed GP/GN RMC provides date, UTC and fix validity. The reader requires status A and, when a mode field is present, a measured mode (A/D/P/R/F). Checksummed GGA reports fix quality and satellite count. Quality zero suppresses the fix. Each sentence has an 82-character limit. The serial worker reads at most 512 bytes per poll and keeps incomplete lines across polls. An invalid or overlong line is discarded through LF. No raw receiver traffic enters the logs or the operator file.
 
-Three questions remain open before a production GPS/PPS implementation:
+**Host offset at NMEA arrival** includes serial latency. The panel shows GPS fix state, satellites, quality and last sentence independently of clock health. RMC and GGA expire independently after five seconds of monotonic time. A host clock step immediately changes the projected offset. Disconnect or device replacement clears the whole session. An unavailable device is retried every second. Disabled clock checking releases the device.
 
-1. Which PPS source and which edge are supported?
-2. Which NMEA UTC second does an edge mark?
-3. What measurement uncertainty is acceptable for known-good clock evidence?
+This release accepts receiver UTC from 2026 through 2035, independently of host UTC. The supported deployment era is shorter than one 1024-week GPS rollover. Operation beyond this era requires an updated receiver date window.
 
-Physical serial/PPS integration, receiver qualification, container device access,
-configuration persistence, and operator UI activation remain separate work under
-the parent issue. There is no new persistence, migration, background service,
-log, metric, health registration, or production deployment in this slice.
+## PPS receiver contract
 
-## Bounded residual safety regressions
+Enable **Use rising DCD PPS** only for a receiver and adapter with these characteristics.
 
-The follow-up authorized on November 13, 2026 addresses the carried L2/L3/L4
-fake-reader cases in [#1710's ledger](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1710#issuecomment-6843149322).
-These changes confer no production clock authority. The 2000..2099 parser
-window describes decoding, not plausibility: a two-digit year and status A
-alone cannot establish that receiver UTC is current. Fake callers supply an
-immutable `GpsUtcWindow` with inclusive earliest/latest UTC bounds; reversed
-bounds are rejected. Missing bounds or dated UTC outside them reports NoFix,
-suppresses the offset, and revokes any earlier fix. GGA/PPS cannot restore that
-fix. The bounds are script inputs, never derived from the injected host wall
-clock. Unit fixtures declare 2026..2027 and test 2099 plus both 1024-week shifts
-and tick-precise accepting/rejecting boundaries. These dates are fixture data,
-not a new production tolerance. Selecting an independent
-UTC reference and its acceptable window for production remains a required
-parent-issue decision; host time is not silently trusted as that authority.
+- The rising carrier-detect transition at the configured tty is within 5 ms of the UTC second.
+- The first RMC after that transition names the same UTC second with an integral timestamp. The line begins after the pulse and finishes within 800 ms.
+- Receivers may emit RMC more than once per second. After the whole-second RMC pairs with the pulse, valid fractional RMC fixes within that same UTC second update the NMEA arrival readout while the PPS offset, uncertainty and freshness remain tied to the original edge.
+- The DCD pulse is long enough to observe at a nominal 10 ms sampling interval. Unavailable DCD still permits NMEA diagnostics.
+
+The reader brackets the edge with a low and a high observation. It discards ambiguous edges when serial bytes are already queued at the first high observation, or when the bracket exceeds 100 ms. Initial high, fractional RMC, a sentence spanning the edge, estimated/manual/simulated fixes, and an undated or stale edge cannot verify the clock. The uncertainty allowance includes the whole observation bracket, the 5 ms signal delivery budget and the time spent sampling the host clock. The reported offset is projected against the current host clock from the observed high.
+
+A successful SNTP result retains precedence. Offline, the entire PPS offset interval must fit inside the configured clock tolerance for GPS to establish healthy time. A definitely out-of-tolerance offset reports drift. An explicitly unsynchronized kernel prevents a healthy in-tolerance result. Missing or inconclusive GPS evidence falls back to the existing kernel assessment.
+
+## Cancellation and software validation
+
+`GpsTimeReader.ReadAsync` accepts a caller-owned stream that honors cancellation. Each round consumes at most 4096 bytes within two seconds, including time queued. Stream faults invalidate evidence. Caller cancellation preserves the caller token. Deadline expiry alone returns normally. Disposal immediately revokes diagnostics and cancels active and queued reads. A pending read canceled by disposal throws `ObjectDisposedException` for the reader. Gate and token disposal wait until the last admitted read unwinds. Reads begun after disposal never touch the stream.
+
+Hardware-free tests cover the production monitor with simulated bytes, modem transitions, hot unplug, reopening, configuration changes and shutdown. A Linux pseudo-terminal exercises the native tty adapter. Physical qualification remains open under [#1710](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1710). Record the receiver, adapter, baud, pulse polarity and width, configured RMC output rate, first whole-second RMC association and timing, worst-case signal delivery latency, deployment permissions, measured offset against an independent reference, and disconnect/reconnect behavior before qualifying a particular installation. At higher RMC rates, confirm the fractional fixes leave the paired PPS measurement intact between pulses.

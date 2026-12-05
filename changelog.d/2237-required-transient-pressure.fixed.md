@@ -1,0 +1,1 @@
+- Required transient lanes can accept new captures after a long idle period because the two retained processed history frames no longer trigger the waiting-age limit. (#2237)

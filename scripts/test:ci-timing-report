@@ -11,9 +11,11 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 for contract in \
     '    needs: changes' \
     '    needs: [changes, catalog-contracts]' \
+    '    needs: [changes, unit-shards, architecture]' \
+    '    needs: [changes, integration-shards]' \
     '    needs: [changes, unit, integration, architecture]' \
     '    needs: coverage' \
-    '    needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, migrations-logichost, unit, integration, coverage, shared-libraries, cameraagent-component, logichost-component, combined-integration, delivery-component]'; do
+    '    needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit-shards, unit, integration-shards, integration, coverage, shared-libraries, cameraagent-component, delivery-component]'; do
     grep -Fqx "$contract" "$workflow" ||
         fail "CI workflow dependency shape changed; update ci:timing-report and its fixtures: $contract"
 done
@@ -39,6 +41,64 @@ jq -e '.jobs[] | select(.name == "Required CI") | .dependencyReadyToStartSeconds
 
 work_root="$(mktemp -d)"
 trap 'rm -rf "$work_root"' EXIT
+
+# Current runs omit the retired classifier keys and jobs. Required CI readiness
+# still uses the surviving dependencies. The historical fixtures above keep both.
+mkdir -p "$work_root/current"
+cp "$fixtures/pr-845/run.json" "$work_root/current/run.json"
+jq '.jobs |= map(select(.name != "LogicHost Migrations" and .name != "LogicHost Component" and
+                       .name != "Combined Protocol & Integration")) | .total_count = (.jobs | length)' \
+    "$fixtures/pr-845/jobs.json" > "$work_root/current/jobs.json"
+sed -E 's/ (logichost|combined)=(true|false)//g' "$fixtures/pr-845/classification.log" \
+    > "$work_root/current/classification.log"
+current_report="$("$tool" --fixture "$work_root/current")"
+jq -e '
+    (.classification.plan | (has("logichost") or has("combined")) | not) and
+    any(.jobs[]; .name == "Required CI" and .dependencyReadyToStartSeconds == 3 and
+        (.dependencies | length == 15 and index("Coverage") != null))
+' <<< "$current_report" >/dev/null || fail 'Retired dependencies or flags changed timing for a current run.'
+
+cp -r "$work_root/current" "$work_root/sharded"
+jq '
+  .jobs = ([.jobs[] | select(.name == "Unit Tests") | . as $unit |
+    $unit + {id: 301, name: "unit-shards (astronomy-imaging)", completed_at: "2026-09-16T19:45:00Z"},
+    $unit + {id: 302, name: "unit-shards (cameraagent-shard-1)", completed_at: "2026-09-16T19:46:00Z"}]
+    + [.jobs[] | select(.name == "Integration Tests") | . as $integration |
+      $integration + {id: 303, name: "integration-shards (cameraagent-storage)", completed_at: "2026-09-16T19:55:00Z"},
+      $integration + {id: 304, name: "integration-shards (cameraagent)", completed_at: "2026-09-16T19:55:30Z"}]
+    + [.jobs[] | if .name == "Unit Tests" then
+        .started_at = "2026-09-16T19:46:03Z" | .completed_at = "2026-09-16T19:46:20Z"
+      elif .name == "Integration Tests" then
+        .started_at = "2026-09-16T19:55:33Z" | .completed_at = "2026-09-16T19:55:40Z"
+      else . end]) |
+  .total_count = (.jobs | length)
+' "$work_root/current/jobs.json" > "$work_root/sharded/jobs.json"
+jq -e '
+  any(.jobs[]; .name == "Unit Tests" and .dependencyReadyToStartSeconds == 3 and
+      .dependencies == ["Change Classification", "unit-shards (astronomy-imaging)", "unit-shards (cameraagent-shard-1)"]) and
+  any(.jobs[]; .name == "Integration Tests" and .dependencyReadyToStartSeconds == 3 and
+      .dependencies == ["Change Classification", "integration-shards (cameraagent-storage)", "integration-shards (cameraagent)"]) and
+  any(.jobs[]; .name == "Required CI" and
+      (.dependencies | index("unit-shards (astronomy-imaging)") != null and index("unit-shards (cameraagent-shard-1)") != null and
+       index("integration-shards (cameraagent-storage)") != null and index("integration-shards (cameraagent)") != null)) and
+  all(.jobs[] | select(.name | startswith("unit-shards (")); .dependencies == ["Change Classification", "Catalog Contracts"]) and
+  all(.jobs[] | select(.name | startswith("integration-shards (")); .dependencies == ["Change Classification"])
+' <<< "$("$tool" --fixture "$work_root/sharded")" >/dev/null || fail 'Shard dependencies were lost from the timing report.'
+
+cp -r "$work_root/sharded" "$work_root/architecture-unit"
+jq '.jobs |= map(
+    if .name == "Unit Tests" then
+        .steps = [{name: "Download architecture Unit evidence"}] |
+        .started_at = "2026-09-16T19:47:08Z" | .completed_at = "2026-09-16T19:47:15Z"
+    elif .name == "Architecture & Publish" then .completed_at = "2026-09-16T19:47:00Z"
+    else . end
+)' "$work_root/sharded/jobs.json" > "$work_root/architecture-unit/jobs.json"
+jq -e '
+  any(.jobs[]; .name == "Unit Tests" and .dependencyReadyToStartSeconds == 8 and
+      (.dependencies | index("Architecture & Publish") != null))
+' <<< "$("$tool" --fixture "$work_root/architecture-unit")" >/dev/null ||
+    fail 'Architecture & Publish readiness was lost from the Unit timing report.'
+
 mkdir -p "$work_root/bin"
 cat > "$work_root/bin/gh" <<'GH'
 #!/usr/bin/env bash

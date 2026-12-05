@@ -1,0 +1,1 @@
+- Operators can qualify Silo power-loss recovery on a pinned pre-beta CameraAgent build with checksum verification and evidence marked ineligible for canary sign-off. Refs #2126

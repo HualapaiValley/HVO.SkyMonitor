@@ -18,6 +18,7 @@ namespace HVO.SkyMonitor.CameraAgent.AcceptanceTests;
 /// <summary>Real component/CSS and disposable-host regressions with synthetic records; no physical camera or production data.</summary>
 [TestClass]
 [TestCategory("Integration")]
+[TestProperty("Area", "Ui")]
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 [SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "Keep typed browser and renderer instances during async disposal.")]
 public sealed class ObservingDayTimelineBrowserTests
@@ -57,7 +58,7 @@ public sealed class ObservingDayTimelineBrowserTests
                 """).ConfigureAwait(false);
             foreach (var candidate in new[] { newer, older })
             {
-                var href = $"/transients/{candidate.CandidateId:D}";
+                var href = $"/transients/{candidate.CandidateId:D}?returnUrl=" + Uri.EscapeDataString($"/archive/day/2026-07-21?calendar={day.CalendarVersion}");
                 var marker = page.Locator($".timeline-marker[href='{href}']");
                 var box = await marker.BoundingBoxAsync().ConfigureAwait(false);
                 Assert.IsNotNull(box);
@@ -175,7 +176,7 @@ public sealed class ObservingDayTimelineBrowserTests
         Assert.AreEqual("#day-candidates", destination.Fragment);
         Assert.AreEqual(dayHeading, await page.Locator(".day-title h1").InnerTextAsync().ConfigureAwait(false));
         var candidate = page.Locator("#day-candidates .candidate-list a");
-        Assert.AreEqual("/transients/10000000-0000-0000-0000-000000000001",
+        Assert.AreEqual("/transients/10000000-0000-0000-0000-000000000001?returnUrl=" + Uri.EscapeDataString(path + expectedQuery),
             await candidate.GetAttributeAsync("href").ConfigureAwait(false));
         var bounds = await candidate.BoundingBoxAsync().ConfigureAwait(false);
         Assert.IsNotNull(bounds);

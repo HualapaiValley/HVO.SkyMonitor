@@ -1,0 +1,1 @@
+- CameraAgent can predict up to 64 configured satellite tracks, draw up to 48 measured trails per capture, and retain all compared satellite alternatives for local review. (#1395)

@@ -17,12 +17,17 @@ internal sealed record MeasuredAstrometryFixture(ProcessingArtifact Raw, Project
     internal static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     internal static JsonElement Json<T>(T value) => JsonSerializer.SerializeToElement(value, JsonOptions);
-    internal static readonly MeasuredAstrometryOptions Options = new(new(MaximumCatalogMagnitude: 7, ColdBudgetMilliseconds: 15000, WarmBudgetMilliseconds: 3000));
+    private const double RunawayMilliseconds = 60_000;
+    internal static readonly MeasuredAstrometryOptions Options = new(
+        new(MaximumCatalogMagnitude: 7, ColdBudgetMilliseconds: RunawayMilliseconds, WarmBudgetMilliseconds: RunawayMilliseconds),
+        MaximumExecutionMilliseconds: RunawayMilliseconds);
+    internal static readonly MeasuredAstrometryOptions PerformanceOptions = new(
+        new(MaximumCatalogMagnitude: 7, ColdBudgetMilliseconds: 15_000, WarmBudgetMilliseconds: 3_000));
 
     internal static Task<MeasuredAstrometryFixture> CreateAsync() => CreateAtAsync(0);
 
     internal static async Task<MeasuredAstrometryFixture> CreateAtAsync(int offsetSeconds, double exposureSeconds = 1,
-        ProjectionContext? projectionOverride = null)
+        ProjectionContext? projectionOverride = null, Action<double[]>? addTransient = null, double stellarFluxScale = 1)
     {
         var random = new Random(934817);
         var stars = Enumerable.Range(0, projectionOverride is null ? 560 : 900).Select(i => new CelestialCatalogObject($"SYN{i:0000}", $"Artificial {i}",
@@ -48,9 +53,10 @@ internal sealed record MeasuredAstrometryFixture(ProcessingArtifact Raw, Project
         foreach (var item in visible.Objects.Where(o => o.Kind == CelestialObjectKind.Star))
         {
             if (shifted.Project(item.GeometricHorizontal) is not { } point) continue;
-            MeasuredStellarAssociationFixtures.AddGaussian(pixels, point, 1.15, 5000 * Math.Pow(10, -.4 * (item.Magnitude - 2)), projection.WidthPixels);
+            MeasuredStellarAssociationFixtures.AddGaussian(pixels, point, 1.15, 5000 * stellarFluxScale * Math.Pow(10, -.4 * (item.Magnitude - 2)), projection.WidthPixels);
         }
         MeasuredStellarAssociationFixtures.AddNoise(pixels, 1205, 4);
+        addTransient?.Invoke(pixels);
         var raw = MeasuredStellarAssociationFixtures.RawArtifact(pixels, width: projection.WidthPixels, height: projection.HeightPixels) with
         {
             CaptureId = captureId,

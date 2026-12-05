@@ -20,7 +20,7 @@ namespace HVO.SkyMonitor.CameraAgent.Services;
 /// </summary>
 internal interface ICameraAgentProcessingGraphUiService
 {
-    /// <summary>Registered processing step aliases this CameraAgent can execute; the only node types a draft may use.</summary>
+    /// <summary>Registered aliases the operator can add to a draft.</summary>
     IReadOnlyList<string> StepAliases { get; }
 
     ValueTask<OperatorUiResult<CameraAgentProcessingExecutionsView>> GetExecutionsAsync(
@@ -44,6 +44,13 @@ internal interface ICameraAgentProcessingGraphUiService
         CapturePipelineConfig pipeline,
         CancellationToken cancellationToken);
 
+    /// <summary>Compiles a candidate pipeline derived from <paramref name="sourceRevisionId"/> without writing anything.</summary>
+    ValueTask<OperatorUiResult<CaptureProcessingPlanPreview>> PreviewAsync(
+        CapturePipelineConfig pipeline,
+        string? sourceRevisionId,
+        CancellationToken cancellationToken)
+        => PreviewAsync(pipeline, cancellationToken);
+
     ValueTask<OperatorUiResult<ProcessingGraphRegistryState>> ActivateAsync(
         string revisionId, long expectedVersion, string idempotencyKey, string? reason, CancellationToken cancellationToken);
 
@@ -58,6 +65,11 @@ internal interface ICameraAgentProcessingGraphUiService
 
     ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> CreateRevisionAsync(
         string name, string revision, CapturePipelineConfig pipeline, string idempotencyKey, string? reason, CancellationToken cancellationToken);
+
+    ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> CreateRevisionAsync(
+        string name, string revision, CapturePipelineConfig pipeline, string idempotencyKey, string? reason,
+        string? sourceRevisionId, CancellationToken cancellationToken)
+        => CreateRevisionAsync(name, revision, pipeline, idempotencyKey, reason, cancellationToken);
 }
 
 /// <summary>One execution as the operator sees it; lease owners and runner internals are not carried.</summary>
@@ -154,6 +166,9 @@ internal sealed record CameraAgentProcessingExecutionDetailView(
     IReadOnlyList<CameraAgentProcessingNodeView> Nodes)
 {
     public string? ManifestUnavailableReason { get; init; } = CameraAgentRunManifest.MissingReason;
+    public ExposureMeasurementRunRead? ExposureMeasurement { get; init; }
+    public CenteredPipelineRunPublications? CenteredPublications { get; init; }
+    public RegionalStellarVisibilityRunRead? RegionalStellarVisibility { get; init; }
 }
 
 /// <summary>A stored graph revision with its immutable definition and the plan it compiles to today.</summary>
@@ -161,7 +176,8 @@ internal sealed record CameraAgentProcessingGraphRevisionDetail(
     ProcessingGraphRevisionState State,
     CapturePipelineConfig Pipeline,
     CaptureProcessingPlanPreview? Plan,
-    string? PlanFailure);
+    string? PlanFailure,
+    ProcessingGraphNodeVersions? NodeVersions = null);
 
 internal static class CameraAgentProcessingExecutionProjection
 {
@@ -205,19 +221,19 @@ internal static class CameraAgentProcessingExecutionProjection
                 node.Required,
                 node.PlanSha256,
                 node.Status,
-                CameraAgentReplayUiService.Sanitize(node.Reason),
+                NodeReason(node.NodeId, node.Reason),
                 node.AttemptCount,
                 node.StartedUtc,
                 node.CompletedUtc,
                 node.Inputs,
                 // Lease owners identify runner processes and stay inside the store.
-                node.Attempts.Select(static attempt => new CameraAgentProcessingNodeAttemptView(
+                node.Attempts.Select(attempt => new CameraAgentProcessingNodeAttemptView(
                     attempt.AttemptNumber,
                     attempt.StartedUtc,
                     attempt.CompletedUtc,
                     attempt.Status,
                     attempt.Outcome?.ToString(),
-                    CameraAgentReplayUiService.Sanitize(attempt.Reason),
+                    NodeReason(node.NodeId, attempt.Reason),
                     attempt.Duration,
                     attempt.ExecutionRoute.ToString())).ToArray(),
                 node.Outputs.Select(static output => output with { AvailabilityReason = CameraAgentReplayUiService.Sanitize(output.AvailabilityReason) }).ToArray())
@@ -231,6 +247,11 @@ internal static class CameraAgentProcessingExecutionProjection
                 MixedGainDiagnosticsUnavailableReason = node.MixedGainDiagnosticsUnavailableReason
             }).ToArray());
     }
+
+    private static string? NodeReason(string nodeId, string? reason)
+        => nodeId == HVO.SkyMonitor.Processing.ExposureMeasurementProducts.StepAlias &&
+            reason == ExposureMeasurementRunRead.PublicationIoReason
+            ? reason : CameraAgentReplayUiService.Sanitize(reason);
 }
 
 internal sealed class CameraAgentProcessingGraphUiService(
@@ -241,9 +262,13 @@ internal sealed class CameraAgentProcessingGraphUiService(
     ICameraAgentConfigurationAccessor configurationAccessor,
     CaptureScheduleRuntimeCoordinator? scheduleRuntime,
     TimeProvider timeProvider,
-    ILogger<CameraAgentProcessingGraphUiService> logger) : ICameraAgentProcessingGraphUiService
+    ILogger<CameraAgentProcessingGraphUiService> logger,
+    IExposureMeasurementRunReader? exposureMeasurementReader = null,
+    IRegionalStellarVisibilityRunReader? regionalVisibilityReader = null,
+    CenteredPipelineUiService? centeredPipeline = null) : ICameraAgentProcessingGraphUiService
 {
-    public IReadOnlyList<string> StepAliases => pipelineFactory.StableStepAliases;
+    public IReadOnlyList<string> StepAliases => pipelineFactory.StableStepAliases
+        .Where(static alias => !ExposureMeasurementProducts.IsSystemManagedStepAlias(alias)).ToArray();
 
     public ValueTask<OperatorUiResult<CameraAgentProcessingExecutionsView>> GetExecutionsAsync(
         int maximumPerClass,
@@ -269,9 +294,25 @@ internal sealed class CameraAgentProcessingGraphUiService(
             // manifest read or builds its payload to decide whether the download can be offered.
             var read = await operations.ReadExecutionDetailWithRunManifestAsync(executionId, token).ConfigureAwait(false);
             if (read is null) return null;
+            var regionalVisibility = regionalVisibilityReader is null ? null :
+                await regionalVisibilityReader.ReadAsync(read.Detail, token).ConfigureAwait(false);
             return CameraAgentProcessingExecutionProjection.Detail(read.Detail, timeProvider.GetUtcNow()) with
             {
-                ManifestUnavailableReason = ManifestUnavailableReason(read)
+                ManifestUnavailableReason = ManifestUnavailableReason(read),
+                ExposureMeasurement = exposureMeasurementReader is null ? null :
+                    await exposureMeasurementReader.ReadAsync(read.Detail, token).ConfigureAwait(false),
+                CenteredPublications = centeredPipeline is null ? null :
+                    await centeredPipeline.ReadRunAsync(read.Detail.Execution, token).ConfigureAwait(false),
+                RegionalStellarVisibility = regionalVisibility is null ? null : regionalVisibility with
+                {
+                    UnavailableReason = regionalVisibility.UnavailableReason switch
+                    {
+                        "regional-visibility-unavailable" or "regional-visibility-binding-mismatch" or
+                        "regional-visibility-unreadable" or RegionalStellarVisibilityRunRead.FrozenEnvironmentMissing or
+                        RegionalStellarVisibilityRunRead.FrozenEnvironmentAltered => regionalVisibility.UnavailableReason,
+                        var reason => CameraAgentReplayUiService.Sanitize(reason)
+                    }
+                }
             };
         }, "The execution could not be read.", cancellationToken, "The execution was not found.");
 
@@ -302,19 +343,23 @@ internal sealed class CameraAgentProcessingGraphUiService(
         CancellationToken cancellationToken)
         => ReadAsync(async token =>
         {
-            var registry = await operations.GetRegistryAsync(token).ConfigureAwait(false);
-            var state = registry.Revisions.FirstOrDefault(revision => string.Equals(revision.RevisionId, revisionId, StringComparison.Ordinal));
-            var pipeline = state is null ? null : await operations.ReadRevisionPipelineAsync(revisionId, token).ConfigureAwait(false);
-            if (state is null || pipeline is null)
+            var source = await operations.ReadRevisionSourceAsync(revisionId, token).ConfigureAwait(false);
+            if (source is null)
             {
                 return null;
             }
-            var (plan, failure) = await CompileAsync(pipeline, token).ConfigureAwait(false);
-            return new CameraAgentProcessingGraphRevisionDetail(state, pipeline, plan, failure);
+            var (plan, failure) = await CompileAsync(source.Pipeline, null, token, inspecting: source).ConfigureAwait(false);
+            return new CameraAgentProcessingGraphRevisionDetail(source.State, source.Pipeline, plan, failure, source.NodeVersions);
         }, "The graph revision could not be read.", cancellationToken, "The graph revision was not found.");
+
+    public ValueTask<OperatorUiResult<CaptureProcessingPlanPreview>> PreviewAsync(
+        CapturePipelineConfig pipeline,
+        CancellationToken cancellationToken)
+        => PreviewAsync(pipeline, sourceRevisionId: null, cancellationToken);
 
     public async ValueTask<OperatorUiResult<CaptureProcessingPlanPreview>> PreviewAsync(
         CapturePipelineConfig pipeline,
+        string? sourceRevisionId,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pipeline);
@@ -322,7 +367,7 @@ internal sealed class CameraAgentProcessingGraphUiService(
         {
             return Denied<CaptureProcessingPlanPreview>();
         }
-        var (plan, failure) = await CompileAsync(pipeline, cancellationToken).ConfigureAwait(false);
+        var (plan, failure) = await CompileAsync(pipeline, sourceRevisionId, cancellationToken).ConfigureAwait(false);
         return plan is null
             ? OperatorUiResult<CaptureProcessingPlanPreview>.Failure(OperatorUiResultKind.Invalid, failure ?? "The graph definition is invalid.")
             : OperatorUiResult<CaptureProcessingPlanPreview>.Success(plan);
@@ -334,18 +379,28 @@ internal sealed class CameraAgentProcessingGraphUiService(
         Justification = "Compilation failures are mapped to a sanitized message for the operator.")]
     private async ValueTask<(CaptureProcessingPlanPreview? Plan, string? Failure)> CompileAsync(
         CapturePipelineConfig pipeline,
-        CancellationToken cancellationToken)
+        string? sourceRevisionId,
+        CancellationToken cancellationToken,
+        ProcessingGraphRevisionSource? inspecting = null)
     {
         try
         {
-            if (ValidateOptions(pipeline) is { } optionsFailure)
+            // Inspect the raw options so duplicate members retain their exact spelling and path.
+            var source = inspecting ?? await ReadSourceAsync(sourceRevisionId, cancellationToken).ConfigureAwait(false);
+            if (ValidateOptions(pipeline, source, inspecting is not null) is { } optionsFailure)
             {
                 return (null, optionsFailure);
             }
-            var configuration = scheduleRuntime?.Snapshot?.Configuration
-                ?? await configurationAccessor.WaitForConfigurationAsync(cancellationToken).ConfigureAwait(false);
-            CaptureStoragePolicy.EnsureMatchesProfile(pipeline, configuration.Pipeline);
-            return (pipelineFactory.PreviewPlan(configuration with { Pipeline = pipeline }), null);
+            var configuration = await ReadConfigurationAsync(cancellationToken).ConfigureAwait(false);
+            var candidate = configuration with { Pipeline = pipeline };
+            if (inspecting is null) candidate = IProcessingGraphOperations.PrepareAuthoredDraft(candidate);
+            CaptureStoragePolicy.EnsureMatchesProfile(candidate.Pipeline, configuration.Pipeline);
+            if (inspecting is not null)
+                return (pipelineFactory.PreviewRetainedPlan(candidate), null);
+            var plan = pipelineFactory.PreviewPlan(candidate);
+            source?.NodeVersions.EnsureRetainedProducers(plan.NodeVersions
+                ?? throw new InvalidOperationException("Source-based drafts require a versioned graph."));
+            return (plan, null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -378,14 +433,51 @@ internal sealed class CameraAgentProcessingGraphUiService(
 
     public ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> CreateRevisionAsync(
         string name, string revision, CapturePipelineConfig pipeline, string idempotencyKey, string? reason, CancellationToken cancellationToken)
-        => MutateAsync((actor, token) => operations.CreateRevisionAsync(name, revision, pipeline, idempotencyKey, actor, reason, token), cancellationToken, pipeline);
+        => CreateRevisionAsync(name, revision, pipeline, idempotencyKey, reason, sourceRevisionId: null, cancellationToken);
 
-    private static string? ValidateOptions(CapturePipelineConfig pipeline)
+    public ValueTask<OperatorUiResult<ProcessingGraphRevisionState>> CreateRevisionAsync(
+        string name, string revision, CapturePipelineConfig pipeline, string idempotencyKey, string? reason,
+        string? sourceRevisionId, CancellationToken cancellationToken)
+        => RunMutationAsync<ProcessingGraphRevisionState>(async (actor, token) =>
+        {
+            var source = await ReadSourceAsync(sourceRevisionId, token).ConfigureAwait(false);
+            if (ValidateOptions(pipeline, source, inspecting: false) is { } failure)
+                return OperatorUiResult<ProcessingGraphRevisionState>.Failure(OperatorUiResultKind.Invalid, failure);
+            var configuration = await ReadConfigurationAsync(token).ConfigureAwait(false);
+            var draft = IProcessingGraphOperations.PrepareAuthoredDraft(configuration with { Pipeline = pipeline }).Pipeline;
+            var saved = source is null
+                ? await operations.CreateRevisionAsync(name, revision, draft, idempotencyKey, actor, reason, token).ConfigureAwait(false)
+                : await operations.CreateRevisionFromSourceAsync(name, revision, draft, source.NodeVersions, idempotencyKey, actor, reason, token).ConfigureAwait(false);
+            return OperatorUiResult<ProcessingGraphRevisionState>.Success(saved);
+        }, cancellationToken);
+
+    private ValueTask<CameraModuleConfig> ReadConfigurationAsync(CancellationToken token)
+        => scheduleRuntime?.Snapshot?.Configuration is { } configuration
+            ? ValueTask.FromResult(configuration) : configurationAccessor.WaitForConfigurationAsync(token);
+
+    private async ValueTask<ProcessingGraphRevisionSource?> ReadSourceAsync(string? sourceRevisionId, CancellationToken cancellationToken)
+        => sourceRevisionId is null ? null : await operations.ReadRevisionSourceAsync(sourceRevisionId, cancellationToken).ConfigureAwait(false)
+            ?? throw new KeyNotFoundException("The source graph revision was not found.");
+
+    private static (string Type, string Id, string? RawOptions) RetainedStepSignature(CaptureProcessingStepConfig step)
+        => (step.Type.Trim().ToUpperInvariant(),
+            (string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim()).ToUpperInvariant(),
+            step.Options?.GetRawText());
+
+    private static string? ValidateOptions(
+        CapturePipelineConfig pipeline,
+        ProcessingGraphRevisionSource? source,
+        bool inspecting)
     {
+        var retained = inspecting ? null : source?.Pipeline.Steps.Select(RetainedStepSignature).ToHashSet();
         var diagnostics = pipeline.Steps.SelectMany((step, index) =>
-            ProcessingNodeOptionsForm.DescriptorFor(step.Type, step.Options) is { } descriptor
-                ? ProcessingNodeOptionsCodec.Decode(descriptor,
-                    step.Options ?? System.Text.Json.JsonSerializer.SerializeToElement(new { }), $"steps[{index}].options").Diagnostics
+            ProcessingNodeOptionsForm.DescriptorFor(step.Type, step.Options, source?.NodeVersions.Find(step)) is { } descriptor
+                ? ProcessingNodeOptionsCodec.Decode(
+                    descriptor,
+                    step.Options ?? System.Text.Json.JsonSerializer.SerializeToElement(new { }),
+                    $"steps[{index}].options",
+                    allowQuotedNumbers: inspecting || retained?.Contains(RetainedStepSignature(step)) == true,
+                    allowRetainedLegacyDeepSkyFont: inspecting).Diagnostics
                 : System.Collections.Immutable.ImmutableArray<ProcessingGraphDiagnostic>.Empty).ToArray();
         return diagnostics.Length == 0 ? null : string.Join(' ', diagnostics.Select(static item => $"{item.Code} {item.Path}: {item.Message}"));
     }
@@ -396,8 +488,12 @@ internal sealed class CameraAgentProcessingGraphUiService(
             : null;
 
     private static string? LocalPolicyFailure(Exception exception)
-        => exception is ValidationException && exception.Message == CaptureStoragePolicy.RejectionMessage
-            ? CaptureStoragePolicy.DescribeMismatch((ValidationException)exception) : EnvironmentalPolicyFailure(exception);
+        => exception switch
+        {
+            ProcessingGraphProducerChangeException change => change.Message,
+            ValidationException { Message: CaptureStoragePolicy.RejectionMessage } mismatch => CaptureStoragePolicy.DescribeMismatch(mismatch),
+            _ => EnvironmentalPolicyFailure(exception)
+        };
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The operator service logs internal failures and returns fixed sanitized states.")]
@@ -430,12 +526,17 @@ internal sealed class CameraAgentProcessingGraphUiService(
         }
     }
 
+    private ValueTask<OperatorUiResult<T>> MutateAsync<T>(
+        Func<string, CancellationToken, ValueTask<T>> mutation, CancellationToken cancellationToken)
+        where T : class
+        => RunMutationAsync<T>(async (actor, token) =>
+            OperatorUiResult<T>.Success(await mutation(actor, token).ConfigureAwait(false)), cancellationToken);
+
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "The operator service logs internal failures and returns fixed sanitized states.")]
-    private async ValueTask<OperatorUiResult<T>> MutateAsync<T>(
-        Func<string, CancellationToken, ValueTask<T>> mutation,
-        CancellationToken cancellationToken,
-        CapturePipelineConfig? pipeline = null)
+    private async ValueTask<OperatorUiResult<T>> RunMutationAsync<T>(
+        Func<string, CancellationToken, ValueTask<OperatorUiResult<T>>> mutation,
+        CancellationToken cancellationToken)
         where T : class
     {
         var principal = await GetAuthorizedPrincipalAsync(CameraAgentAuthorizationPolicyNames.OperationsMutateV1).ConfigureAwait(false);
@@ -444,13 +545,9 @@ internal sealed class CameraAgentProcessingGraphUiService(
         {
             return Denied<T>();
         }
-        if (pipeline is not null && ValidateOptions(pipeline) is { } optionsFailure)
-        {
-            return OperatorUiResult<T>.Failure(OperatorUiResultKind.Invalid, optionsFailure);
-        }
         try
         {
-            return OperatorUiResult<T>.Success(await mutation(actor, cancellationToken).ConfigureAwait(false));
+            return await mutation(actor, cancellationToken).ConfigureAwait(false);
         }
         catch (ProcessingGraphRevisionSupersededException)
         {

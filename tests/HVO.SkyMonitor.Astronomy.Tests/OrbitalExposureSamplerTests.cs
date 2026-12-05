@@ -188,6 +188,29 @@ public sealed class OrbitalExposureSamplerTests
     }
 
     [TestMethod]
+    public void OffSensorCellAgreesWithDirectProjectionWithoutProjectingEveryProbe()
+    {
+        var geometry = Geometry(ProjectionModel.Perspective, focal: 200000);
+        var query = Query(1, geometry: geometry);
+        static OrbitalTopocentricState Path(double t) => State(new(1000 + 10 * t, 0, 1000));
+
+        var run = Run(query, Path);
+        Assert.IsNull(run.Result.Track);
+        Assert.AreEqual(OrbitalPredictionReason.None, run.Result.Reason);
+        Assert.AreEqual(1, run.Budget.Work.GeometricallyExcludedObjects);
+        Assert.IsLessThan((long)run.Budget.Evaluations, run.Budget.Work.ProjectionAttempts);
+
+        var reference = new OrbitalSampleProjector(geometry);
+        for (var i = 0; i <= 1000; i++)
+        {
+            var offset = i / 1000d;
+            var projected = reference.Project(query.Request.Interval.StartUtc.AddSeconds(offset), Path(offset));
+            Assert.AreEqual(OrbitalClipReason.Sensor, projected.ClipReason);
+            Assert.IsNull(projected.Sample.Pixel);
+        }
+    }
+
+    [TestMethod]
     [DataRow(5d)]
     [DataRow(100d)]
     public void SmoothProfilesAndSmallerRequestedTimeStepRemainUseful(double seconds)

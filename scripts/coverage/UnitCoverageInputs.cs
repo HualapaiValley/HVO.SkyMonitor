@@ -3,12 +3,15 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 /// <summary>Checks input completeness against build metadata rather than other coverage inputs.</summary>
 internal static class UnitCoverageInputs
 {
-    internal static void Validate(string repositoryRoot, string resultsDirectory, string[] reports, IEnumerable<string> floorPaths)
+    private const string CameraAgent = "HVO.SkyMonitor.CameraAgent.Tests";
+
+    internal static void Validate(string repositoryRoot, string resultsDirectory, string[] reports, IEnumerable<string> floorPaths, bool sharded, bool skipDeploymentCli)
     {
         ValidateCollectorSettings(repositoryRoot);
         var floors = floorPaths.ToHashSet(StringComparer.Ordinal);
@@ -22,6 +25,7 @@ internal static class UnitCoverageInputs
         var reportsByHash = reports.GroupBy(Hash).ToDictionary(static group => group.Key, static group => new Queue<string>(group));
         var inventories = new Dictionary<string, Dictionary<string, SourceInventory>>(StringComparer.Ordinal);
         var seenProjects = new HashSet<string>(StringComparer.Ordinal);
+        var cameraAgentShards = sharded ? ReadCameraAgentShards(repositoryRoot) : [];
         XNamespace trxNamespace = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
         foreach (var trx in Directory.GetFiles(resultsDirectory, "*.trx"))
         {
@@ -34,9 +38,25 @@ internal static class UnitCoverageInputs
                 throw new InvalidDataException($"TRX '{trx}' must identify one existing test assembly from this build.");
             }
 
-            var project = Path.GetFileNameWithoutExtension(codeBases[0]);
-            var expectedTestAssembly = Path.Combine(repositoryRoot, "tests", project, "bin", "Release", "net10.0", project + ".dll");
-            if (!Path.GetFullPath(codeBases[0]).Equals(expectedTestAssembly, StringComparison.Ordinal) || !seenProjects.Add(project))
+            var testAssembly = Path.GetFullPath(codeBases[0]);
+            var project = Path.GetFileNameWithoutExtension(testAssembly);
+            var releaseDirectory = Path.Combine(repositoryRoot, "tests", project, "bin", "Release");
+            var expectedTestAssembly = Path.Combine(releaseDirectory, "net10.0", project + ".dll");
+            var identity = project;
+            var expectedAssembly = testAssembly.Equals(expectedTestAssembly, StringComparison.Ordinal);
+            if (sharded && project == CameraAgent)
+            {
+                identity = Path.GetFileNameWithoutExtension(trx);
+                var shardDirectory = Path.GetDirectoryName(testAssembly)!;
+                var isolatedDirectory = Path.GetDirectoryName(shardDirectory)!;
+                expectedAssembly = cameraAgentShards.Contains(identity) &&
+                    Path.GetFileName(shardDirectory).Equals(identity, StringComparison.Ordinal) &&
+                    Path.GetFileName(isolatedDirectory).StartsWith("dev-v1-shards.", StringComparison.Ordinal) &&
+                    Path.GetDirectoryName(isolatedDirectory) == releaseDirectory &&
+                    Hash(testAssembly) == Hash(expectedTestAssembly);
+            }
+
+            if (!expectedAssembly || !seenProjects.Add(identity))
             {
                 throw new InvalidDataException($"Unexpected or repeated Unit project '{project}' in '{trx}'.");
             }
@@ -94,17 +114,33 @@ internal static class UnitCoverageInputs
             ValidateReportSources(report, expected, repositoryRoot, floors, lineInventory);
         }
 
-        var expectedProjects = Directory.GetDirectories(Path.Combine(repositoryRoot, "tests"))
-            .Where(static path => File.Exists(Path.Combine(path, "test-categories.json")))
-            .Where(static path =>
+        var unitProjects = JsonSerializer.Deserialize<string[]>(
+            File.ReadAllText(Path.Combine(repositoryRoot, "tests", "unit-test-projects.json")));
+        if (unitProjects is not { Length: > 0 } ||
+            unitProjects.Distinct(StringComparer.Ordinal).Count() != unitProjects.Length ||
+            unitProjects.Any(project => string.IsNullOrEmpty(project) ||
+                !Path.GetFileName(project).Equals(project, StringComparison.Ordinal) ||
+                !File.Exists(Path.Combine(repositoryRoot, "tests", project, project + ".csproj"))))
+        {
+            throw new InvalidDataException("Invalid Unit project membership in tests/unit-test-projects.json.");
+        }
+
+        var expectedProjects = unitProjects
+            .Where(project => !skipDeploymentCli || !string.Equals(project, "HVO.SkyMonitor.Deployment.Cli.Tests", StringComparison.Ordinal))
+            .ToHashSet(StringComparer.Ordinal);
+        if (sharded)
+        {
+            if (!expectedProjects.Remove(CameraAgent))
             {
-                using var inventory = JsonDocument.Parse(File.ReadAllText(Path.Combine(path, "test-categories.json")));
-                return inventory.RootElement.GetProperty("Unit").GetInt32() > 0;
-            })
-            .Select(static path => Path.GetFileName(path)).ToHashSet(StringComparer.Ordinal);
+                throw new InvalidDataException("CameraAgent.Tests is missing from the Unit project inventory.");
+            }
+
+            expectedProjects.UnionWith(cameraAgentShards);
+        }
+
         if (!seenProjects.SetEquals(expectedProjects) || reportsByHash.Values.Any(static queue => queue.Count > 0))
         {
-            throw new InvalidDataException($"Unit coverage/TRX inventory differs from the Unit-bearing project set; missing: {string.Join(", ", expectedProjects.Except(seenProjects))}.");
+            throw new InvalidDataException($"Unit coverage/TRX inventory differs from the selected Unit-bearing project set; missing: {string.Join(", ", expectedProjects.Except(seenProjects))}; unexpected: {string.Join(", ", seenProjects.Except(expectedProjects))}.");
         }
 
         foreach (var source in inventories.Values.SelectMany(static sources => sources)
@@ -116,6 +152,32 @@ internal static class UnitCoverageInputs
         }
 
         Console.WriteLine($"Verified {seenProjects.Count} Unit report identities and complete assembly/source/class inventories and statement lines (ordinary and state-machine methods) of floored files against Release portable PDBs.");
+    }
+
+    private static HashSet<string> ReadCameraAgentShards(string repositoryRoot)
+    {
+        var path = Path.Combine(repositoryRoot, "scripts", "ci", "cameraagent-unit-shards.json");
+        using var manifest = JsonDocument.Parse(File.ReadAllText(path));
+        if (manifest.RootElement.ValueKind != JsonValueKind.Object ||
+            !manifest.RootElement.TryGetProperty("areaGroups", out var groups) ||
+            groups.Deserialize<string[][]>() is not { Length: >= 2 } areaGroups)
+        {
+            throw new InvalidDataException("The CameraAgent shard map requires at least two Area groups.");
+        }
+
+        var seenAreas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var areas in areaGroups)
+        {
+            if (areas is not { Length: > 0 } || areas.Any(area => area is null ||
+                !Regex.IsMatch(area, @"\A[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\z", RegexOptions.CultureInvariant) ||
+                !seenAreas.Add(area)))
+            {
+                throw new InvalidDataException("The CameraAgent shard map requires nonempty groups of valid, unique Areas.");
+            }
+        }
+
+        return Enumerable.Range(1, areaGroups.Length)
+            .Select(static index => $"cameraagent-shard-{index}").ToHashSet(StringComparer.Ordinal);
     }
 
     private static Dictionary<string, SourceInventory> ReadExecutableSources(string pdb, string repositoryRoot)
@@ -477,7 +539,7 @@ internal static class UnitCoverageInputs
         var supported = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["Format"] = "cobertura",
-            ["Exclude"] = "[*.Tests]*,[*.IntegrationTests]*,[HVO.SkyMonitor.TestSupport]*,[HVO.SkyMonitor.LogicHost.TestInfrastructure]*",
+            ["Exclude"] = "[*.Tests]*,[*.IntegrationTests]*,[HVO.SkyMonitor.TestSupport]*",
             ["ExcludeByFile"] = "**/obj/**,**/bin/**,**/Migrations/**",
             ["ExcludeByAttribute"] = "ExcludeFromCodeCoverage",
             ["IncludeTestAssembly"] = "false",

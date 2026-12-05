@@ -7,8 +7,7 @@ namespace HVO.SkyMonitor.CameraAgent.Components.Operations;
 
 /// <summary>
 /// System control's Time panel. It shows the latest clock measurement, runs an on-demand check, and edits the time
-/// server list in the operator settings file. Setting the host clock and the GPS receiver are shown disabled with the
-/// reason: the host's time service owns the clock, and no GPS reader exists yet.
+/// server list and GPS receiver in the operator settings file. The host owns its clock.
 /// </summary>
 public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
 {
@@ -16,14 +15,20 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
     internal const string GpsUnavailableReason =
         "GPS time source is not supported yet. These are the settings a GPS reader will use; nothing is read from a device.";
     private const int ServersInputMaxLength = (TimeSyncSettings.MaximumServerLength + 2) * TimeSyncSettings.MaximumServers;
+    private static readonly int[] BaudRates = [4800, 9600, 38400, 115200];
     private readonly CancellationTokenSource _lifetime = new();
     private TimeSyncView? _view;
     private PanelMessage? _message;
     private string _serversInput = string.Empty;
+    private string _gpsSource = "network";
+    private string _device = string.Empty;
+    private int _baudRate = GpsReceiverSettings.Default.BaudRate;
+    private bool _usePps;
     private string? _error;
     private int _loadedGeneration = -1;
     private bool _checking;
-    private bool _saving;
+    private bool _savingServers;
+    private bool _savingGps;
     private bool _disposed;
 
     [Inject] internal ICameraAgentTimeSyncUiService TimeSyncService { get; set; } = default!;
@@ -31,7 +36,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
     /// <summary>Bumped by the page's Refresh, so the panel reads the clock state again with the rest of the page.</summary>
     [Parameter] public int Generation { get; set; }
 
-    private bool Busy => _checking || _saving;
+    private bool Busy => _checking || _savingServers || _savingGps;
 
     private static string CheckIntervalText => ClockFormat.Unsigned(ClockSyncMonitor.OnDemandInterval);
 
@@ -50,6 +55,16 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
         { Version: null } => "This host loads no operator settings file, so the time servers are set in its own configuration instead.",
         { Unreadable: true } => "The operator settings file is not valid settings JSON. Correct it, then refresh.",
         { Overridden: true } => "Another configuration source sets the time servers, so a list saved here would have no effect.",
+        _ => null,
+    };
+
+    private string? GpsFormReason => _view switch
+    {
+        { Receiver: null } => GpsUnavailableReason,
+        { CanChange: false } => "Operations change rights are required to configure GPS.",
+        { Setting.Version: null } => "This host loads no operator settings file.",
+        { Setting.Unreadable: true } => "Correct the unreadable operator settings file before saving.",
+        { GpsOverridden: true } => "Another configuration source sets GPS receiver settings.",
         _ => null,
     };
 
@@ -73,6 +88,13 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
         {
             // The input keeps what the operator typed until the stored list changes or a save completes.
             var settingChanged = resetInput || _view is null || !SameSetting(_view.Setting, view.Setting);
+            if (view.Receiver is { } receiver && (resetInput || _view?.Receiver != receiver || _view?.Setting.Version != view.Setting.Version))
+            {
+                _gpsSource = receiver.Enabled ? "gps" : "network";
+                _device = receiver.Device;
+                _baudRate = receiver.BaudRate;
+                _usePps = receiver.UsePps;
+            }
             _view = view;
             _error = null;
             if (settingChanged)
@@ -133,7 +155,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
             _message = PanelMessage.Failure(invalid);
             return;
         }
-        _saving = true;
+        _savingServers = true;
         _message = null;
         try
         {
@@ -159,7 +181,34 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
         }
         finally
         {
-            _saving = false;
+            _savingServers = false;
+        }
+    }
+
+    private async Task SaveGpsAsync()
+    {
+        if (Busy || GpsFormReason is not null || _view?.Setting.Version is not { } version) return;
+        var settings = new GpsReceiverSettings(_gpsSource == "gps", _device, _baudRate, _usePps);
+        if (settings.Validate() is { } problem)
+        {
+            _message = PanelMessage.Failure(problem);
+            return;
+        }
+        _savingGps = true;
+        _message = null;
+        try
+        {
+            var result = await TimeSyncService.SaveGpsAsync(settings, version, _lifetime.Token);
+            if (_disposed) return;
+            _message = result.IsSuccess ? PanelMessage.Info("GPS receiver settings saved.") : PanelMessage.Failure(result.Message!);
+            if (result.IsSuccess) await LoadAsync(resetInput: true);
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _savingGps = false;
         }
     }
 
@@ -189,6 +238,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
     private static string OffsetText(TimeSyncView view) => view switch
     {
         { Selected.Offset: { } offset } => ClockFormat.Relative(offset.Negate()),
+        { HeadlineGps.PpsOffset: { } gps } => ClockFormat.Relative(gps.Negate()),
         { MeasuredUtc: null } => "Not measured",
         _ => "No server answered",
     };
@@ -198,6 +248,7 @@ public sealed partial class TimeSyncPanel : SiteTimeComponent, IDisposable
         { Selected: { Stratum: { } stratum } selected } => string.Create(
             CultureInfo.InvariantCulture, $"{selected.Server}, stratum {stratum}"),
         { Selected: { } selected } => selected.Server,
+        { HeadlineGps: not null } => "GPS/PPS",
         { MeasuredUtc: null } => "—",
         _ => "None",
     };

@@ -1,0 +1,1 @@
+- Reduce peak memory during centered color stacking while preserving scientific pixel values and satellite overlays. (#1395)

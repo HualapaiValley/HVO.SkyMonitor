@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Compare the Wave 4 plan's inline validator with the committed verifier CLI."""
+
+from copy import deepcopy
+import hashlib
+from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PLAN = ROOT / "docs/silo-qualification/wave4-silo-qualification-plan-1964.md"
+CLI = ROOT / "scripts/verify:wave4-silo-evidence"
+FIXTURES = ROOT / "tests/scripts/test_wave4_silo_evidence_verifier.py"
+
+
+def extract_validator():
+    section = re.search(
+        r"^### Validate a bundle[ \t]*\n(.*?)(?=^#{1,3}[ \t]|\Z)",
+        PLAN.read_text(encoding="utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    if section is None:
+        raise AssertionError("missing '### Validate a bundle' section")
+    fence_pattern = r"^```bash[ \t]*\n(.*?)^```[ \t]*$"
+    for shell in re.findall(fence_pattern, section[1], re.MULTILINE | re.DOTALL):
+        python = re.search(r"<<'PY'[ \t]*\n(.*?)^PY$", shell, re.MULTILINE | re.DOTALL)
+        if python:
+            return section[1], shell, python[1]
+    raise AssertionError("missing Bash fence with an inline Python validator in 'Validate a bundle'")
+
+
+def supports_inline_validator():
+    try:
+        installed = version("jsonschema")
+    except PackageNotFoundError:
+        return False
+    release = re.match(r"(\d+)\.(\d+)", installed)
+    return release is not None and tuple(map(int, release.groups())) >= (4, 2)
+
+
+def run_command(command, *, source=None, manifest=None):
+    env = os.environ.copy()
+    env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', os.defpath)}"
+    env.pop("PYTHONPATH", None)
+    env.pop("SCHEMA", None)
+    env.pop("MANIFEST", None)
+    if manifest is not None:
+        env["MANIFEST"] = str(manifest)
+    return subprocess.run(command, cwd=ROOT, env=env, input=source, text=True, capture_output=True, timeout=15)
+
+
+def replace_number(source, field, original, replacement, *, last=False):
+    token = f'"{field}": {original}'
+    index = source.rfind(token) if last else source.find(token)
+    if index == -1:
+        raise AssertionError(f"missing JSON fixture token {token}")
+    return source[:index] + f'"{field}": {replacement}' + source[index + len(token):]
+
+
+def bundle_path(workspace, name, source, artifacts):
+    root = workspace / name
+    root.mkdir(mode=0o700)
+    for relative, content in artifacts.items():
+        path = root / relative
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(0o600)
+    manifest = root / "manifest.json"
+    manifest.write_text(source, encoding="utf-8")
+    manifest.chmod(0o600)
+    return manifest
+
+
+def bundle_cases(workspace):
+    yield "committed example", None, None
+
+    # Reuse fixture data only. Both validators run through their published commands.
+    with patch.object(sys, "path", sys.path.copy()), patch.object(sys, "dont_write_bytecode", True):
+        fixtures = runpy.run_path(str(FIXTURES))
+    live = fixtures["evidence"](dict.fromkeys(fixtures["TRACKS"], "pass"))
+    receipt = fixtures["RECEIPT"]
+    artifacts = {receipt: fixtures["RECEIPT_BYTES"], "a.json": b"{}\n", "b.json": b'{"other": true}\n'}
+    live["artifacts"] = [
+        {"path": name, "sha256": hashlib.sha256(content).hexdigest()} for name, content in artifacts.items()
+    ]
+    populated = live["tracks"]["populated"]["results"]
+    populated["evidence"] = ["a.json", "b.json"]
+    # Integral decimal tokens must still satisfy Draft 2020-12 integer fields.
+    populated["platforms"]["linux/amd64"]["capturesPerCamera"]["monoLocal"] = 30240.0
+    source = json.dumps(live)
+    yield "live multi-track pass", bundle_path(workspace, "live", source, artifacts), None
+
+    # Write the original JSON tokens so Python float rounding cannot erase the test inputs.
+    for field, original, replacement in (
+        ("publicationP95Seconds", "5", "5.000000000000000000001"),
+        ("restoreHourMbps", "655", "654.99999999999999999999"),
+    ):
+        mutated = replace_number(source, field, original, replacement)
+        yield field, bundle_path(workspace, field, mutated, artifacts), field
+
+    recovery = replace_number(
+        source, "elapsedFromCutSeconds", "10.000000001", "10.000000001000000000000000000001", last=True
+    )
+    yield "recovery precision", bundle_path(workspace, "recovery", recovery, artifacts), "recordedAt precedes"
+
+    evidence_path = ("tracks", "populated", "results", "evidence")
+    fault_windows = ("tracks", "powerLoss", "results", "faultWindows")
+    first_boot = live["tracks"]["powerLoss"]["results"]["faultWindows"]["admission"]["bootIdBefore"]
+    for name, path, value, rejection in (
+        ("duplicate-evidence", evidence_path, ["a.json", "b.json", "a.json"], "unique"),
+        ("duplicate-evidence-second-pair", evidence_path, ["b.json", "a.json", "b.json"], "unique"),
+        ("invalid-date", ("recordedAt",), "2026-02-30T00:00:00Z", "date-time"),
+        ("synthetic-pass", ("executionMode",), "synthetic-example", r"\btracks\b"),
+        ("same-boot", (*fault_windows, "admission", "bootIdAfter"), first_boot, "bootIdAfter must differ"),
+        ("retired-boot", (*fault_windows, "staging", "bootIdBefore"), first_boot, "bootIdBefore reuses a retired boot ID"),
+    ):
+        mutated = deepcopy(live)
+        parent = mutated
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = value
+        yield name, bundle_path(workspace, name, json.dumps(mutated), artifacts), rejection
+
+    tampered = bundle_path(workspace, "tampered", source, {**artifacts, receipt: b"changed after hashing\n"})
+    yield "tampered artifact", tampered, "SHA-256 mismatch"
+
+
+class PlanVerifierParityTests(unittest.TestCase):
+    def cases(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        return bundle_cases(workspace)
+
+    def check_cli(self, manifest, rejection):
+        command = [CLI, "--json"]
+        if manifest is not None:
+            command.extend(("--manifest", manifest))
+        result = run_command(command)
+        self.assertEqual(result.returncode, int(rejection is not None), result.stderr or result.stdout)
+        self.assertEqual(result.stderr, "")
+        data = json.loads(result.stdout)
+        self.assertEqual(data["valid"], rejection is None)
+        if rejection is None:
+            expected = ("synthetic-example", "blocked") if manifest is None else ("live", "pass")
+            self.assertEqual((data["executionMode"], data["verdict"]), expected)
+            self.assertEqual(data["schemaBackend"], "jsonschema" if find_spec("jsonschema") else "stdlib")
+        else:
+            self.assertRegex(data["error"], rejection)
+        return result.returncode
+
+    def test_validate_section_and_inline_syntax(self):
+        section, shell, python = extract_validator()
+        self.assertIn("./scripts/verify:wave4-silo-evidence", section)
+        self.assertIn("jsonschema >= 4.2", section)
+        for flag in ("--manifest", "--require-jsonschema", "--json"):
+            self.assertRegex(section, rf"(?:\s|`){flag}(?=\s|`)")
+
+        compile(python, f"{PLAN} (Validate a bundle)", "exec")
+        syntax = run_command(["bash", "-n"], source=shell)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertEqual(syntax.stderr, "")
+
+    def test_cli_bundle_cases(self):
+        for name, manifest, rejection in self.cases():
+            with self.subTest(case=name):
+                self.check_cli(manifest, rejection)
+
+    def test_inline_validator_matches_cli(self):
+        if not supports_inline_validator():
+            self.skipTest("optional jsonschema >= 4.2 not installed")
+        _, shell, _ = extract_validator()
+        for name, manifest, rejection in self.cases():
+            with self.subTest(case=name):
+                cli_status = self.check_cli(manifest, rejection)
+                inline = run_command(["bash"], source=shell, manifest=manifest)
+                self.assertEqual(inline.returncode, cli_status, inline.stderr or inline.stdout)
+                if rejection is None:
+                    expected = "synthetic-example, blocked" if manifest is None else "live, pass"
+                    self.assertEqual(inline.stdout.strip(), f"Evidence bundle valid ({expected})")
+                    self.assertEqual(inline.stderr, "")
+                else:
+                    self.assertTrue(inline.stderr.startswith("invalid evidence bundle"), inline.stderr)
+                    self.assertRegex(inline.stderr, rejection)
+
+    def test_inline_unique_items_self_test_rejects_sorted_first_pair_bug(self):
+        if not supports_inline_validator():
+            self.skipTest("optional jsonschema >= 4.2 not installed")
+        from jsonschema import Draft202012Validator
+
+        _, _, python = extract_validator()
+        schema = PLAN.with_name("wave4-silo-qualification-evidence.schema.json")
+        manifest = PLAN.parent / "examples" / "wave4-silo-qualification-evidence.example.json"
+
+        def sorted_first_pair_is_unique(items):
+            ordered = sorted(items)
+            return len(ordered) < 2 or ordered[0] != ordered[1]
+
+        # Find the keyword implementation on both older and newer jsonschema releases.
+        keyword_module = Draft202012Validator.VALIDATORS["uniqueItems"].__module__
+        with (
+            patch(f"{keyword_module}.uniq", sorted_first_pair_is_unique),
+            patch.object(sys, "argv", [str(PLAN), str(schema), str(manifest)]),
+            self.assertRaisesRegex(SystemExit, "uniqueItems self-test failed"),
+        ):
+            exec(compile(python, f"{PLAN} (Validate a bundle)", "exec"), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

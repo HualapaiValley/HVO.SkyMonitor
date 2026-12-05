@@ -42,6 +42,9 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     [Inject] internal ICameraAgentArchiveCardUiService ArchiveCards { get; set; } = default!;
     [Inject] internal NavigationManager NavigationManager { get; set; } = default!;
 
+    [Parameter, SupplyParameterFromQuery(Name = "returnUrl")]
+    public string? DayReturn { get; set; }
+
     [Parameter, SupplyParameterFromQuery(Name = "from")] public string? From { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "to")] public string? To { get; set; }
     [Parameter, SupplyParameterFromQuery(Name = "origin")] public string? Origin { get; set; }
@@ -387,15 +390,19 @@ public sealed partial class GalleryPage : SiteTimeComponent, IAsyncDisposable
     internal static string PreviewUrl(Guid artifactId) =>
         FormattableString.Invariant($"/api/v1/operations/artifacts/{artifactId:D}/preview");
 
-    private bool HasAdvancedFilters =>
+    private bool HasHistoryFilters => HasAdvancedHistoryFilters || SearchIsActive ||
+        From is not null || To is not null || Outcome is not null || Product is not null || Cursor is not null;
+
+    private bool HasAdvancedFilters => HasAdvancedHistoryFilters || PageSize is not null and not 24;
+
+    private bool HasAdvancedHistoryFilters =>
         !string.IsNullOrWhiteSpace(Origin) ||
         !string.IsNullOrWhiteSpace(Role) ||
         !string.IsNullOrWhiteSpace(Recipe) ||
         !string.IsNullOrWhiteSpace(Status) ||
         !string.IsNullOrWhiteSpace(RawState) ||
         MinimumSequence is not null ||
-        MaximumSequence is not null ||
-        PageSize is not null and not 24;
+        MaximumSequence is not null;
 
     private Uri DetailUrl(Guid captureId)
     {

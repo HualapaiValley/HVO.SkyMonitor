@@ -1,0 +1,1 @@
+- Standalone CameraAgent now bounds metric labels and duration buckets, caps scrapes at 16,000 samples, and exports OTLP in the background with 1% root trace sampling. The operations dashboard shows the local replay backlog. (#244)

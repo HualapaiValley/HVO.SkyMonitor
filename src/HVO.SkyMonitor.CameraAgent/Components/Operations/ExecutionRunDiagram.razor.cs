@@ -52,12 +52,11 @@ public sealed partial class ExecutionRunDiagram : SiteTimeComponent, IAsyncDispo
     private int ZoomPercent => (int)Math.Round(_zoom * 100);
     private int EdgeX => Margin + NodeWidth + ColumnGap;
     private int PublicationX => _layout.Count == 0 ? EdgeX + NodeWidth + ColumnGap : _layout.Max(static item => item.X) + NodeWidth + ColumnGap;
-    private int LogicHostX => PublicationX + NodeWidth + ColumnGap;
     private int SourceY => HeaderHeight + _sourceRow * (NodeHeight + RowGap);
     private int CloudTop => _rowsEnd + 28;
     private int TransientTop => CloudTop + (HasCloudProduct ? 0 : NodeHeight + 28);
     private int Height => TransientTop + 72 + Math.Max(1, TransientLanes.Length) * (NodeHeight + 40);
-    private int Width => Math.Max(LogicHostX + NodeWidth + Margin,
+    private int Width => Math.Max(PublicationX + NodeWidth + Margin,
         EdgeX + (CaptureLaneCount + TransientLanes.Where(static lane => lane.CandidateId is not null)
             .Select(static lane => lane.Events.Count).DefaultIfEmpty().Max()) * (NodeWidth + ColumnGap) + Margin);
     private string GraphSizeStyle => FormattableString.Invariant($"width:{Width}px;height:{Height}px;transform:scale({_zoom});");
@@ -116,7 +115,7 @@ public sealed partial class ExecutionRunDiagram : SiteTimeComponent, IAsyncDispo
             _layout.Add(new(node, rank, row, EdgeX + rank * (NodeWidth + ColumnGap), HeaderHeight + row * (NodeHeight + RowGap)));
         }
         _bands = [new(0, EdgeX, "Camera and acquisition"), new(EdgeX, PublicationX - EdgeX, "Edge processing"),
-            new(PublicationX, LogicHostX - PublicationX, "Durable publication"), new(LogicHostX, NodeWidth + Margin, "LogicHost")];
+            new(PublicationX, NodeWidth + Margin, "Durable publication")];
         var tracks = new List<GraphTrack> { new(Margin, NodeWidth) };
         tracks.AddRange(Enumerable.Range(0, rankCount).Select(rank => new GraphTrack(EdgeX + rank * (NodeWidth + ColumnGap), NodeWidth)));
         tracks.Add(new(PublicationX, NodeWidth));
@@ -216,8 +215,8 @@ public sealed partial class ExecutionRunDiagram : SiteTimeComponent, IAsyncDispo
         }
     }
     internal static string StageKey(TransientStageEvent stage) => $"{stage.CandidateId}:{stage.StageKey}:{stage.RecordedUtc.ToString("O", CultureInfo.InvariantCulture)}";
-    private static int StageRank(string key) => key switch { "frame-staged" => 0, "causal-scan" => 1, "candidate-allocated" => 2, "candidate-persisted" => 3, "event-finalized" or "relay-pending" => 4, "central-acknowledged" => 5, _ => 6 };
-    internal static string TransientName(string key) => key switch { "frame-staged" => "Durable frame window", "causal-scan" => "Causal candidate scan", "candidate-allocated" => "Candidate allocated", "candidate-persisted" => "Persist candidate", "event-finalized" => "Retain event evidence", "relay-pending" => "Relay queued", "central-acknowledged" => "Acknowledged", _ => key };
+    private static int StageRank(string key) => key switch { "frame-staged" => 0, "causal-scan" => 1, "causal-history-retired" => 2, "candidate-allocated" => 3, "candidate-persisted" => 4, "event-finalized" or "relay-pending" => 5, "central-acknowledged" => 6, _ => 7 };
+    internal static string TransientName(string key) => key switch { "frame-staged" => "Durable frame window", "causal-scan" => "Causal candidate scan", "causal-history-retired" => "Causal history retired", "candidate-allocated" => "Candidate allocated", "candidate-persisted" => "Persist candidate", "event-finalized" => "Retain event evidence", "relay-pending" => "Relay queued", "central-acknowledged" => "Acknowledged", _ => key };
     // Milestone states are free-form strings written by several producers, and the central
     // acknowledgement writer records the lowercase "acknowledged". Match the recorded vocabulary
     // case-insensitively so a genuinely recorded success is never shown as pending.
@@ -227,10 +226,10 @@ public sealed partial class ExecutionRunDiagram : SiteTimeComponent, IAsyncDispo
     };
     private static bool StageSucceeded(TransientStageEvent stage) => SucceededMilestoneStates.Contains(stage.State);
     private static string TransientStatus(TransientStageEvent stage) => StageSucceeded(stage) ? "success"
-        : stage.State is "not-succeeded" or "quarantined" ? "warning" : "pending";
+        : stage.State is "not-succeeded" or "quarantined" or "optional-pressure" ? "warning" : "pending";
     private static bool IsRecordedPredecessor(TransientStageEvent previous, TransientStageEvent current) => ((previous.StageKey, current.StageKey) switch
     {
-        ("frame-staged", "causal-scan") or ("candidate-allocated", "candidate-persisted") => true,
+        ("frame-staged", "causal-scan") or ("causal-scan", "causal-history-retired") or ("candidate-allocated", "candidate-persisted") => true,
         ("candidate-persisted", "event-finalized") or ("candidate-persisted", "relay-pending") or ("relay-pending", "central-acknowledged") => previous.State is not "not-succeeded" and not "quarantined",
         _ => false
     });

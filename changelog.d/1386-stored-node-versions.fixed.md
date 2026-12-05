@@ -1,0 +1,1 @@
+- Graph editors show each saved producer version and reject implicit producer changes. You can switch between supported calibration strategies in a new draft. (#1386)

@@ -1,3 +1,4 @@
+using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading.Tasks;
 using HVO.SkyMonitor.CameraAgent.IntegrationTests.Infrastructure;
@@ -14,18 +15,32 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 [TestClass]
 public sealed class AssemblyHooks
 {
-    internal static CameraAgentIntegrationFixture Fixture { get; private set; } = null!;
+    internal const string SustainedCadenceOptIn = "HVO_RUN_SILO_SUSTAINED_CADENCE_1395";
+    internal const string CombinedCadenceOptIn = "HVO_RUN_SILO_COMBINED_CADENCE_1395";
+
+    private static CameraAgentIntegrationFixture? fixture;
+
+    internal static bool HasSharedFixture => fixture is not null;
+
+    internal static CameraAgentIntegrationFixture Fixture => fixture ?? throw new InvalidOperationException(
+        $"The shared CameraAgent fixture is unavailable. {SustainedCadenceOptIn}=1 and {CombinedCadenceOptIn}=1 are reserved for isolated " +
+        "Manual cadence tests. Unset them to run tests that require the shared fixture.");
 
     [AssemblyInitialize]
     public static async Task AssemblyInitialize(TestContext context)
     {
-        Fixture = new CameraAgentIntegrationFixture();
-        await Fixture.InitializeAsync().ConfigureAwait(false);
+        if (Environment.GetEnvironmentVariable(SustainedCadenceOptIn) == "1" ||
+            Environment.GetEnvironmentVariable(CombinedCadenceOptIn) == "1")
+            return;
+
+        fixture = new CameraAgentIntegrationFixture();
+        await fixture.InitializeAsync().ConfigureAwait(false);
     }
 
     [AssemblyCleanup]
     public static void AssemblyCleanup()
     {
-        Fixture.Dispose();
+        try { fixture?.Dispose(); }
+        finally { SiloInfrastructureFixture.ReleaseTemporaryRoots(); }
     }
 }

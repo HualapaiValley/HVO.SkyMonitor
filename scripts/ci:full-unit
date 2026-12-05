@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Run full-qualification test shards and assemble verified evidence."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+ROOT = Path(__file__).resolve().parent.parent
+V1 = runpy.run_path(str(ROOT / "scripts/ci:development-v1-unit"))
+CAMERA_AGENT = V1["CAMERA_AGENT"]
+DOCKER_DISABLED = V1["DOCKER_DISABLED"]
+UNIT_FILTER = "TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance"
+EXCLUDED = {category.removeprefix("TestCategory!=").casefold() for category in UNIT_FILTER.split("&")[1:]}
+INTEGRATION_FILTER = "TestCategory=Integration&TestCategory!=Soak&TestCategory!=Manual&TestCategory!=External&TestCategory!=Hardware"
+INTEGRATION_EXCLUDED = {"soak", "manual", "external", "hardware"}
+SANDBOX = f"{CAMERA_AGENT}.Automation.CustomScript"
+DURABLE = f"{CAMERA_AGENT}.Capture.Processing.DurableCaptureProcessingTests."
+CAMERA_INTEGRATION = "HVO.SkyMonitor.CameraAgent.IntegrationTests"
+LONG_CAMERA_INTEGRATION = (
+    f"{CAMERA_INTEGRATION}.Silo.SiloStockStoreTests.SatelliteCadencePublishesExactInstalledProducts",
+    f"{CAMERA_INTEGRATION}.DailySummaryIntegrationTests.ListingOverflowKeepsSuccessfulStillOutcomeAndExplainsSkippedMaintenance",
+)
+# Each tuple holds the assembly, per-test hang timeout, inclusion and exclusions.
+INTEGRATION_SHARDS = {
+    "cameraagent-storage": (CAMERA_AGENT, "6m", (), (SANDBOX, DURABLE)),
+    "cameraagent-sandbox": (CAMERA_AGENT, "6m", (SANDBOX,), ()),
+    "cameraagent-durable-current-sky": (CAMERA_AGENT, "8m", (DURABLE + "CurrentSky",), ()),
+    "cameraagent-durable-processing": (CAMERA_AGENT, "8m", (DURABLE,), (DURABLE + "CurrentSky",)),
+    "cameraagent-standalone": ("HVO.SkyMonitor.CameraAgent.AcceptanceTests", "6m", (), ()),
+    "astronomy": ("HVO.SkyMonitor.Astronomy.Tests", "3m", (), ()),
+    "cameraagent": (CAMERA_INTEGRATION, "10m", (), LONG_CAMERA_INTEGRATION),
+    "cameraagent-long-running": (CAMERA_INTEGRATION, "10m", LONG_CAMERA_INTEGRATION, ()),
+}
+SUPPLEMENTS = {
+    "cameraagent-integration": "HVO.SkyMonitor.CameraAgent.IntegrationTests",
+    "catalog-sqlite-performance": "HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests",
+}
+ARCHITECTURE_OWNER = "architecture"
+ARCHITECTURE_UNIT = {"architecture-unit": "HVO.SkyMonitor.Architecture.Tests"}
+ARCHITECTURE_UNIT_ARTIFACT = "architecture-unit-evidence"
+TRX_ONLY_UNIT_SLOTS = SUPPLEMENTS.keys() | ARCHITECTURE_UNIT.keys()
+# Match the discovered method, exact VSTest display name (including data rows),
+# and MSTest's skip message. These are the only optional cases in Linux Unit CI.
+OPENNGC_INSTALLER = "HVO.SkyMonitor.Deployment.Cli.Tests.InstallerFlowTests"
+OPENNGC_INSTALLER_SKIP = (
+    "Assert.Inconclusive. HVO_OPENNGC_CATALOG_BUNDLE is required for the public OpenNGC installer flow contract."
+)
+BOOLEAN_ROWS = (" (False)", " (True)")
+UNIT_SKIP_ALLOWLIST = {
+    f"{CAMERA_AGENT}.ZwoAsiCameraModuleTests.InitializeOnMacOsRejectsBeforeRuntimeAccess":
+        (("",), "Test is only supported on OSX"),
+    ("HVO.SkyMonitor.Catalog.Sqlite.Tests.IndependentOpenNgcCatalogTests."
+     "PublicOpenNgcArtifactMatchesTheApprovedIndependentSpecification"):
+        (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE to verify a temporary public-source build."),
+    ("HVO.SkyMonitor.Deployment.Distribution.Tests.ReleaseCatalogBoundaryTests."
+     "StandaloneOpenNgcReleaseAssetCarriesItsOwnVersionAndNotices"):
+        (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE for temporary public-source packaging evidence."),
+    ("HVO.SkyMonitor.Deployment.Cli.Tests.LifecycleContractTests."
+     "PublicOpenNgcBundleInstallsAndSelectsThroughTheCatalogCommands"):
+        (("",), "Assert.Inconclusive. Set HVO_OPENNGC_CATALOG_BUNDLE for temporary public-source artifact evidence."),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcLegacyResetResumeKeepsFirstComposeWrite":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcLimitsReRunKeepsTheStartedMountAndRemainsIdempotent":
+        (("",), OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcCrossImageResetRefusesWithoutChangingState":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcPendingPlanAndRunRefuseTheSameInvalidSelection":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcPendingPlanReportsTheRetainedSelectionWithoutWriting":
+        (("",), OPENNGC_INSTALLER_SKIP),
+    f"{OPENNGC_INSTALLER}.InstallAsync_OpenNgcExplicitDisableAfterTwoVersionsAllowsResetRecovery":
+        (BOOLEAN_ROWS, OPENNGC_INSTALLER_SKIP),
+}
+AUDIT = Path("scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj")
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
+PROJECT = re.compile(r"[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+")
+
+
+def read_json(path):
+    return json.loads(path.read_text(), object_pairs_hook=V1["unique_keys"])
+
+
+def project_path(project):
+    return Path("tests") / project / f"{project}.csproj"
+
+
+def shard_plan(tests_root, plan_path=ROOT / "scripts/ci/full-unit-shards.json"):
+    inventory = read_json(tests_root / "unit-test-projects.json")
+    if (not isinstance(inventory, list) or not inventory
+            or any(not isinstance(project, str) or not PROJECT.fullmatch(project) for project in inventory)
+            or len(inventory) != len(set(inventory))):
+        raise ValueError("invalid Unit project membership")
+    for project in inventory:
+        if not (tests_root / project / f"{project}.csproj").is_file():
+            raise ValueError(f"unknown Unit project: {project}")
+
+    camera_map = read_json(ROOT / V1["SHARD_MAP"])
+    camera_shards = V1["shard_areas"](camera_map)
+    shards = read_json(plan_path)
+    if not isinstance(shards, dict) or not shards or shards.keys() & camera_shards.keys():
+        raise ValueError("invalid or overlapping full Unit shard IDs")
+    if (shards.pop(ARCHITECTURE_OWNER, None) != ARCHITECTURE_UNIT
+            or not set(ARCHITECTURE_UNIT.values()) <= set(inventory)):
+        raise ValueError("Architecture & Publish must own Architecture.Tests in the full Unit plan")
+    for shard, slots in shards.items():
+        if (not SLUG.fullmatch(shard) or not isinstance(slots, dict) or not slots
+                or any(not SLUG.fullmatch(slot) or not isinstance(project, str) for slot, project in slots.items())):
+            raise ValueError(f"invalid Unit slots for {shard}")
+    slots = [slot for group in shards.values() for slot in group]
+    if len(slots) != len(set(slots)) or set(slots) & (camera_shards.keys() | ARCHITECTURE_UNIT.keys()):
+        raise ValueError("repeated Unit evidence slot")
+    projects = Counter(project for group in shards.values() for project in group.values())
+    if projects.keys() & set(ARCHITECTURE_UNIT.values()):
+        raise ValueError("Architecture & Publish Unit projects cannot also appear in a Unit shard")
+    expected = Counter(set(inventory) - {CAMERA_AGENT} - set(ARCHITECTURE_UNIT.values()))
+    if CAMERA_AGENT not in inventory or projects != expected:
+        raise ValueError(f"Unit membership mismatch; missing: {sorted((expected - projects).elements())}; "
+                         f"extra or duplicate: {sorted((projects - expected).elements())}")
+    by_slot = {slot: project for group in shards.values() for slot, project in group.items()}
+    if any(by_slot.get(slot) != project for slot, project in SUPPLEMENTS.items()):
+        raise ValueError("supplemental Unit projects must use their dedicated TRX-only slots")
+
+    shards.update({shard: {shard: CAMERA_AGENT} for shard in camera_shards})
+    return shards, camera_map
+
+
+def build_audit():
+    subprocess.run(["dotnet", "build", str(AUDIT), "--configuration", "Release"], cwd=ROOT, check=True)
+
+
+def build(slots):
+    with tempfile.TemporaryDirectory(prefix="hvo-full-unit-") as temporary:
+        selection = Path(temporary) / "unit.slnf"
+        selection.write_text(json.dumps({"solution": {
+            "path": str(ROOT / "HVO.SkyMonitor.v9.slnx"),
+            "projects": [str(project_path(project)) for project in slots.values()],
+        }}))
+        subprocess.run(["dotnet", "restore", str(selection)], cwd=ROOT, check=True)
+        subprocess.run(["dotnet", "build", str(selection), "--no-restore", "--configuration", "Release"],
+                       cwd=ROOT, check=True)
+    build_audit()
+
+
+def selected_cases(discovered, category, excluded):
+    cases = {}
+    for test in discovered:
+        categories = {category.casefold() for category in test["Categories"]}
+        if category in categories and not categories & excluded:
+            identifier = V1["case_id"](test["Id"])
+            if identifier in cases or not test["Name"]:
+                raise ValueError(f"invalid or repeated {category} discovery case {identifier}")
+            cases[identifier] = test["Name"]
+    if not cases:
+        raise ValueError(f"a full {category} selection discovered zero cases")
+    return cases
+
+
+def unit_cases(discovered):
+    return selected_cases(discovered, "unit", EXCLUDED)
+
+
+def discover(project, mode="--emit-unit-discovery"):
+    discovery = subprocess.run(
+        ["dotnet", "run", "--project", str(AUDIT), "--configuration", "Release", "--no-build", "--",
+         mode, project], cwd=ROOT, check=True, capture_output=True, text=True,
+    )
+    return json.loads(discovery.stdout)
+
+
+def inventory_digest(cases):
+    return hashlib.sha256("\n".join(sorted(cases)).encode()).hexdigest()
+
+
+def report_path(directory, slot):
+    reports = list(directory.glob("*/coverage.cobertura.xml"))
+    expected = 0 if slot in TRX_ONLY_UNIT_SLOTS else 1
+    if len(reports) != expected or any(not report.is_file() or not report.stat().st_size for report in reports):
+        raise ValueError(f"{slot}: expected {expected} nonempty Cobertura report(s), found {len(reports)}")
+    return reports[0] if reports else None
+
+
+def trx_path(directory, slot, kind="unit"):
+    trx = directory / f"{kind}-{slot}.trx"
+    if set(directory.glob("*.trx")) != {trx} or not trx.is_file():
+        raise ValueError(f"{slot}: expected exactly {trx.name}")
+    return trx
+
+
+def unapproved_unit_skips(trx, skipped):
+    namespace = V1["TRX"]
+    case_id = V1["case_id"]
+    run = ET.parse(trx).getroot()
+    methods = {case_id(test.attrib["id"]): test.find("trx:TestMethod", namespace)
+               for test in run.findall("trx:TestDefinitions/trx:UnitTest", namespace)}
+    unapproved = []
+    for result in run.findall("trx:Results/trx:UnitTestResult[@outcome='NotExecuted']", namespace):
+        identifier = case_id(result.attrib["testId"])
+        qualified_name = skipped[identifier]
+        class_name, _, method_name = qualified_name.rpartition(".")
+        display_name = result.get("testName")
+        message = result.findtext("trx:Output/trx:ErrorInfo/trx:Message", namespaces=namespace)
+        suffixes, approved_message = UNIT_SKIP_ALLOWLIST.get(qualified_name, ((), None))
+        method = methods[identifier]
+        if (method.get("className") != class_name or method.get("name") != method_name
+                or display_name not in {method_name + suffix for suffix in suffixes}
+                or message != approved_message):
+            unapproved.append(f"{qualified_name} ({identifier}, testName={display_name!r})")
+    return unapproved
+
+
+def verify_slot(directory, slot, project, item, kind="unit"):
+    assembly = Path(item["assembly"])
+    if not assembly.is_absolute() or assembly.name != f"{project}.dll" or not item["cases"]:
+        raise ValueError(f"{slot}: invalid {kind} execution plan")
+    trx = trx_path(directory, slot, kind)
+    results = V1["read_results"](trx, item["cases"], assembly)
+    counts = Counter(results.values())
+    if counts["NotExecuted"]:
+        skipped = {identifier: item["cases"][identifier] for identifier, outcome in results.items()
+                   if outcome == "NotExecuted"}
+        unapproved = ([f"{name} ({identifier})" for identifier, name in skipped.items()]
+                      if kind == "integration" else unapproved_unit_skips(trx, skipped))
+        if unapproved:
+            raise ValueError(f"{slot}: unapproved {kind} NotExecuted cases: " + ", ".join(unapproved))
+    if not counts["Passed"]:
+        raise ValueError(f"{slot}: expected at least one Passed {kind} case")
+    report_path(directory, slot)
+    print(f"{slot}: {len(results)} planned, {counts['Passed']} passed, {counts['NotExecuted']} runner-reported skips.",
+          flush=True)
+    return results
+
+
+def run(shard, slots, camera_map, output):
+    if os.environ.get("DOCKER_HOST") != DOCKER_DISABLED:
+        raise ValueError(f"full Unit requires DOCKER_HOST={DOCKER_DISABLED}")
+    output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
+        raise ValueError(f"Unit evidence directory must be fresh: {output}")
+    plan = {}
+    catalog = os.environ.get("HVO_PRODUCTION_CATALOG_BUNDLE")
+    if shard == "delivery" and (not catalog or not (Path(catalog) / "manifest.json").is_file()):
+        raise ValueError("the verified production catalog bundle is required by the delivery Unit suites")
+    for slot, project in slots.items():
+        discovered = discover(project)
+        full = unit_cases(discovered)
+        cases, selection = full, UNIT_FILTER
+        if project == CAMERA_AGENT:
+            partitions, filters = V1["partition"](camera_map, discovered, UNIT_FILTER)
+            cases, selection = partitions[shard], filters[shard]
+        path = project_path(project)
+        assembly = ROOT / path.parent / "bin" / "Release" / "net10.0" / f"{project}.dll"
+        item = {"assembly": str(assembly), "cases": cases, "inventorySha256": inventory_digest(full)}
+        plan[slot] = item
+
+        settings = [] if slot in TRX_ONLY_UNIT_SLOTS else [
+            "--settings", "tests/coverage.runsettings", "--collect:XPlat Code Coverage",
+        ]
+        subprocess.run(
+            ["dotnet", "test", str(path), "--no-build", "--configuration", "Release", "--filter", selection,
+             *settings, "--results-directory", str(output / slot), "--logger", f"trx;LogFileName=unit-{slot}.trx"],
+            cwd=ROOT, check=True,
+        )
+        verify_slot(output / slot, slot, project, item)
+    (output / "unit-plan.json").write_text(json.dumps(plan, sort_keys=True))
+
+
+def integration_partition(project, full):
+    plans = {}
+    allocated = set()
+    for slot, (assembly, _, include, exclude) in INTEGRATION_SHARDS.items():
+        if assembly != project:
+            continue
+        cases = {identifier: name for identifier, name in full.items()
+                 if (not include or any(prefix.casefold() in name.casefold() for prefix in include))
+                 and not any(prefix.casefold() in name.casefold() for prefix in exclude)}
+        if not cases or allocated & cases.keys():
+            raise ValueError(f"{slot}: empty or overlapping Integration partition")
+        allocated.update(cases)
+        criteria = [INTEGRATION_FILTER]
+        if include:
+            inclusion = "|".join(f"FullyQualifiedName~{prefix}" for prefix in include)
+            criteria.append(f"({inclusion})" if len(include) > 1 else inclusion)
+        criteria.extend(f"FullyQualifiedName!~{prefix}" for prefix in exclude)
+        plans[slot] = (cases, "&".join(criteria))
+    if allocated != full.keys():
+        raise ValueError(f"{project}: Integration partition dropped {len(full.keys() - allocated)} discovered cases")
+    return plans
+
+
+def integration_plan(shard):
+    project, _, _, _ = INTEGRATION_SHARDS[shard]
+    full = selected_cases(discover(project, "--emit-project-discovery"), "integration", INTEGRATION_EXCLUDED)
+    cases, selection = integration_partition(project, full)[shard]
+    path = project_path(project)
+    assembly = ROOT / path.parent / "bin" / "Release" / "net10.0" / f"{project}.dll"
+    return {"assembly": str(assembly), "cases": cases, "inventorySha256": inventory_digest(full)}, selection
+
+
+def integration_command(shard, selection, directory):
+    project, hang_timeout, _, _ = INTEGRATION_SHARDS[shard]
+    return [
+        "dotnet", "test", str(project_path(project)), "--no-build", "--configuration", "Release",
+        "--filter", selection, "--settings", "tests/coverage.runsettings", "--collect:XPlat Code Coverage",
+        "--results-directory", str(directory), "--logger", f"trx;LogFileName=integration-{shard}.trx",
+        "--logger", "console;verbosity=detailed", "--blame-hang", "--blame-hang-timeout", hang_timeout,
+        "--blame-hang-dump-type", "mini",
+    ]
+
+
+def run_integration(shard, output):
+    item, selection = integration_plan(shard)
+    directory = output / shard
+    directory.mkdir(parents=True)
+    command = integration_command(shard, selection, directory)
+    with (directory / "console.log").open("w", buffering=1) as log, subprocess.Popen(
+        command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+    ) as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            log.write(line)
+        status = process.wait()
+    if status:
+        raise subprocess.CalledProcessError(status, command)
+    verify_slot(directory, shard, INTEGRATION_SHARDS[shard][0], item, "integration")
+    (output / "integration-plan.json").write_text(json.dumps({shard: item}, sort_keys=True))
+
+
+def bound_dumps(directory):
+    budget = 256 * 1024 * 1024
+    for dump in sorted(directory.rglob("*.dmp")):
+        size = dump.stat().st_size
+        if size <= budget:
+            budget -= size
+        else:
+            dump.unlink()
+            print(f"::warning::Omitted {dump.name} ({size} bytes) from the 256 MiB dump budget.")
+
+
+def provenance(directory, artifact, job):
+    receipt = read_json(directory / "ci-artifact-provenance.json")
+    expected = {
+        "schemaVersion": "hvo-ci-artifact-provenance-v1",
+        "artifact": artifact,
+        "jobKey": job,
+        "workflowPath": ".github/workflows/ci.yml",
+        "headSha": os.environ["GITHUB_SHA"],
+        "runId": int(os.environ["GITHUB_RUN_ID"]),
+    }
+    # A rerun of failed jobs can reuse successful jobs from earlier attempts of this run.
+    if (receipt.keys() != expected.keys() | {"attempt"}
+            or any(receipt[key] != value for key, value in expected.items())
+            or type(receipt["attempt"]) is not int
+            or not 1 <= receipt["attempt"] <= int(os.environ["GITHUB_RUN_ATTEMPT"])):
+        raise ValueError(f"{artifact}: test evidence provenance disagrees with this run")
+    return receipt
+
+
+def assemble(shards, downloads, output, kind="unit", *, architecture=None):
+    prefix = f"{kind}-test-evidence-"
+    if {path.name for path in downloads.iterdir()} != {prefix + shard for shard in shards}:
+        raise ValueError(f"downloaded {kind} shard artifact inventory differs from the matrix")
+    sources = [(shard, slots, downloads / (prefix + shard), prefix + shard, f"{kind}-shards")
+               for shard, slots in shards.items()]
+    if kind == "unit":
+        sources.append((ARCHITECTURE_OWNER, ARCHITECTURE_UNIT, architecture,
+                        ARCHITECTURE_UNIT_ARTIFACT, ARCHITECTURE_OWNER))
+    output.mkdir(parents=True, exist_ok=False)
+    receipts = {}
+    total = 0
+    project_cases = {}
+    project_digests = {}
+    unit_case_ids = set()
+    plan_name = f"{kind}-plan.json"
+    for shard, slots, source, artifact, job in sources:
+        receipt = provenance(source, artifact, job)
+        plan = read_json(source / plan_name)
+        if set(source.iterdir()) != {source / name for name in (*slots, plan_name, "ci-artifact-provenance.json")}:
+            raise ValueError(f"{shard}: unexpected or missing {kind} evidence slots")
+        if plan.keys() != slots.keys():
+            raise ValueError(f"{shard}: {kind} execution plan differs from assigned slots")
+        for slot, project in slots.items():
+            results = verify_slot(source / slot, slot, project, plan[slot], kind)
+            total += len(results)
+            union = project_cases.setdefault(project, set())
+            if union & results.keys():
+                raise ValueError(f"{shard}: duplicate {project} cases across shards")
+            union.update(results)
+            if kind == "unit":
+                duplicates = unit_case_ids & results.keys()
+                if duplicates:
+                    raise ValueError(f"{shard}: duplicate Unit case IDs across evidence: {sorted(duplicates)[:5]}")
+                unit_case_ids.update(results)
+            project_digests.setdefault(project, set()).add(plan[slot]["inventorySha256"])
+            shutil.copytree(source / slot, output / slot)
+        receipts[shard] = {"producer": receipt, "plan": plan}
+    for project, union in project_cases.items():
+        if project_digests[project] != {inventory_digest(union)}:
+            raise ValueError(f"{project}: shard union differs from unpartitioned {kind} discovery")
+    (output / f"{kind}-shard-provenance.json").write_text(json.dumps(receipts, sort_keys=True))
+    producers = f"{len(shards)} shards" + (" and Architecture & Publish" if kind == "unit" else "")
+    print(f"All {total} planned {kind} cases accounted for across {producers} with zero duplicates or omissions.")
+
+
+def normalize_report(report, destination):
+    document = ET.parse(report)
+    root = document.getroot()
+    sources = root.find("sources")
+    if root.tag != "coverage" or sources is None or len(root.findall("packages")) != 1:
+        raise ValueError(f"invalid Cobertura input: {report}")
+    roots = [Path(source.text) for source in sources if source.text]
+    filenames = {}
+    for entry in root.iter("class"):
+        filename = entry.attrib["filename"]
+        if filename not in filenames:
+            path = Path(filename)
+            originals = [path] if path.is_absolute() else [source / path for source in roots]
+            # Coverlet picks a common source prefix per report. Rebase every file
+            # to this checkout so local and hosted producers merge into one source.
+            candidates = {ROOT.joinpath(*original.parts[index:]) for original in originals if ".." not in original.parts
+                          for index, part in enumerate(original.parts) if part in {"src", "tools", "tests"}}
+            matches = {candidate for candidate in candidates if repository_source(candidate)}
+            if len(matches) != 1:
+                raise ValueError(f"{report}: cannot resolve one repository source for {filename}")
+            filenames[filename] = str(matches.pop())
+        entry.set("filename", filenames[filename])
+    sources.clear()
+    ET.SubElement(sources, "source").text = str(ROOT)
+    document.write(destination, encoding="utf-8", xml_declaration=True)
+
+
+def repository_source(candidate):
+    if not candidate.resolve().is_relative_to(ROOT):
+        return False
+    if candidate.is_file():
+        return True
+    # PDBs also report source-generator paths which exist only at compile time.
+    parts = candidate.relative_to(ROOT).parts
+    return len(parts) > 3 and parts[2] == "obj" and (ROOT / parts[0] / parts[1] / f"{parts[1]}.csproj").is_file()
+
+
+def merge_coverage(reports, output):
+    if not reports or len({path.resolve(strict=True) for path in reports}) != len(reports):
+        raise ValueError("expected distinct Cobertura inputs")
+    with tempfile.TemporaryDirectory(prefix="hvo-full-coverage-") as temporary:
+        normalized = []
+        for index, report in enumerate(reports):
+            destination = Path(temporary) / f"{index}.cobertura.xml"
+            normalize_report(report, destination)
+            normalized.append(str(destination))
+        result = subprocess.run(
+            ["dotnet", "reportgenerator", f"-reports:{';'.join(normalized)}", f"-targetdir:{output}",
+             "-reporttypes:Html;TextSummary;MarkdownSummaryGithub;Badges;Cobertura", "-verbosity:Verbose"],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        log = result.stdout + result.stderr
+        parsed = re.findall(r"^(?:\S+:[ \t]+)?Finished parsing '(.*)' \d+/\d+[ \t]*$", log, re.MULTILINE)
+        if Counter(parsed) != Counter(normalized) or re.search(r"^(?:\S+:\s+)?(?:error|fatal)\b", log, re.I | re.M):
+            raise ValueError(f"ReportGenerator did not parse every coverage input without errors\n{log}")
+        print(f"ReportGenerator parsed all {len(normalized)} Cobertura reports.")
+
+
+def coverage_slots(shards):
+    return ([f"unit/{slot}" for slots in shards.values() for slot in slots if slot not in SUPPLEMENTS]
+            + [f"integration/{slot}" for slot in INTEGRATION_SHARDS] + ["architecture"])
+
+
+def coverage(shards, unit, integration, architecture, output):
+    provenance(unit, "unit-test-evidence", "unit")
+    provenance(integration, "integration-test-evidence", "integration")
+    provenance(architecture, "architecture-test-evidence", "architecture")
+    for slots in (*shards.values(), ARCHITECTURE_UNIT):
+        for slot in slots:
+            trx_path(unit / slot, slot)
+    for slot in sorted(TRX_ONLY_UNIT_SLOTS):
+        report_path(unit / slot, slot)
+    for slot in INTEGRATION_SHARDS:
+        trx_path(integration / slot, slot, "integration")
+    directories = {"unit": unit, "integration": integration, "architecture": architecture}
+    reports = []
+    for location in coverage_slots(shards):
+        kind, _, slot = location.partition("/")
+        reports.append(report_path(directories[kind] / slot, location))
+    merge_coverage(reports, output.resolve())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    plan = commands.add_parser("plan")
+    plan.add_argument("--tests-root", type=Path, default=ROOT / "tests")
+    commands.add_parser("coverage-slots")
+    commands.add_parser("integration-shards")
+    for name in ("build", "run"):
+        command = commands.add_parser(name)
+        command.add_argument("shard")
+        if name == "run":
+            command.add_argument("output", type=Path)
+    architecture_unit = commands.add_parser("architecture-unit-run")
+    architecture_unit.add_argument("output", type=Path)
+    aggregate = commands.add_parser("assemble")
+    aggregate.add_argument("downloads", type=Path)
+    aggregate.add_argument("architecture", type=Path)
+    aggregate.add_argument("output", type=Path)
+    for name in ("integration-build", "integration-run", "integration-plan"):
+        command = commands.add_parser(name)
+        command.add_argument("shard", choices=INTEGRATION_SHARDS)
+        if name == "integration-run":
+            command.add_argument("output", type=Path)
+    aggregate = commands.add_parser("integration-assemble")
+    aggregate.add_argument("downloads", type=Path)
+    aggregate.add_argument("output", type=Path)
+    dumps = commands.add_parser("bound-dumps")
+    dumps.add_argument("directory", type=Path)
+    merge = commands.add_parser("coverage")
+    for directory in ("unit", "integration", "architecture", "output"):
+        merge.add_argument(directory, type=Path)
+    args = parser.parse_args()
+
+    shards, camera_map = shard_plan(getattr(args, "tests_root", ROOT / "tests"))
+    if args.command == "plan":
+        print(json.dumps(shards))
+    elif args.command == "coverage-slots":
+        print("\n".join(coverage_slots(shards)))
+    elif args.command == "integration-shards":
+        print(json.dumps(INTEGRATION_SHARDS))
+    elif args.command == "build":
+        build(shards[args.shard])
+    elif args.command == "run":
+        run(args.shard, shards[args.shard], camera_map, args.output.resolve())
+    elif args.command == "architecture-unit-run":
+        build_audit()
+        run(ARCHITECTURE_OWNER, ARCHITECTURE_UNIT, camera_map, args.output.resolve())
+    elif args.command == "assemble":
+        assemble(shards, args.downloads, args.output, architecture=args.architecture)
+    elif args.command == "integration-build":
+        build({args.shard: INTEGRATION_SHARDS[args.shard][0]})
+    elif args.command == "integration-plan":
+        item, selection = integration_plan(args.shard)
+        print(json.dumps({"plan": item, "filter": selection}, sort_keys=True))
+    elif args.command == "integration-run":
+        run_integration(args.shard, args.output.resolve())
+    elif args.command == "integration-assemble":
+        assemble({slot: {slot: item[0]} for slot, item in INTEGRATION_SHARDS.items()},
+                 args.downloads, args.output, "integration")
+    elif args.command == "bound-dumps":
+        bound_dumps(args.directory)
+    else:
+        coverage(shards, args.unit, args.integration, args.architecture, args.output)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Qualification tests: {error}\n{error.stdout or ''}{error.stderr or ''}")
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ET.ParseError) as error:
+        sys.exit(f"Qualification tests: {error}")

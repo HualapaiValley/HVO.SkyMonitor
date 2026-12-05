@@ -66,9 +66,9 @@ The runner service account needs access to Docker. Docker-group membership is
 host-root-equivalent, so the host is disposable CI infrastructure and must be
 network-isolated from observatory, camera, deployment, and administrative
 systems. Allow only the outbound endpoints needed for GitHub Actions, NuGet,
-Microsoft container/package sources, Debian packages, and the canonical catalog
-source. Prefer rootless Docker when it has been proven compatible with the
-container smoke.
+Microsoft container/package sources, Debian packages, Docker Hub for the pinned
+stock Silo image, and the canonical catalog source. Prefer rootless Docker when
+it has been proven compatible with the container smoke.
 
 For Raspberry Pi hosts, `vcgencmd get_throttled` must report `0x0` before and
 after every claimable run. Docker or runner state on `mmcblk` fails preflight.
@@ -201,7 +201,7 @@ update interval. Subscribe to `actions/runner` security and release notices.
 
 ## Advisory Workflow
 
-The hosted x64 catalog job builds the approved HYG 4.2 and standalone OpenNGC
+The hosted x64 catalog job builds the approved HYG 4.4 and standalone OpenNGC
 bundles on `ubuntu-24.04` using the pinned public inputs and repository recipes.
 Before archiving the catalog for the native job, the hosted contract phase
 replays the native restore with disposable synthetic fixtures and copies of the
@@ -221,7 +221,7 @@ the restored OpenNGC database's SHA-256 and byte length against the approved
 catalog specification in the checkout. A native-only retry can reuse a
 retained artifact from an earlier attempt of the same run at the same commit.
 The OpenNGC bundle is a test input. The runtime smoke installs and verifies the
-canonical HYG 4.2 catalog.
+canonical HYG 4.4 catalog.
 
 The native job then:
 
@@ -233,28 +233,35 @@ The native job then:
    them with an invalid Docker endpoint and both catalog bundles exported,
    requiring every selected result to pass;
 3. publishes `linux-arm64`, inspects AArch64 ELF identities, rejects test
-   assemblies, writes a sorted SHA-256 manifest, waits for the production-level
-   module-readiness signal, and then immediately stops the published agent
-   gracefully. This phase proves published-executable startup and clean shutdown
-   only; it does not prove a durable capture. Its complete startup and shutdown
-   log must contain zero `ERR` or `FTL` lines and no unhandled exception;
+   assemblies, and writes a sorted SHA-256 manifest;
 4. installs and integrity-checks the canonical SQLite catalog;
 5. resolves and retains immutable base-image digests, builds the production
    CameraAgent image natively, verifies Linux/ARM64, source revision, and
    content-addressed image identity, and retains image history for inspection;
-6. starts one read-only, run-scoped VirtualSky container with central and
-   environmental delivery disabled, verifies module selection and catalog
-   identity, and waits for a durable capture;
-7. checks raw payload/manifest SHA-256 agreement, required preview and annotated
-   artifacts, completed-only processing drain, SQLite integrity, throttle state,
-   and owned-resource cleanup, and fails the run if the container logged any
-   `ERR` or `FTL` line or an unhandled exception; and
-8. uploads sanitized evidence for 30 days even when the native job fails.
+6. starts the pinned native stock Silo with durable sync on, a run-owned
+   internal-only bridge, and no published ports. It provisions separate
+   versioned buckets and fenced writers for the two smoke paths. Credentials
+   use owner-only key files created under umask 077;
+7. starts the published apphost with an ephemeral loopback HTTP listener. It
+   verifies VirtualSky initialization and Silo binding readiness, then stops the
+   apphost gracefully;
+8. starts one read-only, run-scoped VirtualSky container with central and
+   environmental delivery disabled. It verifies that CameraAgent and Silo are
+   the only members of the internal bridge, that CameraAgent also has no
+   published ports, and that module selection and catalog identity are correct;
+9. checks three consecutive committed raw captures and their cadence. It verifies
+   the exact Silo journal, manifest, and payload versions by length and SHA-256,
+   including required preview and annotated artifacts. The gate also checks
+   completed-only processing drain, SQLite integrity, throttle state, and
+   owned-resource cleanup. Both CameraAgent logs must have zero `ERR` or `FTL`
+   lines and no unhandled exception; and
+10. uploads sanitized evidence for 30 days even when the native job fails.
 
-The publish-process smoke in step 3 intentionally does not wait for
-`RawIngressCommitted` (event ID `2042`), which is a Debug-level signal. The
-container smoke in step 6 owns the durable-capture assertion and the artifact
-checks that follow it.
+The apphost reaches Silo through the local Docker bridge address. CameraAgent in
+the container uses the Silo service name on that bridge. `silo-runtime.json`
+records Silo's image digests and sync mode. `capture-evidence.json` names the
+committed manifest key and exact raw object version. The container smoke provides
+the durable-capture evidence.
 
 To replay the restore step locally with disposable fixtures, run
 `./scripts/test:cameraagent-arm64-restore` with PyYAML installed. Pass
@@ -272,13 +279,13 @@ The harness is also locally callable on a qualified native host:
 
 ```bash
 HVO_OPENNGC_CATALOG_BUNDLE=/absolute/path/to/openngc-v20260501-p6-s5-r1.bundle \
-  ./scripts/test:cameraagent-arm64-ci /absolute/path/to/hyg-v4.2-p3-s2-r1.bundle
+  ./scripts/test:cameraagent-arm64-ci /absolute/path/to/hyg-v4.4-p4-s3-r1.bundle
 ```
 
 Raw evidence is ignored under `TestResults/issue-381/<run>-<attempt>/`. Workflow
 artifacts contain no runner IP address, runner credentials, owner password,
-installation token, coordinates, or application secrets. GitHub's workflow job
-timestamps remain the queue-delay authority.
+installation token, Silo credentials, coordinates, or application secrets.
+GitHub's workflow job timestamps remain the queue-delay authority.
 
 ## Routine Operation
 
@@ -301,10 +308,10 @@ disconnect, throttle bit, undervoltage bit, filesystem error, SQLite integrity
 failure, leaked container/network, or source-revision mismatch. Do not blindly
 rerun those failures.
 
-The harness rejects any container or image carrying its ownership label before a
-run starts. Treat that condition as evidence of an interrupted cleanup: disable
-the workload label, inspect the prior run and daemon logs, and remove only the
-verified ARM64 CI resources before returning the runner to service.
+The harness rejects any container, image, or network carrying its ownership
+label before a run starts. Treat that condition as evidence of an interrupted
+cleanup. Disable the workload label, inspect the prior run and daemon logs, and
+remove only the verified ARM64 CI resources before returning the runner to service.
 
 ## Recovery
 

@@ -10,13 +10,13 @@ public enum ClockSyncStatus
     /// <summary>No round has completed since checking was turned on.</summary>
     NotMeasured,
 
-    /// <summary>A server answered and the offset is within the tolerance.</summary>
+    /// <summary>A time source measured the clock within tolerance.</summary>
     InTolerance,
 
     /// <summary>No server answered, but the host's time service reports the clock synchronized.</summary>
     HostSynchronized,
 
-    /// <summary>A server answered and the offset exceeds the tolerance.</summary>
+    /// <summary>A time source measured the clock outside tolerance.</summary>
     Drifting,
 
     /// <summary>The offset is within the tolerance, but the host's time service reports the clock unsynchronized.</summary>
@@ -50,6 +50,20 @@ public sealed record ClockAssessment(ClockSyncStatus Status, string Description)
         var kernel = snapshot.Kernel.Status;
         if (snapshot.Selected?.Offset is not { } offset)
         {
+            if (settings.Gps.Enabled && snapshot.Gps is { CanVerifyClock: true, PpsOffset: { } gps, PpsUncertainty: { } uncertainty })
+            {
+                if (gps.Duration() - uncertainty > settings.Tolerance)
+                    return new(ClockSyncStatus.Drifting, "The measured GPS/PPS offset exceeds the clock tolerance.");
+                if (gps.Duration() + uncertainty <= settings.Tolerance)
+                    return kernel == KernelClockStatus.Unsynchronized
+                        ? new(ClockSyncStatus.Unsynchronized, "GPS/PPS is within tolerance, but the host reports its clock unsynchronized.")
+                        : new(ClockSyncStatus.InTolerance, "GPS/PPS verifies the host clock within tolerance.");
+                return kernel == KernelClockStatus.Synchronized
+                    ? new(ClockSyncStatus.HostSynchronized,
+                        "No time server answered. GPS/PPS uncertainty crosses the clock tolerance, but the host's time service reports the clock synchronized.")
+                    : new(ClockSyncStatus.Unverified,
+                        "No time server answered, and GPS/PPS uncertainty crosses the clock tolerance. The clock remains unverified.");
+            }
             return kernel == KernelClockStatus.Synchronized
                 ? new(ClockSyncStatus.HostSynchronized,
                     "No time server answered; the host's time service reports the clock synchronized.")

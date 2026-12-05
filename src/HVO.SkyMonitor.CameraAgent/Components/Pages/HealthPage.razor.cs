@@ -54,32 +54,6 @@ public sealed partial class HealthPage : SiteTimeComponent, IDisposable
             ? $"{Number(lanes.PendingCount)} pending"
             : "No backlog";
 
-    private string CentralState
-    {
-        get
-        {
-            if (_health is { CentralIntegrationEnabled: false })
-            {
-                return "Not used";
-            }
-            return _view is null ? "Unknown" : OperationsPage.SplitWords(_view.Summary.Heartbeat.Value.Availability);
-        }
-    }
-
-    private string CentralDetail
-    {
-        get
-        {
-            if (_health is { CentralIntegrationEnabled: false })
-            {
-                return "Standalone agent";
-            }
-            return _view?.Summary.Heartbeat.Value.LastAcknowledgedUtc is { } acknowledged
-                ? $"Heartbeat acknowledged {FormatAge(acknowledged)} ago"
-                : "No heartbeat acknowledged yet";
-        }
-    }
-
     private string ProcessingLatency
     {
         get
@@ -186,6 +160,8 @@ public sealed partial class HealthPage : SiteTimeComponent, IDisposable
     // With no drift to show, the title says why, so "Host synced" is never read as a network measurement.
     private string ClockDriftTitle(SystemClockFact? clock) => clock switch
     {
+        { UsesGpsPps: true, Drift: not null, MeasuredUtc: { } measured } =>
+            $"This agent's clock minus GPS/PPS time, measured {FormatAge(measured)} ago",
         { Drift: not null, MeasuredUtc: { } measured } =>
             $"This agent's clock minus network time, measured {FormatAge(measured)} ago",
         { Status: ClockSyncStatus.HostSynchronized } =>

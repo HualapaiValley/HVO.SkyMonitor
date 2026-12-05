@@ -38,10 +38,34 @@ capture/artifact/sequence IDs, descriptor identity, raw recipe identity,
 variant, media type, creation UTC, layout/readout, observed start/end,
 effective integration and raw checksum matching the descriptor. No pixel
 interpretation or copy is needed; execution reads raw bytes to verify SHA-256.
-The exposure is the descriptor's recorded interval, without deriving an end
-from artifact creation or silently expanding an instantaneous simulated capture.
-The first contract rejects `Actual` sensor timing claims: the current descriptor
-records command/status observations. Estimated/Reported/Unknown remain explicit.
+Camera modules can supply `FrameMetadata.TimingProvenance`. Raw admission
+retains valid evidence as `descriptor.timing.provenance`, preserving exact UTC
+ticks and including it in the raw descriptor hash. The observation boundaries
+used for raw source matching keep their existing millisecond precision.
+The optional provenance carries an evidence reference and independent exposure,
+readout and clock facts. Actual, estimated and reported sensor facts carry UTC
+timestamps in capture order, within the retained ingress millisecond. Unknown
+sensor facts omit their timestamps. Invalid optional evidence is dropped at raw
+admission. A retained descriptor with invalid timing provenance fails validation.
+
+Prediction uses the supplied exposure and readout bases and timestamps. An
+explicit Unknown exposure uses the observation interval as a diagnostic window.
+An explicit Unknown readout carries no completion time. Absent exposure evidence
+uses the recorded `Reported` interval. Absent readout evidence uses the `Reported`
+completion if it is at or after the selected exposure end, and `Unknown` otherwise.
+Absent clock evidence becomes `NotSupplied`. A verified named VirtualSky shutter
+supplies the simulated exposure interval with `Reported` exposure basis.
+Camera-supplied evidence reference, readout and clock facts still apply, subject
+to readout ordering. On restore, plans carrying provenance must reproduce the
+bound timing facts exactly. Earlier v1 descriptors and plans remain readable and
+cannot claim `Actual` without qualified evidence.
+
+Causal satellite association in #530 requires exact equality with the
+millisecond-rounded command/status exposure window. A camera-supplied interval
+that differs by even one tick produces `ExposureNotCovered` and withholds a
+satellite match. The #530 follow-up will align association with
+`CaptureTimingProvenance`.
+[Causal association contract](causal-satellite-association-v1.md#capture-and-assessment-identity)
 
 The observer and configured projection are caller-supplied retained facts, not
 inferred coordinates or measured calibration. Rig identity must match the
@@ -140,7 +164,7 @@ leap crossings return existing engine reasons without fabricated tracks.
 
 ## Bounds, replay, and consumer responsibilities
 
-Hard caps are 256 requested objects, 4096 retained selection candidates, 32 tracks,
+Hard caps are 256 requested objects, 4096 retained selection candidates, 64 tracks,
 8192 total samples, 100000 propagation evaluations, 120 seconds per window,
 10000 ms engine deadline, 4 MiB plan and 16 MiB output. Tighter caller bounds
 are included in identity. This recipe does not truncate a larger population

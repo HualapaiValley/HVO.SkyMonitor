@@ -15,12 +15,19 @@ names the store that keeps it, and a group is the unit of one write.
 | Group | Settings | Store | Applies |
 | --- | --- | --- | --- |
 | `site` | `site.observatoryName`, `site.cameraName`, `site.ownerName`, `site.ownerContact` | operator settings file (`CameraAgent:Site`) | at once |
-| `location` | `location.latitudeDegrees`, `location.longitudeDegrees`, `location.elevationMeters`, `location.timeZoneId` | protected deployment-location history (a new manual version) | at the next CameraAgent start; LogicHost reviews it first when central integration is on |
+| `location` | `location.latitudeDegrees`, `location.longitudeDegrees`, `location.elevationMeters`, `location.timeZoneId` | protected deployment-location history (a new manual version) | at the next CameraAgent start |
 | `skyMap` | `skyMap.maximumObjects` | operator settings file (`CameraAgent:SkyMap:MaximumObjects`) | at once |
 | `camera` | `camera.skyLighting` (VirtualSky only) | a new camera revision and a staged rig revision | at the next CameraAgent start |
 | `virtualSky` | `virtualSky.rendererCandidateCap` | operator settings file (`CameraAgent:VirtualSky:RendererCandidateCap`) | at once |
 | `schedule` | `schedule.activeRevision` | capture schedule revisions | at the next capture boundary |
 | `currentSky` | `currentSky.minimumRefreshSeconds` | operator settings file (`CameraAgent:CurrentSky:MinimumRefreshSeconds`) | at once |
+| `orbitalElements` | `orbitalElements.enabled` | operator settings file (`CameraAgent:OrbitalElements:Enabled`) | at the next CameraAgent start |
+| `satellitePlanning` | `satellitePlanning.enabled` | operator settings file (`CameraAgent:SatellitePlanning:Enabled`) | at once |
+| `timeDataRefresh` | `timeDataRefresh.enabled` | operator settings file (`CameraAgent:SatellitePlanning:TimeDataRefreshEnabled`) | at once |
+| `spaceWeather` | `spaceWeather.enabled` | operator settings file (`CameraAgent:SpaceWeather:Enabled`) | at the next CameraAgent start |
+
+The four `enabled` settings use the `Enum` type. Their wire values are the
+strings `"false"` (Off, the default) and `"true"` (On).
 
 Every setting carries `key`, `group`, `title`, `description`, `type` (`Integer`, `Number`, `String`, `Enum`),
 `nullable`, `minimum`/`maximum` (numbers), `maximumLength` (text), `allowedValues` (enum value, label and
@@ -37,8 +44,7 @@ and, for a settings-file setting, its host `configurationKey`.
 - An `Enum` whose catalogue `allowedValues` is null lists its current values with each read of the values
   (`schedule.activeRevision` lists the active, draft and recent revisions).
 
-Deployment settings — paths, listeners, central integration and credentials — are not in the catalogue; the installer
-owns them.
+The installer owns deployment paths, listeners and credentials.
 
 ## Values
 

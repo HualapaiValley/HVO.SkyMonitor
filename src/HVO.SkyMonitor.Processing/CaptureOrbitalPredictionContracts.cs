@@ -27,6 +27,9 @@ public sealed record CaptureOrbitalPredictionPlanV1(string SchemaVersion, Recons
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CameraRigConfig? ObstructionRig { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VirtualExposureProvenance? VirtualShutter { get; init; }
 }
 
 /// <summary>
@@ -36,7 +39,7 @@ public sealed record CaptureOrbitalPredictionPlanV1(string SchemaVersion, Recons
 public sealed class CaptureOrbitalPredictionInput
 {
     public const string SchemaVersion = "hvo-capture-orbital-input-v1";
-    public const int MaximumObjects = 256, MaximumSelectionCandidates = 4096, MaximumTracks = 32, MaximumSamples = 8192;
+    public const int MaximumObjects = 256, MaximumSelectionCandidates = 4096, MaximumTracks = 64, MaximumSamples = 8192;
     public const int MaximumPlanBytes = 4 * 1024 * 1024;
     public CaptureOrbitalPredictionPlanV1 Plan { get; }
     public string IdentitySha256 { get; }
@@ -47,6 +50,16 @@ public sealed class CaptureOrbitalPredictionInput
         OrbitalGeometryFacts geometry, OrbitalTimingFacts timing, OrbitalPredictionModelFacts model,
         OrbitalQueryBounds bounds, CaptureOrbitalAvailabilityV1 availability, OrbitalSnapshotReadResult resolvedSnapshot,
         OrbitalSelectionPolicy selectionPolicy, IEnumerable<OrbitalObjectIdentity> objects, CameraRigConfig? obstructionRig = null)
+        : this(descriptor, observer, geometry, timing, model, bounds, availability, resolvedSnapshot, selectionPolicy,
+            objects, obstructionRig, null)
+    {
+    }
+
+    public CaptureOrbitalPredictionInput(ReconstructionDescriptor descriptor, ObserverLocation observer,
+        OrbitalGeometryFacts geometry, OrbitalTimingFacts timing, OrbitalPredictionModelFacts model,
+        OrbitalQueryBounds bounds, CaptureOrbitalAvailabilityV1 availability, OrbitalSnapshotReadResult resolvedSnapshot,
+        OrbitalSelectionPolicy selectionPolicy, IEnumerable<OrbitalObjectIdentity> objects, CameraRigConfig? obstructionRig,
+        VirtualExposureProvenance? virtualShutter)
     {
         ArgumentNullException.ThrowIfNull(descriptor); ArgumentNullException.ThrowIfNull(geometry);
         ArgumentNullException.ThrowIfNull(timing); ArgumentNullException.ThrowIfNull(model);
@@ -61,8 +74,11 @@ public sealed class CaptureOrbitalPredictionInput
             geometry.Readout == descriptor.Layout.Readout &&
             geometry.ImageTransform.OutputWidthPixels == descriptor.Layout.Width &&
             geometry.ImageTransform.OutputHeightPixels == descriptor.Layout.Height, "capture-configured-geometry");
-        Require(timing.Exposure.StartUtc == descriptor.Timing.ExposureStartedUtc &&
-            timing.Exposure.EndUtc == descriptor.Timing.ExposureEndedUtc &&
+        Require(virtualShutter is null || virtualShutter.MatchesObservedShutter(descriptor), "capture-exposure-or-reported-timing");
+        var boundTiming = BindTiming(descriptor, virtualShutter);
+        // Older plans may carry diagnostic timing labels or omit reported readout. Keep them replayable.
+        Require(descriptor.Timing.Provenance is not null ? timing == boundTiming :
+            timing.Exposure == boundTiming.Exposure &&
             (timing.ReadoutCompletedUtc is null || timing.ReadoutCompletedUtc == descriptor.Timing.ReadoutCompletedUtc) &&
             timing.ExposureBasis != OrbitalTimingBasis.Actual && timing.ReadoutBasis != OrbitalTimingBasis.Actual,
             "capture-exposure-or-reported-timing");
@@ -96,7 +112,10 @@ public sealed class CaptureOrbitalPredictionInput
             snapshot?.Manifest.Coverage ?? new("explicit-requested-object-identities", OrbitalPopulationCompleteness.Unknown,
                 ["Snapshot unavailable; population coverage unknown."]),
             new(OrbitalSelectionPolicy.CurrentVersion, selectionPolicy.IdentitySha256, selectionPolicy.AllowStaleDiagnostics, selectionPolicy.Sources),
-            ids, selections);
+            ids, selections)
+        {
+            VirtualShutter = virtualShutter
+        };
         if (obstructionRig is not null)
         {
             Require(obstructionRig.HorizonObstruction is not null &&
@@ -110,6 +129,44 @@ public sealed class CaptureOrbitalPredictionInput
         var frozen = CaptureOrbitalPredictionJson.Deserialize<CaptureOrbitalPredictionPlanV1>(canonicalPlan);
         Plan = Freeze(frozen);
         IdentitySha256 = ProcessingIdentity.ComputePayloadSha256(canonicalPlan);
+    }
+
+    /// <summary>Resolves prediction timing from raw capture evidence and an optional verified virtual shutter.</summary>
+    internal static OrbitalTimingFacts BindTiming(ReconstructionDescriptor descriptor, VirtualExposureProvenance? virtualShutter)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        var reported = descriptor.Timing;
+        var provenance = reported.Provenance;
+        // The virtual shutter is the logical interval that rendered these pixels.
+        var sensorExposure = virtualShutter is null ? provenance?.Exposure : null;
+        var exposure = new OrbitalUtcInterval(
+            virtualShutter?.ScenarioStartUtc ?? sensorExposure?.StartedUtc ?? reported.ExposureStartedUtc,
+            virtualShutter?.ScenarioEndUtc ?? sensorExposure?.EndedUtc ?? reported.ExposureEndedUtc);
+        var readout = provenance?.Readout;
+        var completion = readout is null ? reported.ReadoutCompletedUtc : readout.CompletedUtc;
+        // A coarsely reported readout in the shutter-close bucket cannot establish exact ordering.
+        if (completion < exposure.EndUtc) completion = null;
+        var clock = provenance?.Clock is { } evidence
+            ? new AstrometricClockFacts(evidence.Source, evidence.Synchronization switch
+            {
+                CaptureClockSynchronization.NotSupplied => AstrometricClockSynchronization.NotSupplied,
+                CaptureClockSynchronization.Unsynchronized => AstrometricClockSynchronization.Unsynchronized,
+                CaptureClockSynchronization.Synchronized => AstrometricClockSynchronization.Synchronized,
+                _ => AstrometricClockSynchronization.Unknown
+            }, evidence.MaximumErrorSeconds, evidence.EstimatedErrorSeconds)
+            : AstrometricClockFacts.NotSupplied;
+        return new(exposure, Basis(sensorExposure?.Basis), completion,
+            completion is null ? OrbitalTimingBasis.Unknown : Basis(readout?.Basis),
+            provenance?.EvidenceReference ?? (virtualShutter is null
+                ? "capture-descriptor-command-status-observations-v1" : "virtual-sky-named-shutter-utc-ticks-v1"), clock);
+
+        static OrbitalTimingBasis Basis(CaptureSensorTimingBasis? basis) => basis switch
+        {
+            CaptureSensorTimingBasis.Actual => OrbitalTimingBasis.Actual,
+            CaptureSensorTimingBasis.Estimated => OrbitalTimingBasis.Estimated,
+            CaptureSensorTimingBasis.Unknown => OrbitalTimingBasis.Unknown,
+            _ => OrbitalTimingBasis.Reported
+        };
     }
 
     private static CaptureOrbitalPredictionPlanV1 Freeze(CaptureOrbitalPredictionPlanV1 plan) => plan with
@@ -140,7 +197,8 @@ public sealed class CaptureOrbitalPredictionInput
         var plan = CaptureOrbitalPredictionJson.Deserialize<CaptureOrbitalPredictionPlanV1>(canonicalPlan);
         var restored = new CaptureOrbitalPredictionInput(plan.Descriptor, plan.Observer, plan.Geometry, plan.Timing,
             plan.Model, plan.Bounds, plan.Availability, resolvedSnapshot,
-            new(plan.SelectionPolicy.Sources, plan.SelectionPolicy.AllowStaleDiagnostics), plan.Objects, plan.ObstructionRig);
+            new(plan.SelectionPolicy.Sources, plan.SelectionPolicy.AllowStaleDiagnostics), plan.Objects, plan.ObstructionRig,
+            plan.VirtualShutter);
         Require(canonicalPlan.SequenceEqual(restored.canonicalPlan), "capture-plan-exact-evidence");
         return restored;
     }
@@ -158,7 +216,8 @@ public sealed class CaptureOrbitalPredictionInput
         source.Role == FrameArtifactRole.Raw && source.Variant == Plan.Descriptor.Artifact.Variant &&
         source.MediaType == Plan.Descriptor.Artifact.MediaType && source.CreatedUtc == Plan.Descriptor.Artifact.CreatedUtc &&
         EqualHash(source.DescriptorIdentitySha256, Plan.DescriptorSha256) && source.Layout == Plan.Descriptor.Layout &&
-        source.ObservationStartedUtc == Plan.Timing.Exposure.StartUtc && source.ObservationEndedUtc == Plan.Timing.Exposure.EndUtc &&
+        source.ObservationStartedUtc == Plan.Descriptor.Timing.ExposureStartedUtc &&
+        source.ObservationEndedUtc == Plan.Descriptor.Timing.ExposureEndedUtc &&
         source.Integration == Plan.Descriptor.Controls.EffectiveExposure &&
         EqualHash(source.RecipeIdentitySha256, ProcessingIdentity.CreateRecipeIdentity(Plan.Descriptor.Artifact.Recipe).IdentitySha256) &&
         source.Payload.Length == Plan.Descriptor.Layout.ByteLength &&

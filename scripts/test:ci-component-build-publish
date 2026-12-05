@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+repo="$(CDPATH='' cd -- "$script_dir/.." && pwd)"
+exec python3 -B "$repo/tests/scripts/test_ci_component_build_publish.py" "$@"

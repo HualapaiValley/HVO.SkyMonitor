@@ -13,9 +13,9 @@ correlation.
 ## Evidence and eligibility
 
 `cameraagent-capture-trails-v1` is a bounded CameraAgent projection of immutable
-local evidence for one exact raw capture. It reads at most 33 indexed candidate
-references to detect overflow and accepts at most 32 trails. Candidate window
-membership alone never makes a neighboring frame's trail belong to the capture.
+local evidence for one exact raw capture. The query reads at most 49 candidate
+identities to detect overflow and accepts at most 48 trails. Worker allocations
+from neighboring captures are excluded before the query applies the limit.
 The geometry's own evidence ID must resolve to that capture's raw artifact,
 content checksum, recipe identity and exact recorded exposure bounds. Missing,
 malformed, ambiguous or unsupported evidence disables the measured layer.
@@ -29,7 +29,7 @@ its mapping is accepted. A different or unrecoverable producer descriptor is
 unavailable; dimensions never determine a transform. Supported V1 Mono16 is
 identity mapping; RGGB cell averaging has half-scale detector coordinates.
 
-The drawing producer accepts 2–256 finite, non-degenerate points per trail and
+The drawing producer accepts up to 48 trails with 2–256 finite, non-degenerate points per trail and
 maps detector pixel-edge coordinates back to their authenticated source grid.
 Its two-pixel display stroke is a style, not measured width or uncertainty.
 Provisional trails are dashed; confirmed meteor trails are solid. Rejected,

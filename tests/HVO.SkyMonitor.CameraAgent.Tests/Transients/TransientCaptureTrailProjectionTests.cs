@@ -8,6 +8,51 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 public sealed partial class TransientWorkerRuntimeTests
 {
     [TestMethod]
+    public async Task CaptureTrailProjection_ReopensEveryCrowdedCandidateAndBindsTheLastReviewSlot()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "hvo-crowded-trails", Guid.NewGuid().ToString("N"));
+        var token = CancellationToken.None;
+        try
+        {
+            using var provider = CreateProvider(root);
+            var config = CreateConfiguration(width: 320, height: 320);
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(config);
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 0, 0, TimeSpan.Zero);
+            await StageVirtualFramesAsync(provider, config, epoch, 7, crowdedFrameCandidates: 48).ConfigureAwait(false);
+            var worker = provider.GetRequiredService<TransientWorkerService>();
+            await ProcessCausalFramesAsync(worker, 7).ConfigureAwait(false);
+            var store = provider.GetRequiredService<SqliteTransientRuntimeStore>();
+            var raw = await store.LoadWindowAsync(config.AgentId!, 5, [-1, 0], token).ConfigureAwait(false);
+            var capture = raw[0].Manifest.Descriptor.Capture.CaptureId;
+            var projection = (SqliteCameraAgentTransientOperatorProjection)provider.GetRequiredService<ICameraAgentTransientOperatorProjection>();
+            var trails = await projection.GetCaptureTrailsAsync(capture, token).ConfigureAwait(false);
+            Assert.IsFalse(trails.Incomplete, trails.Reason);
+            Assert.HasCount(48, trails.Trails);
+            Assert.IsTrue(trails.Trails.All(trail => trail.SourceManifest.Descriptor.Capture.CaptureId == capture));
+            var first = await projection.ReadCausalReviewBindingAsync(trails.Trails[0].CandidateId, token).ConfigureAwait(false);
+            Assert.AreEqual(TransientCandidateExtractionProfiles.EdgeCrowdedV1, first.Receipt.Options);
+            Assert.HasCount(48, first.Receipt.Candidates);
+            var last = await projection.ReadCausalReviewBindingAsync(first.Receipt.Candidates[^1].CandidateId, token).ConfigureAwait(false);
+            Assert.HasCount(48, last.OrderedObservationIds);
+            Assert.AreEqual(last.ObservationId, last.OrderedObservationIds[^1]);
+
+            var background = await projection.GetCaptureTrailsAsync(raw[-1].Manifest.Descriptor.Capture.CaptureId, token).ConfigureAwait(false);
+            Assert.AreEqual("NoRecordedCandidate", background.State);
+            Assert.IsFalse(background.Incomplete);
+            Assert.IsEmpty(background.Trails);
+
+            Assert.IsTrue(await store.IsCausalWindowCompleteAsync(config.AgentId!, 5, token).ConfigureAwait(false));
+            Assert.IsTrue(await worker.ProcessCandidateAsync(token).ConfigureAwait(false));
+            var allocations = await store.ReadAllocationsAsync(raw[0].Runtime.RawCaptureRowId, token).ConfigureAwait(false);
+            var refined = Assert.ContainsSingle(allocations.Where(slot => slot.ObservationExtraction is not null)).ObservationExtraction!;
+            Assert.IsTrue(refined.CenteredContextConverged);
+            Assert.AreEqual(TransientCandidateExtractionProfiles.EdgeCrowdedV1, refined.Options);
+            Assert.HasCount(48, refined.Candidates);
+        }
+        finally { Cleanup(root); }
+    }
+
+    [TestMethod]
     public async Task CaptureTrailProjection_BindsActualRetainedCaptureAndRejectsAlteredChecksum()
     {
         var root = Path.Combine(Path.GetTempPath(), "hvo-capture-trails", Guid.NewGuid().ToString("N"));

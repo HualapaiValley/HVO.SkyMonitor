@@ -12,6 +12,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Ui")]
 public sealed class ObservingDayEvidenceTests
 {
     private static readonly ObservingDay Day = ObservingDayCalendar.Create("America/Phoenix").Resolve(new DateOnly(2026, 7, 21));
@@ -71,7 +72,7 @@ public sealed class ObservingDayEvidenceTests
         }
 
         // A band is anchored to its nearer end, so the floor below can only grow toward the middle of the track.
-        var css = File.ReadAllText(Path.Combine(CameraAgentStateCompatibilityLabelTestsRoot(),
+        var css = File.ReadAllText(Path.Combine(CameraAgentStateContractLabelTestsRoot(),
             "src", "HVO.SkyMonitor.CameraAgent", "Components", "Pages", "ObservingDayTimeline.razor.css"));
         var rule = css.Split('\n').Single(static line => line.StartsWith(".timeline-bar--captures ", StringComparison.Ordinal));
         StringAssert.Contains(rule, "min-width: 2px;", StringComparison.Ordinal);
@@ -81,8 +82,8 @@ public sealed class ObservingDayEvidenceTests
             StringComparison.Ordinal);
     }
 
-    private static string CameraAgentStateCompatibilityLabelTestsRoot()
-        => HVO.SkyMonitor.CameraAgent.Tests.Deployment.CameraAgentStateCompatibilityLabelTests.RepositoryRoot();
+    private static string CameraAgentStateContractLabelTestsRoot()
+        => HVO.SkyMonitor.CameraAgent.Tests.Deployment.CameraAgentStateContractLabelTests.RepositoryRoot();
 
     [TestMethod]
     public void EmptyEvidenceKeepsEveryLaneWithoutClaimingClearOrUsableSky()
@@ -121,7 +122,7 @@ public sealed class ObservingDayEvidenceTests
 
         var marker = cut.Find(".timeline-marker");
         Assert.HasCount(1, cut.FindAll(".timeline-marker"));
-        Assert.AreEqual($"/transients/{start.CandidateId:D}", marker.GetAttribute("href"));
+        Assert.AreEqual(ArchiveCalendarPage.WithDayReturn($"/transients/{start.CandidateId:D}", Day), marker.GetAttribute("href"));
         Assert.AreEqual("left: 0%", marker.GetAttribute("style"));
         Assert.AreEqual("Candidate recorded 12:00", marker.TextContent);
         StringAssert.Contains(cut.Markup, "not verified observation times", StringComparison.Ordinal);
@@ -162,8 +163,8 @@ public sealed class ObservingDayEvidenceTests
         var note = cut.Find("[role=note]");
         StringAssert.Contains(note.TextContent, count == 1 ? "the most recent record is shown" : "the 3 most recent records are shown", StringComparison.Ordinal);
         StringAssert.Contains(note.TextContent, "earlier records are not plotted", StringComparison.Ordinal);
-        Assert.AreEqual(ArchiveCalendarPage.CandidatesUrl(Day), note.QuerySelector("a")!.GetAttribute("href"));
-        CollectionAssert.AreEqual(newest.Select(candidate => $"/transients/{candidate.CandidateId:D}").ToArray(),
+        Assert.AreEqual(ArchiveCalendarPage.ObservedCandidatesUrl(Day), note.QuerySelector("a")!.GetAttribute("href"));
+        CollectionAssert.AreEqual(newest.Select(candidate => ArchiveCalendarPage.WithDayReturn($"/transients/{candidate.CandidateId:D}", Day)).ToArray(),
             cut.FindAll(".timeline-marker").Select(marker => marker.GetAttribute("href")).ToArray());
         Assert.IsFalse(cut.Markup.Contains(history[0].CandidateId.ToString("D"), StringComparison.Ordinal));
         StringAssert.Contains(cut.Markup, "not a historical admission record", StringComparison.Ordinal);
@@ -233,7 +234,7 @@ public sealed class ObservingDayEvidenceTests
         cut.WaitForAssertion(() =>
         {
             Assert.IsEmpty(cut.FindAll(".day-hero__image img"));
-            Assert.AreEqual($"/gallery/{capture:D}", cut.Find(".day-hero__image a").GetAttribute("href"));
+            Assert.AreEqual(ArchiveCalendarPage.WithDayReturn($"/gallery/{capture:D}", Day), cut.Find(".day-hero__image a").GetAttribute("href"));
             StringAssert.Contains(cut.Find(".day-hero__empty").TextContent, "No other image has been substituted", StringComparison.Ordinal);
             StringAssert.Contains(cut.Find(".day-hero__caption").TextContent, "2026-07-21 13:00:00", StringComparison.Ordinal);
         });

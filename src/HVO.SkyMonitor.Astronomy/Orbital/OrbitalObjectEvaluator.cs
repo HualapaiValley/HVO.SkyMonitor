@@ -27,7 +27,8 @@ internal sealed class OrbitalObjectEvaluator
         => Create(request.Observer, request.Interval, record, time, budget, out reason, out detail);
 
     internal static OrbitalObjectEvaluator? Create(ObserverLocation location, OrbitalUtcInterval interval, OrbitalRecordV1 record,
-        OrbitalTimeData time, OrbitalWorkBudget budget, out OrbitalPredictionReason reason, out string detail)
+        OrbitalTimeData time, OrbitalWorkBudget budget, out OrbitalPredictionReason reason, out string detail,
+        Sgp4InitializationCache? initializations = null, long generation = 0)
     {
         reason = OrbitalPredictionReason.None; detail = "none";
         if (!budget.CanContinue()) { reason = budget.Reason; detail = "query-work-limit"; return null; }
@@ -46,11 +47,21 @@ internal sealed class OrbitalObjectEvaluator
         {
             reason = TimeFailure(exception); detail = exception.Message; return null;
         }
-        if (!Sgp4ObjectPropagator.TryCreate(record, out var initialized, out var failure, budget.TryInitializationEvaluation))
+        var initialized = initializations?.Find(generation, record.RecordSha256);
+        if (initialized is not null)
+        {
+            // Preserve the cold query's logical evaluation charges and canonical capture evidence.
+            if (budget.TryReuseInitialization()) return new(location, interval, time, budget, initialized);
+            reason = budget.Reason;
+            detail = "sgp4-WorkLimit-code-0";
+            return null;
+        }
+        if (!Sgp4ObjectPropagator.TryCreate(record, out initialized, out var failure, budget.TryInitializationEvaluation))
         {
             reason = budget.Reason != OrbitalPredictionReason.None ? budget.Reason : OrbitalPredictionReason.PropagationFailure;
             detail = $"sgp4-{failure.Kind}-code-{failure.CoreErrorCode}"; return null;
         }
+        initializations?.Retain(generation, record.RecordSha256, initialized);
         return new(location, interval, time, budget, initialized);
     }
 

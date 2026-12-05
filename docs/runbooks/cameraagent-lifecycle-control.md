@@ -41,21 +41,16 @@ while the transport responds. Idle heartbeats do not write durable state or eval
 2. The installer takes the existing deployment lock. Upgrade, backup and other
    installer mutations cannot overlap the runtime lifecycle. It durably journals
    **Draining** before pausing acquisition with the expected version. The current
-   exposure must finish through durable ingress. Accepted raw, lane, processing
-   and artifact-delivery pending/leased counts must all reach zero within two
-   minutes using a monotonic elapsed-time budget. Current pending/leased work, including
-   held delivery retries/quarantine, can time out. Fresh numerical observations remain
+   exposure must finish through durable ingress. Both Drain and Scheduled
+   Restart require current observations showing zero pending and zero leased
+   work in raw ingress, capture lanes and capture processing within the
+   two-minute monotonic drain budget. Fresh numerical observations remain
    usable when a historical raw reconciliation warning marks health Degraded;
    unavailable, initializing, unhealthy or stale observations never prove drain.
    The command does not purge, acknowledge or bypass accepted evidence. Explicit archived
    replay retains the existing installer checkpoint semantics: pinned queued
    replay is preserved and interrupted claims recover, rather than blocking drain.
-3. A standalone **Drain** has finish semantics, not checkpoint semantics. After
-   its pause, all four accepted queue families must finish: raw ingress, capture
-   lanes, processing and artifact delivery (outbox) must each report zero pending
-   and zero leased work, from fresh observations, within the two-minute monotonic
-   bound of step 2. A standalone Drain never resumes capture and never purges
-   accepted work. It ends with one of these terminal codes.
+3. A standalone **Drain** ends with one of these terminal codes.
 
    Once its pause has been issued, capture stays paused until an explicit,
    authorized resume:
@@ -125,9 +120,8 @@ while the transport responds. Idle heartbeats do not write durable state or eval
    writable, instead of having its receipt refused.
    A cancellation recorded after the post-drain boundary is too late to change
    the outcome: the receipt stays `lifecycle.drained-paused`, and Recent control
-   receipts shows the late cancellation beside it. Pause itself remains the
-   existing admission-only operation: it does not wait for every accepted
-   processing/delivery queue to empty.
+   receipts shows the late cancellation beside it. Ordinary Pause closes
+   capture admission while accepted lane and processing work can continue.
 4. The registered **Scheduled CameraAgent Restart** task delegates the same
    sequence to the installer. Its reserved definition is `cameraagent-restart`,
    its target is `installed-cameraagent`, and its periodic interval is 3,600 to
@@ -220,12 +214,12 @@ endpoint now. Any current HTTP reply, including an error response, means reachab
 and keeps ordinary settlement gating. Only an explicit connection failure or a
 bounded no-response timeout admits the offline exception. Starting/missing health,
 probe execution errors and Docker inspection errors do not authorize recovery.
-The control-journal exception applies to `uninstall`, `restore`, `reinstall`, and
-`rollback`; it does not change their other prerequisites. Reinstall requires a
-preserved uninstalled instance, restore requires an eligible target and verified
-backup, and rollback still requires its original-image and authenticated
-pre-mutation checks. For an original host that cannot provide those checks, use
-preserve-by-default uninstall, restore if needed, then reinstall.
+For an offline instance, use preserve-by-default uninstall, restore if supported
+and needed, then reinstall. Reinstall requires a preserved uninstalled instance.
+Restore requires an eligible target and a verified archive. On an installed
+instance, `cameraagent rollback` can start a retained earlier build that shares
+the baseline state contract. See the [installer's lifecycle guidance](deployment-installer.md#cameraagent-lifecycle)
+for the recovery commands.
 
 A retained nonterminal control projection can refuse recovery's final resume with
 409 even after the recovered image and paused boundary have committed. In that
@@ -254,12 +248,14 @@ case leave both journals intact and complete these steps:
    resume authority does not transfer. Capture remains paused until the recovery
    command resumes it. Terminal-but-unpublished receipts use the worker's existing
    publication path, which does not need the deployment lock.
-3. Rerun the **same** reinstall or rollback command with `--resume`. Its committed
-   retry verifies the recovered instance, resumes through the normal native
-   authority and completes the deployment journal without another image start.
-   For a precommit failure, correct the reported underlying failure first, then
-   use the same command with `--resume`; its existing phase checks determine
-   which deployment steps must be retried. A worker started while the manifest
+3. Rerun the same reinstall command with `--resume`. If rollback committed and
+   final settlement was interrupted, rerun the same `cameraagent rollback` command
+   with `--resume`. The committed retry verifies the recovered instance, resumes
+   through the native authority, and completes the journal without another image
+   start. For a precommit reinstall failure, correct the reported failure before
+   resuming. If rollback was interrupted before commit, retain both journals and
+   escalate for transaction-aware recovery.
+   A worker started while the manifest
    says Uninstalled refreshes the retained identity under deployment authority;
    after reinstall completes it accepts new runtime-control requests without a
    restart. Changes to its runtime account or listener still require a restart.
@@ -278,9 +274,7 @@ docker stop hvo-skymonitor-<instance-guid-without-hyphens>
 Stopping the container prevents capture; it does not clear either journal.
 The offline gate can then admit the reinstall retry. Once the replacement
 process returns, run the worker as above and retry `--resume` if the retained
-projection still refuses the final resume. Do not use this workaround to skip
-rollback's original-image/authenticated preconditions; if those cannot be met,
-use the preserve-by-default uninstall/restore/reinstall route described above.
+projection still refuses the final resume.
 
 A rollback interrupted between publishing its candidate manifest and installation
 result can retain mismatched image records. When these match the same retained
@@ -290,12 +284,9 @@ fence. This is an interrupted publication, not arbitrary identity corruption;
 the reachable-agent retry gate can also refuse the pending receipt. An
 already-running worker can still settle retained receipts across this matching
 transaction after its initialized, different replacement process is durably
-Paused; new runtime work stays refused until rollback resume completes.
-If an already-running worker settles and publishes the retained receipt, rerun
-the same rollback command with `--resume`. If worker startup instead refuses with
-`lifecycle.rollback-partial-commit`, retain both journals and escalate for
-transaction-aware recovery. Do not edit records to force correlation. Unrelated
-identity mismatches keep their strict refusal.
+Paused. New runtime work stays fenced. Keep both journals and escalate for
+transaction-aware recovery, even if the worker settled a retained receipt.
+Unrelated identity mismatches still cause refusal.
 
 Worker startup takes `deployment.lock` for a consistent identity read. If an
 installer holds it, startup fails promptly as busy; retry starting the worker

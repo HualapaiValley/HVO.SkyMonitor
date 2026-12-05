@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$-" != *x* ]] || { echo 'CameraAgent Silo qualification refuses shell tracing.' >&2; exit 2; }
+umask 077
+exec python3 -B "$(dirname "${BASH_SOURCE[0]}")/lib/cameraagent_silo_qualification.py" "$@"

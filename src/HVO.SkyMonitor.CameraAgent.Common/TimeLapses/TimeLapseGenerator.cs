@@ -71,10 +71,10 @@ internal sealed class TimeLapseGenerator(SqliteTimeLapseStore store, TimeLapseSo
         var byId = plan.Sources.ToDictionary(static source => source.Descriptor.Artifact.ArtifactId);
         var sequence = new TimeLapseFrameSequence(plan.Sources.Select(static source => TimeLapseSourceReader.Describe(source.Descriptor)).ToArray(),
             job.Preset.Rig, job.Preset.Frames, size.Width, size.Height, (id, cancellationToken) => sources.RestoreAsync(byId[id], cancellationToken),
-            utc => sources.IsDaytime(job, utc), job.Preset.RendererVersion ?? TimeLapseFrameRenderer.LegacyVersion);
+            utc => sources.IsDaytime(job, utc), job.Preset.RendererVersion);
         async ValueTask<ReadOnlyMemory<byte>> Restore(int? ordinal, CancellationToken cancellationToken)
         {
-            if (ordinal is null) return TimeLapseFrameRenderer.GapImage(size.Width, size.Height, job.Preset.RendererVersion ?? TimeLapseFrameRenderer.LegacyVersion);
+            if (ordinal is null) return TimeLapseFrameRenderer.GapImage(size.Width, size.Height, job.Preset.RendererVersion);
             var id = timeline.Sources[ordinal.Value].ArtifactId;
             var rendered = await sequence.RenderAsync(id, cancellationToken).ConfigureAwait(false);
             lineage.Add(new(id, rendered.RenderingIdentitySha256, rendered.StackSourceIds,
@@ -122,7 +122,7 @@ internal sealed class TimeLapseGenerator(SqliteTimeLapseStore store, TimeLapseSo
                 var size = actual.Encoding.Media;
                 await store.RequireWorkspaceCapacityAsync(token).ConfigureAwait(false);
                 var gap = await encoder.EncodeAsync(empty, size.Width, size.Height, actual.Encoding.Profile,
-                    (_, _) => ValueTask.FromResult<ReadOnlyMemory<byte>>(TimeLapseFrameRenderer.GapImage(size.Width, size.Height, child.Preset.RendererVersion ?? TimeLapseFrameRenderer.LegacyVersion)), token).ConfigureAwait(false);
+                    (_, _) => ValueTask.FromResult<ReadOnlyMemory<byte>>(TimeLapseFrameRenderer.GapImage(size.Width, size.Height, child.Preset.RendererVersion)), token).ConfigureAwait(false);
                 await using var gapLifetime = gap.ConfigureAwait(false);
                 product = CreateProduct(child, empty, [], [], child.Exclusions, gap.Evidence, true);
                 product = await store.PublishAsync(product, gap, token).ConfigureAwait(false);
@@ -133,7 +133,7 @@ internal sealed class TimeLapseGenerator(SqliteTimeLapseStore store, TimeLapseSo
         var encoded = await encoder.AssembleAsync(products.Select(product => new TimeLapseAssemblySegment(
                 product.StartUtc, product.EndUtc, product.Encoding)).ToArray(), job.Preset.Timing.Compression,
             async (index, cancellationToken) => await store.OpenVideoAsync(products[index].ProductId, cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidDataException("A retained hourly video payload is missing."), token).ConfigureAwait(false);
+                ?? throw new TimeLapseInputUnavailableException(products[index].ProductId), token).ConfigureAwait(false);
         await using var encodedLifetime = encoded.ConfigureAwait(false);
         var exclusions = products.SelectMany(static product => product.Exclusions).GroupBy(static pair => pair.Key)
             .ToDictionary(static group => group.Key, static group => group.Sum(pair => pair.Value), StringComparer.Ordinal);
@@ -147,7 +147,7 @@ internal sealed class TimeLapseGenerator(SqliteTimeLapseStore store, TimeLapseSo
     private async ValueTask CompleteWithProductAsync(CameraAgentTimeLapseJob job, CameraAgentTimeLapseProduct product, CancellationToken token)
     {
         using var stream = await store.OpenVideoAsync(product.ProductId, token).ConfigureAwait(false)
-            ?? throw new InvalidDataException("The retained video payload is unavailable.");
+            ?? throw new TimeLapseInputUnavailableException(product.ProductId);
         await store.RecordExclusionsAsync(job.JobId, product.Exclusions, token).ConfigureAwait(false);
         await store.CompleteAsync(job.JobId, CameraAgentTimeLapseState.Produced, null, product.ProductId, token).ConfigureAwait(false);
     }

@@ -9,6 +9,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Data;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Hosting")]
 public sealed class CameraAgentIdentityPolicyTests
 {
     private const string OwnerEmail = "owner@cameraagent.test";
@@ -206,7 +207,7 @@ public sealed class CameraAgentIdentityPolicyTests
             services.AddDataProtection();
             services.AddAuthentication();
             services.AddDbContext<ApplicationDbContext>(options => options.UseSqlite(connection));
-            services.AddIdentityCore<ApplicationUser>()
+            services.AddIdentityCore<ApplicationUser>(options => options.Stores.SchemaVersion = IdentitySchemaVersions.Version3)
                 .AddEntityFrameworkStores<ApplicationDbContext>()
                 .AddCameraAgentPasswordPolicy()
                 .AddSignInManager()
