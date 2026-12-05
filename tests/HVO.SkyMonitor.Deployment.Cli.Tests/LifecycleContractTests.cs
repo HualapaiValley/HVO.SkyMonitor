@@ -2832,6 +2832,7 @@ public sealed partial class LifecycleContractTests
         public long DrainedReplayPending { get; set; }
         public long DrainedReplayLeased { get; set; }
         public int ResumeCount { get; private set; }
+        public Guid? LastResumeOwner { get; private set; }
         public int PauseCount { get; private set; }
         public int ConfirmCount { get; private set; }
         public int RecoveryResumeCalls { get; private set; }
@@ -2898,6 +2899,7 @@ public sealed partial class LifecycleContractTests
         {
             Assert.AreEqual("lifecycle-token", verificationToken);
             ResumeCount++;
+            LastResumeOwner = operationId;
             if (RejectNextResume)
             {
                 RejectNextResume = false;

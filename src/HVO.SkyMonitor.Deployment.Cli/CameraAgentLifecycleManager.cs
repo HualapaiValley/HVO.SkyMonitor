@@ -1112,7 +1112,12 @@ internal sealed partial class CameraAgentLifecycleManager
             if (before!.Running)
             {
                 var lifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
-                await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+                if (manifest.Silo is not null &&
+                    (await lifecycle.ReadContinuityAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false)).CaptureState
+                        is "Paused" or "PauseRequested")
+                    await lifecycle.ConfirmDrainedAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+                else
+                    await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
             }
             EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
             await docker.ComposeAsync(compose.ComposeFile, compose.EnvironmentFile, compose.ProjectName,
@@ -1176,7 +1181,8 @@ internal sealed partial class CameraAgentLifecycleManager
                 if (retained.Phase != LifecycleOperationPhase.Committed)
                     retained = await RecordAsync(paths, retained with { Phase = LifecycleOperationPhase.Committed }, cancellationToken)
                         .ConfigureAwait(false);
-                await resumedLifecycle.ResumeAsync(retained.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+                await ResumeReinstallAsync(resumedLifecycle, paths, manifest, retained, lifecycleControlToken, cancellationToken)
+                    .ConfigureAwait(false);
                 await SettleInstallRecordAsync(request, paths, manifest, retained.Kind, cancellationToken).ConfigureAwait(false);
                 await CompleteAsync(paths, retained, cancellationToken).ConfigureAwait(false);
                 return Result(retained.Kind, "completed", retained.OperationId, paths, manifest, daemon, true, true);
@@ -1201,12 +1207,21 @@ internal sealed partial class CameraAgentLifecycleManager
             owner, docker, compose, paths, manifest, installationResult, manifest.Image, verificationToken,
             manifest.RuntimeUid, manifest.RuntimeGid, cancellationToken).ConfigureAwait(false);
         var lifecycle = CreateLifecycleClient(installationResult.Url, lifecycleClientFactory);
-        var postMutation = await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken)
-            .ConfigureAwait(false);
+        var postMutation = manifest.Silo is not null &&
+            (await lifecycle.ReadContinuityAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false)).CaptureState
+                is "Paused" or "PauseRequested"
+            ? await lifecycle.ConfirmDrainedAsync(lifecycleControlToken, cancellationToken).ConfigureAwait(false)
+            : await lifecycle.PauseAndDrainAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+        // A Silo reinstall can finish an uninstall's pause only while the preceding
+        // uninstall or this reinstall still owns the latest changed command.
+        var resumeOwner = manifest.Silo is null ? null :
+            await ReadSiloReinstallPauseOwnerAsync(paths, postMutation.CaptureVersion, operation.OperationId,
+                manifest.LastLifecycleOperationId, cancellationToken).ConfigureAwait(false);
         operation = await RecordAsync(paths, operation with
         {
             Phase = LifecycleOperationPhase.CandidateVerified,
-            PostMutationContinuity = ToBoundary(postMutation)
+            PostMutationContinuity = ToBoundary(postMutation),
+            SiloReinstallResumeOwner = resumeOwner
         }, cancellationToken).ConfigureAwait(false);
         EnsureDaemon(manifest.DockerDaemon, await docker.PreflightAsync(cancellationToken).ConfigureAwait(false));
         var committed = manifest with
@@ -1220,10 +1235,50 @@ internal sealed partial class CameraAgentLifecycleManager
             .ConfigureAwait(false);
         operation = await RecordAsync(paths, operation with { Phase = LifecycleOperationPhase.Committed }, cancellationToken)
             .ConfigureAwait(false);
-        await lifecycle.ResumeAsync(operation.OperationId, lifecycleControlToken, cancellationToken).ConfigureAwait(false);
+        await ResumeReinstallAsync(lifecycle, paths, committed, operation, lifecycleControlToken, cancellationToken)
+            .ConfigureAwait(false);
         await SettleInstallRecordAsync(request, paths, committed, operation.Kind, cancellationToken).ConfigureAwait(false);
         await CompleteAsync(paths, operation, cancellationToken).ConfigureAwait(false);
         return Result(operation.Kind, "completed", operation.OperationId, paths, committed, daemon, true, true);
+    }
+
+    private static async Task ResumeReinstallAsync(
+        ICameraAgentLifecycleClient lifecycle, InstallationPaths paths, InstanceManifest manifest,
+        LifecycleOperationState operation, string token, CancellationToken cancellationToken)
+    {
+        if (manifest.Silo is null)
+        {
+            await lifecycle.ResumeAsync(operation.OperationId, token, cancellationToken).ConfigureAwait(false);
+        }
+        else if (operation.SiloReinstallResumeOwner is { } owner)
+        {
+            var state = await lifecycle.ReadContinuityAsync(token, cancellationToken).ConfigureAwait(false);
+            if (state.CaptureState == "Paused" &&
+                state.CaptureVersion == operation.PostMutationContinuity?.CaptureVersion &&
+                await ReadSiloReinstallPauseOwnerAsync(paths, state.CaptureVersion, owner, null, cancellationToken)
+                    .ConfigureAwait(false) == owner)
+                await lifecycle.ResumeAsync(owner, token, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<Guid?> ReadSiloReinstallPauseOwnerAsync(
+        InstallationPaths paths, long version, Guid operationId, Guid? uninstallId, CancellationToken cancellationToken)
+    {
+        using var database = OpenSiloStateDatabase(paths.StateRoot, "raw/journal/raw-ingress.db");
+        using var command = database.CreateCommand();
+        command.CommandText = """
+            SELECT c.actor
+            FROM capture_control_state s
+            JOIN capture_control_commands c ON c.rowid = (SELECT MAX(rowid) FROM capture_control_commands)
+            WHERE s.state_key = 1 AND s.state = 'paused' AND s.version = $version
+              AND c.target_state = 'paused' AND c.result_state = 'paused'
+              AND c.status = 'completed' AND c.changed = 1 AND c.result_version = s.version;
+            """;
+        command.Parameters.AddWithValue("$version", version);
+        var actor = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        if (actor == $"installer-lifecycle:{operationId:D}")
+            return operationId;
+        return uninstallId is { } previous && actor == $"installer-lifecycle:{previous:D}" ? previous : null;
     }
 
     private static async Task<LifecycleResult> PurgeAsync(
@@ -1769,6 +1824,8 @@ internal sealed partial class CameraAgentLifecycleManager
             value.Phase == LifecycleOperationPhase.Completed && value.Status != InstallationStatus.Completed ||
             value.Status == InstallationStatus.Completed && value.MutationStarted ||
             value.SignedReleaseChecksumsSha256 is { } checksums && (value.Kind != LifecycleOperationKind.Upgrade || !IsSha256(checksums)) ||
+            value.SiloReinstallResumeOwner is { } resumeOwner &&
+                (value.Kind != LifecycleOperationKind.Reinstall || resumeOwner == Guid.Empty || value.PostMutationContinuity is null) ||
             value.FailureCode == RefusedFailureCode && (value.Status != InstallationStatus.Failed || value.MutationStarted))
         {
             throw new InstallerException("The retained lifecycle operation is invalid or unsupported.");

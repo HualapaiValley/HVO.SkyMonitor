@@ -862,10 +862,6 @@ store's `raw/`, `quarantine/`, `payloads/` and `manifests/` content from the ins
 - Keep archives for local use. The [orbital data removal](#removing-orbital-data)
   procedure explains the restrictions on backup copies of CelesTrak response bytes.
 
-`cameraagent reset-state` deletes the whole raw tree, the store included. The checks
-in [Integrity Failure And Store Replacement](#integrity-failure-and-store-replacement)
-then apply before refresh is enabled again.
-
 **Orbital provider state during Silo recovery.** Follow the
 [sealed backup recovery](cameraagent-silo-runtime.md#verify-and-stage-a-sealed-backup-after-loss)
 procedure to stage the backup at its recorded cutoff and activate a replacement.

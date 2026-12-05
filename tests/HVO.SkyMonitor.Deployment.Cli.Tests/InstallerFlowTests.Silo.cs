@@ -18,6 +18,29 @@ public sealed partial class InstallerFlowTests
 {
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public void SiloRootCredentials_KeepCertificateParentsOwnerOnly()
+    {
+        var root = Directory.CreateTempSubdirectory("hvo-silo-credentials-");
+        try
+        {
+            var certificates = Path.Combine(root.FullName, "certs");
+            Directory.CreateDirectory(certificates);
+            const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            File.SetUnixFileMode(certificates, ownerOnly | UnixFileMode.GroupWrite);
+
+            SiloInstallation.EnsureRootCredential(root.FullName);
+
+            Assert.AreEqual(ownerOnly, File.GetUnixFileMode(certificates));
+            Assert.AreEqual(ownerOnly, File.GetUnixFileMode(Path.Combine(certificates, "CAs")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task SiloInstall_PlansWithoutChange_ProvesThePauseBeforeCameraAgentStarts_AndPlansItsReRunReadOnly()
     {
         var bundle = RequireCatalogBundle();

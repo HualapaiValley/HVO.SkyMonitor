@@ -27,8 +27,7 @@ internal static class SiloInstallation
     /// <summary>Creates the Silo root credential once; it is mounted read-only into the Silo container and nowhere else.</summary>
     public static void EnsureRootCredential(string directory)
     {
-        SafeFileSystem.CreateOwnerDirectory(directory);
-        SafeFileSystem.CreateOwnerDirectory(Path.Combine(directory, "certs", "CAs"));
+        EnsureCertificateDirectory(directory);
         foreach (var (name, bytes) in new[] { (RootUserFile, 12), (RootPasswordFile, 32) })
         {
             var path = Path.Combine(directory, name);
@@ -39,6 +38,16 @@ internal static class SiloInstallation
             }
             SafeFileSystem.WriteTextAtomic(path, "hvo" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(bytes)));
         }
+    }
+
+    private static string EnsureCertificateDirectory(string root)
+    {
+        SafeFileSystem.CreateOwnerDirectory(root);
+        var certificates = Path.Combine(root, "certs");
+        SafeFileSystem.CreateOwnerDirectory(certificates);
+        var authorities = Path.Combine(certificates, "CAs");
+        SafeFileSystem.CreateOwnerDirectory(authorities);
+        return authorities;
     }
 
     /// <summary>The instance's first-boot pause identity, created once and kept so a resumed install seeds the same one.</summary>
@@ -377,8 +386,7 @@ internal static class SiloInstallation
             throw new InstallerException("The archive credential file changed after it was verified.");
         SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ArchiveAuthorityFile), authority);
         SafeFileSystem.WriteTextAtomic(Path.Combine(directory, ArchiveCredentialFile), $"{access}\n{secret}\n");
-        var certificates = Path.Combine(SiloRuntimeProfile.RootSecretsDirectory(paths), "certs", "CAs");
-        SafeFileSystem.CreateOwnerDirectory(certificates);
+        var certificates = EnsureCertificateDirectory(SiloRuntimeProfile.RootSecretsDirectory(paths));
         SafeFileSystem.WriteTextAtomic(Path.Combine(certificates, "archive.pem"), authority);
     }
 

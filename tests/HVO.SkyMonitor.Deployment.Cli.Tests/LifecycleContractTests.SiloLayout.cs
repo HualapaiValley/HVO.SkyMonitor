@@ -11,9 +11,61 @@ public sealed partial class LifecycleContractTests
 {
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    public async Task SiloReinstall_ResumesOnlyTheLatestOwnedPause(bool superseded, bool resumeRetry)
+    {
+        using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
+        fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
+            fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId, fixture.Uid, fixture.Gid);
+        var lifecycle = new FakeLifecycleClient();
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Running" };
+        var uninstalled = await RunAsync(fixture.Request(LifecycleOperationKind.Uninstall));
+        lifecycle.RecoveryContinuity = lifecycle.RecoveryContinuity with { CaptureState = "Paused", CaptureVersion = 42 };
+        var uninstallId = uninstalled.OperationId!.Value;
+        ExecuteSql(RawIngressPath(fixture.Paths), FormattableString.Invariant($"""
+            UPDATE capture_control_state SET state = 'paused', version = 42 WHERE state_key = 1;
+            INSERT INTO capture_control_commands
+              (idempotency_key, target_state, actor, payload_sha256, status, result_state, result_version, changed,
+               requested_unix_ms, completed_unix_ms)
+            VALUES ('uninstall-pause', 'paused', 'installer-lifecycle:{uninstallId:D}', '{new string('0', 64)}',
+              'completed', 'paused', 42, 1, 1, 2);
+            """));
+        if (superseded)
+            ExecuteSql(RawIngressPath(fixture.Paths), $"""
+                INSERT INTO capture_control_commands
+                  (idempotency_key, target_state, actor, payload_sha256, status, result_state, result_version, changed,
+                   requested_unix_ms, completed_unix_ms)
+                VALUES ('operator-pause', 'paused', 'operator', '{new string('0', 64)}', 'completed', 'paused', 42, 0, 3, 3);
+                """);
+
+        var reinstall = fixture.Request(LifecycleOperationKind.Reinstall);
+        if (resumeRetry)
+        {
+            lifecycle.RejectNextResume = true;
+            await Assert.ThrowsExactlyAsync<HttpRequestException>(() => RunAsync(reinstall));
+            reinstall = reinstall with { Resume = true };
+        }
+        var installed = await RunAsync(reinstall);
+        Assert.AreEqual("completed", installed.Outcome);
+        Assert.AreEqual(InstanceLifecycleCondition.Installed, installed.LifecycleCondition);
+        Assert.AreEqual(1, lifecycle.PauseCount, "Reinstall should preserve the current pause command.");
+        Assert.AreEqual(superseded ? 0 : resumeRetry ? 2 : 1, lifecycle.ResumeCount);
+        Assert.AreEqual(superseded ? null : uninstallId, lifecycle.LastResumeOwner);
+
+        Task<LifecycleResult> RunAsync(LifecycleRequest request) => CameraAgentLifecycleManager.ExecuteAsync(
+            request, fixture.Runner, _ => lifecycle, _ => new FakeOwnerClient(fixture.ApplicationIdentity),
+            fixture.Uid, fixture.Gid, CancellationToken.None);
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task SiloLayout_TwoBaselineBuildsUpgradeReinstallAndRollBackWithoutRewindingStore()
     {
         using var fixture = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
+        BaselineStateFixture.CreateRawIngress(RawIngressPath(fixture.Paths));
         fixture.Runner.ConfigureRuntime(fixture.Paths, fixture.Manifest.Image.ImmutableReference, fixture.Manifest.Image.ImageId,
             CandidateReference, CandidateImageId, fixture.Uid, fixture.Gid);
         var composePath = Path.Combine(fixture.Paths.ConfigRoot, "compose", "compose.yml");
