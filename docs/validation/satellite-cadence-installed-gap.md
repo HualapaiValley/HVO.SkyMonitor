@@ -81,7 +81,8 @@ arrival throughput, `4,997.5–5,019.6 ms` median next-arrival gaps,
 `61.5–114.9 ms` W1 / `638.7–754.8 ms` W2 synthetic `VirtualSkyCameraModule`
 readout medians—ending at the camera's pre-staging `ReadoutCompletedUtc`
 timestamp before wrapper buffer-delivery observation, not physical sensor
-hardware readout—and `1,341.9–3,225.1 ms` peak active queue age `oldestWorkMs`).
+hardware readout—and `1,341.9–3,225.1 ms` peak active queue-age resource
+watermark `oldestWorkMs`).
 Across all `16/16` runs, the timed centered window (`center = 4`, ordinals
 `2..6`) exported selected base kind **`Single`** (`CenteredViewKind.Single`)
 with contributor count **`1`** (`laterSlotState = Eligible`,
@@ -125,7 +126,9 @@ individual pair deltas, 7 arm-mean deltas)** across all 16 centered columns
 (explicitly including `settledJournalToBaseMs` and `settledJournalToObserverMs`)
 under the combined report's `250 ms` rule—W1 baseline single-pair hook-clock
 `closureToRegistrationPickupMs` (`+530.2 ms` R2), aggregate pre-publish-start
-`settledToBasePublishStartMs` (`+480.0 ms` R1), `settledJournalToBaseMs`
+`settledToBasePublishStartMs` (`+480.0 ms` R1, largest contributor alongside
+downstream `basePublishWorkMs` `-15.6 ms`, `durableBaseToObserverMs` `+35.5 ms`,
+and `settledJournalToObserverMs` `+10.0 ms`), `settledJournalToBaseMs`
 (`+500.0 ms` R1), and observer-polled `settledToBaseMs` (`+490.0 ms` R1); W1
 satellite composite hook-clock `closureToRegistrationPickupMs` (`+735.9` /
 `+904.9 ms`, `+820.42 ms` arm mean) and observer-polled `closureToSettledMs`
@@ -133,14 +136,18 @@ satellite composite hook-clock `closureToRegistrationPickupMs` (`+735.9` /
 hook-clock `closureToRegistrationPickupMs` (`+751.9 ms` R2 / `+370.22 ms` arm
 mean) and observer-polled `closureToSettledMs` (`+686.5 ms` R2 / `+346.20 ms`
 arm mean); and W2 satellite aggregate pre-publish-start hook-clock
-`settledToBasePublishStartMs` (`+909.1 ms` R2 / `+511.20 ms` arm mean) and
-`settledJournalToBaseMs` (`+936.4 ms` R2 / `+531.56 ms` arm mean) driving
-observer-polled `settledToBaseMs` (`+930.1 ms` R2 / `+528.60 ms` arm mean),
-`closureToBaseMs` (`+250.5 ms` R2), and `closureToReferenceLayerMs` (`+254.1 ms`
-R2)—and the non-centered unattributed residual caveats (W1 baseline R2
-managed-allocation variance `+1.75 GiB` while arm mean improved `-1.41 GiB`; W2
-baseline Gen1/Gen2 GC count shift `+16/+19` R1, `+24/+30` R2 while
-Gen0/allocations/GC pause/CPU all improved), all observed with `0` healthy
+`settledToBasePublishStartMs` (`+909.1 ms` R2 / `+511.20 ms` arm mean)—the
+largest contributor alongside downstream publish/readback and clock-offset
+stage shifts (`basePublishWorkMs` `-38.0 ms` R2, `durableBaseToObserverMs`
+`+65.3 ms` R2, `settledJournalToObserverMs` `+6.3 ms` R2, and
+`baseToReferenceLayerMs` `+3.5 ms` R2, which also factored into net threshold
+crossings)—contributing to hook-clock `settledJournalToBaseMs` (`+936.4 ms` R2
+/ `+531.56 ms` arm mean) and observer-polled `settledToBaseMs` (`+930.1 ms` R2
+/ `+528.60 ms` arm mean), `closureToBaseMs` (`+250.5 ms` R2), and
+`closureToReferenceLayerMs` (`+254.1 ms` R2)—and the non-centered unattributed
+residual caveats (W1 baseline R2 managed-allocation variance `+1.75 GiB` while
+arm mean improved `-1.41 GiB`; W2 baseline Gen1/Gen2 GC count shift `+16/+19`
+R1, `+24/+30` R2 while Gen0/allocations/GC pause/CPU all improved), all observed with `0` healthy
 timing overruns and `0` healthy strict misses, remain tracked. The short
 installed runs and code audit below document the earlier baseline gap.
 
