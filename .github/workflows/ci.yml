@@ -415,15 +415,16 @@ jobs:
 
   unit:
     name: Unit Tests
-    needs: [changes, unit-shards]
+    needs: [changes, unit-shards, architecture]
     if: always() && needs.changes.outputs.complete == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Require successful Unit shards
+      - name: Require successful Unit producers
         env:
           UNIT_SHARD_RESULT: ${{ needs.unit-shards.result }}
-        run: test "$UNIT_SHARD_RESULT" = success
+          ARCHITECTURE_RESULT: ${{ needs.architecture.result }}
+        run: test "$UNIT_SHARD_RESULT" = success && test "$ARCHITECTURE_RESULT" = success
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -433,8 +434,13 @@ jobs:
         with:
           pattern: unit-test-evidence-*
           path: TestResults/unit-shards
+      - name: Download architecture Unit evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: architecture-unit-evidence
+          path: TestResults/architecture-unit
       - name: Verify and assemble Unit evidence
-        run: ./scripts/ci:full-unit assemble TestResults/unit-shards TestResults/unit
+        run: ./scripts/ci:full-unit assemble TestResults/unit-shards TestResults/architecture-unit TestResults/unit
       - name: Bind Unit evidence
         run: ./scripts/ci:artifact-provenance unit-test-evidence unit TestResults/unit
       - name: Upload Unit evidence
@@ -566,8 +572,8 @@ jobs:
           dotnet build HVO.SkyMonitor.v9.slnx --no-restore --configuration Release
       - name: Validate architecture unit contracts
         env:
-          UNIT_FILTER: TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance
-        run: dotnet test tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER" --results-directory TestResults/architecture-unit --logger "trx;LogFileName=architecture-unit.trx"
+          DOCKER_HOST: unix:///tmp/hvo-no-docker.sock
+        run: ./scripts/ci:full-unit architecture-unit-run TestResults/architecture-unit
       - name: Validate architecture graph and publish outputs
         env:
           HVO_PUBLISH_EVIDENCE_ROOT: ${{ github.workspace }}/TestResults/publish
@@ -628,6 +634,7 @@ jobs:
           name: architecture-unit-evidence
           path: TestResults/architecture-unit/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
       - name: Upload architecture coverage
         if: always()
@@ -636,6 +643,7 @@ jobs:
           name: architecture-test-evidence
           path: TestResults/architecture/
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
       - name: Upload publish evidence
         if: always()
@@ -648,6 +656,7 @@ jobs:
             TestResults/publish/*capabilities.json
             TestResults/publish/ci-artifact-provenance.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
 
   migrations-cameraagent:

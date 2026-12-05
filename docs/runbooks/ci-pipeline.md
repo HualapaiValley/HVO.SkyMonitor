@@ -439,9 +439,9 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 | **Quality** | The full-history [secret scan](#secret-scan), workflow lint, syntax and documentation audits, the Unit-selection completeness control, lightweight environment/classification contracts, and Compose validation run in every selected Quality job. The classifier selects the [Wave 4 offline contract tests](#wave-4-offline-contract-tests) for affected inputs. Full mode also enforces formatting, package vulnerability and deprecation policy, and pinned .NET tools. The 45-minute qualification job budget covers formatting, the control contracts, and the package audit. |
 | **Deployment Contracts** | The installer qualification checks and Silo qualifier containment fixture run whenever the classifier selects deployment. The classifier also selects the exhaustive catalog and disposable offline installer suites for affected paths. Pushes, merge groups and manual full qualification run both suites. |
 | **Build** | Warning-clean solution Debug and Release builds plus complete, disjoint behavioral category discovery. The discovery audit checks Unit project membership against `tests/unit-test-projects.json` across the solution, including for component plans. Skipped only in classified reduced mode. |
-| **Unit Tests** | Unit cases in the active assemblies with an intentionally invalid Docker endpoint. Two [supplemental Unit selections](#supplemental-unit-selections) write TRX only. The complete plan runs nine parallel Unit shards with 45-minute job budgets. The stable Unit Tests check requires every shard to succeed and publishes the verified aggregate artifact. Component plans run the selections in their active lanes. |
+| **Unit Tests** | Unit cases in the active assemblies with an intentionally invalid Docker endpoint. Two [supplemental Unit selections](#supplemental-unit-selections) write TRX only. The complete plan runs nine parallel Unit shards with 45-minute job budgets. The stable Unit Tests check requires every shard and Architecture & Publish to succeed, verifies their evidence including `architecture-unit-evidence`, and publishes the aggregate artifact. Component plans run the selections in their active lanes. |
 | **Integration Tests** | The complete plan runs eight parallel Integration shards with 35-minute job budgets. The stable Integration Tests check requires every shard and publishes their verified aggregate. Architecture & Publish runs the repository graph, provider-boundary and publish cases. |
-| **Architecture & Publish** | Both category selections of the architecture project cover Unit-category boundary cases, including the host `Dockerfile` and CameraAgent event-ID uniqueness contracts, and Integration-category repository graph, provider-boundary, MSBuild and publish cases. Retains SHA-256 publish manifests for CameraAgent and for ReplayRunner and the installer on Linux x64 and ARM64. Runs for every full-mode head. |
+| **Architecture & Publish** | Supplies `architecture-unit-evidence` to Unit Tests with the architecture Unit case plan and TRX, including the host `Dockerfile` and CameraAgent event-ID uniqueness contracts. Runs the Integration-category repository graph, provider-boundary, MSBuild and publish cases. Retains SHA-256 publish manifests for CameraAgent and for ReplayRunner and the installer on Linux x64 and ARM64. Runs for every full-mode head. |
 | **CameraAgent Migrations** | Exactly one canonical initial migration source for CameraAgent Identity plus zero pending CameraAgent EF model changes, built from the CameraAgent project root. Runs for every full-mode head. |
 | **Coverage Policy** | Validates every aggregate and component baseline and enforces coverage non-regression against the merge target. Runs for every full-mode head. |
 | **Shared Libraries** | Component lane. Project-root restore and build of the shared test projects, the shared Unit and Integration selections, and the shared component coverage baseline over eight slots. |
@@ -1517,18 +1517,24 @@ The supplemental step uses the positive Unit filter with
 When `complete=false`, the Shared Libraries and CameraAgent jobs run the
 corresponding supplemental selection before uploading their component evidence.
 
-The full-qualification shard groups are in `scripts/ci/full-unit-shards.json`.
+The full-qualification Unit owners are in `scripts/ci/full-unit-shards.json`.
+Architecture & Publish owns `Architecture.Tests` and runs its Unit selection
+after a full Release solution build. Its `architecture-unit-evidence` artifact
+contains the Unit case plan and TRX, with no coverage collection.
 CameraAgent.Tests uses the four Area groups and method reassignment in
 `scripts/ci/cameraagent-unit-shards.json`, shared with Development v1. Each
 shard discovers cases from its own Release assemblies, applies the full
 qualification category filter, and compares its expected case IDs with its
 TRX results. The delivery shard restores the verified catalog bundle before it
-runs. The aggregate checks each shard's run and producer provenance, TRX
-membership, and Cobertura slot. The disjoint CameraAgent TRX union must match
-the independently discovered unpartitioned Unit inventory. The aggregate
+runs. The aggregate waits for the shards and Architecture & Publish, checks
+each producer's run provenance and TRX case IDs, and rejects overlap across
+Unit inputs. It also checks which slots supply Cobertura. The disjoint
+CameraAgent TRX union must match the independently discovered unpartitioned
+Unit inventory. The aggregate
 publishes `unit-test-evidence` with the per-slot TRX and coverage files and the
-shard producer records. Coverage rebases source paths to its checkout before
-merging reports from hosted and self-hosted jobs.
+producer records. Coverage rebases source paths to its checkout before
+merging reports from hosted and self-hosted jobs. Architecture & Publish
+supplies its separate Integration coverage through `architecture-test-evidence`.
 
 `./scripts/ci:unit-selection` checks the workflow wiring against
 `tests/unit-test-projects.json` and both shard maps. It also checks that each

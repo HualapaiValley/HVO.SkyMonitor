@@ -1,4 +1,7 @@
 {
+  "architecture": {
+    "architecture-unit": "HVO.SkyMonitor.Architecture.Tests"
+  },
   "astronomy-imaging": {
     "astronomy": "HVO.SkyMonitor.Astronomy.Tests",
     "imaging": "HVO.SkyMonitor.Imaging.Tests"
@@ -11,7 +14,6 @@
     "agent-core": "HVO.SkyMonitor.AgentCore.Tests",
     "common": "HVO.SkyMonitor.Common.Tests",
     "test-support": "HVO.SkyMonitor.TestSupport.Tests",
-    "architecture": "HVO.SkyMonitor.Architecture.Tests",
     "catalog-sqlite-performance": "HVO.SkyMonitor.Catalog.Sqlite.PerformanceTests"
   },
   "delivery": {

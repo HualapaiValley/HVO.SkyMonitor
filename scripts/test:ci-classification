@@ -3559,7 +3559,7 @@ run_workflow_shape() {
   fi
 
   architecture_job="$(extract_workflow_job architecture)"
-  grep -Fq 'tests/HVO.SkyMonitor.Architecture.Tests/HVO.SkyMonitor.Architecture.Tests.csproj --no-build --configuration Release --filter "$UNIT_FILTER"' <<< "$architecture_job" || {
+  grep -Fq './scripts/ci:full-unit architecture-unit-run TestResults/architecture-unit' <<< "$architecture_job" || {
     printf 'Architecture & Publish must run the Architecture Unit selection.\n' >&2
     exit 1
   }

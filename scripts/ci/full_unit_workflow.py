@@ -30,6 +30,7 @@ def validate(workflow, shards):
     jobs = workflow["jobs"]
     matrix = jobs["unit-shards"]
     unit = jobs["unit"]
+    architecture = jobs["architecture"]
     coverage = jobs["coverage"]
     required = jobs["required"]
     complete = "needs.changes.outputs.complete == 'true'"
@@ -37,6 +38,7 @@ def validate(workflow, shards):
     upload = "actions/upload-artifact@"
     download = "actions/download-artifact@"
     artifact = "unit-test-evidence"
+    architecture_unit_artifact = "architecture-unit-evidence"
 
     def steps(job, names):
         require([step["name"] for step in job["steps"]] == names,
@@ -91,18 +93,54 @@ def validate(workflow, shards):
            **{"if": "always()"})
 
     require(unit.keys() == common and unit["name"] == "Unit Tests"
-            and unit["timeout-minutes"] == 45 and unit["needs"] == ["changes", "unit-shards"]
-            and unit["if"] == "always() && " + complete, "Unit Tests must gate the entire selected matrix")
-    gate, get_checkout, get_shards, assemble, bind, publish = steps(unit, [
-        "Require successful Unit shards", "Checkout", "Download Unit shard evidence",
+            and unit["timeout-minutes"] == 45 and unit["needs"] == ["changes", "unit-shards", "architecture"]
+            and unit["if"] == "always() && " + complete, "Unit Tests must gate the entire selected matrix and Architecture & Publish")
+    gate, get_checkout, get_shards, get_architecture, assemble, bind, publish = steps(unit, [
+        "Require successful Unit producers", "Checkout", "Download Unit shard evidence", "Download architecture Unit evidence",
         "Verify and assemble Unit evidence", "Bind Unit evidence", "Upload Unit evidence",
     ])
-    command(gate, 'test "$UNIT_SHARD_RESULT" = success', env={"UNIT_SHARD_RESULT": "${{ needs.unit-shards.result }}"})
+    command(gate, 'test "$UNIT_SHARD_RESULT" = success && test "$ARCHITECTURE_RESULT" = success', env={
+        "UNIT_SHARD_RESULT": "${{ needs.unit-shards.result }}",
+        "ARCHITECTURE_RESULT": "${{ needs.architecture.result }}",
+    })
     action(get_checkout, checkout, {"persist-credentials": False})
     action(get_shards, download, {"pattern": artifact + "-*", "path": "TestResults/unit-shards"})
-    command(assemble, "./scripts/ci:full-unit assemble TestResults/unit-shards TestResults/unit")
+    action(get_architecture, download, {"name": architecture_unit_artifact, "path": "TestResults/architecture-unit"})
+    command(assemble, "./scripts/ci:full-unit assemble TestResults/unit-shards TestResults/architecture-unit TestResults/unit")
     command(bind, "./scripts/ci:artifact-provenance unit-test-evidence unit TestResults/unit")
     action(publish, upload, {"name": artifact, "path": "TestResults/unit/", **upload_inputs})
+
+    require(architecture.keys() == common and architecture["name"] == "Architecture & Publish"
+            and architecture["needs"] == "changes" and architecture["if"] == "needs.changes.outputs.mode == 'full'",
+            "Architecture & Publish must provide Unit evidence for full qualification")
+    (get_checkout, setup, build, run, _, _, _, bind, unit_upload, coverage_upload, publish_upload) = steps(architecture, [
+        "Checkout", "Setup .NET from global.json", "Restore and build Release", "Validate architecture unit contracts",
+        "Validate architecture graph and publish outputs", "Create retained publish manifests",
+        "Limit retained Integration dumps", "Bind architecture and publish evidence", "Upload architecture unit evidence",
+        "Upload architecture coverage", "Upload publish evidence",
+    ])
+    action(get_checkout, checkout, {"persist-credentials": False})
+    action(setup, "actions/setup-dotnet@", {"global-json-file": "global.json"})
+    command(build, "dotnet restore HVO.SkyMonitor.v9.slnx\n"
+            "dotnet clean HVO.SkyMonitor.v9.slnx --configuration Release\n"
+            "dotnet build HVO.SkyMonitor.v9.slnx --no-restore --configuration Release\n")
+    command(run, "./scripts/ci:full-unit architecture-unit-run TestResults/architecture-unit",
+            env={"DOCKER_HOST": FULL_UNIT["DOCKER_DISABLED"]})
+    command(bind, "./scripts/ci:artifact-provenance architecture-unit-evidence architecture TestResults/architecture-unit\n"
+            "./scripts/ci:artifact-provenance architecture-test-evidence architecture TestResults/architecture\n"
+            "./scripts/ci:artifact-provenance publish-evidence architecture TestResults/publish\n", **{"if": "always()"})
+    action(unit_upload, upload, {"name": architecture_unit_artifact, "path": "TestResults/architecture-unit/", **upload_inputs},
+           **{"if": "always()"})
+    action(coverage_upload, upload, {"name": "architecture-test-evidence", "path": "TestResults/architecture/", **upload_inputs},
+           **{"if": "always()"})
+    action(publish_upload, upload, {
+        "name": "publish-evidence",
+        "path": "TestResults/publish/*.sha256\n"
+                "TestResults/publish/summary.txt\n"
+                "TestResults/publish/*capabilities.json\n"
+                "TestResults/publish/ci-artifact-provenance.json\n",
+        **upload_inputs,
+    }, **{"if": "always()"})
 
     integration_matrix = jobs["integration-shards"]
     integration = jobs["integration"]
@@ -175,22 +213,24 @@ def validate(workflow, shards):
             require(re.search(r" --blame-hang --blame-hang-timeout (?:[1-9]|10)m --blame-hang-dump-type mini(?: |$)", line),
                     f"{job}: Integration invocation must retain mini-dump hang protection")
 
-    require({"unit", "integration"} <= set(coverage["needs"]) and coverage["if"] == complete,
-            "Coverage must depend on Unit Tests and Integration Tests")
+    require({"changes", "unit", "integration", "architecture"} == set(coverage["needs"]) and coverage["if"] == complete,
+            "Coverage must depend on Unit Tests, Integration Tests and Architecture & Publish")
     coverage_steps = {step["name"]: step for step in coverage["steps"]}
     action(coverage_steps["Download Unit evidence"], download, {"name": artifact, "path": "TestResults/unit"})
     action(coverage_steps["Download Integration evidence"], download,
            {"name": integration_artifact, "path": "TestResults/integration"})
+    action(coverage_steps["Download architecture evidence"], download,
+           {"name": "architecture-test-evidence", "path": "TestResults/architecture"})
     command(coverage_steps["Enforce exact-path coverage baseline"],
             './scripts/ci:full-unit coverage TestResults/unit TestResults/integration TestResults/architecture coverage-report\n'
             './scripts/coverage:enforce --merged coverage-report/Cobertura.xml\n'
             'cat coverage-report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"\n')
 
     require(required["name"] == "Required CI" and required["if"] == "always()"
-            and {"unit-shards", "unit", "integration-shards", "integration", "coverage"} <= set(required["needs"]),
-            "Required CI must depend on both matrices, their aggregates and Coverage")
+            and {"unit-shards", "unit", "integration-shards", "integration", "architecture", "coverage"} <= set(required["needs"]),
+            "Required CI must depend on both matrices, their aggregates, Architecture & Publish and Coverage")
     gate = next(step for step in required["steps"] if step["name"] == "Require every current-head gate")
-    for job in ("unit-shards", "unit", "integration-shards", "integration", "coverage"):
+    for job in ("unit-shards", "unit", "integration-shards", "integration", "architecture", "coverage"):
         result = re.escape(f"{job}=${{{{ needs.{job}.result }}}}")
         require(re.search(rf"(?:^|\s){result}(?:\s|$)", gate["env"]["RESULTS"]),
                 f"Required CI must evaluate the {job} result")

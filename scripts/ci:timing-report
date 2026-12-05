@@ -167,6 +167,12 @@ report="$(jq -n \
     end |
     if ($unitShards | length) == 0 then .
     else .["Unit Tests"] = (["Change Classification"] + $unitShards) |
+         # Earlier sharded runs did not wait for the Architecture Unit producer.
+         if any($jobs[]; .name == "Unit Tests" and
+                any(.steps[]?; .name == "Download architecture Unit evidence"))
+         then .["Unit Tests"] += ["Architecture & Publish"]
+         else .
+         end |
          .["Required CI"] += $unitShards |
          reduce $unitShards[] as $name (.; .[$name] = ["Change Classification", "Catalog Contracts"])
     end |
