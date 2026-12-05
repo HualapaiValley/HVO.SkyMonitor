@@ -13,27 +13,34 @@ Centered publication has its own clock starting at committed window closure.
 The [installed ServerGC requalification][installed-server-gc] covers the
 sustained ISS-only W1/W2 workload after the Silo and centered-stack
 remediations. The [combined installed Linux x64 qualification][combined-qual]
-now adds 12 interleaved paired W1/W2 measurements (including two independent
-Before and two independent After repeat runs on both `W1 satellite` and
-`W2 satellite`) combining installed stock Silo (`MINIO_FS_OSYNC=on`,
-`DOTNET_gcServer=1`), the full 16,754-object orbital survey, crowded-sky
-64-track/48-candidate limits, six deliberately degraded exposures, and ordinary
-retention/refresh/planning contention—along with the atomic batch-reservation
-fix that reduced `W1 satellite` healthy installed misses from 1/19 / 0/19 to
-0/19 in both After runs (`19/25` complete installed in both, crowded-sky max
-down from 5.077 s / 4.662 s to 1.868 s / 2.699 s, healthy installed max
-1.989 s / 2.877 s, and mean process CPU down from 204.88 s to 191.13 s),
-`W2 satellite` healthy misses (both installed and strict combined-with-survey)
-from 3/19 / 6/19 to 0/19 in both After runs (`19/25` complete, installed
-terminal max down from 6.583 s / 12.584 s to 3.256 s / 3.260 s, healthy and
-crowded-sky max down to 2.440 s / 2.486 s, process CPU down from
-250.44 s / 361.83 s to 231.70 s / 228.93 s, `VmHWM` down from
-1.530 / 1.619 GiB to 1.455 / 1.458 GiB, centered `closureToBaseMs` down from
-2.645 s / 3.963 s to 2.594 s / 2.759 s, and `0` incomplete survey batches
-across all 96 W2 satellite surveys), and `W2 baseline` healthy misses from
-3/25 to 0/25 (while pre-existing W1 batched-survey `IncompleteInterval`
-occurrences and host-dependent `VmHWM` headroom remain tracked). The short
-installed runs and code audit below document the earlier baseline gap.
+now adds 16 interleaved paired W1/W2 measurements (two independent Before and
+two independent After repeat runs on all four arms: `W1 baseline`,
+`W1 satellite`, `W2 baseline`, and `W2 satellite`) combining installed stock
+Silo (`MINIO_FS_OSYNC=on`, `DOTNET_gcServer=1`), the full 16,754-object orbital
+survey, crowded-sky 64-track/48-candidate limits, six deliberately degraded
+exposures, and ordinary retention/refresh/planning contention—along with the
+atomic batch-reservation fix that eliminated crowded-sky deadline misses across
+all four arms: reducing `W2 baseline` healthy misses from 7/25 / 3/25 to 0/25
+in both After runs (crowded-sky max down from 13.805 s / 7.241 s to 2.528 s /
+2.152 s, managed allocations down from 54.19 / 44.68 GiB to 40.07 / 41.92 GiB,
+process CPU down from 285.51 s / 180.74 s to 192.26 s / 175.40 s, and `VmHWM`
+down from 1.417 / 1.368 GiB to 1.357 / 1.313 GiB), `W2 satellite` healthy
+misses (both installed and strict combined-with-survey) from 4/19 / 3/19 to
+0/19 in both After runs (`19/25` complete, installed terminal max down from
+7.028 s / 6.869 s to 3.491 s / 3.185 s, crowded-sky max down to 2.681 s /
+2.384 s, managed allocations down from 86.28 / 80.87 GiB to 76.83 / 76.89 GiB,
+process CPU down from 257.67 s / 223.91 s to 243.97 s / 222.33 s, and `0/88`
+incomplete scored surveys across all four W2 satellite runs), `W1 baseline`
+crowded-sky max from 4.745 s / 4.003 s to 1.374 s / 1.985 s (`0/25` misses in
+all runs), and `W1 satellite` crowded-sky max from 3.885 s / 3.854 s to
+2.003 s / 1.771 s (`0/19` healthy deadline misses in both After runs; After R1
+recorded two sub-1.62 s `ClippedTrack` horizon-crossing assessments on ordinals
+`13` and `26`, while survey-specific `IncompleteInterval` dropped from `6/44`
+Before to `3/44` After, and direct centered stage instrumentation isolated
+actual base publication work to `11.5–30.3 ms` across all eight After runs).
+Pre-existing W1 batched-survey `IncompleteInterval` occurrences and
+host-dependent `VmHWM` headroom remain tracked. The short installed runs and
+code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with

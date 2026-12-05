@@ -139,6 +139,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             }
 
             var inExternalCaller = new AsyncLocal<bool>();
+            var inRegistrationSource = new AsyncLocal<bool>();
+            var centeredStages = new SiloStockStoreTests.CadenceCenteredStageTracker(journalPath, token);
             using var refreshHandler = new GatedOrbitalRefreshHandler(HttpStatusCode.TooManyRequests);
             using var weatherHandler = new OfflineSpaceWeatherHandler();
             SiloStockStoreTests.CadenceStore? observedStore = null;
@@ -159,12 +161,29 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 services.AddSingleton(provider => causalReader = new CombinedCausalReader(
                     provider.GetRequiredService<RetainedCausalSatelliteInputReader>(), OrdinalForExposure));
                 services.AddSingleton<ICausalSatelliteInputReader>(provider => provider.GetRequiredService<CombinedCausalReader>());
+                services.AddSingleton<CenteredWindowRuntimeJournal>();
+                services.AddSingleton<ICenteredWindowJournal>(provider => new ObservingCenteredWindowJournal(
+                    provider.GetRequiredService<CenteredWindowRuntimeJournal>(), centeredStages));
+                services.AddSingleton<CenteredWindowRetainedRegistrationSource>();
+                services.AddSingleton<ICenteredWindowRegistrationSource>(provider => new ObservingCenteredRegistrationSource(
+                    provider.GetRequiredService<CenteredWindowRetainedRegistrationSource>(), centeredStages, inRegistrationSource));
+                services.AddSingleton<IExposureProductReader>(provider => new ObservingExposureProductReader(
+                    provider.GetRequiredService<CenteredExposureProductReader>(), centeredStages, inRegistrationSource));
+                services.AddSingleton<CenteredViewProducer>();
+                services.AddSingleton<ICenteredViewProducer>(provider => new ObservingCenteredViewProducer(
+                    provider.GetRequiredService<CenteredViewProducer>(), centeredStages));
                 services.AddHttpClient(CelesTrakGpSource.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => refreshHandler);
                 services.AddHttpClient(SwpcSource.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => weatherHandler);
             }, settings, root, _ => configuration).ConfigureAwait(false);
 
             using var scope = fixture.CreateCameraAgentScope();
             var services = scope.ServiceProvider;
+            var centeredViews = services.GetRequiredService<SqliteCenteredViews>();
+            centeredViews.BeforeResolveMissingCenterWriteForTest = _ =>
+            {
+                centeredStages.OnBeforeResolveMissingCenterWrite();
+                return null;
+            };
             var loadedConfig = await services.GetRequiredService<ICameraAgentConfigurationLoader>().LoadAsync(token).ConfigureAwait(false);
             services.GetRequiredService<ICaptureProcessingPipelineFactory>().CreateGraph(loadedConfig).DisposeSteps();
             currentProjection = RigProjectionContextFactory.Create(loadedConfig.Rig);
@@ -225,6 +244,9 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             var scenarioSha = CaptureContractJson.ComputeCanonicalJsonSha256(scenario);
             var storeAtStart = observedStore.ReadTotals();
             var cpuAtStart = process.TotalProcessorTime;
+            var userCpuAtStart = process.UserProcessorTime;
+            var privilegedCpuAtStart = process.PrivilegedProcessorTime;
+            var gcPauseAtStart = GC.GetTotalPauseDuration();
             var allocatedAtStart = GC.GetTotalAllocatedBytes(precise: true);
             var gc0AtStart = GC.CollectionCount(0);
             var gc1AtStart = GC.CollectionCount(1);
@@ -321,7 +343,7 @@ public sealed class SatelliteCadenceCombinedQualificationTests
 
             var frames = Enumerable.Range(1, CaptureCount).Select(ordinal =>
                 observer.ObserveFrameAsync(arrivals, ordinal, satellites ? surveyQueue.Writer : null, observe.Token)).ToArray();
-            var centered = observer.ObserveCenteredAsync(shortReader, arrivals, centeredObservation.Token);
+            var centered = observer.ObserveCenteredAsync(shortReader, arrivals, centeredStages, centeredObservation.Token);
             var samples = new List<CombinedSample> { initialSample };
             var sampling = observer.SampleUntilCancelledAsync(samples, observe.Token);
             var contention = RunContentionAsync(services, arrivals, clock, refreshHandler, weatherHandler,
@@ -364,6 +386,10 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 var gc1 = GC.CollectionCount(1) - gc1AtStart;
                 var gc2 = GC.CollectionCount(2) - gc2AtStart;
                 var cpu = process.TotalProcessorTime - cpuAtStart;
+                var userCpu = process.UserProcessorTime - userCpuAtStart;
+                var privilegedCpu = process.PrivilegedProcessorTime - privilegedCpuAtStart;
+                var gcPause = GC.GetTotalPauseDuration() - gcPauseAtStart;
+                var centeredWorkCounters = await ReadCenteredWorkCountersAsync(journalPath, token).ConfigureAwait(false);
                 var added = await SiloStockStoreTests.ReadCadenceBucketAsync(admin, binding.Bucket, token).ConfigureAwait(false) - bucketAtStart;
                 var vmHwmBytes = ReadLinuxVmHwmBytes();
 
@@ -403,9 +429,10 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 }
 
                 var report = BuildReport(armName, color, satellites, manifestSha, completed, surveys, window, samples, drain,
-                    added, storeTotals, cpu, allocated, gc0, gc1, gc2, vmHwmBytes, observer.QueueBusyReads, observer.RawBusyReads,
-                    verifiedRawCount, causalReader.CancelledReadDuration, retainedRecheckId, retainedRecheckOrdinal,
-                    retainedRecheckSceneCase, contentionJobs, metrics);
+                    added, storeTotals, cpu, userCpu, privilegedCpu, gcPause, allocated, allocatedAtStart, gc0, gc1, gc2, vmHwmBytes,
+                    centeredWorkCounters, observer.QueueBusyReads, observer.RawBusyReads, verifiedRawCount,
+                    causalReader.CancelledReadDuration, retainedRecheckId, retainedRecheckOrdinal, retainedRecheckSceneCase,
+                    contentionJobs, metrics);
                 LogReport(report);
 
                 if (evidenceDir is not null)
@@ -425,6 +452,7 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             }
             finally
             {
+                centeredViews.BeforeResolveMissingCenterWriteForTest = null;
                 refreshHandler.Release();
                 surveyQueue.Writer.TryComplete();
                 await observe.CancelAsync().ConfigureAwait(false);
@@ -679,11 +707,16 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         SiloStockStoreTests.CadenceBucket added,
         SiloStockStoreTests.CadenceIo io,
         TimeSpan cpu,
+        TimeSpan userCpu,
+        TimeSpan privilegedCpu,
+        TimeSpan gcPause,
         long allocated,
+        long allocatedAtStart,
         int gcGen0,
         int gcGen1,
         int gcGen2,
         long? vmHwmBytes,
+        CenteredWorkCounters centeredWorkCounters,
         int queueBusyReads,
         int rawBusyReads,
         int verifiedRawCount,
@@ -878,7 +911,20 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 centered.Window?.Layers.SingleOrDefault()?.ClosureToDrawable.TotalMilliseconds,
                 centered.Window is { } cw && cw.Layers.SingleOrDefault() is { } layer
                     ? layer.ClosureToDrawable.TotalMilliseconds - cw.ClosureToBase.TotalMilliseconds
-                    : null),
+                    : null)
+            {
+                ClosureToRegistrationPickupMs = centered.Window?.Stages?.ClosureToRegistrationPickupMs,
+                RegistrationWorkMs = centered.Window?.Stages?.RegistrationWorkMs,
+                SettledJournalToObserverMs = centered.Window?.Stages?.SettledJournalToObserverMs,
+                SettledJournalToBaseMs = centered.Window?.Stages?.SettledJournalToBaseMs,
+                SettledToBasePublishStartMs = centered.Window?.Stages?.SettledToBasePublishStartMs,
+                BasePublishWorkMs = centered.Window?.Stages?.BasePublishWorkMs,
+                DurableBaseToObserverMs = centered.Window?.Stages?.DurableBaseToObserverMs,
+                ObserverPollWaitMs = centered.Window?.Stages?.ObserverPollWaitMs,
+                ObserverSiloReopenMs = centered.Window?.Stages?.ObserverSiloReopenMs,
+                SingleBaseAlreadyExistedAtSettled = centered.Window?.Stages?.SingleBaseAlreadyExistedAtSettled,
+                SingleBaseRegisteredBeforeSettledMs = centered.Window?.Stages?.SingleBaseRegisteredBeforeSettledMs
+            },
             new ResourceSummary(
                 drain.TotalMilliseconds,
                 drain <= DrainBudget,
@@ -911,7 +957,25 @@ public sealed class SatelliteCadenceCombinedQualificationTests
                 cancelledRead.TotalMilliseconds,
                 retainedRecheckId,
                 retainedRecheckOrdinal,
-                retainedRecheckSceneCase),
+                retainedRecheckSceneCase)
+            {
+                UserCpuMs = userCpu.TotalMilliseconds,
+                PrivilegedCpuMs = privilegedCpu.TotalMilliseconds,
+                GcTotalPauseMs = gcPause.TotalMilliseconds,
+                AllocatedAtStartBytes = allocatedAtStart,
+                TotalExtractedCandidates = rows.Sum(static r => r.ExtractedCandidates),
+                TotalCompletedSurveys = surveys.Count,
+                CenteredWindowsClosed = centeredWorkCounters.Closed,
+                CenteredWindowsTerminal = centeredWorkCounters.Terminal,
+                CenteredWindowsRegistered = centeredWorkCounters.Registered,
+                CenteredViewBases = centeredWorkCounters.Bases,
+                CenteredViewRevisions = centeredWorkCounters.Revisions,
+                SiloPublishCount = metrics.Durations.TryGetValue("camera_agent.workload.duration/silo_publish/success", out var pub) ? pub.Count : 0,
+                SiloHttpGetCount = metrics.Durations.TryGetValue("silo_http/GET", out var gets) ? gets.Count : 0,
+                SiloHttpPutCount = metrics.Durations.TryGetValue("silo_http/PUT", out var puts) ? puts.Count : 0,
+                SiloHttpHeadCount = metrics.Durations.TryGetValue("silo_http/HEAD", out var heads) ? heads.Count : 0,
+                TransientWorkerCandidateBatches = metrics.Durations.TryGetValue("hvo.transient.worker.duration/causal/candidate", out var batches) ? batches.Count : 0
+            },
             jobs.OrderBy(static j => j.StartOffsetMs).ToArray(),
             telemetry,
             rows);
@@ -943,7 +1007,8 @@ public sealed class SatelliteCadenceCombinedQualificationTests
             $"raw_verified={report.Resources.ExactRawVerified}/{CaptureCount} new_versions={report.Resources.NewObjectVersions} new_bytes={report.Resources.NewObjectBytes} " +
             $"gets={report.Resources.ExactReadSeamGets} heads={report.Resources.ExactReadSeamHeads} busy={report.Resources.QueueBusyReads}/{report.Resources.RawBusyReads} " +
             $"cancelled_read_ms={report.Resources.CancelledReadMs:F1} recheck={report.Resources.RetainedRecheckOrdinal}/{report.Resources.RetainedRecheckSceneCase} " +
-            $"centered={report.Centered.Outcome}/{report.Centered.Kind}/contrib={report.Centered.Contributors}/base={report.Centered.ClosureToBaseMs:F1}/layer={report.Centered.ClosureToReferenceLayerMs:F1}"));
+            $"centered={report.Centered.Outcome}/{report.Centered.Kind}/contrib={report.Centered.Contributors}/base={report.Centered.ClosureToBaseMs:F1}/" +
+            $"pickup={report.Centered.SettledToBasePublishStartMs:F1}/work={report.Centered.BasePublishWorkMs:F1}/obs={report.Centered.DurableBaseToObserverMs:F1}/layer={report.Centered.ClosureToReferenceLayerMs:F1}"));
     }
 
     private sealed class CombinedObserver(
@@ -1158,14 +1223,14 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         }
 
         public async Task<CombinedCentered> ObserveCenteredAsync(SiloStockStoreTests.CadenceReadback reader,
-            SiloStockStoreTests.SustainedArrivals arrivals, CancellationToken token)
+            SiloStockStoreTests.SustainedArrivals arrivals, SiloStockStoreTests.CadenceCenteredStageTracker stageTracker, CancellationToken token)
         {
             SiloStockStoreTests.CadenceCentered? window = null;
             try
             {
                 if (await arrivals.ReadAsync(4, token).ConfigureAwait(false) is null)
                     return new(null, "missing-reference-buffer");
-                window = await reader.ReadCenteredAsync(arrivals.Early, token).ConfigureAwait(false);
+                window = await reader.ReadCenteredAsync(arrivals.Early, token, stageTracker).ConfigureAwait(false);
                 if (!satellites) return new(window, "base-published");
                 var drawable = await ObserveCenteredLayerAsync(window, token).ConfigureAwait(false);
                 return new(window, drawable ? "reference-layer-drawable" : "reference-layer-unavailable");
@@ -1396,9 +1461,184 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         LatencySummary PublicationLayerMs,
         LatencySummary CausalAssociationMs);
 
+    private sealed record CenteredWorkCounters(int Closed, int Terminal, int Registered, int Bases, int Revisions);
+
+    private static async Task<CenteredWorkCounters> ReadCenteredWorkCountersAsync(string journalPath, CancellationToken token)
+    {
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = journalPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false,
+            DefaultTimeout = 5
+        }.ToString();
+        using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(token).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT
+                (SELECT COUNT(*) FROM processing_centered_windows WHERE closure_json IS NOT NULL),
+                (SELECT COUNT(*) FROM processing_centered_windows WHERE terminal = 1),
+                (SELECT COUNT(*) FROM processing_centered_windows WHERE publication_json IS NOT NULL),
+                (SELECT COUNT(*) FROM processing_centered_view_bases),
+                (SELECT COUNT(*) FROM processing_centered_view_revisions);
+            """;
+        using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        Assert.IsTrue(await reader.ReadAsync(token).ConfigureAwait(false));
+        return new(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4));
+    }
+
+    private sealed class ObservingCenteredWindowJournal(
+        ICenteredWindowJournal inner,
+        SiloStockStoreTests.CadenceCenteredStageTracker tracker) : ICenteredWindowJournal
+    {
+        public ValueTask<CenteredWindowJournalSnapshot> ReadWindowEvidenceAsync(
+            SqliteTransaction transaction,
+            CenteredWindowCheckpoint checkpoint,
+            DateTimeOffset cutoffUtc,
+            CancellationToken cancellationToken)
+        {
+            tracker.RecordWindowEvidenceRead(checkpoint);
+            return inner.ReadWindowEvidenceAsync(transaction, checkpoint, cutoffUtc, cancellationToken);
+        }
+
+        public async ValueTask PinClosedInputsAsync(
+            SqliteTransaction transaction,
+            CenteredWindowClosure closure,
+            CancellationToken cancellationToken)
+        {
+            await inner.PinClosedInputsAsync(transaction, closure, cancellationToken).ConfigureAwait(false);
+            tracker.RecordJournalWindowClosed(closure.Center.Input?.Key.CaptureId, closure.Schedule.Identity);
+        }
+
+        public async ValueTask ReleaseWindowInputsAsync(
+            SqliteTransaction transaction,
+            string windowIdentity,
+            CancellationToken cancellationToken)
+        {
+            await inner.ReleaseWindowInputsAsync(transaction, windowIdentity, cancellationToken).ConfigureAwait(false);
+            tracker.RecordJournalWindowSettled(windowIdentity);
+        }
+    }
+
+    private sealed class ObservingCenteredRegistrationSource(
+        ICenteredWindowRegistrationSource inner,
+        SiloStockStoreTests.CadenceCenteredStageTracker tracker,
+        AsyncLocal<bool> inRegistrationSource) : ICenteredWindowRegistrationSource
+    {
+        public async ValueTask<CenteredStackQualifiedExposure?> ReadLinearAsync(
+            ExposureKey key, ProcessingArtifact linear, CancellationToken cancellationToken)
+        {
+            tracker.RecordRegistrationPickup(key.CaptureId);
+            var prior = inRegistrationSource.Value;
+            inRegistrationSource.Value = true;
+            try
+            {
+                return await inner.ReadLinearAsync(key, linear, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                inRegistrationSource.Value = prior;
+            }
+        }
+
+        public async ValueTask<ExposureInputV1?> ReadExposureAsync(ExposureKey key, CancellationToken cancellationToken)
+        {
+            tracker.RecordRegistrationPickup(key.CaptureId);
+            var prior = inRegistrationSource.Value;
+            inRegistrationSource.Value = true;
+            try
+            {
+                return await inner.ReadExposureAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                inRegistrationSource.Value = prior;
+            }
+        }
+
+        public async ValueTask<ProcessingArtifact?> ReadArtifactAsync(
+            ExposureKey exposure, CenteredStackArtifactPin pin, CancellationToken cancellationToken)
+        {
+            tracker.RecordRegistrationPickup(exposure.CaptureId);
+            var prior = inRegistrationSource.Value;
+            inRegistrationSource.Value = true;
+            try
+            {
+                return await inner.ReadArtifactAsync(exposure, pin, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                inRegistrationSource.Value = prior;
+            }
+        }
+    }
+
+    private sealed class ObservingExposureProductReader(
+        IExposureProductReader inner,
+        SiloStockStoreTests.CadenceCenteredStageTracker tracker,
+        AsyncLocal<bool> inRegistrationSource) : IExposureProductReader
+    {
+        public ValueTask<ExposureInputV1?> ReadExposureAsync(ExposureKey key, CancellationToken cancellationToken) =>
+            inner.ReadExposureAsync(key, cancellationToken);
+
+        public ValueTask<LinearExposureLookup?> ReadLinearAsync(ExposureKey key, CancellationToken cancellationToken)
+        {
+            if (!inRegistrationSource.Value)
+                tracker.RecordBasePublishStart(windowIdentity: null, captureId: key.CaptureId);
+            return inner.ReadLinearAsync(key, cancellationToken);
+        }
+
+        public ValueTask<ExposureProductLookup?> ReadProductAsync(
+            ExposureKey key, ExposureProductSlot slot, CancellationToken cancellationToken) =>
+            inner.ReadProductAsync(key, slot, cancellationToken);
+
+        public ValueTask<IReadOnlyList<ExposureProductLookup>> ReadProductsAfterAsync(
+            CameraKey camera, long afterRevision, int maximumCount, CancellationToken cancellationToken) =>
+            inner.ReadProductsAfterAsync(camera, afterRevision, maximumCount, cancellationToken);
+    }
+
+    private sealed class ObservingCenteredViewProducer(
+        ICenteredViewProducer inner,
+        SiloStockStoreTests.CadenceCenteredStageTracker tracker) : ICenteredViewProducer
+    {
+        public ValueTask<CenteredView?> PublishSingleAsync(
+            CenteredViewStream stream, Guid executionId, long referenceOrder, LinearExposureLookup result,
+            CenteredViewPreviewOptions options, CancellationToken cancellationToken = default) =>
+            inner.PublishSingleAsync(stream, executionId, referenceOrder, result, options, cancellationToken);
+
+        public async ValueTask<CenteredView?> PublishRegisteredStackAsync(
+            CenteredViewStream stream, string windowIdentity, Guid registrationEvidenceArtifactId,
+            IExposureProductReader exposureProducts, CenteredViewPreviewOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            tracker.RecordBasePublishStart(windowIdentity, captureId: null);
+            var view = await inner.PublishRegisteredStackAsync(
+                stream, windowIdentity, registrationEvidenceArtifactId, exposureProducts, options, cancellationToken)
+                .ConfigureAwait(false);
+            if (view is not null)
+                tracker.RecordDurableBaseCommitted(windowIdentity);
+            return view;
+        }
+    }
+
     private sealed record CenteredSummary(string Outcome, string? Kind, int Contributors, string? LaterSlotState,
         double? ArrivalToClosureMs, double? ClosureToSettledMs, double? SettledToBaseMs,
-        double? ClosureToBaseMs, double? ArrivalToBaseMs, double? ClosureToReferenceLayerMs, double? BaseToReferenceLayerMs);
+        double? ClosureToBaseMs, double? ArrivalToBaseMs, double? ClosureToReferenceLayerMs, double? BaseToReferenceLayerMs)
+    {
+        public double? ClosureToRegistrationPickupMs { get; init; }
+        public double? RegistrationWorkMs { get; init; }
+        public double? SettledJournalToObserverMs { get; init; }
+        public double? SettledJournalToBaseMs { get; init; }
+        public double? SettledToBasePublishStartMs { get; init; }
+        public double? BasePublishWorkMs { get; init; }
+        public double? DurableBaseToObserverMs { get; init; }
+        public double? ObserverPollWaitMs { get; init; }
+        public double? ObserverSiloReopenMs { get; init; }
+        public bool? SingleBaseAlreadyExistedAtSettled { get; init; }
+        public double? SingleBaseRegisteredBeforeSettledMs { get; init; }
+    }
 
     private sealed record ResourceSummary(
         double DrainMs,
@@ -1432,7 +1672,25 @@ public sealed class SatelliteCadenceCombinedQualificationTests
         double CancelledReadMs,
         string? RetainedRecheckAssessmentId,
         int? RetainedRecheckOrdinal,
-        string? RetainedRecheckSceneCase);
+        string? RetainedRecheckSceneCase)
+    {
+        public double UserCpuMs { get; init; }
+        public double PrivilegedCpuMs { get; init; }
+        public double GcTotalPauseMs { get; init; }
+        public long AllocatedAtStartBytes { get; init; }
+        public int TotalExtractedCandidates { get; init; }
+        public int TotalCompletedSurveys { get; init; }
+        public int CenteredWindowsClosed { get; init; }
+        public int CenteredWindowsTerminal { get; init; }
+        public int CenteredWindowsRegistered { get; init; }
+        public int CenteredViewBases { get; init; }
+        public int CenteredViewRevisions { get; init; }
+        public int SiloPublishCount { get; init; }
+        public int SiloHttpGetCount { get; init; }
+        public int SiloHttpPutCount { get; init; }
+        public int SiloHttpHeadCount { get; init; }
+        public int TransientWorkerCandidateBatches { get; init; }
+    }
 
     private sealed record TelemetrySummary(string Operation, int Count, double TotalMs, double? P50Ms, double? P95Ms, double? MaxMs);
 

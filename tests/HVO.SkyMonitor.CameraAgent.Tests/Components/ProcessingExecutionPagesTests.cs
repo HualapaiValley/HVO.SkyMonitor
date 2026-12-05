@@ -730,7 +730,7 @@ public sealed class ProcessingExecutionPagesTests
         {
             new("frame-staged", null, "succeeded", "raw_captures", Now),
             new("causal-scan", null, "succeeded", "transient_worker_frames", Now.AddSeconds(1)),
-            new("causal-history-retired", null, "optional-pressure", "raw_capture_stage_events", Now.AddSeconds(2))
+            new("causal-history-retired", null, "optional-pressure", "transient_worker_frames", Now.AddSeconds(2))
         };
         var cut = context.Render<ExecutionRunDiagram>(parameters => parameters
             .Add(component => component.Nodes, [])

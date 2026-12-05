@@ -2852,7 +2852,7 @@ public sealed partial class TransientWorkerRuntimeTests
     }
 
     [TestMethod]
-    public async Task Edge_IdleHistoryRetirement_LogsEvent2252OnlyAfterCommitAndNotOnRollback()
+    public async Task Edge_IdleHistoryRetirement_CommitAsyncRollbackSkipsAndLogsEvent2252AfterDurableCommit()
     {
         var root = Path.Combine(
             Path.GetTempPath(),
@@ -2924,10 +2924,45 @@ public sealed partial class TransientWorkerRuntimeTests
                     DurableIngressUtc: durableIngressUtc);
             }
 
-            var logRecorder = new IdleHistoryLogRecorder();
-            var dbPath = Path.Combine(root, "journal", "raw-ingress.db");
+            static (long StageEventCount, long RetiredHold, long IncomingCaptureCount) ReadCommittedRetirementStateOnSeparateConnection(string targetDbPath)
+            {
+                var builder = new SqliteConnectionStringBuilder
+                {
+                    DataSource = targetDbPath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Cache = SqliteCacheMode.Private,
+                    Pooling = false,
+                    DefaultTimeout = 5
+                };
+                using var separate = new SqliteConnection(builder.ToString());
+                separate.Open();
+                using var command = separate.CreateCommand();
+                command.CommandText = """
+                    SELECT
+                        (SELECT COUNT(*) FROM raw_capture_stage_events WHERE stage_key = 'causal-history-retired' AND state = 'optional-pressure'),
+                        (SELECT retention_hold FROM raw_captures WHERE capture_sequence = 1),
+                        (SELECT COUNT(*) FROM raw_captures WHERE capture_sequence = 3);
+                    """;
+                using var reader = command.ExecuteReader();
+                Assert.IsTrue(reader.Read());
+                return (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
+            }
 
-            // 1. Rollback before transaction commit must NOT emit EventId 2252 and must preserve idle history.
+            var dbPath = Path.Combine(root, "journal", "raw-ingress.db");
+            var activeDbPath = dbPath;
+            var committedVisibilityChecks = new List<(string DbPath, long StageEventCount, long RetiredHold, long IncomingCaptureCount)>();
+            var logRecorder = new IdleHistoryLogRecorder(eventId =>
+            {
+                if (eventId.Id == 2252)
+                {
+                    // Open a separate SQLite connection from inside the EventId 2252 callback so any
+                    // pre-commit log placement is immediately caught by SQLite transaction isolation.
+                    var state = ReadCommittedRetirementStateOnSeparateConnection(activeDbPath);
+                    committedVisibilityChecks.Add((activeDbPath, state.StageEventCount, state.RetiredHold, state.IncomingCaptureCount));
+                }
+            });
+
+            // 1. CommitAsync rollback before transaction commit must NOT emit EventId 2252 and must preserve idle history.
             var rollbackJournal = new SqliteRawCaptureJournal(
                 dbPath,
                 busyTimeoutSeconds: 5,
@@ -2946,6 +2981,7 @@ public sealed partial class TransientWorkerRuntimeTests
             Assert.IsFalse(
                 logRecorder.Entries.Any(static item => item.EventId.Id == 2252),
                 "EventId 2252 must not be emitted when the journal transaction rolls back.");
+            Assert.IsEmpty(committedVisibilityChecks);
             using (var afterRollback = await OpenAsync(root).ConfigureAwait(false))
             {
                 Assert.AreEqual(2L, await ScalarAsync(
@@ -2962,7 +2998,7 @@ public sealed partial class TransientWorkerRuntimeTests
                     .ConfigureAwait(false));
             }
 
-            // 2. Successful CommitAsync emits EventId 2252 once after commit with accurate counts and bytes.
+            // 2. Successful CommitAsync emits EventId 2252 once AFTER durable commit (verified via separate connection inside callback).
             var commitJournal = new SqliteRawCaptureJournal(
                 dbPath,
                 busyTimeoutSeconds: 5,
@@ -2980,8 +3016,12 @@ public sealed partial class TransientWorkerRuntimeTests
             StringAssert.Contains(commitEvents[0].Message, "204800 bytes", StringComparison.Ordinal);
             StringAssert.Contains(commitEvents[0].Message, "73728-byte capture", StringComparison.Ordinal);
             StringAssert.Contains(commitEvents[0].Message, "350000-byte", StringComparison.Ordinal);
+            Assert.HasCount(1, committedVisibilityChecks);
+            Assert.AreEqual((dbPath, 1L, 0L, 1L), committedVisibilityChecks[0],
+                "EventId 2252 must not fire until the retirement receipt and incoming capture are durably committed.");
 
-            // 3. Successful RecoverAsync on an idle history database also emits EventId 2252 after commit.
+            // 3. Successful RecoverAsync on an idle history database also emits EventId 2252 AFTER durable commit
+            //    (verified via separate SQLite connection inside the callback; RecoverAsync has no pre-commit fault hook).
             var recoverRoot = Path.Combine(root, "recover");
             using (var recoverProvider = CreateProvider(
                        recoverRoot,
@@ -3003,8 +3043,10 @@ public sealed partial class TransientWorkerRuntimeTests
             }
             SqliteConnection.ClearAllPools();
 
+            var recoverDbPath = Path.Combine(recoverRoot, "journal", "raw-ingress.db");
+            activeDbPath = recoverDbPath;
             var recoverJournal = new SqliteRawCaptureJournal(
-                Path.Combine(recoverRoot, "journal", "raw-ingress.db"),
+                recoverDbPath,
                 busyTimeoutSeconds: 5,
                 distributionOptions: distributionOptions,
                 utcNow: time.GetUtcNow,
@@ -3018,6 +3060,9 @@ public sealed partial class TransientWorkerRuntimeTests
             Assert.HasCount(2, allEvents);
             Assert.AreEqual(LogLevel.Information, allEvents[1].Level);
             StringAssert.Contains(allEvents[1].Message, "1 idle transient history frame(s)", StringComparison.Ordinal);
+            Assert.HasCount(2, committedVisibilityChecks);
+            Assert.AreEqual((recoverDbPath, 1L, 0L, 1L), committedVisibilityChecks[1],
+                "RecoverAsync EventId 2252 must not fire until the retirement receipt and recovered capture are durably committed.");
             StringAssert.Contains(allEvents[1].Message, "73728-byte capture", StringComparison.Ordinal);
             using var afterRecover = await OpenAsync(recoverRoot).ConfigureAwait(false);
             Assert.AreEqual(1L, await ScalarAsync(
@@ -3044,7 +3089,7 @@ public sealed partial class TransientWorkerRuntimeTests
         }
     }
 
-    private sealed class IdleHistoryLogRecorder : ILogger
+    private sealed class IdleHistoryLogRecorder(Action<EventId>? onLog = null) : ILogger
     {
         private readonly List<(EventId EventId, LogLevel Level, string Message)> _entries = [];
 
@@ -3064,6 +3109,7 @@ public sealed partial class TransientWorkerRuntimeTests
             Func<TState, Exception?, string> formatter)
         {
             _entries.Add((eventId, logLevel, formatter(state, exception)));
+            onLog?.Invoke(eventId);
         }
     }
 

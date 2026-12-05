@@ -28,6 +28,7 @@ using HVO.SkyMonitor.Common.Configuration;
 using HVO.SkyMonitor.Deployment.Contracts;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -972,11 +973,15 @@ public sealed partial class SiloStockStoreTests
             return id;
         }
 
-        public async Task<CadenceCentered> ReadCenteredAsync(CadenceArrivals arrivals, CancellationToken token)
+        public async Task<CadenceCentered> ReadCenteredAsync(
+            CadenceArrivals arrivals,
+            CancellationToken token,
+            CadenceCenteredStageTracker? stageTracker = null)
         {
             const int center = 4;
             await arrivals.ReadAsync(center, token).ConfigureAwait(false);
             var entry = await ReadAdmissionAsync(center, token).ConfigureAwait(false);
+            stageTracker?.SetCenterCapture(entry.CaptureId);
             var closure = await WaitCadenceAsync(async ct =>
                 await windows.ReadAsync(entry.CaptureId, ct).ConfigureAwait(false) is { ClosureIdentity: not null } window
                     ? window : null, token).ConfigureAwait(false);
@@ -989,6 +994,14 @@ public sealed partial class SiloStockStoreTests
             var settled = await WaitCadenceAsync(async ct => await windows.ReadAsync(entry.CaptureId, ct).ConfigureAwait(false)
                 is { IsTerminal: true } window ? window : null, token).ConfigureAwait(false);
             var settledAt = Stopwatch.GetTimestamp();
+            if (stageTracker is not null)
+            {
+                var settledArchive = await views.ReadArchiveAsync(entry.CaptureId, token).ConfigureAwait(false);
+                var existingSingle = settledArchive.SingleOrDefault(static candidate => candidate.Base.Definition.Kind == CenteredViewKind.Single);
+                stageTracker.RecordSingleBaseStateAtSettled(
+                    existingSingle is not null,
+                    existingSingle is null ? null : (clock.GetUtcNow() - existingSingle.Base.RegisteredUtc).TotalMilliseconds);
+            }
             var current = await WaitCadenceAsync(async ct =>
             {
                 var candidates = await views.ReadArchiveAsync(entry.CaptureId, ct).ConfigureAwait(false);
@@ -998,9 +1011,13 @@ public sealed partial class SiloStockStoreTests
                 if (selected is null || selected.Base.Definition.Kind == CenteredViewKind.Single &&
                     !await views.IsPublishedSingleFallbackAsync(selected.Base, ct).ConfigureAwait(false))
                     return null;
+                stageTracker?.RecordObserverFoundBase();
                 return await views.ReadRevisionAsync(selected.Base.BaseId, selected.InitialRevisionId, ct).ConfigureAwait(false);
             }, token).ConfigureAwait(false);
             var baseVisible = Stopwatch.GetTimestamp();
+            if (stageTracker is not null)
+                await stageTracker.WaitForDurableCommitAsync(TimeSpan.FromMilliseconds(250), token).ConfigureAwait(false);
+            var stages = stageTracker?.BuildSnapshot(settledAt, baseVisible);
             var definition = current.Base.Definition;
             var contributors = definition.Contributors.Select(contributor => contributor.Exposure.Capture.CaptureId).ToArray();
             Assert.AreEqual(entry.CaptureId, definition.Reference.Capture.CaptureId);
@@ -1051,7 +1068,7 @@ public sealed partial class SiloStockStoreTests
             }
             return new(entry.CaptureId, definition.Kind, later.State, arrivalToClosure,
                 Stopwatch.GetElapsedTime(closed, baseVisible), contributors, layers, revisions,
-                Stopwatch.GetElapsedTime(closed, settledAt), Stopwatch.GetElapsedTime(settledAt, baseVisible));
+                Stopwatch.GetElapsedTime(closed, settledAt), Stopwatch.GetElapsedTime(settledAt, baseVisible), stages);
         }
 
         public async Task AssertCenteredExactAsync(CenteredView view, CancellationToken token)
@@ -1194,9 +1211,246 @@ public sealed partial class SiloStockStoreTests
     internal sealed record CadenceFrame(CadenceArrival Arrival, Guid CaptureId, string RawSha256, CadenceRaw Raw,
         CadencePrediction? Prediction, CadenceAssessment? Assessment);
     internal sealed record CadenceLayer(Guid Source, string Revision, TimeSpan ClosureToDrawable);
+    internal sealed record CadenceCenteredStageSnapshot(
+        double? ClosureToRegistrationPickupMs,
+        double? RegistrationWorkMs,
+        double? SettledJournalToObserverMs,
+        double? SettledJournalToBaseMs,
+        double? SettledToBasePublishStartMs,
+        double? BasePublishWorkMs,
+        double? DurableBaseToObserverMs,
+        double? ObserverPollWaitMs,
+        double? ObserverSiloReopenMs,
+        bool? SingleBaseAlreadyExistedAtSettled,
+        double? SingleBaseRegisteredBeforeSettledMs);
+
+    internal sealed class CadenceCenteredStageTracker(string journalDatabasePath, CancellationToken runToken)
+    {
+        private readonly Lock _gate = new();
+        private readonly TaskCompletionSource _durableCommitObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Guid _centerCaptureId;
+        private string? _centerWindowIdentity;
+        private long _closedJournalTs;
+        private long _registrationPickupTs;
+        private long _settledJournalTs;
+        private long _basePublishStartTs;
+        private long _durableBaseCommittedTs;
+        private long _observerFoundBaseTs;
+        private int _watcherStarted;
+        private bool? _singleBaseAlreadyExistedAtSettled;
+        private double? _singleBaseRegisteredBeforeSettledMs;
+
+        public void SetCenterCapture(Guid captureId)
+        {
+            lock (_gate)
+            {
+                _centerCaptureId = captureId;
+            }
+        }
+
+        public void RecordWindowEvidenceRead(CenteredWindowCheckpoint checkpoint)
+        {
+            if (checkpoint.ReferenceCapture?.CaptureId is not { } referenceId)
+                return;
+            lock (_gate)
+            {
+                if (_centerCaptureId != Guid.Empty && referenceId == _centerCaptureId && _centerWindowIdentity is null)
+                    _centerWindowIdentity = checkpoint.Schedule.Identity;
+            }
+        }
+
+        public void RecordJournalWindowClosed(Guid? referenceCaptureId, string windowIdentity, long? timestampOverride = null)
+        {
+            lock (_gate)
+            {
+                if (_centerCaptureId == Guid.Empty || referenceCaptureId != _centerCaptureId)
+                    return;
+                _centerWindowIdentity ??= windowIdentity;
+            }
+            Interlocked.CompareExchange(ref _closedJournalTs, timestampOverride ?? Stopwatch.GetTimestamp(), 0);
+        }
+
+        public void RecordRegistrationPickup(Guid captureId, long? timestampOverride = null)
+        {
+            Guid center;
+            lock (_gate) center = _centerCaptureId;
+            if (center == Guid.Empty || captureId != center || Volatile.Read(ref _closedJournalTs) == 0)
+                return;
+            Interlocked.CompareExchange(ref _registrationPickupTs, timestampOverride ?? Stopwatch.GetTimestamp(), 0);
+        }
+
+        public void RecordJournalWindowSettled(string windowIdentity, long? timestampOverride = null)
+        {
+            string? target;
+            lock (_gate) target = _centerWindowIdentity;
+            if (target is null || !string.Equals(windowIdentity, target, StringComparison.Ordinal))
+                return;
+            var ts = timestampOverride ?? Stopwatch.GetTimestamp();
+            Interlocked.CompareExchange(ref _closedJournalTs, ts, 0);
+            Interlocked.CompareExchange(ref _settledJournalTs, ts, 0);
+        }
+
+        public void RecordBasePublishStart(string? windowIdentity, Guid? captureId, long? timestampOverride = null)
+        {
+            Guid center;
+            string? target;
+            lock (_gate)
+            {
+                center = _centerCaptureId;
+                target = _centerWindowIdentity;
+            }
+            var matchesWindow = windowIdentity is not null && target is not null &&
+                string.Equals(windowIdentity, target, StringComparison.Ordinal);
+            var matchesCenterFallback = captureId is { } id && center != Guid.Empty && id == center &&
+                Volatile.Read(ref _settledJournalTs) != 0;
+            if (!matchesWindow && !matchesCenterFallback)
+                return;
+            Interlocked.CompareExchange(ref _basePublishStartTs, timestampOverride ?? Stopwatch.GetTimestamp(), 0);
+        }
+
+        public void RecordDurableBaseCommitted(string? windowIdentity, long? timestampOverride = null)
+        {
+            if (windowIdentity is not null)
+            {
+                string? target;
+                lock (_gate) target = _centerWindowIdentity;
+                if (target is null || !string.Equals(windowIdentity, target, StringComparison.Ordinal))
+                    return;
+            }
+            if (Interlocked.CompareExchange(ref _durableBaseCommittedTs, timestampOverride ?? Stopwatch.GetTimestamp(), 0) == 0)
+                _durableCommitObserved.TrySetResult();
+        }
+
+        public void OnBeforeResolveMissingCenterWrite()
+        {
+            if (Volatile.Read(ref _basePublishStartTs) == 0 || Volatile.Read(ref _durableBaseCommittedTs) != 0)
+                return;
+            string? windowId;
+            lock (_gate) windowId = _centerWindowIdentity;
+            if (windowId is null || Interlocked.Exchange(ref _watcherStarted, 1) != 0)
+                return;
+
+            _ = Task.Run(async () =>
+            {
+                var connectionString = new SqliteConnectionStringBuilder
+                {
+                    DataSource = journalDatabasePath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Cache = SqliteCacheMode.Private,
+                    Pooling = false,
+                    DefaultTimeout = 1
+                }.ToString();
+                try
+                {
+                    while (!runToken.IsCancellationRequested && Volatile.Read(ref _durableBaseCommittedTs) == 0)
+                    {
+                        try
+                        {
+                            using var connection = new SqliteConnection(connectionString);
+                            await connection.OpenAsync(runToken).ConfigureAwait(false);
+                            using var command = connection.CreateCommand();
+                            command.CommandText = """
+                                SELECT 1
+                                FROM processing_centered_view_window_work
+                                WHERE window_sha256 = $window
+                                  AND live_base_id IS NOT NULL
+                                  AND retry_utc IS NULL
+                                  AND terminal_reason IS NULL
+                                LIMIT 1;
+                                """;
+                            command.Parameters.AddWithValue("$window", windowId);
+                            if (await command.ExecuteScalarAsync(runToken).ConfigureAwait(false) is not null)
+                            {
+                                RecordDurableBaseCommitted(windowId);
+                                return;
+                            }
+                        }
+                        catch (SqliteException error) when (error.SqliteErrorCode is 5 or 6)
+                        {
+                            // Retry quickly on transient writer lock.
+                        }
+                        await Task.Delay(TimeSpan.FromMilliseconds(1), runToken).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (runToken.IsCancellationRequested)
+                {
+                    // Run ended before watcher finished.
+                }
+            }, runToken);
+        }
+
+        public void RecordSingleBaseStateAtSettled(bool alreadyExisted, double? registeredBeforeSettledMs)
+        {
+            lock (_gate)
+            {
+                _singleBaseAlreadyExistedAtSettled = alreadyExisted;
+                _singleBaseRegisteredBeforeSettledMs = registeredBeforeSettledMs;
+            }
+        }
+
+        public void RecordObserverFoundBase(long? timestampOverride = null) =>
+            Interlocked.CompareExchange(ref _observerFoundBaseTs, timestampOverride ?? Stopwatch.GetTimestamp(), 0);
+
+        public async Task WaitForDurableCommitAsync(TimeSpan timeout, CancellationToken token)
+        {
+            if (Volatile.Read(ref _durableBaseCommittedTs) != 0 || Volatile.Read(ref _watcherStarted) == 0)
+                return;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
+            linked.CancelAfter(timeout);
+            try
+            {
+                await _durableCommitObserved.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                // Fallback to observer-found timestamp if the fast watcher did not beat observer readback.
+            }
+        }
+
+        public CadenceCenteredStageSnapshot BuildSnapshot(long settledObservedTs, long baseVisibleTs)
+        {
+            var closedJournal = Volatile.Read(ref _closedJournalTs);
+            var regPickup = Volatile.Read(ref _registrationPickupTs);
+            var settledJournal = Volatile.Read(ref _settledJournalTs);
+            var publishStart = Volatile.Read(ref _basePublishStartTs);
+            var durableCommitted = Volatile.Read(ref _durableBaseCommittedTs);
+            var observerFound = Volatile.Read(ref _observerFoundBaseTs);
+
+            var effectiveDurable = durableCommitted != 0 ? durableCommitted : observerFound;
+            if (effectiveDurable != 0 && observerFound != 0 && effectiveDurable > observerFound)
+                effectiveDurable = observerFound;
+            if (effectiveDurable != 0 && publishStart != 0 && effectiveDurable < publishStart)
+                effectiveDurable = publishStart;
+
+            static double? Elapsed(long start, long end) =>
+                start != 0 && end != 0 ? Stopwatch.GetElapsedTime(start, end).TotalMilliseconds : null;
+
+            bool? singleExisted;
+            double? singleAgeMs;
+            lock (_gate)
+            {
+                singleExisted = _singleBaseAlreadyExistedAtSettled;
+                singleAgeMs = _singleBaseRegisteredBeforeSettledMs;
+            }
+
+            return new(
+                Elapsed(closedJournal, regPickup),
+                Elapsed(regPickup, settledJournal),
+                Elapsed(settledJournal, settledObservedTs),
+                Elapsed(settledJournal, baseVisibleTs),
+                Elapsed(settledJournal, publishStart),
+                Elapsed(publishStart, effectiveDurable),
+                Elapsed(effectiveDurable, baseVisibleTs),
+                Elapsed(effectiveDurable, observerFound),
+                Elapsed(observerFound, baseVisibleTs),
+                singleExisted,
+                singleAgeMs);
+        }
+    }
+
     internal sealed record CadenceCentered(Guid Reference, CenteredViewKind Kind, CenteredWindowSlotState? LaterSlotState,
         TimeSpan? ArrivedToClosure, TimeSpan ClosureToBase, Guid[] Contributors, List<CadenceLayer> Layers, List<CenteredView> Revisions,
-        TimeSpan ClosureToSettled, TimeSpan SettledToBase);
+        TimeSpan ClosureToSettled, TimeSpan SettledToBase, CadenceCenteredStageSnapshot? Stages = null);
     internal sealed record CadenceResources(long Timestamp, long LaneCount, long LaneBytes, int RawCount, long RawBytes,
         long TransientCount, long CandidateCount, int SiloGroups, long SpoolBytes, TimeSpan Oldest, long WorkingSet)
     {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.Imaging;
 using HVO.SkyMonitor.Processing;
@@ -175,6 +176,47 @@ public sealed class SatelliteCadenceCombinedQualificationUnitTests
             Assert.IsLessThanOrEqualTo(VirtualTransientScenarioDefinition.MaximumPrimitiveCount, scenario.SensorTracks.Count);
             Assert.IsGreaterThanOrEqualTo(200, sources);
         }
+    }
+
+    [TestMethod]
+    public void CenteredStageTrackerSeparatesWorkerPickupExecutionAndObserverReadbackAdditively()
+    {
+        var centerCaptureId = Guid.NewGuid();
+        const string windowId = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        var tracker = new SiloStockStoreTests.CadenceCenteredStageTracker("/tmp/unused.db", CancellationToken.None);
+        tracker.SetCenterCapture(centerCaptureId);
+
+        long Ticks(double ms) => (long)Math.Round(ms * Stopwatch.Frequency / 1000d);
+        var t0 = Ticks(10_000);
+        tracker.RecordJournalWindowClosed(centerCaptureId, windowId, t0);
+        tracker.RecordRegistrationPickup(centerCaptureId, t0 + Ticks(450));
+        tracker.RecordJournalWindowSettled(windowId, t0 + Ticks(1_450));
+        tracker.RecordSingleBaseStateAtSettled(alreadyExisted: true, registeredBeforeSettledMs: 9_800d);
+        tracker.RecordBasePublishStart(windowIdentity: null, captureId: centerCaptureId, timestampOverride: t0 + Ticks(2_950));
+        tracker.RecordDurableBaseCommitted(windowId, t0 + Ticks(2_965));
+        tracker.RecordObserverFoundBase(t0 + Ticks(3_010));
+
+        var snapshot = tracker.BuildSnapshot(settledObservedTs: t0 + Ticks(1_485), baseVisibleTs: t0 + Ticks(3_050));
+
+        Assert.AreEqual(450d, snapshot.ClosureToRegistrationPickupMs!.Value, 0.5);
+        Assert.AreEqual(1_000d, snapshot.RegistrationWorkMs!.Value, 0.5);
+        Assert.AreEqual(35d, snapshot.SettledJournalToObserverMs!.Value, 0.5);
+        Assert.AreEqual(1_600d, snapshot.SettledJournalToBaseMs!.Value, 0.5);
+        Assert.AreEqual(1_500d, snapshot.SettledToBasePublishStartMs!.Value, 0.5);
+        Assert.AreEqual(15d, snapshot.BasePublishWorkMs!.Value, 0.5);
+        Assert.AreEqual(85d, snapshot.DurableBaseToObserverMs!.Value, 0.5);
+        Assert.AreEqual(45d, snapshot.ObserverPollWaitMs!.Value, 0.5);
+        Assert.AreEqual(40d, snapshot.ObserverSiloReopenMs!.Value, 0.5);
+        Assert.IsTrue(snapshot.SingleBaseAlreadyExistedAtSettled);
+        Assert.AreEqual(9_800d, snapshot.SingleBaseRegisteredBeforeSettledMs);
+        Assert.AreEqual(
+            snapshot.SettledJournalToBaseMs!.Value,
+            snapshot.SettledToBasePublishStartMs!.Value + snapshot.BasePublishWorkMs!.Value + snapshot.DurableBaseToObserverMs!.Value,
+            0.001);
+        Assert.AreEqual(
+            snapshot.DurableBaseToObserverMs!.Value,
+            snapshot.ObserverPollWaitMs!.Value + snapshot.ObserverSiloReopenMs!.Value,
+            0.001);
     }
 
     public TestContext TestContext { get; set; } = null!;
