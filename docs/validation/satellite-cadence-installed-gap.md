@@ -36,10 +36,19 @@ all runs), and `W1 satellite` crowded-sky max from 3.885 s / 3.854 s to
 2.003 s / 1.771 s (`0/19` healthy deadline misses in both After runs; After R1
 recorded two sub-1.62 s `ClippedTrack` horizon-crossing assessments on ordinals
 `13` and `26`, while survey-specific `IncompleteInterval` dropped from `6/44`
-Before to `3/44` After, and direct centered stage instrumentation isolated
-actual base publication work to `11.5–30.3 ms` across all eight After runs).
-Pre-existing W1 batched-survey `IncompleteInterval` occurrences and
-host-dependent `VmHWM` headroom remain tracked. The short installed runs and
+Before to `3/44` After, and DI-decorator centered stage instrumentation
+observed `11.5–30.3 ms` from base-publish start to durable-commit watcher
+observation across all eight After runs without isolating pure publisher CPU
+work or separating pre-center `N-2`/`N-1` registration reads from worker
+timer/queue wait). Pre-existing W1 batched-survey `IncompleteInterval`
+occurrences, host-dependent `VmHWM` headroom, and the unattributed observed
+residual caveats recorded under the combined report's regression rule—W2
+satellite composite `closureToSettledMs` shift (`+755.8 ms` R1 / `+411.1 ms`
+arm mean), W1 satellite paired managed-allocation increase (`+5.53` /
+`+3.62 GiB`, `+4.57 GiB` arm mean), W2 baseline R2 pre-closure
+`arrivalToClosureMs` variance (`+271.8 ms`), and W1 single-pair process-CPU
+variance (`+6.10 s` W1 baseline R2, `+4.42 s` W1 satellite R1), all observed
+with `0` healthy deadline misses—remain tracked. The short installed runs and
 code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
