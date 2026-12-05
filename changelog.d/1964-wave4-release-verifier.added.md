@@ -1,0 +1,1 @@
+- Operators can verify the exact Wave 4 release assets and attestations and save a private qualification receipt. (#1964)

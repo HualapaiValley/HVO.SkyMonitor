@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
 using SkiaSharp;
@@ -11,6 +12,7 @@ namespace HVO.SkyMonitor.Processing;
 public static class OrbitalTrackPresentation
 {
     public const string LayerKind = "PredictedSatelliteTracks";
+    public const string CenteredLayerKind = "predicted-satellites";
     public const string ProducerVersion = "predicted-satellite-tracks-v1";
     public const string Legend = "PREDICTED SATELLITES - NOT DETECTIONS";
     public const string PartialLegend = "PARTIAL - GAPS / UNCOVERED TIME OMITTED";
@@ -20,7 +22,7 @@ public static class OrbitalTrackPresentation
     public const string PartlyKnownSourceValidityLegend = "SOURCE VALIDITY PARTLY KNOWN";
     public const string ConfiguredGeometryLegend = "CONFIGURED GEOMETRY";
     public const string ZeroEarthOrientationLegend = "ZERO EOP - DIAGNOSTIC";
-    public const int MaximumTracks = 32;
+    public const int MaximumTracks = CaptureOrbitalPredictionInput.MaximumTracks;
     public const int MaximumSamplesPerTrack = 1024;
     public const int MaximumTotalSamples = 8192;
     public const int MaximumLabels = 16;
@@ -68,6 +70,12 @@ public static class OrbitalTrackPresentation
     public static (PresentationLayerPayloadV1 Payload, byte[] SourceFactsJson) CreatePayloadAndSourceFacts(
         int sourceWidth, int sourceHeight, IReadOnlyList<OrbitalExposureTrackV1> tracks,
         IReadOnlyDictionary<OrbitalObjectIdentity, string>? displayNames, bool queryIncomplete)
+        => CreatePayloadAndSourceFacts(sourceWidth, sourceHeight, tracks, displayNames, queryIncomplete, hideObjectLabels: false);
+
+    /// <summary>Allows a retained presentation choice to omit object labels while preserving the required caption.</summary>
+    public static (PresentationLayerPayloadV1 Payload, byte[] SourceFactsJson) CreatePayloadAndSourceFacts(
+        int sourceWidth, int sourceHeight, IReadOnlyList<OrbitalExposureTrackV1> tracks,
+        IReadOnlyDictionary<OrbitalObjectIdentity, string>? displayNames, bool queryIncomplete, bool hideObjectLabels)
     {
         ArgumentNullException.ThrowIfNull(tracks);
         if (sourceWidth is < 1 or > 65_536 || sourceHeight is < 1 or > 65_536 ||
@@ -132,7 +140,7 @@ public static class OrbitalTrackPresentation
                     phase = (phase + Math.Sqrt(dx * dx + dy * dy)) % (Stroke.DashPixels + Stroke.GapPixels);
                 }
             }
-            if (anchor is { } point) anchors.Add((track, point));
+            if (!hideObjectLabels && anchor is { } point) anchors.Add((track, point));
         }
 
         var occupied = new List<SKRect> { Bounds(caption, sourceWidth, sourceHeight) };
@@ -153,9 +161,8 @@ public static class OrbitalTrackPresentation
             {
                 var block = template with { Point = new(x, y) };
                 var bounds = Bounds(block, sourceWidth, sourceHeight);
-                if (!Inside(bounds, sourceWidth, sourceHeight) || occupied.Any(other => Overlaps(other, bounds))) continue;
+                if (!TryReserve(occupied, bounds, sourceWidth, sourceHeight)) continue;
                 texts.Add(block);
-                occupied.Add(bounds);
                 break;
             }
         }
@@ -169,37 +176,23 @@ public static class OrbitalTrackPresentation
 
         // Include names even if a label cannot fit. Returning the exact bytes lets an artifact adapter retain
         // the same inputs the payload hashes, rather than inventing an unrelated source descriptor identity.
-        var sourceFacts = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            ProducerVersion,
-            LayerKind,
-            sourceWidth,
-            sourceHeight,
-            Tracks = ordered.Select(track => new
-            {
-                track.ProductSha256,
-                DisplayName = names.GetValueOrDefault(track.Lineage.ObjectIdentity)
-            }).ToArray()
-        });
+        var sourceFacts = JsonSerializer.SerializeToUtf8Bytes(new SourceFacts(ProducerVersion, LayerKind,
+            sourceWidth, sourceHeight, queryIncomplete, hideObjectLabels,
+            ordered.Select(track => new SourceTrack(track.ProductSha256,
+                names.GetValueOrDefault(track.Lineage.ObjectIdentity))).ToArray()));
         var sourceIdentity = Convert.ToHexString(SHA256.HashData(sourceFacts));
-        if (queryIncomplete)
-        {
-            // A bounded query may stop after complete child tracks. Retain that query qualification too.
-            sourceFacts = JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                ProducerVersion,
-                LayerKind,
-                sourceWidth,
-                sourceHeight,
-                QueryIncomplete = true,
-                Tracks = ordered.Select(track => new
-                { track.ProductSha256, DisplayName = names.GetValueOrDefault(track.Lineage.ObjectIdentity) }).ToArray()
-            });
-            sourceIdentity = Convert.ToHexString(SHA256.HashData(sourceFacts));
-        }
         return (PresentationLayerPayloadJson.Create(sourceIdentity, sourceWidth, sourceHeight,
             markers: markers, segments: segments, textBlocks: texts), sourceFacts);
     }
+
+    private sealed record SourceFacts(string ProducerVersion, string LayerKind,
+        [property: JsonPropertyName("sourceWidth")] int SourceWidth,
+        [property: JsonPropertyName("sourceHeight")] int SourceHeight,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool QueryIncomplete,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ObjectLabelsHidden,
+        IReadOnlyList<SourceTrack> Tracks);
+
+    private sealed record SourceTrack(string ProductSha256, string? DisplayName);
 
     private static bool Compatible(OrbitalExposureTrackV1 a, OrbitalExposureTrackV1 b) =>
         a.RequestedInterval == b.RequestedInterval && a.Observer == b.Observer && a.Geometry == b.Geometry &&
@@ -271,6 +264,49 @@ public static class OrbitalTrackPresentation
 
     private static PresentationTextAppearanceV3 Appearance(int size) => new(new(
         PresentationFontFaceV3.MonoRegular, size, 0, Color, new(3, 8, 14), 950_000, 2_000));
+
+    // Registration, cropping and resize move anchors while the packaged lettering keeps its pixel size.
+    // Reserve space in the final preview across every selectable satellite contributor.
+    internal static HashSet<(int Layer, int Block)> SelectCenteredLabels(
+        IReadOnlyList<PresentationLayerV1> layers, IReadOnlyList<PresentationLayerPayloadV1> payloads)
+    {
+        var occupied = new List<SKRect>();
+        var candidates = new List<(int Layer, int Block)>();
+        for (var layer = 0; layer < layers.Count; layer++)
+        {
+            if (layers[layer].LayerKind != CenteredLayerKind) continue;
+            var payload = payloads[layer];
+            foreach (var marker in payload.Markers)
+            {
+                var r = marker.Radius + 2;
+                occupied.Add(new((float)marker.Center.X - r, (float)marker.Center.Y - r,
+                    (float)marker.Center.X + r, (float)marker.Center.Y + r));
+            }
+            for (var block = 0; block < payload.TextBlocks.Count; block++)
+            {
+                var text = payload.TextBlocks[block];
+                if (text.Anchor == PresentationTextAnchor.Point) candidates.Add((layer, block));
+                else occupied.Add(Bounds(text, payload.WidthPixels, payload.HeightPixels));
+            }
+        }
+        var accepted = new HashSet<(int Layer, int Block)>();
+        foreach (var candidate in candidates)
+        {
+            var payload = payloads[candidate.Layer];
+            var bounds = Bounds(payload.TextBlocks[candidate.Block], payload.WidthPixels, payload.HeightPixels);
+            if (TryReserve(occupied, bounds, payload.WidthPixels, payload.HeightPixels))
+                accepted.Add(candidate);
+            if (accepted.Count == MaximumLabels) break;
+        }
+        return accepted;
+    }
+
+    private static bool TryReserve(List<SKRect> occupied, SKRect bounds, int width, int height)
+    {
+        if (!Inside(bounds, width, height) || occupied.Any(other => Overlaps(other, bounds))) return false;
+        occupied.Add(bounds);
+        return true;
+    }
 
     private static SKRect Bounds(PresentationTextBlockV1 block, int width, int height)
     {

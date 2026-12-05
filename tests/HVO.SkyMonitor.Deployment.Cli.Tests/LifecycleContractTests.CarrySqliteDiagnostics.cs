@@ -13,9 +13,9 @@ public sealed partial class LifecycleContractTests
     [DataRow(true)]
     public async Task PlanCarry_SqliteAbortReasonContainingKeyIsTerminalSafe(bool json)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         var target = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(target, FixtureDump(AutomationStore));
+        ExecuteSql(target, BaselineStateFixture.AutomationCountersSql);
         const string key = "agent\u001b[31m\"";
         SaveDefinition(target, key, 1);
         ExecuteSql(target, "UPDATE automation_definition_revisions SET definition_json='{}';" +

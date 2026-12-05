@@ -6,6 +6,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.TimeSync;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "TimeSync")]
 public sealed class ClockAssessmentTests
 {
     private const string Server = "time.private.example";
@@ -58,6 +59,25 @@ public sealed class ClockAssessmentTests
 
         Assert.AreEqual(expected, assessment.Status);
         Assert.AreEqual(healthy, assessment.IsHealthy);
+    }
+
+    [TestMethod]
+    [DataRow(false, false, ClockSyncStatus.Unverified)]
+    [DataRow(true, false, ClockSyncStatus.InTolerance)]
+    [DataRow(true, true, ClockSyncStatus.Drifting)]
+    public void QualifiedPpsIsUsedOnlyWhenEnabledAndNoServerAnswered(bool enabled, bool serverAnswered, ClockSyncStatus expected)
+    {
+        var gps = GpsTimeStatus.Empty(GpsSignalState.Available) with
+        {
+            PpsOffset = TimeSpan.Zero,
+            PpsUncertainty = TimeSpan.FromMilliseconds(5),
+            PpsMeasuredUtc = Now,
+        };
+        var snapshot = Snapshot(serverAnswered ? TimeSpan.FromSeconds(2) : null, KernelClockStatus.Unknown) with { Gps = gps };
+        var settings = TimeSyncSettings.Default with { Gps = new(enabled, "/dev/ttyUSB0", 9600, true) };
+
+        Assert.IsTrue(gps.CanVerifyClock);
+        Assert.AreEqual(expected, ClockAssessment.Evaluate(settings, snapshot).Status);
     }
 
     [TestMethod]

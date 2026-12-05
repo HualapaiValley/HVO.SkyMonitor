@@ -1,0 +1,1 @@
+- Reduce CameraAgent processing delays and peak memory during concurrent Silo publication and exact-version readback. (#1395)

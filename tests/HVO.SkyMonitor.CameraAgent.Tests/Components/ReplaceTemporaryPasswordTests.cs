@@ -18,6 +18,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Ui")]
 public sealed class ReplaceTemporaryPasswordTests
 {
     private static readonly string[] ExpectedInputNames =
@@ -119,7 +120,7 @@ public sealed class ReplaceTemporaryPasswordTests
         {
             _connection.Open();
             _dbContext = new ApplicationDbContext(
-                new DbContextOptionsBuilder<ApplicationDbContext>().UseSqlite(_connection).Options);
+                CameraAgentDesignTimeDbContextFactory.CreateOptionsBuilder().UseSqlite(_connection).Options);
             Owner = new ApplicationUser
             {
                 Id = "owner",

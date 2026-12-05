@@ -1,10 +1,15 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
 
 namespace HVO.SkyMonitor.Imaging.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "StellarMeasurement")]
 public sealed class StellarSourceMeasurerTests
 {
     public TestContext TestContext { get; set; } = null!;
@@ -384,6 +389,481 @@ public sealed class StellarSourceMeasurerTests
         cancellation.Cancel();
         Assert.ThrowsExactly<OperationCanceledException>(() => StellarSourceMeasurer.Measure(pixels, Valid(pixels.Length), [], 32, 32,
             cancellationToken: cancellation.Token));
+    }
+
+    [TestMethod]
+    public void LegacyV2ReplayOmitsOccupancyAndPreservesDistinctV2AlgorithmIdentity()
+    {
+        const int size = 128;
+        var pixels = Field(size, size);
+        AddGaussian(pixels, size, 64.5, 64.5, 1.2, 1.2, 2000);
+        for (var y = 0; y < size; y++)
+        {
+            for (var x = 0; x < size; x++)
+            {
+                var r = double.Hypot(x + 0.5 - 64.5, y + 0.5 - 64.5);
+                if (r is >= 14.0 and <= 30.0)
+                    pixels[y * size + x] += 1800.0;
+            }
+        }
+        var valid = Valid(pixels.Length);
+        var current = StellarSourceMeasurer.Measure(pixels, valid, [], size, size);
+        var legacy = StellarSourceMeasurer.MeasureLegacyV2(pixels, valid, [], size, size);
+
+        Assert.AreEqual(StellarSourceMeasurer.AlgorithmVersion, current.AlgorithmVersion);
+        Assert.AreEqual("linear-stellar-local-v3", current.AlgorithmVersion);
+        Assert.AreEqual(StellarSourceMeasurer.V2AlgorithmVersion, legacy.AlgorithmVersion);
+        Assert.AreEqual("linear-stellar-local-v2", legacy.AlgorithmVersion);
+        Assert.AreNotEqual(current.SettingsIdentitySha256, legacy.SettingsIdentitySha256);
+        Assert.AreEqual(StellarSourceMeasurer.SettingsIdentity(new(), StellarSourceMeasurer.V2AlgorithmVersion),
+            legacy.SettingsIdentitySha256);
+        CollectionAssert.AreEqual(current.Detections.ToArray(), legacy.Detections.ToArray());
+        var currentRing = current.Exclusions.Single(e => e.ReasonCode == StellarExclusionReasons.ExtendedRegion);
+        var legacyRing = legacy.Exclusions.Single(e => e.ReasonCode == StellarExclusionReasons.ExtendedRegion);
+        Assert.IsNotNull(currentRing.Occupancy);
+        Assert.IsNotNull(currentRing.Occupancy.Subgrid, "61x61 ring coarse 2x2 cells should refine to a 1x1 subgrid.");
+        Assert.IsTrue(currentRing.Occupancy.IsValid(currentRing.Footprint!.Value, currentRing.Peak, currentRing.SampleCount));
+        Assert.IsNull(legacyRing.Occupancy);
+        Assert.AreEqual(currentRing.Footprint, legacyRing.Footprint);
+        Assert.AreEqual(currentRing.Peak, legacyRing.Peak);
+        Assert.AreEqual(currentRing.SampleCount, legacyRing.SampleCount);
+    }
+
+    [TestMethod]
+    public void TwoLevelOccupancyRefinesMegapixelDiagonalStreakAndEnforcesIntegrity()
+    {
+        var fp = new StellarFootprintBounds(100, 100, 1899, 1899);
+        // 1,800-px diagonal streak y == x +/- 2 inside a 1800x1800 box; coarse cells are 40x40, subgrid refines to <= 4x4.
+        var occupancy = StellarFootprintOccupancy.Create(fp, static (x, y) => Math.Abs(x - y) <= 2);
+        Assert.IsGreaterThanOrEqualTo(30, occupancy.CellWidth);
+        Assert.IsNotNull(occupancy.Subgrid);
+        Assert.IsLessThanOrEqualTo(4, occupancy.Subgrid.CellWidth);
+        Assert.IsLessThanOrEqualTo(4, occupancy.Subgrid.CellHeight);
+
+        var onStreak = new PixelPoint(1000.5, 1000.5);
+        var nearby = new PixelPoint(1000.5 + 18.0 * Math.Sqrt(0.5), 1000.5 - 18.0 * Math.Sqrt(0.5));
+        Assert.AreEqual(0.0, occupancy.DistanceSquaredToOccupied(fp, onStreak, 1.0));
+        Assert.IsTrue(double.IsPositiveInfinity(occupancy.DistanceSquaredToOccupied(fp, nearby, 10.0)),
+            "Subgrid must keep a point 18 px off the diagonal streak well outside a 10 px search radius.");
+        Assert.IsTrue(occupancy.IsValid(fp, onStreak, sampleCount: 9000));
+
+        // Integrity rejections (M7):
+        var smallFp = new StellarFootprintBounds(10, 10, 13, 13);
+        var twoCells = StellarFootprintOccupancy.Create(smallFp, static (x, y) => (x == 10 && y == 10) || (x == 13 && y == 13));
+        Assert.IsTrue(twoCells.IsValid(smallFp, new PixelPoint(10.5, 10.5), sampleCount: 2));
+        Assert.IsFalse(twoCells.IsValid(smallFp, new PixelPoint(10.5, 10.5), sampleCount: 1),
+            "1 segmented sample cannot occupy 2 distinct cells.");
+        Assert.IsFalse(twoCells.IsValid(smallFp, new PixelPoint(11.5, 11.5), sampleCount: 2),
+            "Recorded peak outside the occupied mask must be rejected.");
+        Assert.IsFalse(twoCells.IsValid(smallFp, new PixelPoint(10.5, 10.5), sampleCount: 3),
+            "3 samples cannot fit inside 2 occupied 1x1 cells.");
+
+        // Subgrid integrity rejections:
+        Assert.IsFalse(occupancy.IsValid(fp, nearby, sampleCount: 9000),
+            "Recorded peak in an unoccupied sub-cell (even inside an occupied coarse cell) must be rejected.");
+        Assert.IsFalse(occupancy.IsValid(fp, onStreak, sampleCount: 1),
+            "1 segmented sample cannot occupy multiple subgrid cells.");
+        // Tamper a subgrid coarse cell to all zeros while keeping coarse bit set:
+        var zeroSub = occupancy with
+        {
+            Subgrid = occupancy.Subgrid with
+            {
+                BitsBase64 = Convert.ToBase64String(new byte[Convert.FromBase64String(occupancy.Subgrid.BitsBase64).Length])
+            }
+        };
+        Assert.IsFalse(zeroSub.IsValid(fp), "An occupied coarse cell with zero occupied sub-cells must be rejected.");
+
+        // D8-M3 + D8-H1 + D10-M2: standalone 1-arg/3-arg IsValid accepts any physically valid budgeted coarse mask
+        // (including coarse-only masks where whole-product subgrid budget was exhausted), while 4-arg and 5-arg
+        // product-budget validation deterministically enforces exact Subgrid presence/absence against the budget.
+        var strippedSub = occupancy with { Subgrid = null };
+        Assert.IsTrue(strippedSub.IsValid(fp),
+            "Standalone 1-arg validation must accept a physically valid coarse-only budgeted mask.");
+        Assert.IsTrue(strippedSub.IsValid(fp, onStreak, sampleCount: 9000),
+            "Standalone 3-arg validation must accept a physically valid coarse-only budgeted mask.");
+        Assert.IsTrue(occupancy.IsValid(fp, onStreak, sampleCount: 9000, StellarFootprintOccupancy.MaximumSubgridBits));
+        Assert.IsFalse(strippedSub.IsValid(fp, onStreak, sampleCount: 9000, StellarFootprintOccupancy.MaximumSubgridBits),
+            "Product-budget validation must reject stripping Subgrid when refinement fits in budget.");
+        Assert.IsFalse(strippedSub.IsValid(fp, onStreak, sampleCount: 9000,
+            StellarFootprintOccupancy.MaximumCells, StellarFootprintOccupancy.MaximumSubgridBits),
+            "5-arg product-budget validation must reject stripping Subgrid when refinement fits in budget.");
+        Assert.IsTrue(strippedSub.IsValid(fp, onStreak, sampleCount: 9000, subgridBitBudget: 1),
+            "When whole-product subgrid budget is legitimately exhausted (ChooseSubgrid == null), Subgrid == null must validate.");
+        Assert.IsFalse(occupancy.IsValid(fp, onStreak, sampleCount: 9000, subgridBitBudget: 1),
+            "When whole-product subgrid budget is exhausted, an unexpected Subgrid must be rejected.");
+    }
+
+    [TestMethod]
+    public void ProductOccupancyBudgetsAccountForWorstCaseJsonEscapingAndEnforceDeterministicCoarsening()
+    {
+        // 1. WorstCaseSerializedBase64Utf8ByteCount must strictly bound actual System.Text.Json default UTF-8 output
+        //    on the worst-case repeating [0xFB, 0xEF, 0xBE] pattern (which encodes to 100% '+' -> 6-byte \u002B).
+        byte[] allPlusPattern = [0xFB, 0xEF, 0xBE];
+        for (var bitCount = 1; bitCount <= 320; bitCount++)
+        {
+            var rawLength = (bitCount + 7) / 8;
+            var raw = new byte[rawLength];
+            for (var i = 0; i < rawLength; i++)
+                raw[i] = allPlusPattern[i % 3];
+            var serializedLength = JsonSerializer.SerializeToUtf8Bytes(Convert.ToBase64String(raw)).Length - 2; // exclude surrounding quotes
+            var bound = StellarFootprintOccupancy.WorstCaseSerializedBase64Utf8ByteCount(bitCount);
+            Assert.IsGreaterThanOrEqualTo(serializedLength, bound,
+                $"Worst-case Base64 UTF-8 bound must cover actual \\u002B-escaped length for {bitCount} bits.");
+        }
+
+        // 1b. Worst-case per-record serialized UTF-8 byte constants must strictly bound canonical System.Text.Json output.
+        var webJson = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(namingPolicy: null, allowIntegerValues: false) }
+        };
+        var worstDetection = new StellarDetection(
+            StellarDetector.MaximumSupportedCandidates - 1,
+            new PixelPoint(16777215.123456789, 16777215.123456789),
+            1.7976931348623157E+308, 65535.123456789012, 1.2345678901234567E+100, 1.2345678901234567E+100,
+            65535.123456789012, 1.2345678901234567E-100)
+        {
+            CentroidCovariance = new StellarCentroidCovariance(1.2345678901234567E+100, -1.2345678901234567E+100, 1.2345678901234567E+100),
+            CentroidCovarianceStatus = "propagated-noise-trail-moment-saturation-inflated-unvalidated",
+            SignalToNoise = 1.2345678901234567E+100,
+            Conditions = StellarSourceConditions.Saturated | StellarSourceConditions.Trailed | StellarSourceConditions.CovarianceUnavailable,
+            SaturatedSampleCount = int.MaxValue,
+            TrailLengthPixels = 1.2345678901234567E+100,
+            TrailAngleDegrees = -89.999999999999986
+        };
+        Assert.IsLessThanOrEqualTo(StellarFootprintOccupancy.WorstCaseBytesPerDetection,
+            JsonSerializer.SerializeToUtf8Bytes(worstDetection, webJson).Length + 1);
+        var worstExclusion = new StellarMeasurementExclusion(
+            new PixelPoint(16777215.5, 16777215.5), 65535.123456789012, StellarDetector.MaximumSupportedPixels,
+            StellarExclusionReasons.BackgroundUnavailable)
+        {
+            Footprint = new StellarFootprintBounds(16777215, 16777215, 16777215, 16777215)
+        };
+        Assert.IsLessThanOrEqualTo(StellarFootprintOccupancy.WorstCaseBytesPerExclusionFixed,
+            JsonSerializer.SerializeToUtf8Bytes(worstExclusion, webJson).Length + 1);
+
+        // 2. Across worst-case (detections, exclusions) pairs up to MaximumSupportedCandidates, projected worst-case
+        //    payload (including all-'+' coarse masks and all-'+' subgrids) must stay <= MaximumProductPayloadBytes
+        //    and retain positive CoarseCellBudget at DefaultReservedEnvelopeBytes.
+        var tileBounds = new StellarFootprintBounds(8, 8, 55, 49); // 48x42
+        var streakBounds = new StellarFootprintBounds(16, 16, 3055, 3055); // 3040x3040
+        (int Detections, int Exclusions, StellarFootprintBounds Shape)[] regimes =
+        [
+            (0, 4096, tileBounds),
+            (0, 4096, streakBounds),
+            (2048, 2048, tileBounds),
+            (2048, 2048, streakBounds),
+            (3840, 256, streakBounds),
+            (4088, 8, streakBounds),
+            (4095, 1, streakBounds)
+        ];
+        foreach (var (detections, exclusions, shape) in regimes)
+        {
+            var footprints = Enumerable.Repeat(shape, exclusions).ToArray();
+            var budget = StellarFootprintOccupancy.ComputeProductBudgets(detections, exclusions, footprints);
+            Assert.IsGreaterThan(0, budget.CoarseCellBudget);
+
+            var sampleOccupancy = StellarFootprintOccupancy.Create(
+                shape,
+                (x, y) => x == shape.MinX && y == shape.MinY,
+                budget.CoarseCellBudget,
+                budget.SubgridBitBudget);
+            var worstCoarse = (long)exclusions * (StellarFootprintOccupancy.WorstCaseCoarseOccupancyWrapperBytes +
+                StellarFootprintOccupancy.WorstCaseSerializedBase64Utf8ByteCount(sampleOccupancy.Columns * sampleOccupancy.Rows));
+            var refinable = sampleOccupancy.CellWidth > 1 || sampleOccupancy.CellHeight > 1 ? exclusions : 0;
+            var worstSubgrid = refinable > 0 && budget.SubgridBitBudget > 0
+                ? (long)refinable * (StellarFootprintOccupancy.WorstCaseSubgridWrapperBytes +
+                    StellarFootprintOccupancy.WorstCaseSerializedBase64Utf8ByteCount(budget.SubgridBitBudget))
+                : 0L;
+            var projectedTotal = StellarFootprintOccupancy.DefaultReservedEnvelopeBytes
+                + (long)detections * StellarFootprintOccupancy.WorstCaseBytesPerDetection
+                + (long)exclusions * StellarFootprintOccupancy.WorstCaseBytesPerExclusionFixed
+                + worstCoarse
+                + worstSubgrid;
+            Assert.IsLessThanOrEqualTo(StellarFootprintOccupancy.MaximumProductPayloadBytes, projectedTotal,
+                $"Worst-case all-'+' serialized total must stay <= 4 MiB for D={detections}, E={exclusions} (got {projectedTotal}).");
+        }
+
+        // 3. D10-M2 + D8-M3: Producer-generated budgeted 16x14 (3x3) coarse masks pass standalone 1-arg IsValid(footprint),
+        //    standalone 3-arg IsValid(footprint, peak, sampleCount), AND exact 5-arg IsValid, while corrupt standalone
+        //    masks still fail and 5-arg IsValid rejects artificially coarsened grids on small products.
+        var budget4096 = StellarFootprintOccupancy.ComputeProductBudgets(
+            0, 4096, Enumerable.Repeat(tileBounds, 4096).ToArray());
+        Assert.IsLessThan(StellarFootprintOccupancy.MaximumCells, budget4096.CoarseCellBudget);
+        var coarsened = StellarFootprintOccupancy.Create(
+            tileBounds,
+            static (x, y) => x == 8 || x == 55 || y == 8 || y == 49 || (x - 8) % 10 != 6,
+            budget4096.CoarseCellBudget,
+            budget4096.SubgridBitBudget);
+        Assert.AreEqual(16, coarsened.Columns);
+        Assert.AreEqual(14, coarsened.Rows);
+        Assert.AreEqual(3, coarsened.CellWidth);
+        Assert.AreEqual(3, coarsened.CellHeight);
+        Assert.IsNull(coarsened.Subgrid);
+        Assert.IsTrue(coarsened.IsValid(tileBounds),
+            "Standalone 1-arg IsValid must accept a producer-generated budgeted 16x14 coarse mask.");
+        Assert.IsTrue(coarsened.IsValid(tileBounds, new PixelPoint(8.5, 8.5), 1856),
+            "Standalone 3-arg IsValid must accept a producer-generated budgeted 16x14 coarse mask.");
+        Assert.IsTrue(coarsened.IsValid(tileBounds, new PixelPoint(8.5, 8.5), 1856,
+            budget4096.CoarseCellBudget, budget4096.SubgridBitBudget));
+        Assert.IsFalse(coarsened.IsValid(tileBounds, new PixelPoint(8.5, 8.5), 1856,
+            StellarFootprintOccupancy.MaximumCells, StellarFootprintOccupancy.MaximumSubgridBits),
+            "An artificially coarsened grid must be rejected when full resolution fits in budget.");
+
+        // Corrupt standalone masks must still fail both 1-arg and 3-arg IsValid:
+        var tooFewCols = new StellarFootprintOccupancy(15, 14, 3, 3, Convert.ToBase64String(Enumerable.Repeat((byte)0xFF, 27).ToArray()));
+        var tooManyRows = new StellarFootprintOccupancy(16, 15, 3, 3, Convert.ToBase64String(Enumerable.Repeat((byte)0xFF, 30).ToArray()));
+        var oversizedCell = new StellarFootprintOccupancy(1, 14, 49, 3, Convert.ToBase64String([0xFF, 0x3F]));
+        var overMaxCellsFp = new StellarFootprintBounds(0, 0, 48, 42); // 49*43 = 2107 > 2048
+        var overMaxCells = new StellarFootprintOccupancy(49, 43, 1, 1, Convert.ToBase64String(new byte[(2107 + 7) / 8]));
+        var pixelGridWithSubgrid = StellarFootprintOccupancy.Create(new StellarFootprintBounds(0, 0, 3, 3), static (x, y) => x == 0 && y == 0) with
+        {
+            Subgrid = new StellarFootprintSubgridOccupancy(1, 1, Convert.ToBase64String([1]))
+        };
+        Assert.IsFalse(tooFewCols.IsValid(tileBounds));
+        Assert.IsFalse(tooFewCols.IsValid(tileBounds, new PixelPoint(8.5, 8.5), 1856));
+        Assert.IsFalse(tooManyRows.IsValid(tileBounds));
+        Assert.IsFalse(tooManyRows.IsValid(tileBounds, new PixelPoint(8.5, 8.5), 1856));
+        Assert.IsFalse(oversizedCell.IsValid(tileBounds));
+        Assert.IsFalse(oversizedCell.IsValid(tileBounds, new PixelPoint(8.5, 8.5), 1856));
+        Assert.IsFalse(overMaxCells.IsValid(overMaxCellsFp));
+        Assert.IsFalse(pixelGridWithSubgrid.IsValid(new StellarFootprintBounds(0, 0, 3, 3)));
+        Assert.IsFalse(coarsened.IsValid(tileBounds, new PixelPoint(8.5, 8.5), sampleCount: 1),
+            "1 sample cannot occupy 224 coarse cells.");
+        Assert.IsFalse(coarsened.IsValid(tileBounds, new PixelPoint(8.5, 8.5), sampleCount: 48 * 42 + 1),
+            "SampleCount exceeding bounding-box area must fail standalone validation.");
+
+        // 4. Exhausted envelope reserve omits Occupancy cleanly (CoarseCellBudget == 0) in StellarSourceMeasurer.Measure.
+        const int size = 128;
+        var pixels = Field(size, size);
+        for (var y = 0; y < size; y++)
+        {
+            for (var x = 0; x < size; x++)
+            {
+                var r = double.Hypot(x + 0.5 - 64.5, y + 0.5 - 64.5);
+                if (r is >= 14.0 and <= 30.0)
+                    pixels[y * size + x] += 1800.0;
+            }
+        }
+        var exhausted = StellarSourceMeasurer.Measure(
+            pixels, Valid(pixels.Length), [], size, size, options: null,
+            reservedEnvelopeBytes: StellarFootprintOccupancy.MaximumProductPayloadBytes - 64);
+        var omittedRing = exhausted.Exclusions.Single(e => e.ReasonCode == StellarExclusionReasons.ExtendedRegion);
+        Assert.IsNull(omittedRing.Occupancy, "Exhausted envelope reserve must omit Occupancy cleanly.");
+        Assert.IsNotNull(omittedRing.Footprint);
+    }
+
+    [TestMethod]
+    [DataRow("empty", 0, 4096, "f72f623ee098f4ceabcd83674838c61400957a61059a892de9384114d70056cd")]
+    [DataRow("empty", 2, 4096, "788c5c4f49b66887bcd50b9dc1fcf1c4913f53aa4175a008aca79985cd336a01")]
+    [DataRow("clear", 0, 4096, "f72f623ee098f4ceabcd83674838c61400957a61059a892de9384114d70056cd")]
+    [DataRow("clear", 2, 4096, "788c5c4f49b66887bcd50b9dc1fcf1c4913f53aa4175a008aca79985cd336a01")]
+    [DataRow("sparse", 0, 4096, "c2e638d569ef7d986a27ef0dcb0213853098b463063df07d4d8afaca845d3044")]
+    [DataRow("sparse", 1, 4096, "fa36427e81b2618cceb4c1939212df2abd231595504a6a2799873461a6fe851e")]
+    [DataRow("sparse", 2, 4096, SparseDilationDigest)]
+    [DataRow("dense", 0, 4096, "ec8c8de6ad5cc50964b2c4992e92769eb8a90228a0d25ea77729a0068f9dd217")]
+    [DataRow("dense", 2, 4096, DenseDilationDigest)]
+    [DataRow("sparse", 2, 1, "f07acde43ad673fea95b8fdc34cad40221e740a26cc96b200c8b927269901597")]
+    public void OddSizedFrame_MatchesBaselineAfterAnotherFrameUsesScratch(
+        string maskKind, int radius, int maximumCandidates, string baseline)
+    {
+        const int width = 111, height = 95;
+        var (pixels, valid, saturated) = MeasurementFixture(width, height, maskKind);
+        var options = FixtureOptions(radius, maximumCandidates);
+        var originalPixels = pixels.ToArray();
+        var originalValid = valid.ToArray();
+        var originalSaturated = saturated.ToArray();
+
+        // A dense, dilated frame fills scratch with different values and takes different candidate gates.
+        var (primer, primerValid, primerMask) = MeasurementFixture(width, height, "dense");
+        var first = StellarSourceMeasurer.Measure(primer, primerValid, primerMask, width, height, FixtureOptions(2, 4096));
+        var result = StellarSourceMeasurer.Measure(pixels, valid, saturated, width, height, options);
+        AssertBaseline(baseline, result);
+        AssertBaseline(DenseDilationDigest, first);
+
+        if (maximumCandidates == 1)
+        {
+            Assert.AreEqual(StellarMeasurementStatus.CandidateBudgetExceeded, result.Status);
+            Assert.IsEmpty(result.Detections);
+            Assert.IsEmpty(result.Exclusions);
+            AssertBaseline(SparseDilationDigest, StellarSourceMeasurer.Measure(pixels, valid, saturated, width, height, FixtureOptions(2, 4096)));
+        }
+        else
+        {
+            Assert.AreEqual(StellarMeasurementStatus.Completed, result.Status);
+            Assert.HasCount(2, result.Exclusions.Where(exclusion => exclusion.ReasonCode == StellarExclusionReasons.Crowded));
+            Assert.HasCount(1, result.Exclusions.Where(exclusion => exclusion.ReasonCode == StellarExclusionReasons.ImageEdge));
+            if (maskKind == "dense" && radius == 2)
+            {
+                Assert.IsEmpty(result.Detections);
+                Assert.AreEqual(2, result.ExclusionCounts[StellarExclusionReasons.SaturatedExcessive]);
+            }
+            else
+            {
+                Assert.IsNotEmpty(result.Detections);
+            }
+        }
+
+        CollectionAssert.AreEqual(originalPixels, pixels);
+        CollectionAssert.AreEqual(originalValid, valid);
+        CollectionAssert.AreEqual(originalSaturated, saturated);
+    }
+
+    [TestMethod]
+    [DataRow("current", "30351e54576ca696a75555865944e8585751089c9c9f0ae4281111d0d5fb9044")]
+    [DataRow("reserved", "eeb3bc35fb6fbd16586d7cef7023bf56015b187cf8e1ef4d90068e263694f187")]
+    [DataRow("legacy", "8ccc9f3bcda6d095a6011b681a63ab2da638af34c6fa84422dda83d5c38c94be")]
+    public void OverlappingNonSolidExclusionWindows_MatchBaseline(string contract, string baseline)
+    {
+        const int width = 129, height = 113;
+        var pixels = Field(width, height);
+        // Disjoint components with enough overlapping box area to take the full-frame occupancy scan.
+        for (var inset = 6; inset <= 10; inset += 4)
+        {
+            var right = width - inset - 1;
+            var bottom = height - inset - 1;
+            for (var x = inset; x <= right; x++)
+                pixels[inset * width + x] = pixels[bottom * width + x] = 400 - inset;
+            for (var y = inset; y <= bottom; y++)
+                pixels[y * width + inset] = pixels[y * width + right] = 400 - inset;
+        }
+        var valid = Valid(pixels.Length);
+        var options = new StellarMeasurementOptions(MaximumComponentSamples: 100);
+        var result = contract switch
+        {
+            "legacy" => StellarSourceMeasurer.MeasureLegacyV2(pixels, valid, [], width, height, options),
+            "reserved" => StellarSourceMeasurer.Measure(pixels, valid, [], width, height, options,
+                reservedEnvelopeBytes: StellarFootprintOccupancy.MaximumProductPayloadBytes - 64),
+            _ => StellarSourceMeasurer.Measure(pixels, valid, [], width, height, options)
+        };
+
+        AssertBaseline(baseline, result);
+        Assert.HasCount(2, result.Exclusions);
+        foreach (var exclusion in result.Exclusions)
+        {
+            Assert.AreEqual(StellarExclusionReasons.ExtendedRegion, exclusion.ReasonCode);
+            Assert.IsNotNull(exclusion.Footprint);
+            if (contract == "current")
+                Assert.IsNotNull(exclusion.Occupancy?.Subgrid);
+            else
+                Assert.IsNull(exclusion.Occupancy);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true, 16, StellarNoiseEstimator.AdjacentDifferences, "9b0100bd91a141b4e22d13067f933f0d5bf55fb75e90c9ee71f8f60560a24cdc")]
+    [DataRow(false, 16, StellarNoiseEstimator.AdjacentDifferences, "44cbd1935b3df0a8ec4d183e287574553de42f661ff3333c4559c6f2f1ba06ef")]
+    [DataRow(false, 16, StellarNoiseEstimator.ClippedSpread, "441e9c7900b28e879488f203c8819807f7e22b3fbbcd5ee5f988d850c61b99d7")]
+    [DataRow(false, 1024, StellarNoiseEstimator.ClippedSpread, "f7f4e4205d6465caaf7cb4eac6e507d23c93112a90216c6952fa3799e595bf1f")]
+    public void SignedZeroAndTiedBackgroundSamples_MatchBaseline(
+        bool negativeZeroOnly, int tileSize, StellarNoiseEstimator estimator, string baseline)
+    {
+        const int width = 131, height = 115;
+        var pixels = new double[width * height];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                pixels[y * width + x] = negativeZeroOnly || (x / 16 + y / 16) % 3 == 0
+                    ? -0.0
+                    : ((x + 3 * y) % 8) switch { 0 => -2.0, 1 => 2.0, 2 or 3 => -0.0, _ => 0.0 };
+            }
+        }
+        var original = Array.ConvertAll(pixels, BitConverter.DoubleToInt64Bits);
+        var result = Measure(pixels, width, height, options: new(
+            BackgroundTileSizePixels: tileSize, MinimumBackgroundTileSamples: 16, NoiseEstimator: estimator));
+        AssertBaseline(baseline, result);
+        Assert.IsEmpty(result.Detections);
+        if (negativeZeroOnly)
+            Assert.AreEqual(long.MinValue, BitConverter.DoubleToInt64Bits(result.MedianBackground!.Value));
+        CollectionAssert.AreEqual(original, Array.ConvertAll(pixels, BitConverter.DoubleToInt64Bits));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void CanceledMeasurement_ReportsCallerTokenAndAllowsRetry(bool legacy)
+    {
+        const int width = 111, height = 95;
+        var (pixels, valid, saturated) = MeasurementFixture(width, height, "sparse");
+        var options = FixtureOptions(2, 4096);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        StellarMeasurementResult Run(CancellationToken token) => legacy
+            ? StellarSourceMeasurer.MeasureLegacyV2(pixels, valid, saturated, width, height, options, token)
+            : StellarSourceMeasurer.Measure(pixels, valid, saturated, width, height, options, token);
+
+        var exception = Assert.ThrowsExactly<OperationCanceledException>(() => Run(cancellation.Token));
+        Assert.AreEqual(cancellation.Token, exception.CancellationToken);
+        AssertBaseline(legacy ? "66881acd3af10969ff125d5a982579ac3d34afb1d9dfa163a96c455b6f8b6d9d" : SparseDilationDigest, Run(CancellationToken.None));
+    }
+
+    private static StellarMeasurementOptions FixtureOptions(int radius, int maximumCandidates) => new(
+        BackgroundTileSizePixels: 32, MinimumBackgroundTileSamples: 80, SaturationDilationPixels: radius,
+        MaximumCandidateCount: maximumCandidates, MaximumSaturatedSamples: 8,
+        MinimumTrailLengthPixels: 0, ElectronsPerSampleUnit: 2);
+
+    private static (double[] Pixels, bool[] Valid, bool[] Saturated) MeasurementFixture(int width, int height, string maskKind)
+    {
+        var pixels = Field(width, height);
+        var valid = Valid(pixels.Length);
+        var saturated = maskKind == "empty" ? [] : new bool[pixels.Length];
+        Stamp(22, 27, 40);
+        Stamp(45, 36, 50);
+        Stamp(51, 36, 31);
+        Stamp(70, 60, 60);
+        Stamp(88, 30, 35);
+        Stamp(width - 2, height - 2, 30);
+        pixels[48 * width + 94] = 240;
+        valid[29 * width + 90] = false;
+
+        if (maskKind == "dense")
+        {
+            for (var y = 0; y < 32; y++)
+                saturated.AsSpan(y * width, 32).Fill(true);
+            for (var y = 49; y < 69; y++)
+            {
+                for (var x = 65; x < 79; x++)
+                    saturated[y * width + x] = (x + y) % 2 == 0;
+            }
+        }
+        if (maskKind is "sparse" or "dense")
+        {
+            saturated[0] = saturated[width - 1] = saturated[^width] = saturated[^1] = true;
+            saturated[60 * width + 70] = true;
+        }
+        return (pixels, valid, saturated);
+
+        void Stamp(int centerX, int centerY, int scale)
+        {
+            // Exact symmetric intensities, so the baseline is portable across native libm implementations.
+            for (var dy = -1; dy <= 1; dy++)
+            {
+                for (var dx = -1; dx <= 1; dx++)
+                    pixels[(centerY + dy) * width + centerX + dx] += scale * (2 - Math.Abs(dx)) * (2 - Math.Abs(dy));
+            }
+        }
+    }
+
+    private const string DenseDilationDigest = "bf1ecac24fadf76bb1455fec1040a7a84f469587484324b985ea37034e194fd3";
+    private const string SparseDilationDigest = "4b6b2a64cd2b159a0e221bc6d6ee03f39190cdc571bb4870de9c796339e1d35c";
+
+    private static readonly JsonSerializerOptions BitExactJson = new() { Converters = { new DoubleBitsConverter() } };
+
+    private static void AssertBaseline(string expected, StellarMeasurementResult result)
+    {
+        // Snapshots come from 50e4273f. Encode doubles as their IEEE-754 bits, including signed zero.
+        var payload = JsonSerializer.SerializeToUtf8Bytes(result, BitExactJson);
+        Assert.AreEqual(expected, Convert.ToHexStringLower(SHA256.HashData(payload)));
+    }
+
+    private sealed class DoubleBitsConverter : JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options) =>
+            writer.WriteNumberValue(BitConverter.DoubleToInt64Bits(value));
     }
 
     private static StellarMeasurementResult Measure(double[] pixels, int width, int height, bool[]? valid = null,

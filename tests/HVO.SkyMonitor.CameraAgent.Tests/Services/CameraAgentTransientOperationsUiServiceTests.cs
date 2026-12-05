@@ -15,6 +15,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Services;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Services")]
 public sealed class CameraAgentTransientOperationsUiServiceTests
 {
     private static readonly DateTimeOffset Now = new(2026, 9, 30, 4, 0, 0, TimeSpan.Zero);
@@ -65,19 +66,18 @@ public sealed class CameraAgentTransientOperationsUiServiceTests
 
         var result = await CreateService(
                 principal, Authorized(principal), runtime.Object, projection.Object, processing.Object,
-                HostOptions(TransientOperatingMode.Hybrid, required: true), worker)
+                HostOptions(TransientOperatingMode.Edge, required: true), worker)
             .GetOverviewAsync(CancellationToken.None).ConfigureAwait(false);
 
         Assert.IsTrue(result.IsSuccess);
         var view = result.Value!;
         Assert.AreEqual(Now, view.EvaluatedUtc);
-        Assert.AreEqual(TransientOperatingMode.Hybrid, view.Mode);
+        Assert.AreEqual(TransientOperatingMode.Edge, view.Mode);
         Assert.IsTrue(view.Required);
-        Assert.IsTrue(view.CentralIntegrationEnabled);
         Assert.AreEqual(TransientWorkerAvailability.Healthy, view.Worker.Availability);
         Assert.AreEqual(3, view.Worker.PendingFrames);
         Assert.AreEqual("edge-v1", view.Profile.ExtractionProfile);
-        Assert.AreEqual(TransientCandidateExtractionProfiles.EdgeV1, view.Profile.Extraction);
+        Assert.AreEqual(TransientCandidateExtractionProfiles.EdgeCrowdedV1, view.Profile.Extraction);
         Assert.AreEqual(10, view.Profile.CandidateTimeoutMinutes);
         Assert.AreEqual("adjacent-candidate-association-v1", view.Profile.AssociationAlgorithm);
         CollectionAssert.AreEqual(new[] { quiet, newer, older }, view.RecentOutcomes!.ToArray());
@@ -177,7 +177,6 @@ public sealed class CameraAgentTransientOperationsUiServiceTests
             authorization,
             Options.Create(options ?? HostOptions(TransientOperatingMode.Edge, required: false)),
             worker ?? new TransientWorkerState(new FixedTimeProvider(Now)),
-            new TransientCandidateDeliveryState(new FixedTimeProvider(Now)),
             runtime,
             projection,
             processing,
@@ -187,7 +186,6 @@ public sealed class CameraAgentTransientOperationsUiServiceTests
     private static CameraAgentHostOptions HostOptions(TransientOperatingMode mode, bool required) => new()
     {
         TransientDetection = new TransientDetectionOptions { Mode = mode, Required = required },
-        CentralIntegration = new CentralIntegrationOptions { Mode = CentralIntegrationMode.Enabled },
     };
 
     private static TransientCaptureOutcome Outcome(long sequence, int candidates) => new(

@@ -7,7 +7,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly REPO_ROOT
-readonly DURATION="${1:-24h}"
+
+if (( $# > 1 )); then
+    echo "Usage: ${0##*/} [duration]" >&2
+    exit 2
+fi
+readonly DURATION="${1-24h}"
+if [[ ! "$DURATION" =~ ^[1-9][0-9]*(s|m|h)$ ]]; then
+    echo "Duration must be a positive integer followed by s, m, or h." >&2
+    exit 2
+fi
+duration_value="${DURATION%?}"
+case "${DURATION: -1}" in
+    s) duration_limit=86400 ;;
+    m) duration_limit=1440 ;;
+    h) duration_limit=24 ;;
+esac
+# Check the digit count before evaluating the value in Bash arithmetic.
+if (( ${#duration_value} > ${#duration_limit} )) || (( duration_value > duration_limit )); then
+    echo "Duration cannot exceed 24 hours." >&2
+    exit 2
+fi
+
 readonly RESULTS_ROOT="$REPO_ROOT/TestResults/cameraagent-soak"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 readonly RUN_ID
@@ -15,21 +36,8 @@ readonly RUN_ROOT="$RESULTS_ROOT/$RUN_ID"
 readonly CONTAINER_NAME="hvo-cameraagent-soak-$RUN_ID"
 readonly IMAGE_NAME="hvo-cameraagent-soak:local"
 
-if [[ ! "$DURATION" =~ ^[1-9][0-9]*(s|m|h)$ ]]; then
-    echo "Duration must be a positive integer followed by s, m, or h." >&2
-    exit 2
-fi
-duration_value="${DURATION%?}"
-duration_unit="${DURATION: -1}"
-case "$duration_unit" in
-    s) duration_seconds="$duration_value" ;;
-    m) duration_seconds="$((duration_value * 60))" ;;
-    h) duration_seconds="$((duration_value * 3600))" ;;
-esac
-if (( duration_seconds > 86400 )); then
-    echo "Duration cannot exceed 24 hours." >&2
-    exit 2
-fi
+mkdir -p "$RESULTS_ROOT"
+mkdir "$RUN_ROOT"
 
 cleanup() {
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -37,12 +45,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$RUN_ROOT/data"
+mkdir "$RUN_ROOT/data"
 started_utc="$(date -u +%FT%TZ)"
 docker build -t "$IMAGE_NAME" -f "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/Dockerfile" "$REPO_ROOT"
 
 set +e
-timeout --signal=TERM --kill-after=30s "$DURATION" docker run --rm --name "$CONTAINER_NAME" \
+# Reserve 124 for the deadline. The timed shell waits for Docker through TERM shutdown.
+# shellcheck disable=SC2016 # The timed shell expands its own arguments and status.
+timeout --signal=TERM --kill-after=30s "$DURATION" bash -c '
+    trap : TERM
+    status=0
+    docker "$@" || status=$?
+    if (( status == 124 )); then
+        echo "Docker run returned exit code 124." >&2
+        exit 1
+    fi
+    exit "$status"
+' cameraagent-soak run --rm --name "$CONTAINER_NAME" \
     --network none \
     --mount "type=bind,src=$RUN_ROOT/data,dst=/workspaces/HVO.SkyMonitor/data" \
     -e ASPNETCORE_ENVIRONMENT=Development \
@@ -59,7 +78,6 @@ fi
 payload_files="$(find "$RUN_ROOT/data" -type f -name '*.bin' | wc -l)"
 metadata_files="$(find "$RUN_ROOT/data" -type f -path '*/frames/*' -name '*.json' | wc -l)"
 index_entries="$(find "$RUN_ROOT/data" -type f -name '*.jsonl' -exec cat {} + | wc -l)"
-outbox_files="$(find "$RUN_ROOT/data" -type f -path '*/outbox/*' -name '*.json' | wc -l)"
 temporary_files="$(find "$RUN_ROOT/data" -type f -name '*.tmp' | wc -l)"
 storage_bytes="$(du -sb "$RUN_ROOT/data" | cut -f1)"
 jq -n \
@@ -69,10 +87,9 @@ jq -n \
     --argjson payloadFiles "$payload_files" \
     --argjson metadataFiles "$metadata_files" \
     --argjson indexEntries "$index_entries" \
-    --argjson outboxFiles "$outbox_files" \
     --argjson temporaryFiles "$temporary_files" \
     --argjson storageBytes "$storage_bytes" \
-    '{startedUtc:$startedUtc,completedUtc:$completedUtc,requestedDuration:$duration,payloadFiles:$payloadFiles,metadataFiles:$metadataFiles,indexEntries:$indexEntries,outboxFiles:$outboxFiles,temporaryFiles:$temporaryFiles,storageBytes:$storageBytes}' \
+    '{startedUtc:$startedUtc,completedUtc:$completedUtc,requestedDuration:$duration,payloadFiles:$payloadFiles,metadataFiles:$metadataFiles,indexEntries:$indexEntries,temporaryFiles:$temporaryFiles,storageBytes:$storageBytes}' \
     > "$RUN_ROOT/report.json"
 
 jq -e '.payloadFiles > 0 and .payloadFiles == .metadataFiles and .payloadFiles == .indexEntries and .temporaryFiles == 0' \

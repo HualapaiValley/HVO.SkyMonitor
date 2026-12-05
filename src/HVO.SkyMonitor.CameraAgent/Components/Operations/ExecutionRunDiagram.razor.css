@@ -38,7 +38,6 @@
 .graph-node:hover { border-color:#5b708d; }
 .graph-node.selected { border-color:var(--blue); box-shadow:0 0 0 2px rgba(88,166,255,.2),0 14px 30px rgba(0,0,0,.32); }
 .graph-node.selected::before,.graph-node.selected::after { border-color:var(--blue); }
-.graph-node.central { background:linear-gradient(145deg,#1b1930,#101522); }
 .graph-node.transient { border-color:rgba(188,140,255,.42); background:linear-gradient(145deg,#1b1728,#101522); }
 .graph-node.transient.selected { border-color:var(--purple); }
 .node-heading { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:start; gap:.55rem; }

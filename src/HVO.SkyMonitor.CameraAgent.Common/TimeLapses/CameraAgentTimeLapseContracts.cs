@@ -1,4 +1,3 @@
-using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.Processing;
@@ -19,9 +18,7 @@ public sealed record CameraAgentTimeLapsePreset(
     TimeLapseTimingOptions Timing,
     int MaximumDimension)
 {
-    // 0.9.0 omitted the renderer. Keep that JSON shape and select its released implementation on read.
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? RendererVersion { get; init; }
+    public string RendererVersion { get; init; } = string.Empty;
 }
 
 /// <summary>One durable request for a retained hourly or daily source period.</summary>
@@ -50,7 +47,7 @@ internal sealed record CameraAgentTimeLapseSourcePlan(
     IReadOnlyList<CameraAgentTimeLapseRawSource> Sources,
     IReadOnlyDictionary<string, int> Exclusions);
 
-internal sealed record CameraAgentTimeLapseRawSource(ReconstructionDescriptor Descriptor, string PayloadRelativePath, string SidecarRelativePath);
+internal sealed record CameraAgentTimeLapseRawSource(ReconstructionDescriptor Descriptor);
 
 /// <summary>Bounded immediate source lineage for one rendered image, including explicit one/two-frame warmup.</summary>
 public sealed record CameraAgentTimeLapseFrameLineage(
@@ -60,7 +57,7 @@ public sealed record CameraAgentTimeLapseFrameLineage(
     IReadOnlyList<string> StackPayloadSha256,
     TimeSpan TotalIntegration);
 
-/// <summary>An immutable local-only video. It never becomes an upload artifact or outbox item.</summary>
+/// <summary>An immutable local-only video. It never becomes an upload artifact or quarantine item.</summary>
 public sealed record CameraAgentTimeLapseProduct(
     Guid ProductId,
     string OutputIdentitySha256,

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Required CI aggregation. The expected result of every gate is derived from the
-# validated classifier plan, so a plan that silently drops an affected gate is a
-# rejected plan rather than a green merge.
+# Required CI aggregation. Expected results follow the validated classifier plan.
 
 # Plan and result values are split on whitespace; disable pathname expansion so a
 # value can never glob against the runner workspace.
 set -f
+# GitHub event, plan, and result values are case-sensitive.
+shopt -u nocasematch
 
 event_name="${1:-}"
 plan_input="${2:-}"
@@ -16,7 +16,7 @@ result_input="${3:-}"
 declare -A plan=()
 declare -A result=()
 
-plan_keys=(mode complete shared cameraagent logichost combined delivery deployment catalog_recipe)
+plan_keys=(mode complete shared cameraagent delivery deployment catalog_recipe)
 result_keys=(
   changes
   quality
@@ -27,14 +27,13 @@ result_keys=(
   architecture
   coverage-policy
   migrations-cameraagent
-  migrations-logichost
+  unit-shards
   unit
+  integration-shards
   integration
   coverage
   shared-libraries
   cameraagent-component
-  logichost-component
-  combined-integration
   delivery-component
 )
 
@@ -43,6 +42,12 @@ reject() {
   printf 'Event: %s\nPlan: %s\nResults: %s\n' "$event_name" "$plan_input" "$result_input" >&2
   exit 1
 }
+
+(( $# == 3 )) || reject "expected exactly three arguments: event, plan, results"
+case "$event_name" in
+  '' | -* | *[[:space:]]*) reject "event name is missing or malformed" ;;
+esac
+command -v grep >/dev/null || reject "required tool 'grep' was not found on PATH"
 
 parse_pairs() {
   local -n target="$1"
@@ -59,15 +64,30 @@ parse_pairs() {
   done
 }
 
+require_known_key() {
+  local key="$1" unknown_message="$2"
+  local -a statuses
+  shift 2
+  # Drain membership input: a quiet reader can SIGPIPE printf under pipefail.
+  if printf '%s\n' "$@" | grep -Fx -- "$key" >/dev/null; then
+    return 0
+  else
+    statuses=("${PIPESTATUS[@]}")
+  fi
+  if (( statuses[0] == 0 && statuses[1] == 1 )); then
+    reject "$unknown_message '$key'"
+  fi
+  reject "could not check key '$key' (printf=${statuses[0]}, grep=${statuses[1]})"
+}
+
 parse_pairs plan "$plan_input" plan
 parse_pairs result "$result_input" result
 
 for key in "${plan_keys[@]}"; do
   [[ -n "${plan[$key]+set}" ]] || reject "plan is missing '$key'"
 done
-# Drain membership input: a quiet reader can SIGPIPE printf under pipefail.
 for key in "${!plan[@]}"; do
-  printf '%s\n' "${plan_keys[@]}" | grep -Fx -- "$key" >/dev/null || reject "plan contains unknown key '$key'"
+  require_known_key "$key" "plan contains unknown key" "${plan_keys[@]}"
 done
 for key in "${result_keys[@]}"; do
   [[ -n "${result[$key]+set}" ]] || reject "results are missing '$key'"
@@ -77,7 +97,7 @@ for key in "${result_keys[@]}"; do
   esac
 done
 for key in "${!result[@]}"; do
-  printf '%s\n' "${result_keys[@]}" | grep -Fx -- "$key" >/dev/null || reject "results contain unknown job '$key'"
+  require_known_key "$key" "results contain unknown job" "${result_keys[@]}"
 done
 
 case "${plan[mode]}" in
@@ -85,14 +105,14 @@ case "${plan[mode]}" in
   *) reject "unknown or missing CI classification mode '${plan[mode]}'" ;;
 esac
 
-for key in complete shared cameraagent logichost combined delivery deployment catalog_recipe; do
+for key in complete shared cameraagent delivery deployment catalog_recipe; do
   case "${plan[$key]}" in
     true | false) ;;
     *) reject "plan flag '$key' is not a boolean: '${plan[$key]}'" ;;
   esac
 done
 
-components=(shared cameraagent logichost combined delivery)
+components=(shared cameraagent delivery)
 any_component="false"
 every_component="true"
 for key in "${components[@]}"; do
@@ -128,19 +148,9 @@ if [[ "${plan[complete]}" == "true" && "${plan[mode]}" != "full" ]]; then
   reject "the complete matrix requires mode=full"
 fi
 
-# The classifier's fan-out rules are part of the plan contract. A shared contract
-# change must claim every consuming lane. Combined coverage is only ever selected
-# by a host seam, a combined fixture, or the shared fan-out, so it must claim at
-# least one host lane; requiring both would reject a correct host-seam plan.
-if [[ "${plan[shared]}" == "true" ]]; then
-  for key in cameraagent logichost combined delivery; do
-    [[ "${plan[$key]}" == "true" ]] || reject "a shared plan must claim every consuming lane, missing '$key'"
-  done
-fi
-
-if [[ "${plan[combined]}" == "true" ]] \
-  && [[ "${plan[cameraagent]}" != "true" && "${plan[logichost]}" != "true" ]]; then
-  reject "a combined plan must claim at least one host lane"
+# Shared contract changes must claim both active consuming lanes.
+if [[ "${plan[shared]}" == "true" && "$every_component" != "true" ]]; then
+  reject "a shared plan must claim every consuming lane"
 fi
 
 expected_when() {
@@ -164,9 +174,8 @@ component_lane() {
   fi
 }
 
-# The catalog reproducibility regressions build catalogs, so they follow their own selection only in full mode. A
-# reduced plan may still name a catalog-recipe path (tests/fixtures/catalog/SOURCE.md is allowlisted documentation)
-# and, like every other build in that mode, must not run them.
+# The catalog reproducibility regressions build catalogs, so they follow their own selection only in full mode.
+# The allowlisted HYG 4.4 and composed OpenNGC fixture source notes also set catalog_recipe in reduced mode.
 catalog_reproducibility="false"
 [[ "$full_mode" != "true" || "${plan[catalog_recipe]}" != "true" ]] || catalog_reproducibility="true"
 
@@ -180,14 +189,13 @@ expected[architecture]="$(expected_when "$full_mode")"
 expected[coverage-policy]="$(expected_when "$full_mode")"
 expected[deployment-contracts]="$(expected_when "${plan[deployment]}")"
 expected[migrations-cameraagent]="$(expected_when "$full_mode")"
-expected[migrations-logichost]="$(expected_when "$full_mode")"
+expected[unit-shards]="$(expected_when "${plan[complete]}")"
 expected[unit]="$(expected_when "${plan[complete]}")"
+expected[integration-shards]="$(expected_when "${plan[complete]}")"
 expected[integration]="$(expected_when "${plan[complete]}")"
 expected[coverage]="$(expected_when "${plan[complete]}")"
 expected[shared-libraries]="$(expected_when "$(component_lane shared)")"
 expected[cameraagent-component]="$(expected_when "$(component_lane cameraagent)")"
-expected[logichost-component]="$(expected_when "$(component_lane logichost)")"
-expected[combined-integration]="$(expected_when "$(component_lane combined)")"
 expected[delivery-component]="$(expected_when "$(component_lane delivery)")"
 
 report=""

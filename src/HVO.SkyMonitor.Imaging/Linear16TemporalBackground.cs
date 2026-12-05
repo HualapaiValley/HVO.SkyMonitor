@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -82,18 +86,39 @@ public static class Linear16MaskOperations
             }
 
             var source = mask.Bits.Span;
-            for (var index = 0; index < output.Length; index++)
+            const int CancellationBlockBytes = 4096;
+            for (var index = 0; index < output.Length;)
             {
-                if ((index & 4095) == 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-                output[index] |= source[index];
+                cancellationToken.ThrowIfCancellationRequested();
+                var length = Math.Min(CancellationBlockBytes, output.Length - index);
+                CombineBlock(source.Slice(index, length), output.AsSpan(index, length));
+                index += length;
             }
         }
 
         ClearPaddingBits(output, checked(first.Width * first.Height));
         return new Linear16PixelMask(first.Width, first.Height, output);
+    }
+
+    private static void CombineBlock(ReadOnlySpan<byte> source, Span<byte> output)
+    {
+        if (Vector.IsHardwareAccelerated)
+        {
+            var inputVectors = MemoryMarshal.Cast<byte, Vector<byte>>(source);
+            var outputVectors = MemoryMarshal.Cast<byte, Vector<byte>>(output);
+            for (var index = 0; index < outputVectors.Length; index++)
+            {
+                outputVectors[index] |= inputVectors[index];
+            }
+
+            var combinedBytes = outputVectors.Length * Vector<byte>.Count;
+            source = source[combinedBytes..];
+            output = output[combinedBytes..];
+        }
+        for (var index = 0; index < output.Length; index++)
+        {
+            output[index] |= source[index];
+        }
     }
 
     /// <summary>Creates a detector-space mask from circular supports, including projected star paths.</summary>
@@ -123,13 +148,20 @@ public static class Linear16MaskOperations
             var radiusSquared = region.RadiusPixels * region.RadiusPixels;
             for (var y = minimumY; y <= maximumY; y++)
             {
+                var dy = y + 0.5 - region.CenterY;
+                var dySquared = dy * dy;
+                if (dySquared > radiusSquared)
+                {
+                    continue;
+                }
+
+                var rowOffset = (long)y * width;
                 for (var x = minimumX; x <= maximumX; x++)
                 {
                     var dx = x + 0.5 - region.CenterX;
-                    var dy = y + 0.5 - region.CenterY;
-                    if (dx * dx + dy * dy <= radiusSquared)
+                    if (dx * dx + dySquared <= radiusSquared)
                     {
-                        Set(output, checked(y * width + x));
+                        Set(output, checked((int)(rowOffset + x)));
                     }
                 }
             }
@@ -180,9 +212,21 @@ public static class Linear16MaskOperations
         var outputHeight = sourceMask.Height / 2;
         var output = new byte[RequiredByteLength(outputWidth, outputHeight)];
         var source = sourceMask.Bits.Span;
+        var sourceRowBytes = sourceMask.Width / 8;
         for (var y = 0; y < outputHeight; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if ((sourceMask.Width & 7) == 0)
+            {
+                var topRowOffset = y * 2 * sourceRowBytes;
+                ReduceAlignedRows(
+                    source.Slice(topRowOffset, sourceRowBytes),
+                    source.Slice(topRowOffset + sourceRowBytes, sourceRowBytes),
+                    output,
+                    y * sourceRowBytes);
+                continue;
+            }
+
             for (var x = 0; x < outputWidth; x++)
             {
                 var sourceX = x * 2;
@@ -198,6 +242,20 @@ public static class Linear16MaskOperations
         }
 
         return new Linear16PixelMask(outputWidth, outputHeight, output);
+    }
+
+    private static void ReduceAlignedRows(ReadOnlySpan<byte> top, ReadOnlySpan<byte> bottom, Span<byte> output, int nibbleOffset)
+    {
+        // One source byte from each row becomes four detector bits. The output row may start halfway through a byte.
+        for (var index = 0; index < top.Length; index++)
+        {
+            var pairs = top[index] | bottom[index];
+            pairs = (pairs | (pairs >> 1)) & 0x55;
+            pairs = (pairs | (pairs >> 1)) & 0x33;
+            pairs = (pairs | (pairs >> 2)) & 0x0f;
+            var nibble = nibbleOffset + index;
+            output[nibble >> 1] |= (byte)(pairs << ((nibble & 1) * 4));
+        }
     }
 
     /// <summary>Returns whether the specified detector pixel is excluded.</summary>
@@ -285,6 +343,10 @@ public static class Linear16TemporalBackground
 {
     public const string AlgorithmVersion = "linear16-masked-normalized-temporal-mean-v1";
 
+    private const int TileWidth = 256;
+    // The rounded sum is at most count * 65535 + floor(count / 2).
+    private const int MaximumNarrowSourceCount = 65536;
+
     /// <summary>
     /// Produces one tightly packed background. Normalization is applied to black-subtracted samples using each
     /// source's exact rational factor; midpoint rounding is away from zero and the final mean rounds to nearest.
@@ -307,6 +369,167 @@ public static class Linear16TemporalBackground
         var height = first.Frame.Height;
         var output = GC.AllocateUninitializedArray<byte>(checked(width * height * 2));
         var noSupport = new byte[Linear16MaskOperations.RequiredByteLength(width, height)];
+        var arrayBacked = BitConverter.IsLittleEndian && width >= TileWidth
+            ? GetArrayBackedSources(frames)
+            : default;
+        var (includedSamples, maskedSamples) = arrayBacked.IsEmpty
+            ? ComputeScalar(frames, first, outputBlackLevel, output, noSupport, cancellationToken)
+            : ComputeTiled(arrayBacked, first, outputBlackLevel, output, noSupport, cancellationToken);
+
+        return new Linear16TemporalBackgroundResult(
+            width,
+            height,
+            checked(width * 2),
+            output,
+            new Linear16PixelMask(width, height, noSupport),
+            frames.Count,
+            includedSamples,
+            maskedSamples,
+            AlgorithmVersion);
+    }
+
+    private static ReadOnlySpan<Linear16TemporalFrame> GetArrayBackedSources(IReadOnlyList<Linear16TemporalFrame> frames)
+    {
+        // Custom lists and memory managers may execute code during indexing or span access. Use the scalar
+        // access order for those inputs, including when such code cancels the token or throws.
+        ReadOnlySpan<Linear16TemporalFrame> sources = frames switch
+        {
+            Linear16TemporalFrame[] array => array,
+            List<Linear16TemporalFrame> list when list.GetType() == typeof(List<Linear16TemporalFrame>) => CollectionsMarshal.AsSpan(list),
+            _ => default
+        };
+        if (sources.Length > MaximumNarrowSourceCount)
+        {
+            return default;
+        }
+        foreach (var source in sources)
+        {
+            if (source?.Frame is not { } frame || source.ExclusionMask is not { } mask ||
+                MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(frame.PixelData, out _) ||
+                MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(mask.Bits, out _))
+            {
+                return default;
+            }
+        }
+        return sources;
+    }
+
+    private static (long Included, long Masked) ComputeTiled(
+        ReadOnlySpan<Linear16TemporalFrame> frames,
+        Linear16TemporalFrame first,
+        ushort outputBlackLevel,
+        Span<byte> output,
+        Span<byte> noSupport,
+        CancellationToken cancellationToken)
+    {
+        var width = first.Frame.Width;
+        var height = first.Frame.Height;
+        var stride = first.Frame.StrideBytes;
+        var outputPixels = MemoryMarshal.Cast<byte, ushort>(output);
+        Span<uint> sums = stackalloc uint[TileWidth];
+        Span<uint> counts = stackalloc uint[TileWidth];
+        long included = 0;
+        for (var y = 0; y < height; y++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (y == 0)
+            {
+                foreach (var source in frames)
+                {
+                    ValidateCompatibleSource(source, first, nameof(frames));
+                }
+            }
+            for (var x = 0; x < width;)
+            {
+                var length = Math.Min(TileWidth, width - x);
+                var pixelOffset = y * width + x;
+                var sourceOffset = y * stride + x * sizeof(ushort);
+                var tileSums = sums[..length];
+                var tileCounts = counts[..length];
+                tileSums.Clear();
+                tileCounts.Clear();
+                foreach (var source in frames)
+                {
+                    var pixels = source.Frame.PixelData.Span.Slice(sourceOffset, length * sizeof(ushort));
+                    AccumulateTileSource(source, MemoryMarshal.Cast<byte, ushort>(pixels), pixelOffset, outputBlackLevel, tileSums, tileCounts);
+                }
+
+                var destination = outputPixels.Slice(pixelOffset, length);
+                for (var index = 0; index < destination.Length; index++)
+                {
+                    var count = tileCounts[index];
+                    if (count == 0)
+                    {
+                        var pixel = pixelOffset + index;
+                        noSupport[pixel >> 3] |= (byte)(1 << (pixel & 7));
+                        destination[index] = outputBlackLevel;
+                        continue;
+                    }
+
+                    destination[index] = (ushort)((tileSums[index] + count / 2) / count);
+                    included += count;
+                }
+                x += length;
+            }
+        }
+
+        return (included, (long)width * height * frames.Length - included);
+    }
+
+    // Short windows may finish before tier promotion. Compile this per-tile loop without profiling instrumentation.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void AccumulateTileSource(
+        Linear16TemporalFrame source,
+        ReadOnlySpan<ushort> pixels,
+        int pixelOffset,
+        ushort outputBlackLevel,
+        Span<uint> sums,
+        Span<uint> counts)
+    {
+        var mask = source.ExclusionMask.Bits.Span;
+        var blackLevel = source.BlackLevel;
+        var numerator = source.NormalizationNumerator;
+        var denominator = source.NormalizationDenominator;
+        if (numerator == denominator && blackLevel == outputBlackLevel)
+        {
+            for (var index = 0; index < pixels.Length; index++)
+            {
+                var pixel = pixelOffset + index;
+                if ((mask[pixel >> 3] & (1 << (pixel & 7))) == 0)
+                {
+                    sums[index] += pixels[index];
+                    counts[index]++;
+                }
+            }
+            return;
+        }
+
+        for (var index = 0; index < pixels.Length; index++)
+        {
+            var pixel = pixelOffset + index;
+            if ((mask[pixel >> 3] & (1 << (pixel & 7))) != 0)
+            {
+                continue;
+            }
+            var normalized = Normalize(pixels[index] - blackLevel, outputBlackLevel, numerator, denominator);
+            if ((ulong)normalized <= ushort.MaxValue)
+            {
+                sums[index] += (uint)normalized;
+                counts[index]++;
+            }
+        }
+    }
+
+    private static (long Included, long Masked) ComputeScalar(
+        IReadOnlyList<Linear16TemporalFrame> frames,
+        Linear16TemporalFrame first,
+        ushort outputBlackLevel,
+        Span<byte> output,
+        Span<byte> noSupport,
+        CancellationToken cancellationToken)
+    {
+        var width = first.Frame.Width;
+        var height = first.Frame.Height;
         long includedSamples = 0;
         long maskedSamples = 0;
         for (var y = 0; y < height; y++)
@@ -323,12 +546,7 @@ public static class Linear16TemporalBackground
                         ?? throw new ArgumentException("Temporal sources must not contain null entries.", nameof(frames));
                     if (y == 0 && x == 0)
                     {
-                        Validate(source, nameof(frames));
-                        if (source.Frame.Width != width || source.Frame.Height != height ||
-                            source.Frame.StrideBytes != first.Frame.StrideBytes)
-                        {
-                            throw new ArgumentException("All temporal sources must have compatible dimensions.", nameof(frames));
-                        }
+                        ValidateCompatibleSource(source, first, nameof(frames));
                     }
                     if ((source.ExclusionMask.Bits.Span[pixelIndex >> 3] & 1 << (pixelIndex & 7)) != 0)
                     {
@@ -339,18 +557,17 @@ public static class Linear16TemporalBackground
                     var sourceOffset = y * source.Frame.StrideBytes + x * 2;
                     var pixels = source.Frame.PixelData.Span;
                     var sample = (ushort)(pixels[sourceOffset] | pixels[sourceOffset + 1] << 8);
-                    if (!TryNormalize(
-                        sample,
-                        source.BlackLevel,
+                    var normalized = Normalize(
+                        sample - source.BlackLevel,
                         outputBlackLevel,
                         source.NormalizationNumerator,
-                        source.NormalizationDenominator,
-                        out var normalized))
+                        source.NormalizationDenominator);
+                    if ((ulong)normalized > ushort.MaxValue)
                     {
                         maskedSamples++;
                         continue;
                     }
-                    sum += normalized;
+                    sum += (ulong)normalized;
                     support++;
                     includedSamples++;
                 }
@@ -370,16 +587,17 @@ public static class Linear16TemporalBackground
             }
         }
 
-        return new Linear16TemporalBackgroundResult(
-            width,
-            height,
-            checked(width * 2),
-            output,
-            new Linear16PixelMask(width, height, noSupport),
-            frames.Count,
-            includedSamples,
-            maskedSamples,
-            AlgorithmVersion);
+        return (includedSamples, maskedSamples);
+    }
+
+    private static void ValidateCompatibleSource(Linear16TemporalFrame source, Linear16TemporalFrame first, string parameterName)
+    {
+        Validate(source, parameterName);
+        if (source.Frame.Width != first.Frame.Width || source.Frame.Height != first.Frame.Height ||
+            source.Frame.StrideBytes != first.Frame.StrideBytes)
+        {
+            throw new ArgumentException("All temporal sources must have compatible dimensions.", parameterName);
+        }
     }
 
     private static void Validate(Linear16TemporalFrame source, string parameterName)
@@ -411,33 +629,15 @@ public static class Linear16TemporalBackground
         }
     }
 
-    private static bool TryNormalize(
-        ushort sample,
-        ushort sourceBlackLevel,
-        ushort outputBlackLevel,
-        uint numerator,
-        uint denominator,
-        out ushort output)
+    private static long Normalize(int signal, ushort outputBlackLevel, uint numerator, uint denominator)
     {
-        var signal = (long)sample - sourceBlackLevel;
-        var scaledMagnitude = DivideRound((ulong)Math.Abs(signal) * numerator, denominator);
-        if (scaledMagnitude > long.MaxValue)
+        if (numerator == denominator && denominator != 0)
         {
-            output = default;
-            return false;
+            return signal + outputBlackLevel;
         }
-        var normalized = signal < 0
-            ? (long)outputBlackLevel - (long)scaledMagnitude
-            : (long)outputBlackLevel + (long)scaledMagnitude;
-        if (normalized is < ushort.MinValue or > ushort.MaxValue)
-        {
-            output = default;
-            return false;
-        }
-        output = (ushort)normalized;
-        return true;
-    }
 
-    private static ulong DivideRound(ulong numerator, uint denominator)
-        => (numerator + denominator / 2UL) / denominator;
+        // The product and rounding bias fit in 48 bits (16-bit magnitude times a 32-bit factor).
+        var scaled = (long)(((ulong)Math.Abs(signal) * numerator + denominator / 2u) / denominator);
+        return outputBlackLevel + (signal < 0 ? -scaled : scaled);
+    }
 }

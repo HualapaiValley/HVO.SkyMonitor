@@ -11,6 +11,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Ui")]
 public sealed class GalleryPageTests
 {
     [TestMethod]
@@ -19,7 +20,7 @@ public sealed class GalleryPageTests
         using var emptyContext = new BunitContext();
         Configure(emptyContext);
         var empty = emptyContext.Render<GalleryPage>();
-        empty.WaitForAssertion(() => StringAssert.Contains(empty.Markup, "No captures match these filters", StringComparison.Ordinal));
+        empty.WaitForAssertion(() => StringAssert.Contains(empty.Markup, "No retained captures yet", StringComparison.Ordinal));
 
         using var errorContext = new BunitContext();
         var errorService = Configure(errorContext);
@@ -27,6 +28,23 @@ public sealed class GalleryPageTests
             OperatorUiResult<CameraAgentGalleryPage>.Failure(OperatorUiResultKind.Unavailable, "The gallery is temporarily unavailable."));
         var error = errorContext.Render<GalleryPage>();
         error.WaitForAssertion(() => Assert.AreEqual("alert", error.Find(".gallery-state--error").GetAttribute("role")));
+    }
+
+    [TestMethod]
+    public void PageSizeAloneStillShowsEmptyHistory()
+    {
+        using var context = new BunitContext();
+        Configure(context);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        navigation.NavigateTo("/gallery?pageSize=50");
+
+        var cut = context.Render<GalleryPage>();
+
+        cut.WaitForAssertion(() =>
+        {
+            StringAssert.Contains(cut.Markup, "No retained captures yet", StringComparison.Ordinal);
+            Assert.IsTrue(cut.Find(".advanced-filters").HasAttribute("open"));
+        });
     }
 
     [TestMethod]

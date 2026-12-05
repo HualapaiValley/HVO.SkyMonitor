@@ -4,11 +4,13 @@ public sealed record CameraAgentTransientOperatorQuery(
     int? PageSize = null,
     string? Cursor = null,
     DateTimeOffset? FromUtc = null,
-    DateTimeOffset? ToUtc = null);
+    DateTimeOffset? ToUtc = null,
+    bool UseObservationTime = false);
 
 public sealed record CameraAgentTransientOperatorPage(
     IReadOnlyList<CameraAgentTransientOperatorCandidate> Items,
-    string? NextCursor);
+    string? NextCursor,
+    long? TotalInRange = null);
 
 public sealed record CameraAgentTransientOperatorCandidate(
     Guid CandidateId,
@@ -21,7 +23,15 @@ public sealed record CameraAgentTransientOperatorCandidate(
     string CausalEvidenceState,
     string CenteredEvidenceState,
     string AssessmentEvidenceState,
-    string FinalEvidenceState);
+    string FinalEvidenceState)
+{
+    public DateTimeOffset? ObservationStartedUtc { get; init; }
+    public DateTimeOffset? ObservationEndedUtc { get; init; }
+
+    public DateTimeOffset TimelineUtc => ObservationStartedUtc ?? CreatedUtc;
+    public bool Intersects(DateTimeOffset start, DateTimeOffset end)
+        => TimelineUtc < end && (TimelineUtc >= start || (ObservationStartedUtc.HasValue && ObservationEndedUtc > start));
+}
 
 public sealed record CameraAgentTransientOperatorDetail(
     CameraAgentTransientOperatorCandidate Candidate,
@@ -102,7 +112,10 @@ public sealed record CameraAgentTransientFinalEvidence(
     DateTimeOffset? LastObservedUtc = null,
     int? ObservationCount = null,
     int? AssessmentCount = null,
-    string? ReceiptIdentitySha256 = null);
+    string? ReceiptIdentitySha256 = null,
+    int? ReviewCount = null,
+    string? LatestReviewDisposition = null,
+    CameraAgentTransientAssessmentEvidence? LatestAssessment = null);
 
 public interface ICameraAgentTransientOperatorProjection
 {

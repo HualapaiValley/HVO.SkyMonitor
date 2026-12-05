@@ -1,18 +1,23 @@
-using System.Reflection;
-using System.Text.Json;
-using HVO.SkyMonitor.AgentCore;
-using HVO.SkyMonitor.CameraAgent.Common.Background;
-using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
-using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
+using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Silo.S3;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
-using HVO.SkyMonitor.CameraAgent.Common.Upload;
+using HVO.SkyMonitor.CameraAgent.HealthChecks;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Tests.Storage;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Storage")]
 public sealed class StorageRootIdentityTests
 {
+    public TestContext TestContext { get; set; } = null!;
+
     [TestMethod]
     public void CanonicalPathsPreserveDirectoryCaseWhileKeysUsePlatformComparison()
     {
@@ -34,11 +39,8 @@ public sealed class StorageRootIdentityTests
     {
         var root = Path.Combine(Path.GetTempPath(), "root-identity", Guid.NewGuid().ToString("N"));
         var alias = Alias(root, spelling);
-        CaptureStoragePolicy.EnsureMatchesProfile(Pipeline(alias), Pipeline(root));
         Assert.AreSame(StorageLifecycleLock.ForRoot(root), StorageLifecycleLock.ForRoot(alias));
         Assert.AreSame(RawIngressLifecycleLock.ForRoot(root), RawIngressLifecycleLock.ForRoot(alias));
-        Assert.AreSame(FrameIndexLock.ForRoot(root), FrameIndexLock.ForRoot(alias));
-
         var pressure = new StoragePressureState();
         var first = new StoragePressureSnapshot(alias, new(100, 20), false, 30, DateTimeOffset.UnixEpoch);
         pressure.Set(first);
@@ -47,32 +49,133 @@ public sealed class StorageRootIdentityTests
         pressure.Set(latest);
         Assert.AreSame(latest, pressure.Get(alias));
         Assert.HasCount(1, pressure.Snapshots);
-
-        var outbox = new ArtifactOutboxState();
-        outbox.ReportUnavailable(alias, "unavailable");
-        outbox.Update(root, new(1, 1, DateTimeOffset.UnixEpoch, 1, 0, 0, 0, 0, 0));
-        Assert.AreEqual(ArtifactOutboxAvailability.Healthy, outbox.Snapshot.Availability);
-        outbox.Update(alias, new(0, 0, null, 0, 0, 0, 1, 0, 0));
-        Assert.HasCount(1, outbox.Roots);
-        Assert.AreEqual(0, outbox.Snapshot.PendingCount);
     }
 
     [TestMethod]
-    [DataRow("trailing")]
-    [DataRow("dot")]
-    [DataRow("parent")]
-    [DataRow("relative")]
-    [DataRow("repeated")]
-    public void RetentionAndRawHoldComparisonsRecognizeFenceEquivalentRoots(string spelling)
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task SiloRetentionPublishesDiskPressureForTheMountHoldingAdmission(bool separateStateMount)
     {
-        var root = Path.Combine(Path.GetTempPath(), "root-comparison", Guid.NewGuid().ToString("N"));
-        var alias = Alias(root, spelling);
-        foreach (var owner in new[] { typeof(RetentionBackgroundService), typeof(RawCaptureIngress) })
+        const long gib = SiloDiskBudget.GiB;
+        var root = Directory.CreateTempSubdirectory("silo-pressure-");
+        try
         {
-            var comparison = owner.GetMethod("PathsEqual", BindingFlags.Static | BindingFlags.NonPublic)!;
-            Assert.IsTrue((bool)comparison.Invoke(null, [root, alias])!, owner.Name);
-            Assert.IsTrue((bool)comparison.Invoke(null, [alias, root])!, owner.Name);
-            Assert.IsFalse((bool)comparison.Invoke(null, [root, Path.Combine(root, "other")])!, owner.Name);
+            var token = TestContext.CancellationToken;
+            var rawRoot = Path.Combine(root.FullName, "raw");
+            var stateRoot = Path.Combine(rawRoot, ".silo");
+            var dataRoot = separateStateMount ? Directory.CreateDirectory(Path.Combine(root.FullName, "data")).FullName : stateRoot;
+            var capacity = new MountCapacity(dataRoot);
+            var bucket = new SiloInfrastructureFixture.Bucket();
+            var settings = new Dictionary<string, string?>(bucket.Configuration)
+            {
+                ["CameraAgent:RawIngressRoot"] = rawRoot,
+                ["CameraAgent:Silo:DataRoot"] = dataRoot
+            };
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddCameraAgentInfrastructure(configuration);
+            services.AddSingleton<IStorageCapacityProvider>(capacity);
+            services.AddSingleton(provider =>
+            {
+                var installed = provider.GetRequiredService<SiloInstalledSettings>();
+                return new SiloInstalledStorage(installed, provider.GetRequiredService<IOptions<CameraAgentHostOptions>>(),
+                    provider.GetRequiredService<TimeProvider>(), faults: null, decorateReadStore: null,
+                    new SiloInstalledStore(installed, bucket.Store, _ => ValueTask.FromResult(true)), payloadSpool: null, capacity: capacity);
+            });
+
+            using var provider = services.BuildServiceProvider();
+            var storage = provider.GetRequiredService<SiloInstalledStorage>();
+            await storage.VerifyReadinessAsync(token).ConfigureAwait(false);
+            var worker = provider.GetRequiredService<SiloRetentionWorker>();
+            var pressure = provider.GetRequiredService<StoragePressureState>();
+            var check = new DiskPressureHealthCheck(pressure);
+            Assert.AreEqual(HealthStatus.Degraded, (await check.CheckHealthAsync(new(), token).ConfigureAwait(false)).Status);
+
+            await AssertPressureAsync(capacity.Silo, held: false).ConfigureAwait(false);
+            Assert.AreEqual(separateStateMount ? capacity.State.AvailableBytes : (long?)null, worker.Capacity?.StateAvailableBytes);
+
+            if (separateStateMount)
+            {
+                capacity.State = new(200 * gib, 10 * gib);
+                await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
+                Assert.AreEqual(capacity.Silo.AvailableBytes, worker.Capacity?.AvailableBytes);
+
+                capacity.Silo = new(100 * gib, 11 * gib);
+                await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
+
+                capacity.Silo = new(100 * gib, 70 * gib);
+                capacity.State = new(200 * gib, 11 * gib);
+                await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
+
+                capacity.State = new(200 * gib, 140 * gib);
+                await AssertPressureAsync(capacity.Silo, held: false).ConfigureAwait(false);
+
+                capacity.Silo = new(100 * gib, 8 * gib);
+                capacity.State = new(200 * gib, 10 * gib);
+                await AssertPressureAsync(capacity.Silo, held: true).ConfigureAwait(false);
+
+                capacity.State = new(200 * gib, 8 * gib);
+                await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
+
+                capacity.Silo = new(100 * gib, 70 * gib);
+                await AssertPressureAsync(capacity.State, held: true).ConfigureAwait(false);
+
+                capacity.ProbeFails = true;
+                await worker.RunAsync(token).ConfigureAwait(false);
+                var failed = Assert.ContainsSingle(pressure.Snapshots);
+                Assert.AreEqual("silo-capacity-unavailable", failed.ProbeFailure);
+                Assert.AreEqual(default(StorageCapacity), failed.Capacity);
+                var failedHealth = await check.CheckHealthAsync(new(), token).ConfigureAwait(false);
+                Assert.AreEqual(HealthStatus.Unhealthy, failedHealth.Status);
+                Assert.AreEqual("Silo physical capacity could not be measured.", failedHealth.Description);
+                capacity.ProbeFails = false;
+                capacity.State = new(200 * gib, 140 * gib);
+            }
+
+            capacity.Silo = new(100 * gib, 8 * gib);
+            await AssertPressureAsync(capacity.Silo, held: true).ConfigureAwait(false);
+
+            capacity.Silo = new(100 * gib, 11 * gib);
+            await AssertPressureAsync(capacity.Silo, held: true).ConfigureAwait(false);
+
+            capacity.Silo = new(100 * gib, 70 * gib);
+            await AssertPressureAsync(capacity.Silo, held: false).ConfigureAwait(false);
+
+            async Task AssertPressureAsync(StorageCapacity expectedCapacity, bool held)
+            {
+                await worker.RunAsync(token).ConfigureAwait(false);
+                Assert.AreEqual(held, storage.DiskBudget.AdmissionRelease is not null);
+                var snapshot = Assert.ContainsSingle(pressure.Snapshots);
+                Assert.AreSame(snapshot, pressure.Get(Path.Combine(rawRoot, ".")));
+                Assert.AreEqual(rawRoot, snapshot.StorageRoot);
+                Assert.AreEqual(held, snapshot.IsUnderPressure);
+                Assert.IsNull(snapshot.ProbeFailure);
+                var health = await check.CheckHealthAsync(new(), token).ConfigureAwait(false);
+                Assert.AreEqual(held ? HealthStatus.Unhealthy : HealthStatus.Healthy, health.Status);
+                Assert.AreEqual(held
+                    ? $"Silo is holding capture admission for disk pressure ({expectedCapacity.AvailablePercent:F2}% available)."
+                    : "Silo has capacity for capture admission.", health.Description);
+                Assert.AreEqual(expectedCapacity, snapshot.Capacity);
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    private sealed class MountCapacity(string dataRoot) : IStorageCapacityProvider
+    {
+        public StorageCapacity Silo { get; set; } = new(100 * SiloDiskBudget.GiB, 70 * SiloDiskBudget.GiB);
+        public StorageCapacity State { get; set; } = new(200 * SiloDiskBudget.GiB, 140 * SiloDiskBudget.GiB);
+        public bool ProbeFails { get; set; }
+
+        public StorageCapacity GetCapacity(string storageRoot)
+        {
+            if (storageRoot == dataRoot) return Silo;
+            if (ProbeFails) throw new IOException("Fixture State capacity is unavailable.");
+            return State;
         }
     }
 
@@ -83,17 +186,12 @@ public sealed class StorageRootIdentityTests
         var other = Path.Combine(root, "other");
         Assert.AreNotSame(StorageLifecycleLock.ForRoot(root), StorageLifecycleLock.ForRoot(other));
         Assert.AreNotSame(RawIngressLifecycleLock.ForRoot(root), RawIngressLifecycleLock.ForRoot(other));
-        Assert.AreNotSame(FrameIndexLock.ForRoot(root), FrameIndexLock.ForRoot(other));
         var state = new StoragePressureState();
         state.Set(new(root, new(100, 20), false, 30, DateTimeOffset.UnixEpoch));
         Assert.IsNull(state.Get(other));
         state.Set(new(other, new(100, 10), true, 1, DateTimeOffset.UnixEpoch));
         Assert.HasCount(2, state.Snapshots);
     }
-
-    private static CapturePipelineConfig Pipeline(string root)
-        => new([new("Storage", "storage", Options: JsonSerializer.SerializeToElement(
-            new FileStorageCaptureProcessingStepOptions { StorageRoot = root }))]);
 
     private static string Alias(string root, string spelling) => spelling switch
     {

@@ -5,7 +5,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Sqlite;
 using HVO.SkyMonitor.Processing;
-using HVO.SkyMonitor.Storage.FileSystem;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,6 +26,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
 /// </remarks>
 internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
 {
+    private const int ApplicationId = 0x48564346;
     internal const int SchemaVersion = 1;
     internal const string DirectoryName = ".calibration-families";
     internal const string DatabaseFileName = "calibration-families.db";
@@ -490,6 +491,9 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
         {
             root.Verify(path + suffix, "calibration-family-open");
         }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_initialized)
+            SqliteSchemaBaseline.CheckBeforeOpen(path, "Calibration family", SchemaVersion, ApplicationId, 5);
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = path,
@@ -497,7 +501,7 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
             Pooling = false,
             DefaultTimeout = 5
         }.ToString());
-        await SqliteConnectionConfigurationGate.OpenAndConfigureAsync(connection, static (configured, _) =>
+        await SqliteConnectionConfigurationGate.OpenAndConfigureAsync(connection, (configured, _) =>
         {
             Execute(configured, null, "PRAGMA busy_timeout = 5000;");
             Execute(configured, null, "PRAGMA synchronous = FULL;");
@@ -518,21 +522,10 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
     private static void VerifySchema(SqliteConnection connection)
     {
         using var transaction = connection.BeginTransaction(deferred: false);
-        var version = Convert.ToInt64(Scalar(connection, transaction, "PRAGMA user_version;"), CultureInfo.InvariantCulture);
-        if (version == 0)
+        if (SqliteSchemaBaseline.NeedsCreation(connection, transaction, "Calibration family", SchemaVersion, ApplicationId))
         {
-            if (Convert.ToInt64(Scalar(connection, transaction,
-                    "SELECT count(*) FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*';"),
-                    CultureInfo.InvariantCulture) != 0)
-            {
-                throw new InvalidDataException("The calibration-family store contains an unversioned schema.");
-            }
             Execute(connection, transaction, Schema);
-            Execute(connection, transaction, FormattableString.Invariant($"PRAGMA user_version = {SchemaVersion};"));
-        }
-        else if (version != SchemaVersion)
-        {
-            throw new InvalidDataException("Unsupported calibration-family schema version; upgrade forward with a compatible binary.");
+            Execute(connection, transaction, SqliteSchemaBaseline.Stamp(SchemaVersion, ApplicationId));
         }
         using var canonical = new SqliteConnection("Data Source=:memory:");
         canonical.Open();
@@ -542,7 +535,7 @@ internal sealed partial class SqliteCalibrationFamilyStore : IDisposable
         if (expected.Count != actual.Count ||
             expected.Any(pair => !actual.TryGetValue(pair.Key, out var sql) || !string.Equals(sql, pair.Value, StringComparison.Ordinal)))
         {
-            throw new InvalidDataException("The calibration-family schema differs from its canonical version.");
+            throw new InvalidDataException("The calibration-family schema differs from its canonical version; fresh install required.");
         }
         if (!Equals(Scalar(connection, transaction, "PRAGMA integrity_check;"), "ok") ||
             Convert.ToInt64(Scalar(connection, transaction, "SELECT count(*) FROM pragma_foreign_key_check;"), CultureInfo.InvariantCulture) != 0)

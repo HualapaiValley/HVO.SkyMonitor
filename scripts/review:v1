@@ -8,14 +8,45 @@ usage() {
 
 mode="${1-}"
 pr="${2-}"
-[[ "$mode" =~ ^(request|correction|converged)$ && "$pr" =~ ^[0-9]+$ ]] || usage
+[[ "$pr" =~ ^[0-9]*[1-9][0-9]*$ ]] || usage
+case "$mode" in
+    request|converged) (( $# == 2 )) || usage ;;
+    correction)
+        (( $# == 3 )) || usage
+        previous="$3"
+        [[ "$previous" =~ ^[0-9a-fA-F]{40}$ ]] || usage
+        ;;
+    *) usage ;;
+esac
 
 pr_json="$(gh pr view "$pr" --json number,url,baseRefName,baseRefOid,headRefOid,isDraft,title)"
-base_ref="$(jq -r .baseRefName <<< "$pr_json")"
-head="$(jq -r .headRefOid <<< "$pr_json")"
-number="$(jq -r .number <<< "$pr_json")"
-url="$(jq -r .url <<< "$pr_json")"
-merge_base="$(git merge-base "origin/$base_ref" "$head")"
+pr_fields="$(jq -rs --arg pr "$pr" '
+    def sha: type == "string" and test("\\A[0-9a-fA-F]{40}\\z");
+    ($pr | sub("\\A0+"; "")) as $number
+    | if length == 1 and (.[0] | type == "object" and
+        (.number | type == "number" and tostring == $number) and
+        (.url | type == "string" and
+            test("\\Ahttps?://[^/@?#[:space:][:cntrl:]\\\\]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/" + $number + "\\z")) and
+        (.baseRefName | type == "string" and length > 0 and (test("[\u0000-\u001f\u007f]") | not)) and
+        (.baseRefOid | sha) and (.headRefOid | sha)) then
+        .[0] | [.number, .url, .baseRefName, .baseRefOid, .headRefOid] | @tsv
+    else
+        error("Invalid gh pr view response")
+    end
+' <<< "$pr_json")"
+IFS=$'\t' read -r number url base_ref base_oid head <<< "$pr_fields"
+
+# Resolve the exact remote-tracking ref before computing the review range.
+tracking_ref="refs/remotes/origin/$base_ref"
+if ! git check-ref-format "$tracking_ref"; then
+    printf 'Invalid PR base branch: %s\n' "$base_ref" >&2
+    exit 1
+fi
+if ! remote_tip="$(git show-ref --verify --hash "$tracking_ref" 2>/dev/null)"; then
+    printf 'Missing local remote-tracking ref: %s\n' "$tracking_ref" >&2
+    exit 1
+fi
+merge_base="$(git merge-base -- "$remote_tip" "$head")"
 short_head="${head:0:8}"
 
 case "$mode" in
@@ -29,7 +60,7 @@ Review mode: \`Initial\`
 
 PR: $url
 Base branch: \`$base_ref\`
-Base SHA: \`$(jq -r .baseRefOid <<< "$pr_json")\`
+Base SHA: \`$base_oid\`
 Current head: \`$head\`
 Exact range: \`$merge_base..$head\`
 
@@ -48,11 +79,12 @@ Required lenses:
 EOF
         ;;
     correction)
-        previous="${3-}"
-        [[ "$previous" =~ ^[0-9a-fA-F]{40}$ ]] || usage
-        git merge-base --is-ancestor "$previous" "$head" || {
-            printf 'Previous reviewed head is not an ancestor of current head.\n' >&2
-            exit 1
+        git merge-base --is-ancestor -- "$previous" "$head" || {
+            status=$?
+            if (( status == 1 )); then
+                printf 'Previous reviewed head is not an ancestor of current head.\n' >&2
+            fi
+            exit "$status"
         }
         cat <<EOF
 ## Correction Review Request

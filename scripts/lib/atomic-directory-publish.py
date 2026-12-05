@@ -56,6 +56,21 @@ def require_real_directory(path: str, description: str) -> None:
         fail(f"{description} is not a real directory: {path}")
 
 
+def publication_path(path: str) -> str:
+    if not path:
+        fail("directory path is empty")
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    components = [component for component in path.split("/") if component not in ("", ".")]
+    prefix = "/"
+    # Check traversal before ".." can hide an invalid or symlinked component.
+    for index, component in enumerate(components):
+        prefix = os.path.join(prefix, component)
+        if index < len(components) - 1 or component == "..":
+            require_real_directory(prefix, "directory ancestor")
+    return os.path.normpath(prefix)
+
+
 def sync_directory(path: str) -> None:
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -65,14 +80,15 @@ def sync_directory(path: str) -> None:
 
 
 def publish(staging: str, destination: str) -> str:
-    staging = os.path.abspath(staging)
-    destination = os.path.abspath(destination)
+    staging = publication_path(staging)
+    destination = publication_path(destination)
+    if staging == destination:
+        fail("staging and destination must be different directories")
     staging_parent = os.path.dirname(staging)
     destination_parent = os.path.dirname(destination)
     if staging_parent != destination_parent:
         fail("staging and destination must be siblings for same-filesystem atomic publication")
     require_real_directory(staging, "staging directory")
-    require_real_directory(staging_parent, "publication parent")
 
     renameat2 = load_renameat2()
     try:
@@ -89,21 +105,21 @@ def publish(staging: str, destination: str) -> str:
 
 
 def probe(parent: str) -> None:
-    parent = os.path.abspath(parent)
+    parent = publication_path(parent)
     require_real_directory(parent, "publication parent")
     root = tempfile.mkdtemp(prefix=".atomic-directory-publish-probe-", dir=parent)
-    left = os.path.join(root, "left")
-    right = os.path.join(root, "right")
-    initial = os.path.join(root, "initial")
-    installed = os.path.join(root, "installed")
-    os.mkdir(left)
-    os.mkdir(right)
-    os.mkdir(initial)
-    left_inode = os.lstat(left).st_ino
-    right_inode = os.lstat(right).st_ino
-    initial_inode = os.lstat(initial).st_ino
-    renameat2 = load_renameat2()
     try:
+        left = os.path.join(root, "left")
+        right = os.path.join(root, "right")
+        initial = os.path.join(root, "initial")
+        installed = os.path.join(root, "installed")
+        os.mkdir(left)
+        os.mkdir(right)
+        os.mkdir(initial)
+        left_inode = os.lstat(left).st_ino
+        right_inode = os.lstat(right).st_ino
+        initial_inode = os.lstat(initial).st_ino
+        renameat2 = load_renameat2()
         rename(renameat2, left, right, RENAME_EXCHANGE)
         if os.lstat(left).st_ino != right_inode or os.lstat(right).st_ino != left_inode:
             fail("renameat2 exchange probe did not swap both directory identities")

@@ -1,0 +1,1 @@
+- Satellite predictions verify the captured rig and readout before computing a track. Future-pass searches reject empty time windows and honor cancellation while matching catalog objects. (#529)

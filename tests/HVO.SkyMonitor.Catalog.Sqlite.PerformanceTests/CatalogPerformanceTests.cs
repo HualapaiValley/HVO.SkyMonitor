@@ -18,7 +18,8 @@ public sealed partial class CatalogPerformanceTests
 {
     private const int WarmupOperations = 5;
     private const int MeasuredOperations = 100;
-    private const string ExpectedVisibleSceneChecksum = "46B477061F419CCBEC5B35D42C26C2414119A99E0A63728C31999A3D4384BBBC";
+    // The HYG 4.4 cutover (#2181) changed the ordered visible object and segment identities.
+    private const string ExpectedVisibleSceneChecksum = "E35F3CF4395EBC17C876C0126D96467A11EA76F4B6A0EA60E5ECB7FBC6E6555E";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
     [TestMethod]
@@ -36,7 +37,7 @@ public sealed partial class CatalogPerformanceTests
         var allocated = GC.GetAllocatedBytesForCurrentThread() - allocationBefore;
         process.Refresh();
         var memory = GC.GetGCMemoryInfo();
-        Assert.AreEqual(119_625, snapshot.Catalog.ObjectCount);
+        Assert.AreEqual(119_613, snapshot.Catalog.ObjectCount);
         await WriteEvidenceAsync("startup", new
         {
             latencyMilliseconds = elapsed,
@@ -95,9 +96,15 @@ public sealed partial class CatalogPerformanceTests
         var uncappedBuilder = new VisibleSceneBuilder(new UncappedCatalog(snapshot.Catalog), topology);
         var capped = await builder.BuildAsync(request).ConfigureAwait(false);
         var uncapped = await uncappedBuilder.BuildAsync(request).ConfigureAwait(false);
-        var expectedChecksum = ComputeSceneChecksum(capped);
+        Assert.HasCount(2_000, capped.Objects);
+        Assert.HasCount(164, capped.Segments);
+        CollectionAssert.AreEqual(uncapped.Objects.ToArray(), capped.Objects.ToArray(),
+            "The catalog prefilter changed the ordered visible objects or their geometry.");
+        CollectionAssert.AreEqual(uncapped.Segments.ToArray(), capped.Segments.ToArray(),
+            "The catalog prefilter changed the segment order or clipped endpoints.");
+        var expectedChecksum = ComputeSceneChecksum(uncapped);
         Assert.AreEqual(ExpectedVisibleSceneChecksum, expectedChecksum);
-        Assert.AreEqual(expectedChecksum, ComputeSceneChecksum(uncapped));
+        Assert.AreEqual(expectedChecksum, ComputeSceneChecksum(capped));
 
         for (var warmup = 0; warmup < WarmupOperations; warmup++)
         {
@@ -144,7 +151,7 @@ public sealed partial class CatalogPerformanceTests
         {
             throw new InvalidOperationException("HVO_CATALOG_PERF_ROOT must identify a verified production installation.");
         }
-        return CatalogSnapshotResolver.Resolve(new CatalogSnapshotResolverOptions(root, "hyg-v42-production"));
+        return CatalogSnapshotResolver.Resolve(new CatalogSnapshotResolverOptions(root, "hyg-v44-production"));
     }
 
     private static async Task<QueryMeasurement> MeasureQueryAsync(

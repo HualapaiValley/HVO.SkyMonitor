@@ -24,7 +24,7 @@ internal sealed record InstallRecord(
     DateTimeOffset UpdatedUtc,
     IReadOnlyList<InstallRecordInstance> Instances)
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     public const string ProductName = "HVO.SkyMonitor";
 
@@ -142,8 +142,22 @@ internal static partial class InstallRecordStore
 
     internal const int MaximumEntryBytes = 16 * 1024;
 
+    private static readonly AsyncLocal<IProcessRunner?> PrivilegedRunnerOverride = new();
+    private static readonly IProcessRunner DefaultPrivilegedRunner = new ProcessRunner();
+
     /// <summary>Runs the privileged helper; a test substitutes it to observe the hand-off without root.</summary>
-    internal static IProcessRunner PrivilegedRunner { get; set; } = new ProcessRunner();
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// An override set inside an async helper or a <see cref="Task.Run(Action)"/> delegate stays in that flow.
+    /// The caller sees its previous value after awaiting the task. Capture the previous value and restore it in a
+    /// <c>finally</c> block. Assigning <see langword="null"/> or the cached default clears the override.
+    /// </remarks>
+    [AllowNull]
+    internal static IProcessRunner PrivilegedRunner
+    {
+        get => PrivilegedRunnerOverride.Value ?? DefaultPrivilegedRunner;
+        set => PrivilegedRunnerOverride.Value = ReferenceEquals(value, DefaultPrivilegedRunner) ? null : value;
+    }
 
     private static readonly JsonSerializerOptions CompactOptions = new(InstallRecordJsonContext.Default.Options)
     {
@@ -290,13 +304,15 @@ internal static partial class InstallRecordStore
         {
             using (var document = JsonDocument.Parse(content.ToArray()))
             {
-                // The schema first: a newer installer's record may hold what this one cannot keep.
                 if (document.RootElement.ValueKind == JsonValueKind.Object &&
                     document.RootElement.TryGetProperty("schemaVersion", out var schema) &&
-                    schema.TryGetInt32(out var number) && number > InstallRecord.CurrentSchemaVersion)
+                    schema.ValueKind == JsonValueKind.Number && schema.TryGetInt32(out var number))
                 {
-                    throw new InstallerException(
-                        $"Install record '{path}' was written by a newer installer (schema {number}); this one reads schema {InstallRecord.CurrentSchemaVersion}.");
+                    if (number < InstallRecord.CurrentSchemaVersion)
+                        throw InstallerException.Refused(CameraAgentStateContract.FreshInstallRequired);
+                    if (number > InstallRecord.CurrentSchemaVersion)
+                        throw new InstallerException(
+                            $"Install record '{path}' was written by a newer installer (schema {number}); this one reads schema {InstallRecord.CurrentSchemaVersion}.");
                 }
             }
             record = JsonSerializer.Deserialize(content, InstallRecordJsonContext.Default.InstallRecord)

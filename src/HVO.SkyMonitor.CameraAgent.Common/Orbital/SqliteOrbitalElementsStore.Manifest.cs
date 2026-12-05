@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using HVO.SkyMonitor.Astronomy;
-using HVO.SkyMonitor.Storage.FileSystem;
+using HVO.SkyMonitor.LocalFiles;
 using Microsoft.Data.Sqlite;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Orbital;
@@ -82,27 +82,39 @@ public sealed partial class SqliteOrbitalElementsStore : IOrbitalSnapshotManifes
         CancellationToken cancellationToken)
     {
         VerifyContained(path, "orbital-read");
-        if (!File.Exists(path) || expectedLength <= 0 || expectedLength > maximumLength)
+        if (expectedLength <= 0 || expectedLength > maximumLength)
         {
             return null;
         }
-        DurableSync.RequireRegularFile(path);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        if (stream.Length != expectedLength)
+        try
+        {
+            // File.Exists also returns false when access or I/O fails. Let readers distinguish those faults from missing bytes.
+            if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
+            {
+                return null;
+            }
+            DurableSync.RequireRegularFile(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (stream.Length != expectedLength)
+            {
+                return null;
+            }
+            var buffer = new byte[expectedLength];
+            await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
+            var probe = new byte[1];
+            if (await stream.ReadAsync(probe.AsMemory(), cancellationToken).ConfigureAwait(false) != 0)
+            {
+                return null;
+            }
+            return string.Equals(Convert.ToHexString(SHA256.HashData(buffer)), expectedSha256, StringComparison.Ordinal)
+                ? buffer
+                : null;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException or EndOfStreamException)
         {
             return null;
         }
-        var buffer = new byte[expectedLength];
-        await stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
-        var probe = new byte[1];
-        if (await stream.ReadAsync(probe.AsMemory(), cancellationToken).ConfigureAwait(false) != 0)
-        {
-            return null;
-        }
-        return string.Equals(Convert.ToHexString(SHA256.HashData(buffer)), expectedSha256, StringComparison.Ordinal)
-            ? buffer
-            : null;
     }
 
     /// <summary>Null unless the bytes are the canonical contract form of a manifest that proves the requested identity.</summary>

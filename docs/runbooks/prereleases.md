@@ -4,8 +4,10 @@ An integration pre-release, `vX.Y.Z-dev.<n>`, publishes a commit on `development
 upgrade from it before a release exists ([install contract](../hvo-install-contract.md) section 3,
 [#1309](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1309)). It carries the release assets of contract
 section 4. It is a GitHub pre-release, needs no CHANGELOG section, and never moves `latest`.
+Pending changelog fragments carry forward to the final release. See the
+[release runbook](releases.md#cutting-a-release).
 
-Final releases and release candidates, `vX.Y.Z` and `vX.Y.Z-rc.<n>` from `main`, follow [releases.md](releases.md).
+Final releases, betas and release candidates from `main` follow [releases.md](releases.md).
 A pre-release's version is a pre-release of the product version, `VersionPrefix` in `Directory.Build.props`
 ([The product version](releases.md#the-product-version)): `scripts/release:assets` refuses a tag for another version
 in the Build job, before anything is pushed.
@@ -17,7 +19,7 @@ in the Build job, before anything is pushed.
 | `hvo-sky-install-linux-x64`, `hvo-sky-install-linux-arm64` | The self-contained installer. `--version` prints `<version>+<commit>` |
 | `hvo-sky-linux-x64`, `hvo-sky-linux-arm64` | The runtime client, `hvo-sky` (asset kind `cli`, [hvo-sky.md](hvo-sky.md), [#1317](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1317)), self-contained. `--version` prints `<version>+<commit>`. A pre-release tagged before #1317 has none |
 | `skymonitor-cameraagent-<version>-linux-amd64.oci.tar`, `...-linux-arm64.oci.tar` | The CameraAgent image for one platform, as an OCI archive `docker image load` reads |
-| `<catalog version>.bundle.tar.gz` | Independent approved catalog bundles: default stars `hyg-v4.2-p3-s2-r1.bundle.tar.gz` and deep-sky `openngc-v20260501-p6-s5-r1.bundle.tar.gz`. HYG 4.4 remains held pending separate approval |
+| `<catalog version>.bundle.tar.gz` | Independent approved catalog bundles: default stars `hyg-v4.4-p4-s3-r1.bundle.tar.gz` and deep-sky `openngc-v20260501-p6-s5-r1.bundle.tar.gz`. |
 | `install.sh` | The entry point, with the pre-release's version written in ([install.sh](deployment-installer.md#installsh), [#1311](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1311)). A pre-release tagged before #1311 has none |
 | `release.json` | The release manifest, RoofController's schema 1 (contract section 4) |
 | `SHA256SUMS` | The SHA-256 of every other file, `release.json` included |
@@ -36,7 +38,8 @@ Only the owner pushes `v*` tags. Everything after the tag is the workflow's.
 
 1. Pick a commit on `development/v1` whose **Development v1** push run is green, with both **Development v1 /
    Preflight** and **Development v1 / Build and Unit** successful. The branch head is the usual choice. If its run
-   is still going, wait for it to finish.
+   is still going, wait for it to finish. For verified queue-generated pushes, Build and Unit links to the
+   successful merge-group run on the same SHA. See [post-merge push validation](ci-pipeline.md#development-v1-post-merge-pushes).
 2. Pick the version. `X.Y.Z` is the release the work is heading for, and `<n>` counts that release's pre-releases from
    1. A version is never reused, even after a failed run.
 3. Create an **annotated** tag on the commit, and push only that tag:
@@ -126,9 +129,12 @@ These settings are the owner's; the workflow cannot change them:
 - **The `skymonitor-cameraagent` package's visibility.** A new GHCR package is private, so a host must sign in to
   `ghcr.io` before it can pull by digest. The offline archives need no sign-in.
 
-## Installing a pre-release on skymonitor01
+<!-- The numeric entities encode the digits in the former heading fragment so older installer links still resolve. -->
+<a name="installing-a-pre-release-on-skymonitor&#48;&#49;"></a>
 
-These steps install or upgrade the Raspberry Pi `skymonitor01` (linux-arm64) from a published pre-release. Follow the
+## Installing a pre-release
+
+These steps install or upgrade CameraAgent on a Linux ARM64 host from a published pre-release. Follow the
 operations manual's change-management rules for a live host. An upgrade pauses capture while the image changes.
 
 1. Download the arm64 files and the catalog into an owner-only folder:
@@ -167,7 +173,7 @@ operations manual's change-management rules for a live host. An upgrade pauses c
 
    ```bash
    mkdir -m 700 catalog
-   tar -xzf hyg-v4.2-p3-s2-r1.bundle.tar.gz -C catalog
+   tar -xzf hyg-v4.4-p4-s3-r1.bundle.tar.gz -C catalog
    ```
 
    The OpenNGC archive is independent of the star bundle. To select it after installing the instance, extract
@@ -185,7 +191,7 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    # A new instance, from the offline archive (the default image source).
    ./hvo-sky-install-linux-arm64 cameraagent install \
      --release "$release" \
-     --catalog-bundle "$release/catalog/hyg-v4.2-p3-s2-r1.bundle" \
+     --catalog-bundle "$release/catalog/hyg-v4.4-p4-s3-r1.bundle" \
      --friendly-name "SkyMonitor 01" --bind-address 127.0.0.1 --port 5130 \
      --latitude 35.2 --longitude -114.1 --elevation 800 --time-zone America/Phoenix
 
@@ -193,8 +199,13 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    ./hvo-sky-install-linux-arm64 cameraagent upgrade --instance-id <uuid> --release "$release"
    ```
 
-   Or let the release's `install.sh` check the host first, verify the installer and the catalog again, and add
-   `--release "$release" --no-download` and `--catalog-bundle` itself ([install.sh](deployment-installer.md#installsh)).
+   The release's OCI archive supplies the CameraAgent image. For a fresh install with `--no-download`, preload the
+   pinned Silo image on the target Docker daemon or pass `--silo-image-archive` with a staged archive for that
+   architecture. See [staging the Silo image](cameraagent-silo-runtime.md#install).
+
+   The release's [`install.sh --from`](deployment-installer.md#installsh) checks the host, verifies the installer and
+   catalog again, and supplies `--release`, `--no-download` and `--catalog-bundle`. Stage the pinned Silo image before a
+   fresh install with this bootstrap, or pass `--silo-image-archive` with the install arguments.
    It takes the release only from a folder that you alone can change, so take the group's and others' write access
    away first (a umask of `002` leaves the downloaded files group-writable):
 
@@ -208,23 +219,24 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    | bash -s -- cameraagent install ...` downloads the release's small files itself and pulls the image by digest, which
    needs a `ghcr.io` sign-in while the package is private and `docker buildx` 0.8 or later.
 
-   To pull the image by digest instead of loading the offline archive, add `--image-source registry`. The host then
-   needs `docker buildx` 0.8 or later (`skymonitor01` has 0.38.0), which the installer uses to read the image from the
-   registry before it pulls anything, and must be signed in to `ghcr.io` while the package is private.
+   To pull the image by digest, add `--image-source registry`. The installer uses `docker buildx` 0.8 or later
+   to inspect the registry image before pulling it. Sign in to `ghcr.io` while the package is private.
 
-5. Check the result, and keep the rollback command at hand:
+5. Check the running image and application readiness.
 
    ```bash
    ./hvo-sky-install-linux-arm64 status --instance-id <uuid>
    # The release record, under the product root (/var/lib/hvo-sky by default):
    cat /var/lib/hvo-sky/cameraagents/<uuid>/state/deployment/image-distribution.json
-   # Only if the upgrade has to be undone:
-   ./hvo-sky-install-linux-arm64 cameraagent rollback --instance-id <uuid>
    ```
+
+   For an interrupted upgrade, follow [Checkpoint and image recovery](deployment-installer.md#checkpoint-and-image-recovery).
+   The fresh-install baseline supports rollback to the retained previous build on the same contract.
+   For a host on an earlier contract, provision a fresh instance on empty storage.
 
 An instance installed from an `--image-ref` has no release record. Its first upgrade from a release shows every
 upgrade note up to the target and says that the installed version is not recorded. From then on, the installer
-refuses an upgrade to an older version: only `rollback` goes back.
+refuses an upgrade to an older version.
 
 The installer refuses a release folder whose files disagree, and changes nothing when it does. It refuses when:
 

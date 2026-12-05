@@ -11,6 +11,32 @@ public sealed class LinearBayerReconstructionTests
     [DataRow(BayerPattern.Bggr)]
     [DataRow(BayerPattern.Grbg)]
     [DataRow(BayerPattern.Gbrg)]
+    public void LuminanceReconstructionMatchesTheRgbProxy(BayerPattern pattern)
+    {
+        const int width = 9;
+        const int height = 7;
+        var raw = Enumerable.Range(0, width * height).Select(index => Math.Sin(index * 0.625) * 65535).ToArray();
+        var valid = Valid(raw.Length);
+        valid[22] = false;
+        var reference = LinearBayerReconstruction.Reconstruct(raw, valid, width, height, pattern).ToLuminance();
+        var fused = LinearBayerReconstruction.ReconstructLuminance(raw, valid, width, height, pattern);
+
+        CollectionAssert.AreEqual(reference.Pixels.ToArray(), fused.Pixels.ToArray());
+        CollectionAssert.AreEqual(reference.ValidMask.ToArray(), fused.ValidMask.ToArray());
+
+        var packed = raw.Select(static sample => (ushort)Math.Abs(sample)).ToArray();
+        var converted = packed.Select(static sample => (double)sample).ToArray();
+        var expected = LinearBayerReconstruction.Reconstruct(converted, valid, width, height, pattern).ToLuminance();
+        var direct = LinearBayerReconstruction.ReconstructLuminance(packed, valid, width, height, pattern);
+        CollectionAssert.AreEqual(expected.Pixels.ToArray(), direct.Pixels.ToArray());
+        CollectionAssert.AreEqual(expected.ValidMask.ToArray(), direct.ValidMask.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(BayerPattern.Rggb)]
+    [DataRow(BayerPattern.Bggr)]
+    [DataRow(BayerPattern.Grbg)]
+    [DataRow(BayerPattern.Gbrg)]
     public void ConstantChannels_ArePreservedWithoutStretchOrQuantization(BayerPattern pattern)
     {
         const int width = 9, height = 7;
@@ -107,6 +133,32 @@ public sealed class LinearBayerReconstructionTests
         Assert.AreEqual(centerX, result.Detections[0].Pixel.X, 0.015);
         Assert.AreEqual(centerY, result.Detections[0].Pixel.Y, 0.015);
         Assert.IsNull(result.Detections[0].CentroidCovariance);
+    }
+
+    [TestMethod]
+    public void ReusedPlanesOverwriteInvalidSupportAndRejectAliasing()
+    {
+        const int width = 5, height = 5, size = width * height, center = 2 * width + 2;
+        var raw = Mosaic(width, height, BayerPattern.Bggr, static (channel, _, _) => 32 * (channel + 1));
+        var valid = Valid(size);
+        var red = new double[size];
+        var green = new double[size];
+        var blue = new double[size];
+        var output = new bool[size];
+        LinearBayerReconstruction.ReconstructInto(raw, valid, width, height, BayerPattern.Bggr, red, green, blue, output);
+        Assert.AreEqual(32, red[center]);
+        Assert.AreEqual(64, green[center]);
+        Assert.AreEqual(96, blue[center]);
+        Assert.IsTrue(output[center]);
+
+        valid[center + 1] = false;
+        LinearBayerReconstruction.ReconstructInto(raw, valid, width, height, BayerPattern.Bggr, red, green, blue, output);
+        Assert.AreEqual(0, red[center]);
+        Assert.AreEqual(0, green[center]);
+        Assert.AreEqual(0, blue[center]);
+        Assert.IsFalse(output[center]);
+        Assert.ThrowsExactly<ArgumentException>(() => LinearBayerReconstruction.ReconstructInto(
+            raw, valid, width, height, BayerPattern.Bggr, raw, green, blue, output));
     }
 
     [TestMethod]

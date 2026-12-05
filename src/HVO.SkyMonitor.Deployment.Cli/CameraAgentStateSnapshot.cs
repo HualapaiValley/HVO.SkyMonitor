@@ -21,15 +21,27 @@ namespace HVO.SkyMonitor.Deployment;
 /// </remarks>
 internal static partial class CameraAgentStateSnapshot
 {
-    public const int SchemaVersion = 1;
+    public const int SchemaVersion = 2;
     private const string ManifestFileName = "manifest.json";
+    private static readonly AsyncLocal<Action<string>?> StepCompletedOverride = new();
+    private static readonly Action<string> DefaultStepCompleted = static _ => { };
 
     /// <summary>
     /// Runs at each durable step inside a snapshot or restore, named <c>snapshot:&lt;store&gt;</c>,
     /// <c>restore-sidecars-removed:&lt;store&gt;</c> or <c>restore:&lt;store&gt;</c>. Crash-injection tests capture what a power
-    /// loss at that moment would leave behind; production leaves it empty.
+    /// loss at that moment would leave behind. The default callback does nothing.
     /// </summary>
-    internal static Action<string> StepCompleted { get; set; } = static _ => { };
+    /// <remarks>
+    /// Overrides are isolated per async flow and inherited by child tasks through <see cref="ExecutionContext"/>.
+    /// Capture the previous value and restore it in a <c>finally</c> block.
+    /// Assigning <see langword="null"/> or the default restores the default.
+    /// </remarks>
+    [AllowNull]
+    internal static Action<string> StepCompleted
+    {
+        get => StepCompletedOverride.Value ?? DefaultStepCompleted;
+        set => StepCompletedOverride.Value = ReferenceEquals(value, DefaultStepCompleted) ? null : value;
+    }
 
     public static string SnapshotRoot(InstallationPaths paths, Guid operationId, Guid snapshotId)
         => Path.Combine(paths.OperationsRoot, "lifecycle", operationId.ToString("D"), "state-snapshots", snapshotId.ToString("D"));
@@ -125,7 +137,7 @@ internal static partial class CameraAgentStateSnapshot
     /// Copies one store through the online backup API into a self-contained file, makes it durable, and proves the
     /// copy intact and equal to its source before it is recorded.
     /// </summary>
-    private static async Task<StateSnapshotDatabase> SnapshotStoreAsync(
+    internal static async Task<StateSnapshotDatabase> SnapshotStoreAsync(
         string source,
         string relative,
         string root,
@@ -174,7 +186,7 @@ internal static partial class CameraAgentStateSnapshot
     /// Proves a recorded snapshot is the one its reference names and that every file in it is intact: the manifest
     /// hash, each file's hash, <c>PRAGMA integrity_check</c>, and the schema and row counts recorded at creation.
     /// </summary>
-    public static async Task<StateSnapshotManifest> VerifyAsync(
+    public static Task<StateSnapshotManifest> VerifyAsync(
         InstallationPaths paths,
         Guid instanceId,
         LifecycleStateSnapshot snapshot,
@@ -182,7 +194,13 @@ internal static partial class CameraAgentStateSnapshot
     {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(snapshot);
-        var root = SnapshotRoot(paths, snapshot.OperationId, snapshot.SnapshotId);
+        return VerifyDirectoryAsync(SnapshotRoot(paths, snapshot.OperationId, snapshot.SnapshotId), instanceId, snapshot, cancellationToken);
+    }
+
+    internal static async Task<StateSnapshotManifest> VerifyDirectoryAsync(
+        string root, Guid instanceId, LifecycleStateSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
         var manifestPath = Path.Combine(root, ManifestFileName);
         SafeFileSystem.EnsureSafeExistingAncestors(root);
         if (!File.Exists(manifestPath))
@@ -197,7 +215,8 @@ internal static partial class CameraAgentStateSnapshot
                 .ConfigureAwait(false);
         }
         var locations = manifest.Databases.Select(static database => database.RelativePath).ToArray();
-        if (manifest.SchemaVersion != SchemaVersion || manifest.SnapshotId != snapshot.SnapshotId ||
+        if (manifest.SchemaVersion != SchemaVersion ||
+            !CameraAgentStateContract.IsCurrent(manifest.Image?.StateContract) || manifest.SnapshotId != snapshot.SnapshotId ||
             manifest.OperationId != snapshot.OperationId || manifest.InstanceId != instanceId ||
             !locations.All(CameraAgentStateInventory.IsValidStoreLocation) ||
             locations.Distinct(StringComparer.Ordinal).Count() != locations.Length ||
@@ -214,7 +233,7 @@ internal static partial class CameraAgentStateSnapshot
             if (VerifyFile(file, database.RelativePath) != new StoreFacts(database.UserVersion, database.SchemaSha256!, database.Tables))
                 throw InstallerException.Formatted($"The snapshot of '{CameraAgentStateDiagnostics.Reason(database.RelativePath)}' does not match its recorded schema and row counts.");
         }
-        await VerifyProtectedFilesAsync(paths, root, manifest.ProtectedFiles, cancellationToken).ConfigureAwait(false);
+        await VerifyProtectedFilesAsync(root, manifest.ProtectedFiles, cancellationToken).ConfigureAwait(false);
         return manifest;
     }
 
@@ -590,27 +609,7 @@ internal static partial class CameraAgentStateSnapshot
 
     private static StoreFacts ReadFacts(SqliteConnection connection)
     {
-        long userVersion;
-        using (var version = connection.CreateCommand())
-        {
-            version.CommandText = "PRAGMA user_version;";
-            userVersion = Convert.ToInt64(version.ExecuteScalar(), CultureInfo.InvariantCulture);
-        }
-        var schema = new StringBuilder();
-        var tables = new List<string>();
-        using (var objects = connection.CreateCommand())
-        {
-            objects.CommandText = "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_schema ORDER BY type, name;";
-            using var reader = objects.ExecuteReader();
-            while (reader.Read())
-            {
-                var type = reader.GetString(0);
-                var name = reader.GetString(1);
-                schema.Append(type).Append('\u001f').Append(name).Append('\u001f').Append(reader.GetString(2))
-                    .Append('\u001f').Append(reader.GetString(3)).Append('\u001e');
-                if (type == "table") tables.Add(name);
-            }
-        }
+        var (userVersion, schema, tables) = ReadSchema(connection);
         var counts = new List<StateSnapshotTableCount>(tables.Count);
         foreach (var table in tables)
         {
@@ -621,9 +620,32 @@ internal static partial class CameraAgentStateSnapshot
             counts.Add(new StateSnapshotTableCount(table, Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture)));
         }
         return new StoreFacts(
-            userVersion,
-            Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(schema.ToString()))),
-            counts);
+            userVersion, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(schema)))), counts);
+    }
+
+    private static (long UserVersion, List<string> Objects, List<string> Tables) ReadSchema(SqliteConnection connection)
+    {
+        long userVersion;
+        using (var version = connection.CreateCommand())
+        {
+            version.CommandText = "PRAGMA user_version;";
+            userVersion = Convert.ToInt64(version.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+        var schema = new List<string>();
+        var tables = new List<string>();
+        using (var objects = connection.CreateCommand())
+        {
+            objects.CommandText = "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_schema ORDER BY type, name;";
+            using var reader = objects.ExecuteReader();
+            while (reader.Read())
+            {
+                var type = reader.GetString(0);
+                var name = reader.GetString(1);
+                schema.Add(string.Concat(type, "\u001f", name, "\u001f", reader.GetString(2), "\u001f", reader.GetString(3), "\u001e"));
+                if (type == "table") tables.Add(name);
+            }
+        }
+        return (userVersion, schema, tables);
     }
 
     private static async Task<string> CopySyncedAsync(string source, string destination, CancellationToken cancellationToken)

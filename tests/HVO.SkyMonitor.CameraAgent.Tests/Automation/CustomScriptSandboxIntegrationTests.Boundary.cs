@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Automation.Scripts;
 using Microsoft.Win32.SafeHandles;
 
@@ -8,6 +9,68 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Automation;
 
 public sealed partial class CustomScriptSandboxIntegrationTests
 {
+    [TestMethod]
+    public async Task NativeShellHasPrivateNamespacesAndTheRegisteredHardLimits()
+    {
+        var script = CustomScriptTaskAdapterTests.Script("""
+            for ns in user mnt pid net ipc uts cgroup; do
+                inside=$(readlink "/proc/self/ns/$ns") || exit 81
+                [ -n "$inside" ] && [ "$inside" != "$1" ] || exit 82
+                shift
+            done
+            [ "$(ulimit -Hc)" = 0 ] && [ "$(ulimit -Hn)" = 64 ] || exit 83
+            [ "$(ulimit -Hv)" = 32768 ] && [ "$(ulimit -Ht)" = 7 ] || exit 84
+            [ "$(ulimit -Hf)" = 256 ] || exit 85
+            printf ok
+            """);
+        script.TimeoutSeconds = 7;
+        script.ScratchBytes = 131_072;
+        string[] namespaces = ["user", "mnt", "pid", "net", "ipc", "uts", "cgroup"];
+        script.Arguments = namespaces.Select(static ns => new CustomScriptArgument(CustomScriptArgumentKind.Text,
+            new FileInfo("/proc/self/ns/" + ns).LinkTarget ?? throw new IOException("Missing host namespace."))).ToArray();
+        var result = await LinuxCustomScriptSandbox.ExecuteAsync(script, default).ConfigureAwait(false);
+        Assert.AreEqual("completed", result.Status);
+        Assert.AreEqual(0, result.ExitCode);
+        Assert.AreEqual(2L, result.StdoutBytes);
+    }
+
+    [TestMethod]
+    public async Task ForeignRegistrationAndSyscallAbiCannotRunTheSameScript()
+    {
+        var foreignArch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? Architecture.X64 : Architecture.Arm64;
+        var foreign = CustomScriptSyscallPolicy.ForArchitecture(foreignArch)!;
+        var script = CustomScriptTaskAdapterTests.Script("printf ok");
+        var adapter = CustomScriptTaskAdapterTests.Adapter(script);
+        CollectionAssert.AreEqual(new[] { script.Target }, adapter.Describe().Targets.ToArray());
+        var occurrence = CustomScriptTaskAdapterTests.Occurrence(script.TargetFor(foreign));
+        Assert.IsTrue(occurrence.IsValid());
+        Assert.IsNotNull(adapter.Validate(occurrence.Definition));
+        var refused = await adapter.ExecuteAsync(occurrence, default).ConfigureAwait(false);
+        Assert.AreEqual(LocalAutomationRunOutcome.Skipped, refused.Outcome);
+        Assert.AreEqual("script.unavailable", refused.Detail);
+        var accepted = await adapter.ExecuteAsync(CustomScriptTaskAdapterTests.Occurrence(script), default).ConfigureAwait(false);
+        Assert.AreEqual(LocalAutomationRunOutcome.Succeeded, accepted.Outcome, accepted.Detail);
+
+        // Supply a valid filter for the other ABI at the actual Bubblewrap boundary. The kernel must kill
+        // the child before it can write the marker, even though the native interpreter itself is valid.
+        using var process = new Process { StartInfo = LinuxCustomScriptSandbox.BuildStartInfo(script) };
+        try
+        {
+            Assert.IsTrue(process.Start());
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.StandardInput.BaseStream.WriteAsync(foreign.CreateFilter()).ConfigureAwait(false);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            Assert.AreEqual(128 + 31, process.ExitCode, await stderr.ConfigureAwait(false)); // SIGSYS on both ABIs
+            Assert.AreEqual(string.Empty, await stdout.ConfigureAwait(false));
+        }
+        finally
+        {
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
+        }
+    }
+
     [TestMethod]
     public async Task InheritedHostFileAndDirectoryDescriptorsCannotCrossTheLaunchBoundary()
     {
@@ -84,11 +147,12 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         script.Arguments = [new(CustomScriptArgumentKind.Text, argumentMarker)];
         using var process = new Process { StartInfo = LinuxCustomScriptSandbox.BuildStartInfo(script) };
         var unit = process.StartInfo.ArgumentList.Single(static value => value.StartsWith("--unit=", StringComparison.Ordinal))[7..] + ".scope";
-        Assert.IsTrue(process.Start());
-        var stderr = process.StandardError.ReadToEndAsync();
+        Task stderr = Task.CompletedTask;
         try
         {
-            await process.StandardInput.BaseStream.WriteAsync(CustomScriptSyscallPolicy.Create()).ConfigureAwait(false);
+            Assert.IsTrue(process.Start());
+            stderr = process.StandardError.ReadToEndAsync();
+            await process.StandardInput.BaseStream.WriteAsync(CustomScriptSyscallPolicy.Native.CreateFilter()).ConfigureAwait(false);
             process.StandardInput.Close();
             Assert.AreEqual("ready", await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false));
             var metadata = await ReadScopeToolAsync("/usr/bin/systemctl", "--user", "show", unit).ConfigureAwait(false);
@@ -106,8 +170,7 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         }
         finally
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
             await stderr.ConfigureAwait(false);
         }
         var finalJournal = await ReadScopeToolAsync("/usr/bin/journalctl", "--user", "--user-unit=" + unit,
@@ -131,13 +194,38 @@ public sealed partial class CustomScriptSandboxIntegrationTests
         info.Environment.Clear();
         info.Environment["XDG_RUNTIME_DIR"] = LinuxCustomScriptSandbox.BuildStartInfo(CustomScriptTaskAdapterTests.Script()).Environment["XDG_RUNTIME_DIR"];
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        using var process = Process.Start(info)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-        await stderr.ConfigureAwait(false);
-        Assert.AreEqual(0, process.ExitCode, "The scoped metadata/journal observation must execute.");
-        return await stdout.ConfigureAwait(false);
+        using var process = new Process { StartInfo = info };
+        try
+        {
+            Assert.IsTrue(process.Start());
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await stderr.ConfigureAwait(false);
+            Assert.AreEqual(0, process.ExitCode, "The scoped metadata/journal observation must execute.");
+            return await stdout.ConfigureAwait(false);
+        }
+        finally
+        {
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task StopProcessTreeAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+
+            await process.WaitForExitAsync().ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            // The process has no association after a failed start or disposal.
+        }
     }
 
     [LibraryImport("libc", EntryPoint = "open", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]

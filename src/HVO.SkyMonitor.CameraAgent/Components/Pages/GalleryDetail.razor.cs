@@ -4,6 +4,7 @@ using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Security;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.Imaging;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.WebUtilities;
@@ -33,10 +34,46 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     [SuppressMessage("Design", "CA1056:Uri properties should not be strings", Justification = "The raw query value is validated as an application-local return URL before use.")]
     public string? ReturnUrl { get; set; }
 
+    [Parameter, SupplyParameterFromQuery(Name = "base")]
+    public string? BaseId { get; set; }
+
+    [Parameter, SupplyParameterFromQuery(Name = "baseId")]
+    public string? LegacyBaseId { get; set; }
+
+    [Parameter, SupplyParameterFromQuery(Name = "revision")]
+    public string? RevisionId { get; set; }
+
+    [Parameter, SupplyParameterFromQuery(Name = "revisionId")]
+    public string? LegacyRevisionId { get; set; }
+
+    [Parameter, SupplyParameterFromQuery(Name = "selection")]
+    public string? SelectionId { get; set; }
+
+    private string? EffectiveBaseId => !string.IsNullOrWhiteSpace(BaseId) ? BaseId : LegacyBaseId;
+    private string? EffectiveRevisionId => !string.IsNullOrWhiteSpace(RevisionId) ? RevisionId : LegacyRevisionId;
+
+    private CameraAgentCenteredArchiveRequest? BuildCenteredArchiveRequest()
+    {
+        Guid? parsedSelection = null;
+        if (!string.IsNullOrWhiteSpace(SelectionId))
+        {
+            parsedSelection = Guid.TryParse(SelectionId.Trim(), out var parsed)
+                ? parsed
+                : Guid.Empty;
+        }
+
+        return !string.IsNullOrWhiteSpace(EffectiveBaseId) ||
+            !string.IsNullOrWhiteSpace(EffectiveRevisionId) ||
+            parsedSelection is not null
+            ? new CameraAgentCenteredArchiveRequest(EffectiveBaseId, EffectiveRevisionId, parsedSelection)
+            : null;
+    }
+
     private string BackUrl
     {
         get
         {
+            if (ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is { } day) return day;
             var value = ReturnUrlHelper.NormalizeReturnUrl(ReturnUrl);
             return string.Equals(value, "/gallery", StringComparison.Ordinal) ||
                 value.StartsWith("/gallery?", StringComparison.Ordinal)
@@ -74,7 +111,10 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         var captureId = CaptureId;
         try
         {
-            var result = await OperatorService.GetCaptureDetailViewAsync(captureId, cancellation.Token);
+            var centeredRequest = BuildCenteredArchiveRequest();
+            var result = centeredRequest is null
+                ? await OperatorService.GetCaptureDetailViewAsync(captureId, cancellation.Token)
+                : await OperatorService.GetCaptureDetailViewAsync(captureId, centeredRequest, cancellation.Token);
             if (generation != Volatile.Read(ref _generation))
             {
                 return;
@@ -121,7 +161,14 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
 
     private async Task LoadCaptureNavigationAsync(Guid captureId, long generation, CancellationToken cancellationToken)
     {
-        if (!TryBuildArchiveQuery(BackUrl, out var query))
+        var rangeUrl = BackUrl;
+        if (ArchiveCalendarPage.SelectedDayReturn(ReturnUrl) is { } selected)
+        {
+            var calendar = SiteServices.GetService<IObservingDayCalendarProvider>()?.Current ?? ObservingDayCalendar.ForDeployment(null);
+            if (ArchiveCalendarPage.ResolveDayReturn(selected, calendar) is not { } day) return;
+            rangeUrl = ArchiveCalendarPage.CapturesUrl(day);
+        }
+        if (!TryBuildArchiveQuery(rangeUrl, out var query))
         {
             return;
         }
@@ -329,24 +376,56 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
     // Formats are declared here so new exports only add an entry; unsupported ones stay visible but disabled.
     private IEnumerable<DownloadOption> DownloadOptions(CameraAgentGalleryArtifact artifact)
     {
+        var expired = IsPolicyExpired(artifact);
+        var originalDescription = expired ? "Policy expired" : OriginalDescription(artifact.MediaType);
+        var originalUrl = expired ? null : ContentUrl(artifact.ArtifactId);
         if (artifact.Role is FrameArtifactRole.Metadata)
         {
             // Metadata and overlay layers are structured JSON; image formats do not apply.
-            yield return new("original", "JSON file", OriginalDescription(artifact.MediaType), ContentUrl(artifact.ArtifactId));
+            yield return new("original", "JSON file", originalDescription, originalUrl);
             yield break;
         }
         var jpeg = string.Equals(artifact.MediaType, "image/jpeg", StringComparison.OrdinalIgnoreCase);
         if (!jpeg)
         {
-            yield return IsProjectedArtifact(artifact.ArtifactId)
+            yield return !expired && IsProjectedArtifact(artifact.ArtifactId)
                 ? new("jpeg", "JPEG image", "8-bit, adjusted for display",
                     FormattableString.Invariant($"/api/v1/operations/artifacts/{artifact.ArtifactId:D}/preview?download=1"))
-                : new("jpeg", "JPEG image", "Not available for this artifact", null);
-            yield return new("fits", "FITS", "Not yet available", null);
+                : new("jpeg", "JPEG image", expired ? "Policy expired" : "Not available for this artifact", null);
         }
+        var reason = ScientificDownloadUnavailable(artifact);
+        var exportUrl = _capture is null ? null :
+            FormattableString.Invariant($"/api/v1/operations/gallery/{_capture.CaptureId:D}/artifacts/{artifact.ArtifactId:D}/export");
+        yield return ScientificOption("fits", "FITS (.fits)", "Uncompressed linear pixels");
+        yield return ScientificOption("fits.fz", "Compressed FITS (.fits.fz)", "Lossless GZIP tile compression");
+        yield return ScientificOption("xisf", "XISF (.xisf)", "Linear pixels with SHA-256 attachment checksum");
         yield return new("original", jpeg ? "JPEG image (original)" : "Original file",
-            OriginalDescription(artifact.MediaType), ContentUrl(artifact.ArtifactId));
+            originalDescription, originalUrl);
+
+        DownloadOption ScientificOption(string format, string label, string description)
+            => new(format, label, reason ?? description, reason is null ? $"{exportUrl}/{format}" : null);
     }
+
+    private string? ScientificDownloadUnavailable(CameraAgentGalleryArtifact artifact)
+    {
+        var raw = _capture?.Artifacts.FirstOrDefault(static item => item.Role == FrameArtifactRole.Raw);
+        if (IsPolicyExpired(artifact) || raw is not null && IsPolicyExpired(raw))
+            return "Policy expired";
+        if (raw is null || _capture?.RawState == "missing_evidence" || raw.Availability == "Missing")
+            return "The raw capture artifact is missing.";
+        if (_capture?.RawState == "quarantined" || raw.Availability == "Quarantined")
+            return "The raw capture artifact is quarantined.";
+        if (raw.Availability != "Available" || raw.PixelFormat is null)
+            return "The raw capture layout could not be verified.";
+        if (!ScientificCaptureExport.Supports(raw.PixelFormat.Value))
+            return "This raw pixel format is unsupported.";
+        if (raw.ByteLength > ScientificCaptureExport.MaximumSourceBytes)
+            return "The raw capture exceeds the scientific export size limit.";
+        return raw.ArtifactId == artifact.ArtifactId ? null : "Choose the raw capture artifact to export linear pixels.";
+    }
+
+    private static bool IsPolicyExpired(CameraAgentGalleryArtifact artifact) =>
+        artifact.Availability == "Expired" || artifact.AvailabilityReason == "policy-expired";
 
     private static string OriginalDescription(string? mediaType) => mediaType?.ToUpperInvariant() switch
     {
@@ -359,6 +438,7 @@ public sealed partial class GalleryDetail : SiteTimeComponent, IAsyncDisposable
         "APPLICATION/X-SKYMONITOR-MONO8" => "Exact retained bytes, raw 8-bit mono (.bin)",
         "APPLICATION/X-SKYMONITOR-MONO16" => "Exact retained bytes, raw 16-bit mono (.bin)",
         "APPLICATION/X-SKYMONITOR-RGB24" => "Exact retained bytes, raw 24-bit RGB (.bin)",
+        "APPLICATION/X-SKYMONITOR-BAYER-RGGB8" => "Exact retained bytes, raw 8-bit Bayer RGGB (.bin)",
         "APPLICATION/X-SKYMONITOR-BAYER-RGGB16" => "Exact retained bytes, raw 16-bit Bayer RGGB (.bin)",
         "APPLICATION/X-HVO-LINEAR-FRAME" => "Exact retained bytes, SkyMonitor linear frame (.bin)",
         "APPLICATION/X-HVO-PACKED-IMAGE" => "Exact retained bytes, SkyMonitor packed image (.bin)",

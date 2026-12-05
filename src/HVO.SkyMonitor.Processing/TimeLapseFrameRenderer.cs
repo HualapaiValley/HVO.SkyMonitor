@@ -32,13 +32,8 @@ public sealed record TimeLapseRenderedFrame(
 /// </summary>
 public static class TimeLapseFrameRenderer
 {
-    // Keep released implementations independent of the default selected for newly frozen jobs.
-    public const string LegacyVersion = "hvo-timelapse-stack-display-v2";
-    public const string OriginalColoursVersion = "hvo-timelapse-stack-display-v3-original-colours";
-    public const string Version = OriginalColoursVersion;
-    public const string OverlayVersion = OriginalColoursOverlayVersion;
-    private const string OriginalColoursOverlayVersion = "hvo-timelapse-proportional-overlays-v2-original-colours";
-    private const string LegacyOverlayVersion = "hvo-timelapse-proportional-overlays-v1";
+    public const string Version = "hvo-timelapse-stack-display-v3-original-colours";
+    public const string OverlayVersion = "hvo-timelapse-proportional-overlays-v2-original-colours";
     public const int MaximumColorSourcePixels = LinearBayerReconstruction.MaximumSupportedPixels;
 
     public static string RecipeIdentity(TimeLapseFrameOptions options, string rendererVersion = Version)
@@ -48,7 +43,7 @@ public static class TimeLapseFrameRenderer
         return CaptureContractJson.ComputeCanonicalJsonSha256(new
         {
             Version = rendererVersion,
-            OverlayVersion = rendererVersion == LegacyVersion ? LegacyOverlayVersion : OriginalColoursOverlayVersion,
+            OverlayVersion,
             options,
             mean = Linear16ArithmeticMean.AlgorithmVersion,
             stretch = Mono16DisplayStretch.AlgorithmVersion,
@@ -56,6 +51,33 @@ public static class TimeLapseFrameRenderer
             dayTransfer = FixedDisplayTransfer.AlgorithmVersion,
             quality = ImageStatisticsCalculator.AlgorithmVersion,
             compositor = PresentationLayerCompositor.AlgorithmVersion
+        });
+    }
+
+    internal static string RecipeIdentity(
+        TimeLapseFrameOptions options,
+        string rendererVersion,
+        BayerPattern? deliveredCfaPhase)
+    {
+        Validate(options);
+        ValidateVersion(rendererVersion);
+        if (deliveredCfaPhase is not { } shifted || shifted == BayerPattern.Rggb)
+        {
+            return RecipeIdentity(options, rendererVersion);
+        }
+
+        return CaptureContractJson.ComputeCanonicalJsonSha256(new
+        {
+            Version = rendererVersion,
+            OverlayVersion,
+            options,
+            mean = Linear16ArithmeticMean.AlgorithmVersion,
+            stretch = Mono16DisplayStretch.AlgorithmVersion,
+            demosaic = BayerRggb16Demosaicer.AlgorithmVersionFor(shifted),
+            dayTransfer = FixedDisplayTransfer.AlgorithmVersion,
+            quality = ImageStatisticsCalculator.AlgorithmVersion,
+            compositor = PresentationLayerCompositor.AlgorithmVersion,
+            deliveredCfa = shifted.ToString()
         });
     }
 
@@ -108,42 +130,60 @@ public static class TimeLapseFrameRenderer
         var integration = TimeSpan.FromTicks(sources.Sum(static source => source.Integration.Ticks));
         var packed = layout with { StrideBytes = combined.StrideBytes, ByteLength = combined.PixelData.Length };
         var color = layout.PixelFormat == CameraPixelFormat.BayerRggb16;
+        var bayerPattern = color ? BayerRggb16Demosaicer.ResolvePattern(layout) : BayerPattern.Rggb;
         var pixels = daytime
-            ? FixedDisplayTransfer.Apply(packed, combined.PixelData, options.DayTransfer ?? new(), cancellationToken)
+            ? color && bayerPattern != BayerPattern.Rggb
+                ? FixedDisplayTransfer.ApplyWithDeliveredPhase(packed, combined.PixelData, options.DayTransfer ?? new(), bayerPattern, cancellationToken)
+                : FixedDisplayTransfer.Apply(packed, combined.PixelData, options.DayTransfer ?? new(), cancellationToken)
             : color
                 ? BayerRggb16Demosaicer.DemosaicToRgb24(layout.Width, layout.Height, combined.PixelData, cancellationToken,
-                    stretchOptions: options.NightStretch)
+                    stretchOptions: options.NightStretch, pattern: bayerPattern)
                 : Mono16DisplayStretch.Apply(layout.Width, layout.Height, combined.PixelData, cancellationToken,
                     options: options.NightStretch);
         var imageLayout = new ImageLayout(layout.Width, layout.Height, color ? CameraPixelFormat.Rgb24 : CameraPixelFormat.Mono8,
             layout.Width * (color ? 3 : 1));
         var checksums = sources.Select(source => ProcessingIdentity.ComputePayloadSha256(source.Payload)).ToArray();
-        var recipeIdentity = RecipeIdentity(options, rendererVersion);
-        var baseIdentity = CaptureContractJson.ComputeCanonicalJsonSha256(new
+        var recipeIdentity = RecipeIdentity(options, rendererVersion, color ? bayerPattern : null);
+        var selectedLayerIdentities = additionalLayers?.Select(layer => new
         {
-            recipeIdentity,
-            rigIdentity,
-            sourceIds = sources.Select(static source => source.ArtifactId),
-            checksums,
-            latest.ObservationStartedUtc,
-            daytime,
-            outputWidth,
-            outputHeight,
-            selectedLayers = additionalLayers?.Select(layer => new
-            {
-                layer.Payload.ContentIdentitySha256,
-                layer.Enabled,
-                layer.BlendMode,
-                layer.OpacityMillionths
-            })
+            layer.Payload.ContentIdentitySha256,
+            layer.Enabled,
+            layer.BlendMode,
+            layer.OpacityMillionths
         });
+        var baseIdentity = color && bayerPattern != BayerPattern.Rggb
+            ? CaptureContractJson.ComputeCanonicalJsonSha256(new
+            {
+                recipeIdentity,
+                rigIdentity,
+                sourceIds = sources.Select(static source => source.ArtifactId),
+                checksums,
+                latest.ObservationStartedUtc,
+                daytime,
+                outputWidth,
+                outputHeight,
+                selectedLayers = selectedLayerIdentities,
+                deliveredCfa = bayerPattern.ToString()
+            })
+            : CaptureContractJson.ComputeCanonicalJsonSha256(new
+            {
+                recipeIdentity,
+                rigIdentity,
+                sourceIds = sources.Select(static source => source.ArtifactId),
+                checksums,
+                latest.ObservationStartedUtc,
+                daytime,
+                outputWidth,
+                outputHeight,
+                selectedLayers = selectedLayerIdentities
+            });
         var facts = new PresentationMetadataFactsV1(baseIdentity,
             [rig.Sensor.Name, latest.ObservationStartedUtc!.Value.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture)],
             ["EXPOSURE", FormattableString.Invariant($"{latest.Integration.TotalSeconds:0.###} s | Gain {latest.Conditions?.Gain ?? 0:0.##}")],
             ["ROLLING STACK", FormattableString.Invariant($"{sources.Count} frames | {integration.TotalSeconds:0.###} s")],
             ["TIMELAPSE", FormattableString.Invariant($"Video {outputWidth} x {outputHeight}"),
                 FormattableString.Invariant($"Source {layout.Width} x {layout.Height}")]);
-        var layers = CreateLayers(RigProjectionContextFactory.Create(rig), facts, layout.Width, layout.Height, options, rendererVersion);
+        var layers = CreateLayers(RigProjectionContextFactory.Create(rig), facts, layout.Width, layout.Height, options);
         var selected = layers.Select(payload => new PresentationCompositorLayer(payload, true, PresentationRasterBlendMode.Normal, 1_000_000))
             .Concat(additionalLayers ?? []).ToArray();
         var composed = PresentationLayerCompositor.CompositeDisplay(imageLayout, pixels, selected, cancellationToken);
@@ -183,10 +223,8 @@ public static class TimeLapseFrameRenderer
     }
 
     internal static IReadOnlyList<PresentationLayerPayloadV1> CreateLayers(ProjectionContext projection,
-        PresentationMetadataFactsV1 facts, int width, int height, TimeLapseFrameOptions options, string rendererVersion = Version)
+        PresentationMetadataFactsV1 facts, int width, int height, TimeLapseFrameOptions options)
     {
-        ValidateVersion(rendererVersion);
-        var legacy = rendererVersion == LegacyVersion;
         var unit = Math.Min(width, height) / 630d;
         var result = new List<PresentationLayerPayloadV1>();
         if ((options.CardinalDirections || options.ImageCircle) && RigProjectionContextFactory.CreateAnnotationLandmarks(projection) is { } landmarks)
@@ -194,11 +232,11 @@ public static class TimeLapseFrameRenderer
             if (options.ImageCircle)
                 result.Add(PresentationLayerPayloadJson.Create(facts.SourceIdentitySha256, width, height,
                     ellipses: [new(landmarks.Center, landmarks.ImageCircleRadius, landmarks.ImageCircleRadius,
-                        legacy ? new(116, 209, 255) : new(96, 96, 96), new(0, 0, legacy ? 450_000 : 1_000_000),
-                        Math.Clamp((int)Math.Round((legacy ? 2000 : 1000) * unit), 1, 8000))]));
+                        new(96, 96, 96), new(0, 0, 1_000_000),
+                        Math.Clamp((int)Math.Round(1000 * unit), 1, 8000))]));
             if (options.CardinalDirections)
             {
-                var color = legacy ? new PresentationColor(195, 236, 255) : new PresentationColor(255, 255, 255);
+                var color = new PresentationColor(255, 255, 255);
                 var appearance = new PresentationTextAppearanceV3(new(PresentationFontFaceV3.MonoBold,
                     Math.Clamp((int)Math.Round(18000 * unit), 1000, 112000), Math.Clamp((int)Math.Round(720 * unit), 0, 8000),
                     color, new(3, 8, 14), 950000, Math.Clamp((int)Math.Round(4000 * unit), 0, 16000)));
@@ -229,9 +267,8 @@ public static class TimeLapseFrameRenderer
             throw new ArgumentException("Selected time-lapse geometry overlays are unavailable for this rig.", nameof(projection));
         if (options.CornerMetadata)
         {
-            // Pin both palettes explicitly: a shared producer default must not change a retained recipe's bytes.
-            var metadata = PresentationLayerProducers.FromMetadataFacts(facts, width, height,
-                legacy ? new PresentationColor(216, 229, 246) : new PresentationColor(255, 255, 255));
+            // Pin the palette so changes to shared defaults preserve this recipe's bytes.
+            var metadata = PresentationLayerProducers.FromMetadataFacts(facts, width, height, new PresentationColor(255, 255, 255));
             result.Add(PresentationLayerPayloadJson.Create(facts.SourceIdentitySha256, width, height,
                 textBlocks: metadata.TextBlocks.Select(block => block with { Inset = block.Backplate!.Padding + 1 }).ToArray()));
         }
@@ -240,7 +277,7 @@ public static class TimeLapseFrameRenderer
 
     private static void ValidateVersion(string rendererVersion)
     {
-        if (rendererVersion is not (LegacyVersion or OriginalColoursVersion))
+        if (rendererVersion != Version)
             throw new ArgumentOutOfRangeException(nameof(rendererVersion), "Unsupported time-lapse renderer version.");
     }
 

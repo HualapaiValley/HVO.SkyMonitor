@@ -8,6 +8,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Orbital;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Orbital")]
 public sealed class OrbitalElementsHealthTests : OrbitalStoreTestBase
 {
     private static readonly TimeSpan Floor = OrbitalElementsStoreTestData.Interval;
@@ -91,7 +92,7 @@ public sealed class OrbitalElementsHealthTests : OrbitalStoreTestBase
         await fixture.SaveDefinitionAsync().ConfigureAwait(false);
         // Element epochs 6 h and 30 h before the retrieval; freshness follows the newest one.
         fixture.Orbital.Client.Enqueue(fixture.Orbital.Retrieved(CelesTrakGpTestData.Payload(
-            CelesTrakGpTestData.RecordFor(60001), CelesTrakGpTestData.RecordFor(60002, ("EPOCH", "\"2026-10-18T06:00:00.000000\"")))));
+            CelesTrakGpTestData.RecordFor(60001), CelesTrakGpTestData.RecordFor(60002, ("EPOCH", "2026-10-18T06:00:00.000000")))));
         await fixture.Orbital.RunAsync().ConfigureAwait(false);
         var evaluator = Evaluator(fixture);
         var overdueAfter = TimeSpan.FromHours(fixture.Orbital.Options.Value.OrbitalElements.StaleAfterHours);
@@ -250,6 +251,31 @@ public sealed class OrbitalElementsHealthTests : OrbitalStoreTestBase
         Assert.AreEqual(OrbitalElementsHealthState.Healthy, withinGrace.State);
         Assert.AreEqual(OrbitalElementsHealthState.Degraded, overdue.State);
         Assert.AreEqual(OrbitalElementsHealthEvaluator.FirstSnapshotOverdueReasonCode, overdue.Data["Reason"]);
+    }
+
+    [TestMethod]
+    public async Task RejectedEnabledDefinitionWithoutARunStillBecomesOverdueAtItsRecordedBoundary()
+    {
+        using var fixture = await OrbitalAutomationFixture.CreateAsync(CreateRoot()).ConfigureAwait(false);
+        await fixture.SaveDefinitionAsync().ConfigureAwait(false);
+        var observation = await fixture.Operations.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+        var definition = observation.Definition!;
+        var deadline = definition.NextRunUtc!.Value + OrbitalElementsHealthEvaluator.DueGrace;
+        var rejected = observation with
+        {
+            Definition = definition with
+            {
+                NextRunUtc = null,
+                RegistryRejection = new(OrbitalElementsAutomationAdapter.IntervalBelowFloorReasonCode, "definition.triggerInterval")
+            },
+        };
+
+        Assert.IsNull(rejected.Definition.LastRun);
+        Assert.IsNull(rejected.State!.LastAttemptUtc);
+        var options = fixture.Orbital.Options.Value.OrbitalElements;
+        Assert.IsNull(OrbitalElementsHealthEvaluator.DegradedReason(deadline.AddTicks(-1), options, rejected.State, rejected));
+        Assert.AreEqual(OrbitalElementsHealthEvaluator.FirstSnapshotOverdueReasonCode,
+            OrbitalElementsHealthEvaluator.DegradedReason(deadline, options, rejected.State, rejected));
     }
 
     [TestMethod]

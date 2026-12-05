@@ -1,49 +1,56 @@
 # Cloud assessment options
 
-From CameraAgent **Operations → Pipeline → Graphs**, create a draft from a retained
-revision and open its **Cloud assessment** panel. The direct link
+In CameraAgent, open **Operations → Pipeline → Named graphs**. Open a retained
+revision, then choose **Draft a new revision from this one**. Open the
+**Cloud assessment** panel. The direct link
 `/operations/pipeline/graphs/new?section=cloud-assessment#cloud-assessment` starts
-from the active graph. Opening the link never adds or enables a node. If no
-assessment node exists, the editor explains its image dependency.
+from the active graph. If the node is absent, the editor prompts you to add
+`CloudAssessment` with an explicit `Raw` or `Calibrated` image dependency.
 
-Processing's shared catalog describes registered alias `CloudAssessment` at exact
-step version `comparative-tiled-transmission-v1`. Both hosts resolve that contract.
-The existing shared recipe is `cloud-assessment`, semantic version `1.0.0`,
-implementation `comparative-tiled-transmission-v1`. There is no new recipe,
-producer version, profile activation or settings store.
+The shared Processing catalog describes CameraAgent's registered alias
+`CloudAssessment` at exact step version `comparative-tiled-transmission-v1`.
+The shared recipe is `cloud-assessment`, semantic version `1.0.0`,
+implementation `comparative-tiled-transmission-v1`.
 
-| Control | Current default | Existing bounds and meaning |
+| Control | Default | Bounds and meaning |
 | --- | --- | --- |
-| Enabled | `true` | Edits the v2 node's enabled field. Enabled dependents still require an enabled producer. |
-| Output variant | `cloud-assessment-v1` | Graph identifier, 1–128 characters, trimmed and without control characters. Adjust variant-specific dependent inputs separately. |
-| Grid columns | `16` | Integer, 1–64. |
-| Grid rows | `12` | Integer, 1–64; at most 4096 tiles. The runtime also requires the grid to fit the image dimensions. |
-| Transmission threshold | `850000` millionths | Integer, 1–999999; 850000 means 0.85. A valid tile below the threshold is cloudy. |
-| Minimum reference signal | `64` ADU | Integer, 0–65535, above black level. |
-| Minimum samples per tile | `16` | Integer, 1–2147483647. Too little accepted support or no reference variance yields unavailable coverage. |
-| Maximum saturated fraction | `100000` millionths | Integer, 0–1000000; 100000 means 10 percent of considered samples. Exceeding it marks the assessment contaminated. |
-| Include cloud tile mask | `true` | Includes the existing row-major tile mask; region evidence remains when disabled. |
+| Enable cloud assessment | `true` | Edits the v2 node's top-level `enabled` field. Enabled dependents require an enabled producer. |
+| Assessment output variant | `cloud-assessment-v1` | Trimmed graph identifier of 1–128 characters without control characters. Update variant-specific dependent inputs separately. |
+| Grid columns | `16` | Integer, 1–64. Columns must fit the input image width. |
+| Grid rows | `12` | Integer, 1–64. Rows must fit the input image height. The grid supports up to 4096 tiles. |
+| Transmission threshold | `850000` millionths | Integer, 1–999999. A valid tile is cloudy when its transmission is below the threshold. The default corresponds to 0.85. |
+| Minimum reference signal | `64` ADU | Integer, 0–65535. Minimum clear-reference signal above black level. |
+| Minimum samples per tile | `16` | Integer, 1–2147483647. A valid tile needs at least this many accepted samples and nonzero reference variance. Coverage is unavailable when no tile is valid. |
+| Maximum saturated fraction | `100000` millionths | Integer, 0–1000000. Exceeding this fraction of all considered samples marks the assessment contaminated. The default corresponds to 10 percent. |
+| Include cloud tile mask | `true` | Includes the row-major tile mask for quantified assessments. Region evidence is recorded regardless of this setting. |
 
-**Preview plan → Save immutable draft → Validate → Activate** remains explicit.
-Saving does not change live capture. Use **Rollback** with the current registry
-version to restore an eligible retained revision. Unchanged saves and edits
-restored to absent defaults create no revision and materialize no option members.
-Unknown and out-of-scope JSON, source formatting, retained graph identities and
-old product reconstruction stay intact.
+Configure `options.clearReferenceManifestPath` in the graph JSON. CameraAgent
+resolves the configured name to retained Silo evidence. See the
+[clear-reference provisioning runbook](cameraagent-cloud-profile.md#clear-reference-provisioning).
+Comparison requires compatible linear `Mono16` or `BayerRggb16` layouts, valid
+matching black and white levels, matching integration, and matching capture
+compatibility identities. Missing or incompatible references yield null
+coverage with `cloud.missing-clear-reference` or
+`cloud.incompatible-clear-reference`. A corrupt manifest or payload fails the
+node. Excess saturation or detected precipitation marks the assessment
+contaminated. Daylight or insufficient support leaves coverage unavailable.
+When coverage is quantified, missing, stale, or contradictory precipitation
+evidence sets assessment quality to degraded.
 
-`ClearReferenceManifestPath` remains opaque retained provisioning. This panel
-does not display or edit its path, discover references or replace their identity.
-CameraAgent continues loading the already configured storage-relative manifest;
-LogicHost retains its own explicit designation and frozen job inputs. Both use
-the existing [reference compatibility and evidence contract](../contracts/cloud-assessment-v1.md).
-Matching linear Mono16/RGGB16 layouts, levels, integration/setpoints and capture
-compatibility identities are still required. Missing, unavailable or incompatible
-references produce explicit insufficient evidence and null coverage, never a
-fabricated zero-cloud percentage. Saturation, daylight, weather and insufficient
-support retain their current reason codes and quality rules.
+These controls affect assessment metadata. The editor preserves JSON members
+outside these controls and the formatting of untouched values. An absent
+option stays omitted when set back to its default. Saving requires a graph
+change.
 
-These controls change assessment metadata, not immutable raw/reference pixels.
-Geometry exclusions and other out-of-scope members remain untouched. No shipped
-or physical profile, camera qualification (#1004), migration, deployment or
-automatic activation is included. This is a bounded partial delivery through
-#1565, Refs #1386; #1386 remains open.
+Use **Preview plan** to check the proposed graph, then **Save immutable draft**
+to create the draft revision. In **Named graphs**, choose **Validate** and
+**Confirm validate** on the draft. On the validated revision, choose
+**Review activate** and **Confirm activate**. To restore an eligible retained
+revision, choose **Review rollback** and **Confirm rollback** on its row.
+Activation and rollback use the expected registry version shown in the
+confirmation and take effect at a capture boundary.
+
+Silo retention governs the availability of inputs for reconstructing prior
+products.
+
+This covers #1565 as part of #1386.

@@ -42,6 +42,8 @@ internal static class CameraAgentOperationsEndpoints
             .Produces(StatusCodes.Status401Unauthorized)
             .Produces(StatusCodes.Status403Forbidden);
 
+        operations.MapCausalSatelliteEndpoints();
+        operations.MapSiloOperationsEndpoints();
         endpoints.MapCameraAgentRawEvidenceOperationsEndpoints();
         endpoints.MapCameraAgentProcessingLaneQuarantineEndpoints();
         return endpoints;
@@ -117,7 +119,7 @@ internal static class CameraAgentOperationsEndpoints
 
     private sealed record CaptureControlEndpointRequest(long? ExpectedVersion = null, string? Reason = null);
 
-    private sealed class RequiredAntiforgeryMetadata : IAntiforgeryMetadata
+    internal sealed class RequiredAntiforgeryMetadata : IAntiforgeryMetadata
     {
         internal static RequiredAntiforgeryMetadata Instance { get; } = new();
 

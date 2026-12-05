@@ -12,6 +12,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Ui")]
 public sealed class TransientPageTests
 {
     [TestMethod]
@@ -170,7 +171,8 @@ public sealed class TransientPageTests
         {
             Assert.AreEqual(3, cut.FindAll("[role='tab'][disabled]").Count);
             Assert.AreEqual(5, cut.FindAll(".context-frame.unavailable").Count);
-            Assert.AreEqual(3, cut.FindAll("button.btn[disabled][aria-describedby]").Count);
+            StringAssert.Contains(cut.Find(".satellite-assessment").TextContent, "Absent", StringComparison.Ordinal);
+            Assert.IsEmpty(cut.FindAll(".satellite-assessment fieldset"));
             StringAssert.Contains(cut.Markup, "Not measured", StringComparison.Ordinal);
             StringAssert.Contains(cut.Markup, "Requires genuine correlation", StringComparison.Ordinal);
             Assert.AreEqual("/transients", cut.Find(".breadcrumb a").GetAttribute("href"));
@@ -387,6 +389,7 @@ public sealed class TransientPageTests
     private static void Configure(BunitContext context, TestTransientUiService service, bool previewFailed = false)
     {
         RetainedPreviewImageTestSupport.Configure(context, previewFailed);
+        TransientSatelliteReviewTests.ConfigureAbsentReview(context);
         context.Services.AddSingleton<ICameraAgentTransientUiService>(service);
         context.Services.AddSingleton<IObservingDayCalendarProvider>(
             new FixedObservingDayCalendarProvider(ObservingDayCalendar.Create("America/Phoenix")));

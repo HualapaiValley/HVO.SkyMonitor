@@ -1,0 +1,76 @@
+@using HVO.SkyMonitor.CameraAgent.Components.Pages
+
+@if (_status is { } status)
+{
+    <section class="ops-panel silo-status" aria-labelledby="silo-status-heading">
+        <header class="ops-panel-heading"><h2 id="silo-status-heading">Silo storage</h2></header>
+        <dl class="ops-facts">
+            <div><dt>Storage profile</dt><dd>@ProfileLabel(status.Profile)</dd></div>
+            <div><dt>Local publication</dt><dd>@StateLabel(status.LocalPublicationState)</dd></div>
+            <div><dt>Local display</dt><dd>@(status.LocalDisplayReady ? "Ready" : "Unavailable")</dd></div>
+            <div><dt>Storage admission</dt><dd>@StateLabel(status.CaptureAdmissionState)</dd></div>
+            <div><dt>Retention sweep</dt><dd>@StateLabel(status.RetentionState)</dd></div>
+            <div><dt>Archive verification</dt><dd>@StateLabel(status.Archive.State) @if (status.Archive.Reason is { } reason) { <small>@StateLabel(reason)</small> }</dd></div>
+            @if (status.Archive.ReplicationEnabled)
+            {
+                <div><dt>Archive backlog</dt><dd>@status.Archive.BacklogCount publications · @Bytes(status.Archive.BacklogBytes) logical
+                    @if (status.Archive.OldestBacklogAgeSeconds is { } age) { <small>Oldest @TimeSpan.FromSeconds(age).ToString("g", System.Globalization.CultureInfo.InvariantCulture)</small> }
+                </dd></div>
+            }
+            @if (status.Archive.VerifiedCutoff is { } cutoff)
+            {
+                <div><dt>Verified archive cutoff</dt><dd>Generation @cutoff.PublicationGeneration · sequence @cutoff.PublicationSequence · record @cutoff.PublicationIndex
+                    @if (cutoff.VerifiedUtc is { } verified) { <small><time datetime="@verified.ToString("O")">@verified.ToString("u")</time></small> }
+                </dd></div>
+            }
+            else if (status.Archive.ReplicationEnabled)
+            {
+                <div><dt>Verified archive cutoff</dt><dd>None yet</dd></div>
+            }
+        </dl>
+        @if (status.Alarms.Count > 0)
+        {
+            <ul class="silo-alarms" aria-label="Storage alarms">
+                @foreach (var alarm in status.Alarms)
+                {
+                    <li>@StateLabel(alarm)</li>
+                }
+            </ul>
+        }
+        @if (Compact)
+        {
+            <a href="/operations/storage">Storage &amp; retention details</a>
+        }
+        else
+        {
+            <dl class="ops-facts silo-capacity">
+                @if (status.Capacity is { } capacity)
+                {
+                    <div><dt>Silo filesystem headroom</dt><dd>@Bytes(capacity.AvailableBytes) free of @Bytes(capacity.TotalBytes)</dd></div>
+                    <div><dt>Installer reserve</dt><dd>@Bytes(capacity.InstallerReserveBytes)</dd></div>
+                    @if (capacity.StateAvailableBytes is { } stateAvailable)
+                    {
+                        <div><dt>State filesystem headroom</dt><dd>@Bytes(stateAvailable) free · @Bytes(capacity.StateInstallerReserveBytes) reserved</dd></div>
+                    }
+                    <div><dt>Catalog / cleanup reserves</dt><dd>@Bytes(capacity.CatalogReserveBytes) / @Bytes(capacity.CleanupReserveBytes)</dd></div>
+                    <div><dt>Capture reserve during restores</dt><dd>@Bytes(capacity.RestoreCaptureReserveBytes)</dd></div>
+                    <div><dt>Recovery margin</dt><dd>@Bytes(capacity.RecoveryMarginBytes)</dd></div>
+                    <div><dt>In-flight reservations / blocked admission</dt><dd>@Bytes(capacity.InFlightReservedBytes) / @Bytes(capacity.NextCaptureBytes)</dd></div>
+                    <div><dt>Measured reclamation limit</dt><dd>@Bytes(capacity.ReclaimLimitBytes)</dd></div>
+                }
+                else
+                {
+                    <div><dt>Physical headroom</dt><dd>Unavailable</dd></div>
+                }
+                <div><dt>Raw admission staging</dt><dd>@Bytes(status.RawStagedBytes) of @Bytes(status.StagingMaximumBytes)</dd></div>
+                <div><dt>Publication staging</dt><dd>@Bytes(status.PublicationStagedBytes) of @Bytes(status.StagingMaximumBytes) · @status.StagingMaximumFiles.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) file limit</dd></div>
+                <div><dt>Verified restore cache</dt><dd>@Bytes(status.RestoreCacheBytes) of @Bytes(status.RestoreCacheMaximumBytes)</dd></div>
+                @if (status.Reclamation is { } reclaim)
+                {
+                    <div><dt>Physical reclamation pending</dt><dd>@reclaim.PendingVersions versions · @Bytes(reclaim.PendingMeasuredBytes) measured</dd></div>
+                    <div><dt>Trash at last reclamation observation</dt><dd>@Bytes(reclaim.LastObservedTrashBytes)</dd></div>
+                }
+            </dl>
+        }
+    </section>
+}

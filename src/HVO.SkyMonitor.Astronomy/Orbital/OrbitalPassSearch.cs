@@ -16,13 +16,14 @@ internal static class OrbitalPassSearch
     private const int MaximumDepth = 32;
 
     internal static OrbitalPassSearchResult Search(OrbitalPassQuery query, OrbitalProductLineage lineage,
-        OrbitalMeanElements elements, Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget)
+        OrbitalMeanElements elements, Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget,
+        Dictionary<string, OrbitalPassAnchorDirections>? anchorDirections = null)
     {
         ArgumentNullException.ThrowIfNull(query); ArgumentNullException.ThrowIfNull(lineage);
         ArgumentNullException.ThrowIfNull(elements); ArgumentNullException.ThrowIfNull(evaluate);
         ArgumentNullException.ThrowIfNull(budget);
         query.Validate();
-        return new SearchState(query, lineage, elements, evaluate, budget).Run();
+        return new SearchState(query, lineage, elements, evaluate, budget, anchorDirections).Run();
     }
 
     private sealed record Cell(DateTimeOffset Start, DateTimeOffset End, OrbitalTopocentricState[] Samples,
@@ -32,7 +33,8 @@ internal static class OrbitalPassSearch
     }
 
     private sealed class SearchState(OrbitalPassQuery query, OrbitalProductLineage lineage,
-        OrbitalMeanElements elements, Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget)
+        OrbitalMeanElements elements, Func<DateTimeOffset, OrbitalTopocentricState?> evaluate, OrbitalWorkBudget budget,
+        Dictionary<string, OrbitalPassAnchorDirections>? anchorDirections)
     {
         private readonly List<OrbitalPassSummaryV1> passes = [];
         private readonly Dictionary<long, OrbitalTopocentricState> cache = [];
@@ -244,10 +246,16 @@ internal static class OrbitalPassSearch
         private void Retain(DateTimeOffset end, OrbitalPassBoundary boundary, OrbitalPredictionReason failure)
         {
             if (passStart is { } start && end > start && double.IsFinite(peakAltitude) && peakUtc <= end)
-                passes.Add(OrbitalPredictionJson.CreatePass(new(OrbitalPredictionJson.PassSchemaVersion, "", lineage,
+            {
+                var pass = OrbitalPredictionJson.CreatePass(new(OrbitalPredictionJson.PassSchemaVersion, "", lineage,
                     query.Request.Interval, new(start, end), peakUtc, peakAltitude, query.MinimumElevationDegrees,
                     startBoundary, boundary, query.Request.Observer, query.Request.Model,
-                    failure == OrbitalPredictionReason.None ? OrbitalExecutionStatus.Complete : OrbitalExecutionStatus.Partial, failure)));
+                    failure == OrbitalPredictionReason.None ? OrbitalExecutionStatus.Complete : OrbitalExecutionStatus.Partial, failure));
+                passes.Add(pass);
+                // Reuse only exact UTC samples already evaluated within the search budget.
+                anchorDirections?.Add(pass.ProductSha256, new(cache.GetValueOrDefault(start.UtcTicks)?.Horizontal,
+                    cache.GetValueOrDefault(peakUtc.UtcTicks)?.Horizontal, cache.GetValueOrDefault(end.UtcTicks)?.Horizontal));
+            }
             passStart = null;
             peakCells.Clear();
         }

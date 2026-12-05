@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Print the ID of a successful Development v1 merge-group run for the exact SHA, if one exists.
+set -euo pipefail
+
+usage() {
+    printf 'Usage: %s OWNER/REPOSITORY SHA\n' "${0##*/}" >&2
+    exit 2
+}
+
+(( $# == 2 )) || usage
+repository="$1"
+sha="$2"
+repo_name="${repository#*/}"
+[[ "$repository" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && "$repo_name" != . && "$repo_name" != .. ]] || usage
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+workflow=development-v1.yml
+
+# Check the exit status of the complete paginated read before using any result.
+pages="$(timeout --kill-after=5s 20s gh api --method GET --paginate --slurp \
+    "repos/$repository/actions/workflows/$workflow/runs" \
+    -f event=merge_group -f head_sha="$sha" -F per_page=100)"
+jq -rs --arg sha "$sha" --arg path ".github/workflows/$workflow" \
+    --arg queue 'gh-readonly-queue/development/v1/' '
+    def nonempty_string: type == "string" and length > 0;
+    def nullable_string($key): has($key) and (.[$key] | . == null or nonempty_string);
+    def valid_run:
+        type == "object" and
+        (.id | type == "number" and . <= 9223372036854775807 and (tostring | test("\\A[1-9][0-9]*\\z"))) and
+        (.head_sha | type == "string" and test("\\A[0-9a-fA-F]{40}\\z")) and
+        (.event | nonempty_string) and (.path | nonempty_string) and
+        nullable_string("status") and nullable_string("conclusion") and
+        nullable_string("head_branch") and
+        (.head_branch | . == null or (test("[\u0000-\u0020\u007f]") | not));
+
+    if length != 1 or (.[0] | type != "array" or length == 0 or
+        any(.[]; type != "object" or (.workflow_runs | type != "array") or
+            any(.workflow_runs[]; valid_run | not))) then
+        error("Invalid Development v1 workflow runs response")
+    else
+        [.[0][].workflow_runs[]
+         | select(.head_sha == $sha and .event == "merge_group" and .status == "completed" and
+                  .conclusion == "success" and .path == $path and
+                  (.head_branch | strings | startswith($queue) and length > ($queue | length)))
+         | .id] | max // empty
+    end
+' <<< "$pages"

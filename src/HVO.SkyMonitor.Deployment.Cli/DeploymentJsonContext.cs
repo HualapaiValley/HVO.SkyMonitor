@@ -18,7 +18,6 @@ namespace HVO.SkyMonitor.Deployment;
 [JsonSerializable(typeof(LifecycleOperationState))]
 [JsonSerializable(typeof(LifecycleResult))]
 [JsonSerializable(typeof(LifecycleUpgradeNotesEvent))]
-[JsonSerializable(typeof(InstanceBackupManifest))]
 [JsonSerializable(typeof(StateSnapshotManifest))]
 [JsonSerializable(typeof(LifecycleStateSnapshotRestoreEvent))]
 [JsonSerializable(typeof(LifecycleBackupProgressEvent))]

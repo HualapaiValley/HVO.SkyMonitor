@@ -2,7 +2,7 @@
 
 `cloud-assessment-v1` is the canonical image-derived cloud evidence envelope emitted
 by the `cloud-assessment` recipe as one layoutless `Metadata` product. It is shared by
-CameraAgent and LogicHost and does not represent a reconstructable camera frame.
+CameraAgent. It describes the assessment and its reference lineage.
 
 ## Evidence
 
@@ -43,31 +43,18 @@ side-normalized separation from the threshold.
 The production algorithm never accepts `CloudScenarioProvenance`, fixture labels,
 simulator expected coverage, or truth masks.
 
-CameraAgent's opt-in `CloudAssessment` step designates the reference through
-`clearReferenceManifestPath`, a path relative to the configured CameraAgent storage
-root. The loader requires a physical, reconstructable v2 manifest and verifies its
-payload before execution. Omitting the setting produces explicit insufficient evidence.
-The shipped VirtualSky profiles and their quantified-only layer policy are
-described in the [CameraAgent cloud profile runbook](../runbooks/cameraagent-cloud-profile.md).
-Same-capture derivatives are rejected through source lineage.
+CameraAgent's opt-in `CloudAssessment` step resolves `clearReferenceManifestPath`
+to a raw artifact ID or to an artifact registered in the calibration library.
+The loader reads the v2 manifest and verifies the reconstructable payload in Silo.
+Omitting the setting produces explicit insufficient evidence. The recipe rejects
+a reference whose source IDs include the assessed artifact. See the
+[clear-reference provisioning runbook](../runbooks/cameraagent-cloud-profile.md#clear-reference-provisioning).
 
 The existing scalar options are editable in CameraAgent's generic graph draft
 panel; see [Cloud assessment options](../runbooks/cloud-assessment-options.md) for
 the exact alias/version, defaults, bounds and explicit activation/rollback flow.
 The retained reference path and provisioning remain opaque and unchanged.
 
-LogicHost designates one reconstructable raw reference per device/rig through
-`PUT /api/v1.0/devices/{devicePublicId}/rigs/{rigId}/clear-reference`. Automatic central
-scheduling creates an assessment only when that designation is usable. Job creation
-freezes the current and reference artifact IDs, a canonical capture-time environmental
-snapshot (including an explicit missing state), and the resulting bound recipe identity.
-Retries and designation or weather changes do not reselect those inputs.
-
-When the canonical central preview and cloud assessment are both available, LogicHost
-schedules `weather-cloud-overlay` with the exact preview and assessment artifacts and a
-copy of the assessment's frozen environmental input. Layoutless assessment metadata is
-verified from its persisted processing evidence and passed to the shared recipe without
-inventing a camera-frame layout.
 
 ## Validation
 

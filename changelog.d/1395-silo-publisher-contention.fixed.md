@@ -1,0 +1,1 @@
+- CameraAgent lets independent Silo publications advance during centered stack verification so live capture products spend less time waiting. (#1395)

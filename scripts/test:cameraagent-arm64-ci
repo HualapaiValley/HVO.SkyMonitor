@@ -3,6 +3,7 @@
 
 set -euo pipefail
 export LC_ALL=C
+export MSBUILDDISABLENODEREUSE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
@@ -23,12 +24,17 @@ readonly UPLOAD_RESULTS="${HVO_ARM64_RESULTS_ROOT:-$REPO_ROOT/TestResults/issue-
 readonly UPLOAD_STAGING="${UPLOAD_RESULTS}.staging-$$"
 readonly STATE_ROOT="$TEMP_ROOT/state"
 readonly AGENT_ROOT="$STATE_ROOT/agent"
-readonly CATALOG_ROOT="$STATE_ROOT/catalog"
+readonly CATALOG_ROOT="$STATE_ROOT/catalogs/hyg-v44-production"
 readonly DATA_PROTECTION_ROOT="$TEMP_ROOT/data-protection"
 readonly CONFIG_PATH="$TEMP_ROOT/cameraagent.json"
 readonly PASSWORD_PATH="$TEMP_ROOT/owner-password"
 readonly PUBLISH_SMOKE_ROOT="$STATE_ROOT/publish-smoke"
 readonly PUBLISH_SMOKE_CONFIG="$TEMP_ROOT/publish-smoke-cameraagent.json"
+readonly SILO_ROOT="$TEMP_ROOT/silo"
+readonly SILO_NETWORK="hvo-arm64-silo-$RUN_KEY"
+readonly PUBLISH_SILO_SETTINGS="$TEMP_ROOT/publish-silo-settings"
+readonly CONTAINER_SILO_SETTINGS="$TEMP_ROOT/container-silo-settings"
+readonly SILO_SMOKE="$SCRIPT_DIR/lib/cameraagent_arm64_smoke.py"
 readonly IMAGE_TAG="hvo-cameraagent-arm64-ci:$RUN_KEY"
 readonly CONTAINER="hvo-arm64-$RUN_KEY"
 readonly OWNERSHIP_LABEL_KEY="io.hvo.skymonitor.arm64-ci-run"
@@ -39,6 +45,7 @@ readonly EXPECTED_DEPLOYMENT_LOCATION_SHA256="804A0DBBD7E53FE2D1845BE9BE0D677C5D
 SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
 PUBLISH_PID=""
+DOCKER_RESOURCES_ACTIVE=false
 
 fail() {
     printf 'ARM64 CI failure: %s\n' "$*" >&2
@@ -101,14 +108,74 @@ capture_docker_logs() {
         return 1
     fi
     timeout 30 docker container inspect "$CONTAINER" 2>/dev/null |
-        jq '.[0].Config.Env |= map(select(startswith("InstallationVerification__Token=") | not))' \
+        jq '.[0].Config.Env |= map(select(startswith("InstallationVerification__Token=") | not))
+            | .[0].NetworkSettings.Networks[] |= del(.Gateway, .IPAddress, .IPv6Gateway, .GlobalIPv6Address, .MacAddress)' \
             > "$RESULTS/container-inspect.json" || true
     timeout 30 docker logs "$CONTAINER" > "$RESULTS/cameraagent.log" 2>&1 || true
 }
 
+remove_owned_docker_resources() {
+    local kind inventory identity label label_map failed=0
+    local -a flags
+    for kind in container image network; do
+        inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL")" || {
+            printf '%s-inventory-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+            failed=1
+            continue
+        }
+        flags=()
+        label_map=.Config.Labels
+        case "$kind" in
+            container) flags=(--force --volumes) ;;
+            network) label_map=.Labels ;;
+        esac
+        while IFS= read -r identity; do
+            [[ -n "$identity" ]] || continue
+            if ! label="$(timeout 30 docker "$kind" inspect --format "{{index $label_map \"$OWNERSHIP_LABEL_KEY\"}}" "$identity")" ||
+                [[ "$label" != "$RUN_KEY" ]]; then
+                printf '%s-ownership-mismatch\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+                failed=1
+            elif ! timeout 30 docker "$kind" rm "${flags[@]}" "$identity" >/dev/null 2>&1; then
+                printf '%s-removal-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+                failed=1
+            fi
+        done <<< "$inventory"
+    done
+    return "$failed"
+}
+
+arm64_docker_inventory() {
+    local kind="$1" label="$2"
+    local -a flags=()
+    [[ "$kind" != container ]] || flags=(--all)
+    timeout 30 docker "$kind" ls "${flags[@]}" --quiet --no-trunc --filter "label=$label"
+}
+
+record_remaining_docker_resources() {
+    local kind="$1" inventory
+    if ! inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL_KEY")"; then
+        printf '%s-final-inventory-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf '%s\n' -1
+        return 1
+    fi
+    printf '%s' "${inventory:+$inventory$'\n'}" > "$UPLOAD_STAGING/remaining-$kind-ids.txt" || return 1
+    printf '%s\n' "$inventory" | awk 'NF { count++ } END { print count+0; exit count > 0 }'
+}
+
+require_clean_docker_inventory() {
+    local kind inventory
+    for kind in container image network; do
+        inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL_KEY")" ||
+            fail "could not check Docker $kind inventory before the ARM64 workload"
+        [[ -z "$inventory" ]] || fail "stale ARM64 CI resources require runner quarantine and operator recovery"
+    done
+}
+
 cleanup() {
-    local status=$? cleanup_failed=0 evidence_safe=1 remaining_containers=-1 remaining_images=-1
-    local resource_label secret file scan_status final_throttle sample_count container_inventory image_inventory
+    local status=$? cleanup_failed=0 evidence_safe=1 remaining_containers=-1 remaining_images=-1 remaining_networks=-1
+    local secret file scan_status final_throttle sample_count credential
+    local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
+    local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
     trap - EXIT INT TERM
     set +e
     rm -rf -- "$UPLOAD_STAGING" || cleanup_failed=1
@@ -148,73 +215,50 @@ cleanup() {
         printf 'host-sampler-not-started\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
         cleanup_failed=1
     fi
-    capture_docker_logs || {
-        printf 'container-evidence-ownership-check-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    }
-    if timeout 30 docker container inspect "$CONTAINER" >/dev/null 2>&1; then
-        resource_label="$(timeout 30 docker container inspect --format "{{index .Config.Labels \"$OWNERSHIP_LABEL_KEY\"}}" "$CONTAINER")"
-        if [[ "$resource_label" == "$RUN_KEY" ]]; then
-            timeout 30 docker rm -f "$CONTAINER" >/dev/null 2>&1 || {
-                printf 'container-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-                cleanup_failed=1
-            }
-        else
-            printf 'container-ownership-mismatch\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+    if [[ "$DOCKER_RESOURCES_ACTIVE" == true ]]; then
+        capture_docker_logs || {
+            printf 'container-evidence-ownership-check-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
             cleanup_failed=1
-        fi
-    fi
-    if timeout 30 docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
-        resource_label="$(timeout 30 docker image inspect --format "{{index .Config.Labels \"$OWNERSHIP_LABEL_KEY\"}}" "$IMAGE_TAG")"
-        if [[ "$resource_label" == "$RUN_KEY" ]]; then
-            timeout 30 docker image rm "$IMAGE_TAG" >/dev/null 2>&1 || {
-                printf 'image-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-                cleanup_failed=1
-            }
-        else
-            printf 'image-ownership-mismatch\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-            cleanup_failed=1
-        fi
-    fi
-    if container_inventory="$(timeout 30 docker ps -a --filter "label=$OWNERSHIP_LABEL_KEY" --format '{{.ID}}')"; then
-        printf '%s\n' "$container_inventory" | grep . > "$UPLOAD_STAGING/remaining-container-ids.txt" || true
-        remaining_containers="$(printf '%s\n' "$container_inventory" | grep -c . || true)"
-    else
-        printf 'container-inventory-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    fi
-    if image_inventory="$(timeout 30 docker image ls --filter "label=$OWNERSHIP_LABEL_KEY" --format '{{.ID}}')"; then
-        printf '%s\n' "$image_inventory" | grep . > "$UPLOAD_STAGING/remaining-image-ids.txt" || true
-        remaining_images="$(printf '%s\n' "$image_inventory" | grep -c . || true)"
-    else
-        printf 'image-inventory-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
-        cleanup_failed=1
-    fi
-    if (( remaining_containers != 0 || remaining_images != 0 )); then
-        cleanup_failed=1
+        }
+        remove_owned_docker_resources || cleanup_failed=1
+        remaining_containers="$(record_remaining_docker_resources container)" || cleanup_failed=1
+        remaining_images="$(record_remaining_docker_resources image)" || cleanup_failed=1
+        remaining_networks="$(record_remaining_docker_resources network)" || cleanup_failed=1
     fi
     cp -a "$RESULTS/." "$UPLOAD_STAGING/" || cleanup_failed=1
-    for secret in "${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}"; do
-        [[ -n "$secret" ]] || continue
-        secret_matches="$TEMP_ROOT/secret-matches"
-        grep -R -l -F -- "$secret" "$UPLOAD_STAGING" > "$secret_matches" 2>/dev/null
+    for credential in "$SILO_ROOT"/store-secrets/root-{user,password} \
+        {"$PUBLISH_SILO_SETTINGS","$CONTAINER_SILO_SETTINGS"}/CameraAgent__Silo__{AccessKey,SecretKey}; do
+        [[ -f "$credential" ]] || continue
+        if secret="$(<"$credential")" && [[ -n "$secret" ]]; then
+            secrets+=("$secret")
+        else
+            cleanup_failed=1
+            evidence_safe=0
+        fi
+    done
+    if ! (umask 077; printf '%s\n' "${secrets[@]}" | awk 'NF' > "$secret_patterns"); then
+        cleanup_failed=1
+        evidence_safe=0
+    fi
+    if [[ -s "$secret_patterns" ]]; then
+        grep -R -l -F -f "$secret_patterns" -- "$UPLOAD_STAGING" > "$secret_matches" 2>/dev/null
         scan_status=$?
         if (( scan_status == 0 )); then
             while IFS= read -r file; do
                 [[ -n "$file" ]] || continue
-                rm -f -- "$file" || cleanup_failed=1
+                rm -f -- "$file" || evidence_safe=0
             done < "$secret_matches"
             cleanup_failed=1
         elif (( scan_status != 1 )); then
             cleanup_failed=1
             evidence_safe=0
         fi
-    done
+    fi
     chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
         printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
         cleanup_failed=1
     }
-    rm -rf -- "$TEMP_ROOT" || {
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
         printf 'temp-root-removal-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
         cleanup_failed=1
     }
@@ -242,7 +286,8 @@ cleanup() {
             --argjson cleanupFailed "$cleanup_failed" \
             --argjson remainingContainers "$remaining_containers" \
             --argjson remainingImages "$remaining_images" \
-            '{exitCode:$exitCode,cleanupFailed:($cleanupFailed != 0),remainingContainers:$remainingContainers,remainingImages:$remainingImages}' \
+            --argjson remainingNetworks "$remaining_networks" \
+            '{exitCode:$exitCode,cleanupFailed:($cleanupFailed != 0),remainingContainers:$remainingContainers,remainingImages:$remainingImages,remainingNetworks:$remainingNetworks}' \
             > "$UPLOAD_RESULTS/cleanup.json" || status=1
     fi
     exit "$status"
@@ -256,21 +301,21 @@ if [[ ! -d "${HVO_OPENNGC_CATALOG_BUNDLE:-}" || -L "${HVO_OPENNGC_CATALOG_BUNDLE
     fail "HVO_OPENNGC_CATALOG_BUNDLE must name the verified standalone OpenNGC bundle directory"
 fi
 
-for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk nproc python3 readelf readlink realpath sha256sum sqlite3 stat tar tee timeout wc; do
+for command in cc curl date df docker dotnet du file find findmnt git grep id ip jq lsblk nproc python3 readelf readlink sha256sum sqlite3 stat tar tee timeout wc; do
     require_command "$command"
 done
 
 # Fail before invoking dotnet or creating any ARM64 workload resources.
 dotnet_runtime_home_check || fail "runner runtime directory is unusable"
 
-rm -rf -- "$RESULTS" "$UPLOAD_RESULTS" "$UPLOAD_STAGING"
+mkdir -m 700 "$TEMP_ROOT"
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$RESULTS" "$AGENT_ROOT/home" "$AGENT_ROOT/identity" "$AGENT_ROOT/provisioning" \
     "$DATA_PROTECTION_ROOT" "$TEMP_ROOT/publish" "$PUBLISH_SMOKE_ROOT/home" \
     "$PUBLISH_SMOKE_ROOT/identity" "$PUBLISH_SMOKE_ROOT/provisioning" "$PUBLISH_SMOKE_ROOT/data-protection"
 chmod 700 "$TEMP_ROOT" "$STATE_ROOT" "$AGENT_ROOT" "$DATA_PROTECTION_ROOT" "$PUBLISH_SMOKE_ROOT"
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 HOST_ARCH="$(uname -m)"
 readonly HOST_ARCH
@@ -281,9 +326,8 @@ readonly DOCKER_ARCH
 [[ "$(docker version --format '{{.Server.Os}}')" == linux ]] || fail "Docker server is not Linux"
 (( EUID != 0 )) || fail "runner service account must not be root"
 grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status || fail "runner service does not enforce NoNewPrivileges"
-if [[ -n "$(docker ps -aq --filter "label=$OWNERSHIP_LABEL_KEY")" || -n "$(docker image ls -q --filter "label=$OWNERSHIP_LABEL_KEY")" ]]; then
-    fail "stale ARM64 CI resources require runner quarantine and operator recovery"
-fi
+require_clean_docker_inventory
+DOCKER_RESOURCES_ACTIVE=true
 
 SQLITE_VERSION="$(sqlite3 --version | awk '{ print $1 }')"
 readonly SQLITE_VERSION
@@ -415,17 +459,7 @@ readonly CLI_TESTS="$REPO_ROOT/tests/HVO.SkyMonitor.Deployment.Cli.Tests/HVO.Sky
 # stays strict for every test that should run on ARM64 Linux. The category audit owns the
 # Unit count and still sees it; the obsolete macOS advisory job is retired. If a second OS-conditioned
 # test appears, add it here with its commit, not a broader pattern.
-unit_filter='TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&FullyQualifiedName!=HVO.SkyMonitor.CameraAgent.Tests.ZwoAsiCameraModuleTests.InitializeOnMacOsRejectsBeforeRuntimeAccess'
-# The cross-lineage catalog transition added in e44804d5 needs the HYG 4.4 bundle as well as the
-# 4.2 bundle. The 4.4 bundle is retained as local evidence until its publication is approved, so
-# this workflow restores only 4.2, the test records Inconclusive, and the gate below failed every
-# run from e44804d5 on. It is excluded by name only when no 4.4 bundle is supplied, so a run that
-# passes HVO_HYG_V44_CATALOG_BUNDLE still executes it and the gate stays strict for it.
-readonly CROSS_LINEAGE_TEST='HVO.SkyMonitor.Deployment.Cli.Tests.LifecycleContractTests.CatalogSelect_CrossLineage_SelectsSideBySideRootAndRollsBackExactly'
-if [[ -z "${HVO_HYG_V44_CATALOG_BUNDLE:-}" ]]; then
-    unit_filter+="&FullyQualifiedName!=$CROSS_LINEAGE_TEST"
-fi
-readonly UNIT_FILTER="$unit_filter"
+readonly UNIT_FILTER='TestCategory=Unit&TestCategory!=Integration&TestCategory!=Manual&TestCategory!=Soak&TestCategory!=External&TestCategory!=Hardware&TestCategory!=Performance&FullyQualifiedName!=HVO.SkyMonitor.CameraAgent.Tests.ZwoAsiCameraModuleTests.InitializeOnMacOsRejectsBeforeRuntimeAccess'
 DOCKER_SERVER_ID="$(docker info --format '{{.ID}}')"
 readonly DOCKER_SERVER_ID
 
@@ -445,6 +479,7 @@ printf 'build,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.
 phase_started=$SECONDS
 # Record the exact selection so the evidence shows any by-name exclusion that applied to this run.
 printf '%s\n' "$UNIT_FILTER" > "$RESULTS/unit-filter.txt"
+[[ ! -e /tmp/hvo-no-docker.sock && ! -L /tmp/hvo-no-docker.sock ]] || fail "the disabled Unit Docker endpoint exists"
 for entry in \
     "$CAMERA_TESTS:cameraagent" \
     "$ACCEPTANCE_TESTS:cameraagent-acceptance" \
@@ -456,7 +491,7 @@ for entry in \
     # The deployment CLI's installer-flow cases are Inconclusive without the production catalog bundle, and this
     # lane refuses any result that is not Passed, so the bundle the script was given is passed through.
     HVO_PRODUCTION_CATALOG_BUNDLE="$BUNDLE" \
-    DOCKER_HOST="unix://$TEMP_ROOT/unit-docker-must-not-exist.sock" \
+    DOCKER_HOST=unix:///tmp/hvo-no-docker.sock \
         dotnet test "$project" --no-build --configuration Release --runtime linux-arm64 --filter "$UNIT_FILTER" \
         --results-directory "$RESULTS/unit-$name" --logger "trx;LogFileName=unit-$name-arm64.trx"
     trx="$RESULTS/unit-$name/unit-$name-arm64.trx"
@@ -510,9 +545,11 @@ fi
 printf 'publish,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
 
 phase_started=$SECONDS
-HVO_RUNTIME_DATA_ROOT="$STATE_ROOT" "$REPO_ROOT/scripts/catalog:install" install "$BUNDLE" "$CATALOG_ROOT" \
+HVO_INSTALLER_ALLOW_TEST_ROOT=1 dotnet run --project "$REPO_ROOT/src/HVO.SkyMonitor.Deployment.Cli" \
+    --no-build --configuration Release --runtime linux-arm64 -- \
+    catalog install --catalog-bundle "$BUNDLE" --product-root "$STATE_ROOT" \
     > "$RESULTS/catalog-install.log"
-readonly CATALOG_DATABASE="$CATALOG_ROOT/current/hyg_v42.sqlite"
+readonly CATALOG_DATABASE="$CATALOG_ROOT/current/hyg_v44.sqlite"
 [[ "$(sqlite3 "$CATALOG_DATABASE" 'PRAGMA quick_check;')" == ok ]] || fail "installed catalog quick_check failed"
 sha256sum "$CATALOG_DATABASE" > "$RESULTS/catalog-database.sha256"
 printf 'catalog-install,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
@@ -567,14 +604,18 @@ jq -e --arg revision "$(<"$RESULTS/source-revision.txt")" \
     '.[0].Id | startswith("sha256:")' \
     "$RESULTS/image-inspect.json" >/dev/null || fail "native image is not content addressed"
 jq -e --arg revision "$(<"$RESULTS/source-revision.txt")" \
-    '.[0].Os == "linux" and .[0].Architecture == "arm64" and .[0].Config.Labels["org.opencontainers.image.revision"] == $revision and .[0].Config.Labels["org.opencontainers.image.version"] == "" and .[0].Config.Labels["io.hvo.skymonitor.component"] == "CameraAgent" and .[0].Config.Labels["io.hvo.skymonitor.state-compatibility"] == "cameraagent-state-v2" and .[0].Config.Labels["io.hvo.skymonitor.minimum-compatible-revision"] == "e7b9af4b98d1521c3939ef5925608a3663c63302" and .[0].Config.Labels["io.hvo.skymonitor.identity-migration"] == "20260827053715_InitialIdentity" and .[0].Config.Labels["io.hvo.skymonitor.raw-ingress-schema"] == "16" and .[0].Config.Labels["io.hvo.skymonitor.catalog-manifest-version"] == "4" and .[0].Config.Labels["io.hvo.skymonitor.configuration-contract"] == "cameraagent-install-v1" and .[0].Config.Labels["io.hvo.skymonitor.catalog-contract"] == "hvo-approved-catalogs-v3" and .[0].Config.Labels["io.hvo.skymonitor.replay-runner-contract"] == "local-replay-runner-v1"' \
+    '.[0].Os == "linux" and .[0].Architecture == "arm64" and .[0].Config.Labels["org.opencontainers.image.revision"] == $revision and .[0].Config.Labels["org.opencontainers.image.version"] == "" and .[0].Config.Labels["io.hvo.skymonitor.component"] == "CameraAgent" and .[0].Config.Labels["io.hvo.skymonitor.state-contract"] == "cameraagent-silo-state-v1" and .[0].Config.Labels["io.hvo.skymonitor.identity-migration"] == "20261128144428_InitialIdentity" and .[0].Config.Labels["io.hvo.skymonitor.raw-ingress-schema"] == "1" and .[0].Config.Labels["io.hvo.skymonitor.catalog-manifest-version"] == "4" and .[0].Config.Labels["io.hvo.skymonitor.configuration-contract"] == "cameraagent-install-v1" and .[0].Config.Labels["io.hvo.skymonitor.catalog-contract"] == "hvo-approved-catalogs-v4" and .[0].Config.Labels["io.hvo.skymonitor.replay-runner-contract"] == "local-replay-runner-v1"' \
     "$RESULTS/image-inspect.json" >/dev/null || fail "native image identity or revision is incorrect"
+jq -e '(.[0].Config.Labels["io.hvo.skymonitor.state-contracts"] | fromjson)
+    | .rawIngress == {"writes":1,"reads":{"min":1,"max":1}}
+    and .environmentalObservations == {"writes":1,"reads":{"min":1,"max":1}}' \
+    "$RESULTS/image-inspect.json" >/dev/null || fail "native image raw-ingress or environmental contract is incorrect"
 # The advisory build passes no release version, so the published assemblies carry the product version's development
 # build (#1310) and the version label is empty.
 docker run --rm --network none --label "$OWNERSHIP_LABEL" --entrypoint /bin/sh "$IMAGE_ID" -c \
     'grep -qaF "$1" /app/HVO.SkyMonitor.CameraAgent.dll && grep -qaF "$1" /app/replay-runner/HVO.SkyMonitor.CameraAgent.ReplayRunner.dll' \
     stamp "$("$REPO_ROOT/scripts/release:version" --dev)+$(<"$RESULTS/source-revision.txt")" || fail "published assemblies do not carry the source revision"
-docker run --rm --label "$OWNERSHIP_LABEL" \
+docker run --rm --network none --label "$OWNERSHIP_LABEL" \
     --entrypoint /app/replay-runner/HVO.SkyMonitor.CameraAgent.ReplayRunner \
     "$IMAGE_ID" --capabilities > "$RESULTS/replay-runner-image-capabilities.json"
 grep -q '"protocolVersion":1' "$RESULTS/replay-runner-image-capabilities.json" \
@@ -584,55 +625,65 @@ grep -q '"status":"Completed"' "$RESULTS/replay-runner-image-capabilities.json" 
 docker history --no-trunc "$IMAGE_ID" > "$RESULTS/image-history.txt"
 printf 'image-build,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
 
-jq --arg agentId "cameraagent-arm64-$RUN_KEY" '.agentId = $agentId' \
-    "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/cameraagent.standalone-w6-mono8.json" > "$CONFIG_PATH"
+phase_started=$SECONDS
+python3 -B "$SILO_SMOKE" prepare "$RUN_KEY" "$SILO_NETWORK" "$SILO_ROOT" \
+    "$PUBLISH_SILO_SETTINGS" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
+printf 'silo-setup,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
+
 OWNER_PASSWORD="Arm64-$(tr -d '-' </proc/sys/kernel/random/uuid)-Aa1!"
 readonly OWNER_PASSWORD
 INSTALL_TOKEN="$(tr -d '-' </proc/sys/kernel/random/uuid)$(tr -d '-' </proc/sys/kernel/random/uuid)"
 readonly INSTALL_TOKEN
-printf '%s' "$OWNER_PASSWORD" > "$PASSWORD_PATH"
-chmod 600 "$PASSWORD_PATH" "$CONFIG_PATH"
-jq --arg agentId "cameraagent-arm64-publish-$RUN_KEY" --arg storageRoot "$PUBLISH_SMOKE_ROOT" \
-    '.agentId = $agentId | (.pipeline.steps[] | select(.type == "Storage").options.storageRoot) = $storageRoot' \
-    "$CONFIG_PATH" > "$PUBLISH_SMOKE_CONFIG"
-chmod 600 "$PUBLISH_SMOKE_CONFIG"
+(
+    umask 077
+    printf '%s' "$OWNER_PASSWORD" > "$PASSWORD_PATH"
+    jq --arg agentId "cameraagent-arm64-$RUN_KEY" '.agentId = $agentId' \
+        "$REPO_ROOT/src/HVO.SkyMonitor.CameraAgent/cameraagent.standalone-w6-mono8.json" > "$CONFIG_PATH"
+    jq --arg agentId "cameraagent-arm64-publish-$RUN_KEY" '.agentId = $agentId' \
+        "$CONFIG_PATH" > "$PUBLISH_SMOKE_CONFIG"
+)
 
+phase_started=$SECONDS
 (
     cd "$TEMP_ROOT/publish"
     exec env \
         ASPNETCORE_ENVIRONMENT=Production \
         ASPNETCORE_URLS=http://127.0.0.1:0 \
         HOME="$PUBLISH_SMOKE_ROOT/home" \
+        HVO_KEY_PER_FILE_DIRECTORY="$PUBLISH_SILO_SETTINGS" \
+        HVO_SETTINGS_FILE="$PUBLISH_SMOKE_ROOT/appsettings.local.json" \
+        NO_PROXY='*' no_proxy='*' \
         CameraAgent__AgentId="cameraagent-arm64-publish-$RUN_KEY" \
         CameraAgent__ConfigFilePath="$PUBLISH_SMOKE_CONFIG" \
         CameraAgent__RawIngressRoot="$PUBLISH_SMOKE_ROOT" \
         CameraAgent__DeploymentLocation__EffectiveFromUtc="$DEPLOYMENT_LOCATION_EFFECTIVE_FROM_UTC" \
-        CameraAgent__CentralIntegration__Mode=Disabled \
-        CameraAgent__CaptureDistribution__UploadEnabled=false \
-        CameraAgent__EnvironmentalDelivery__Enabled=false \
         CameraAgent__TransientDetection__Mode=Off \
+        CameraAgent__EnvironmentalAcquisition__Enabled=false \
         Catalog__Root="$CATALOG_ROOT" \
-        Catalog__RequiredCatalogId=hyg-v42-production \
+        Catalog__RequiredCatalogId=hyg-v44-production \
         Catalog__RequiredPackageKind=Production \
         LocalIdentity__AdminEmail=owner@arm64-ci.invalid \
         LocalIdentity__DatabasePath="$PUBLISH_SMOKE_ROOT/identity/cameraagent_identity.db" \
         LocalIdentity__AdminPasswordFile="$PASSWORD_PATH" \
         DeviceProvisioning__StateDirectory="$PUBLISH_SMOKE_ROOT/provisioning" \
         InstallationVerification__Token="$INSTALL_TOKEN" \
-        CentralIdentity__ServiceUrl=http://central-unavailable.invalid/ \
-        SkyMonitor__BaseUrl=http://central-unavailable.invalid \
         ./HVO.SkyMonitor.CameraAgent
 ) > "$RESULTS/publish-smoke.log" 2>&1 &
 PUBLISH_PID=$!
 # CameraCaptureService emits this only after ApplicationStarted and module initialization.
 readonly PUBLISH_READY_SIGNAL='Camera module Virtual Sky Camera initialized'
+readonly SILO_READY_SIGNAL='CameraAgent Silo storage state silo-ready'
 deadline=$((SECONDS + 120))
 while (( SECONDS < deadline )); do
     kill -0 "$PUBLISH_PID" >/dev/null 2>&1 || fail "published CameraAgent exited before startup completed"
-    grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" && break
+    if grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" &&
+        grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log"; then
+        break
+    fi
     sleep 2
 done
 grep -Fq "$PUBLISH_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not report application readiness"
+grep -Fq "$SILO_READY_SIGNAL" "$RESULTS/publish-smoke.log" || fail "published CameraAgent did not verify its Silo binding"
 set +e
 stop_process "$PUBLISH_PID"
 publish_exit=$?
@@ -642,12 +693,14 @@ PUBLISH_PID=""
 if grep -Eq '\[[^]]+ (ERR|FTL)\]|Unhandled exception' "$RESULTS/publish-smoke.log"; then
     fail "published CameraAgent logged a runtime error"
 fi
+printf 'publish-smoke,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
 
 phase_started=$SECONDS
-docker run --detach \
+timeout 60 docker run --detach \
+    --pull never \
     --name "$CONTAINER" \
     --label "$OWNERSHIP_LABEL" \
-    --network none \
+    --network "$SILO_NETWORK" \
     --cap-drop ALL \
     --security-opt no-new-privileges \
     --memory 6g \
@@ -660,28 +713,29 @@ docker run --detach \
     --mount "type=bind,source=$DATA_PROTECTION_ROOT,target=/app/DataProtection-Keys" \
     --mount "type=bind,source=$CATALOG_ROOT,target=/var/lib/hvo/data/catalog,readonly" \
     --mount "type=bind,source=$PASSWORD_PATH,target=/run/secrets/owner_password,readonly" \
+    --mount "type=bind,source=$CONTAINER_SILO_SETTINGS,target=/run/hvo-silo-settings,readonly" \
     --env ASPNETCORE_ENVIRONMENT=Production \
     --env ASPNETCORE_URLS=http://+:8080 \
     --env HOME=/var/lib/hvo/data/agent/home \
+    --env HVO_KEY_PER_FILE_DIRECTORY=/run/hvo-silo-settings \
+    --env HVO_SETTINGS_FILE=/var/lib/hvo/data/agent/appsettings.local.json \
+    --env NO_PROXY='*' --env no_proxy='*' \
     --env CameraAgent__AgentId="cameraagent-arm64-$RUN_KEY" \
     --env CameraAgent__ConfigFilePath=/run/hvo/cameraagent.json \
     --env CameraAgent__RawIngressRoot=/var/lib/hvo/data/agent \
     --env CameraAgent__DeploymentLocation__EffectiveFromUtc="$DEPLOYMENT_LOCATION_EFFECTIVE_FROM_UTC" \
-    --env CameraAgent__CentralIntegration__Mode=Disabled \
-    --env CameraAgent__CaptureDistribution__UploadEnabled=false \
-    --env CameraAgent__EnvironmentalDelivery__Enabled=false \
     --env CameraAgent__TransientDetection__Mode=Off \
+    --env CameraAgent__EnvironmentalAcquisition__Enabled=false \
     --env Catalog__Root=/var/lib/hvo/data/catalog \
-    --env Catalog__RequiredCatalogId=hyg-v42-production \
+    --env Catalog__RequiredCatalogId=hyg-v44-production \
     --env Catalog__RequiredPackageKind=Production \
     --env LocalIdentity__AdminEmail=owner@arm64-ci.invalid \
     --env LocalIdentity__DatabasePath=/var/lib/hvo/data/agent/identity/cameraagent_identity.db \
     --env LocalIdentity__AdminPasswordFile=/run/secrets/owner_password \
     --env DeviceProvisioning__StateDirectory=/var/lib/hvo/data/agent/provisioning \
     --env InstallationVerification__Token="$INSTALL_TOKEN" \
-    --env CentralIdentity__ServiceUrl=http://central-unavailable.invalid/ \
-    --env SkyMonitor__BaseUrl=http://central-unavailable.invalid \
     "$IMAGE_ID" > "$RESULTS/container-id.txt"
+python3 -B "$SILO_SMOKE" verify-network "$RUN_KEY" "$SILO_NETWORK" "$CONTAINER"
 
 deadline=$((SECONDS + 180))
 while (( SECONDS < deadline )); do
@@ -719,53 +773,21 @@ readonly EXPECTED_CATALOG_PREPROCESSING
 EXPECTED_CONFIG_SHA="$(jq -cS -j . "$CONFIG_PATH" | sha256sum | awk '{ print $1 }')"
 readonly EXPECTED_CONFIG_SHA
 jq -e --arg sha "$EXPECTED_CATALOG_SHA" --argjson length "$EXPECTED_CATALOG_LENGTH" --arg schema "$EXPECTED_CATALOG_SCHEMA" --arg preprocessing "$EXPECTED_CATALOG_PREPROCESSING" --arg configurationSha "$EXPECTED_CONFIG_SHA" --arg deploymentLocationSha "$EXPECTED_DEPLOYMENT_LOCATION_SHA256" --arg agentId "cameraagent-arm64-$RUN_KEY" \
-    '.agentId == $agentId and .ownerEmail == "owner@arm64-ci.invalid" and .ownerBootstrapState == "owner-temporary-password" and .rawIngressRoot == "/var/lib/hvo/data/agent" and .deploymentLocationId == "hualapai-cameraagent" and .deploymentLocationVersion == 1 and .deploymentLocationSha256 == $deploymentLocationSha and .catalogId == "hyg-v42-production" and .packageVersion == "hyg-v4.2-p3-s2-r1" and .rowCount == 119625 and (.databaseSha256 | ascii_downcase) == $sha and .databaseLength == $length and .schemaVersion == $schema and .preprocessingVersion == $preprocessing and (.configurationSha256 | ascii_downcase) == $configurationSha and (.rigProfileSha256 | length == 64) and (.scheduleSha256 | length == 64)' \
+    '.agentId == $agentId and .ownerEmail == "owner@arm64-ci.invalid" and .ownerBootstrapState == "owner-temporary-password" and .rawIngressRoot == "/var/lib/hvo/data/agent" and .deploymentLocationId == "hualapai-cameraagent" and .deploymentLocationVersion == 1 and .deploymentLocationSha256 == $deploymentLocationSha and .catalogId == "hyg-v44-production" and .packageVersion == "hyg-v4.4-p4-s3-r1" and .rowCount == 119613 and (.databaseSha256 | ascii_downcase) == $sha and .databaseLength == $length and .schemaVersion == $schema and .preprocessingVersion == $preprocessing and (.configurationSha256 | ascii_downcase) == $configurationSha and (.rigProfileSha256 | length == 64) and (.scheduleSha256 | length == 64)' \
     "$RESULTS/installation-verification.json" >/dev/null || fail "installation verification did not report the canonical deployment location, catalog, and configuration"
 
 deadline=$((SECONDS + 120))
-raw_manifest=""
+readonly SILO_CATALOG_DATABASE="$AGENT_ROOT/.silo/catalog-index.db"
+raw_count=0 container_sample_count=0
 while (( SECONDS < deadline )); do
-    mapfile -t raw_manifests < <(find "$AGENT_ROOT" -path '*/frames/*/Raw/*.json' -print | sort)
+    raw_count="$(sqlite3 -readonly -cmd '.timeout 2000' "$SILO_CATALOG_DATABASE" \
+        "SELECT count(*) FROM publications WHERE state='visible' AND group_kind='raw-capture';")"
     container_sample_count="$(wc -l < "$RESULTS/container-samples.jsonl")"
-    if (( ${#raw_manifests[@]} >= 3 && container_sample_count >= 3 )); then
-        raw_manifest="${raw_manifests[0]}"
-        break
-    fi
+    (( raw_count >= 3 && container_sample_count >= 3 )) && break
     sleep 2
 done
-[[ -n "$raw_manifest" ]] || fail "bounded VirtualSky smoke produced fewer than three durable raw manifests"
-RAW_RELATIVE_PATH="$(jq -er 'select(.schemaVersion == "v2" and .descriptor.artifact.role == "Raw") | .relativeArtifactPath' "$raw_manifest")"
-readonly RAW_RELATIVE_PATH
-readonly RAW_PAYLOAD="$AGENT_ROOT/$RAW_RELATIVE_PATH"
-[[ "$(realpath -m "$RAW_PAYLOAD")" == "$AGENT_ROOT"/* ]] || fail "raw payload path escapes the storage root"
-[[ -s "$RAW_PAYLOAD" ]] || fail "raw manifest payload is missing"
-EXPECTED_RAW_SHA="$(jq -er '.descriptor.artifact.checksumSha256' "$raw_manifest")"
-readonly EXPECTED_RAW_SHA
-ACTUAL_RAW_SHA="$(sha256sum "$RAW_PAYLOAD" | awk '{ print toupper($1) }')"
-readonly ACTUAL_RAW_SHA
-[[ "$EXPECTED_RAW_SHA" == "$ACTUAL_RAW_SHA" ]] || fail "raw payload checksum differs from its manifest"
-jq -n \
-    --arg manifest "$(realpath --relative-to="$AGENT_ROOT" "$raw_manifest")" \
-    --arg payload "$(realpath --relative-to="$AGENT_ROOT" "$RAW_PAYLOAD")" \
-    --arg sha256 "$ACTUAL_RAW_SHA" \
-    --argjson captureSequence "$(jq -er '.descriptor.capture.captureSequence' "$raw_manifest")" \
-    --arg exposureStartUtc "$(jq -er '.descriptor.timing.exposureStartedUtc' "$raw_manifest")" \
-    --arg exposureEndUtc "$(jq -er '.descriptor.timing.exposureEndedUtc' "$raw_manifest")" \
-    '{manifest:$manifest,payload:$payload,sha256:$sha256,captureSequence:$captureSequence,exposureStartUtc:$exposureStartUtc,exposureEndUtc:$exposureEndUtc}' > "$RESULTS/capture-evidence.json"
-jq -s '{captureCount:length,captureSequences:map(.descriptor.capture.captureSequence),exposureStartedUtc:map(.descriptor.timing.exposureStartedUtc),exposureEndedUtc:map(.descriptor.timing.exposureEndedUtc)}' \
-    "${raw_manifests[@]:0:3}" > "$RESULTS/capture-cadence.json"
-mapfile -t capture_sequences < <(jq -r '.descriptor.capture.captureSequence' "${raw_manifests[@]:0:3}")
-(( capture_sequences[1] == capture_sequences[0] + 1 && capture_sequences[2] == capture_sequences[1] + 1 )) || \
-    fail "bounded VirtualSky captures are not consecutive"
-mapfile -t exposure_started < <(jq -r '.descriptor.timing.exposureStartedUtc' "${raw_manifests[@]:0:3}")
-first_interval_ms=$(( $(date -u -d "${exposure_started[1]}" '+%s%3N') - $(date -u -d "${exposure_started[0]}" '+%s%3N') ))
-second_interval_ms=$(( $(date -u -d "${exposure_started[2]}" '+%s%3N') - $(date -u -d "${exposure_started[1]}" '+%s%3N') ))
-(( first_interval_ms >= 1500 && first_interval_ms <= 5000 && second_interval_ms >= 1500 && second_interval_ms <= 5000 )) || \
-    fail "bounded VirtualSky capture intervals are outside 1.5-5 seconds"
-jq --argjson firstIntervalMilliseconds "$first_interval_ms" --argjson secondIntervalMilliseconds "$second_interval_ms" \
-    '. + {intervalMilliseconds:[$firstIntervalMilliseconds,$secondIntervalMilliseconds]}' \
-    "$RESULTS/capture-cadence.json" > "$RESULTS/capture-cadence.next.json"
-mv "$RESULTS/capture-cadence.next.json" "$RESULTS/capture-cadence.json"
+(( raw_count >= 3 )) || fail "bounded VirtualSky smoke produced fewer than three committed raw captures"
+(( container_sample_count >= 3 )) || fail "bounded smoke produced fewer than three container telemetry samples"
 
 capture_docker_logs
 grep -Fq 'Created camera module VirtualSky' "$RESULTS/cameraagent.log" || fail "VirtualSky module creation was not logged"
@@ -778,7 +800,7 @@ timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 
     http://127.0.0.1:8080/health > "$RESULTS/health.json"
 jq -e '
     ([.checks[] | select(.status == "Unhealthy")] | length) == 0 and
-    (. as $health | ["catalog", "camera-configuration", "raw-ingress", "capture-lanes", "capture-processing", "owner-bootstrap"] |
+    (. as $health | ["catalog", "camera-configuration", "raw-ingress", "capture-lanes", "capture-processing", "owner-bootstrap", "silo-storage"] |
         all(.[]; . as $required | any($health.checks[]; .name == $required and .status == "Healthy")))
 ' "$RESULTS/health.json" >/dev/null || fail "CameraAgent detailed health contains an unhealthy or missing required check"
 
@@ -808,29 +830,9 @@ pending_count="$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM capture_l
 (( pending_count == 0 )) || fail "capture lanes retained non-completed work after shutdown"
 abandoned_count="$(sqlite3 "$RAW_INGRESS_DATABASE" "SELECT count(*) FROM capture_lane_work WHERE state = 'abandoned';")"
 (( abandoned_count == 0 )) || fail "capture lanes abandoned work during the bounded smoke"
-find "$AGENT_ROOT" -path '*/frames/*/*/*.json' -print0 | xargs -0 -r jq -r '.descriptor.artifact.role // empty' | \
-    sort | uniq -c | awk '{ print $2 " " $1 }' | jq -Rn '[inputs | split(" ") | {role:.[0],count:(.[1] | tonumber)}]' \
-    > "$RESULTS/artifact-role-counts.json"
-for expected_role in Raw Preview AnnotatedPreview; do
-    jq -e --arg role "$expected_role" 'any(.[]; .role == $role and .count > 0)' "$RESULTS/artifact-role-counts.json" >/dev/null || \
-        fail "bounded smoke produced no $expected_role artifacts"
-done
-for derivative_role in Preview AnnotatedPreview; do
-    mapfile -t derivative_manifests < <(find "$AGENT_ROOT" -path "*/frames/*/$derivative_role/*.json" -print | sort)
-    (( ${#derivative_manifests[@]} > 0 )) || fail "bounded smoke produced no $derivative_role manifest"
-    for derivative_manifest in "${derivative_manifests[@]}"; do
-        derivative_relative_path="$(jq -er --arg role "$derivative_role" 'select(.schemaVersion == "v2" and .descriptor.artifact.role == $role) | .relativeArtifactPath' "$derivative_manifest")"
-        derivative_payload="$AGENT_ROOT/$derivative_relative_path"
-        [[ "$(realpath -m "$derivative_payload")" == "$AGENT_ROOT"/* ]] || fail "$derivative_role payload path escapes the storage root"
-        [[ -f "$derivative_payload" && ! -L "$derivative_payload" ]] || fail "$derivative_role payload is missing or symbolic"
-        derivative_length="$(jq -er '.descriptor.layout.byteLength' "$derivative_manifest")"
-        [[ "$(stat -c '%s' "$derivative_payload")" == "$derivative_length" ]] || fail "$derivative_role payload length differs from its manifest"
-        derivative_expected_sha="$(jq -er '.descriptor.artifact.checksumSha256 | ascii_downcase' "$derivative_manifest")"
-        derivative_actual_sha="$(sha256sum "$derivative_payload" | awk '{ print $1 }')"
-        [[ "$derivative_actual_sha" == "$derivative_expected_sha" ]] || fail "$derivative_role payload checksum differs from its manifest"
-    done
-done
+python3 -B "$SILO_SMOKE" verify-captures "$RUN_KEY" "$SILO_NETWORK" "$AGENT_ROOT" "$CONTAINER_SILO_SETTINGS" "$RESULTS"
 printf 'container-smoke,%s\n' "$((SECONDS - phase_started))" >> "$RESULTS/phase-durations.csv"
 du -sb "$AGENT_ROOT" > "$RESULTS/retained-storage-bytes.txt"
+du -sb "$SILO_ROOT/silo" | awk '{ print $1 }' > "$RESULTS/silo-retained-storage-bytes.txt"
 
 printf 'Native ARM64 CameraAgent evidence completed: %s\n' "$RESULTS"

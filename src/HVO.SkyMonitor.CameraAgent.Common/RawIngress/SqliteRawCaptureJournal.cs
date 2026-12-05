@@ -1,10 +1,14 @@
+using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
+using HVO.SkyMonitor.CameraAgent.Common.Transients;
 using HVO.SkyMonitor.Processing;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -22,17 +26,18 @@ internal sealed partial class SqliteRawCaptureJournal(
     ICaptureLaneFaultInjector? laneFaultInjector = null,
     Func<DateTimeOffset>? utcNow = null,
     TransientDetectionOptions? transientOptions = null,
-    Action? inspectionSourceOpenedSeam = null)
+    Action? inspectionSourceOpenedSeam = null,
+    CenteredExposureProductChanges? centeredProductChanges = null,
+    CenteredWindowWakeup? centeredWindowWakeup = null,
+    FirstBootPauseIdentity? firstBootPause = null,
+    bool usesSilo = false,
+    long writerGeneration = 1,
+    ILogger? logger = null)
 {
-    // v16 fences readers that do not honor capture-specific environmental unavailable evidence.
-    internal const int CurrentSchemaVersion = 16;
-    internal const int PreviousSchemaVersion = 13;
-    internal const int PreviousRecoverySchemaVersion = 14;
-    internal const int PreviousEvidenceSchemaVersion = 15;
+    internal const int CurrentSchemaVersion = 1;
+    internal const int ApplicationId = 0x48565249; // HVRI
     private static readonly Lazy<Dictionary<string, string>> CanonicalSchemaDefinitions =
-        new(() => CreateCanonicalSchemaDefinitions(includeProfiles: true));
-    private static readonly Lazy<Dictionary<string, string>> PreviousSchemaDefinitions =
-        new(() => CreateCanonicalSchemaDefinitions(includeProfiles: false));
+        new(CreateCanonicalSchemaDefinitions);
     private static readonly JsonSerializerOptions ProcessingSerializerOptions = CreateProcessingSerializerOptions();
     private static readonly HashSet<string> SharedSchemaObjectNames = new(StringComparer.Ordinal)
     {
@@ -65,7 +70,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         "ix_processing_outputs_role",
         "ix_processing_outputs_recipe",
         "ix_processing_outputs_product",
-        "ix_processing_outputs_astrometry_lookup",
+        AstrometryJournalSchema.LookupIndexName,
         "ix_processing_outputs_retention_available",
         "ix_processing_outputs_retention_unavailable",
         "ix_processing_output_sources_artifact",
@@ -84,6 +89,24 @@ internal sealed partial class SqliteRawCaptureJournal(
         "ix_processing_execution_pins_active",
         "ix_processing_execution_output_pins_active",
         "ix_processing_execution_outputs_publication",
+        "processing_centered_view_bases", "ix_processing_centered_view_live_bases",
+        "ix_processing_centered_view_reference", "ix_processing_centered_view_single",
+        "ix_processing_centered_view_capture", "processing_centered_view_members",
+        "processing_centered_view_changes", "ix_processing_centered_view_change_stream",
+        "processing_centered_view_revisions", "ix_processing_centered_view_revision_order",
+        "processing_centered_view_intervals", "ix_processing_centered_view_current",
+        "ix_processing_centered_view_history", "processing_centered_view_selections", "ix_processing_centered_view_current_stream",
+        "ix_processing_centered_view_archive_reference", "processing_centered_view_cursors",
+        "processing_centered_view_retry", "ix_processing_centered_view_retry_due",
+        "processing_centered_view_window_work", "ix_processing_centered_view_window_live_base",
+        "ix_processing_centered_view_window_due",
+        "processing_centered_view_trail_work", "ix_processing_centered_view_trail_due", "ix_processing_centered_view_trail_capture",
+        "processing_centered_windows", "ix_processing_centered_windows_pending", "ix_processing_centered_windows_reference",
+        "ix_processing_centered_windows_publication_retention", "processing_centered_registration_input_failures",
+        "processing_centered_attempt_calendar", "processing_centered_product_clock", "processing_centered_window_holds",
+        "ix_processing_centered_product_clock_pending",
+        "processing_centered_output_availability", "ix_processing_centered_output_availability_cutoff",
+        "ix_processing_centered_output_availability_pending",
         "transient_worker_frames",
         "ix_transient_worker_frames_ready",
         "transient_worker_candidates",
@@ -100,6 +123,8 @@ internal sealed partial class SqliteRawCaptureJournal(
     private readonly Func<DateTimeOffset> _utcNow = utcNow ?? SystemUtcNow;
     private readonly TransientDetectionOptions _transientOptions = transientOptions ?? new TransientDetectionOptions();
     private readonly Action? _inspectionSourceOpenedSeam = inspectionSourceOpenedSeam;
+    private readonly CenteredWindowWakeup? _centeredWindowWakeup = centeredWindowWakeup;
+    private readonly ILogger? _logger = logger;
 
     internal string DatabasePath => _databasePath;
 
@@ -126,40 +151,32 @@ internal sealed partial class SqliteRawCaptureJournal(
         if (!initializeSchema)
         {
             var inspection = await InspectExistingDatabaseAsync(cancellationToken).ConfigureAwait(false);
-            var version = inspection.Version;
-            if (version > CurrentSchemaVersion)
-            {
-                throw new InvalidOperationException(
-                    $"Raw ingress schema {version} is newer than supported schema {CurrentSchemaVersion}.");
-            }
-            initializeSchema = version == 0 && inspection.SchemaObjectCount == 0;
-            if (version != CurrentSchemaVersion && version != PreviousSchemaVersion && version != PreviousRecoverySchemaVersion && version != PreviousEvidenceSchemaVersion && !initializeSchema)
-            {
-                throw new InvalidOperationException(
-                    $"Raw ingress schema {version} is unsupported; archive the database and complete an explicit state-disposition procedure before starting this CameraAgent.");
-            }
+            initializeSchema = inspection is (0, 0, 0);
+            if (!initializeSchema && (inspection.Version != CurrentSchemaVersion || inspection.ApplicationId != ApplicationId))
+                throw UnsupportedSchema(inspection.Version, inspection.ApplicationId);
         }
 
         using var connection = await OpenUnconfiguredAsync(cancellationToken).ConfigureAwait(false);
-        var writableVersion = await ExecuteScalarLongAsync(
-            connection, "PRAGMA user_version;", cancellationToken).ConfigureAwait(false);
-        var writableSchemaObjectCount = await ExecuteScalarLongAsync(
-            connection,
-            "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%';",
-            cancellationToken).ConfigureAwait(false);
-        if ((initializeSchema && (writableVersion != 0 || writableSchemaObjectCount != 0)) ||
-            (!initializeSchema && writableVersion != CurrentSchemaVersion && writableVersion != PreviousSchemaVersion && writableVersion != PreviousRecoverySchemaVersion && writableVersion != PreviousEvidenceSchemaVersion))
-        {
-            throw new InvalidOperationException(
-                $"Raw ingress schema {writableVersion} is unsupported; archive the database and complete an explicit state-disposition procedure before starting this CameraAgent.");
-        }
-        using var integrityMigration = !initializeSchema && writableVersion != CurrentSchemaVersion
-            ? DeploymentLocation.RetainedIntegrityLedger.BeginJournal(_databasePath) : null;
         if (initializeSchema)
         {
             try
             {
                 using var transaction = BeginImmediate(connection);
+                using var identity = connection.CreateCommand();
+                identity.Transaction = transaction;
+                identity.CommandText = """
+                    SELECT (SELECT user_version FROM pragma_user_version),
+                           (SELECT application_id FROM pragma_application_id),
+                           (SELECT COUNT(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*');
+                    """;
+                using (var reader = await identity.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    if (reader.GetInt64(0) == CurrentSchemaVersion && reader.GetInt64(1) == ApplicationId)
+                        throw new InvalidOperationException("Raw ingress SQLite schema was initialized concurrently; retry startup.");
+                    if (reader.GetInt64(0) != 0 || reader.GetInt64(1) != 0 || reader.GetInt64(2) != 0)
+                        throw UnsupportedSchema(reader.GetInt64(0), reader.GetInt64(1));
+                }
                 _faultInjector.Inject(RawIngressFaultPoint.AfterMigrationTransactionBegan);
                 await ExecuteNonQueryAsync(connection, transaction, SchemaSql, cancellationToken).ConfigureAwait(false);
                 await ExecuteNonQueryAsync(connection, transaction, StageEventSchemaSql, cancellationToken).ConfigureAwait(false);
@@ -172,10 +189,20 @@ internal sealed partial class SqliteRawCaptureJournal(
                     connection, transaction, CalibrationLibrarySchemaSql, cancellationToken).ConfigureAwait(false);
                 await ExecuteNonQueryAsync(
                     connection, transaction, NamedProfileSchemaSql, cancellationToken).ConfigureAwait(false);
+                await ExecuteNonQueryAsync(connection, transaction, CenteredSchemaSql, cancellationToken).ConfigureAwait(false);
+                await ExecuteNonQueryAsync(connection, transaction, SiloAdmissionSql, cancellationToken).ConfigureAwait(false);
+                if (firstBootPause is { } seed)
+                {
+                    // A Silo-layout clean install's first-boot pause (#1966) is written by the same transaction that
+                    // creates the capture control tables, so the first durable control state is the installer-owned
+                    // pause and a running version-0 row is never committed, even across an interruption here.
+                    await HVO.SkyMonitor.CameraAgent.Common.Capture.SqliteCaptureControlStore.SeedFirstBootPauseAsync(
+                        connection, transaction, seed, _utcNow(), cancellationToken).ConfigureAwait(false);
+                }
                 await ExecuteNonQueryAsync(
                     connection,
                     transaction,
-                    $"PRAGMA user_version = {CurrentSchemaVersion};",
+                    $"PRAGMA application_id = {ApplicationId}; PRAGMA user_version = {CurrentSchemaVersion};",
                     cancellationToken).ConfigureAwait(false);
                 _faultInjector.Inject(RawIngressFaultPoint.BeforeMigrationCommit);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -187,50 +214,36 @@ internal sealed partial class SqliteRawCaptureJournal(
                 throw;
             }
         }
-        else if (writableVersion is PreviousSchemaVersion or PreviousRecoverySchemaVersion or PreviousEvidenceSchemaVersion)
-        {
-            try
-            {
-                using var transaction = BeginImmediate(connection);
-                if (await ExecuteScalarLongAsync(connection, "PRAGMA user_version;", cancellationToken).ConfigureAwait(false) != writableVersion)
-                {
-                    throw new InvalidOperationException("Raw ingress schema changed before migration.");
-                }
-                await VerifyMigrationSourceAsync(connection, transaction, (int)writableVersion, cancellationToken).ConfigureAwait(false);
-                _faultInjector.Inject(RawIngressFaultPoint.AfterMigrationTransactionBegan);
-                if (writableVersion == PreviousSchemaVersion)
-                    await ExecuteNonQueryAsync(connection, transaction, NamedProfileSchemaSql, cancellationToken).ConfigureAwait(false);
-                await ExecuteNonQueryAsync(connection, transaction, $"PRAGMA user_version = {CurrentSchemaVersion};", cancellationToken).ConfigureAwait(false);
-                _faultInjector.Inject(RawIngressFaultPoint.BeforeMigrationCommit);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                _transactionRecorder?.Invoke("schema-migration", true);
-            }
-            catch
-            {
-                _transactionRecorder?.Invoke("schema-migration", false);
-                throw;
-            }
-        }
+        await ValidateIdentityAsync(connection, null, cancellationToken).ConfigureAwait(false);
         await ConfigureConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
-        await ValidateSchemaAsync(connection, cancellationToken, _busyTimeoutSeconds).ConfigureAwait(false);
+        await ValidateSchemaAsync(connection, cancellationToken, _busyTimeoutSeconds, verifyDatabase: !usesSilo).ConfigureAwait(false);
         await SynchronizeTransientPolicyAsync(connection, laneDefinitions, cancellationToken).ConfigureAwait(false);
         await SynchronizeLaneDefinitionsAsync(connection, laneDefinitions, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Validates the raw ingress schema. <paramref name="verifyDatabase"/> also runs the whole-database
+    /// <c>integrity_check</c> and <c>foreign_key_check</c>; a caller that runs them itself on the view it will
+    /// use may pass <see langword="false"/> to keep only the structural checks.
+    /// </summary>
     internal static async Task ValidateSchemaAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken,
-        int? expectedBusyTimeoutSeconds = null)
+        int? expectedBusyTimeoutSeconds = null,
+        bool verifyDatabase = true)
     {
-        var integrity = await ExecuteScalarStringAsync(connection, "PRAGMA integrity_check;", cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(integrity, "ok", StringComparison.Ordinal))
+        if (verifyDatabase)
         {
-            throw new InvalidDataException("Raw ingress SQLite integrity check failed.");
-        }
-        if (await ExecuteScalarLongAsync(
-                connection, "SELECT COUNT(*) FROM pragma_foreign_key_check;", cancellationToken).ConfigureAwait(false) != 0)
-        {
-            throw new InvalidDataException("Raw ingress SQLite foreign-key validation failed.");
+            var integrity = await ExecuteScalarStringAsync(connection, "PRAGMA integrity_check;", cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(integrity, "ok", StringComparison.Ordinal))
+            {
+                throw new InvalidDataException("Raw ingress SQLite integrity check failed.");
+            }
+            if (await ExecuteScalarLongAsync(
+                    connection, "SELECT COUNT(*) FROM pragma_foreign_key_check;", cancellationToken).ConfigureAwait(false) != 0)
+            {
+                throw new InvalidDataException("Raw ingress SQLite foreign-key validation failed.");
+            }
         }
         await ValidateCanonicalSchemaDefinitionsAsync(connection, null, cancellationToken).ConfigureAwait(false);
         var schemaObjectCount = await ExecuteScalarLongAsync(connection, """
@@ -245,6 +258,9 @@ internal sealed partial class SqliteRawCaptureJournal(
                 'ix_capture_lane_work_backlog', 'ix_capture_lane_work_raw', 'ix_capture_lane_work_ordered',
                 'transient_event_identities', 'transient_candidates', 'transient_candidate_sources',
                 'ix_transient_candidates_backlog', 'ix_transient_candidates_operator',
+                'transient_observation_bounds', 'ix_transient_observation_position', 'ix_transient_observation_long_end',
+                'tr_observation_candidate_insert', 'tr_observation_candidate_update', 'tr_observation_source_insert',
+                'tr_observation_source_update', 'tr_observation_source_delete',
                 'ix_transient_candidate_sources_raw',
                  'transient_runtime_policy', 'transient_capture_work', 'transient_candidate_conflicts',
                  'transient_runtime_operations', 'ix_transient_runtime_operations_target',
@@ -270,9 +286,9 @@ internal sealed partial class SqliteRawCaptureJournal(
                    'tr_named_equipment_revisions_no_delete', 'tr_named_rig_revisions_immutable',
                    'tr_named_rig_revisions_no_delete');
             """, cancellationToken).ConfigureAwait(false);
-        if (schemaObjectCount != 75)
+        if (schemaObjectCount != 83)
         {
-            throw new InvalidDataException("Raw ingress SQLite schema is incomplete or drifted.");
+            throw new InvalidDataException("Raw ingress SQLite schema is incomplete or drifted; fresh install required.");
         }
         await VerifyColumnsAsync(connection, "raw_captures", RawCaptureColumns, cancellationToken).ConfigureAwait(false);
         await VerifyColumnsAsync(connection, "raw_capture_stage_events", StageEventColumns, cancellationToken).ConfigureAwait(false);
@@ -366,21 +382,25 @@ internal sealed partial class SqliteRawCaptureJournal(
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT payload_relative_path, sidecar_relative_path, state FROM raw_captures WHERE capture_id = $capture_id;";
+        command.CommandText = "SELECT raw_artifact_id, payload_relative_path, sidecar_relative_path, state FROM raw_captures WHERE capture_id = $capture_id;";
         command.Parameters.AddWithValue("$capture_id", captureId.ToString("N"));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             return (false, false);
         }
+        var committed = reader.GetString(3) == "committed";
+        if (usesSilo || !committed)
+            return (true, committed);
+
         var root = Path.GetDirectoryName(Path.GetDirectoryName(_databasePath)!)!;
-        var payload = Path.GetFullPath(Path.Combine(
-            root, reader.GetString(0).Replace('/', Path.DirectorySeparatorChar)));
-        var sidecar = Path.GetFullPath(Path.Combine(
-            root, reader.GetString(1).Replace('/', Path.DirectorySeparatorChar)));
-        RawIngressFileStore.EnsureNoSymbolicLinks(root, payload);
-        RawIngressFileStore.EnsureNoSymbolicLinks(root, sidecar);
-        return (true, reader.GetString(2) == "committed" && File.Exists(payload) && File.Exists(sidecar));
+        var stage = RawIngressFileStore.GetPaths(root, Guid.ParseExact(reader.GetString(0), "N"));
+        if (stage.PayloadRelativePath != reader.GetString(1) || stage.SidecarRelativePath != reader.GetString(2))
+            return (true, false);
+
+        RawIngressFileStore.EnsureNoSymbolicLinks(root, stage.PayloadAbsolutePath);
+        RawIngressFileStore.EnsureNoSymbolicLinks(root, stage.SidecarAbsolutePath);
+        return (true, File.Exists(stage.PayloadAbsolutePath) && File.Exists(stage.SidecarAbsolutePath));
     }
 
     internal async Task<bool> IsCaptureArtifactCommittedAsync(
@@ -427,15 +447,22 @@ internal sealed partial class SqliteRawCaptureJournal(
         long allocatedSequence;
         using (var allocate = connection.CreateCommand())
         {
+            var firstSequence = usesSilo && writerGeneration > 1 ? SiloGenerationWitnessRecord.FirstIdentity(writerGeneration) : 1;
+            var lastSequence = usesSilo ? SiloGenerationWitnessRecord.FirstIdentity(writerGeneration + 1) - 1 : long.MaxValue;
             allocate.Transaction = transaction;
             allocate.CommandText = """
                 INSERT INTO raw_capture_sequences(agent_id, last_sequence)
-                VALUES ($agent_id, 1)
-                ON CONFLICT(agent_id) DO UPDATE SET last_sequence = last_sequence + 1
+                VALUES ($agent_id, $first)
+                ON CONFLICT(agent_id) DO UPDATE SET last_sequence = MAX(last_sequence + 1, $first)
+                WHERE last_sequence < $last
                 RETURNING last_sequence;
                 """;
             allocate.Parameters.AddWithValue("$agent_id", agentId);
-            allocatedSequence = Convert.ToInt64(await allocate.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
+            allocate.Parameters.AddWithValue("$first", firstSequence);
+            allocate.Parameters.AddWithValue("$last", lastSequence);
+            var result = await allocate.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            allocatedSequence = result is long sequence ? sequence :
+                throw new RawIngressConflictException("The installed writer exhausted its capture identity range.");
         }
         using (var insert = connection.CreateCommand())
         {
@@ -463,10 +490,22 @@ internal sealed partial class SqliteRawCaptureJournal(
         string? contextSha256,
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
         ProcessingLiveExecutionSeed? liveExecution,
+        CancellationToken cancellationToken) =>
+        CommitAsync(entry, contextJson, contextSha256, laneDefinitions, liveExecution, null, null, cancellationToken);
+
+    internal Task<RawIngressOutcome> CommitAsync(
+        RawIngressJournalEntry entry,
+        byte[]? contextJson,
+        string? contextSha256,
+        IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
+        ProcessingLiveExecutionSeed? liveExecution,
+        CaptureSetpoint? centeredRequest,
+        string? predecessorContextSha256,
         CancellationToken cancellationToken)
         => TrackTransactionAsync(
             "commit",
-            () => CommitCoreAsync(entry, contextJson, contextSha256, laneDefinitions, liveExecution, cancellationToken));
+            () => CommitCoreAsync(entry, contextJson, contextSha256, laneDefinitions, liveExecution,
+                centeredRequest, predecessorContextSha256, cancellationToken));
 
     internal Task<RawIngressOutcome> CommitAsync(
         RawIngressJournalEntry entry,
@@ -482,6 +521,8 @@ internal sealed partial class SqliteRawCaptureJournal(
         string? contextSha256,
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
         ProcessingLiveExecutionSeed? liveExecution,
+        CaptureSetpoint? centeredRequest,
+        string? predecessorContextSha256,
         CancellationToken cancellationToken)
     {
         using var integrity = DeploymentLocation.RetainedIntegrityLedger.BeginJournal(_databasePath, entry.CaptureId.ToString("N"), entry.ManifestJson);
@@ -489,13 +530,16 @@ internal sealed partial class SqliteRawCaptureJournal(
         using var transaction = BeginImmediate(connection);
         _faultInjector.Inject(RawIngressFaultPoint.AfterJournalTransactionBegan);
         var claims = await ReadClaimsAsync(connection, transaction, entry, cancellationToken).ConfigureAwait(false);
+        await VerifyCenteredRequestAsync(connection, transaction, entry, centeredRequest,
+            allowUnbound: claims.Count == 0, cancellationToken).ConfigureAwait(false);
         if (claims.Count > 0)
         {
             if (claims.Count == 1 && IsExact(claims[0], entry))
             {
                 var existingRowId = await ReadRawRowIdAsync(connection, transaction, entry.CaptureId, cancellationToken).ConfigureAwait(false);
                 await InsertContextAsync(
-                    connection, transaction, existingRowId, contextJson, contextSha256, cancellationToken).ConfigureAwait(false);
+                    connection, transaction, existingRowId, contextJson, contextSha256, predecessorContextSha256, cancellationToken)
+                    .ConfigureAwait(false);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return RawIngressOutcome.Existing;
             }
@@ -509,19 +553,28 @@ internal sealed partial class SqliteRawCaptureJournal(
         command.Parameters.AddWithValue("$committed", _utcNow().ToUniversalTime().ToUnixTimeMilliseconds());
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         var rawRowId = await ReadLastInsertRowIdAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (usesSilo)
+            await TrackSiloAdmissionAsync(connection, transaction, rawRowId, entry, cancellationToken).ConfigureAwait(false);
         await InsertContextAsync(
             connection, transaction, rawRowId, contextJson, contextSha256, cancellationToken).ConfigureAwait(false);
-        await InsertLaneWorkAsync(
+        var idleHistoryRetired = await InsertLaneWorkAsync(
             connection, transaction, rawRowId, entry, laneDefinitions, cancellationToken).ConfigureAwait(false);
         if (liveExecution is not null)
         {
             await InsertLiveExecutionAsync(
                 connection, transaction, rawRowId, entry, liveExecution, cancellationToken).ConfigureAwait(false);
         }
+        await BindCenteredAdmissionAsync(connection, transaction, entry, cancellationToken).ConfigureAwait(false);
+        var centeredProductPublished = entry.CenteredExposure is not null && liveExecution is not null &&
+            await SqliteCaptureProcessingStore.PublishMissingCenteredLinearAsync(
+                connection, transaction, liveExecution.ExecutionId, cancellationToken).ConfigureAwait(false);
         _laneFaultInjector.Inject(CaptureLaneFaultPoint.AfterWorkRowsInserted);
         _faultInjector.Inject(RawIngressFaultPoint.AfterJournalRowInserted);
         _faultInjector.Inject(RawIngressFaultPoint.BeforeJournalTransactionCommit);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
+        if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();
+        await NotifyCenteredAdmissionCommittedAsync(connection, entry).ConfigureAwait(false);
         return RawIngressOutcome.Committed;
     }
 
@@ -540,13 +593,11 @@ internal sealed partial class SqliteRawCaptureJournal(
     }
 
     /// <summary>
-    /// The captures, as <c>N</c>-format IDs, whose processing node running <paramref name="recipeName"/> is durably
-    /// complete. The capture processing store keeps its nodes in this journal, and a snapshot restore rewinds them with
-    /// it; a journal the store has not initialized has none.
+    /// The captures, as <c>N</c>-format IDs, whose canonical scene node is durably complete. A snapshot restore
+    /// rewinds processing nodes with this journal. A journal the processing store has not initialized has none.
     /// </summary>
-    internal async Task<IReadOnlySet<string>> ReadCompletedNodeCapturesAsync(string recipeName, CancellationToken cancellationToken)
+    internal async Task<IReadOnlySet<string>> ReadCompletedCanonicalSceneCapturesAsync(CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(recipeName);
         var captures = new HashSet<string>(StringComparer.Ordinal);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using (var exists = connection.CreateCommand())
@@ -557,8 +608,15 @@ internal sealed partial class SqliteRawCaptureJournal(
         }
         using var command = connection.CreateCommand();
         // Matches the recipe as ix_processing_nodes_recipe indexes it.
-        command.CommandText = "SELECT capture_id FROM processing_nodes WHERE upper(recipe_name) = $recipe AND status = $status;";
-        command.Parameters.AddWithValue("$recipe", recipeName.ToUpperInvariant());
+        command.CommandText = """
+            SELECT node.capture_id FROM processing_nodes node
+            WHERE upper(node.recipe_name) = $recipe AND node.status = $status
+              AND NOT (node.node_id = $prediction_node COLLATE NOCASE AND node.output_variant IS $prediction_variant
+                       AND EXISTS (SELECT 1 FROM centered_exposure_attempts attempt WHERE attempt.capture_id = node.capture_id));
+            """;
+        command.Parameters.AddWithValue("$recipe", BuiltInProcessingRecipes.ProjectedScene.ToUpperInvariant());
+        command.Parameters.AddWithValue("$prediction_node", ExposureCatalogPredictionProducts.StepAlias);
+        command.Parameters.AddWithValue("$prediction_variant", ExposureCatalogPredictionProducts.Variant);
         command.Parameters.AddWithValue("$status", nameof(DurableProcessingNodeStatus.Completed));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -589,11 +647,16 @@ internal sealed partial class SqliteRawCaptureJournal(
         return captures;
     }
 
-    internal async Task<(long Count, long Bytes, DateTimeOffset? Oldest)> ReadHeldTotalsAsync(CancellationToken cancellationToken)
+    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The storage layout only selects between two constant queries.")]
+    internal async Task<(long Count, long Bytes, DateTimeOffset? Oldest, long LargestAdmissionBytes)> ReadHeldTotalsAsync(
+        CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = """
+        command.CommandText = usesSilo ? """
+            SELECT COUNT(*), COALESCE(SUM(pending.staged_bytes), 0), MIN(raw.durable_ingress_unix_ms), COALESCE(MAX(pending.staged_bytes), 0)
+            FROM silo_raw_admissions pending JOIN raw_captures raw ON raw.raw_capture_row_id = pending.raw_capture_row_id;
+            """ : """
             SELECT COUNT(*), COALESCE(SUM(payload_length), 0), MIN(durable_ingress_unix_ms)
             FROM raw_captures WHERE retention_hold = 1 OR EXISTS (
                 SELECT 1 FROM raw_capture_stage_events disposition
@@ -608,7 +671,8 @@ internal sealed partial class SqliteRawCaptureJournal(
         return (
             reader.GetInt64(0),
             reader.GetInt64(1),
-            oldest);
+            oldest,
+            usesSilo ? reader.GetInt64(3) : 0);
     }
 
     /// <summary>
@@ -769,27 +833,36 @@ internal sealed partial class SqliteRawCaptureJournal(
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    internal async Task<IReadOnlyList<RawIngressRetentionHold>> ReadRetentionHoldsAsync(CancellationToken cancellationToken)
+    internal const string RawRetentionHoldPredicate = """
+        raw.retention_hold = 1 OR EXISTS (
+            SELECT 1 FROM centered_exposure_attempts attempt
+            WHERE attempt.source_capture_id = raw.capture_id AND attempt.status = 'pending'
+        ) OR EXISTS (
+            SELECT 1 FROM centered_exposure_holds hold
+            WHERE hold.capture_id = raw.capture_id AND hold.expires_unix_ms > $centered_now
+        ) OR EXISTS (
+            SELECT 1 FROM raw_capture_stage_events disposition
+            WHERE disposition.raw_capture_row_id = raw.raw_capture_row_id
+              AND disposition.stage_key GLOB 'raw-evidence-release.*'
+        )
+        """;
+
+    internal async Task<IReadOnlyList<Guid>> ReadRetentionHoldsAsync(CancellationToken cancellationToken)
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT raw_artifact_id, payload_relative_path, sidecar_relative_path
-            FROM raw_captures
-            WHERE retention_hold = 1 OR EXISTS (
-                SELECT 1 FROM raw_capture_stage_events disposition
-                WHERE disposition.raw_capture_row_id = raw_captures.raw_capture_row_id
-                  AND disposition.stage_key GLOB 'raw-evidence-release.*')
+        command.CommandText = $$"""
+            SELECT raw_artifact_id
+            FROM raw_captures raw
+            WHERE {{RawRetentionHoldPredicate}}
             ORDER BY agent_id, capture_sequence;
             """;
-        var holds = new List<RawIngressRetentionHold>();
+        command.Parameters.AddWithValue("$centered_now", _utcNow().ToUnixTimeMilliseconds());
+        var holds = new List<Guid>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            holds.Add(new RawIngressRetentionHold(
-                Guid.ParseExact(reader.GetString(0), "N"),
-                reader.GetString(1),
-                reader.GetString(2)));
+            holds.Add(Guid.ParseExact(reader.GetString(0), "N"));
         }
         return holds;
     }
@@ -920,8 +993,6 @@ internal sealed partial class SqliteRawCaptureJournal(
         {
             TransientOperatingMode.Off => "off",
             TransientOperatingMode.Edge => "edge",
-            TransientOperatingMode.Central => "central",
-            TransientOperatingMode.Hybrid => "hybrid",
             _ => throw new InvalidOperationException("Transient operating mode is invalid.")
         };
         var legacyLaneExists = false;
@@ -1220,6 +1291,17 @@ internal sealed partial class SqliteRawCaptureJournal(
         long rawRowId,
         byte[]? contextJson,
         string? contextSha256,
+        CancellationToken cancellationToken) =>
+        await InsertContextAsync(connection, transaction, rawRowId, contextJson, contextSha256, null, cancellationToken)
+            .ConfigureAwait(false);
+
+    private static async Task InsertContextAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rawRowId,
+        byte[]? contextJson,
+        string? contextSha256,
+        string? predecessorContextSha256,
         CancellationToken cancellationToken)
     {
         if (contextJson is null || contextSha256 is null)
@@ -1248,7 +1330,8 @@ internal sealed partial class SqliteRawCaptureJournal(
             System.Globalization.CultureInfo.InvariantCulture);
         // A sidecar-only recovery cannot recreate transient loop timing. Keep its descriptor-derived context;
         // the retry's immutable descriptor/payload were already checked, and must not overwrite frozen evidence.
-        if (!string.IsNullOrEmpty(existing) && !string.Equals(existing, contextSha256, StringComparison.Ordinal))
+        if (!string.IsNullOrEmpty(existing) && !string.Equals(existing, contextSha256, StringComparison.Ordinal) &&
+            !string.Equals(existing, predecessorContextSha256, StringComparison.Ordinal))
         {
             throw new RawIngressConflictException("Capture lane context differs from the committed retry context.");
         }
@@ -1280,7 +1363,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task InsertLaneWorkAsync(
+    private async Task<TransientLanePressure.IdleHistoryRetirementResult> InsertLaneWorkAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         long rawRowId,
@@ -1288,6 +1371,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
         CancellationToken cancellationToken)
     {
+        TransientLanePressure.IdleHistoryRetirementResult idleHistoryRetired = default;
         foreach (var lane in laneDefinitions)
         {
             if (!lane.Enabled)
@@ -1295,8 +1379,20 @@ internal sealed partial class SqliteRawCaptureJournal(
                 continue;
             }
 
-            var abandon = !lane.Required && await IsOptionalAtHardLimitAsync(
-                connection, transaction, lane.Name, entry.PayloadLength, entry.DurableIngressUtc, cancellationToken).ConfigureAwait(false);
+            var abandon = false;
+            if (!lane.Required)
+            {
+                var pressure = await IsOptionalAtHardLimitAsync(
+                    connection, transaction, lane.Name, entry.PayloadLength, entry.DurableIngressUtc, cancellationToken)
+                    .ConfigureAwait(false);
+                abandon = pressure.AtHardLimit;
+                if (pressure.Retired.RetiredCount > 0)
+                {
+                    idleHistoryRetired = new TransientLanePressure.IdleHistoryRetirementResult(
+                        idleHistoryRetired.RetiredCount + pressure.Retired.RetiredCount,
+                        idleHistoryRetired.RetiredBytes + pressure.Retired.RetiredBytes);
+                }
+            }
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
@@ -1319,6 +1415,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             command.Parameters.AddWithValue("$now", _utcNow().ToUnixTimeMilliseconds());
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+        return idleHistoryRetired;
     }
 
     internal async Task<IReadOnlyList<(string Lane, bool Required, string State)>> ReadLaneOutcomesAsync(
@@ -1345,7 +1442,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The query is selected from internal constant statements; lane values remain parameterized.")]
-    private async Task<bool> IsOptionalAtHardLimitAsync(
+    private async Task<(bool AtHardLimit, TransientLanePressure.IdleHistoryRetirementResult Retired)> IsOptionalAtHardLimitAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string lane,
@@ -1353,70 +1450,118 @@ internal sealed partial class SqliteRawCaptureJournal(
         DateTimeOffset durableIngressUtc,
         CancellationToken cancellationToken)
     {
+        var now = _utcNow();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = string.Equals(lane, "transient", StringComparison.Ordinal)
-            ? """
-              SELECT
-                  (SELECT COUNT(*) FROM capture_lane_work
-                   WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')) +
-                       (SELECT COUNT(*) FROM transient_capture_work WHERE state IN ('pending', 'quarantined')) +
-                      (SELECT COUNT(*) FROM transient_candidates WHERE source_hold_released = 0),
-                  (SELECT COALESCE(SUM(payload_length), 0) FROM raw_captures WHERE raw_capture_row_id IN (
-                      SELECT raw_capture_row_id FROM capture_lane_work
-                      WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
-                      UNION
-                       SELECT raw_capture_row_id FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                      UNION
-                      SELECT s.raw_capture_row_id FROM transient_candidate_sources s
-                      JOIN transient_candidates c ON c.candidate_id = s.candidate_id
-                      WHERE c.source_hold_released = 0)),
-                  (SELECT MIN(created_unix_ms) FROM (
-                      SELECT created_unix_ms FROM capture_lane_work
-                      WHERE lane_name = 'transient' AND state IN ('pending', 'leased', 'retry_wait', 'quarantined')
-                      UNION ALL
-                       SELECT created_unix_ms FROM transient_capture_work WHERE state IN ('pending', 'quarantined')
-                      UNION ALL
-                      SELECT created_unix_ms FROM transient_candidates WHERE source_hold_released = 0)),
-                  (SELECT COUNT(*) FROM transient_capture_work WHERE state = 'quarantined') +
-                      (SELECT COUNT(*) FROM transient_candidates WHERE phase = 'quarantined') +
-                      (SELECT COUNT(*) FROM transient_candidate_conflicts);
-              """
-            : """
-              SELECT COUNT(*), COALESCE(SUM(r.payload_length), 0), MIN(r.durable_ingress_unix_ms), 0
-              FROM capture_lane_work w
-              JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
-              WHERE w.lane_name = $lane AND w.state IN ('pending', 'leased', 'retry_wait', 'quarantined');
-              """;
-        command.Parameters.AddWithValue("$lane", lane);
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        var count = reader.GetInt64(0);
-        var bytes = reader.GetInt64(1);
-        var oldest = await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
-            ? durableIngressUtc
-            : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
-        var quarantined = reader.GetInt64(3);
-        var age = _utcNow() - oldest;
+        var isTransient = string.Equals(lane, "transient", StringComparison.Ordinal);
+        TransientLanePressure? projection = null;
+        if (isTransient)
+        {
+            projection = await TransientLanePressure.ForSchemaAsync(command, cancellationToken).ConfigureAwait(false);
+            projection.Configure(command, required: false);
+        }
+        else
+        {
+            command.CommandText = """
+                SELECT COUNT(*), COALESCE(SUM(r.payload_length), 0), MIN(r.durable_ingress_unix_ms), 0,
+                       (SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = $lane)
+                FROM capture_lane_work w
+                JOIN raw_captures r ON r.raw_capture_row_id = w.raw_capture_row_id
+                WHERE w.lane_name = $lane AND w.state IN ('pending', 'leased', 'retry_wait', 'quarantined');
+                """;
+            command.Parameters.AddWithValue("$lane", lane);
+        }
+        long count;
+        long bytes;
+        DateTimeOffset oldest;
+        long quarantined;
+        int prior;
+        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            count = reader.GetInt64(0);
+            bytes = reader.GetInt64(1);
+            oldest = await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                ? durableIngressUtc
+                : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
+            quarantined = reader.GetInt64(3);
+            prior = await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false)
+                ? 0
+                : reader.GetInt32(4);
+        }
+
+        var age = now - oldest;
+        var nonByteHard = quarantined > 0 || count + 1 > _distributionOptions.OptionalMaximumPendingCount ||
+                          age >= TimeSpan.FromMinutes(_distributionOptions.OptionalMaximumOldestAgeMinutes);
+        var recovered = isTransient
+            ? TransientLanePressure.IsRecovered(
+                required: false,
+                count,
+                bytes,
+                age,
+                quarantined,
+                _distributionOptions.OptionalMaximumPendingCount,
+                _distributionOptions.OptionalMaximumPendingBytes,
+                _distributionOptions.OptionalMaximumOldestAgeMinutes,
+                _distributionOptions.PressureRecoveryPercent)
+            : quarantined == 0 &&
+              count * 100 < (long)_distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent &&
+              !CaptureLanePressureMath.IsAtOrAbovePercentage(
+                  bytes,
+                  _distributionOptions.OptionalMaximumPendingBytes,
+                  _distributionOptions.PressureRecoveryPercent) &&
+              age.TotalMinutes * 100 < (double)_distributionOptions.OptionalMaximumOldestAgeMinutes * _distributionOptions.PressureRecoveryPercent;
+
+        TransientLanePressure.IdleHistoryRetirementResult retired = default;
+        if (isTransient &&
+            ReferenceEquals(projection, TransientLanePressure.WithHistory) &&
+            !nonByteHard &&
+            !(prior == 2 && !recovered) &&
+            count == 0 &&
+            CaptureLanePressureMath.ExceedsAfterAdding(
+                bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) &&
+            TransientLanePressure.CanCausalWindowFit(
+                payloadLength, _distributionOptions.OptionalMaximumPendingBytes))
+        {
+            retired = await TransientLanePressure.RetireIdleOversizedHistoryAsync(
+                connection,
+                transaction,
+                bytes,
+                payloadLength,
+                _distributionOptions.OptionalMaximumPendingBytes,
+                now,
+                cancellationToken).ConfigureAwait(false);
+            if (retired.RetiredCount > 0)
+            {
+                using var recheck = connection.CreateCommand();
+                recheck.Transaction = transaction;
+                projection.Configure(recheck, required: false);
+                using var recheckReader = await recheck.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await recheckReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                count = recheckReader.GetInt64(0);
+                bytes = recheckReader.GetInt64(1);
+                oldest = await recheckReader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                    ? durableIngressUtc
+                    : DateTimeOffset.FromUnixTimeMilliseconds(recheckReader.GetInt64(2));
+                quarantined = recheckReader.GetInt64(3);
+                age = now - oldest;
+                recovered = TransientLanePressure.IsRecovered(
+                    required: false,
+                    count,
+                    bytes,
+                    age,
+                    quarantined,
+                    _distributionOptions.OptionalMaximumPendingCount,
+                    _distributionOptions.OptionalMaximumPendingBytes,
+                    _distributionOptions.OptionalMaximumOldestAgeMinutes,
+                    _distributionOptions.PressureRecoveryPercent);
+            }
+        }
         var hard = quarantined > 0 || count + 1 > _distributionOptions.OptionalMaximumPendingCount ||
                    CaptureLanePressureMath.ExceedsAfterAdding(
                        bytes, payloadLength, _distributionOptions.OptionalMaximumPendingBytes) ||
                    age >= TimeSpan.FromMinutes(_distributionOptions.OptionalMaximumOldestAgeMinutes);
-        using var readPressure = connection.CreateCommand();
-        readPressure.Transaction = transaction;
-        readPressure.CommandText = "SELECT pressure_state FROM capture_lane_definitions WHERE lane_name = $lane;";
-        readPressure.Parameters.AddWithValue("$lane", lane);
-        var prior = Convert.ToInt32(
-            await readPressure.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture);
-        var recovered = quarantined == 0 &&
-                        count * 100 < _distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes,
-                            _distributionOptions.OptionalMaximumPendingBytes,
-                            _distributionOptions.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < _distributionOptions.OptionalMaximumOldestAgeMinutes * _distributionOptions.PressureRecoveryPercent;
-        var warning = count * 100 >= _distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent ||
+        var warning = count * 100 >= (long)_distributionOptions.OptionalMaximumPendingCount * _distributionOptions.PressureRecoveryPercent ||
                       CaptureLanePressureMath.IsAtOrAbovePercentage(
                           bytes,
                           _distributionOptions.OptionalMaximumPendingBytes,
@@ -1428,7 +1573,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         updatePressure.Parameters.AddWithValue("$pressure", next);
         updatePressure.Parameters.AddWithValue("$lane", lane);
         await updatePressure.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        return next == 2;
+        return (next == 2, retired);
     }
 
     internal Task<RawIngressOutcome> RecoverAsync(RawIngressJournalEntry entry, CancellationToken cancellationToken)
@@ -1437,18 +1582,24 @@ internal sealed partial class SqliteRawCaptureJournal(
     internal Task<RawIngressOutcome> RecoverAsync(
         RawIngressJournalEntry entry,
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
-        CancellationToken cancellationToken)
-        => TrackTransactionAsync("recovery", () => RecoverCoreAsync(entry, laneDefinitions, cancellationToken));
+        CancellationToken cancellationToken,
+        RecoveredCenteredAdmission? centered = null)
+        => TrackTransactionAsync("recovery", () => RecoverCoreAsync(entry, laneDefinitions, centered, cancellationToken));
 
     private async Task<RawIngressOutcome> RecoverCoreAsync(
         RawIngressJournalEntry entry,
         IReadOnlyList<CaptureLaneDefinition> laneDefinitions,
+        RecoveredCenteredAdmission? centered,
         CancellationToken cancellationToken)
     {
+        if ((entry.CenteredExposure is null) != (centered is null))
+            throw new InvalidDataException("Centered recovery requires the exact frozen live execution and lane context.");
         using var integrity = DeploymentLocation.RetainedIntegrityLedger.BeginJournal(_databasePath, entry.CaptureId.ToString("N"), entry.ManifestJson);
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = BeginImmediate(connection);
         var claims = await ReadClaimsAsync(connection, transaction, entry, cancellationToken).ConfigureAwait(false);
+        await VerifyCenteredRequestAsync(connection, transaction, entry, centered?.RequestedSetpoint,
+            allowUnbound: claims.Count == 0, cancellationToken).ConfigureAwait(false);
         if (claims.Count > 0)
         {
             if (claims.Count == 1 && IsExact(claims[0], entry))
@@ -1518,9 +1669,25 @@ internal sealed partial class SqliteRawCaptureJournal(
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         var recoveredRowId = await ReadLastInsertRowIdAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        await InsertLaneWorkAsync(
+        if (usesSilo)
+            await TrackSiloAdmissionAsync(connection, transaction, recoveredRowId, entry, cancellationToken).ConfigureAwait(false);
+        var idleHistoryRetired = await InsertLaneWorkAsync(
             connection, transaction, recoveredRowId, entry, laneDefinitions, cancellationToken).ConfigureAwait(false);
+        if (centered is not null)
+        {
+            await InsertContextAsync(connection, transaction, recoveredRowId, centered.ContextJson,
+                centered.ContextSha256, cancellationToken).ConfigureAwait(false);
+            await InsertLiveExecutionAsync(connection, transaction, recoveredRowId, entry,
+                centered.Execution, cancellationToken).ConfigureAwait(false);
+        }
+        await BindCenteredAdmissionAsync(connection, transaction, entry, cancellationToken).ConfigureAwait(false);
+        var centeredProductPublished = centered is not null &&
+            await SqliteCaptureProcessingStore.PublishMissingCenteredLinearAsync(
+                connection, transaction, centered.Execution.ExecutionId, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        LogIdleHistoryRetirementIfNeeded(idleHistoryRetired, entry.PayloadLength);
+        if (centeredProductPublished) centeredProductChanges?.NotifyCommitted();
+        await NotifyCenteredAdmissionCommittedAsync(connection, entry).ConfigureAwait(false);
         return RawIngressOutcome.Committed;
     }
 
@@ -1564,7 +1731,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             SELECT
                 (SELECT COUNT(*) FROM raw_ingress_reconciliation WHERE outcome = 'quarantined'),
                 (SELECT COALESCE(SUM(observed_bytes), 0) FROM raw_ingress_reconciliation WHERE outcome = 'quarantined'),
-                (SELECT COUNT(*) FROM raw_captures raw WHERE state != 'committed'
+                (SELECT COUNT(*) FROM raw_captures raw WHERE state IN ('missing_evidence', 'quarantined')
                     AND NOT EXISTS (SELECT 1 FROM raw_capture_stage_events disposition
                         WHERE disposition.raw_capture_row_id = raw.raw_capture_row_id
                           AND disposition.stage_key = 'raw-evidence-written-off'));
@@ -1708,51 +1875,90 @@ internal sealed partial class SqliteRawCaptureJournal(
 
     internal async Task CheckpointAsync(CancellationToken cancellationToken)
     {
+        var started = CameraAgentWorkloadTelemetry.Start();
+        var outcome = CameraAgentWorkloadTelemetry.Outcome.Failure;
         try
         {
             using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             using var command = connection.CreateCommand();
             command.CommandText = "PRAGMA wal_checkpoint(PASSIVE);";
             using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) || reader.GetInt32(0) != 0)
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 throw new IOException("Raw ingress WAL checkpoint could not complete without a busy writer.");
             }
+            if (reader.GetInt32(0) != 0)
+            {
+                outcome = CameraAgentWorkloadTelemetry.Outcome.Busy;
+                throw new IOException("Raw ingress WAL checkpoint could not complete without a busy writer.");
+            }
+            // PASSIVE can return OK with unread WAL frames that a reader still pins.
+            outcome = reader.GetInt32(2) < reader.GetInt32(1)
+                ? CameraAgentWorkloadTelemetry.Outcome.Incomplete
+                : CameraAgentWorkloadTelemetry.Outcome.Success;
             _checkpointRecorder?.Invoke(true);
         }
-        catch
+        catch (Exception exception)
         {
             _checkpointRecorder?.Invoke(false);
+            if (outcome != CameraAgentWorkloadTelemetry.Outcome.Busy)
+                outcome = ClassifySqliteFailure(exception);
             throw;
+        }
+        finally
+        {
+            CameraAgentWorkloadTelemetry.Record(started, CameraAgentWorkloadTelemetry.Operation.SqliteCheckpoint, outcome);
         }
     }
 
+    internal static CameraAgentWorkloadTelemetry.Outcome ClassifySqliteFailure(Exception exception) => exception switch
+    {
+        OperationCanceledException => CameraAgentWorkloadTelemetry.Outcome.Cancelled,
+        SqliteException { SqliteErrorCode: 5 } => CameraAgentWorkloadTelemetry.Outcome.Busy,
+        SqliteException { SqliteErrorCode: 6 } => CameraAgentWorkloadTelemetry.Outcome.Locked,
+        _ => CameraAgentWorkloadTelemetry.Outcome.Failure
+    };
+
     private async Task<T> TrackTransactionAsync<T>(string operation, Func<Task<T>> transaction)
     {
+        var started = CameraAgentWorkloadTelemetry.Start();
+        var outcome = CameraAgentWorkloadTelemetry.Outcome.Success;
         try
         {
             var result = await transaction().ConfigureAwait(false);
             _transactionRecorder?.Invoke(operation, true);
             return result;
         }
-        catch
+        catch (Exception exception)
         {
+            outcome = ClassifySqliteFailure(exception);
             _transactionRecorder?.Invoke(operation, false);
             throw;
+        }
+        finally
+        {
+            CameraAgentWorkloadTelemetry.Record(started, CameraAgentWorkloadTelemetry.Operation.SqliteWrite, outcome);
         }
     }
 
     private async Task TrackWriteAsync(string operation, Func<Task> transaction)
     {
+        var started = CameraAgentWorkloadTelemetry.Start();
+        var outcome = CameraAgentWorkloadTelemetry.Outcome.Success;
         try
         {
             await transaction().ConfigureAwait(false);
             _transactionRecorder?.Invoke(operation, true);
         }
-        catch
+        catch (Exception exception)
         {
+            outcome = ClassifySqliteFailure(exception);
             _transactionRecorder?.Invoke(operation, false);
             throw;
+        }
+        finally
+        {
+            CameraAgentWorkloadTelemetry.Record(started, CameraAgentWorkloadTelemetry.Operation.SqliteWrite, outcome);
         }
     }
 
@@ -1794,7 +2000,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         }
     }
 
-    private async Task<(long Version, long SchemaObjectCount)> InspectExistingDatabaseAsync(
+    private async Task<(long Version, long ApplicationId, long SchemaObjectCount)> InspectExistingDatabaseAsync(
         CancellationToken cancellationToken)
     {
         return await SqliteInspectionSnapshot.InspectAsync(
@@ -1807,9 +2013,13 @@ internal sealed partial class SqliteRawCaptureJournal(
                     connection, "PRAGMA user_version;", token).ConfigureAwait(false);
                 var schemaObjectCount = await ExecuteScalarLongAsync(
                     connection,
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%';",
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*';",
                     token).ConfigureAwait(false);
-                return (version, schemaObjectCount);
+                var applicationId = await ExecuteScalarLongAsync(
+                    connection, "PRAGMA application_id;", token).ConfigureAwait(false);
+                if (version == CurrentSchemaVersion && applicationId == ApplicationId)
+                    await SqliteCaptureProcessingStore.ValidateExistingProcessingVersionAsync(connection, token).ConfigureAwait(false);
+                return (version, applicationId, schemaObjectCount);
             },
             _inspectionSourceOpenedSeam,
             cancellationToken).ConfigureAwait(false);
@@ -1821,6 +2031,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     {
         await Sqlite.SqliteConnectionConfigurationGate.RunAsync(async () =>
         {
+            Sqlite.SqliteHashFunctions.RegisterSha256(connection);
             await ExecuteNonQueryAsync(connection, null, $"PRAGMA busy_timeout = {_busyTimeoutSeconds * 1000};", cancellationToken).ConfigureAwait(false);
             await ExecuteNonQueryAsync(connection, null, "PRAGMA foreign_keys = ON;", cancellationToken).ConfigureAwait(false);
             var journalMode = await ExecuteScalarStringAsync(connection, "PRAGMA journal_mode = WAL;", cancellationToken).ConfigureAwait(false);
@@ -1948,70 +2159,55 @@ internal sealed partial class SqliteRawCaptureJournal(
         => Convert.ToString(await ExecuteScalarAsync(connection, sql, cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Only the internal constant schema statements are executed.")]
-    private static Dictionary<string, string> CreateCanonicalSchemaDefinitions(bool includeProfiles)
+    private static Dictionary<string, string> CreateCanonicalSchemaDefinitions()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
         foreach (var sql in new[]
                  {
-                     SchemaSql,
-                     StageEventSchemaSql,
-                     TransientSchemaSql,
-                     TransientRuntimeOperationsSchemaSql,
-                     CaptureScheduleSchemaSql,
-                     CalibrationLibrarySchemaSql
+                     SchemaSql, StageEventSchemaSql, TransientSchemaSql, TransientRuntimeOperationsSchemaSql,
+                     CaptureScheduleSchemaSql, CalibrationLibrarySchemaSql, NamedProfileSchemaSql, CenteredSchemaSql, SiloAdmissionSql
                  })
         {
             using var command = connection.CreateCommand();
             command.CommandText = sql;
             command.ExecuteNonQuery();
         }
-        if (includeProfiles)
-        {
-            using var command = connection.CreateCommand();
-            command.CommandText = NamedProfileSchemaSql;
-            command.ExecuteNonQuery();
-        }
         return ReadSchemaDefinitions(connection);
     }
 
-    private static async Task VerifyMigrationSourceAsync(
-        SqliteConnection connection, SqliteTransaction transaction, int sourceVersion, CancellationToken cancellationToken)
+    private static InvalidOperationException UnsupportedSchema(long version, long applicationId)
+        => new($"Raw ingress SQLite schema {version} is unsupported (application ID {applicationId}); fresh install required.");
+
+    internal static async Task ValidateIdentityAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
-        if (!string.Equals(await ExecuteScalarStringAsync(connection, "PRAGMA integrity_check;", cancellationToken).ConfigureAwait(false), "ok", StringComparison.Ordinal) ||
-            await ExecuteScalarLongAsync(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check;", cancellationToken).ConfigureAwait(false) != 0)
-        {
-            throw new InvalidDataException($"Raw ingress v{sourceVersion} migration source failed integrity or foreign-key validation.");
-        }
-        await ValidateCanonicalSchemaDefinitionsAsync(
-            connection, transaction, sourceVersion == PreviousSchemaVersion ? PreviousSchemaDefinitions.Value : CanonicalSchemaDefinitions.Value,
-            sourceVersion, cancellationToken).ConfigureAwait(false);
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT (SELECT user_version FROM pragma_user_version), (SELECT application_id FROM pragma_application_id);
+            """;
+        using var rows = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await rows.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (rows.GetInt64(0) != CurrentSchemaVersion || rows.GetInt64(1) != ApplicationId)
+            throw UnsupportedSchema(rows.GetInt64(0), rows.GetInt64(1));
     }
 
     internal static async Task ValidateCanonicalSchemaDefinitionsAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
         CancellationToken cancellationToken)
-        => await ValidateCanonicalSchemaDefinitionsAsync(
-            connection, transaction, CanonicalSchemaDefinitions.Value, CurrentSchemaVersion, cancellationToken).ConfigureAwait(false);
-
-    private static async Task ValidateCanonicalSchemaDefinitionsAsync(
-        SqliteConnection connection,
-        SqliteTransaction? transaction,
-        Dictionary<string, string> expectedDefinitions,
-        int version,
-        CancellationToken cancellationToken)
     {
-        var actualSchemaDefinitions = await ReadSchemaDefinitionsAsync(
-            connection, transaction, cancellationToken).ConfigureAwait(false);
+        await ValidateIdentityAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        var expectedDefinitions = CanonicalSchemaDefinitions.Value;
+        var actual = await ReadSchemaDefinitionsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (expectedDefinitions.Any(expected =>
-                !actualSchemaDefinitions.TryGetValue(expected.Key, out var actual) ||
-                !string.Equals(actual, expected.Value, StringComparison.Ordinal)) ||
-            actualSchemaDefinitions.Keys.Any(name =>
-                !expectedDefinitions.ContainsKey(name) && !SharedSchemaObjectNames.Contains(name)))
+                !actual.TryGetValue(expected.Key, out var definition) ||
+                !string.Equals(definition, expected.Value, StringComparison.Ordinal)) ||
+            actual.Keys.Any(name => !expectedDefinitions.ContainsKey(name) && !SharedSchemaObjectNames.Contains(name)))
         {
             throw new InvalidDataException(
-                $"Raw ingress SQLite schema is not the canonical schema {version} definition.");
+                $"Raw ingress SQLite schema is not the canonical schema {CurrentSchemaVersion} definition; fresh install required.");
         }
     }
 
@@ -2051,7 +2247,7 @@ internal sealed partial class SqliteRawCaptureJournal(
         command.CommandText = """
             SELECT type, name, tbl_name, sql
             FROM sqlite_schema
-            WHERE name NOT LIKE 'sqlite_%'
+            WHERE name NOT GLOB 'sqlite_*'
             ORDER BY type, name;
             """;
         return command;
@@ -2319,7 +2515,7 @@ internal sealed partial class SqliteRawCaptureJournal(
     private const string TransientEventIdentityColumns =
         "event_id,agent_id,created_unix_ms";
     private const string TransientCandidateColumns =
-        "candidate_id,event_id,agent_id,mode,required,reservation_identity_sha256,state,phase,candidate_payload,candidate_payload_sha256,finalization_payload,finalization_receipt_identity_sha256,submission_payload,submission_identity_sha256,acknowledgement_payload,acknowledgement_payload_sha256,source_hold_released,quarantine_reason,timeout_unix_ms,created_unix_ms,updated_unix_ms,candidate_state";
+        "candidate_id,event_id,agent_id,mode,required,reservation_identity_sha256,state,phase,candidate_payload,candidate_payload_sha256,finalization_payload,finalization_receipt_identity_sha256,submission_payload,submission_identity_sha256,acknowledgement_payload,acknowledgement_payload_sha256,source_hold_released,quarantine_reason,timeout_unix_ms,created_unix_ms,updated_unix_ms,candidate_state,first_observed_utc_ticks,last_observed_utc_ticks";
     private const string TransientCandidateSourceColumns =
         "candidate_id,source_ordinal,evidence_id,raw_capture_row_id,source_schema,locator_schema,locator_kind,artifact_id,artifact_role,artifact_variant,recipe_identity_sha256,checksum_sha256,observation_started_utc_ticks,observation_ended_utc_ticks,timing_quality,timing_source,timing_version";
     private const string TransientRuntimePolicyColumns =
@@ -2948,7 +3144,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             ON transient_runtime_operations(raw_capture_row_id, operation_id DESC);
         """;
 
-    private const string TransientSchemaSql = """
+    private static readonly string TransientSchemaSql = """
         CREATE TABLE IF NOT EXISTS transient_runtime_policy (
             policy_key INTEGER PRIMARY KEY CHECK (policy_key = 1),
             mode TEXT NOT NULL CHECK (mode IN ('off', 'edge', 'central', 'hybrid')),
@@ -2984,6 +3180,8 @@ internal sealed partial class SqliteRawCaptureJournal(
             created_unix_ms INTEGER NOT NULL,
             updated_unix_ms INTEGER NOT NULL,
             candidate_state TEXT CHECK (candidate_state IS NULL OR candidate_state IN ('PendingContext', 'Provisional', 'Complete', 'Rejected')),
+            first_observed_utc_ticks INTEGER,
+            last_observed_utc_ticks INTEGER,
             FOREIGN KEY (event_id) REFERENCES transient_event_identities(event_id)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS transient_candidate_sources (
@@ -3041,7 +3239,7 @@ internal sealed partial class SqliteRawCaptureJournal(
             ON transient_candidate_conflicts(observed_unix_ms, conflict_id);
         CREATE INDEX IF NOT EXISTS ix_transient_candidate_conflicts_candidate
             ON transient_candidate_conflicts(candidate_id, conflict_id);
-        """;
+        """ + "\n" + TransientObservationIndex.SchemaSql;
 
     private const string InsertCaptureSql = """
         INSERT INTO raw_captures(
@@ -3057,6 +3255,32 @@ internal sealed partial class SqliteRawCaptureJournal(
             $exposure_started, $durable_ingress, $committed,
             $state, 1, $evidence_origin);
         """;
+
+    private void LogIdleHistoryRetirementIfNeeded(
+        TransientLanePressure.IdleHistoryRetirementResult retired,
+        long incomingPayloadLength)
+    {
+        if (retired.RetiredCount > 0 && _logger is not null)
+        {
+            LogIdleTransientHistoryRetired(
+                _logger,
+                retired.RetiredCount,
+                retired.RetiredBytes,
+                incomingPayloadLength,
+                _distributionOptions.OptionalMaximumPendingBytes);
+        }
+    }
+
+    [LoggerMessage(
+        EventId = 2252,
+        Level = LogLevel.Information,
+        Message = "Retired {RetiredCount} idle transient history frame(s) ({RetiredBytes} bytes) to admit {IncomingBytes}-byte capture under {MaximumBytes}-byte optional transient ceiling.")]
+    private static partial void LogIdleTransientHistoryRetired(
+        ILogger logger,
+        int retiredCount,
+        long retiredBytes,
+        long incomingBytes,
+        long maximumBytes);
 }
 
 [Serializable]

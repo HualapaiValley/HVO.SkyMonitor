@@ -3,7 +3,7 @@
 This document defines the software-complete V1 boundary for extracting measured
 transient candidates and producing deterministic assessments. It complements
 the event/input contract and temporal-background contract; it does not define a
-CameraAgent lane, LogicHost job, persistence policy, notification policy, or
+CameraAgent lane, persistence policy, notification policy, or
 physical sensitivity claim.
 
 ## Ownership
@@ -64,6 +64,12 @@ an atomic `candidate-limit` outcome with no partial candidates.
 Candidates are ordered by the first row-major foreground pixel before consuming
 caller-provided candidate/event identity slots. IDs are never inferred from
 pixels or artifact lists.
+
+CameraAgent uses the 48-candidate Edge profile for new causal extraction and
+uses the causal receipt's profile for centered refinement. Probe and canonical
+extraction reserve slots from the same profile. The crowded profile can retain
+up to 768 preliminary components before fragment grouping. Retained
+32-candidate receipts keep their original profile and identity.
 
 ## Geometry and features
 

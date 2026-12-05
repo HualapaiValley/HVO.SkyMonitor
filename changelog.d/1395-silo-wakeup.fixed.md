@@ -1,0 +1,1 @@
+- CameraAgent starts Silo publication when a raw capture or centered view is durably queued and reduces SQLite write contention during transient recovery. (#1395)

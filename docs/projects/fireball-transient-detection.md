@@ -1,5 +1,7 @@
 # Fireball and Transient Detection Plan
 
+> Historical design for the original transient workflow. Current CameraAgent supports local detection and review of retained evidence.
+
 ## 1. Scope
 
 This document defines the subsystem architecture for optional meteor, fireball,
@@ -16,16 +18,30 @@ The initial implementation is not a generic machine-learning platform. It starts
 with deterministic image algorithms, measured heuristics, retained source
 evidence, and reviewable reason-coded classifications.
 
+### Stream-native fireball V2 research (#143)
+
+Future stream-native fireball detection research (`RM-008`,
+[#143](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/143)) lives in
+[`fireball-detection-v2-research.md`](fireball-detection-v2-research.md)
+(literature survey, source-code audit, and license matrix) and
+[`fireball-detection-v2-architecture.md`](fireball-detection-v2-architecture.md)
+(standalone CameraAgent architecture, versioned temporal/producer contracts,
+threat model, capacity model, and qualification plan). It does not alter V1
+still-frame transient scope or activate V2 runtime implementation.
+
 ### Satellite software activation (2026-10-19)
 
-The operator-issued two-host assignment under #1391 activates a bounded satellite
-software slice independently of broader stream-native V2 research. The
+The October assignment under #1391 authorized a bounded satellite software
+slice independently of broader stream-native V2 research. #1402 supplied the
+shared executable contracts for #528 acquisition and #529 propagation. The
 [roadmap activation](../roadmap.md#bounded-satellite-and-sky-context-activation--2026-10-19)
-and [#527 decision checkpoint](../planning/orbital-data-decision-527.md) govern
-its actual start, integration and release gates. #527 remains research; #1402
-delivers approved shared executable contracts. #528 acquisition and #529
-frozen-fixture propagation can then develop in parallel, with refreshed
-snapshot integration still required before supported live use.
+records the integration and release gates.
+
+Roy approved CelesTrak GP CSV/OMM as the primary source for standalone
+CameraAgent on 2026-11-26. The
+[#527 decision ledger](../planning/orbital-data-decision-527.md#decision-ledger)
+records attribution, refresh and offline rules, the optional per-site
+Space-Track decision, and the remaining coverage and qualification research.
 
 #530 additionally requires the approved measured-geometry and transient inputs;
 the assignment does not transfer calibration work from #523. Detect from pixels
@@ -333,6 +349,7 @@ Resolved platform decisions:
 | Queue topology | Observable top-level lanes; no nested queues inside arbitrary operations | #95 |
 | Event contract owner | Processing; pure detector image algorithms remain in Imaging | #62 |
 | Virtual completion | Deterministic software evidence; physical sensitivity, false-positive, and ARM64 acceptance deferred | #65/#89 |
+| Satellite orbital-element source, terms and offline policy | Standalone CameraAgent uses local CelesTrak GP CSV/OMM snapshots. The optional per-site Space-Track supplement has approved account and polling conditions. Client enablement remains deferred pending dataset qualification and explicit approval of Space-Track terms, precedence and redistribution. Wider coverage and physical qualification remain open. | [#527](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/527) |
 
 The epic must not silently resolve the remaining product choices during an
 unrelated implementation:
@@ -344,8 +361,7 @@ unrelated implementation:
 5. Registration versus star-mask strategy for initial temporal subtraction.
 6. Edge and central assessment authority and notification-update behavior.
 7. Human-review workflow and confidence thresholds.
-8. Aircraft and satellite data sources, licensing, availability, and offline
-   behavior.
+8. Aircraft data sources, licensing, availability, and offline behavior.
 9. Source raw/event retention and later cross-agent correlation.
 
 Each decision is recorded in the owning issue before its dependent runtime slice

@@ -1,0 +1,1 @@
+- CameraAgent now sets explicit content types on new Silo uploads so MIME-based compression includes captured frames and JSON records. (#1974)

@@ -1,0 +1,1 @@
+- Operators can rehearse the four Silo power-loss evidence windows offline and package sanitized qualification receipts for review. (#2126)

@@ -85,7 +85,11 @@ public sealed record CameraAgentCaptureProfileFacts(
     double? FieldOfViewDegrees,
     string ProjectionModel,
     TimeSpan EffectiveInterval,
-    CaptureCadenceMode? CadenceMode);
+    CaptureCadenceMode? CadenceMode)
+{
+    public string? RigProfileSha256 { get; init; }
+    public string? OpticalCalibrationVersion { get; init; }
+}
 
 public sealed record CameraAgentGalleryLayout(
     int Width,
@@ -121,11 +125,7 @@ public sealed record CameraAgentGalleryControls(
 
 public sealed record CameraAgentGalleryArtifactState(
     Guid ArtifactId,
-    string RetentionState,
-    string DeliveryAvailability,
-    IReadOnlyList<CameraAgentGalleryArtifactDelivery> DeliveryStatuses);
-
-public sealed record CameraAgentGalleryArtifactDelivery(string StorageAlias, string Status);
+    string RetentionState);
 
 public sealed record CameraAgentGalleryProcessingNodeDetail(
     string NodeId,
@@ -277,7 +277,17 @@ public sealed record CameraAgentGalleryCalendarDay(
 public sealed record CameraAgentObservingDayDetail(
     CameraAgentGalleryCalendarDay Day,
     IReadOnlyList<DateTimeOffset> ExposureInstantsUtc,
-    TimeSpan TotalIntegration);
+    TimeSpan TotalIntegration)
+{
+    public const int QualitySampleLimit = 32;
+    public int? KnownDurationCount { get; init; }
+    public IReadOnlyList<ObservingDayQualitySample> QualitySamples { get; init; } = [];
+    public bool QualitySamplesTruncated { get; init; }
+}
+
+/// <summary>Independent measurements at a retained exposure instant. Usability refers to source detection.</summary>
+public sealed record ObservingDayQualitySample(DateTimeOffset ExposureUtc, bool? Usable = null,
+    CameraAgentGalleryCloudAssessment? Cloud = null);
 
 // Neighbours follow the gallery order under the same filters: the newer
 // capture precedes and the older capture follows the current one.
@@ -391,7 +401,10 @@ public sealed record CameraAgentProductPredecessor(
     Guid ArtifactId,
     string OutputIdentitySha256,
     DateTimeOffset CommittedUtc,
-    string Availability);
+    string Availability)
+{
+    public string? AvailabilityReason { get; init; }
+}
 
 public sealed record CameraAgentProductDetail(
     CameraAgentProduct Product,

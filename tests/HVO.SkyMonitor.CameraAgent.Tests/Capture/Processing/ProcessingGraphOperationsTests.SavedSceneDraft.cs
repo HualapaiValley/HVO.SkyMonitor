@@ -12,7 +12,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 public sealed partial class ProcessingGraphOperationsTests
 {
     [TestMethod]
-    public async Task SavedV12Draft_RejectsVersionSubstitutionAndExecutesExplicitlyRecompiledV13Revision()
+    public async Task SavedV12Draft_RetainsDeclaredVersionAndExecutesExplicitlyRecompiledRevision()
     {
         const string previous = "projected-scene-presentation-v12-plain-circle-markers";
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-saved-v12-execution");
@@ -49,18 +49,6 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.IsEmpty(ProcessingNodeOptionsCatalog.BuiltIn.Validate(saved));
             var declared = ProcessingGraphCompiler.Compile(saved).Plan!;
             Assert.AreEqual(previous, declared.Nodes.Single(static n => n.Definition.Id == "overlay").Definition.StepVersion);
-            var now = DateTimeOffset.UtcNow;
-            var proposal = new ProcessingGraphDeliveryProposalV1(
-                ProcessingGraphDeliverySchemaVersions.Current, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
-                Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), initial.ActiveRevisionId,
-                operations.Capabilities.IdentitySha256, declared.DefinitionIdentitySha256, declared.PlanIdentitySha256,
-                saved, now.AddMinutes(-1), now.AddHours(1));
-            await operations.StageAsync(proposal, CancellationToken.None).ConfigureAwait(false);
-            var rejected = await operations.ReadPendingFactAsync(CancellationToken.None).ConfigureAwait(false);
-            Assert.AreEqual(ProcessingGraphDeliveryFactKind.Rejected, rejected!.Kind,
-                "The installed v13 producer must not execute a delivered v12 plan under its old identity.");
-            Assert.AreEqual(initial.ActiveRevisionId, (await operations.GetRegistryAsync(CancellationToken.None).ConfigureAwait(false)).ActiveRevisionId);
-            await operations.SupersedeProposalAsync(proposal.ProposalId, CancellationToken.None).ConfigureAwait(false);
 
             // Explicitly rebuilding the saved options as a NEW local draft binds the currently installed version.
             // Validation/activation is required; decoding the old descriptor alone never migrates or executes it.
@@ -68,7 +56,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 node.StepAlias, node.Id, node.Order, node.EffectiveOptions,
                 node.Dependencies.Select(static dependency => dependency.ProducerId).ToArray(),
                 node.FailurePolicy == ProcessingGraphNodeFailurePolicy.Required, node.Enabled)).ToArray());
-            var draft = await operations.CreateRevisionAsync("saved-scene", "explicit-v13", migratedPipeline,
+            var draft = await operations.CreateRevisionAsync("saved-scene", "recompiled", migratedPipeline,
                 "saved-v12-create", "owner-test", null, CancellationToken.None).ConfigureAwait(false);
             Assert.AreEqual(ProcessingGraphRevisionLifecycle.Draft, draft.Lifecycle);
             var snapshot = await operations.ReadRevisionSnapshotAsync(draft.RevisionId, CancellationToken.None).ConfigureAwait(false);

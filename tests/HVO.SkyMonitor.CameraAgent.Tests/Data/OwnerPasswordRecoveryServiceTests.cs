@@ -16,6 +16,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Data;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Hosting")]
 public sealed class OwnerPasswordRecoveryServiceTests
 {
     [TestMethod]
@@ -355,7 +356,7 @@ public sealed class OwnerPasswordRecoveryServiceTests
                     options.AddInterceptors(queries);
                 }
             });
-            services.AddIdentityCore<ApplicationUser>()
+            services.AddIdentityCore<ApplicationUser>(options => options.Stores.SchemaVersion = IdentitySchemaVersions.Version3)
                 .AddEntityFrameworkStores<ApplicationDbContext>()
                 .AddCameraAgentPasswordPolicy()
                 .AddDefaultTokenProviders();

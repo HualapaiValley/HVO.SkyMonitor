@@ -13,6 +13,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 /// </summary>
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Ui")]
 public sealed class OrbitalSnapshotPanelTests
 {
     [TestMethod]
@@ -39,6 +40,32 @@ public sealed class OrbitalSnapshotPanelTests
     private static readonly string ShortManifest = "sha256:" + new string('a', 8) + "…" + new string('a', 8);
 
     [TestMethod]
+    [DataRow("USSF public GP via CelesTrak")]
+    [DataRow("USSF/Space-Track public GP via CelesTrak")]
+    [DataRow("US Space Force / Space-Track public GP data via CelesTrak")]
+    public void CelesTrakManifest_ShowsApprovedCreditAndBundlePolicy(string lineage)
+    {
+        using var context = new BunitContext();
+        var service = Configure(context);
+        var manifest = TestOrbitalUiService.Manifest();
+        var source = manifest.Sources.Single() with { Provider = "celestrak", UnderlyingLineage = lineage };
+        service.GetHandler = _ => Success(TestOrbitalUiService.View(manifest: manifest with { Sources = [source] }));
+        var panel = context.Render<OrbitalSnapshotPanel>();
+
+        Assert.AreEqual("US Space Force / Space-Track public GP data via CelesTrak",
+            panel.WaitForElement("#orbital-provider small").TextContent);
+        var policyText = panel.Find(".orbital-policy").TextContent;
+        StringAssert.Contains(policyText, "CelesTrak GP refresh allows at most one attempt every two hours.", StringComparison.Ordinal);
+        StringAssert.Contains(policyText,
+            "Keep CelesTrak GP feed data, derived snapshots, quarantined responses, and backups in owner-controlled local storage.",
+            StringComparison.Ordinal);
+        StringAssert.Contains(policyText, "Release bundles require separate, documented approval for the exact data.", StringComparison.Ordinal);
+        StringAssert.Contains(policyText,
+            "The bundle manifest and accompanying notice must credit US Space Force / Space-Track public GP data via CelesTrak.",
+            StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public void SuccessfulActivation_ShowsFreshCountsHashesEpochsAndLinks()
     {
         using var context = new BunitContext();
@@ -52,6 +79,7 @@ public sealed class OrbitalSnapshotPanelTests
             StringAssert.Contains(cut.Find("#orbital-state").ClassName, "success", StringComparison.Ordinal);
             StringAssert.Contains(cut.Find("#orbital-data-notice").TextContent, "Orbital elements installed.", StringComparison.Ordinal);
             StringAssert.StartsWith(cut.Find("#orbital-provider").TextContent, "Synthetic Provider / celestrak:gp:active", StringComparison.Ordinal);
+            Assert.AreEqual("Synthetic lineage", cut.Find("#orbital-provider small").TextContent);
             StringAssert.Contains(cut.Find("#orbital-coverage").TextContent, "Synthetic active group", StringComparison.Ordinal);
             StringAssert.Contains(cut.Find("#orbital-coverage").TextContent, "excludes synthetic-debris", StringComparison.Ordinal);
             Assert.AreEqual("12,345 records / 12,340 objects", cut.Find("#orbital-counts").TextContent);

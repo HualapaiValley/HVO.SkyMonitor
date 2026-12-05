@@ -1,15 +1,11 @@
 using System.Globalization;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using HVO.SkyMonitor.Deployment;
 using HVO.SkyMonitor.Deployment.Contracts;
 
 namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 
 /// <summary>
-/// Correction round 2 of #1314 (PR #1340), R9: a snapshot restore never lets a version or sequence a client holds be
-/// handed out again for different state. Each store here is built from the previous-release image's own DDL, so the
-/// counters are the real columns the CameraAgent reads and writes.
+/// Proves snapshot recovery cannot reissue a token another client already received, using the baseline store schemas.
 /// </summary>
 public sealed partial class LifecycleContractTests
 {
@@ -29,17 +25,14 @@ public sealed partial class LifecycleContractTests
         "INSERT INTO processing_graph_registry_state(state_key, selection_mode, active_revision_id, configured_basic_revision_id, state_version, updated_unix_ms) " +
         "VALUES(1, 'ConfiguredBasic', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 4, 0);",
         DisplayName = "processing graph registry")]
-    public async Task RollbackAsync_AVersionAClientWasGivenAfterTheSnapshot_NeverMatchesTheRestoredState(string table, string column, string seed)
+    public async Task PendingUpgradeRecovery_AVersionAClientWasGivenAfterTheSnapshot_NeverMatchesTheRestoredState(string table, string column, string seed)
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
-        SeedRawIngressImage(fixture.Paths);
         ExecuteSql(RawIngressPath(fixture.Paths), seed);
-        await UpgradeAndCommitAsync(fixture);
-        // The upgraded release takes three edits, handing out versions 5, 6 and 7 for states the snapshot never had.
-        ExecuteSql(RawIngressPath(fixture.Paths), $"UPDATE {table} SET {column} = 7;");
-
-        await RollBackAsync(fixture);
+        // Before verification, the candidate takes three edits, handing out versions 5, 6 and 7 for states the snapshot never had.
+        await RecoverFromCandidateWriteAsync(fixture, () =>
+            ExecuteSql(RawIngressPath(fixture.Paths), $"UPDATE {table} SET {column} = 7;"));
 
         // A client still holding 7 (or 5, or 6) is stale against the restored state, and the next edit issues 9.
         Assert.AreEqual(8, ReadCounter(fixture.Paths, "raw/journal/raw-ingress.db", $"SELECT {column} FROM {table} WHERE state_key = 1;"));
@@ -47,22 +40,21 @@ public sealed partial class LifecycleContractTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    public async Task RollbackAsync_AutomationDefinitionVersionsHandedOutAfterTheSnapshot_AreNeverIssuedAgain()
+    public async Task PendingUpgradeRecovery_AutomationDefinitionVersionsHandedOutAfterTheSnapshot_AreNeverIssuedAgain()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
         var automation = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, AutomationStore);
-        ExecuteSql(automation, FixtureDump(AutomationStore));
+        ExecuteSql(automation, BaselineStateFixture.AutomationCountersSql);
         SaveDefinition(automation, "kept", 1, 2, 3);
         SaveDefinition(automation, "removed-later", 1, 2);
-        await UpgradeAndCommitAsync(fixture);
-        // After the upgrade: one definition is edited to version 6, one is created and edited to 2, one is removed (the
-        // removal itself takes version 3).
-        SaveDefinition(automation, "kept", 4, 5, 6);
-        SaveDefinition(automation, "created", 1, 2);
-        RemoveDefinition(automation, "removed-later", 3);
-
-        await RollBackAsync(fixture);
+        // Fault injection exercises the counter carry with writes made by the uncommitted candidate.
+        await RecoverFromCandidateWriteAsync(fixture, () =>
+        {
+            SaveDefinition(automation, "kept", 4, 5, 6);
+            SaveDefinition(automation, "created", 1, 2);
+            RemoveDefinition(automation, "removed-later", 3);
+        });
 
         Assert.AreEqual(7, ReadCounter(fixture.Paths, AutomationStore, "SELECT version FROM automation_definitions WHERE definition_id = 'kept';"));
         Assert.AreEqual(4, ReadCounter(fixture.Paths, AutomationStore, "SELECT version FROM automation_definitions WHERE definition_id = 'removed-later';"));
@@ -78,47 +70,66 @@ public sealed partial class LifecycleContractTests
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow("raw/.environment/environmental-observation-outbox.db", "environmental_observation_outbox", DisplayName = "environmental outbox")]
-    [DataRow("raw/.environment/environmental-observation-outbox.db", "environmental_observation_journal", DisplayName = "environmental journal")]
-    [DataRow("raw/evidence/execution-evidence-outbox.db", "execution_evidence_units", DisplayName = "execution evidence")]
-    public async Task RollbackAsync_ARowIdInAClientActionTokenIsNeverReissued(string store, string table)
+    public async Task PendingUpgradeRecovery_AnEnvironmentalJournalRowIdIsNeverReissued()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
-        var path = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, store);
-        ExecuteSql(path, FixtureDump(store) + $"INSERT INTO sqlite_sequence(name, seq) VALUES('{table}', 10);");
-        await UpgradeAndCommitAsync(fixture);
-        // Rows 11 to 25 are created after the upgrade, and an operator is shown action tokens naming them.
-        ExecuteSql(path, $"UPDATE sqlite_sequence SET seq = 25 WHERE name = '{table}';");
+        var path = CameraAgentStateSnapshot.StorePath(fixture.Paths.StateRoot, EnvironmentStore);
+        ExecuteSql(path, EnvironmentalFixtureSchema + "INSERT INTO environmental_observation_journal VALUES(10);");
+        await RecoverFromCandidateWriteAsync(fixture, () =>
+            ExecuteSql(path, "INSERT INTO environmental_observation_journal VALUES(25);"));
 
-        await RollBackAsync(fixture);
-
-        Assert.AreEqual(25, ReadCounter(fixture.Paths, store, $"SELECT seq FROM sqlite_sequence WHERE name = '{table}';"));
+        Assert.AreEqual(25, ReadCounter(fixture.Paths, EnvironmentStore, EnvironmentalSequence));
+        ExecuteSql(path, "INSERT INTO environmental_observation_journal DEFAULT VALUES;");
+        Assert.AreEqual(26, ReadCounter(fixture.Paths, EnvironmentStore, "SELECT MAX(record_id) FROM environmental_observation_journal;"));
     }
 
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow(1, true, DisplayName = "created at version 1, as the previous release would recreate it")]
-    [DataRow(3, false, DisplayName = "advanced to version 3")]
-    public async Task RollbackAsync_ScheduleStateTheSnapshotLacks_IsCarriedOnlyWhenTheLazyRowWouldMatch(int liveVersion, bool matches)
+    public async Task PendingUpgradeRecovery_CenteredViewChangeOrdersRemainAboveTheSiloCursor()
     {
-        using var fixture = await MigratingFixtureAsync();
+        using var fixture = await BaselineUpgradeFixtureAsync();
         SeedStores(fixture.Paths);
-        SeedRawIngressImage(fixture.Paths);
+        var raw = RawIngressPath(fixture.Paths);
+        ExecuteSql(raw, """
+            INSERT INTO processing_centered_view_bases
+                (base_id, stream_id, camera_id, reference_id, reference_order, kind, definition, registered_utc)
+            VALUES ('base', 'stream', 'camera', 'capture', 1, 0, '{}', 0);
+            """);
+        ExecuteSql(raw, RegisterChange);
+
+        // The candidate advances the view stream after the checkpoint. Silo's publication cursor
+        // continues to refer to that order after the raw-ingress checkpoint is restored.
+        await RecoverFromCandidateWriteAsync(fixture, () => ExecuteSql(raw, RegisterChange));
+        Assert.AreEqual(1, ReadCounter(fixture.Paths, "raw/journal/raw-ingress.db",
+            "SELECT COUNT(*) FROM processing_centered_view_changes;"));
+
+        ExecuteSql(raw, RegisterChange);
+        Assert.AreEqual(3, ReadCounter(fixture.Paths, "raw/journal/raw-ingress.db",
+            "SELECT MAX(change_order) FROM processing_centered_view_changes;"));
+    }
+
+    private const string RegisterChange = """
+        INSERT INTO processing_centered_view_changes
+            (stream_id, base_id, revision_id, committed_utc, selected_live)
+        VALUES ('stream', 'base', 'revision', 0, 1);
+        """;
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(1, true, DisplayName = "created at version 1, as the baseline recreates it")]
+    [DataRow(3, false, DisplayName = "advanced to version 3")]
+    public async Task PendingUpgradeRecovery_ScheduleStateTheSnapshotLacks_IsCarriedOnlyWhenTheLazyRowWouldMatch(int liveVersion, bool matches)
+    {
+        using var fixture = await BaselineUpgradeFixtureAsync();
+        SeedStores(fixture.Paths);
         ExecuteSql(RawIngressPath(fixture.Paths), ScheduleRevision);
-        await UpgradeAndCommitAsync(fixture);
-        ExecuteSql(RawIngressPath(fixture.Paths), string.Create(CultureInfo.InvariantCulture,
-            $"INSERT INTO capture_schedule_state(state_key, active_revision_id, version, updated_unix_ms) VALUES(1, 'profile-00000001-abcdefabcdef', {liveVersion}, 0);"));
-
         using var error = new StringWriter();
-        Assert.AreEqual("completed", (await CameraAgentLifecycleManager.ExecuteAsync(
-            fixture.Request(LifecycleOperationKind.Rollback), fixture.Runner, _ => new FakeLifecycleClient(),
-            _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None,
-            error: error)).Outcome);
+        await RecoverFromCandidateWriteAsync(fixture, () => ExecuteSql(RawIngressPath(fixture.Paths), string.Create(CultureInfo.InvariantCulture,
+            $"INSERT INTO capture_schedule_state(state_key, active_revision_id, version, updated_unix_ms) VALUES(1, 'profile-00000001-abcdefabcdef', {liveVersion}, 0);")),
+            error);
 
-        // The previous release recreates the row it lacks. A version of 1 is the state that row describes, so nothing is
-        // lost; a higher version cannot be carried into a row the snapshot lacks, and since carrying is best effort the
-        // rollback completes and says so (#1314 R17–R20) rather than refusing.
+        // The restore recreates the original store. A higher version without a matching row is reported.
         Assert.AreEqual(0, ReadCounter(fixture.Paths, "raw/journal/raw-ingress.db", "SELECT COUNT(*) FROM capture_schedule_state;"));
         Assert.AreEqual(fixture.Manifest.Image.ImageId, fixture.Runner.ActiveImageId);
         if (matches)
@@ -133,25 +144,26 @@ public sealed partial class LifecycleContractTests
         "INSERT INTO capture_schedule_revisions(revision_id, revision_number, profile_json, profile_sha256, schedule_sha256, source, actor, created_unix_ms) " +
         "VALUES('profile-00000001-abcdefabcdef', 1, CAST('{}' AS BLOB), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'file-bootstrap', 'system', 0);";
 
-    /// <summary>
-    /// Adds every table of the previous-release raw-ingress image to the seeded journal, so a counter's row has the
-    /// parent tables its foreign keys name. The image's schema version is left out, so the journal keeps the one the seed set.
-    /// </summary>
-    private static void SeedRawIngressImage(InstallationPaths paths)
-        => ExecuteSql(RawIngressPath(paths), Regex.Replace(
-            FixtureDump("raw/journal/raw-ingress.db"), "^PRAGMA user_version = \\d+;$", string.Empty,
-            RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(5)));
-
     private static async Task UpgradeAndCommitAsync(LifecycleFixture fixture)
         => Assert.AreEqual("completed", (await CameraAgentLifecycleManager.ExecuteAsync(
-            UpgradeRequest(fixture, assertMigration: false), fixture.Runner, _ => new FakeLifecycleClient(),
+            UpgradeRequest(fixture), fixture.Runner, _ => new FakeLifecycleClient(),
             _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None)).Outcome);
 
-    private static async Task RollBackAsync(LifecycleFixture fixture)
-        => Assert.AreEqual("completed", (await CameraAgentLifecycleManager.ExecuteAsync(
-            fixture.Request(LifecycleOperationKind.Rollback), fixture.Runner, _ => new FakeLifecycleClient(),
-            _ => new FakeOwnerClient(fixture.ApplicationIdentity), fixture.Uid, fixture.Gid, CancellationToken.None,
-            error: TextWriter.Null)).Outcome);
+    private static async Task RecoverFromCandidateWriteAsync(
+        LifecycleFixture fixture, Action candidateWrite, TextWriter? error = null, ICameraAgentLifecycleClient? lifecycle = null)
+    {
+        fixture.Runner.OnComposeUp = image =>
+        {
+            if (image == CandidateImageId) candidateWrite();
+        };
+        await Assert.ThrowsExactlyAsync<InstallerException>(() => CameraAgentLifecycleManager.ExecuteAsync(
+            UpgradeRequest(fixture), fixture.Runner, _ => lifecycle ?? new FakeLifecycleClient(),
+            _ => new FakeOwnerClient(fixture.ApplicationIdentity) { RejectNextVerification = true },
+            fixture.Uid, fixture.Gid, CancellationToken.None, error: error ?? TextWriter.Null));
+        Assert.AreEqual(fixture.Manifest.Image.ImageId, fixture.Runner.ActiveImageId);
+        var journal = await CameraAgentLifecycleManager.ReadOperationAsync(fixture.Paths.LifecycleStatePath, CancellationToken.None);
+        Assert.IsNotNull(journal!.StateSnapshotRestoredUtc);
+    }
 
     /// <summary>Saves an automation definition at each of <paramref name="versions"/> in turn, as the store does.</summary>
     private static void SaveDefinition(string automation, string id, params int[] versions)
@@ -181,14 +193,4 @@ public sealed partial class LifecycleContractTests
 
     private static string Sha(string id, int version)
         => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(DefinitionJson(id, version))));
-
-    /// <summary>The previous-release image of the store at <paramref name="location"/>: every table, metadata row and index.</summary>
-    private static string FixtureDump(string location)
-    {
-        var directory = Path.Combine(AppContext.BaseDirectory, "Fixtures", "previous-release");
-        using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "manifest.json")));
-        var dump = manifest.RootElement.GetProperty("stores").EnumerateArray()
-            .Single(store => store.GetProperty("location").GetString() == location).GetProperty("dump").GetString()!;
-        return File.ReadAllText(Path.Combine(directory, dump));
-    }
 }

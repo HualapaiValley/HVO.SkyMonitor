@@ -26,7 +26,15 @@ internal sealed record CameraAgentObservingDayView(
     IReadOnlyList<LocalAutomationRun> AutomationRuns,
     Guid? RepresentativeCaptureId,
     Guid? PreviousDayCaptureId,
-    Guid? NextDayCaptureId);
+    Guid? NextDayCaptureId)
+{
+    public int? KnownDurationCount { get; init; }
+    public IReadOnlyList<ObservingDayQualitySample> QualitySamples { get; init; } = [];
+    public bool QualitySamplesTruncated { get; init; }
+    public IReadOnlyDictionary<Guid, CameraAgentEventEvidenceView> EventEvidence { get; init; } =
+        new Dictionary<Guid, CameraAgentEventEvidenceView>();
+    public IReadOnlyDictionary<long, string> AutomationNames { get; init; } = new Dictionary<long, string>();
+}
 
 /// <summary>
 /// The active schedule <em>definition's</em> open windows intersected with the observing night, and
@@ -63,7 +71,8 @@ internal sealed class CameraAgentObservingDayUiService(
     ICameraAgentTransientOperatorProjection transients,
     ILocalAutomationStore automations,
     CaptureScheduleRuntimeCoordinator schedule,
-    ILogger<CameraAgentObservingDayUiService> logger) : ICameraAgentObservingDayUiService
+    ILogger<CameraAgentObservingDayUiService> logger,
+    ICameraAgentEventEvidenceUiService eventEvidence) : ICameraAgentObservingDayUiService
 {
     private const int MaximumCandidates = 100;
     // A capture's coverage is the interval [exposure start, exposure start + cadence] clipped to
@@ -101,8 +110,16 @@ internal sealed class CameraAgentObservingDayUiService(
             var day = detail.Day.Day;
             var candidates = await transients.GetPageAsync(
                 new CameraAgentTransientOperatorQuery(MaximumCandidates, null,
-                    DateTimeOffset.FromUnixTimeMilliseconds(day.StartUnixMillisecondsInclusive),
-                    DateTimeOffset.FromUnixTimeMilliseconds(day.EndUnixMillisecondsExclusive - 1)), cancellationToken).ConfigureAwait(false);
+                    day.StartUtc, day.EndUtc.AddTicks(-1), UseObservationTime: true), cancellationToken).ConfigureAwait(false);
+            var evidence = new Dictionary<Guid, CameraAgentEventEvidenceView>();
+            foreach (var candidate in candidates.Items)
+            {
+                var read = await eventEvidence.GetAsync(candidate.CandidateId, includeContext: false, cancellationToken).ConfigureAwait(false);
+                if (read.Kind == OperatorUiResultKind.Unauthorized)
+                    return OperatorUiResult<CameraAgentObservingDayView>.Failure(read.Kind, "Local operator access is required.");
+                if (read.Value is { } item && item.Detail.Candidate.CandidateId == candidate.CandidateId)
+                    evidence.Add(candidate.CandidateId, item);
+            }
             var automationState = await automations.GetStateAsync(cancellationToken).ConfigureAwait(false);
             var runs = automationState.Runs
                 .Where(run => run.ScheduledForUtc >= day.StartUtc && run.ScheduledForUtc < day.EndUtc)
@@ -114,7 +131,7 @@ internal sealed class CameraAgentObservingDayUiService(
             var next = await GetNeighbourAsync(observingDate.AddDays(1), day.CalendarVersion,
                 cancellationToken).ConfigureAwait(false);
             return OperatorUiResult<CameraAgentObservingDayView>.Success(new CameraAgentObservingDayView(
-                detail.Day,
+                detail.Day with { CandidateCount = candidates.TotalInRange ?? candidates.Items.Count },
                 detail.ExposureInstantsUtc,
                 detail.TotalIntegration,
                 scheduleView,
@@ -123,7 +140,14 @@ internal sealed class CameraAgentObservingDayUiService(
                 runs,
                 detail.Day.RepresentativeCaptureId,
                 previous?.RepresentativeCaptureId,
-                next?.RepresentativeCaptureId));
+                next?.RepresentativeCaptureId)
+            {
+                KnownDurationCount = detail.KnownDurationCount,
+                QualitySamples = detail.QualitySamples,
+                QualitySamplesTruncated = detail.QualitySamplesTruncated,
+                EventEvidence = evidence,
+                AutomationNames = runs.ToDictionary(run => run.Sequence, run => HistoricalName(run, automationState))
+            });
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -144,6 +168,20 @@ internal sealed class CameraAgentObservingDayUiService(
             logger.LogWarning(exception, "CameraAgent observing day read failed.");
             return OperatorUiResult<CameraAgentObservingDayView>.Failure(OperatorUiResultKind.Unavailable, "The observing day is temporarily unavailable.");
         }
+    }
+
+    internal static string HistoricalName(LocalAutomationRun run, LocalAutomationOperatorState state)
+    {
+        if (run.Occurrence is { } occurrence && occurrence.Definition.DefinitionId == run.DefinitionId &&
+            occurrence.RevisionSha256 == run.RevisionSha256 && !string.IsNullOrWhiteSpace(occurrence.Definition.Name))
+        {
+            return occurrence.Definition.Name;
+        }
+        var recorded = state.Definitions.FirstOrDefault(item => item.Definition.DefinitionId == run.DefinitionId);
+        var name = recorded?.History.FirstOrDefault(item => item.RevisionSha256 == run.RevisionSha256)?.Definition.Name;
+        if (!string.IsNullOrWhiteSpace(name)) return name;
+        return recorded is not null && recorded.RevisionSha256 == run.RevisionSha256 &&
+            !string.IsNullOrWhiteSpace(recorded.Definition.Name) ? recorded.Definition.Name : run.DefinitionId;
     }
 
     private async ValueTask<CameraAgentGalleryCalendarDay?> GetNeighbourAsync(DateOnly date, string calendarVersion,

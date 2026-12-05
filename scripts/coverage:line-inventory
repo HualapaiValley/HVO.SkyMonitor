@@ -1,27 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ "$#" -ne 2 ]]; then
+if [[ "$#" -ne 2 || -z "$1" || -z "$2" ]]; then
   echo 'Usage: scripts/coverage:line-inventory <fresh-complete-unit-results> <output.json>' >&2
   exit 2
 fi
 # Maintenance only: CI must never derive its expected inventory from the inputs
 # it is about to gate. Commit/review this artifact after genuine collection.
 python3 - "$repo_root" "$1" "$2" <<'PY'
+from collections import defaultdict, deque
 import hashlib
 import json
-from collections import defaultdict, deque
 import pathlib
 import re
+import stat
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
+
+def read_input(path):
+    try:
+        if not path.is_file():
+            raise SystemExit(f"Cannot read {path}: expected a file")
+        return path.read_bytes()
+    except OSError as error:
+        raise SystemExit(f"Cannot read {path}: {error.strerror}") from error
+
+
+def parse_xml(path, content):
+    try:
+        return ET.fromstring(content)
+    except (ET.ParseError, LookupError, ValueError) as error:
+        raise SystemExit(f"Malformed XML: {path}: {error}") from error
+
+
 root, results, output = map(pathlib.Path, sys.argv[1:])
-baseline = json.loads((root / "scripts/coverage/baseline.json").read_text())
-retired = set(json.loads((root / "scripts/coverage/policy.json").read_text())["retiredSourcePaths"])
+if not results.is_dir():
+    raise SystemExit(f"Unit results directory does not exist: {results}")
+results_root = results.resolve()
+source_root = root / "src"
+source_prefix = f"{source_root}/"
+physical_source_root = root.resolve() / "src"
+baseline = json.loads(read_input(root / "scripts/coverage/baseline.json"))
+retired = set(json.loads(read_input(root / "scripts/coverage/policy.json"))["retiredSourcePaths"])
 active = {}
 for path, floor in baseline["files"].items():
-    source = root / path if path.startswith("tools/") else root / "src" / path
+    source = root / path if path.startswith("tools/") else source_root / path
     if not source.is_file():
         if path not in retired:
             raise SystemExit(f"Missing non-retired source: {path}")
@@ -30,69 +55,118 @@ for path, floor in baseline["files"].items():
         continue
     if path.startswith("tools/"):
         raise SystemExit(f"Extend the Unit inventory before adding tools floor {path}")
+    if not source.resolve().is_relative_to(physical_source_root):
+        raise SystemExit(f"Floor source escapes repository src: {path}")
     active[path] = source
+if not active:
+    raise SystemExit("No active source floors for the Unit line inventory")
 reports = sorted(results.glob("*/coverage.cobertura.xml"))
-projects = sum(json.loads(p.read_text())["Unit"] > 0 for p in (root / "tests").glob("*/test-categories.json"))
-if not reports or len(reports) != projects:
-    raise SystemExit(f"Expected {projects} fresh Unit reports, found {len(reports)}")
-# Bind originals to distinct Unit projects/attachments and their runtime deps;
-# a report that drops an entire contributing owner cannot seed a partial pin.
+unit_projects = json.loads(read_input(root / "tests/unit-test-projects.json"))
+if (not isinstance(unit_projects, list) or not unit_projects
+        or any(not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+", project)
+               or not (root / "tests" / project / f"{project}.csproj").is_file() for project in unit_projects)
+        or len(set(unit_projects)) != len(unit_projects)):
+    raise SystemExit("Invalid Unit project membership in tests/unit-test-projects.json")
+expected_projects = set(unit_projects)
+if len(reports) != len(expected_projects):
+    raise SystemExit(f"Expected {len(expected_projects)} fresh Unit reports, found {len(reports)}")
+# Bind the exact bytes parsed below to distinct Unit attachments and runtime
+# dependencies so a report cannot drop an entire contributing owner.
 ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
-expected_projects = {p.parent.name for p in (root / "tests").glob("*/test-categories.json")
-                     if json.loads(p.read_text())["Unit"] > 0}
-by_hash = defaultdict(deque)
-for report in reports:
-    by_hash[hashlib.sha256(report.read_bytes()).hexdigest()].append(report)
-contributors = {}
-seen = set()
-for trx in results.glob("*.trx"):
-    document = ET.parse(trx)
-    codebases = {entry.get("codeBase") for entry in document.findall(".//t:TestMethod", ns)}
-    if len(codebases) != 1:
+contributors_by_hash = defaultdict(deque)
+seen_projects = set()
+seen_attachments = set()
+for trx in sorted(results.glob("*.trx")):
+    document = parse_xml(trx, read_input(trx))
+    if document.tag != f"{{{ns['t']}}}TestRun":
+        raise SystemExit(f"Not a Unit TRX run: {trx}")
+    codebases = {entry.get("codeBase", "") for entry in document.findall(".//t:TestMethod", ns)}
+    if len(codebases) != 1 or not all(value.strip() for value in codebases):
         raise SystemExit(f"Ambiguous Unit identity in {trx}")
     assembly = pathlib.Path(next(iter(codebases)))
     project = assembly.stem
     expected_assembly = root / "tests" / project / "bin/Release/net10.0" / (project + ".dll")
-    if project not in expected_projects or project in seen or assembly.resolve() != expected_assembly.resolve():
+    if (project not in expected_projects or project in seen_projects or not assembly.is_file()
+            or assembly.resolve() != expected_assembly.resolve()):
         raise SystemExit(f"Unexpected/repeated Unit project in {trx}")
-    seen.add(project)
-    deployment = document.find(".//t:Deployment", ns).get("runDeploymentRoot")
-    attachments = document.findall(".//t:Collector[@collectorDisplayName='XPlat code coverage']//t:A", ns)
-    if len(attachments) != 1:
+    seen_projects.add(project)
+    deployments = [entry.get("runDeploymentRoot", "") for entry in document.findall(".//t:Deployment", ns)]
+    if len(deployments) != 1 or not deployments[0].strip():
+        raise SystemExit(f"Expected one Unit deployment in {trx}")
+    attachment_nodes = document.findall(".//t:Collector[@collectorDisplayName='XPlat code coverage']//t:A", ns)
+    attachments = [entry.get("href", "") for entry in attachment_nodes]
+    if len(attachments) != 1 or not attachments[0].strip():
         raise SystemExit(f"Expected one XPlat attachment in {trx}")
-    attachment = (results / deployment / "In" / attachments[0].get("href")).resolve()
-    if not attachment.is_relative_to(results.resolve()):
+    attachment = (results / deployments[0] / "In" / attachments[0]).resolve()
+    if not attachment.is_relative_to(results_root):
         raise SystemExit(f"Attachment escapes result root in {trx}")
-    matches = by_hash[hashlib.sha256(attachment.read_bytes()).hexdigest()]
-    if not matches:
-        raise SystemExit(f"No matching original coverage report in {trx}")
-    report = matches.popleft()
-    deps = json.loads(assembly.with_suffix(".deps.json").read_text())
+    if attachment in seen_attachments:
+        raise SystemExit(f"Repeated Unit coverage attachment in {trx}: {attachment}")
+    seen_attachments.add(attachment)
+    digest = hashlib.sha256(read_input(attachment)).hexdigest()
+    deps = json.loads(read_input(expected_assembly.with_suffix(".deps.json")))
     target = deps["targets"][deps["runtimeTarget"]["name"]]
     owners = {pathlib.Path(asset).stem for library in target.values() for asset in library.get("runtime", {})}
-    contributors[report] = {path for path in active if path.split("/")[0] in owners}
-if seen != expected_projects or any(by_hash.values()):
+    contributors_by_hash[digest].append({path for path in active if path.split("/", 1)[0] in owners})
+if seen_projects != expected_projects:
     raise SystemExit("Incomplete Unit/TRX/original-report identities; recollect the complete Unit selection")
-def branch_shape(line):
+
+
+# Match the gate's integer ranges for line and branch counts and for hits.
+INT32_MAX = 2**31 - 1
+INT64_MAX = 2**63 - 1
+
+
+def read_count(value, limit):
+    if not re.fullmatch(r"[0-9]{1,19}", value or ""):
+        return None
+    count = int(value)
+    return count if count <= limit else None
+
+
+def branch_shape(line, location):
     coverage = line.get("condition-coverage")
-    counts = re.search(r"\(([0-9]+)/([0-9]+)\)$", coverage) if coverage is not None else None
-    if coverage is not None and counts is None:
-        raise SystemExit(f"Invalid condition-coverage: {coverage}")
-    total = int(counts.group(2)) if counts else 0
-    conditions = [entry.get("number") for entry in line.findall("conditions/condition")]
-    if (line.get("branch", "").lower() not in ("true", "false") or
-            line.get("branch", "").lower() == "true" and total == 0 or
-            line.get("branch", "").lower() == "false" and total > 0 or
-            any(not value for value in conditions) or len(conditions) != len(set(conditions)) or
-            (conditions and total == 0)):
-        raise SystemExit(f"Invalid branch structure on line{line.get('number')}")
-    return total, tuple(sorted(conditions))
+    total = 0
+    if coverage is not None:
+        counts = re.fullmatch(r"[^()]*\(([0-9]{1,10})/([0-9]{1,10})\)", coverage)
+        if not counts:
+            raise SystemExit(f"Invalid condition-coverage {coverage!r} for {location}")
+        covered, total = map(int, counts.groups())
+        if not covered <= total <= INT32_MAX:
+            raise SystemExit(f"Invalid condition-coverage counts {coverage!r} for {location}")
+    marker = line.get("branch", "").lower()
+    conditions = line.findall("conditions/condition")
+    ids = [condition.get("number", "") for condition in conditions]
+    if (marker != ("true" if total else "false") or len(line.findall("conditions")) > 1
+            or sum(1 for _ in line.iter("condition")) != len(conditions)
+            or any(not value.strip() for value in ids) or len(ids) != len(set(ids))
+            or (ids and not total)):
+        raise SystemExit(f"Invalid branch structure for {location}")
+    for condition in conditions:
+        percentage = condition.get("coverage", "").removesuffix("%")
+        try:
+            value = float(percentage)
+        except ValueError as error:
+            raise SystemExit(f"Invalid condition coverage {percentage!r} for {location}") from error
+        if not percentage.isascii() or "_" in percentage or not 0 <= value <= 100:
+            raise SystemExit(f"Invalid condition coverage {percentage!r} for {location}")
+    return total, tuple(sorted(ids))
+
+
+def line_record(line, filename, report):
+    raw_number = line.get("number")
+    number = read_count(raw_number, INT32_MAX)
+    if not number:
+        raise SystemExit(f"Invalid line number {raw_number!r} for {filename} in {report}")
+    location = f"{filename}:{number} in {report}"
+    hits = line.get("hits")
+    if read_count(hits, INT64_MAX) is None:
+        raise SystemExit(f"Invalid line hits {hits!r} for {location}")
+    return number, branch_shape(line, location)
 
 
 def collect_lines(target, lines, path, report):
-    for line in lines:
-        number = int(line.get("number"))
-        shape = branch_shape(line)
+    for number, shape in lines:
         if number in target and target[number] != shape:
             raise SystemExit(f"Conflicting branch shapes for {path}:{number} in {report}")
         target[number] = shape
@@ -100,15 +174,24 @@ def collect_lines(target, lines, path, report):
 
 observations = {path: [] for path in active}
 for report in reports:
-    document = ET.parse(report)
-    if document.getroot().tag != "coverage" or document.find("packages") is None:
+    content = read_input(report)
+    matches = contributors_by_hash.get(hashlib.sha256(content).hexdigest())
+    if not matches:
+        raise SystemExit(f"No matching original coverage report in the Unit attachments: {report}")
+    contributors = matches.popleft()
+    document = parse_xml(report, content)
+    del content
+    if document.tag != "coverage" or document.find("packages") is None:
         raise SystemExit(f"Not a Cobertura report: {report}")
     # Only these canonical tree coordinates reach the pinned merger. Reject
     # extras rather than letting ignored records supply the expected inventory.
-    sources = {}
-    parents = {id(child): parent for parent in document.iter() for child in parent}
     packages = document.findall("packages/package")
-    classes = document.findall("packages/package/classes/class")
+    owners = [package.get("name", "") for package in packages]
+    if (len(owners) != len(set(owners))
+            or any(not owner.strip() or owner in (".", "..") or re.search(r"[/\\:]", owner) for owner in owners)):
+        raise SystemExit(f"Report {report} has invalid or duplicate package names")
+    classes = {entry: owner for package, owner in zip(packages, owners)
+               for entry in package.findall("classes/class")}
     methods = document.findall("packages/package/classes/class/methods/method")
     lines = document.findall("packages/package/classes/class/lines/line") + document.findall("packages/package/classes/class/methods/method/lines/line")
     for tag, consumed in (("package", packages), ("class", classes), ("method", methods), ("line", lines)):
@@ -120,44 +203,77 @@ for report in reports:
         raise SystemExit(f"Report {report} has non-canonical package/classes containers")
     if any(len(entry.findall("lines")) != 1 or len(entry.findall("methods")) != 1 for entry in classes) or any(len(method.findall("lines")) != 1 for method in methods):
         raise SystemExit(f"Report {report} has non-canonical class/method line containers")
-    for entry in classes:
+    source_nodes = document.findall("sources/source")
+    allowed_roots = {str(source_root), *(f"{source_root}/{owner}" for owner in owners)}
+    if (len(document.findall("sources")) != 1 or (classes and not source_nodes)
+            or sum(1 for _ in document.iter("source")) != len(source_nodes)
+            or any("".join(node.itertext()).removesuffix("/") not in allowed_roots for node in source_nodes)):
+        raise SystemExit(f"Report {report} has invalid coverage source roots")
+
+    sources = {}
+    emitted = set()
+    for entry, owner in classes.items():
         if not entry.get("name", "").strip() or "$" in entry.get("name", ""):
             raise SystemExit(f"Report {report} has merger-excluded/invalid class name {entry.get('name')}")
-        owner = parents[id(parents[id(entry)])].get("name", "")
         filename = entry.get("filename", "")
-        if not filename or "\\" in filename or "//" in filename or any(part in (".", "..") for part in filename.split("/")):
+        if (not filename.strip() or "\\" in filename or re.match(r"^[A-Za-z]:", filename)
+                or "//" in filename or filename.endswith("/")
+                or any(part in (".", "..") for part in filename.split("/"))):
             raise SystemExit(f"Non-canonical coverage filename: {filename}")
-        if pathlib.Path(filename).is_absolute():
-            source_root = str(root / "src") + "/"
-            if not filename.startswith(source_root):
+        if filename.startswith("/"):
+            if not filename.startswith(source_prefix):
                 raise SystemExit(f"Out-of-tree coverage filename: {filename}")
-            candidate = filename[len(source_root):]
+            candidate = filename[len(source_prefix):]
         else:
             candidate = filename if filename.startswith(owner + "/") else owner + "/" + filename
+        class_lines = [line_record(line, filename, report) for line in entry.findall("lines/line")]
+        method_lines = [line_record(line, filename, report) for line in entry.findall("methods/method/lines/line")]
+        emitted.update((filename, number) for number, _ in class_lines)
         if candidate not in active:
             continue
-        classes, methods = sources.setdefault(candidate, ({}, {}))
-        collect_lines(classes, entry.findall("lines/line"), candidate, report)
-        collect_lines(methods, entry.findall("methods/method/lines/line"), candidate, report)
-    if set(sources) != contributors[report]:
-        raise SystemExit(f"Missing/unexpected contributing floor sources in {report}: expected {sorted(contributors[report])}, found {sorted(sources)}")
-    for path, (classes, methods) in sources.items():
-        if not classes or classes != methods:
+        if candidate.split("/", 1)[0] != owner:
+            raise SystemExit(f"Coverage package '{owner}' does not own floor source {candidate} in {report}")
+        class_inventory, method_inventory = sources.setdefault(candidate, ({}, {}))
+        collect_lines(class_inventory, class_lines, candidate, report)
+        collect_lines(method_inventory, method_lines, candidate, report)
+    declared = document.get("lines-valid")
+    if read_count(declared, INT32_MAX) != len(emitted):
+        raise SystemExit(f"Report {report} has inconsistent emitted line inventory: declared lines-valid={declared!r}, observed {len(emitted)}")
+    if set(sources) != contributors:
+        raise SystemExit(f"Missing/unexpected contributing floor sources in {report}: expected {sorted(contributors)}, found {sorted(sources)}")
+    for path, (class_inventory, method_inventory) in sources.items():
+        if not class_inventory or class_inventory != method_inventory:
             raise SystemExit(f"Incomplete/different class and method line inventories for {path} in {report}")
-        observations[path].append(classes)
+        observations[path].append(class_inventory)
 files = {}
 for path, source in sorted(active.items()):
     rows = observations[path]
     if not rows or any(lines != rows[0] for lines in rows):
         raise SystemExit(f"Missing or inconsistent contributing reports for {path}")
-    files[path] = {"sourceSha256": hashlib.sha256(source.read_bytes()).hexdigest(), "lines": sorted(rows[0]),
+    files[path] = {"sourceSha256": hashlib.sha256(read_input(source)).hexdigest(), "lines": sorted(rows[0]),
                    "branches": {str(number): {"total": shape[0], "conditions": list(shape[1])}
                                 for number, shape in sorted(rows[0].items()) if shape[0] > 0}}
-collector = ET.parse(root / "Directory.Packages.props").find(".//PackageVersion[@Include='coverlet.collector']").get("Version")
-manifest = {"schemaVersion": 2, "sdkVersion": json.loads((root / "global.json").read_text())["sdk"]["version"],
-            "collectorVersion": collector, "settingsSha256": hashlib.sha256((root / "tests/coverage.runsettings").read_bytes()).hexdigest(), "files": files}
+packages_path = root / "Directory.Packages.props"
+packages = parse_xml(packages_path, read_input(packages_path))
+collectors = packages.findall(".//PackageVersion[@Include='coverlet.collector']")
+if len(collectors) != 1 or not collectors[0].get("Version", "").strip():
+    raise SystemExit(f"Expected one version for coverlet.collector in {packages_path}")
+sdk_path = root / "global.json"
+try:
+    sdk_version = json.loads(read_input(sdk_path))["sdk"]["version"]
+except (KeyError, TypeError):
+    sdk_version = None
+if not isinstance(sdk_version, str) or not sdk_version.strip():
+    raise SystemExit(f"Missing SDK version in {sdk_path}")
+manifest = {
+    "schemaVersion": 2,
+    "sdkVersion": sdk_version,
+    "collectorVersion": collectors[0].get("Version"),
+    "settingsSha256": hashlib.sha256(read_input(root / "tests/coverage.runsettings")).hexdigest(),
+    "files": files,
+}
 text = json.dumps(manifest, indent=2)
-# Keep the reviewed machine inventory compact, with up to16 sorted lines/row.
+# Keep the reviewed machine inventory compact, with up to 16 sorted lines/row.
 def compact(match):
     numbers = re.findall(r"\d+", match.group(2))
     rows = ["      " + ", ".join(numbers[i:i+16]) for i in range(0, len(numbers), 16)]
@@ -165,7 +281,17 @@ def compact(match):
 text = re.sub(r'("lines": \[)\n((?:\s+\d+,?\n)+)\s*\]', compact, text)
 text = re.sub(r'("conditions": \[)\n((?:\s+"[^"\n]+",?\n)+)\s*\]',
               lambda match: match.group(1) + ", ".join(json.dumps(value) for value in json.loads("[" + match.group(2) + "]")) + "]", text)
-output.parent.mkdir(parents=True, exist_ok=True)
-output.write_text(text + "\n")
+# Stage on the destination filesystem and replace the pin only after writing
+# the entire manifest. Readers holding the previous file can still finish.
+try:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".line-inventory-", dir=output.parent) as directory:
+        staged = pathlib.Path(directory) / "inventory.json"
+        staged.write_text(text + "\n", encoding="utf-8", newline="\n")
+        if output.is_file():
+            staged.chmod(stat.S_IMODE(output.stat().st_mode))
+        staged.replace(output)
+except OSError as error:
+    raise SystemExit(f"Cannot write inventory {output}: {error.strerror}") from error
 print(f"Wrote {len(files)} source-bound line inventories from {len(reports)} reports. Review the artifact diff before committing; CI never regenerates it.")
 PY

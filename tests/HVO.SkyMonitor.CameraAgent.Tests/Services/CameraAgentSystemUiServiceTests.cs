@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.TimeSync;
 using HVO.SkyMonitor.CameraAgent.Services;
 using HVO.SkyMonitor.CameraAgent.Tests.TimeSync;
@@ -25,42 +26,10 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Services;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Services")]
 public sealed partial class CameraAgentSystemUiServiceTests
 {
     private static readonly DateTimeOffset Start = new(2026, 9, 30, 12, 0, 0, TimeSpan.Zero);
-
-    [TestMethod]
-    public async Task Health_MapsEveryCheckToAFixedLabelInScopeOrder()
-    {
-        using var fixture = new Fixture();
-        fixture.Report(
-            ("brand-new-check", Entry(HealthStatus.Healthy)),
-            ("artifact-outbox", Entry(HealthStatus.Unhealthy)),
-            ("identity-database", Entry(HealthStatus.Healthy)),
-            ("capture-processing", Entry(HealthStatus.Degraded)),
-            ("environmental-acquisition", Entry(HealthStatus.Healthy, availability: "Disabled")),
-            ("self", Entry(HealthStatus.Healthy)));
-
-        var result = await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false);
-
-        Assert.IsTrue(result.IsSuccess);
-        var view = result.Value!;
-        string[] expectedLabels =
-            ["Host process", "Environmental acquisition", "Capture processing", "Identity database", "Artifact delivery", "brand-new-check"];
-        CollectionAssert.AreEqual(expectedLabels, view.Checks.Select(static check => check.Label).ToArray());
-        string[] expectedScopes = ["Host", "Acquisition", "Processing", "Local", "Central", "Other"];
-        CollectionAssert.AreEqual(expectedScopes, view.Checks.Select(static check => check.Scope).ToArray());
-        Assert.AreEqual(SystemCheckState.Disabled, Check(view, "environmental-acquisition").State);
-        Assert.AreEqual(SystemCheckState.Degraded, Check(view, "capture-processing").State);
-        Assert.AreEqual(SystemCheckState.Unhealthy, Check(view, "artifact-outbox").State);
-        Assert.AreEqual("/operations/pipeline", Check(view, "capture-processing").Href);
-        Assert.IsNull(Check(view, "brand-new-check").Href);
-        Assert.AreEqual(TimeSpan.FromMilliseconds(7), Check(view, "self").Duration);
-        Assert.AreEqual(SystemCheckState.Unhealthy, view.Overall);
-        Assert.IsTrue(view.CentralIntegrationEnabled);
-        Assert.AreEqual(Start, view.EvaluatedUtc);
-        Assert.IsGreaterThan(0, view.Host.ProcessorCount);
-    }
 
     [TestMethod]
     public async Task Health_ReportsTheClockCheckUnderAcquisitionAndTheDriftAsAgentMinusNetwork()
@@ -112,24 +81,6 @@ public sealed partial class CameraAgentSystemUiServiceTests
     }
 
     [TestMethod]
-    public async Task Health_WhenStandalone_SwitchesOffCentralChecksAndLeavesThemOutOfTheOverall()
-    {
-        using var fixture = new Fixture(centralEnabled: false);
-        fixture.Report(
-            ("artifact-outbox", Entry(HealthStatus.Unhealthy)),
-            ("fleet-heartbeat", Entry(HealthStatus.Unhealthy)),
-            ("capture-processing", Entry(HealthStatus.Degraded)));
-
-        var result = await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false);
-
-        var view = result.Value!;
-        Assert.IsFalse(view.CentralIntegrationEnabled);
-        Assert.AreEqual(SystemCheckState.Disabled, Check(view, "artifact-outbox").State);
-        Assert.AreEqual(SystemCheckState.Disabled, Check(view, "fleet-heartbeat").State);
-        Assert.AreEqual(SystemCheckState.Degraded, view.Overall);
-    }
-
-    [TestMethod]
     public async Task Health_PresentsOrbitalElementsAsALocalCatalogCheckThatCanBeSwitchedOff()
     {
         using var fixture = new Fixture();
@@ -170,6 +121,32 @@ public sealed partial class CameraAgentSystemUiServiceTests
         var degraded = (await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false)).Value!;
 
         Assert.AreEqual(SystemCheckState.Degraded, Check(degraded, "space-weather").State);
+    }
+
+    [TestMethod]
+    [DataRow("disabled", "Disabled")]
+    [DataRow("reachable", "Healthy")]
+    [DataRow("pending", "Degraded")]
+    [DataRow("failed", "Degraded")]
+    public async Task Health_LinksSiloChecksToStorageAndProjectsArchiveAvailability(string archiveState, string expected)
+    {
+        var archive = new Mock<ICameraAgentSiloArchive>();
+        archive.SetupGet(value => value.Status).Returns(new CameraAgentSiloArchiveStatus(archiveState, null));
+        var health = await new SiloArchiveHealthCheck(archive.Object).CheckHealthAsync(new()).ConfigureAwait(false);
+        using var fixture = new Fixture();
+        fixture.Report(("silo-storage", Entry(HealthStatus.Healthy)),
+            ("silo-archive", new HealthReportEntry(health.Status, health.Description, TimeSpan.Zero, health.Exception, health.Data)));
+
+        var view = (await fixture.Service.GetHealthAsync(CancellationToken.None).ConfigureAwait(false)).Value!;
+
+        Assert.AreEqual("Silo storage", Check(view, "silo-storage").Label);
+        Assert.AreEqual("Silo archive", Check(view, "silo-archive").Label);
+        Assert.AreEqual(expected, Check(view, "silo-archive").State.ToString());
+        foreach (var name in new[] { "silo-storage", "silo-archive" })
+        {
+            Assert.AreEqual("Local", Check(view, name).Scope);
+            Assert.AreEqual("/operations/storage", Check(view, name).Href);
+        }
     }
 
     [TestMethod]
@@ -237,7 +214,7 @@ public sealed partial class CameraAgentSystemUiServiceTests
         Assert.IsFalse(string.IsNullOrWhiteSpace(view.Version));
         Assert.IsFalse(string.IsNullOrWhiteSpace(view.Runtime));
         Assert.AreEqual(
-            new SystemCatalogView("hyg-v42-production", "4.2", "Fixture", "2026.09.1", 2, "celestial-v2", "3",
+            new SystemCatalogView("hyg-v44-production", "4.4", "Fixture", "2026.09.1", 2, "3", "4",
                 118_218, 52_428_800, new string('a', 64)),
             view.Catalog);
     }
@@ -355,7 +332,7 @@ public sealed partial class CameraAgentSystemUiServiceTests
                 ? new Dictionary<string, object>()
                 : new Dictionary<string, object> { ["Availability"] = availability });
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "hvo-system-ui", Guid.NewGuid().ToString("N"));
         private readonly CaptureControlTelemetry _telemetry = new();
@@ -369,11 +346,7 @@ public sealed partial class CameraAgentSystemUiServiceTests
             var options = Options.Create(new CameraAgentHostOptions
             {
                 RawIngressRoot = _root,
-                RawIngressSqliteBusyTimeoutSeconds = 1,
-                CentralIntegration = new CentralIntegrationOptions
-                {
-                    Mode = centralEnabled ? CentralIntegrationMode.Enabled : CentralIntegrationMode.Disabled
-                }
+                RawIngressSqliteBusyTimeoutSeconds = 1
             });
             var ingress = Ingress;
             ingress.Setup(value => value.InitializeAsync(It.IsAny<CancellationToken>()))
@@ -398,10 +371,9 @@ public sealed partial class CameraAgentSystemUiServiceTests
                 Health.Object,
                 Coordinator,
                 Schedule,
-                new CatalogSnapshotResult("2026.09.1", CatalogSnapshotPackageKind.Fixture, 2, "hyg-v42-production", "4.2",
-                    "celestial-v2", "3", "/opt/hvo/catalog/manifest.json", "/opt/hvo/catalog/catalog.db",
+                new CatalogSnapshotResult("2026.09.1", CatalogSnapshotPackageKind.Fixture, 2, "hyg-v44-production", "4.4",
+                    "3", "4", "/opt/hvo/catalog/manifest.json", "/opt/hvo/catalog/catalog.db",
                     new string('a', 64), 52_428_800, 118_218, null!),
-                options,
                 Clock,
                 NullLogger<CameraAgentSystemUiService>.Instance,
                 clockMonitor, Controls);
@@ -469,7 +441,7 @@ public sealed partial class CameraAgentSystemUiServiceTests
             };
     }
 
-    private sealed class SettableTimeProvider(DateTimeOffset now) : TimeProvider
+    internal sealed class SettableTimeProvider(DateTimeOffset now) : TimeProvider
     {
         internal DateTimeOffset Now { get; set; } = now;
 

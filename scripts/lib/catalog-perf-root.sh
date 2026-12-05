@@ -4,8 +4,8 @@
 # The installed catalog tree carries two levels that both exist, are both readable directories, and both look
 # plausible to someone reading either contract on its own:
 #
-#   .../catalogs/hyg-v42-production                 <- the root; holds "current" beside "versions/"
-#   .../catalogs/hyg-v42-production/versions/...    <- one version directory
+#   .../catalogs/hyg-v44-production                 <- the root; holds "current" beside "versions/"
+#   .../catalogs/hyg-v44-production/versions/...    <- one version directory
 #
 # The campaigns mount the root, because the container resolves a "current" pointer that lives in it. The
 # Deployment CLI installer bundle variable takes the version directory and refuses "current" outright. Passing
@@ -25,36 +25,35 @@
 # Deliberately shape-only: the reviewed-database identity check belongs to the campaign that pins a package
 # version, and a campaign that only mounts the tree must not be made to pin one.
 assert_catalog_perf_root_shape() {
-    local root pointer target resolved databases link_component
-    # Resolve to a physical absolute path before anything compares against it. Every check below asks whether one
-    # path is contained in another, and two separate ways of getting that wrong both turn on the difference between
-    # the path as typed and the path on disk: a correct root given relatively or with a trailing slash is not a
-    # textual prefix of the absolute path its pointer resolves to, and a version directory that is itself a symlink
-    # out of the tree is contained in the root logically while living somewhere else physically.
-    #
-    # The `|| root=''` matters and is not defensive noise. All three callers run under `set -euo pipefail`, and a
-    # bare assignment whose command substitution fails carries that failure. It is only harmless today because each
-    # call site is written `assert_catalog_perf_root_shape ... || exit 2`, and errexit is suspended inside a function
-    # invoked on the left of `||`. A future caller invoking this bare would die on the assignment instead of reading
-    # the refusal below, so do not depend on the call-site form.
-    # Guard the argument before it reaches cd, not after. `cd ""` succeeds in bash and stays put, so resolving an
-    # empty argument yields the working directory rather than the empty string: the backstop below is never reached
-    # and a caller whose cwd happens to be a correct root gets success for a root it never named. Called with no
-    # argument at all, an unguarded "$1" dies on nounset before any diagnostic prints, since nounset is fatal
-    # whether or not errexit is suspended.
+    local root physical_root logical_root root_prefix pointer target resolved databases link_component
+    # Match IsValidVersion's ASCII ranges regardless of the caller's collation.
+    local LC_ALL=C
+
+    # Guard against cd "" using the working directory and nounset aborting on a missing argument.
     if [[ -z "${1:-}" ]]; then
         printf 'HVO_CATALOG_PERF_ROOT must name a directory this process can enter, and was empty or unset.\n' >&2
         return 2
     fi
-    root="$(cd "$1" 2>/dev/null && pwd -P)" || root=''
-    if [[ -z "$root" ]]; then
-        # A backstop rather than the usual path. Each runner already refuses a non-existent root by name before
-        # sourcing this file, so what reaches here is a directory that exists and cannot be entered, or a root
-        # deleted between that check and this call. The empty argument is handled above and does not reach here.
+    root="$1"
+    if [[ "$root" != /* ]]; then
+        root="./$root"
+    fi
+    # The relative anchor makes names such as "-" literal. The markers preserve trailing newlines from pwd.
+    if ! physical_root="$(CDPATH='' cd -P -- "$root" 2>/dev/null && pwd -P && printf '.')"; then
         printf 'HVO_CATALOG_PERF_ROOT must name a directory this process can enter: %s\n' "$1" >&2
         return 2
     fi
-    pointer="$root/current"
+    # cp traverses links physically while .NET normalizes ".." lexically. POSIX mode makes cd -L
+    # report a failure when the logical directory cannot be entered.
+    if ! logical_root="$(set -o posix && CDPATH='' cd -L -- "$root" 2>/dev/null && pwd -P && printf '.')" ||
+        [[ "$logical_root" != "$physical_root" ]]; then
+        printf 'HVO_CATALOG_PERF_ROOT path %s is ambiguous because it combines a symbolic link with "..". Use a path without "..".\n' \
+            "$1" >&2
+        return 2
+    fi
+    root="${physical_root%$'\n.'}"
+    root_prefix="${root%/}/"
+    pointer="${root_prefix}current"
     if [[ ! -L "$pointer" ]]; then
         printf 'HVO_CATALOG_PERF_ROOT must be the installed catalog root holding the "current" pointer, not a version directory: %s\n' "$root" >&2
         if [[ "$root" == */versions/* ]]; then
@@ -63,7 +62,12 @@ assert_catalog_perf_root_shape() {
         printf 'The Deployment CLI installer bundle variable takes the version directory; this one takes the root above it.\n' >&2
         return 2
     fi
-    target="$(readlink "$pointer")"
+    # Keep the link text intact so a trailing newline is rejected by the version grammar.
+    if ! target="$(readlink -n "$pointer" && printf '.')"; then
+        printf 'Unable to read the "current" pointer at %s.\n' "$pointer" >&2
+        return 2
+    fi
+    target="${target%.}"
     # Two checks on the target, because they catch different escapes and neither subsumes the other. This one is
     # textual: the pointer must name a single directory under versions/, which is the only thing CatalogInstaller
     # ever writes there. It refuses a pointer into a nested path or into a sibling of versions/, both of which
@@ -93,15 +97,15 @@ assert_catalog_perf_root_shape() {
     #
     # The "current" pointer is deliberately not checked here. It is a link by design and the container reads it
     # as one; it is validated above as a pointer, not as a path component.
-    for link_component in "$root/versions" "$root/$target"; do
+    for link_component in "${root_prefix}versions" "$root_prefix$target"; do
         if [[ -L "$link_component" ]]; then
             printf 'No directory on the resolved catalog path may be a symbolic link, and %s is one. The container refuses this root whatever the link targets, including a target that stays inside the root.\n' \
                 "$link_component" >&2
             return 2
         fi
     done
-    resolved="$(cd "$root" 2>/dev/null && cd "$target" 2>/dev/null && pwd -P)" || resolved=''
-    if [[ -z "$resolved" || "$resolved" != "$root"/* ]]; then
+    resolved="$(cd -P "$root_prefix$target" 2>/dev/null && pwd -P)" || resolved=''
+    if [[ -z "$resolved" || "$resolved" != "$root_prefix"* ]]; then
         printf 'The "current" pointer in %s must resolve to a directory inside the same root; it points at %s.\n' \
             "$root" "$target" >&2
         return 2
@@ -114,12 +118,15 @@ assert_catalog_perf_root_shape() {
     # and rollback needs the outgoing version still on disk to have anything to roll back to. Counting across the root rejected every such root, and every root holding a
     # ".gc-" tombstone, which is the ordinary state of an installation that has been upgraded once. What this check is
     # for is that the directory the container opens is unambiguous, and that is the resolved version alone.
-    # Counted into a variable and compared numerically. BSD wc pads its output to a fixed width, so comparing the
-    # substitution to the string 1 is false on macOS for every root, correct or not, and true nowhere; GNU wc does
-    # not pad, which is why that reads as working on the Linux runner. Arithmetic evaluation ignores the padding.
-    databases="$(find "$resolved" -type f -name '*.sqlite' -print | wc -l)"
-    if (( databases != 1 )); then
-        printf 'The catalog version %s that "current" resolves to must contain exactly one catalog database.\n' \
+    # Emit one marker per regular file or symlink with a .sqlite name. The precision in %.0s discards the
+    # pathname so an embedded newline cannot change the count. Partial results from a failed walk are unusable.
+    if ! databases="$(find "$resolved" -name '*.sqlite' \
+        \( -type f -exec printf 'f%.0s' {} + -o -type l -exec printf 'l%.0s' {} + \))"; then
+        printf 'Unable to inspect catalog databases in %s.\n' "$resolved" >&2
+        return 2
+    fi
+    if [[ "$databases" != f ]]; then
+        printf 'The catalog version %s that "current" resolves to must contain exactly one catalog database as a regular file, with no .sqlite symbolic links.\n' \
             "$resolved" >&2
         return 2
     fi

@@ -16,11 +16,23 @@ internal sealed class TestTimeSyncUiService : ICameraAgentTimeSyncUiService
         (servers, _) => ValueTask.FromResult(OperatorUiResult<TimeSyncServersSetting>.Success(
             new(servers, servers.Count == 0, "version-2", false)));
 
+    internal Func<GpsReceiverSettings, ValueTask<OperatorUiResult<GpsReceiverSettings>>> SaveGpsHandler { get; set; } =
+        receiver => ValueTask.FromResult(OperatorUiResult<GpsReceiverSettings>.Success(receiver));
+
     internal int Reads { get; private set; }
 
     internal int Checks { get; private set; }
 
     internal List<(IReadOnlyList<string> Servers, string Version)> Saves { get; } = [];
+
+    internal List<(GpsReceiverSettings Receiver, string Version)> GpsSaves { get; } = [];
+
+    public ValueTask<OperatorUiResult<GpsReceiverSettings>> SaveGpsAsync(
+        GpsReceiverSettings receiver, string expectedVersion, CancellationToken cancellationToken)
+    {
+        GpsSaves.Add((receiver, expectedVersion));
+        return SaveGpsHandler(receiver);
+    }
 
     public ValueTask<OperatorUiResult<TimeSyncView>> GetAsync(CancellationToken cancellationToken)
     {

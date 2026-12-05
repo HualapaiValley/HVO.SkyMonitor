@@ -16,12 +16,17 @@ public sealed partial class ObservingDayTimeline : ComponentBase
     [Parameter] public IReadOnlyList<DateTimeOffset> ExposureInstantsUtc { get; set; } = [];
     [Parameter] public IReadOnlyList<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)>? ScheduleWindows { get; set; }
     [Parameter] public IReadOnlyList<CameraAgentTransientOperatorCandidate> Candidates { get; set; } = [];
+    [Parameter] public IReadOnlyList<ObservingDayQualitySample> QualitySamples { get; set; } = [];
+    private static bool HasQualityMeasurement(ObservingDayQualitySample sample)
+        => sample.Usable.HasValue || sample.Cloud is { Status: "Quantified", CoverageMillionths: not null };
+    private IEnumerable<CameraAgentTransientOperatorCandidate> DayCandidates => Candidates.Where(candidate => candidate.Intersects(Day.StartUtc, Day.EndUtc));
+    private string MarkerLabel(CameraAgentTransientOperatorCandidate candidate)
+        => (candidate.ObservationStartedUtc.HasValue ? "Candidate observed " : "Candidate recorded ") + LocalTime(candidate.TimelineUtc);
     [Parameter] public bool CandidatesTruncated { get; set; }
     [Parameter] public bool ActiveRevisionCaveat { get; set; }
     private string TimeZoneId => Day.TimeZoneFallback ? TimeZoneInfo.Utc.Id : Day.TimeZoneId;
-    private string CandidatesUrl => ArchiveCalendarPage.CandidatesUrl(Day);
-    private string CandidateListUrl => ArchiveCalendarPage.DayUrl(Day.Date)
-        + "?calendar=" + Uri.EscapeDataString(Day.CalendarVersion) + "#day-candidates";
+    private string CandidatesUrl => ArchiveCalendarPage.ObservedCandidatesUrl(Day);
+    private string CandidateListUrl => ArchiveCalendarPage.DayUrl(Day) + "#day-candidates";
     private static string CoverageBinLabel => FormattableString.Invariant($"{CameraAgentObservingDayUiService.CoverageBin.TotalMinutes:0.######}-minute");
 
     private string RangeLabel => $"{LocalBoundary(Day.StartUtc)} – {LocalBoundary(Day.EndUtc)} ({TimeZoneId})";

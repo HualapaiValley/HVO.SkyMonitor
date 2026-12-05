@@ -1,10 +1,13 @@
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.CameraAgent.Common.Capture;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.Processing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
@@ -15,7 +18,8 @@ internal sealed class CloudAssessmentCaptureProcessingStep(
     CloudAssessmentProcessingStepOptions options,
     CameraAgentRecipeExecutionAdapter adapter,
     CameraAgentClearReferenceLoader clearReferenceLoader,
-    CameraAgentCloudEnvironment? cloudEnvironment = null)
+    CameraAgentCloudEnvironment? cloudEnvironment = null,
+    IServiceProvider? services = null)
     : ConfigurableCaptureProcessingStep<CloudAssessmentProcessingStepOptions>(metadata, options), ICaptureProcessingGraphStep
 {
     public bool Enabled { get; } = RegisterReference(options, clearReferenceLoader);
@@ -67,20 +71,26 @@ internal sealed class CloudAssessmentCaptureProcessingStep(
                 var clear = await clearReferenceLoader.LoadAsync(
                     Options.ClearReferenceManifestPath,
                     cancellationToken).ConfigureAwait(false);
-                inputs.Add(clear);
-                auxiliary.Add(new ProcessingAuxiliaryInput(
-                    "clear-reference",
-                    ProcessingAuxiliaryInputKind.Artifact,
-                    CreateSelector(clear),
-                    ArtifactId: clear.ArtifactId));
+                if (clear.ArtifactId != current.ArtifactId)
+                {
+                    inputs.Add(clear);
+                    auxiliary.Add(new ProcessingAuxiliaryInput(
+                        "clear-reference",
+                        ProcessingAuxiliaryInputKind.Artifact,
+                        CreateSelector(clear),
+                        ArtifactId: clear.ArtifactId));
+                }
             }
             catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
             {
             }
         }
+        var solarRegime = context.Submission.CycleEvidence?.SolarRegime;
+        if (solarRegime is null && Options.ClassifyRetainedSolarRegime)
+            solarRegime = ReadRetainedSolarRegime(context, services);
         var environment = cloudEnvironment is null
-            ? CameraAgentCloudEnvironment.CreateMissingInput(context)
-            : await cloudEnvironment.CreateInputAsync(context, cancellationToken).ConfigureAwait(false);
+            ? CameraAgentCloudEnvironment.CreateMissingInput(context, solarRegime)
+            : await cloudEnvironment.CreateInputAsync(context, solarRegime, cancellationToken).ConfigureAwait(false);
         if (environment is null)
         {
             context.AddProcessingOutcome(ProcessingOutcome.RetryableFailure(
@@ -104,6 +114,36 @@ internal sealed class CloudAssessmentCaptureProcessingStep(
             AuxiliaryInputs: auxiliary,
             InputArtifactId: current.ArtifactId), cancellationToken).ConfigureAwait(false);
         context.AddProcessingOutcome(outcome);
+    }
+
+    private static CaptureSolarRegime? ReadRetainedSolarRegime(CaptureProcessingContext context, IServiceProvider? services)
+    {
+        if (context.ReconstructionDescriptor is not { CenteredAcquisition: not null, Location: not null } descriptor)
+            return null;
+
+        // Centered acquisition has no next-exposure decision. Classify the retained shutter and site directly.
+        try
+        {
+            if (services?.GetService<IPlanetEphemeris>() is not { } ephemeris)
+                return null;
+            var observer = HorizonCaptureObserver.Resolve(context, services);
+            var policy = context.Config.Rig.ControlPolicy?.SolarRegimes ?? new CaptureSolarRegimePolicy();
+            var regime = SolarAltitudeClassifier.Classify(ephemeris, descriptor.Timing.ExposureStartedUtc,
+                observer.LatitudeDegrees, observer.LongitudeDegrees,
+                policy.DayAltitudeThresholdDegrees, policy.NightAltitudeThresholdDegrees).Regime;
+            return regime switch
+            {
+                SolarAltitudeRegime.Day => CaptureSolarRegime.Day,
+                SolarAltitudeRegime.Twilight => CaptureSolarRegime.Twilight,
+                SolarAltitudeRegime.Night => CaptureSolarRegime.Night,
+                _ => null
+            };
+        }
+        catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or
+            KeyNotFoundException or NotSupportedException or ArgumentOutOfRangeException)
+        {
+            return null;
+        }
     }
 
     private static ProcessingInputSelector CreateSelector(ProcessingArtifact artifact)
@@ -155,6 +195,9 @@ public sealed class CloudAssessmentProcessingStepOptions
     public int MaximumSaturatedFractionMillionths { get; init; } = 100_000;
 
     public bool IncludeMask { get; init; } = true;
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ClassifyRetainedSolarRegime { get; init; }
 }
 
 internal sealed class CameraAgentCloudEnvironment(
@@ -162,20 +205,27 @@ internal sealed class CameraAgentCloudEnvironment(
     ILocalEnvironmentalObservationStore observations,
     IOptions<CameraAgentHostOptions> options)
 {
-    internal async ValueTask<ProcessingAuxiliaryInput?> CreateInputAsync(
+    internal ValueTask<ProcessingAuxiliaryInput?> CreateInputAsync(
         CaptureProcessingContext context,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
+        return CreateInputAsync(context, context.Submission.CycleEvidence?.SolarRegime, cancellationToken);
+    }
+
+    internal async ValueTask<ProcessingAuxiliaryInput?> CreateInputAsync(
+        CaptureProcessingContext context, CaptureSolarRegime? solarRegime, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(context);
         if (context.RawCapture?.Manifest.Descriptor is not { } descriptor)
         {
-            return CreateMissingInput(context);
+            return CreateMissingInput(context, solarRegime);
         }
         var acquisition = options.Value.EnvironmentalAcquisition;
         if (!acquisition.Enabled ||
             !acquisition.Sources.Any(static source => source.Kind == EnvironmentalObservationKind.RainState))
         {
-            return CreateMissingInput(context);
+            return CreateMissingInput(context, solarRegime);
         }
         var capture = descriptor.Capture;
         var timing = descriptor.Timing;
@@ -212,7 +262,7 @@ internal sealed class CameraAgentCloudEnvironment(
         }
         var environment = new CloudAssessmentEnvironmentV1(
             CloudAssessmentEnvironmentV1.CurrentSchemaVersion,
-            context.Submission.CycleEvidence?.SolarRegime,
+            solarRegime,
             association.Status switch
             {
                 LocalEnvironmentalAssociationStatus.Fresh => EnvironmentalObservationMatchStatus.Fresh,
@@ -228,11 +278,11 @@ internal sealed class CameraAgentCloudEnvironment(
         return CreateInput(environment);
     }
 
-    internal static ProcessingAuxiliaryInput CreateMissingInput(CaptureProcessingContext context)
+    internal static ProcessingAuxiliaryInput CreateMissingInput(CaptureProcessingContext context, CaptureSolarRegime? solarRegime = null)
     {
         var environment = new CloudAssessmentEnvironmentV1(
             CloudAssessmentEnvironmentV1.CurrentSchemaVersion,
-            context.Submission.CycleEvidence?.SolarRegime,
+            solarRegime ?? context.Submission.CycleEvidence?.SolarRegime,
             EnvironmentalObservationMatchStatus.Missing,
             null,
             null,
@@ -240,7 +290,7 @@ internal sealed class CameraAgentCloudEnvironment(
         return CreateInput(environment);
     }
 
-    private static ProcessingAuxiliaryInput CreateInput(CloudAssessmentEnvironmentV1 environment)
+    internal static ProcessingAuxiliaryInput CreateInput(CloudAssessmentEnvironmentV1 environment)
     {
         var element = CaptureContractJson.SerializeToElement(environment);
         var payload = JsonSerializer.SerializeToUtf8Bytes(CaptureContractJson.Canonicalize(element));

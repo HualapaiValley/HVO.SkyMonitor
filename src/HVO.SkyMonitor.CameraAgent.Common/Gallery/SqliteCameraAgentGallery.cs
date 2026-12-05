@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Operations;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
 using HVO.SkyMonitor.CameraAgent.Common.Storage;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.Processing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
@@ -25,7 +26,6 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     internal const int MaximumProcessingNodesPerCapture = 64;
     internal const int MaximumArtifactsPerCapture = 128;
     private const int CursorVersion = 1;
-    private const int MaximumDetailArtifacts = MaximumArtifactsPerCapture;
     private const long MaximumCloudAssessmentBytes = 4L * 1024 * 1024;
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
@@ -42,30 +42,31 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     private readonly string _root;
     private readonly string _databasePath;
     private readonly int _busyTimeoutSeconds;
-    private readonly bool _centralIntegrationDisabled;
     private readonly SqliteCaptureProcessingStore _processingStore;
-    private readonly ICameraAgentStorageResolver? _storageResolver;
     private readonly IObservingDayCalendarProvider _observingDays;
     private readonly IDeploymentLocationStore? _deploymentLocation;
+    private readonly SiloArtifactStorage? _silo;
+    private readonly IExposureMeasurementRunReader? _measurements;
 
     public SqliteCameraAgentGallery(
         IOptions<CameraAgentHostOptions> options,
         SqliteCaptureProcessingStore processingStore,
-        ICameraAgentStorageResolver? storageResolver = null,
         IObservingDayCalendarProvider? observingDays = null,
         IDeploymentLocationStore? deploymentLocation = null,
-        Microsoft.Extensions.Logging.ILogger<SqliteCameraAgentGallery>? logger = null)
+        Microsoft.Extensions.Logging.ILogger<SqliteCameraAgentGallery>? logger = null,
+        SiloArtifactStorage? silo = null,
+        IExposureMeasurementRunReader? measurements = null)
     {
+        _silo = silo;
+        _measurements = measurements;
         _logger = logger;
         ArgumentNullException.ThrowIfNull(options);
         _processingStore = processingStore ?? throw new ArgumentNullException(nameof(processingStore));
-        _storageResolver = storageResolver;
         _observingDays = observingDays ?? new DeploymentObservingDayCalendarProvider();
         _deploymentLocation = deploymentLocation;
         _root = Path.GetFullPath(options.Value.RawIngressRoot);
         _databasePath = Path.Combine(_root, "journal", "raw-ingress.db");
         _busyTimeoutSeconds = options.Value.RawIngressSqliteBusyTimeoutSeconds;
-        _centralIntegrationDisabled = options.Value.CentralIntegration.Mode == CentralIntegrationMode.Disabled;
     }
 
     public async ValueTask<CameraAgentGalleryPage> GetPageAsync(
@@ -146,22 +147,14 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             row.CaptureId, cancellationToken).ConfigureAwait(false);
         var retention = await _processingStore.ReadGalleryRetentionStatesAsync(
             row.CaptureId, cancellationToken).ConfigureAwait(false);
-        var delivery = await ReadDeliveryStatusesAsync(
-            capture.Artifacts.Select(static artifact => artifact.ArtifactId).ToArray(), cancellationToken)
-            .ConfigureAwait(false);
         var artifactStates = capture.Artifacts.Select(artifact => new CameraAgentGalleryArtifactState(
             artifact.ArtifactId,
-            artifact.Role == FrameArtifactRole.Raw
+            artifact.AvailabilityReason == "policy-expired" ? "Policy expired"
+                : artifact.Role == FrameArtifactRole.Raw
                 ? row.RetentionHold ? "Held" : "Released"
                 : retention.TryGetValue(artifact.ArtifactId, out var held)
                     ? held ? "Held" : "Unpinned"
-                    : "Unavailable",
-             delivery.Availability,
-             delivery.Availability != "Unavailable"
-                 ? delivery.Statuses.TryGetValue(artifact.ArtifactId, out var statuses)
-                     ? statuses
-                     : []
-                 : []))
+                    : "Unavailable"))
             .ToArray();
         var nodeDetails = processingDetails.Select(detail => new CameraAgentGalleryProcessingNodeDetail(
             detail.NodeId,
@@ -186,7 +179,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         {
             CaptureProfile = await ReadCaptureProfileAsync(row, manifest?.Descriptor, cancellationToken).ConfigureAwait(false),
             Location = CameraAgentCaptureLocationProjector.Project(manifest?.Descriptor, _deploymentLocation),
-            Schedule = manifest?.Descriptor.CycleEvidence?.ScheduleAdmission is { } schedule
+            Schedule = manifest?.Descriptor.RetainedScheduleAdmission is { } schedule
                 ? new CameraAgentCaptureScheduleFacts(schedule.ScheduleRevisionId, schedule.ScheduleRevisionSha256,
                     schedule.SetpointProfileId, schedule.Reason.ToString(), schedule.DecisionUtc)
                 : null
@@ -295,14 +288,11 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         await StorageLifecycleLock.WaitAsync(lifecycleGate, "gallery", _logger, cancellationToken).ConfigureAwait(false);
         try
         {
-            var path = ResolveSafePath(output.PayloadRelativePath);
-            RawIngressFileStore.EnsureNoSymbolicLinks(_root, path);
-            var info = new FileInfo(path);
-            if (!info.Exists || info.Length != expectedLength.Value)
-            {
+            var payload = _silo is null ? null :
+                await _silo.ReadMemberAsync(output.Artifact.ArtifactId, output.OutputIdentitySha256, expectedLength.Value,
+                    output.Artifact.ChecksumSha256, cancellationToken).ConfigureAwait(false);
+            if (payload is null)
                 return UnavailableCloudAssessment("Unavailable");
-            }
-            var payload = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
             if (!string.Equals(
                     PayloadChecksum.ComputeSha256(payload),
                     output.Artifact.ChecksumSha256,
@@ -327,6 +317,10 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
                 assessment.Mask?.Height,
                 assessment.Mask is null ? null : PayloadChecksum.ComputeSha256(assessment.Mask.Bits.Span));
         }
+        catch (Exception exception) when (exception is SiloStoreUnavailableException or FileNotFoundException)
+        {
+            return UnavailableCloudAssessment("Unavailable");
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException)
         {
             return UnavailableCloudAssessment("Malformed");
@@ -335,117 +329,6 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         {
             lifecycleGate.Release();
         }
-    }
-
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Generated placeholders contain bounded integer ordinals and all artifact identities remain parameterized.")]
-    private async ValueTask<DeliveryStatusLookup> ReadDeliveryStatusesAsync(
-        Guid[] artifactIds,
-        CancellationToken cancellationToken)
-    {
-        if (artifactIds.Length is 0 or > MaximumDetailArtifacts)
-        {
-            return new("Unavailable", new Dictionary<Guid, IReadOnlyList<CameraAgentGalleryArtifactDelivery>>());
-        }
-        if (_centralIntegrationDisabled)
-        {
-            return new("Disabled", new Dictionary<Guid, IReadOnlyList<CameraAgentGalleryArtifactDelivery>>());
-        }
-        IReadOnlyList<CameraAgentStorageLocation> locations = _storageResolver is null
-            ? new[] { new CameraAgentStorageLocation("raw-ingress", _root) }
-            : await _storageResolver.GetUploadLocationsAsync(cancellationToken).ConfigureAwait(false);
-        if (locations.Count == 0)
-        {
-            return new("Unavailable", new Dictionary<Guid, IReadOnlyList<CameraAgentGalleryArtifactDelivery>>());
-        }
-        var statuses = artifactIds.ToDictionary(
-            static artifactId => artifactId,
-            static _ => new List<CameraAgentGalleryArtifactDelivery>());
-        var availableRoots = 0;
-        foreach (var location in locations)
-        {
-            var root = Path.GetFullPath(location.Root);
-            var path = Path.Combine(root, "outbox", "artifact-outbox.db");
-            if (!File.Exists(path))
-            {
-                foreach (var artifactId in artifactIds)
-                {
-                    statuses[artifactId].Add(new(location.Alias, "Unavailable"));
-                }
-                continue;
-            }
-            try
-            {
-                RawIngressFileStore.EnsureNoSymbolicLinks(root, path);
-                using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-                {
-                    DataSource = path,
-                    Mode = SqliteOpenMode.ReadOnly,
-                    Pooling = false
-                }.ToString());
-                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-                using var command = connection.CreateCommand();
-                var placeholders = string.Join(", ", Enumerable.Range(0, artifactIds.Length).Select(static index => $"$artifact{index}"));
-                command.CommandText = $"SELECT artifact_id, status FROM artifact_outbox_records WHERE artifact_id IN ({placeholders}) ORDER BY record_id;";
-                for (var index = 0; index < artifactIds.Length; index++)
-                {
-                    command.Parameters.AddWithValue($"$artifact{index}", artifactIds[index].ToString("N"));
-                }
-                var rootStatuses = new Dictionary<Guid, HashSet<string>>();
-                using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    if (Guid.TryParseExact(reader.GetString(0), "N", out var artifactId))
-                    {
-                        if (!rootStatuses.TryGetValue(artifactId, out var values))
-                        {
-                            values = new(StringComparer.Ordinal);
-                            rootStatuses.Add(artifactId, values);
-                        }
-                        values.Add(SanitizeDeliveryStatus(reader.GetString(1)));
-                    }
-                }
-                foreach (var artifactId in artifactIds)
-                {
-                    if (rootStatuses.TryGetValue(artifactId, out var values))
-                    {
-                        statuses[artifactId].AddRange(values.Select(status =>
-                            new CameraAgentGalleryArtifactDelivery(location.Alias, status)));
-                    }
-                    else
-                    {
-                        statuses[artifactId].Add(new(location.Alias, "NotQueued"));
-                    }
-                }
-                availableRoots++;
-            }
-            catch (Exception exception) when (exception is SqliteException or IOException or UnauthorizedAccessException)
-            {
-                foreach (var artifactId in artifactIds)
-                {
-                    statuses[artifactId].Add(new(location.Alias, "Unavailable"));
-                }
-            }
-        }
-        var availability = availableRoots == locations.Count ? "Available" : availableRoots == 0 ? "Unavailable" : "Partial";
-        return new(availability, statuses.ToDictionary(
-            static pair => pair.Key,
-            static pair => (IReadOnlyList<CameraAgentGalleryArtifactDelivery>)pair.Value.ToArray()));
-    }
-
-    private string ResolveSafePath(string relativePath)
-    {
-        if (string.IsNullOrWhiteSpace(relativePath) || relativePath.Contains('\\', StringComparison.Ordinal) ||
-            Path.IsPathRooted(relativePath) || relativePath.Contains('\0', StringComparison.Ordinal))
-        {
-            throw new InvalidDataException("Artifact path is invalid.");
-        }
-        var fullPath = Path.GetFullPath(Path.Combine(_root, relativePath.Replace('/', Path.DirectorySeparatorChar)));
-        var prefix = string.Concat(Path.TrimEndingDirectorySeparator(_root), Path.DirectorySeparatorChar);
-        if (!fullPath.StartsWith(prefix, PathComparison))
-        {
-            throw new InvalidDataException("Artifact path is invalid.");
-        }
-        return fullPath;
     }
 
     private static string? SanitizeFailureCategory(string? reason)
@@ -457,17 +340,6 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
            reason.All(static character => character is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '-')
             ? reason
             : reason is null ? null : "unavailable";
-
-    private static string SanitizeDeliveryStatus(string status) => status switch
-    {
-        "pending" => "Pending",
-        "leased" => "Leased",
-        "retry" => "Retry",
-        "acknowledged" => "Acknowledged",
-        "quarantined" => "Quarantined",
-        "abandoned" => "Abandoned",
-        _ => "Unknown"
-    };
 
     private static CameraAgentGalleryCloudAssessment UnavailableCloudAssessment(string availability)
         => new(availability, null, null, null, null, [], null, null, null, null);
@@ -726,8 +598,14 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         var summary = await GetCalendarAsync(new CameraAgentGalleryCalendarQuery(observingDate, observingDate,
             CalendarVersion: calendar.CalendarVersion), cancellationToken).ConfigureAwait(false);
         var facts = summary.Days.Count == 1 ? summary.Days[0] : new CameraAgentGalleryCalendarDay(day, 0, 0, null, null);
-        var (instants, integration) = await ReadExposuresAsync(day, cancellationToken).ConfigureAwait(false);
-        return new CameraAgentObservingDayDetail(facts, instants, integration);
+        var (instants, integration, knownDurations) = await ReadExposuresAsync(day, cancellationToken).ConfigureAwait(false);
+        var (samples, truncated) = await ReadDayQualityAsync(day, cancellationToken).ConfigureAwait(false);
+        return new CameraAgentObservingDayDetail(facts, instants, integration)
+        {
+            KnownDurationCount = knownDurations,
+            QualitySamples = samples,
+            QualitySamplesTruncated = truncated
+        };
     }
 
     /// <summary>
@@ -737,14 +615,15 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     /// the sum rather than failing the night. One index walk; no manifest hydration beyond the
     /// one extracted field.
     /// </summary>
-    private async Task<(IReadOnlyList<DateTimeOffset> Instants, TimeSpan Integration)> ReadExposuresAsync(
+    private async Task<(IReadOnlyList<DateTimeOffset> Instants, TimeSpan Integration, int KnownDurations)> ReadExposuresAsync(
         ObservingDay day, CancellationToken cancellationToken)
     {
         using var connection = await OpenReadOnlyAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT raw.exposure_started_unix_ms,
-                   json_extract(CAST(raw.manifest_json AS TEXT), '$.descriptor.controls.effectiveExposure')
+                   CASE WHEN json_valid(CAST(raw.manifest_json AS TEXT)) THEN
+                       json_extract(CAST(raw.manifest_json AS TEXT), '$.descriptor.controls.effectiveExposure') END
             FROM raw_captures raw INDEXED BY ix_raw_captures_gallery_time
             WHERE raw.exposure_started_unix_ms >= $day_start AND raw.exposure_started_unix_ms < $day_end
               AND raw.state = 'committed'
@@ -754,18 +633,76 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         command.Parameters.AddWithValue("$day_end", day.EndUnixMillisecondsExclusive);
         var instants = new List<DateTimeOffset>();
         var total = TimeSpan.Zero;
+        var knownDurations = 0;
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             instants.Add(DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(0)));
-            if (!await reader.IsDBNullAsync(1, cancellationToken).ConfigureAwait(false) &&
-                TimeSpan.TryParse(reader.GetString(1), CultureInfo.InvariantCulture, out var exposure) &&
+            if (reader.GetValue(1) is string duration &&
+                TimeSpan.TryParse(duration, CultureInfo.InvariantCulture, out var exposure) &&
                 exposure > TimeSpan.Zero)
             {
                 total += exposure;
+                knownDurations++;
             }
         }
-        return (instants, total);
+        return (instants, total, knownDurations);
+    }
+
+    // A day can hold thousands of full-resolution measurements. Select only captures with a
+    // recorded measurement node, then use the same verified payload readers as capture detail.
+    // Each evidence type has its own budget so frequent cloud readings cannot hide source measurements.
+    private async Task<(List<ObservingDayQualitySample> Samples, bool Truncated)> ReadDayQualityAsync(
+        ObservingDay day, CancellationToken token)
+    {
+        const int limit = CameraAgentObservingDayDetail.QualitySampleLimit;
+        using var connection = await OpenReadOnlyAsync(token).ConfigureAwait(false);
+        var samples = new List<ObservingDayQualitySample>();
+        var truncated = false;
+        foreach (var recipe in new[] { BuiltInProcessingRecipes.CloudAssessment, BuiltInProcessingRecipes.ExposureMeasurement })
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT raw.capture_id, raw.exposure_started_unix_ms
+                FROM raw_captures raw INDEXED BY ix_raw_captures_gallery_time
+                WHERE raw.exposure_started_unix_ms >= $start AND raw.exposure_started_unix_ms < $end
+                  AND raw.state = 'committed' AND EXISTS (
+                      SELECT 1 FROM processing_nodes n WHERE n.capture_id = raw.capture_id
+                        AND n.recipe_name = $recipe AND n.status = 'Completed')
+                ORDER BY raw.exposure_started_unix_ms DESC, raw.capture_sequence DESC, raw.raw_capture_row_id DESC
+                LIMIT $limit;
+                """;
+            command.Parameters.AddWithValue("$start", day.StartUnixMillisecondsInclusive);
+            command.Parameters.AddWithValue("$end", day.EndUnixMillisecondsExclusive);
+            command.Parameters.AddWithValue("$recipe", recipe);
+            command.Parameters.AddWithValue("$limit", limit + 1);
+            var candidates = new List<(Guid CaptureId, DateTimeOffset Exposure)>();
+            using (var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(token).ConfigureAwait(false))
+                {
+                    if (candidates.Count == limit) { truncated = true; break; }
+                    candidates.Add((Guid.ParseExact(reader.GetString(0), "N"), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1))));
+                }
+            }
+            foreach (var (id, exposure) in candidates)
+            {
+                if (recipe == BuiltInProcessingRecipes.CloudAssessment)
+                {
+                    var cloud = await ReadCloudAssessmentAsync(id, token).ConfigureAwait(false);
+                    if (cloud.Availability == "Available") samples.Add(new(exposure, Cloud: cloud));
+                }
+                else if (_measurements is not null &&
+                    await _processingStore.ReadLiveExecutionIdAsync(id, token).ConfigureAwait(false) is { } executionId &&
+                    await _processingStore.ReadExecutionDetailAsync(executionId, token).ConfigureAwait(false) is { } execution &&
+                    (await _measurements.ReadAsync(execution, token).ConfigureAwait(false))?.Measurement is { } measurement &&
+                    measurement.Sources.Status != ExposureMeasurementStatus.Unavailable)
+                {
+                    samples.Add(new(exposure, Usable: measurement.Sources.Status == ExposureMeasurementStatus.Usable));
+                }
+            }
+        }
+        return (samples, truncated);
     }
 
     public async ValueTask<CameraAgentGalleryNeighbours?> GetNeighboursAsync(
@@ -1006,7 +943,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Generated placeholders contain only bounded ordinals; identities remain parameterized.")]
-    private static async Task<IReadOnlyList<CameraAgentProduct>> HydrateProductsAsync(
+    private async Task<IReadOnlyList<CameraAgentProduct>> HydrateProductsAsync(
         SqliteConnection connection,
         IReadOnlyList<ProductKey> keys,
         CancellationToken cancellationToken)
@@ -1076,7 +1013,13 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
                 key.ExecutionClass,
                 row.NodeId.StartsWith(MaterializationNodePrefix, StringComparison.Ordinal)));
         }
-        return products;
+        if (_silo is null || products.Count == 0) return products;
+        var expired = await _silo.ReadPolicyExpiredArtifactsAsync(products.Select(static product => product.ArtifactId).ToArray(),
+            cancellationToken).ConfigureAwait(false);
+        if (expired.Count == 0) return products;
+        return products.Select(product => expired.Contains(product.ArtifactId)
+            ? product with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+            : product).ToArray();
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Generated placeholders contain only bounded ordinals; artifact identities remain parameterized.")]
@@ -1126,14 +1069,15 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         return (sources, truncated);
     }
 
-    private static async Task<IReadOnlyList<CameraAgentProductPredecessor>> ReadProductPredecessorsAsync(
+    private async Task<IReadOnlyList<CameraAgentProductPredecessor>> ReadProductPredecessorsAsync(
         SqliteConnection connection,
         CameraAgentProduct product,
         CancellationToken cancellationToken)
     {
         using var command = connection.CreateCommand();
         command.CommandText = $"""
-            SELECT output.artifact_id, output.output_identity_sha256, output.committed_unix_ms, output.availability_state
+            SELECT output.artifact_id, output.output_identity_sha256, output.committed_unix_ms,
+                   output.availability_state, output.availability_reason
             FROM processing_outputs output
             WHERE output.capture_id = $capture_id AND output.node_id = $node_id
               AND output.output_identity_sha256 <> $identity
@@ -1146,16 +1090,27 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         command.Parameters.AddWithValue("$identity", product.OutputIdentitySha256);
         command.Parameters.AddWithValue("$limit", MaximumProductPredecessors);
         var predecessors = new List<CameraAgentProductPredecessor>();
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            predecessors.Add(new CameraAgentProductPredecessor(
-                Guid.ParseExact(reader.GetString(0), "N"),
-                reader.GetString(1),
-                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
-                reader.GetString(3)));
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                predecessors.Add(new CameraAgentProductPredecessor(
+                    Guid.ParseExact(reader.GetString(0), "N"),
+                    reader.GetString(1),
+                    DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)),
+                    reader.GetString(3))
+                {
+                    AvailabilityReason = await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false)
+                        ? null : reader.GetString(4)
+                });
+            }
         }
-        return predecessors;
+        if (_silo is null || predecessors.Count == 0) return predecessors;
+        var expired = await _silo.ReadPolicyExpiredArtifactsAsync(
+            predecessors.Select(static predecessor => predecessor.ArtifactId).ToArray(), cancellationToken).ConfigureAwait(false);
+        return predecessors.Select(predecessor => expired.Contains(predecessor.ArtifactId)
+            ? predecessor with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+            : predecessor).ToArray();
     }
 
     [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "All appended SQL clauses are fixed statements selected by normalized filters; values remain parameterized.")]
@@ -1345,7 +1300,7 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         }
 
         var nodesByCapture = processing.Nodes.ToLookup(static node => node.CaptureId);
-        return rows.Select(row => ProjectCapture(
+        var captures = rows.Select(row => ProjectCapture(
             row,
             nodesByCapture[row.CaptureId],
             processing.TruncatedNodeCaptures.Contains(row.CaptureId),
@@ -1353,6 +1308,18 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
             unavailable,
             canonicalSceneQueryUnavailable ? "ProjectionUnavailable" :
                 CanonicalSceneAvailability(row.CaptureId, nodesByCapture[row.CaptureId], canonicalScenes))).ToArray();
+        if (_silo is null || captures.Length == 0) return captures;
+
+        var expired = await _silo.ReadPolicyExpiredArtifactsAsync(captures.SelectMany(static capture =>
+            capture.Artifacts.Select(static artifact => artifact.ArtifactId)).ToArray(), cancellationToken).ConfigureAwait(false);
+        if (expired.Count == 0) return captures;
+
+        return captures.Select(capture => capture with
+        {
+            Artifacts = capture.Artifacts.Select(artifact => expired.Contains(artifact.ArtifactId)
+                ? artifact with { Availability = "Expired", AvailabilityReason = "policy-expired" }
+                : artifact).ToArray()
+        }).ToArray();
     }
 
     private static string CanonicalSceneAvailability(
@@ -1739,10 +1706,6 @@ internal sealed class SqliteCameraAgentGallery : ICameraAgentGallery, ICameraAge
         string RawState,
         GalleryEvidenceOrigin EvidenceOrigin,
         bool RetentionHold);
-
-    private sealed record DeliveryStatusLookup(
-        string Availability,
-        IReadOnlyDictionary<Guid, IReadOnlyList<CameraAgentGalleryArtifactDelivery>> Statuses);
 
     private static StringComparison PathComparison =>
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;

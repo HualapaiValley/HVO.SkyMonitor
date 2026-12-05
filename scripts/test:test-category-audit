@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# The suite owns the scratch directory. Any heavy-gate lock is owned by the caller.
+if [[ $# == 2 && $1 == --build-audit ]]; then
+    cd -- "$repo"
+    umask 077
+    exec dotnet build \
+        scripts/test-categories/HVO.SkyMonitor.TestCategoryAudit.csproj \
+        --configuration Release --warnaserror --disable-build-servers \
+        --artifacts-path "$2" --output "$2/tool" --source "$NUGET_PACKAGES" \
+        -p:RuntimeIdentifier= -p:RuntimeIdentifiers= \
+        -p:UseSharedCompilation=false -p:UseAppHost=false -p:NuGetAudit=false
+fi
+
+exec env -u PYTHONPATH python3 -P -B "$repo/tests/scripts/test_test_category_audit.py" "$@"

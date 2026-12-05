@@ -6,6 +6,7 @@ namespace HVO.SkyMonitor.Astronomy.Tests;
 
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Orbital")]
 public sealed class OrbitalPassArcNumericalTests
 {
     private const double TargetDegrees = .001;
@@ -61,17 +62,20 @@ public sealed class OrbitalPassArcNumericalTests
     }
 
     [TestMethod]
-    [DataRow(0)]
-    [DataRow(1)]
-    [DataRow(2)]
-    public async Task RealPassSearchThenArcPreservesTrueEventsAndUsesOnlyCommonTimestampDirections(int caseIndex)
+    [DataRow(0, 497)]
+    [DataRow(1, 889)]
+    [DataRow(2, 1167)]
+    public async Task RealPassSearchThenArcPreservesTrueEventsAndUsesOnlyCommonTimestampDirections(int caseIndex, int baselinePropagationCalls)
     {
         using var data = JsonDocument.Parse(await File.ReadAllBytesAsync(Path.Combine(Root, "cases.json"), TestContext.CancellationToken).ConfigureAwait(false));
         var item = data.RootElement.GetProperty("cases")[caseIndex]; var (search, time) = Search(item);
         var engine = new OrbitalPredictionEngine(time);
         var found = await engine.FindPassesAsync(search, TestContext.CancellationToken).ConfigureAwait(false);
         Assert.AreEqual(OrbitalExecutionStatus.Complete, found.Status, $"{Name(item)} search: {found.Reason} {string.Join(';', found.Failures.Select(f => f.Detail))}");
+        Assert.AreEqual(baselinePropagationCalls, found.PropagationEvaluations, "Retaining directions must preserve the base search's actual SGP4 call count.");
+        Assert.AreEqual(baselinePropagationCalls - 2, found.WorkDiagnostics!.PointPropagationCoreCalls);
         var pass = found.Products.Single(); var expected = item.GetProperty("pass");
+        TestContext.WriteLine($"Pass search {Name(item)}: {found.PropagationEvaluations} core calls, {found.WorkDiagnostics!.PointPropagationCoreCalls} point calls, pass {pass.ProductSha256}, canonical bytes SHA256 {Convert.ToHexString(SHA256.HashData(OrbitalPredictionJson.SerializePass(pass)))}");
         var rise = Math.Abs((pass.PassInterval.StartUtc - Utc(expected.GetProperty("startUtc"))).TotalSeconds);
         var peak = Math.Abs((pass.PeakUtc - Utc(expected.GetProperty("peakUtc"))).TotalSeconds);
         var set = Math.Abs((pass.PassInterval.EndUtc - Utc(expected.GetProperty("endUtc"))).TotalSeconds);
@@ -84,9 +88,51 @@ public sealed class OrbitalPassArcNumericalTests
         Assert.AreEqual(OrbitalExecutionStatus.Complete, result.Status, $"{Name(item)} arc: {result.Reason}");
         var arc = result.Products.Single();
         Assert.AreEqual(pass.ProductSha256, arc.Pass.ProductSha256);
+        CollectionAssert.AreEqual(OrbitalPredictionJson.SerializePass(pass), OrbitalPredictionJson.SerializePass(arc.Pass));
+        Assert.HasCount(1, found.PassAnchorDirections);
+        Assert.AreEqual(new OrbitalPassAnchorDirections(arc.Samples[arc.Anchors.StartSampleIndex!.Value].Horizontal,
+            arc.Samples[arc.Anchors.PeakSampleIndex!.Value].Horizontal, arc.Samples[arc.Anchors.EndSampleIndex!.Value].Horizontal),
+            found.PassAnchorDirections[pass.ProductSha256]);
         Assert.AreEqual(pass.MaximumElevationDegrees, arc.Samples[arc.Anchors.PeakSampleIndex!.Value].Horizontal.AltitudeDegrees, 1e-8);
         CompareOffPhase(item, arc);
+        await AssertExposureAgreementAsync(engine, search, arc).ConfigureAwait(false);
         TestContext.WriteLine($"{Name(item)} independent event residuals: rise={rise:R}s peak={peak:R}s set={set:R}s. Exact-UTC 1e-8deg anchor comparison belongs to the separate independent-parent test.");
+    }
+
+    private async Task AssertExposureAgreementAsync(OrbitalPredictionEngine engine, OrbitalPassQuery search, OrbitalPassArcV1 arc)
+    {
+        // Start at the mandatory peak anchor so both samplers evaluate the same UTCs without interpolation.
+        var r = search.Request;
+        var exposure = new OrbitalUtcInterval(arc.Pass.PeakUtc, arc.Pass.PeakUtc.AddSeconds(4));
+        var request = new OrbitalPredictionRequest(r.Use, r.Snapshot, r.SelectionPolicy, exposure, r.Objects,
+            r.Observer, r.Model, r.Bounds);
+        var query = new OrbitalExposureQuery(request, OrbitalContractExamples.Geometry,
+            new(exposure, OrbitalTimingBasis.Reported, null, OrbitalTimingBasis.Unknown, "frozen-exposure", AstrometricClockFacts.NotSupplied));
+        var result = await engine.PredictExposureAsync(query, TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(OrbitalExecutionStatus.Complete, result.Status);
+        var track = Assert.ContainsSingle(result.Products);
+        Assert.AreEqual(OrbitalPredictionJson.TrackSchemaVersion, track.SchemaVersion);
+        Assert.AreEqual(OrbitalPassArcJson.SchemaVersion, arc.SchemaVersion);
+        Assert.AreEqual(arc.Pass.PassInterval, arc.CoveredInterval);
+        Assert.IsTrue(arc.CoveredInterval.StartUtc < exposure.StartUtc && exposure.EndUtc < arc.CoveredInterval.EndUtc);
+        Assert.AreEqual(exposure, track.RequestedInterval);
+        Assert.AreEqual(exposure, track.CoveredInterval);
+        Assert.AreEqual(arc.Pass.Observer, track.Observer);
+        Assert.AreEqual(OrbitalPredictionModel.Propagator, track.Model.Propagator);
+        Assert.AreEqual(arc.Pass.Model, track.Model);
+        Assert.AreEqual(arc.Pass.Lineage.SnapshotManifestSha256, track.Lineage.SnapshotManifestSha256);
+        Assert.AreEqual(arc.Pass.Lineage.RecordSha256, track.Lineage.RecordSha256);
+
+        var passSamples = arc.Samples.ToDictionary(static sample => sample.Utc);
+        for (var second = 0; second <= 4; second++)
+        {
+            var utc = exposure.StartUtc.AddSeconds(second);
+            var sample = track.Samples.Single(point => point.Utc == utc);
+            var sky = passSamples[utc];
+            Assert.IsNotNull(sample.Pixel);
+            // Equality covers UTC, alt/az, range, range rate, angular speed and illumination. Only the track has pixels.
+            Assert.AreEqual(sky, sample with { Pixel = null });
+        }
     }
 
     private void CompareOffPhase(JsonElement item, OrbitalPassArcV1 arc)

@@ -1,17 +1,10 @@
 # CameraAgent custom-script adapter (#1137)
 
-Owner-registered scripts integrate with the predefined automation wizard from
-#1133 and the durable schedule contract from #1136. The merged predefined-wizard
-slice is available; #1133 itself remains open with blocked follow-up work, so this
-is not a claim that the whole prerequisite issue is closed. The custom step, explicit
-run-now and per-attempt script stop controls are implemented here. #1137 remains
-open. Roy approved this Linux x64 adapter slice on November 10, 2026; remaining
-installer/runtime provisioning, production qualification, first full-CI prerequisite
-execution, non-x64 support, #1133 follow-ups and parent closure gates are tracked
-in #1767. Review Lows are tracked in #1768. Those issues are outside this slice.
-Independent review convergence and selected protected CI/finalization still gate
-this PR. Local qualification uses virtual devices and makes no hardware or
-production qualification claim.
+The Linux x64 and ARM64 custom-script adapter adds owner-registered scripts to the predefined
+automation wizard (#1133) and the durable schedule contract (#1136). Operators can
+run a script definition on demand and stop a specific attempt. Issue #1767 tracks
+the remaining #1137 work. Qualification in this runbook covers virtual devices
+in the test harness. Production and hardware qualification require separate evidence.
 
 ## Authorization and registration
 
@@ -22,10 +15,10 @@ mutation policies and antiforgery checks remain in force for definitions.
 The same authenticated owner policy protects script run-now and stop mutations.
 All six automation mutation endpoints reject session requests unless the real
 antiforgery middleware reports successful validation, before invoking a durable
-command or cancelling a worker. Missing and invalid session tokens return a
-content-free HTTP 400. As with other operations mutations, an authenticated
-owner ReadWrite API key is accepted without a session antiforgery token;
-read-only keys and non-owner credentials cannot mutate. Keys are accepted only
+command or cancelling a worker. Missing and invalid session tokens return HTTP
+400 with the fixed reason code `automation.antiforgery-invalid`. An authenticated
+owner ReadWrite API key is accepted without a session antiforgery token.
+Read-only keys and non-owner credentials cannot mutate. Keys are accepted only
 through the existing Authorization header policy, never through operator JSON.
 These endpoints grant permission to select an existing registration; they do not
 grant permission to upload content, choose an executable, bind a directory,
@@ -63,11 +56,12 @@ text or a host path. Registrations are snapshotted at startup; changing any
 covered field creates a new target. Old definitions/occurrences are unavailable
 until deliberately revised, rather than reinterpreted. Definition revision and
 occurrence/run hashes retain that identity through the existing journal. The
-hashing of existing task kinds is unchanged. The local automation store migrates
-schema 3 to 4 for script-stop attribution; adoption checkpoints the paired state,
-and rollback restores that checkpoint for the previous reader. Older binaries
-cannot read the appended enum value in retained revisions: downgrade after use
-is unsupported, even if the current definition is removed.
+hashing of existing task kinds is unchanged. The local automation store creates
+the script-stop audit table as part of schema 1. On open it checks the schema
+version and application ID. An empty database with both values zero is eligible
+for initialization. Any other mismatch, including an older or newer schema or
+a foreign application ID, produces a fresh-install refusal.
+[CameraAgent lifecycle](deployment-installer.md#cameraagent-lifecycle)
 
 At most 16 registrations, 48-character identifiers, 64 KiB UTF-8 content and 16
 positional arguments of 256 characters are accepted. Argument kinds are `Text`,
@@ -101,9 +95,8 @@ request time and fixed cause `operator-stop-requested` in the retained SQLite
 `automation_script_stops` audit. Concurrent requests and retries preserve that first
 record, including after reopening. This is request attribution, not a claim that
 cancellation beat natural completion; terminal process evidence remains independent.
-Audit rows expire with their retained runs. Schema 3 upgrades atomically to schema 4
-by adding this audit; earlier binaries cannot read schema 4.
-It does not disable the schedule, affect built-in tasks, or undo prior effects.
+Audit rows expire with their retained runs. Stopping a run leaves its schedule
+and built-in tasks active. Any prior effects persist.
 Disabling or editing a definition withdraws all its queued attempts as `Skipped` in
 the same durable transition. Re-enabling never revives them. Removal retains the
 same queued-withdrawal policy. Stop racing a claim waits through worker registration
@@ -118,19 +111,27 @@ paths, environment overrides or credentials.
 
 ## Execution boundary
 
-The qualified implementation requires non-root Linux x64 with
+The adapter requires a native, little-endian Linux x64 or ARM64 process with
 `/usr/bin/systemd-run`, `/usr/bin/bwrap` (supporting `--disable-userns` and
 `--assert-userns-disabled`), `/usr/bin/prlimit`, a **statically linked**
 `/usr/bin/busybox`, and a systemd user manager with delegated cgroup v2 memory,
 CPU and process controllers. The cgroup2 mount must have `nsdelegate`; availability
-and every execution fail closed without it. The interpreter ELF is checked for
-absence of a dynamic interpreter. The complete launch is probed before targets
-are published. No weaker fallback exists. Stock runtime images without these
-prerequisites remain unavailable; installer/runtime deployment provisioning is
-not delivered by this PR. Every non-x64 architecture, including ARM64,
-returns `script.sandbox-architecture-unqualified` before probing or launching;
-there is no arm64 syscall table or support claim. ARM64 requires a separately
-qualified architecture policy and real subprocess evidence before enablement.
+and every execution fail closed without it. At startup the adapter runs the complete
+launch before publishing targets. Each launch rechecks its prerequisites and
+requires a native ELF64 interpreter with a file-backed executable entry point.
+
+| Linux process ABI | Required BusyBox machine | Policy in the registration digest |
+| --- | --- | --- |
+| x64 | `EM_X86_64` (62) | `hvo-custom-script-linux-x64-v4` |
+| ARM64 | `EM_AARCH64` (183) | `hvo-custom-script-linux-arm64-v1` |
+
+Check `uname -m` and run `readelf -h -lW /usr/bin/busybox`. On ARM64, expect
+`aarch64`, ELF64, little endian, machine AArch64, an executable `LOAD` segment
+and **zero** `INTERP` or `DYNAMIC` segments. A foreign or dynamically linked
+BusyBox yields `script.sandbox-static-shell-required`. Missing tools yield
+`script.sandbox-tools-required`. Other Linux architectures yield
+`script.sandbox-architecture-unqualified`. macOS and Windows cannot publish or run
+registrations. Installer/runtime provisioning is tracked in #1767.
 
 Bubblewrap creates private user, PID, mount, network, IPC, UTS and supported
 cgroup namespaces, drops capabilities and starts a new session. It disables and
@@ -153,11 +154,17 @@ creation, mounts, sockets (including non-IP families), memfd/anonymous temporary
 files, SysV IPC, io_uring, keys, tracing and executable mmap/mprotect are denied.
 There is no dynamic loader or LD_PRELOAD injection path. Ordinary named files,
 including O_TMPFILE, remain confined to the size-limited `/work` mount; proc and
-the rest of the root are read-only. The policy version is part of each target
-identity; this correction is `hvo-custom-script-linux-x64-v4`, so earlier registrations
-are deliberately not reinterpreted. The qualified x64 policy permits the
-verified shell operations for background jobs and `wait`, glob expansion,
-readability tests and `touch`, while retaining the native-code restrictions.
+the rest of the root are read-only. Each filter checks the kernel audit
+architecture before decoding a syscall number. The ARM64 filter uses
+`AUDIT_ARCH_AARCH64` and the Linux AArch64 syscall table. Both filters permit
+`execve` for the static shell and applets, reject `execveat`, and restrict
+`clone`, `mmap` and `mprotect` by argument. Supported shell operations include
+background jobs and `wait`, glob expansion, readability tests and `touch`.
+
+The policy identity is part of every target digest. Existing x64 v4 targets
+keep their identity. Moving an identical script to ARM64 produces a different
+target. An occurrence pinned to the other architecture is unavailable. Select
+the new registration and save a new definition revision to run it there.
 
 A dedicated launching thread stays alive until the child exits. This matters
 because Bubblewrap's parent-death signal is tied to the **forking thread**, and
@@ -293,22 +300,27 @@ that happened before termination.
 
 ## Required qualification
 
-On Linux the sandbox Integration setup **fails** if the complete probe cannot run;
-it never converts missing enforcement into an inconclusive pass. The main and
-CameraAgent full-qualification Integration lanes provision `bubblewrap`,
-`busybox-static` and `gcc`, start the disposable runner's user manager, and verify
-prerequisites through `scripts/ci:script-sandbox --provision`. This changes only
-test-runner setup, not installer/runtime topology. The positive Unit selection
-remains Docker-free; unavailable hosts are qualified as unavailable in Unit tests.
+On Linux, sandbox Integration setup **fails** unless the complete probe succeeds.
+The Docker-free Unit selection verifies that the adapter reports unavailable hosts.
 Non-Linux Integration execution explicitly reports Linux-only qualification.
-The development-v1 protected profile still runs only Preflight and Build and Unit;
-local Linux Integration evidence remains separately required for this adapter.
-The full-CI `--provision` path still needs its first real disposable-runner
-execution; a local verify-only pass does not establish that workflow result.
+The protected `Development v1` profile runs `Preflight` and `Build and Unit`.
+Local Linux Integration evidence remains separately required for this adapter.
 
-Native fixtures are freestanding, bounded C helpers compiled under the test's
-scratch root. They prove memfd rejection, namespace/mount refusal, socket refusal,
-non-executable mappings and preload rejection through the actual script boundary.
+The `Integration Tests` and `CameraAgent Component` jobs run
+`./scripts/ci:script-sandbox --provision` on disposable CI runners. This installs
+`bubblewrap`, `busybox-static` and `gcc`, starts the runner's systemd user manager,
+and then checks prerequisites. The standalone `./scripts/ci:script-sandbox --verify`
+checks the existing non-root Linux environment for `bwrap`, `busybox`, `prlimit`,
+`gcc`, `systemd-run`, a working systemd user manager, and cgroup v2 `nsdelegate`.
+A Docker container needs its own working user manager and delegated CPU, memory
+and PID controllers to exercise the full adapter.
+
+Native fixtures are freestanding, bounded C helpers compiled against the
+native Linux syscall headers under the test's scratch root. They check memfd,
+namespace, mount, socket, ptrace, BPF, io_uring, alternate exec, executable
+mapping and preload rejection through the script boundary. The suite also
+supplies the foreign ABI filter to Bubblewrap and checks for kernel SIGSYS
+before the shell emits output.
 The fixture source is retained; no host escape, unbounded resource load or hardware
 is required. Tests also qualify delayed cancellation recovery and continued built-in
 refresh progress during repeated real script timeouts.
@@ -317,6 +329,37 @@ above the script's descriptor ceiling and verify refusal without touching host
 state outside their synthetic fixture. Cleanup/start assertions observe only
 descendants of the current testhost and their exact script cgroups, so unrelated
 sleep processes and other owners' script scopes cannot affect the assertions.
+
+### Verified x64 Full-Qualification Receipt
+
+The `CI` workflow (`.github/workflows/ci.yml`) passed full qualification on
+protected `main` on 2026-11-18 UTC at commit
+`da4d1bb703695ae4945ea3b1c839dc697708a08b`.
+[Run 44393493376](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/44393493376)
+
+The Linux x64 `Integration Tests` job passed the
+`Provision required script sandbox qualification` step before running the
+Integration suites. For #1137 AC6, the job's `integration-test-evidence` TRX
+recorded these results in `HVO.SkyMonitor.CameraAgent.Tests`.
+[Integration Tests job](https://github.com/HualapaiValley/HVO.SkyMonitor/actions/runs/44393493376/job/135117298366)
+
+| Integration test class | Passed | Skipped |
+| --- | ---: | ---: |
+| `CustomScriptSandboxIntegrationTests` | 33 | 0 |
+| `CustomScriptMissedOccurrencesIntegrationTests` | 1 | 0 |
+
+### Remaining Open #1767 Gates
+
+- **ARM64 on target hardware.** Run `./scripts/ci:script-sandbox --verify` and the
+  sandbox Integration selection on native Linux ARM64 as the CameraAgent service
+  user. Require a successful complete probe and zero test skips.
+- **Release provisioning.** Provision the sandbox prerequisites and the
+  non-root systemd service context with delegated cgroup controllers through the
+  new release's installer and runtime path.
+  [Release scope decision](https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1767#issuecomment-7227358055)
+- **Production service qualification.** On target hardware under the service
+  manager, verify service start and restart, subprocess launch and timeout,
+  cancellation, and capacity and resource budgets.
 
 ## Acceptance and qualification
 
@@ -333,6 +376,5 @@ sleep processes and other owners' script scopes cannot affect the assertions.
   retained active visibility and fixed meaningful errors. Local behavioral proof
   is recorded at the candidate SHA in the PR requirement/evidence map.
 - Unit/Integration, independent deep review and selected CI: record actual
-  results in the issue/PR ledger. Protected development-v1 Preflight + Build and
-  Unit require the finalization reservation and a converged, synchronized head.
-  Local passes alone do not complete this acceptance item.
+  results in the issue/PR ledger. Development v1 runs Preflight on draft PRs
+  and starts Build and Unit when a PR is marked ready.

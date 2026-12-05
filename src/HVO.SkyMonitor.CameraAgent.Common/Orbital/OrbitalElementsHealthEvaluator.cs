@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using Microsoft.Extensions.Options;
 
@@ -209,7 +210,13 @@ public sealed class OrbitalElementsHealthEvaluator
             // Enabled with nothing scheduled can never produce a snapshot.
             return observation.Status.Reason;
         }
-        return state.LastAttemptUtc is not null || (definition.NextRunUtc is { } due && now >= due + DueGrace)
+        // Rejection suppresses the runnable calendar entry. Use the recorded cadence for health when it
+        // supplies a deadline. A rejected definition without a time-based cadence cannot produce a snapshot.
+        var overdue = definition.NextRunUtc is { } due ? now - due >= DueGrace
+            : definition.RegistryRejection is not null &&
+                (definition.Definition is not { TriggerKind: LocalAutomationTriggerKind.Periodic, TriggerInterval: > 0 } rejected ||
+                    now - rejected.TriggerEpochUtc >= TimeSpan.FromSeconds(rejected.TriggerInterval) + DueGrace);
+        return state.LastAttemptUtc is not null || overdue
             ? FirstSnapshotOverdueReasonCode
             : null;
     }

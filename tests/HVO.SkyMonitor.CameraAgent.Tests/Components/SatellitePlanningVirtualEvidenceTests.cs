@@ -33,6 +33,7 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 /// </summary>
 [TestClass]
 [TestCategory("Manual")]
+[TestProperty("Area", "Ui")]
 public sealed class SatellitePlanningVirtualEvidenceTests
 {
     private const string OutputVariable = "HVO_SATELLITE_PLANNING_EVIDENCE_DIR";
@@ -49,9 +50,11 @@ public sealed class SatellitePlanningVirtualEvidenceTests
         "src/HVO.SkyMonitor.CameraAgent/Components/Operations/SatellitePassArc.razor",
         "src/HVO.SkyMonitor.CameraAgent/Components/Operations/SatellitePassArc.razor.cs",
         "src/HVO.SkyMonitor.CameraAgent/Components/Operations/SatellitePassArc.razor.css",
+        "src/HVO.SkyMonitor.CameraAgent/Components/Operations/SatellitePassSolarContext.cs",
         "src/HVO.SkyMonitor.CameraAgent/Services/CameraAgentSatellitePlanningUiService.cs",
         "src/HVO.SkyMonitor.CameraAgent/Authorization/CameraAgentAuthorization.cs",
         "src/HVO.SkyMonitor.CameraAgent.Common/OrbitalPlanning/CameraAgentSatellitePlanner.cs",
+        "src/HVO.SkyMonitor.CameraAgent.Common/OrbitalPlanning/CameraAgentSatellitePlanningContracts.cs",
         "tests/HVO.SkyMonitor.CameraAgent.Tests/OrbitalPlanning/PlanningTestInputs.cs",
         "tests/HVO.SkyMonitor.CameraAgent.Tests/Components/SatellitePlanningVirtualEvidenceTests.cs"
     ];
@@ -61,7 +64,7 @@ public sealed class SatellitePlanningVirtualEvidenceTests
         "Snapshot reader and time source are test-only immutable input adapters; nothing was fetched or installed as a runtime default.",
         "The shared SkyMap projection uses an empty test celestial catalog; this evidence concerns satellite planning, not star-catalog completeness.",
         "Existing reduced virtual-camera configured rigs are nominal and unmeasured; height is assumed ellipsoidal.",
-        "All illumination and physical orbit uncertainty remain Unknown. No solar/shadow, brightness, visibility or measured-trail qualification.",
+        "Geometric Sun altitude provides sky context. Satellite illumination, brightness, visibility and physical orbit uncertainty remain Unknown.",
         "No camera recapture, reference-fixture regeneration, benchmark, capture persistence, live snapshot refresh or independent numerical oracle.",
         "Session IDs include a production nonce and elapsed work timings vary; canonical input/product files are retained with individual byte checksums."
     ];
@@ -137,6 +140,7 @@ public sealed class SatellitePlanningVirtualEvidenceTests
         var authentication = new Authentication();
         using var context = new BunitContext();
         ConfigureAuthorization(context, authentication, planner);
+        context.Services.AddSingleton<IPlanetEphemeris, AstronomyEnginePlanetEphemeris>();
         var anonymous = await context.Services.GetRequiredService<IAuthorizationService>()
             .AuthorizeAsync(authentication.User, CameraAgentAuthorizationPolicyNames.OperationsReadV1).ConfigureAwait(false);
         Assert.IsFalse(anonymous.Succeeded);
@@ -176,12 +180,17 @@ public sealed class SatellitePlanningVirtualEvidenceTests
         foreach (var row in search.Passes)
             await File.WriteAllBytesAsync(Path.Combine(output, $"{name}-pass-{row.Pass.ProductSha256}.json"),
                 OrbitalPredictionJson.SerializePass(row.Pass), token).ConfigureAwait(false);
+        Assert.IsEmpty(planner.Arcs);
+        Freeze(output, $"{name}-pass-list", cut.Markup, styles, "Observing directions and geometric twilight before selecting a pass");
 
         var selections = new List<object>();
         foreach (var identity in expectedObjects)
         {
             var row = search.Passes.First(candidate => candidate.Pass.Lineage.ObjectIdentity.CatalogNumber == identity);
             var button = cut.FindAll(".satellite-select").Single(candidate => candidate.TextContent.Contains($"NORAD {identity}", StringComparison.Ordinal));
+            var listedSolar = button.Closest("tr")!.QuerySelectorAll(".pass-anchor-solar-context").Select(element => element.TextContent).ToArray();
+            Assert.HasCount(3, listedSolar);
+            Assert.IsTrue(listedSolar.All(value => !value.Contains("Unknown", StringComparison.Ordinal)));
             await button.ClickAsync(new()).ConfigureAwait(false);
             Assert.AreEqual(search.SearchIdentitySha256, planner.Arcs[^1].SearchIdentity);
             Assert.AreEqual(row.Pass.ProductSha256, planner.Arcs[^1].ParentIdentity);
@@ -192,6 +201,12 @@ public sealed class SatellitePlanningVirtualEvidenceTests
             Assert.AreEqual(row.Pass.ProductSha256, arc.Pass.ProductSha256);
             Assert.AreEqual(row.Pass.SearchInterval, arc.Pass.SearchInterval);
             Assert.AreEqual(input.Snapshots.Current.Manifest.ManifestSha256, arc.Pass.Lineage.SnapshotManifestSha256);
+            Assert.IsNotNull(row.Source);
+            var provenance = cut.Find(".satellite-detail .satellite-provenance").TextContent;
+            Assert.Contains(row.Source.RawSha256, provenance, StringComparison.Ordinal);
+            Assert.Contains("US Space Force / Space-Track public GP data via CelesTrak", provenance, StringComparison.Ordinal);
+            CollectionAssert.AreEqual(listedSolar, cut.FindAll(".anchor-solar-context").Select(element => element.TextContent).ToArray());
+            Assert.HasCount(3, cut.FindAll(".anchor-lunar-context"));
             Assert.IsTrue(arc.Samples.Count > 2);
             Assert.IsTrue(arc.Samples.All(sample => sample.Pixel is null && sample.Illumination == OrbitalIllumination.Unknown));
             Assert.IsNull(arc.OrbitUncertainty.Value);

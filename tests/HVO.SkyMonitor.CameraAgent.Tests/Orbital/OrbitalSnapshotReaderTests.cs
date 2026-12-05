@@ -7,10 +7,11 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Orbital;
 /// <summary>
 /// The reader returns only snapshots whose stored bytes prove their committed identity, never substitutes the
 /// current snapshot for an exact request, serves cache hits without I/O until retention moves, and reports every
-/// failure as a typed unavailability rather than an exception, except cancellation of the caller's own token.
+/// storage failure as a typed unavailability and propagates cancellation.
 /// </summary>
 [TestClass]
 [TestCategory("Unit")]
+[TestProperty("Area", "Orbital")]
 public sealed class OrbitalSnapshotReaderTests : OrbitalStoreTestBase
 {
     private static readonly string?[] MalformedIdentities =
@@ -281,6 +282,50 @@ public sealed class OrbitalSnapshotReaderTests : OrbitalStoreTestBase
             await reader.ReadCurrentAsync(CancellationToken.None).ConfigureAwait(false));
         AssertUnavailable(OrbitalSnapshotUnavailableReason.StorageUnavailable,
             await reader.ReadExactAsync(candidate.Manifest, CancellationToken.None).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    [DataRow("file-io")]
+    [DataRow("sqlite")]
+    public async Task AnExactReadCanRecoverFromAStorageFault(string fault)
+    {
+        var root = CreateRoot();
+        var clock = new OrbitalElementsStoreTestData.Clock(OrbitalElementsStoreTestData.Start);
+        var token = CancellationToken.None;
+        using var store = OrbitalElementsStoreTestData.Open(root, clock);
+        var candidate = OrbitalElementsStoreTestData.Build("read-recovery", "25544");
+        await OrbitalElementsStoreTestData.PublishAsync(store, clock, candidate).ConfigureAwait(false);
+        var reader = Reader(store);
+
+        if (fault == "file-io")
+        {
+            using var blocked = new FileStream(store.ManifestPath(candidate.Manifest), FileMode.Open, FileAccess.Read, FileShare.None);
+            AssertUnavailable(OrbitalSnapshotUnavailableReason.StorageUnavailable,
+                await reader.ReadExactAsync(candidate.Manifest, token).ConfigureAwait(false));
+        }
+        else
+        {
+            var path = Path.Combine(root, SqliteOrbitalElementsStore.DatabaseFileName);
+            var backup = path + ".backup";
+            File.Move(path, backup);
+            Directory.CreateDirectory(path);
+            try
+            {
+                AssertUnavailable(OrbitalSnapshotUnavailableReason.StorageUnavailable,
+                    await reader.ReadExactAsync(candidate.Manifest, token).ConfigureAwait(false));
+            }
+            finally
+            {
+                Directory.Delete(path);
+                File.Move(backup, path);
+            }
+        }
+
+        Assert.IsFalse(store.IsPinned(candidate.Manifest));
+        Assert.IsEmpty(reader.CachedIdentities());
+        AssertAvailable(candidate, await reader.ReadExactAsync(candidate.Manifest, token).ConfigureAwait(false));
+        AssertUnavailable(OrbitalSnapshotUnavailableReason.UnknownIdentity,
+            await reader.ReadExactAsync(OrbitalElementsStoreTestData.Sha('C'), token).ConfigureAwait(false));
     }
 
     [TestMethod]

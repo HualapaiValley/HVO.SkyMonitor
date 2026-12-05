@@ -10,6 +10,7 @@ using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.RawIngress;
+using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 using HVO.SkyMonitor.CameraAgent.Tests.NightlyProducts;
 using HVO.SkyMonitor.Processing;
@@ -20,6 +21,7 @@ using Microsoft.Extensions.Options;
 namespace HVO.SkyMonitor.CameraAgent.Tests.TimeLapses;
 
 [TestClass]
+[TestProperty("Area", "TimeLapses")]
 [DoNotParallelize]
 [SuppressMessage("Reliability", "CA2007:Consider calling ConfigureAwait on the awaited task", Justification = "Focused MSTest methods.")]
 [SuppressMessage("Performance", "CA1861:Avoid constant arrays as arguments", Justification = "Focused expected values.")]
@@ -98,13 +100,93 @@ public sealed class TimeLapseGenerationTests
             Assert.IsNotNull(dailyBytes);
             Assert.AreEqual(daily.Encoding.PayloadBytes, dailyBytes.Length);
             await dailyBytes.DisposeAsync();
-            var path = Path.Combine(root, ".time-lapses", "products", daily.ProductId.ToString("N") + ".mp4");
-            var corrupted = await File.ReadAllBytesAsync(path);
+            var locator = await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, daily.ProductId,
+                daily.OutputIdentitySha256, CancellationToken.None);
+            using var stored = await provider.GetRequiredService<SiloTestStore>()
+                .OpenVersionAsync(locator.Key, locator.VersionId, CancellationToken.None);
+            Assert.AreEqual(SiloOpenStatus.Found, stored.Status);
+            using var buffer = new MemoryStream();
+            await stored.Content!.CopyToAsync(buffer);
+            var corrupted = buffer.ToArray();
             corrupted[100] ^= 1;
-            await File.WriteAllBytesAsync(path, corrupted);
+            var objects = provider.GetRequiredService<SiloTestStore>();
+            objects.ReadContentOverride = version => version == locator ? new MemoryStream(corrupted, writable: false) : null;
             await TimeLapseAccessTests.VerifyCorruptMediaAsync(store, daily);
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
+    [TestCategory("Unit")]
+    public async Task FrozenInputReopensThroughVerifiedCacheAndNamesTheExactUnavailableSource()
+    {
+        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-restore");
+        try
+        {
+            using var provider = Provider(root, missingEncoder: true);
+            var (occurrence, _) = await CaptureAsync(provider);
+            var options = provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value;
+            var store = provider.GetRequiredService<SqliteTimeLapseStore>();
+            using var lease = await store.AcquireWorkerAsync(CancellationToken.None);
+            await store.EnqueueAsync(occurrence, options.TimeLapses.Freeze(Configuration()), [], CancellationToken.None);
+            var job = await store.ClaimAsync(CancellationToken.None);
+            Assert.IsNotNull(job);
+            var reader = provider.GetRequiredService<TimeLapseSourceReader>();
+            var plan = await reader.FreezeAsync(job, CancellationToken.None);
+            var raw = plan.Sources[0];
+            var revision = CaptureContractJson.ComputeDescriptorSha256(raw.Descriptor);
+            var objects = provider.GetRequiredService<SiloTestStore>();
+            var locator = await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, raw.Descriptor.Artifact.ArtifactId,
+                revision, CancellationToken.None);
+            var bulkInput = plan.Sources[1].Descriptor;
+            var bulkLocator = await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, bulkInput.Artifact.ArtifactId,
+                CaptureContractJson.ComputeDescriptorSha256(bulkInput), CancellationToken.None);
+            using var bulkPayload = await objects.OpenVersionAsync(bulkLocator.Key, bulkLocator.VersionId, CancellationToken.None);
+            using var buffer = new MemoryStream();
+            await bulkPayload.Content!.CopyToAsync(buffer, CancellationToken.None);
+            var bulkBytes = buffer.ToArray();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            objects.ReadContentOverride = candidate => candidate == bulkLocator ? new GatedRestoreStream(bulkBytes, entered, resume) : null;
+            var restore = provider.GetRequiredService<ICameraAgentSiloRestore>();
+            var request = new CameraAgentSiloRestoreRequest(new(ArtifactId: bulkInput.Artifact.ArtifactId));
+            var preview = await restore.PlanAsync(request, deadline.Token);
+            var bulk = restore.ExecuteAsync(new(request with { Cursor = preview.Page }, preview.SelectionSha256, preview.AvailabilitySha256),
+                deadline.Token).AsTask();
+            await entered.Task.WaitAsync(deadline.Token);
+            var timeLapse = reader.RestoreAsync(raw, deadline.Token).AsTask();
+            Assert.IsFalse(timeLapse.IsCompleted, "The existing time-lapse input read shares the active restore transfer gate.");
+            resume.SetResult();
+            var restored = await timeLapse;
+            Assert.AreEqual("complete", (await bulk).State);
+            objects.ReadContentOverride = null;
+            Assert.AreEqual(raw.Descriptor.Artifact.ChecksumSha256, ProcessingIdentity.ComputePayloadSha256(restored.Payload));
+            var read = objects.BytesServed(locator.Key);
+            var reused = await reader.RestoreAsync(raw, CancellationToken.None);
+            CollectionAssert.AreEqual(restored.Payload.ToArray(), reused.Payload.ToArray());
+            Assert.AreEqual(read, objects.BytesServed(locator.Key));
+
+            var missing = plan.Sources[2];
+            var missingId = missing.Descriptor.Artifact.ArtifactId;
+            var missingRevision = CaptureContractJson.ComputeDescriptorSha256(missing.Descriptor);
+            objects.Delete(await SiloInfrastructureFixture.ReadLocalLocatorAsync(provider, missingId, missingRevision, CancellationToken.None));
+            var refused = await Assert.ThrowsExactlyAsync<TimeLapseInputUnavailableException>(() =>
+                reader.RestoreAsync(missing, CancellationToken.None).AsTask());
+            Assert.AreEqual($"timelapse.input-unavailable:{missingId:N}/{missingRevision}/missing", refused.ReasonCode);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private sealed class GatedRestoreStream(byte[] bytes, TaskCompletionSource entered, TaskCompletionSource resume)
+        : MemoryStream(bytes, writable: false)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            entered.TrySetResult();
+            await resume.Task.WaitAsync(cancellationToken);
+            return await base.ReadAsync(buffer, cancellationToken);
+        }
     }
 
     [TestMethod]
@@ -161,61 +243,16 @@ public sealed class TimeLapseGenerationTests
         finally { Directory.Delete(root, true); }
     }
 
-    [TestMethod]
-    [TestCategory("Manual")]
-    public async Task ZeroNineStoredJobResumesAndProducesItsOriginalFrames()
-    {
-        if (!OperatingSystem.IsLinux() || !File.Exists("/usr/bin/ffmpeg")) Assert.Inconclusive("Requires qualified Linux FFmpeg.");
-        var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-video-upgrade-native");
-        try
-        {
-            await SqliteTimeLapseStoreTests.RestoreZeroNineAsync(root);
-            using var provider = Provider(root);
-            var (_, captures) = await CaptureAsync(provider);
-            var store = provider.GetRequiredService<SqliteTimeLapseStore>();
-            using var lease = await store.AcquireWorkerAsync(CancellationToken.None);
-            var job = await store.ClaimAsync(CancellationToken.None);
-            Assert.IsNotNull(job);
-            var capability = await provider.GetRequiredService<HVO.SkyMonitor.Video.FFmpeg.FFmpegTimeLapseEncoder>()
-                .QualifyAsync(HVO.SkyMonitor.Video.FFmpeg.TimeLapseEncoderProfile.Software, CancellationToken.None);
-            Assert.IsTrue(capability.Available, capability.ReasonCode);
-            await provider.GetRequiredService<TimeLapseGenerator>().RunAsync(job, CancellationToken.None);
-            var day = await store.GetDayAsync(job.Window.ReportingPeriod.ReportDate, CancellationToken.None);
-            Assert.AreEqual(CameraAgentTimeLapseState.Produced, day.Jobs.Single().State);
-            var product = day.Products.Single();
-            Assert.AreEqual(job.Preset.IdentitySha256, product.PresetIdentitySha256);
-            CollectionAssert.AreEqual(captures.Select(capture => capture.Manifest.Descriptor.Artifact.ArtifactId).ToArray(),
-                product.Frames.Select(frame => frame.ArtifactId).ToArray());
-            using var file = await store.OpenVideoAsync(product.ProductId, CancellationToken.None);
-            Assert.IsNotNull(file);
-            Assert.IsGreaterThan(1000L, file.Length);
-            var plan = await store.GetPlanAsync(job.JobId, CancellationToken.None);
-            Assert.IsNotNull(plan);
-            var source = await provider.GetRequiredService<TimeLapseSourceReader>().RestoreAsync(plan.Sources[0], CancellationToken.None);
-            var size = TimeLapseFrameRenderer.Fit(source.Layout!.Width, source.Layout.Height, job.Preset.MaximumDimension);
-            var daytime = provider.GetRequiredService<TimeLapseSourceReader>().IsDaytime(job, source.ObservationStartedUtc!.Value);
-            var original = TimeLapseFrameRenderer.Render([source], job.Preset.Rig, job.Preset.Frames, daytime, size.Width, size.Height,
-                rendererVersion: TimeLapseFrameRenderer.LegacyVersion);
-            Assert.AreEqual(original.RenderingIdentitySha256, product.Frames[0].RenderingIdentitySha256);
-            Assert.AreNotEqual(TimeLapseFrameRenderer.Render([source], job.Preset.Rig, job.Preset.Frames, daytime, size.Width, size.Height)
-                .RenderingIdentitySha256, product.Frames[0].RenderingIdentitySha256);
-            Console.WriteLine(FormattableString.Invariant($"Upgrade fixture: {captures.Length} sources, {product.Frames.Count} frames, {file.Length} MP4 bytes, {product.Encoding.PayloadSha256}"));
-            await TimeLapseAccessTests.VerifyActualMediaAsync(store, product);
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
     private static ServiceProvider Provider(string root, bool missingEncoder = false, int? saturationGate = null, long publicationBudget = 32L * 1024 * 1024 * 1024,
         ObservingDayCalendar? calendar = null, int compression = 180, ObservatoryLocation? observatory = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<TimeProvider>(new NightlyClock(NightlyProductFixture.DayEndUtc.AddMinutes(10)));
-        services.AddCameraAgentInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        services.AddSiloTestInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["CameraAgent:RawIngressRoot"] = root,
             ["CameraAgent:RawIngressReserveBytes"] = "0",
-            ["CameraAgent:CaptureDistribution:UploadEnabled"] = "false",
             ["CameraAgent:TimeLapses:Enabled"] = "true",
             ["CameraAgent:TimeLapses:Timing:Compression"] = compression.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["CameraAgent:TimeLapses:RigProfileSha256"] = RigProjectionContextFactory.CreateProfileHashSha256(Rig()),
@@ -263,6 +300,7 @@ public sealed class TimeLapseGenerationTests
                 { AcquisitionTiming = new(utc, utc.Add(exposure), utc.Add(exposure)) }, utc, exposure, exposure), CancellationToken.None))!;
             Assert.IsNotNull(receipts[index]);
         }
+        await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, CancellationToken.None);
         return (occurrence, receipts);
     }
 

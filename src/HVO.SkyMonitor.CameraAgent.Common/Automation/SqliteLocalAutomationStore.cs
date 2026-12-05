@@ -38,6 +38,10 @@ public interface ILocalAutomationStore
     /// <summary>The complete operator projection, including the registry and the next-run calendar.</summary>
     ValueTask<LocalAutomationOperatorState> GetStateAsync(CancellationToken cancellationToken);
 
+    /// <summary>Reads the retained definition and its schedule cursor for a prospective edit.</summary>
+    ValueTask<LocalAutomationRunnerEntry?> ReadDefinitionForPreviewAsync(string definitionId, CancellationToken cancellationToken)
+        => ValueTask.FromResult<LocalAutomationRunnerEntry?>(null);
+
     /// <summary>Records a new immutable revision of one definition.</summary>
     ValueTask<LocalAutomationCommandResult> SaveAsync(
         LocalAutomationSaveRequest request,
@@ -263,6 +267,8 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
     /// operator read that arrives before the runner's hosted start still sees a valid store rather
     /// than a missing-table failure.
     /// </summary>
+    private const int ApplicationId = 0x48564155; // HVAU
+
     private async ValueTask EnsureSchemaAsync(
         SqliteConnection connection,
         bool settleInterruptedRuns,
@@ -279,50 +285,14 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
                 .Select(item => item.Request.AutomationRunKey).OfType<string>().Distinct(StringComparer.Ordinal).ToArray()
             : [];
         using var transaction = BeginImmediate(connection);
-        var version = await ReadUserVersionAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        if (version > LocalAutomationContract.CurrentSchemaVersion)
+        if (Sqlite.SqliteSchemaBaseline.NeedsCreation(connection, transaction, "Local automation",
+                LocalAutomationContract.CurrentSchemaVersion, ApplicationId))
         {
-            throw new InvalidDataException(
-                $"Local automation schema {version} is newer than supported schema "
-                + $"{LocalAutomationContract.CurrentSchemaVersion}.");
-        }
-        if (version == 0)
-        {
-            var objectCount = await ScalarLongAsync(
-                connection,
-                transaction,
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%';",
-                cancellationToken).ConfigureAwait(false);
-            if (objectCount != 0)
-            {
-                throw new InvalidDataException(
-                    "Local automation storage exists without a schema version; archive the database "
-                    + "before starting this CameraAgent.");
-            }
             await ExecuteAsync(connection, transaction, SchemaSql, cancellationToken).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction, ScriptStopAuditSchemaSql, cancellationToken).ConfigureAwait(false);
-            await ExecuteAsync(
-                connection,
-                transaction,
-                $"PRAGMA user_version = {LocalAutomationContract.CurrentSchemaVersion};",
-                cancellationToken).ConfigureAwait(false);
-        }
-        else if (version == 3)
-        {
-            // Only the known predecessor is a supported forward input. Do not bless a drifted store.
-            var predecessorObjects = await ScalarLongAsync(connection, transaction,
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%';", cancellationToken).ConfigureAwait(false);
-            if (predecessorObjects != 8)
-                throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted.");
-            await ExecuteAsync(connection, transaction, ScriptStopAuditSchemaSql, cancellationToken).ConfigureAwait(false);
             await ExecuteAsync(connection, transaction,
-                $"PRAGMA user_version = {LocalAutomationContract.CurrentSchemaVersion};", cancellationToken).ConfigureAwait(false);
-        }
-        else if (version != LocalAutomationContract.CurrentSchemaVersion)
-        {
-            throw new InvalidDataException(
-                $"Local automation schema {version} is unsupported; archive the database and complete an "
-                + "explicit state-disposition procedure before starting this CameraAgent.");
+                Sqlite.SqliteSchemaBaseline.Stamp(LocalAutomationContract.CurrentSchemaVersion, ApplicationId),
+                cancellationToken).ConfigureAwait(false);
         }
         var schemaObjects = await ScalarLongAsync(
             connection,
@@ -331,7 +301,7 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
             cancellationToken).ConfigureAwait(false);
         if (schemaObjects != ExpectedSchemaObjectCount)
         {
-            throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted.");
+            throw new InvalidDataException("Local automation SQLite schema is incomplete or drifted; fresh install required.");
         }
         var integrity = await ScalarStringAsync(
             connection, transaction, "PRAGMA integrity_check;", cancellationToken).ConfigureAwait(false);
@@ -390,6 +360,31 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         }
     }
 
+
+    public async ValueTask<LocalAutomationRunnerEntry?> ReadDefinitionForPreviewAsync(
+        string definitionId, CancellationToken cancellationToken)
+    {
+        using var operation = RetainOperationAuthority();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await EnsureSchemaAsync(connection, settleInterruptedRuns: false, cancellationToken).ConfigureAwait(false);
+            using var transaction = BeginRead(connection);
+            var record = await ReadDefinitionAsync(connection, transaction, definitionId, cancellationToken).ConfigureAwait(false);
+            if (record is null)
+            {
+                return null;
+            }
+            var progress = await ReadProgressAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            progress.TryGetValue(definitionId, out var value);
+            return new(record.Definition, record.Version, record.RevisionSha256, value.LastOccurrenceUtc, value.LastCaptureSequence);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     public async ValueTask<LocalAutomationCommandResult> SaveAsync(
         LocalAutomationSaveRequest request,
@@ -819,7 +814,7 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
             // Only a definition's first save asks its registered task for a phase origin. The command
             // hash excludes the epoch and a replay returned above, so a retried save stays identical.
             var initialEpoch = _registry.ResolveInitialTriggerEpoch(definition, epoch);
-            if (!IsInitialTriggerEpoch(initialEpoch, epoch, definition))
+            if (!LocalAutomationSchedule.IsInitialTriggerEpoch(initialEpoch, epoch, definition))
             {
                 return await RejectAsync(
                     connection, transaction, LocalAutomationCommandStatus.Invalid,
@@ -1287,20 +1282,23 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         // be reported as having never run.
         var lastRuns = await ReadLatestRunsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         var histories = await ReadRevisionsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        var now = Now();
         var states = new List<LocalAutomationDefinitionState>(definitions.Count);
         var calendar = new List<LocalAutomationCalendarEntry>(definitions.Count);
         foreach (var record in definitions)
         {
             progress.TryGetValue(record.Definition.DefinitionId, out var value);
+            var rejection = LocalAutomationDefinitionValidator.Validate(record.Definition) ?? _registry.Validate(record.Definition);
+            var runnable = record.Definition.Enabled && rejection is null;
             var periodic = record.Definition.TriggerKind == LocalAutomationTriggerKind.Periodic;
-            var windowPlan = record.Definition.Enabled && record.Definition.TriggerKind == LocalAutomationTriggerKind.SourceWindowClosed
+            var windowPlan = runnable && record.Definition.TriggerKind == LocalAutomationTriggerKind.SourceWindowClosed
                 ? _windowPlanner?.Resolve(new(record.Definition, record.Version, record.RevisionSha256,
-                    value.LastOccurrenceUtc, value.LastCaptureSequence), Now()) : null;
-            var nextRunUtc = periodic && record.Definition.Enabled
+                    value.LastOccurrenceUtc, value.LastCaptureSequence), now) : null;
+            var nextRunUtc = periodic && runnable
                 ? LocalAutomationSchedule.NextPeriodicDueUtc(
                     record.Definition.TriggerEpochUtc, record.Definition.TriggerInterval, value.LastOccurrenceUtc)
                 : windowPlan?.NextOccurrence?.ScheduledForUtc;
-            var nextCapture = record.Definition.TriggerKind == LocalAutomationTriggerKind.CaptureRelative && record.Definition.Enabled
+            var nextCapture = record.Definition.TriggerKind == LocalAutomationTriggerKind.CaptureRelative && runnable
                 ? LocalAutomationSchedule.NextCaptureSequence(
                     record.Definition.TriggerInterval, value.LastCaptureSequence)
                 : null;
@@ -1318,6 +1316,8 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
                 lastRun,
                 history ?? [])
             {
+                RegistryRejection = rejection,
+                SupportsRunNow = runnable && _registry.SupportsRunNow(record.Definition),
                 NextOccurrence = windowPlan?.NextOccurrence,
                 WindowUnavailableReasonCode = windowPlan?.UnavailableReasonCode ??
                     (record.Definition.SourceWindow is not null && _windowPlanner is null ? "automation.window-planner-unavailable" : null)
@@ -1335,7 +1335,7 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         }
         return new LocalAutomationOperatorState(
             storeVersion,
-            Now(),
+            now,
             observedCaptureSequence,
             _registry.Describe(),
             states,
@@ -1344,6 +1344,8 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
             runs)
         {
             ActiveRuns = activeRuns,
+            RetryableSourceWindowRunKeys = await ProjectRetryableSourceWindowRunsAsync(
+                connection, transaction, definitions, runs, activeRuns, now, cancellationToken).ConfigureAwait(false),
             RunningRunCount = checked((int)await ScalarLongAsync(connection, transaction,
                 "SELECT COUNT(*) FROM automation_runs WHERE outcome = 'Running';", cancellationToken).ConfigureAwait(false)),
             QueuedRunCount = checked((int)await ScalarLongAsync(connection, transaction,
@@ -1638,6 +1640,9 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         // Re-checked on every open rather than once per process: a sidecar can be replaced with a link
         // between opens, and the WAL and shared-memory files carry committed data just as the database does.
         EnsureDatabaseFilesArePhysical(path);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_schemaReady)
+            Sqlite.SqliteSchemaBaseline.CheckBeforeOpen(path, "Local automation", LocalAutomationContract.CurrentSchemaVersion, ApplicationId, _options.RawIngressSqliteBusyTimeoutSeconds);
         var connection = new SqliteConnection(ResolveConnectionString());
         await Sqlite.SqliteConnectionConfigurationGate.OpenAndConfigureAsync(
             connection,
@@ -1721,18 +1726,6 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
 
     private static DateTimeOffset Truncate(DateTimeOffset value)
         => new(value.UtcDateTime.AddTicks(-(value.UtcDateTime.Ticks % TimeSpan.TicksPerMillisecond)), TimeSpan.Zero);
-
-    /// <summary>
-    /// A resolved phase origin is a millisecond-truncated UTC instant at or after now. A periodic
-    /// origin also lies within one interval of now, which expresses every phase while keeping the
-    /// first occurrence bounded; any other trigger keeps the save instant.
-    /// </summary>
-    private static bool IsInitialTriggerEpoch(
-        DateTimeOffset epochUtc, DateTimeOffset nowUtc, LocalAutomationDefinition definition)
-        => epochUtc.Offset == TimeSpan.Zero && epochUtc == Truncate(epochUtc) && epochUtc >= nowUtc &&
-           (definition.TriggerKind == LocalAutomationTriggerKind.Periodic
-               ? epochUtc - nowUtc < TimeSpan.FromSeconds(definition.TriggerInterval)
-               : epochUtc == nowUtc);
 
     /// <summary>Trims to the stored bound without splitting a surrogate pair.</summary>
     private static string Bound(string value)
@@ -1818,13 +1811,6 @@ public sealed partial class SqliteLocalAutomationStore : ILocalAutomationStore, 
         }
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
     }
-
-    private static async ValueTask<long> ReadUserVersionAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-        => await ScalarLongAsync(connection, transaction, "PRAGMA user_version;", cancellationToken)
-            .ConfigureAwait(false);
 
     private static readonly Action<ILogger, int, Exception?> RunsSettled =
         LoggerMessage.Define<int>(

@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.Imaging;
@@ -66,63 +69,72 @@ public static class Linear16ReferenceCalibration
         ValidateCompatible(light, dark, nameof(dark));
         ValidateCompatible(light, flat, nameof(flat));
         ValidateCompatible(light, defectMask, nameof(defectMask));
-        var lightExposureTicks = (ulong)parameters.LightExposure.Ticks;
-        var flatExposureTicks = (ulong)parameters.FlatExposure.Ticks;
         var darkExposureTicks = (ulong)parameters.DarkExposure.Ticks;
-        var maximumRoundedNumerator = ulong.MaxValue - darkExposureTicks / 2;
-        var lightScaleFitsUInt64 = lightExposureTicks <= maximumRoundedNumerator / ushort.MaxValue;
-        var flatScaleFitsUInt64 = flatExposureTicks <= maximumRoundedNumerator / ushort.MaxValue;
-
-        var output = new byte[checked(light.Width * light.Height * 2)];
+        var lightScale = new DarkScale((ulong)parameters.LightExposure.Ticks, darkExposureTicks);
+        var flatScale = new DarkScale((ulong)parameters.FlatExposure.Ticks, darkExposureTicks);
+        var flatNormalization = (uint)parameters.FlatNormalizationAdu;
+        var width = light.Width;
+        var height = light.Height;
+        var rowBytes = checked(width * sizeof(ushort));
+        var lightBytes = light.PixelData.Span;
+        var biasBytes = bias.PixelData.Span;
+        var darkBytes = dark.PixelData.Span;
+        var flatBytes = flat.PixelData.Span;
+        var maskBytes = defectMask.PixelData.Span;
+        var output = new byte[checked(rowBytes * height)];
+        var outputBytes = output.AsSpan();
         var defectCount = 0;
-        for (var y = 0; y < light.Height; y++)
+        for (var y = 0; y < height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            for (var x = 0; x < light.Width; x++)
+            var lightRow = new SampleRow(lightBytes.Slice(y * light.StrideBytes, rowBytes));
+            var biasRow = new SampleRow(biasBytes.Slice(y * bias.StrideBytes, rowBytes));
+            var darkRow = new SampleRow(darkBytes.Slice(y * dark.StrideBytes, rowBytes));
+            var flatRow = new SampleRow(flatBytes.Slice(y * flat.StrideBytes, rowBytes));
+            var maskRow = new SampleRow(maskBytes.Slice(y * defectMask.StrideBytes, rowBytes));
+            var outputRow = outputBytes.Slice(y * rowBytes, rowBytes);
+            var outputSamples = BitConverter.IsLittleEndian ? MemoryMarshal.Cast<byte, ushort>(outputRow) : default;
+            for (var x = 0; x < width; x++)
             {
-                var outputOffset = checked((y * light.Width + x) * 2);
-                if (Read(defectMask, x, y) != 0)
+                if (maskRow[x] != 0)
                 {
                     defectCount++;
                     continue;
                 }
 
-                var biasValue = Read(bias, x, y);
-                var darkSignal = Math.Max(0L, Read(dark, x, y) - biasValue);
-                var scaledDark = ScaleRounded(
-                    (ulong)darkSignal,
-                    lightExposureTicks,
-                    darkExposureTicks,
-                    lightScaleFitsUInt64);
-                var flatDark = ScaleRounded(
-                    (ulong)darkSignal,
-                    flatExposureTicks,
-                    darkExposureTicks,
-                    flatScaleFitsUInt64);
-                var flatAfterBias = Math.Max(0L, (long)Read(flat, x, y) - biasValue);
-                var flatSignal = flatDark >= (ulong)flatAfterBias ? 0 : flatAfterBias - (long)flatDark;
-                if (flatSignal <= 0)
+                var biasValue = biasRow[x];
+                var darkSignal = (uint)Math.Max(0, darkRow[x] - biasValue);
+                var scaledDark = 0UL;
+                var flatDark = 0UL;
+                if (darkSignal != 0)
+                {
+                    scaledDark = lightScale.Apply(darkSignal);
+                    flatDark = flatScale.Apply(darkSignal);
+                }
+
+                var flatAfterBias = (uint)Math.Max(0, flatRow[x] - biasValue);
+                if (flatDark >= flatAfterBias)
                 {
                     throw new InvalidDataException("The corrected flat response must be positive at every usable sample.");
                 }
 
-                var lightAfterBias = Math.Max(0L, (long)Read(light, x, y) - biasValue);
-                var lightSignal = scaledDark >= (ulong)lightAfterBias ? 0 : lightAfterBias - (long)scaledDark;
-                var corrected = DivideRoundedFast(
-                    checked((ulong)lightSignal * parameters.FlatNormalizationAdu),
-                    (ulong)flatSignal);
-                Write(output, outputOffset, (ushort)Math.Min(corrected, ushort.MaxValue));
+                var flatSignal = flatAfterBias - (uint)flatDark;
+                var lightAfterBias = (uint)Math.Max(0, lightRow[x] - biasValue);
+                var lightSignal = scaledDark >= lightAfterBias ? 0 : lightAfterBias - (uint)scaledDark;
+                // Even the maximum rounded numerator, 65535² + 32767, fits in UInt32.
+                var corrected = (lightSignal * flatNormalization + (flatSignal >> 1)) / flatSignal;
+                WriteSample(outputRow, outputSamples, x, (ushort)Math.Min(corrected, ushort.MaxValue));
             }
         }
 
         if (defectCount > 0)
         {
-            ReplaceDefects(output, defectMask, light.PixelFormat, light.Width, light.Height, cancellationToken);
+            ReplaceDefects(outputBytes, maskBytes, defectMask.StrideBytes, light.PixelFormat, width, height, cancellationToken);
         }
         return new Linear16CalibrationResult(
-            light.Width,
-            light.Height,
-            checked(light.Width * 2),
+            width,
+            height,
+            rowBytes,
             light.PixelFormat,
             output,
             defectCount,
@@ -130,8 +142,9 @@ public static class Linear16ReferenceCalibration
     }
 
     private static void ReplaceDefects(
-        byte[] output,
-        Linear16Frame defectMask,
+        Span<byte> output,
+        ReadOnlySpan<byte> mask,
+        int maskStride,
         CameraPixelFormat format,
         int width,
         int height,
@@ -139,12 +152,16 @@ public static class Linear16ReferenceCalibration
     {
         var distance = format == CameraPixelFormat.BayerRggb16 ? 2 : 1;
         ReadOnlySpan<(int X, int Y)> directions = [(distance, 0), (-distance, 0), (0, distance), (0, -distance)];
+        var rowBytes = width * sizeof(ushort);
+        var outputSamples = BitConverter.IsLittleEndian ? MemoryMarshal.Cast<byte, ushort>(output) : default;
         for (var y = 0; y < height; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var maskRow = new SampleRow(mask.Slice(y * maskStride, rowBytes));
+            var outputRowOffset = y * width;
             for (var x = 0; x < width; x++)
             {
-                if (Read(defectMask, x, y) == 0)
+                if (maskRow[x] == 0)
                 {
                     continue;
                 }
@@ -154,12 +171,20 @@ public static class Linear16ReferenceCalibration
                 {
                     var neighborX = x + direction.X;
                     var neighborY = y + direction.Y;
-                    if (neighborX < 0 || neighborX >= width || neighborY < 0 || neighborY >= height ||
-                        Read(defectMask, neighborX, neighborY) != 0)
+                    if ((uint)neighborX >= (uint)width || (uint)neighborY >= (uint)height)
                     {
                         continue;
                     }
-                    total += ReadPacked(output, width, neighborX, neighborY);
+
+                    var neighborMask = direction.Y == 0
+                        ? maskRow
+                        : new SampleRow(mask.Slice(neighborY * maskStride, rowBytes));
+                    if (neighborMask[neighborX] != 0)
+                    {
+                        continue;
+                    }
+
+                    total += ReadSample(output, outputSamples, neighborY * width + neighborX);
                     count++;
                 }
                 if (count == 0)
@@ -168,7 +193,7 @@ public static class Linear16ReferenceCalibration
                         "A marked defect has no compatible replacement neighbors.");
                 }
                 var replacement = (ushort)((total + count / 2) / count);
-                Write(output, checked((y * width + x) * 2), replacement);
+                WriteSample(output, outputSamples, outputRowOffset + x, replacement);
             }
         }
     }
@@ -214,45 +239,92 @@ public static class Linear16ReferenceCalibration
         }
     }
 
-    private static ushort Read(Linear16Frame frame, int x, int y)
+    private readonly ref struct SampleRow
     {
-        var offset = checked(y * frame.StrideBytes + x * 2);
-        var span = frame.PixelData.Span;
-        return (ushort)(span[offset] | span[offset + 1] << 8);
-    }
+        private readonly ReadOnlySpan<byte> _bytes;
+        private readonly ReadOnlySpan<ushort> _samples;
 
-    private static ushort ReadPacked(byte[] frame, int width, int x, int y)
-    {
-        var offset = checked((y * width + x) * 2);
-        return (ushort)(frame[offset] | frame[offset + 1] << 8);
-    }
-
-    private static ulong DivideRoundedFast(ulong numerator, ulong denominator)
-        => (numerator + denominator / 2) / denominator;
-
-    private static ulong ScaleRounded(
-        ulong value,
-        ulong numerator,
-        ulong denominator,
-        bool fitsUInt64)
-        => fitsUInt64
-            ? DivideRoundedFast(value * numerator, denominator)
-            : DivideRounded((UInt128)value * numerator, denominator);
-
-    private static ulong DivideRounded(UInt128 numerator, ulong denominator)
-    {
-        var quotient = numerator / denominator;
-        var remainder = numerator % denominator;
-        if (remainder >= ((UInt128)denominator + 1) / 2)
+        public SampleRow(ReadOnlySpan<byte> bytes)
         {
-            quotient++;
+            _bytes = bytes;
+            _samples = BitConverter.IsLittleEndian ? MemoryMarshal.Cast<byte, ushort>(bytes) : default;
         }
-        return quotient > ulong.MaxValue ? ulong.MaxValue : (ulong)quotient;
+
+        public ushort this[int index] => ReadSample(_bytes, _samples, index);
     }
 
-    private static void Write(byte[] destination, int offset, ushort value)
+    private static ushort ReadSample(ReadOnlySpan<byte> bytes, ReadOnlySpan<ushort> samples, int index)
+        => BitConverter.IsLittleEndian
+            ? samples[index]
+            : BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(index * sizeof(ushort)));
+
+    private static void WriteSample(Span<byte> bytes, Span<ushort> samples, int index, ushort value)
     {
-        destination[offset] = (byte)value;
-        destination[offset + 1] = (byte)(value >> 8);
+        if (BitConverter.IsLittleEndian)
+        {
+            samples[index] = value;
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.Slice(index * sizeof(ushort)), value);
+        }
+    }
+
+    private readonly struct DarkScale
+    {
+        private readonly ulong _numerator;
+        private readonly ulong _denominator;
+        private readonly ulong _roundingOffset;
+        private readonly bool _isIntegral;
+        private readonly bool _fitsUInt32;
+        private readonly bool _fitsUInt64;
+
+        public DarkScale(ulong numerator, ulong denominator)
+        {
+            // Reduction preserves the exact ratio, including ties, and lets ordinary exposure ratios use UInt32.
+            var divisor = GreatestCommonDivisor(numerator, denominator);
+            _numerator = numerator / divisor;
+            _denominator = denominator / divisor;
+            _roundingOffset = _denominator >> 1;
+            _fitsUInt32 = _denominator <= uint.MaxValue &&
+                _numerator <= (uint.MaxValue - _roundingOffset) / ushort.MaxValue;
+            _fitsUInt64 = _numerator <= (ulong.MaxValue - _roundingOffset) / ushort.MaxValue;
+            _isIntegral = _denominator == 1 && _fitsUInt64;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ulong Apply(uint value)
+        {
+            if (_isIntegral)
+            {
+                // Equal exposures reduce to 1/1.
+                return value * _numerator;
+            }
+            if (_fitsUInt32)
+            {
+                return (value * (uint)_numerator + (uint)_roundingOffset) / (uint)_denominator;
+            }
+            if (_fitsUInt64)
+            {
+                return (value * _numerator + _roundingOffset) / _denominator;
+            }
+
+            return ApplyWide(value);
+        }
+
+        private ulong ApplyWide(uint value)
+        {
+            var quotient = ((UInt128)value * _numerator + _roundingOffset) / _denominator;
+            return quotient > ulong.MaxValue ? ulong.MaxValue : (ulong)quotient;
+        }
+
+        private static ulong GreatestCommonDivisor(ulong first, ulong second)
+        {
+            while (second != 0)
+            {
+                (first, second) = (second, first % second);
+            }
+            return first;
+        }
     }
 }

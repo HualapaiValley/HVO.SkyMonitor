@@ -258,6 +258,20 @@ public sealed partial class ArchiveCard : SiteTimeComponent
             {
                 return "Processing could not create a displayable image";
             }
+            if (reasons.Contains("PreviewBoundsExceeded", StringComparer.Ordinal))
+            {
+                return "The preview exceeds safe display limits";
+            }
+            if (reasons.Contains("ArtifactInvalid", StringComparer.Ordinal))
+            {
+                return "The produced artifact failed validation";
+            }
+            if (reasons.Contains("PolicyExpired", StringComparer.Ordinal))
+            {
+                return reasons.Contains("ArtifactUnavailable", StringComparer.Ordinal)
+                    ? "Preview unavailable"
+                    : "Preview expired by storage policy";
+            }
             if (reasons.Contains("ProcessingSkipped", StringComparer.Ordinal))
             {
                 return "Image processing was skipped";

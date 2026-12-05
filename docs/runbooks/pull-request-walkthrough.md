@@ -74,8 +74,8 @@ Plus the focused tests for what changed. A PR that touches the shared
 dependency graph, CI control, or a shell library additionally runs the gates
 that graph feeds: the category audit, `scripts/test:ci-classification`,
 `scripts/ci:shell-syntax`, `scripts/docs:audit-operations`, and, when
-behaviour could move, the Integration selection locally. Record what you ran
-and the numbers in the PR body; "tests pass" without counts is not evidence.
+behaviour could move, the Integration selection locally. Record commands and
+outcomes in the PR body. Link the [generated discovery report or TRX evidence](ci-pipeline.md#categories).
 
 ## 4. Open the draft
 
@@ -86,9 +86,9 @@ gh pr create --draft --base development/v1 --title '<sentence>' --body '<see tem
 
 The body follows `.github/PULL_REQUEST_TEMPLATE/development-v1.md`: the issue,
 what changed and why, exclusions, local validation with numbers, the review
-level and the lens the reviewer should apply. Drafts run hosted Preflight only;
-the self-hosted Build and Unit job waits until the PR is ready, so review
-happens before the expensive check, not after.
+level and the lens the reviewer should apply. Drafts run hosted Wave 4 Contracts
+and Preflight only. The self-hosted Build and Unit job waits until the PR is
+ready, so review happens before the expensive check.
 
 ## 5. Review
 
