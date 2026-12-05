@@ -12,9 +12,151 @@ Centered publication has its own clock starting at committed window closure.
 
 The [installed ServerGC requalification][installed-server-gc] covers the
 sustained ISS-only W1/W2 workload after the Silo and centered-stack
-remediations. The short installed runs and code audit below document the
-earlier gap. The integrated full-population, degraded-input and ordinary
-contention claims still require their own qualification.
+remediations. The [combined installed Linux x64 qualification][combined-qual]
+now adds 16 AB/BA counterbalanced interleaved paired W1/W2 measurements (two
+independent Before and two independent After repeat runs on all four arms:
+`W1 baseline`, `W1 satellite`, `W2 baseline`, and `W2 satellite`; R1 ran
+`After -> Before` and R2 ran `Before -> After` across all four arms; measured
+at candidate `candidateCommit` `4c3dc97d68f08f8425c7c50b72ef0236b0d38c68`
+with `src/` tree `6692f85c4846ae5a2464174d77c19dbbe7570710` and `tests/` tree
+`e4a2ecdc2c206980e45000d9bf24b12824265cd9`—subsequent documentation-only commits
+leave both `src/` and `tests/` byte-identical—against merge-base
+`95edbac409ad540daa93d2773e90aecf3f486562` with unmodified `src/` tree
+`0f37b09c3f18c2156e81d621d3a612b83eda20d8` and 8-file integration-test overlay
+`tests/` tree `1977acdbad5599ec0cddce6aa350dfbbba58efa3`) running
+**in-process** `CameraAgent` (`CameraAgentIntegrationFixture` + synthetic
+`VirtualSkyCameraModule`, `DOTNET_gcServer=1`) against a disposable **stock
+Docker Silo** container (`MINIO_FS_OSYNC=on`), a **seeded synthetic
+`16,754`-object orbital population** expanded from the retained 6-object
+fixture (`tests/fixtures/orbital-prediction-v1/virtual-camera/snapshots/six-facts`,
+`PopulationSeed = 139504`, `TrainSize = 48`), crowded-sky
+64-track/48-candidate limits, six deliberately degraded exposures, and ordinary
+retention/refresh/planning contention—along with the atomic batch-reservation
+fix that eliminated crowded-sky timing overruns and healthy strict misses
+across all four arms:
+- `W1 baseline`: timing overruns and installed strict misses dropped from
+  `0/25` / `2/25` Before (crowded-sky max `4.794 s` / `6.006 s`) to `0/25`
+  timing overruns and `0/25` strict misses in both After runs (crowded-sky max
+  `1.830 s` / `1.750 s`, process CPU down from `153.04 s` / `157.53 s` to
+  `114.30 s` / `114.59 s`, mean allocations down from `23.53` to `22.12 GiB`).
+- `W1 satellite`: Before R1 had `0/19` healthy timing overruns and `0/19`
+  installed-only healthy misses, but `2/19` strict combined-with-survey healthy
+  misses (`8/25` total strict combined misses) from `2/22` **scored surveys**
+  each recording `1/131` `IncompleteInterval` batch (ordinals `6` and `20`,
+  `fullSurveyCompleteMs` `738.1 ms` and `882.7 ms` from buffer arrival, well
+  inside the deadline; `combinedWithSurveyMs` left `null` and scored as strict
+  completeness misses rather than timing overruns; R2 Before had `0/19` across
+  all three); **both After runs recorded `0/19` healthy timing overruns, `0/19`
+  installed-only healthy misses, and `0/19` strict combined-with-survey healthy
+  misses** (`19/25` complete installed and with survey; `6/25` total strict
+  misses solely from the `6` deliberately degraded exposures, which had `0/6`
+  timing overruns; `0/44` incomplete **scored** surveys After vs. `2/44` Before,
+  with `1` unscored warm-up survey at R2 ordinal `2` also recording `1/131`
+  `IncompleteInterval` on each side; crowded-sky max down from `4.244 s` /
+  `4.487 s` to `2.178 s` / `2.029 s`, managed allocations down from `50.85` /
+  `59.49 GiB` to `29.94` / `54.65 GiB`, process CPU down from `188.67 s` /
+  `181.34 s` to `181.70 s` / `160.18 s`, and `VmHWM` down from `1.048` /
+  `1.060 GiB` to `1.026` / `1.026 GiB`).
+- `W2 baseline`: timing overruns and installed strict misses dropped from
+  `2/25` / `3/25` Before (crowded-sky max `6.427 s` / `5.999 s`) to `0/25`
+  timing overruns and `0/25` strict misses in both After runs (crowded-sky max
+  down to `1.756 s` / `1.735 s`, managed allocations down from `48.35` /
+  `48.13 GiB` to `39.46` / `44.17 GiB`, process CPU down from `161.00 s` /
+  `161.34 s` to `150.12 s` / `146.84 s`).
+- `W2 satellite`: healthy timing overruns, installed-only healthy misses, and
+  strict combined-with-survey healthy misses all dropped from `5/19` / `3/19`
+  Before (`11/25` / `9/25` total strict misses) to **`0/19` across all three
+  categories in both After runs** (`19/25` complete installed and with survey,
+  `6/25` total strict misses solely from the `6` deliberately degraded
+  exposures with `0/6` timing overruns, `0/88` incomplete scored surveys across
+  all four W2 satellite runs, installed terminal max down from `9.006 s` /
+  `6.791 s` to `3.264 s` / `3.259 s`, crowded-sky max down to `2.386 s` /
+  `2.524 s`, managed allocations down from `87.05` / `70.22 GiB` to `76.95` /
+  `40.30 GiB`, and process CPU down from `314.95 s` / `251.31 s` to `230.12 s`
+  / `224.51 s`).
+
+Observed cadence, synthetic readout, throughput, and queue-age summaries are
+reported for all 16 runs in the combined report (`0.1991–0.1996 fps` observed
+arrival throughput, `4,997.5–5,019.6 ms` median next-arrival gaps,
+`61.5–114.9 ms` W1 / `638.7–754.8 ms` W2 synthetic `VirtualSkyCameraModule`
+readout medians—ending at the camera's pre-staging `ReadoutCompletedUtc`
+timestamp before wrapper buffer-delivery observation, not physical sensor
+hardware readout—and `1,341.9–3,225.1 ms` peak active queue-age resource
+watermark `oldestWorkMs`).
+Across all `16/16` runs, the timed centered window (`center = 4`, ordinals
+`2..6`) exported selected base kind **`Single`** (`CenteredViewKind.Single`)
+with contributor count **`1`** (`laterSlotState = Eligible`,
+`outcome = base-published` on baseline / `reference-layer-drawable` on
+satellite; single-exposure fallback base rather than a multi-contributor
+`Stack`). Centered instrumentation distinguishes
+two clocks—observer-polled (`75 ms` `CadencePoll` loop) centered metrics vs.
+DI-decorator pre-commit hook-clock intervals (`closureToRegistrationPickupMs`,
+`registrationWorkMs`, `settledToBasePublishStartMs`, and
+`settledJournalToBaseMs`, which do not sum identically
+to observer-polled `closureToSettledMs` or `settledToBaseMs` due to
+poll-observation offsets: e.g., `2,062.7 ms` hook-clock sum
+`closureToRegistrationPickupMs + registrationWorkMs` vs. `2,059.4 ms`
+observer-polled `closureToSettledMs`, offset `+3.3 ms`, in W2 satellite After
+R1; `settledToBasePublishStartMs` and `settledJournalToBaseMs` start at the
+pre-commit settlement hook—making `settledToBasePublishStartMs` an aggregate
+pre-publish-start interval encompassing at least the settlement commit tail,
+the 2 s `CenteredViewWindowPublicationWorker` periodic poll phase, worker queue
+wait, the `CenteredPublicationReady` readiness check, and the in-worker
+SQLite/raw reads executed before publish start
+(`ReadDueWindowPublicationsAsync`, `ReadCenteredWindowDispositionAsync` reading
+terminal disposition, and `ReadCenteredRawAsync` reopening retained raw
+evidence for the target window)—whereas observer-polled `settledToBaseMs`
+starts when the `75 ms`
+`CadencePoll` observer observes settled state, e.g., `869.8` vs. `808.8 ms` in
+W2 satellite After R1; and observer-polled `arrivalToClosureMs` ends when the
+`75 ms` poll observes committed closure, by which time post-closure registration
+may already have started)—observing `11.2–21.5 ms` for `basePublishWorkMs`
+across all eight After runs (`0/8` After watcher fallback hits; `1/8` Before on
+W1 baseline Before R1 at `observerPollWaitMs = 0.0 ms`,
+`basePublishWorkMs = 27.6 ms`) without isolating pure publisher CPU work or
+separating initial `N-2`/`N-1` reads preceding `RecordRegistrationPickup`
+(which records the first decorated read matching the target capture ID after the
+pre-commit closure hook and identifies only capture ID—not a specific slot or
+window—while `CenteredRegisteredStackRecipe` reads eligible predecessor captures
+again during stacking so subsequent predecessor reads remain inside hook-clock
+`registrationWorkMs`) from worker timer/queue wait.
+Pre-existing W1 batched-survey `IncompleteInterval` occurrences, host-dependent
+`VmHWM` headroom, all **13 `(arm, column)` `> +250 ms` centered entries (15
+individual pair deltas, 7 arm-mean deltas)** across all 16 centered columns
+(explicitly including `settledJournalToBaseMs` and `settledJournalToObserverMs`)
+under the combined report's `250 ms` rule—W1 baseline single-pair hook-clock
+`closureToRegistrationPickupMs` (`+530.2 ms` R2), aggregate pre-publish-start
+`settledToBasePublishStartMs` (`+480.0 ms` R1, largest contributor: `+480.0 ms` +
+`basePublishWorkMs` `-15.6 ms` + `durableBaseToObserverMs` `+35.5 ms` ≈
+hook-clock `settledJournalToBaseMs` `+500.0 ms` R1 [display-rounded to `0.1 ms`
+from the unrounded sum], **minus** the hook-to-observer clock offset
+`settledJournalToObserverMs` `+10.0 ms` [`− (+10.0 ms)`] = observer-polled
+`settledToBaseMs` `+490.0 ms` R1); W1
+satellite composite hook-clock `closureToRegistrationPickupMs` (`+735.9` /
+`+904.9 ms`, `+820.42 ms` arm mean) and observer-polled `closureToSettledMs`
+(`+759.0` / `+835.8 ms`, `+797.40 ms` arm mean); W2 baseline composite
+hook-clock `closureToRegistrationPickupMs` (`+751.9 ms` R2 / `+370.22 ms` arm
+mean) and observer-polled `closureToSettledMs` (`+686.5 ms` R2 / `+346.20 ms`
+arm mean); and W2 satellite aggregate pre-publish-start hook-clock
+`settledToBasePublishStartMs` (`+909.1 ms` R2 / `+511.20 ms` arm mean)—the
+largest contributor alongside downstream publish/readback and subtracted
+clock-offset stage shifts (on R2, `+909.1 ms` + `basePublishWorkMs` `-38.0 ms` +
+`durableBaseToObserverMs` `+65.3 ms` = hook-clock `settledJournalToBaseMs`
+`+936.4 ms` [`+531.56 ms` arm mean, display-rounded to `0.01 ms` from the
+unrounded arm-mean sum], **minus** the hook-to-observer clock offset
+`settledJournalToObserverMs` `+6.3 ms` [`− (+6.3 ms)`; arm mean
+`+2.96 ms`, `− (+2.96 ms)`] = observer-polled `settledToBaseMs` `+930.1 ms`
+[`+528.60 ms` arm mean], **plus** `closureToSettledMs` `-679.6 ms` =
+`closureToBaseMs` `+250.5 ms`, **plus** `baseToReferenceLayerMs` `+3.5 ms` ≈
+`closureToReferenceLayerMs` `+254.1 ms` [display-rounded to `0.1 ms` from the
+unrounded sum], with those downstream publish/readback and subtracted
+clock-offset shifts factoring into net threshold crossings)—and the
+non-centered unattributed
+residual caveats (W1 baseline R2 managed-allocation variance `+1.75 GiB` while
+arm mean improved `-1.41 GiB`; W2 baseline Gen1/Gen2 GC count shift `+16/+19`
+R1, `+24/+30` R2 while Gen0/allocations/GC pause/CPU all improved), all observed with `0` healthy
+timing overruns and `0` healthy strict misses, remain tracked. The short
+installed runs and code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
 used the standalone CameraAgent and the versioned stock writer with
@@ -50,9 +192,11 @@ before the next image. Satellite-enabled published 12/26, with explicit
 incomplete results for all 14 misses. The synthetic cohort recorded zero
 false satellite matches, 110 missed detections among 204 injected signals,
 and 8 correct IDs among 200 satellite signals. The workload exercises stale or
-missing inputs and crowded result caps alongside the full survey. The cost of
-each stage and the combined installed-Silo plus full-population workload
-remain unmeasured. [Slice 4 handoff][population-handoff]
+missing inputs and crowded result caps alongside the full survey. In that
+earlier M5 Max Slice 4 run, per-stage costs and the combined installed-Silo
+plus full-population workload were not yet measured; the Linux x64 combined
+qualification linked above now supplies those measurements on one x64 host.
+[Slice 4 handoff][population-handoff]
 
 Slice 3's local versioned-store fixture requested one satellite for the live
 recipe. All three W1 arms met 7/7 deadlines, with a 2.308 s maximum in the
@@ -122,12 +266,15 @@ Source links pin the audited `development/v1` revision `c578a9a5e1477ad77df4a86b
 | 4 | Batch numerical work or reuse immutable SGP4 initialization across adjacent exposures, with bounded memory and independent mutable state. | Numerical and capacity risk. Key reusable state by record and model identity and time-dependent products by the exact shutter and applicable time/geometry identities. Test parity, invalidation and cancellation on snapshot rollover. Proceed if end-to-end tails improve within CPU and memory limits. | [Numerical and replay parity][propagation-issue] · [Association quality][association-issue] · [Cadence][cadence-issue] |
 | 5 | Allocate the remaining five-second budget from the measured storage and compute costs on each target. | Hardware and configuration risk. Qualify any faster storage, compute backend or narrower supported configuration with the same publication endpoint, exact raw custody, bounded backlog and zero scored misses under declared contention. Require real Pi 5 ARM64 measurements for Pi claims. | [Supported configurations][cadence-issue] · [Actual Pi performance and compatibility][pi-issue] |
 
-**#1395 remains open.** The remaining integrated gate combines the declared
-population, installed publication, ordinary contention and both independently
-timed products on supported hardware, with sustained resource evidence. #530's
-held-out synthetic cohort exercises software behavior. Supported-camera
-accuracy still needs independent real-sky evidence, including meteor and
-confuser cases. #1171 tracks qualification on actual Pi 5 hardware.
+**#1395 remains open.** The [combined Linux x64 software qualification][combined-qual]
+covers in-process `CameraAgent` against stock Docker Silo, the seeded synthetic
+16,754-object batched survey, crowded-sky limits, six degraded-input cases, and
+ordinary contention on one x64 host. Remaining gates include W2
+`MINIO_FS_OSYNC=on` synchronous-write tail behavior, full-population live
+spatial pre-selection, physical camera sensor exposure/readout/arrival timing
+and real-sky optical evidence (including meteor and confuser cases beyond
+#530's synthetic cohort), and actual Raspberry Pi 5 ARM64 qualification tracked
+by #1171.
 [#1395][cadence-issue] · [#530][association-issue] · [Held-out qualification boundary][held-out] · [#1171][pi-issue]
 
 [cadence-issue]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395
@@ -138,6 +285,7 @@ confuser cases. #1171 tracks qualification on actual Pi 5 hardware.
 [installed-fixture]: satellite-cadence-1395-installed.md#workload
 [installed]: satellite-cadence-1395-installed.md#observed-linux-x64-docker-run
 [installed-server-gc]: satellite-cadence-1395-installed.md#installed-servergc-requalification
+[combined-qual]: satellite-cadence-1395-combined.md
 [contention]: satellite-cadence-1395-contention.md#measured-x64-results
 [held-out]: causal-satellite-association-530.md#qualification-boundary
 [installed-handoff]: https://github.com/HualapaiValley/HVO.SkyMonitor/issues/1395#issuecomment-7270971044

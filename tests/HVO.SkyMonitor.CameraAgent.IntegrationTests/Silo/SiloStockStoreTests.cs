@@ -17,7 +17,7 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests.Silo;
 public sealed partial class SiloStockStoreTests
 {
     // Same stock index as the installer, exercised on a new disposable data root.
-    private const string StockImage = "docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329";
+    internal const string StockImage = "docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329";
     private const int Port = 9000;
     private const string Bucket = "cameraagent-versioned-fixture";
     private const string Key = "p/full/fixture";
@@ -97,7 +97,7 @@ public sealed partial class SiloStockStoreTests
         Assert.AreEqual("REPLICA", read.ReplicationStatus?.Value);
     }
 
-    private static IContainer BuildStockContainer(string accessKey, string secretKey, string sync,
+    internal static IContainer BuildStockContainer(string accessKey, string secretKey, string sync,
         INetwork? network = null, string? certificateDirectory = null, string? dataRoot = null, string? user = null,
         string? entrypoint = null, string? recoverySecrets = null)
     {
@@ -144,9 +144,9 @@ public sealed partial class SiloStockStoreTests
         return builder.Build();
     }
 
-    private static Uri Endpoint(IContainer container) => new UriBuilder("http", container.Hostname, container.GetMappedPublicPort(Port)).Uri;
+    internal static Uri Endpoint(IContainer container) => new UriBuilder("http", container.Hostname, container.GetMappedPublicPort(Port)).Uri;
 
-    private static async Task CreateVersionedBucketAsync(AmazonS3Client client, string bucket, CancellationToken token)
+    internal static async Task CreateVersionedBucketAsync(AmazonS3Client client, string bucket, CancellationToken token)
     {
         // The health endpoint can answer before the authenticated S3 API accepts requests.
         using var readiness = CancellationTokenSource.CreateLinkedTokenSource(token);

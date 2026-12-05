@@ -235,7 +235,7 @@ public sealed partial class SiloStockStoreTests
         }
     }
 
-    private sealed class SustainedArrivals
+    internal sealed class SustainedArrivals
     {
         private readonly TaskCompletionSource<CadenceArrival?>[] buffers = Enumerable.Range(0, SustainedCaptureCount)
             .Select(static _ => new TaskCompletionSource<CadenceArrival?>(TaskCreationOptions.RunContinuationsAsynchronously))
@@ -856,12 +856,12 @@ public sealed partial class SiloStockStoreTests
         return FormattableString.Invariant($"{At(.50):F1}/{At(.95):F1}/{sorted[^1]:F1}");
     }
 
-    private readonly record struct SustainedPut(long Started, long Ended, int Status)
+    internal readonly record struct SustainedPut(long Started, long Ended, int Status)
     {
         public double Duration => ElapsedMilliseconds(Started, Ended);
     }
 
-    private sealed class SustainedMetrics : IDisposable
+    internal sealed class SustainedMetrics : IDisposable
     {
         private readonly MeterListener listener = new();
         private readonly ActivityListener http;

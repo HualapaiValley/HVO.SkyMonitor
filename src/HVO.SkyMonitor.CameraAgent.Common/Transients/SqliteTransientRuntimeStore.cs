@@ -274,6 +274,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
 {
     internal const string SatelliteAdmissionPending = "causal-satellite-admission-pending";
     internal const string SatelliteAdmissionUnavailable = "causal-satellite-admission-unavailable";
+    internal const string BatchCapacityExceeded = "transient-runtime.batch-capacity-exceeded";
     private const string ObservationDecisionStage = "observation-selected";
 
     // These two finished causal frames provide the predecessor window for another dispatch.
@@ -493,6 +494,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             await ConfigureConnectionAsync(connection, cancellationToken).ConfigureAwait(false);
             await VerifyOperationsSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
             await ReconcileAsync(connection, cancellationToken).ConfigureAwait(false);
+            await ReconcileRecoveredPressureOnStartupAsync(connection, cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref _initialized, true);
         }
         finally
@@ -608,10 +610,16 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
                     LEFT JOIN transient_worker_frames f ON f.raw_capture_row_id = r.raw_capture_row_id
                     LEFT JOIN capture_lane_contexts c ON c.raw_capture_row_id = r.raw_capture_row_id
                     WHERE r.agent_id = $agent AND r.capture_sequence = $sequence
-                      AND w.state IN ('pending', 'candidate_persisted', 'completed');
+                      AND w.state IN ('pending', 'candidate_persisted', 'completed')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM raw_capture_stage_events retired
+                          WHERE retired.raw_capture_row_id = r.raw_capture_row_id
+                            AND retired.candidate_id = ''
+                            AND retired.stage_key = $retiredStage);
                     """;
                 command.Parameters.AddWithValue("$agent", agentId);
                 command.Parameters.AddWithValue("$sequence", sequence);
+                command.Parameters.AddWithValue("$retiredStage", TransientLanePressure.IdleHistoryRetiredStageKey);
                 using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
                 if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -999,11 +1007,17 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
                   FROM transient_worker_candidates c
                   LEFT JOIN transient_candidates j ON j.candidate_id = c.candidate_id
                   WHERE c.target_raw_capture_row_id = r.raw_capture_row_id
-                    AND (c.state = 'quarantined' OR j.phase = 'quarantined'));
+                    AND (c.state = 'quarantined' OR j.phase = 'quarantined'))
+              AND NOT EXISTS (
+                  SELECT 1 FROM raw_capture_stage_events retired
+                  WHERE retired.raw_capture_row_id = r.raw_capture_row_id
+                    AND retired.candidate_id = ''
+                    AND retired.stage_key = $retiredStage);
             """;
         command.Parameters.AddWithValue("$agent", agentId);
         command.Parameters.AddWithValue("$first", checked(targetSequence - 2));
         command.Parameters.AddWithValue("$last", checked(targetSequence + 2));
+        command.Parameters.AddWithValue("$retiredStage", TransientLanePressure.IdleHistoryRetiredStageKey);
         return Convert.ToInt32(
             await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
             System.Globalization.CultureInfo.InvariantCulture) == 5;
@@ -1044,12 +1058,21 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         return output.Distinct().ToArray();
     }
 
-    internal async ValueTask PersistCausalExtractionAsync(
+    internal ValueTask PersistCausalExtractionAsync(
         Guid candidateId,
         TransientCandidateExtractionDescriptorV1 extraction,
         CancellationToken cancellationToken)
     {
         var payload = TransientCandidateExtractionJson.Serialize(extraction);
+        return PersistCausalExtractionAsync(candidateId, payload, Convert.ToHexString(SHA256.HashData(payload)), cancellationToken);
+    }
+
+    internal async ValueTask PersistCausalExtractionAsync(
+        Guid candidateId,
+        byte[] payload,
+        string sha256,
+        CancellationToken cancellationToken)
+    {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -1059,7 +1082,7 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
               AND (causal_extraction_sha256 IS NULL OR causal_extraction_sha256 = $sha);
             """;
         command.Parameters.AddWithValue("$payload", payload);
-        command.Parameters.AddWithValue("$sha", Convert.ToHexString(SHA256.HashData(payload)));
+        command.Parameters.AddWithValue("$sha", sha256);
         command.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
         command.Parameters.AddWithValue("$candidate", candidateId.ToString("N"));
         _faultInjector.Inject(TransientRuntimeFaultPoint.BeforeCausalExtractionCommit);
@@ -1140,6 +1163,42 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         return await ReadCandidatesAsync(command, cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask CompleteCausalCapacityOverflowAsync(
+        long rawCaptureRowId,
+        string reason,
+        string retireHistoryForAgent,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginImmediate(connection);
+        using (var cleanup = connection.CreateCommand())
+        {
+            cleanup.Transaction = transaction;
+            cleanup.CommandText = """
+                DELETE FROM transient_worker_candidates
+                WHERE target_raw_capture_row_id = $raw
+                  AND NOT EXISTS (
+                      SELECT 1 FROM transient_candidates j
+                      WHERE j.candidate_id = transient_worker_candidates.candidate_id);
+                """;
+            cleanup.Parameters.AddWithValue("$raw", rawCaptureRowId);
+            await cleanup.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await SetFrameStateInTransactionAsync(
+            connection,
+            transaction,
+            rawCaptureRowId,
+            "history",
+            reason,
+            retry: null,
+            causalSucceeded: false,
+            cancellationToken,
+            TransientRuntimeFaultPoint.BeforeFrameHistoryCommit,
+            TransientRuntimeFaultPoint.AfterFrameHistoryCommit,
+            availableContext: null,
+            retireHistoryForAgent: retireHistoryForAgent).ConfigureAwait(false);
+    }
+
     internal ValueTask MarkCausalCompletionAsync(
         long rawCaptureRowId,
         string reason,
@@ -1183,7 +1242,6 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             _faultInjector.Inject(TransientRuntimeFaultPoint.AfterRetirementCommit);
     }
 
-    [SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "The optional clause is selected from a fixed internal schema capability and values remain parameterized.")]
     private async ValueTask<bool> RetireHistoryAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -1217,28 +1275,13 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         if (rows.Count == 0)
             return false;
 
-        var executionPinClause = await HasExecutionPinsAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
-            ? "OR EXISTS (SELECT 1 FROM processing_execution_input_pins WHERE raw_capture_row_id = $raw AND released_flag = 0)"
-            : string.Empty;
+        var executionPinClause = await TransientLanePressure.GetExecutionPinHoldClauseAsync(
+            connection, transaction, cancellationToken).ConfigureAwait(false);
+        var nowUnixMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         foreach (var row in rows)
         {
-            using var update = connection.CreateCommand();
-            update.Transaction = transaction;
-            update.CommandText = $"""
-                UPDATE transient_worker_frames SET state = 'completed', updated_unix_ms = $now WHERE raw_capture_row_id = $raw;
-                UPDATE transient_capture_work SET state = 'completed', updated_unix_ms = $now
-                    WHERE raw_capture_row_id = $raw AND state IN ('pending', 'candidate_persisted');
-                UPDATE raw_captures SET retention_hold = CASE WHEN
-                    EXISTS (SELECT 1 FROM capture_lane_work WHERE raw_capture_row_id = $raw
-                        AND ((required = 1 AND state NOT IN ('completed', 'abandoned')) OR state = 'leased'))
-                    OR EXISTS (SELECT 1 FROM transient_candidate_sources s JOIN transient_candidates c
-                        ON c.candidate_id = s.candidate_id WHERE s.raw_capture_row_id = $raw AND c.source_hold_released = 0)
-                    {executionPinClause}
-                    THEN 1 ELSE 0 END WHERE raw_capture_row_id = $raw;
-                """;
-            update.Parameters.AddWithValue("$now", _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
-            update.Parameters.AddWithValue("$raw", row);
-            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await TransientLanePressure.RetireHistoryFrameAsync(
+                connection, transaction, row, nowUnixMs, executionPinClause, cancellationToken).ConfigureAwait(false);
         }
         return true;
     }
@@ -1392,10 +1435,8 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
                 .ConfigureAwait(false);
             using (var hold = connection.CreateCommand())
             {
-                var executionPinClause = await HasExecutionPinsAsync(
-                    connection, transaction, cancellationToken).ConfigureAwait(false)
-                    ? "OR EXISTS (SELECT 1 FROM processing_execution_input_pins WHERE raw_capture_row_id = $raw AND released_flag = 0)"
-                    : string.Empty;
+                var executionPinClause = await TransientLanePressure.GetExecutionPinHoldClauseAsync(
+                    connection, transaction, cancellationToken).ConfigureAwait(false);
                 hold.Transaction = transaction;
                 hold.CommandText = $"""
                     UPDATE raw_captures SET retention_hold = CASE WHEN
@@ -1428,19 +1469,6 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         {
             lifecycleGate.Release();
         }
-    }
-
-    private static async ValueTask<bool> HasExecutionPinsAsync(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'processing_execution_input_pins';";
-        return Convert.ToInt64(
-            await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
-            System.Globalization.CultureInfo.InvariantCulture) == 1;
     }
 
     internal async ValueTask MarkCandidateRetryAsync(
@@ -1534,6 +1562,33 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
     {
         using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         using var transaction = BeginImmediate(connection);
+        await SetFrameStateInTransactionAsync(
+            connection,
+            transaction,
+            rawCaptureRowId,
+            state,
+            reason,
+            retry,
+            causalSucceeded,
+            cancellationToken,
+            beforeCommit,
+            afterCommit,
+            availableContext,
+            retireHistoryForAgent).ConfigureAwait(false);
+    }
+
+    private async ValueTask SetFrameStateInTransactionAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rawCaptureRowId,
+        string state,
+        string reason,
+        (int Attempt, DateTimeOffset Available)? retry,
+        bool? causalSucceeded,
+        CancellationToken cancellationToken,
+        TransientRuntimeFaultPoint? beforeCommit = null,
+        TransientRuntimeFaultPoint? afterCommit = null, string? availableContext = null, string? retireHistoryForAgent = null)
+    {
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
@@ -1616,32 +1671,51 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
         var quarantined = reader.GetInt64(3);
         var prior = reader.GetInt32(4);
         await reader.DisposeAsync().ConfigureAwait(false);
-        var maximumCount = _required
-            ? _limits.RequiredMaximumPendingCount
-            : _limits.OptionalMaximumPendingCount;
-        var maximumBytes = _required
-            ? _limits.RequiredMaximumPendingBytes
-            : _limits.OptionalMaximumPendingBytes;
-        var maximumAge = _required
-            ? _limits.RequiredMaximumOldestAgeMinutes
-            : _limits.OptionalMaximumOldestAgeMinutes;
-        var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
-                   age >= TimeSpan.FromMinutes(maximumAge);
-        var recovered = quarantined == 0 &&
-                        count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes, maximumBytes, _limits.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < maximumAge * _limits.PressureRecoveryPercent;
-        var warning = count * 100 >= maximumCount * _limits.PressureRecoveryPercent ||
-                      CaptureLanePressureMath.IsAtOrAbovePercentage(
-                          bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
-                      age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
-        var next = hard || prior == 2 && !recovered ? 2 : warning ? 1 : 0;
+        var next = TransientLanePressure.ComputeNextPressureState(
+            _required, count, bytes, age, quarantined, prior, _limits);
         using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = "UPDATE capture_lane_definitions SET pressure_state = $pressure WHERE lane_name = 'transient';";
         update.Parameters.AddWithValue("$pressure", next);
         await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask ReconcileRecoveredPressureOnStartupAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        int prior;
+        int next;
+        using (var totals = connection.CreateCommand())
+        {
+            TransientLanePressure.WithHistory.Configure(totals, _required);
+            using var reader = await totals.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ||
+                await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
+            prior = reader.GetInt32(4);
+            if (prior != 2)
+            {
+                return;
+            }
+            var count = reader.GetInt64(0);
+            var bytes = reader.GetInt64(1);
+            var age = await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false)
+                ? TimeSpan.Zero
+                : _timeProvider.GetUtcNow() - DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2));
+            var quarantined = reader.GetInt64(3);
+            next = TransientLanePressure.ComputeNextPressureState(
+                _required, count, bytes, age, quarantined, prior, _limits);
+        }
+        if (next >= prior)
+        {
+            return;
+        }
+        using var transaction = BeginImmediate(connection);
+        await UpdatePressureAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA2100:Review SQL queries for security vulnerabilities", Justification = "Column names are selected only by private constant call sites; values remain parameterized.")]
@@ -2000,7 +2074,8 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
                   AND j.phase IN ('finalized', 'handoff_pending', 'acknowledged'))
             """;
         const string recoveredFrame = """
-            state IN ('queued', 'retry_wait') AND failure_reason IS NOT $admission
+            transient_worker_frames.state IN ('queued', 'retry_wait')
+            AND transient_worker_frames.failure_reason IS NOT $admission
             AND EXISTS (SELECT 1 FROM transient_worker_candidates c
                         WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id)
             AND NOT EXISTS (
@@ -2024,25 +2099,84 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             settledCandidate + ";";
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
+        var maximumCount = _required
+            ? _limits.RequiredMaximumPendingCount
+            : _limits.OptionalMaximumPendingCount;
+        var maximumBytes = _required
+            ? _limits.RequiredMaximumPendingBytes
+            : _limits.OptionalMaximumPendingBytes;
+
+        var recovered = new List<(long RawCaptureRowId, string AgentId, bool ExceedsConfiguredLimit)>();
         command.CommandText = """
-            UPDATE transient_worker_frames
-            SET state = 'history', causal_succeeded = 1,
-                failure_reason = 'reconciled-causal-commit', updated_unix_ms = $now
+            SELECT transient_worker_frames.raw_capture_row_id,
+                   r.agent_id,
+                   (SELECT COUNT(*)
+                    FROM transient_worker_candidates c
+                    WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id),
+                   (SELECT COALESCE(SUM(src.payload_length), 0)
+                    FROM raw_captures src
+                    WHERE src.raw_capture_row_id IN (
+                        SELECT DISTINCT s.raw_capture_row_id
+                        FROM transient_worker_candidates c
+                        JOIN transient_candidate_sources s ON s.candidate_id = c.candidate_id
+                        WHERE c.target_raw_capture_row_id = transient_worker_frames.raw_capture_row_id))
+            FROM transient_worker_frames
+            JOIN raw_captures r ON r.raw_capture_row_id = transient_worker_frames.raw_capture_row_id
             WHERE
-            """ + " " + recoveredFrame + " RETURNING raw_capture_row_id;";
-        var recovered = new List<long>();
+            """ + " " + recoveredFrame + " ORDER BY r.capture_sequence, transient_worker_frames.raw_capture_row_id;";
         using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                recovered.Add(reader.GetInt64(0));
+                var rawCaptureRowId = reader.GetInt64(0);
+                var agentId = reader.GetString(1);
+                var candidateCount = reader.GetInt64(2);
+                var distinctSourceBytes = reader.GetInt64(3);
+                recovered.Add((
+                    rawCaptureRowId,
+                    agentId,
+                    candidateCount > maximumCount || distinctSourceBytes > maximumBytes));
             }
         }
-        foreach (var rawCaptureRowId in recovered)
+        var agentsToRetire = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (rawCaptureRowId, agentId, exceedsConfiguredLimit) in recovered)
         {
+            using var updateFrame = connection.CreateCommand();
+            updateFrame.Transaction = transaction;
+            updateFrame.CommandText = """
+                UPDATE transient_worker_frames
+                SET state = 'history',
+                    causal_succeeded = $causal_succeeded,
+                    failure_reason = $reason,
+                    updated_unix_ms = $now
+                WHERE raw_capture_row_id = $raw;
+                """;
+            updateFrame.Parameters.AddWithValue("$causal_succeeded", exceedsConfiguredLimit ? 0 : 1);
+            updateFrame.Parameters.AddWithValue(
+                "$reason",
+                exceedsConfiguredLimit ? BatchCapacityExceeded : "reconciled-causal-commit");
+            updateFrame.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+            updateFrame.Parameters.AddWithValue("$raw", rawCaptureRowId);
+            await updateFrame.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await TransientStageEventWriter.RecordAsync(
-                connection, transaction, rawCaptureRowId, "causal-scan", null, "succeeded",
-                "transient_worker_frames", now, cancellationToken).ConfigureAwait(false);
+                connection,
+                transaction,
+                rawCaptureRowId,
+                "causal-scan",
+                null,
+                exceedsConfiguredLimit ? "not-succeeded" : "succeeded",
+                "transient_worker_frames",
+                now,
+                cancellationToken).ConfigureAwait(false);
+            agentsToRetire.Add(agentId);
+        }
+        foreach (var agentId in agentsToRetire)
+        {
+            _ = await RetireHistoryAsync(connection, transaction, agentId, exclusiveSequence: null, cancellationToken).ConfigureAwait(false);
+        }
+        if (recovered.Count > 0)
+        {
+            await UpdatePressureAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }

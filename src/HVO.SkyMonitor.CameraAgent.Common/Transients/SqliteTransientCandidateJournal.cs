@@ -238,6 +238,51 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         }
     }
 
+    internal bool ExceedsConfiguredBatchLimit(int candidateCount, long distinctSourceBytes)
+    {
+        var maximumCount = _required
+            ? _limits.RequiredMaximumPendingCount
+            : _limits.OptionalMaximumPendingCount;
+        var maximumBytes = _required
+            ? _limits.RequiredMaximumPendingBytes
+            : _limits.OptionalMaximumPendingBytes;
+        return candidateCount > maximumCount || distinctSourceBytes > maximumBytes;
+    }
+
+    internal async ValueTask<IReadOnlyList<TransientCandidateReservationResult>> ReserveBatchAsync(
+        IReadOnlyList<TransientCandidateReservation> reservations,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(reservations);
+        EnsureEdgeMode();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (reservations.Count == 0)
+        {
+            return [];
+        }
+
+        var distinctCandidates = new HashSet<Guid>();
+        foreach (var reservation in reservations)
+        {
+            ValidateReservationOwner(reservation);
+            if (!distinctCandidates.Add(reservation.CandidateId))
+            {
+                throw new ArgumentException("Batch transient candidate reservations must have distinct candidate identities.", nameof(reservations));
+            }
+        }
+
+        var lifecycleGate = RawIngressLifecycleLock.ForRoot(_root);
+        await lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ReserveBatchCoreAsync(reservations, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
+    }
+
     private async ValueTask<TransientCandidateReservationResult> ReserveCoreAsync(
         TransientCandidateReservation reservation,
         CancellationToken cancellationToken)
@@ -283,7 +328,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
                 if (snapshot.CandidateFacts.Rows.Count == 0 && snapshot.ConflictFacts.Rows.Count == 0)
                 {
                     sourceRows = await ValidateReservationSnapshotAsync(
-                        reservation, snapshot.Sources, cancellationToken).ConfigureAwait(false);
+                        reservation, snapshot.Sources, attemptVerifiedSources: null, cancellationToken).ConfigureAwait(false);
                 }
             }
             catch (Exception exception) when (IsSourceEvidenceException(exception))
@@ -310,6 +355,123 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             if (!result.Retry)
             {
                 return result.Result!;
+            }
+        }
+    }
+
+    private async ValueTask<IReadOnlyList<TransientCandidateReservationResult>> ReserveBatchCoreAsync(
+        IReadOnlyList<TransientCandidateReservation> reservations,
+        CancellationToken cancellationToken)
+    {
+        var identities = new string[reservations.Count];
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            var reservation = reservations[i];
+            try
+            {
+                ValidateReservationSources(reservation);
+            }
+            catch (ArgumentException exception)
+            {
+                await QuarantineInvalidReservationAsync(reservation, cancellationToken).ConfigureAwait(false);
+                throw new TransientCandidateIdentityConflictException(
+                    "Transient source identity is invalid and was durably quarantined.",
+                    exception);
+            }
+            identities[i] = ComputeReservationIdentitySha256(reservation);
+        }
+
+        var resolvedResults = new TransientCandidateReservationResult?[reservations.Count];
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReservationSnapshot?[] snapshots;
+            var decodeIndex = -1;
+            try
+            {
+                snapshots = await ReadBatchReservationSnapshotsAsync(
+                    reservations, resolvedResults, index => decodeIndex = index, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsSnapshotDecodeException(exception) && decodeIndex >= 0)
+            {
+                var invalid = await HandleUnreadableSnapshotAsync(
+                    reservations[decodeIndex],
+                    identities[decodeIndex],
+                    exception,
+                    cancellationToken).ConfigureAwait(false);
+                if (!invalid.Retry)
+                {
+                    resolvedResults[decodeIndex] = invalid.Result!;
+                    if (Array.TrueForAll(resolvedResults, static result => result is not null))
+                    {
+                        var resolved = Array.ConvertAll(resolvedResults, static result => result!);
+                        await EnsureExistingBatchWithinConfiguredLimitsAsync(resolved, cancellationToken).ConfigureAwait(false);
+                        return resolved;
+                    }
+                }
+                continue;
+            }
+
+            _faultInjector.Inject(TransientCandidateFaultPoint.BeforeReservationValidation);
+            var validatedSourceRows = new IReadOnlyList<SourceRow>?[reservations.Count];
+            var attemptVerifiedSources = new HashSet<BatchVerifiedSourceKey>();
+            var retryBatch = false;
+            for (var i = 0; i < reservations.Count; i++)
+            {
+                if (resolvedResults[i] is not null)
+                {
+                    continue;
+                }
+                var snapshot = snapshots[i]!;
+                if (snapshot.CandidateFacts.Rows.Count != 0 || snapshot.ConflictFacts.Rows.Count != 0)
+                {
+                    continue;
+                }
+                try
+                {
+                    validatedSourceRows[i] = await ValidateReservationSnapshotAsync(
+                        reservations[i], snapshot.Sources, attemptVerifiedSources, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (IsSourceEvidenceException(exception))
+                {
+                    var invalid = await HandleInvalidSourceEvidenceAsync(
+                        reservations[i],
+                        identities[i],
+                        snapshot,
+                        exception,
+                        cancellationToken).ConfigureAwait(false);
+                    if (!invalid.Retry)
+                    {
+                        resolvedResults[i] = invalid.Result!;
+                        if (Array.TrueForAll(resolvedResults, static result => result is not null))
+                        {
+                            var resolved = Array.ConvertAll(resolvedResults, static result => result!);
+                            await EnsureExistingBatchWithinConfiguredLimitsAsync(resolved, cancellationToken).ConfigureAwait(false);
+                            return resolved;
+                        }
+                    }
+                    // HandleInvalidSourceEvidenceAsync either rethrows after quarantining or returns Retry/Existing;
+                    // retry the remaining unresolved batch attempt so no partial creations can commit.
+                    retryBatch = true;
+                    break;
+                }
+            }
+            if (retryBatch)
+            {
+                continue;
+            }
+
+            _faultInjector.Inject(TransientCandidateFaultPoint.AfterReservationValidation);
+            var attempt = await ReserveBatchValidatedAsync(
+                reservations,
+                identities,
+                snapshots,
+                validatedSourceRows,
+                resolvedResults,
+                cancellationToken).ConfigureAwait(false);
+            if (!attempt.Retry)
+            {
+                return attempt.Results!;
             }
         }
     }
@@ -804,6 +966,34 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         activity?.Dispose();
     }
 
+    private async Task<ReservationSnapshot?[]> ReadBatchReservationSnapshotsAsync(
+        IReadOnlyList<TransientCandidateReservation> reservations,
+        TransientCandidateReservationResult?[] resolvedResults,
+        Action<int> onIndex,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var activity = TransientWorkerTelemetry.ActivitySource.StartActivity(
+            "transient-candidate.reserve.snapshot");
+        using var transaction = BeginDeferred(connection);
+        var sourceCache = new Dictionary<Guid, SourceArtifactSnapshot?>();
+        var snapshots = new ReservationSnapshot?[reservations.Count];
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            if (resolvedResults[i] is not null)
+            {
+                continue;
+            }
+            onIndex(i);
+            snapshots[i] = await ReadReservationSnapshotAsync(
+                connection, transaction, reservations[i], includeSources: true, cancellationToken, sourceCache).ConfigureAwait(false);
+        }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.DisposeAsync().ConfigureAwait(false);
+        activity?.Dispose();
+        return snapshots;
+    }
+
     private async Task<ReservationSnapshot> ReadReservationSnapshotAsync(
         TransientCandidateReservation reservation,
         CancellationToken cancellationToken)
@@ -825,7 +1015,8 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         SqliteTransaction transaction,
         TransientCandidateReservation reservation,
         bool includeSources,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Dictionary<Guid, SourceArtifactSnapshot?>? sourceCache = null)
     {
         var candidate = reservation.CandidateId.ToString("N");
         var eventId = reservation.EventId.ToString("N");
@@ -876,11 +1067,22 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         {
             foreach (var source in reservation.Sources)
             {
-                sources.Add(await ReadSourceArtifactSnapshotAsync(
+                var artifactId = source.Locator.Artifact.ArtifactId;
+                if (sourceCache is not null && sourceCache.TryGetValue(artifactId, out var cached))
+                {
+                    sources.Add(cached);
+                    continue;
+                }
+                var loaded = await ReadSourceArtifactSnapshotAsync(
                     connection,
                     transaction,
-                    source.Locator.Artifact.ArtifactId,
-                    cancellationToken).ConfigureAwait(false));
+                    artifactId,
+                    cancellationToken).ConfigureAwait(false);
+                if (sourceCache is not null)
+                {
+                    sourceCache[artifactId] = loaded;
+                }
+                sources.Add(loaded);
             }
         }
         return new ReservationSnapshot(
@@ -975,6 +1177,7 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
     private async Task<IReadOnlyList<SourceRow>> ValidateReservationSnapshotAsync(
         TransientCandidateReservation reservation,
         IReadOnlyList<SourceArtifactSnapshot?> snapshots,
+        ISet<BatchVerifiedSourceKey>? attemptVerifiedSources,
         CancellationToken cancellationToken)
     {
         var rows = new List<SourceRow>(reservation.Sources.Count);
@@ -1018,7 +1221,17 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             {
                 throw new InvalidDataException("Transient source manifest is invalid or altered.");
             }
-            await VerifySourcePairAsync(manifest.Descriptor, snapshot.ManifestJson, snapshot.PayloadLength, cancellationToken).ConfigureAwait(false);
+            var verifiedKey = new BatchVerifiedSourceKey(
+                snapshot.RawCaptureRowId,
+                snapshot.DescriptorSha256,
+                snapshot.ManifestSha256,
+                snapshot.PayloadSha256,
+                snapshot.PayloadLength);
+            if (attemptVerifiedSources is null || !attemptVerifiedSources.Contains(verifiedKey))
+            {
+                await VerifySourcePairAsync(manifest.Descriptor, snapshot.ManifestJson, snapshot.PayloadLength, cancellationToken).ConfigureAwait(false);
+                attemptVerifiedSources?.Add(verifiedKey);
+            }
             if (!string.Equals(snapshot.AgentId, reservation.AgentId, StringComparison.Ordinal))
             {
                 throw new TransientCandidateIdentityConflictException(
@@ -1303,7 +1516,267 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             exception);
     }
 
+    private async Task<BatchReservationAttempt> ReserveBatchValidatedAsync(
+        IReadOnlyList<TransientCandidateReservation> reservations,
+        string[] reservationIdentities,
+        ReservationSnapshot?[] snapshots,
+        IReadOnlyList<SourceRow>?[] validatedSourceRows,
+        TransientCandidateReservationResult?[] resolvedResults,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var activity = TransientWorkerTelemetry.ActivitySource.StartActivity(
+            "transient-candidate.reserve.immediate");
+        using var transaction = BeginImmediate(connection);
+
+        var sourceCache = new Dictionary<Guid, SourceArtifactSnapshot?>();
+        var currentSnapshots = new ReservationSnapshot?[reservations.Count];
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            if (resolvedResults[i] is not null)
+            {
+                continue;
+            }
+            try
+            {
+                currentSnapshots[i] = await ReadReservationSnapshotAsync(
+                    connection, transaction, reservations[i], includeSources: true, cancellationToken, sourceCache).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsSnapshotDecodeException(exception))
+            {
+                var existing = await ClassifyUnreadableCurrentSnapshotAsync(
+                    connection,
+                    transaction,
+                    reservations[i],
+                    reservationIdentities[i],
+                    exception,
+                    cancellationToken).ConfigureAwait(false);
+                resolvedResults[i] = existing;
+                if (Array.TrueForAll(resolvedResults, static result => result is not null))
+                {
+                    await transaction.DisposeAsync().ConfigureAwait(false);
+                    activity?.Dispose();
+                    var resolved = Array.ConvertAll(resolvedResults, static result => result!);
+                    await EnsureExistingBatchWithinConfiguredLimitsAsync(resolved, cancellationToken).ConfigureAwait(false);
+                    return new BatchReservationAttempt(
+                        Retry: false,
+                        resolved);
+                }
+                return new BatchReservationAttempt(Retry: true, Results: null);
+            }
+        }
+
+        // Phase 1: Validate all existing/conflict/snapshot invariants before any writes so batch failure is all-or-nothing.
+        var results = new TransientCandidateReservationResult[reservations.Count];
+        var needsCreate = new bool[reservations.Count];
+        var newCandidateCount = 0;
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            if (resolvedResults[i] is { } resolved)
+            {
+                results[i] = resolved;
+                continue;
+            }
+            var snapshot = snapshots[i]!;
+            var currentSnapshot = currentSnapshots[i]!;
+            if (IdentityFactsChangedWithoutAppearance(snapshot, currentSnapshot))
+            {
+                return new BatchReservationAttempt(Retry: true, Results: null);
+            }
+            var existing = await TryInspectExistingReservationAsync(
+                connection,
+                transaction,
+                reservations[i],
+                reservationIdentities[i],
+                cancellationToken).ConfigureAwait(false);
+            if (existing is not null)
+            {
+                results[i] = existing;
+                continue;
+            }
+            if (!ReservationFactsEqual(snapshot, currentSnapshot) || validatedSourceRows[i] is null)
+            {
+                return new BatchReservationAttempt(Retry: true, Results: null);
+            }
+            needsCreate[i] = true;
+            newCandidateCount++;
+        }
+
+        if (newCandidateCount == 0)
+        {
+            await EnsureExistingBatchWithinConfiguredLimitsAsync(
+                connection,
+                transaction,
+                results,
+                cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.DisposeAsync().ConfigureAwait(false);
+            activity?.Dispose();
+            return new BatchReservationAttempt(Retry: false, results);
+        }
+
+        // Check event-agent conflicts for all new reservations before inserting any row so a conflict quarantines cleanly with 0 inserts.
+        var batchEventAgents = new Dictionary<Guid, string>();
+        var allNewSourceRows = new List<SourceRow>();
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            if (!needsCreate[i])
+            {
+                continue;
+            }
+            var reservation = reservations[i];
+            if (batchEventAgents.TryGetValue(reservation.EventId, out var batchAgent) &&
+                !string.Equals(batchAgent, reservation.AgentId, StringComparison.Ordinal))
+            {
+                await QuarantineConflictAsync(
+                    connection,
+                    transaction,
+                    reservation.CandidateId,
+                    reservation.EventId,
+                    "event-agent-conflict",
+                    cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                throw new TransientCandidateIdentityConflictException(
+                    "Transient event identity is already reserved for a different agent.");
+            }
+            using var existingEvent = connection.CreateCommand();
+            existingEvent.Transaction = transaction;
+            existingEvent.CommandText = "SELECT agent_id FROM transient_event_identities WHERE event_id = $event;";
+            existingEvent.Parameters.AddWithValue("$event", reservation.EventId.ToString("N"));
+            var value = await existingEvent.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            if (value is not null)
+            {
+                var agent = Convert.ToString(value, CultureInfo.InvariantCulture);
+                if (!string.Equals(agent, reservation.AgentId, StringComparison.Ordinal))
+                {
+                    await QuarantineConflictAsync(
+                        connection,
+                        transaction,
+                        reservation.CandidateId,
+                        reservation.EventId,
+                        "event-agent-conflict",
+                        cancellationToken).ConfigureAwait(false);
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    throw new TransientCandidateIdentityConflictException(
+                        "Transient event identity is already reserved for a different agent.");
+                }
+            }
+            batchEventAgents[reservation.EventId] = reservation.AgentId;
+            allNewSourceRows.AddRange(validatedSourceRows[i]!);
+        }
+
+        var existingBatchCandidateIds = new HashSet<Guid>();
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            if (results[i] is { } existing)
+            {
+                existingBatchCandidateIds.Add(existing.Entry.CandidateId);
+            }
+        }
+
+        // Validate projected capacity across the entire batch before executing the first SQLite write.
+        await EnsureBatchCapacityAsync(
+            connection,
+            transaction,
+            newCandidateCount,
+            existingBatchCandidateIds,
+            allNewSourceRows,
+            cancellationToken).ConfigureAwait(false);
+
+        // Phase 2: Insert all new reservations atomically in this single IMMEDIATE transaction.
+        var now = _timeProvider.GetUtcNow();
+        for (var i = 0; i < reservations.Count; i++)
+        {
+            if (!needsCreate[i])
+            {
+                continue;
+            }
+            var reservation = reservations[i];
+            var sourceRows = validatedSourceRows[i]!;
+            await ReserveEventAsync(connection, transaction, reservation, cancellationToken).ConfigureAwait(false);
+            using (var candidate = connection.CreateCommand())
+            {
+                candidate.Transaction = transaction;
+                candidate.CommandText = """
+                    INSERT INTO transient_candidates(
+                        candidate_id, event_id, agent_id, mode, required, reservation_identity_sha256,
+                        state, phase, source_hold_released, timeout_unix_ms, created_unix_ms, updated_unix_ms)
+                    VALUES ($candidate, $event, $agent, $mode, $required, $identity,
+                        'pending', 'reserved', 0, $timeout, $now, $now);
+                    """;
+                candidate.Parameters.AddWithValue("$candidate", reservation.CandidateId.ToString("N"));
+                candidate.Parameters.AddWithValue("$event", reservation.EventId.ToString("N"));
+                candidate.Parameters.AddWithValue("$agent", reservation.AgentId);
+                candidate.Parameters.AddWithValue("$mode", WriteMode(_mode));
+                candidate.Parameters.AddWithValue("$required", _required ? 1 : 0);
+                candidate.Parameters.AddWithValue("$identity", reservationIdentities[i]);
+                candidate.Parameters.AddWithValue("$now", now.ToUnixTimeMilliseconds());
+                candidate.Parameters.AddWithValue("$timeout", now.AddMinutes(_candidateTimeoutMinutes).ToUnixTimeMilliseconds());
+                await candidate.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            for (var index = 0; index < reservation.Sources.Count; index++)
+            {
+                await InsertSourceAsync(
+                    connection,
+                    transaction,
+                    reservation.CandidateId,
+                    index,
+                    reservation.Sources[index],
+                    sourceRows[index].RawCaptureRowId,
+                    cancellationToken).ConfigureAwait(false);
+                await SetRawHoldAsync(
+                    connection, transaction, sourceRows[index].RawCaptureRowId, cancellationToken).ConfigureAwait(false);
+            }
+            await CompleteStagedSourcesAsync(connection, transaction, sourceRows, cancellationToken).ConfigureAwait(false);
+            var entry = new TransientCandidateJournalEntry(
+                reservation.CandidateId,
+                reservation.EventId,
+                reservation.AgentId,
+                TransientEventState.Pending,
+                now,
+                now,
+                now.AddMinutes(_candidateTimeoutMinutes),
+                [.. reservation.Sources],
+                _mode,
+                _required,
+                TransientCandidateWorkflowPhase.IdentityAllocated,
+                reservationIdentities[i],
+                null,
+                null,
+                SourceHoldReleased: false,
+                QuarantineReason: null,
+                Candidate: null,
+                FinalizationReceipt: null);
+            results[i] = new TransientCandidateReservationResult(TransientCandidateReservationDisposition.Created, entry);
+        }
+        await UpdatePressureAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+
+        _faultInjector.Inject(TransientCandidateFaultPoint.BeforeReservationCommit);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.DisposeAsync().ConfigureAwait(false);
+        activity?.Dispose();
+        _faultInjector.Inject(TransientCandidateFaultPoint.AfterReservationCommit);
+        return new BatchReservationAttempt(Retry: false, results);
+    }
+
     private async Task<TransientCandidateReservationResult?> TryCompleteExistingReservationAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        TransientCandidateReservation reservation,
+        string reservationIdentity,
+        CancellationToken cancellationToken)
+    {
+        var existing = await TryInspectExistingReservationAsync(
+            connection, transaction, reservation, reservationIdentity, cancellationToken).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return null;
+        }
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return existing;
+    }
+
+    private async Task<TransientCandidateReservationResult?> TryInspectExistingReservationAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         TransientCandidateReservation reservation,
@@ -1346,7 +1819,6 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             throw new TransientCandidateIdentityConflictException(
                 "Transient candidate identity is already reserved for different immutable facts.");
         }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new TransientCandidateReservationResult(
             TransientCandidateReservationDisposition.Existing,
             existing);
@@ -1523,18 +1995,37 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         return _silo.VerifyLiveRawPairAsync(descriptor, manifestJson, cancellationToken);
     }
 
-    private async Task EnsureCapacityAsync(
+    private static readonly HashSet<Guid> EmptyCandidateIds = [];
+
+    private Task EnsureCapacityAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         IReadOnlyList<SourceRow> sources,
+        CancellationToken cancellationToken)
+        => EnsureBatchCapacityAsync(
+            connection,
+            transaction,
+            newCandidateCount: 1,
+            EmptyCandidateIds,
+            sources,
+            cancellationToken);
+
+    private async Task EnsureBatchCapacityAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        int newCandidateCount,
+        HashSet<Guid> existingActiveBatchCandidateIds,
+        IEnumerable<SourceRow> sources,
         CancellationToken cancellationToken)
     {
         var (count, bytes, oldest, quarantined, priorPressure, projection) = await ReadPressureTotalsAsync(
             connection, transaction, cancellationToken).ConfigureAwait(false);
         var additionalBytes = 0L;
+        var batchHeldSources = new Dictionary<long, long>();
         var replacedCaptureWork = 0L;
         foreach (var source in sources.DistinctBy(static source => source.RawCaptureRowId))
         {
+            batchHeldSources[source.RawCaptureRowId] = source.PayloadLength;
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
             projection.Configure(command, _required, source.RawCaptureRowId);
@@ -1546,6 +2037,20 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
             }
             replacedCaptureWork += reader.GetInt64(1);
         }
+        if (existingActiveBatchCandidateIds.Count > 0)
+        {
+            await AddExistingCandidateSourceLengthsAsync(
+                connection,
+                transaction,
+                existingActiveBatchCandidateIds,
+                batchHeldSources,
+                cancellationToken).ConfigureAwait(false);
+        }
+        var batchHeldBytes = 0L;
+        foreach (var payloadLength in batchHeldSources.Values)
+        {
+            batchHeldBytes = checked(batchHeldBytes + payloadLength);
+        }
         var maximumCount = _required
             ? _limits.RequiredMaximumPendingCount
             : _limits.OptionalMaximumPendingCount;
@@ -1555,13 +2060,27 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         var maximumAge = _required
             ? _limits.RequiredMaximumOldestAgeMinutes
             : _limits.OptionalMaximumOldestAgeMinutes;
+        var totalBatchCount = checked(existingActiveBatchCandidateIds.Count + newCandidateCount);
+        if (totalBatchCount > maximumCount || batchHeldBytes > maximumBytes)
+        {
+            throw new TransientCandidateJournalCapacityException(
+                "Transient candidate batch exceeds the configured capture-lane count or held-byte limit.",
+                exceedsConfiguredLimit: true,
+                cannotClearWhileWaiting: true,
+                hasExistingBatchReservations: existingActiveBatchCandidateIds.Count > 0);
+        }
         var age = oldest is null ? TimeSpan.Zero : _timeProvider.GetUtcNow() - oldest.Value;
-        var recovered = quarantined == 0 &&
-                        count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes, maximumBytes, _limits.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < maximumAge * _limits.PressureRecoveryPercent;
-        var projectedCount = checked(count + 1 - replacedCaptureWork);
+        var recovered = TransientLanePressure.IsRecovered(
+            _required,
+            count,
+            bytes,
+            age,
+            quarantined,
+            maximumCount,
+            maximumBytes,
+            maximumAge,
+            _limits.PressureRecoveryPercent);
+        var projectedCount = checked(count + newCandidateCount - replacedCaptureWork);
         var increasesBacklog = projectedCount > count || additionalBytes > 0;
         if (increasesBacklog &&
             (quarantined > 0 || priorPressure == 2 && !recovered ||
@@ -1569,9 +2088,153 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
              CaptureLanePressureMath.ExceedsAfterAdding(bytes, additionalBytes, maximumBytes) ||
              age >= TimeSpan.FromMinutes(maximumAge)))
         {
+            var cannotClearWhileWaiting = quarantined == 0 &&
+                                          !await HasDrainableCandidatesOutsideBatchAsync(
+                                              connection,
+                                              transaction,
+                                              hasRuntimeSchema: ReferenceEquals(projection, TransientLanePressure.WithHistory),
+                                              existingActiveBatchCandidateIds,
+                                              cancellationToken).ConfigureAwait(false);
             throw new TransientCandidateJournalCapacityException(
-                "Transient candidate journal reached the configured capture-lane count, held-byte, or age limit.");
+                cannotClearWhileWaiting
+                    ? "Transient candidate batch cannot fit within the configured capture-lane capacity while no drainable reservations exist."
+                    : "Transient candidate journal reached the configured capture-lane count, held-byte, or age limit.",
+                exceedsConfiguredLimit: false,
+                cannotClearWhileWaiting,
+                hasExistingBatchReservations: existingActiveBatchCandidateIds.Count > 0);
         }
+    }
+
+    private async Task EnsureExistingBatchWithinConfiguredLimitsAsync(
+        IReadOnlyList<TransientCandidateReservationResult> results,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var transaction = BeginDeferred(connection);
+        await EnsureExistingBatchWithinConfiguredLimitsAsync(
+            connection,
+            transaction,
+            results,
+            cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureExistingBatchWithinConfiguredLimitsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyList<TransientCandidateReservationResult> results,
+        CancellationToken cancellationToken)
+    {
+        var existingBatchCandidateIds = new HashSet<Guid>(results.Count);
+        for (var i = 0; i < results.Count; i++)
+        {
+            existingBatchCandidateIds.Add(results[i].Entry.CandidateId);
+        }
+        var batchHeldSources = new Dictionary<long, long>();
+        await AddExistingCandidateSourceLengthsAsync(
+            connection,
+            transaction,
+            existingBatchCandidateIds,
+            batchHeldSources,
+            cancellationToken).ConfigureAwait(false);
+        var batchHeldBytes = 0L;
+        foreach (var payloadLength in batchHeldSources.Values)
+        {
+            batchHeldBytes = checked(batchHeldBytes + payloadLength);
+        }
+        var maximumCount = _required
+            ? _limits.RequiredMaximumPendingCount
+            : _limits.OptionalMaximumPendingCount;
+        var maximumBytes = _required
+            ? _limits.RequiredMaximumPendingBytes
+            : _limits.OptionalMaximumPendingBytes;
+        if (existingBatchCandidateIds.Count > maximumCount || batchHeldBytes > maximumBytes)
+        {
+            throw new TransientCandidateJournalCapacityException(
+                "Transient candidate batch exceeds the configured capture-lane count or held-byte limit.",
+                exceedsConfiguredLimit: true,
+                cannotClearWhileWaiting: true,
+                hasExistingBatchReservations: existingBatchCandidateIds.Count > 0);
+        }
+    }
+
+    private static async Task AddExistingCandidateSourceLengthsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        HashSet<Guid> existingActiveBatchCandidateIds,
+        Dictionary<long, long> batchHeldSources,
+        CancellationToken cancellationToken)
+    {
+        foreach (var candidateId in existingActiveBatchCandidateIds)
+        {
+            using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                SELECT DISTINCT r.raw_capture_row_id, r.payload_length
+                FROM transient_candidate_sources s
+                JOIN raw_captures r ON r.raw_capture_row_id = s.raw_capture_row_id
+                WHERE s.candidate_id = $candidate;
+                """;
+            command.Parameters.AddWithValue("$candidate", candidateId.ToString("N"));
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                batchHeldSources[reader.GetInt64(0)] = reader.GetInt64(1);
+            }
+        }
+    }
+
+    private static async Task<bool> HasDrainableCandidatesOutsideBatchAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        bool hasRuntimeSchema,
+        HashSet<Guid> batchCandidateIds,
+        CancellationToken cancellationToken)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        if (hasRuntimeSchema)
+        {
+            command.CommandText = """
+                SELECT j.candidate_id
+                FROM transient_candidates j
+                WHERE j.source_hold_released = 0
+                  AND j.phase != 'quarantined'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM transient_worker_candidates c
+                      JOIN transient_worker_frames f ON f.raw_capture_row_id = c.target_raw_capture_row_id
+                      WHERE c.candidate_id = j.candidate_id
+                        AND (f.failure_reason IS $admission
+                             OR c.causal_extraction_json IS NULL
+                             OR j.candidate_payload IS NULL
+                             OR (c.state != 'pending' AND j.phase IN ('reserved', 'candidate_persisted')))
+                  )
+                LIMIT $limit;
+                """;
+            command.Parameters.AddWithValue("$admission", SqliteTransientRuntimeStore.SatelliteAdmissionPending);
+        }
+        else
+        {
+            command.CommandText = """
+                SELECT j.candidate_id
+                FROM transient_candidates j
+                WHERE j.source_hold_released = 0
+                  AND j.phase != 'quarantined'
+                LIMIT $limit;
+                """;
+        }
+        command.Parameters.AddWithValue("$limit", checked(batchCandidateIds.Count + 1));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var candidateId = Guid.ParseExact(reader.GetString(0), "N");
+            if (!batchCandidateIds.Contains(candidateId))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static async Task InsertSourceAsync(
@@ -1873,28 +2536,9 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
     {
         var (count, bytes, oldest, quarantined, prior, _) = await ReadPressureTotalsAsync(
             connection, transaction, cancellationToken).ConfigureAwait(false);
-        var maximumCount = _required
-            ? _limits.RequiredMaximumPendingCount
-            : _limits.OptionalMaximumPendingCount;
-        var maximumBytes = _required
-            ? _limits.RequiredMaximumPendingBytes
-            : _limits.OptionalMaximumPendingBytes;
-        var maximumAge = _required
-            ? _limits.RequiredMaximumOldestAgeMinutes
-            : _limits.OptionalMaximumOldestAgeMinutes;
         var age = oldest is null ? TimeSpan.Zero : _timeProvider.GetUtcNow() - oldest.Value;
-        var hard = quarantined > 0 || count >= maximumCount || bytes >= maximumBytes ||
-                   age >= TimeSpan.FromMinutes(maximumAge);
-        var recovered = quarantined == 0 &&
-                        count * 100 < maximumCount * _limits.PressureRecoveryPercent &&
-                        !CaptureLanePressureMath.IsAtOrAbovePercentage(
-                            bytes, maximumBytes, _limits.PressureRecoveryPercent) &&
-                        age.TotalMinutes * 100 < maximumAge * _limits.PressureRecoveryPercent;
-        var warning = count * 100 >= maximumCount * _limits.PressureRecoveryPercent ||
-                      CaptureLanePressureMath.IsAtOrAbovePercentage(
-                          bytes, maximumBytes, _limits.PressureRecoveryPercent) ||
-                      age.TotalMinutes * 100 >= maximumAge * _limits.PressureRecoveryPercent;
-        var next = hard || prior == 2 && !recovered ? 2 : warning ? 1 : 0;
+        var next = TransientLanePressure.ComputeNextPressureState(
+            _required, count, bytes, age, quarantined, prior, _limits);
         using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = "UPDATE capture_lane_definitions SET pressure_state = $pressure WHERE lane_name = 'transient';";
@@ -2212,6 +2856,17 @@ internal sealed class SqliteTransientCandidateJournal : ITransientCandidateJourn
         bool Retry,
         TransientCandidateReservationResult? Result);
 
+    private sealed record BatchReservationAttempt(
+        bool Retry,
+        IReadOnlyList<TransientCandidateReservationResult>? Results);
+
+    private readonly record struct BatchVerifiedSourceKey(
+        long RawCaptureRowId,
+        string DescriptorSha256,
+        string ManifestSha256,
+        string PayloadSha256,
+        long PayloadLength);
+
     private sealed record ReservationSnapshot(
         DurableFacts CandidateFacts,
         DurableFacts CandidateSourceFacts,
@@ -2264,6 +2919,12 @@ public sealed class TransientCandidateIdentityConflictException : InvalidOperati
 [Serializable]
 public sealed class TransientCandidateJournalCapacityException : IOException
 {
+    public bool ExceedsConfiguredLimit { get; }
+
+    internal bool CannotClearWhileWaiting { get; }
+
+    internal bool HasExistingBatchReservations { get; }
+
     public TransientCandidateJournalCapacityException()
     {
     }
@@ -2271,6 +2932,23 @@ public sealed class TransientCandidateJournalCapacityException : IOException
     public TransientCandidateJournalCapacityException(string message)
         : base(message)
     {
+    }
+
+    public TransientCandidateJournalCapacityException(string message, bool exceedsConfiguredLimit)
+        : this(message, exceedsConfiguredLimit, cannotClearWhileWaiting: exceedsConfiguredLimit, hasExistingBatchReservations: false)
+    {
+    }
+
+    internal TransientCandidateJournalCapacityException(
+        string message,
+        bool exceedsConfiguredLimit,
+        bool cannotClearWhileWaiting,
+        bool hasExistingBatchReservations)
+        : base(message)
+    {
+        ExceedsConfiguredLimit = exceedsConfiguredLimit;
+        CannotClearWhileWaiting = cannotClearWhileWaiting;
+        HasExistingBatchReservations = hasExistingBatchReservations;
     }
 
     public TransientCandidateJournalCapacityException(string message, Exception innerException)
