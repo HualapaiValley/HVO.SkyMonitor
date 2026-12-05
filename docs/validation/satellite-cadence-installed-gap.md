@@ -126,10 +126,12 @@ individual pair deltas, 7 arm-mean deltas)** across all 16 centered columns
 (explicitly including `settledJournalToBaseMs` and `settledJournalToObserverMs`)
 under the combined report's `250 ms` rule—W1 baseline single-pair hook-clock
 `closureToRegistrationPickupMs` (`+530.2 ms` R2), aggregate pre-publish-start
-`settledToBasePublishStartMs` (`+480.0 ms` R1, largest contributor alongside
-downstream `basePublishWorkMs` `-15.6 ms`, `durableBaseToObserverMs` `+35.5 ms`,
-and `settledJournalToObserverMs` `+10.0 ms`), `settledJournalToBaseMs`
-(`+500.0 ms` R1), and observer-polled `settledToBaseMs` (`+490.0 ms` R1); W1
+`settledToBasePublishStartMs` (`+480.0 ms` R1, largest contributor: `+480.0 ms`
++ `basePublishWorkMs` `-15.6 ms` + `durableBaseToObserverMs` `+35.5 ms` =
+hook-clock `settledJournalToBaseMs` `+500.0 ms` R1 [display-rounded to `0.1 ms`
+from the unrounded sum], **minus** the hook-to-observer clock offset
+`settledJournalToObserverMs` `+10.0 ms` [`− (+10.0 ms)`] = observer-polled
+`settledToBaseMs` `+490.0 ms` R1); W1
 satellite composite hook-clock `closureToRegistrationPickupMs` (`+735.9` /
 `+904.9 ms`, `+820.42 ms` arm mean) and observer-polled `closureToSettledMs`
 (`+759.0` / `+835.8 ms`, `+797.40 ms` arm mean); W2 baseline composite
@@ -137,14 +139,18 @@ hook-clock `closureToRegistrationPickupMs` (`+751.9 ms` R2 / `+370.22 ms` arm
 mean) and observer-polled `closureToSettledMs` (`+686.5 ms` R2 / `+346.20 ms`
 arm mean); and W2 satellite aggregate pre-publish-start hook-clock
 `settledToBasePublishStartMs` (`+909.1 ms` R2 / `+511.20 ms` arm mean)—the
-largest contributor alongside downstream publish/readback and clock-offset
-stage shifts (`basePublishWorkMs` `-38.0 ms` R2, `durableBaseToObserverMs`
-`+65.3 ms` R2, `settledJournalToObserverMs` `+6.3 ms` R2, and
-`baseToReferenceLayerMs` `+3.5 ms` R2, which also factored into net threshold
-crossings)—contributing to hook-clock `settledJournalToBaseMs` (`+936.4 ms` R2
-/ `+531.56 ms` arm mean) and observer-polled `settledToBaseMs` (`+930.1 ms` R2
-/ `+528.60 ms` arm mean), `closureToBaseMs` (`+250.5 ms` R2), and
-`closureToReferenceLayerMs` (`+254.1 ms` R2)—and the non-centered unattributed
+largest contributor alongside downstream publish/readback and subtracted
+clock-offset stage shifts (on R2, `+909.1 ms` + `basePublishWorkMs` `-38.0 ms`
++ `durableBaseToObserverMs` `+65.3 ms` = hook-clock `settledJournalToBaseMs`
+`+936.4 ms` [`+531.56 ms` arm mean], **minus** the hook-to-observer clock
+offset `settledJournalToObserverMs` `+6.3 ms` [`− (+6.3 ms)`; arm mean
+`+2.96 ms`, `− (+2.96 ms)`] = observer-polled `settledToBaseMs` `+930.1 ms`
+[`+528.60 ms` arm mean], **plus** `closureToSettledMs` `-679.6 ms` =
+`closureToBaseMs` `+250.5 ms`, **plus** `baseToReferenceLayerMs` `+3.5 ms` =
+`closureToReferenceLayerMs` `+254.1 ms` [display-rounded to `0.1 ms` from the
+unrounded sum], with those downstream publish/readback and subtracted
+clock-offset shifts factoring into net threshold crossings)—and the
+non-centered unattributed
 residual caveats (W1 baseline R2 managed-allocation variance `+1.75 GiB` while
 arm mean improved `-1.41 GiB`; W2 baseline Gen1/Gen2 GC count shift `+16/+19`
 R1, `+24/+30` R2 while Gen0/allocations/GC pause/CPU all improved), all observed with `0` healthy
