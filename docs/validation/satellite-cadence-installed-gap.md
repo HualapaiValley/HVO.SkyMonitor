@@ -36,19 +36,36 @@ all runs), and `W1 satellite` crowded-sky max from 3.885 s / 3.854 s to
 2.003 s / 1.771 s (`0/19` healthy deadline misses in both After runs; After R1
 recorded two sub-1.62 s `ClippedTrack` horizon-crossing assessments on ordinals
 `13` and `26`, while survey-specific `IncompleteInterval` dropped from `6/44`
-Before to `3/44` After, and DI-decorator centered stage instrumentation
-observed `11.5–30.3 ms` from base-publish start to durable-commit watcher
-observation across all eight After runs without isolating pure publisher CPU
-work or separating pre-center `N-2`/`N-1` registration reads from worker
-timer/queue wait). Pre-existing W1 batched-survey `IncompleteInterval`
-occurrences, host-dependent `VmHWM` headroom, and the unattributed observed
-residual caveats recorded under the combined report's regression rule—W2
-satellite composite `closureToSettledMs` shift (`+755.8 ms` R1 / `+411.1 ms`
-arm mean), W1 satellite paired managed-allocation increase (`+5.53` /
-`+3.62 GiB`, `+4.57 GiB` arm mean), W2 baseline R2 pre-closure
-`arrivalToClosureMs` variance (`+271.8 ms`), and W1 single-pair process-CPU
-variance (`+6.10 s` W1 baseline R2, `+4.42 s` W1 satellite R1), all observed
-with `0` healthy deadline misses—remain tracked. The short installed runs and
+Before to `3/44` After, and centered instrumentation distinguishes two clocks—observer-polled
+(`75 ms` `CadencePoll` loop) centered metrics vs. DI-decorator pre-commit hook
+sub-intervals (which do not sum identically to observer-polled
+`closureToSettledMs` or `settledToBaseMs` due to poll-observation offsets, e.g.,
+`2,065.7 ms` hook-clock sum vs. `2,056.0 ms` observer-polled
+`closureToSettledMs` in W2 satellite After R1, and where observer-polled
+`arrivalToClosureMs` ends when the `75 ms` poll observes committed closure, by
+which time post-closure registration may already have started)—observing
+`11.5–30.3 ms` from base-publish start to durable-commit watcher observation
+across all eight After runs without isolating pure publisher CPU work or
+separating initial `N-2`/`N-1` reads preceding the first decorated matching
+target-capture read (`RecordRegistrationPickup`, which identifies only capture
+ID—not a specific slot or window—while `CenteredRegisteredStackRecipe` reads
+eligible predecessor captures again during stacking so subsequent predecessor
+reads remain inside `registrationWorkMs`) from worker timer/queue wait).
+Pre-existing W1 batched-survey `IncompleteInterval` occurrences, host-dependent
+`VmHWM` headroom, every `> +250 ms` centered pair and arm mean under the
+combined report's `250 ms` rule—W1 baseline hook-clock
+`settledToBasePublishStartMs` (`+1,110.5` / `+787.5 ms`, `+949.0 ms` arm mean)
+driving observer-polled `settledToBaseMs` (`+1,137.2` / `+779.2 ms`,
+`+958.2 ms` arm mean), `closureToBaseMs` (`+404.7 ms` R2 / `+311.7 ms` arm
+mean), and `arrivalToBaseMs` (`+426.3 ms` R2); W2 satellite composite
+hook-clock `closureToRegistrationPickupMs` (`+848.1 ms` R1 / `+453.4 ms` arm
+mean) and observer-polled `closureToSettledMs` (`+755.8 ms` R1 / `+411.1 ms`
+arm mean); and unattributed W2 baseline R2 observer-polled
+`arrivalToClosureMs` (`+271.8 ms`)—and the non-centered unattributed residual
+caveats (W1 satellite paired managed-allocation increase `+5.53` / `+3.62 GiB`,
+`+4.57 GiB` arm mean; W1 single-pair process-CPU variance `+6.10 s` W1 baseline
+R2, `+4.42 s` W1 satellite R1), all observed with `0` healthy deadline
+misses, remain tracked. The short installed runs and
 code audit below document the earlier baseline gap.
 
 **Installed stock Silo on Linux x64.** The W1 Mono16 and W2 RGGB16 arms
