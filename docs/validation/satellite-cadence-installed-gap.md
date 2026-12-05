@@ -16,7 +16,14 @@ remediations. The [combined installed Linux x64 qualification][combined-qual]
 now adds 16 AB/BA counterbalanced interleaved paired W1/W2 measurements (two
 independent Before and two independent After repeat runs on all four arms:
 `W1 baseline`, `W1 satellite`, `W2 baseline`, and `W2 satellite`; R1 ran
-`After -> Before` and R2 ran `Before -> After` across all four arms) running
+`After -> Before` and R2 ran `Before -> After` across all four arms; measured
+at candidate `candidateCommit` `4c3dc97d68f08f8425c7c50b72ef0236b0d38c68`
+with `src/` tree `6692f85c4846ae5a2464174d77c19dbbe7570710` and `tests/` tree
+`e4a2ecdc2c206980e45000d9bf24b12824265cd9`—subsequent documentation-only commits
+leave both `src/` and `tests/` byte-identical—against merge-base
+`95edbac409ad540daa93d2773e90aecf3f486562` with unmodified `src/` tree
+`0f37b09c3f18c2156e81d621d3a612b83eda20d8` and 8-file integration-test overlay
+`tests/` tree `1977acdbad5599ec0cddce6aa350dfbbba58efa3`) running
 **in-process** `CameraAgent` (`CameraAgentIntegrationFixture` + synthetic
 `VirtualSkyCameraModule`, `DOTNET_gcServer=1`) against a disposable **stock
 Docker Silo** container (`MINIO_FS_OSYNC=on`), a **seeded synthetic
@@ -90,10 +97,15 @@ poll-observation offsets: e.g., `2,062.7 ms` hook-clock sum
 `closureToRegistrationPickupMs + registrationWorkMs` vs. `2,059.4 ms`
 observer-polled `closureToSettledMs`, offset `+3.3 ms`, in W2 satellite After
 R1; `settledToBasePublishStartMs` and `settledJournalToBaseMs` start at the
-pre-commit settlement hook—making `settledToBasePublishStartMs` a composite
-pre-publish-start interval combining the settlement commit tail, the 2 s
-`CenteredViewWindowPublicationWorker` periodic poll phase, and worker queue
-wait—whereas observer-polled `settledToBaseMs` starts when the `75 ms`
+pre-commit settlement hook—making `settledToBasePublishStartMs` an aggregate
+pre-publish-start interval encompassing at least the settlement commit tail,
+the 2 s `CenteredViewWindowPublicationWorker` periodic poll phase, worker queue
+wait, the `CenteredPublicationReady` readiness check, and the in-worker
+SQLite/raw reads executed before publish start
+(`ReadDueWindowPublicationsAsync`, `ReadCenteredWindowDispositionAsync` reading
+terminal disposition, and `ReadCenteredRawAsync` reopening retained raw
+evidence for the target window)—whereas observer-polled `settledToBaseMs`
+starts when the `75 ms`
 `CadencePoll` observer observes settled state, e.g., `869.8` vs. `808.8 ms` in
 W2 satellite After R1; and observer-polled `arrivalToClosureMs` ends when the
 `75 ms` poll observes committed closure, by which time post-closure registration
@@ -112,7 +124,7 @@ Pre-existing W1 batched-survey `IncompleteInterval` occurrences, host-dependent
 individual pair deltas, 7 arm-mean deltas)** across all 16 centered columns
 (explicitly including `settledJournalToBaseMs` and `settledJournalToObserverMs`)
 under the combined report's `250 ms` rule—W1 baseline single-pair hook-clock
-`closureToRegistrationPickupMs` (`+530.2 ms` R2), composite pre-publish-start
+`closureToRegistrationPickupMs` (`+530.2 ms` R2), aggregate pre-publish-start
 `settledToBasePublishStartMs` (`+480.0 ms` R1), `settledJournalToBaseMs`
 (`+500.0 ms` R1), and observer-polled `settledToBaseMs` (`+490.0 ms` R1); W1
 satellite composite hook-clock `closureToRegistrationPickupMs` (`+735.9` /
@@ -120,7 +132,7 @@ satellite composite hook-clock `closureToRegistrationPickupMs` (`+735.9` /
 (`+759.0` / `+835.8 ms`, `+797.40 ms` arm mean); W2 baseline composite
 hook-clock `closureToRegistrationPickupMs` (`+751.9 ms` R2 / `+370.22 ms` arm
 mean) and observer-polled `closureToSettledMs` (`+686.5 ms` R2 / `+346.20 ms`
-arm mean); and W2 satellite composite pre-publish-start hook-clock
+arm mean); and W2 satellite aggregate pre-publish-start hook-clock
 `settledToBasePublishStartMs` (`+909.1 ms` R2 / `+511.20 ms` arm mean) and
 `settledJournalToBaseMs` (`+936.4 ms` R2 / `+531.56 ms` arm mean) driving
 observer-polled `settledToBaseMs` (`+930.1 ms` R2 / `+528.60 ms` arm mean),
