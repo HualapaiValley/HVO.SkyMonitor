@@ -24,28 +24,81 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 jobs:
+  validation-plan:
+    name: Development v1 / Validation Plan
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      merge_group_run_id: ${{ steps.merge-group.outputs.run_id }}
+      wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}
+      secret_scan_contract: ${{ steps.classify.outputs.secret_scan_contract }}
+      release_scripts: ${{ steps.classify.outputs.release_scripts }}
+      distribution_unit_only: ${{ steps.classify.outputs.distribution_unit_only }}
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Classify PR validation inputs
+        id: classify
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          parents="$(git rev-list --parents -n 1 HEAD)"
+          read -r merge base head extra <<< "$parents"
+          if [[ "$merge" != "$GITHUB_SHA" || -z "$base" || -z "$head" || "$head" != "$PR_HEAD_SHA" || -n "$extra" ]]; then
+            echo 'Cannot bind validation classification to the checked-out PR merge parents.'
+            exit 1
+          fi
+          classifier="$RUNNER_TEMP/base-classifier"
+          git show "$base:scripts/ci:classify" > "$classifier"
+          GITHUB_STEP_SUMMARY='' bash "$classifier" pull_request "$base" "$head" > "$RUNNER_TEMP/pr-classification"
+          GITHUB_STEP_SUMMARY='' bash "$classifier" pull_request "$base" "$merge" > "$RUNNER_TEMP/merge-classification"
+          for decision in wave4_contracts=false secret_scan_contract=false release_scripts=false distribution_unit_only=true; do
+            key="${decision%%=*}"
+            if [[ "$(grep "^$key=" "$RUNNER_TEMP/pr-classification" || true)" == "$decision" &&
+                  "$(grep "^$key=" "$RUNNER_TEMP/merge-classification" || true)" == "$decision" ]]; then
+              printf '%s\n' "$decision" | tee -a "$GITHUB_OUTPUT"
+            fi
+          done
+
+      - name: Find successful merge-group validation for the pushed SHA
+        id: merge-group
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if run_id="$(./scripts/ci:merge-group-success "$GITHUB_REPOSITORY" "$GITHUB_SHA")" && [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'run_id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
+          else
+            printf 'No verified merge-group run for %s. Running all validation suites and full Build and Unit.\n' "$GITHUB_SHA"
+          fi
+
   wave4-contracts:
     name: Development v1 / Wave 4 Contracts
+    needs: validation-plan
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]' && needs.validation-plan.result == 'success' && needs.validation-plan.outputs.merge_group_run_id != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Checkout exact commit
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Classify Wave 4 contract inputs
-        id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: GITHUB_STEP_SUMMARY='' ./scripts/ci:classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
-
       # The private virtualenv lets isolated Python invocations exercise jsonschema.
       - name: Test Wave 4 offline contracts
-        if: ${{ !cancelled() && (steps.classify.outcome != 'success' || steps.classify.outputs.wave4_contracts != 'false') }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (github.event_name != 'pull_request' || needs.validation-plan.result != 'success' || needs.validation-plan.outputs.wave4_contracts != 'false') }}
         shell: bash
         run: |
           python3 -I -m venv "$RUNNER_TEMP/hvo-wave4-python"
@@ -76,27 +129,114 @@ jobs:
           ./scripts/test:wave4-adoption-report
           ./scripts/test:silo-power-loss-windows
 
+  secret-history:
+    name: Development v1 / Secret History
+    needs: validation-plan
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]' && needs.validation-plan.result == 'success' && needs.validation-plan.outputs.merge_group_run_id != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Secret History
+        env:
+          HVO_GITLEAKS_CACHE_DIR: ${{ runner.temp }}/gitleaks
+        run: ./scripts/ci:secret-scan
+
+  secret-scan-contract:
+    name: Development v1 / Secret Scan Contract
+    needs: validation-plan
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]' && needs.validation-plan.result == 'success' && needs.validation-plan.outputs.merge_group_run_id != '') && (github.event_name != 'pull_request' || needs.validation-plan.result != 'success' || needs.validation-plan.outputs.secret_scan_contract != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Secret Scan Contract
+        env:
+          HVO_GITLEAKS_CACHE_DIR: ${{ runner.temp }}/gitleaks
+        run: ./scripts/test:ci-secret-scan
+
+  release-scripts:
+    name: Development v1 / Release Scripts
+    needs: validation-plan
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]' && needs.validation-plan.result == 'success' && needs.validation-plan.outputs.merge_group_run_id != '') && (github.event_name != 'pull_request' || needs.validation-plan.result != 'success' || needs.validation-plan.outputs.release_scripts != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Release Scripts
+        run: ./scripts/test:release-scripts
+
   preflight:
     name: Development v1 / Preflight
-    # Keep the Wave 4 runtime outside the Preflight job budget.
-    needs: wave4-contracts
-    # Report a failed required check when Wave 4 is cancelled.
+    needs: [validation-plan, wave4-contracts, secret-history, secret-scan-contract, release-scripts]
+    # Report a failed required check when a companion is cancelled.
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 6
-    permissions:
-      contents: read
-      actions: read
     outputs:
-      merge_group_run_id: ${{ steps.merge-group.outputs.run_id }}
+      merge_group_run_id: ${{ steps.companions.outputs.run_id }}
+      distribution_unit_only: ${{ steps.companions.outputs.distribution_unit_only }}
     steps:
-      - name: Require Wave 4 contract validation
+      - name: Require companion validation
+        id: companions
         env:
+          PLAN_RESULT: ${{ needs.validation-plan.result }}
+          MERGE_GROUP_RUN_ID: ${{ needs.validation-plan.outputs.merge_group_run_id }}
           WAVE4_RESULT: ${{ needs.wave4-contracts.result }}
-        run: test "$WAVE4_RESULT" = success
+          HISTORY_RESULT: ${{ needs.secret-history.result }}
+          SECRET_RESULT: ${{ needs.secret-scan-contract.result }}
+          RELEASE_RESULT: ${{ needs.release-scripts.result }}
+          SECRET_SCAN_CONTRACT: ${{ needs.validation-plan.outputs.secret_scan_contract }}
+          RELEASE_SCRIPTS: ${{ needs.validation-plan.outputs.release_scripts }}
+          DISTRIBUTION_UNIT_ONLY: ${{ needs.validation-plan.outputs.distribution_unit_only }}
+        shell: bash
+        run: |
+          require_result() {
+            if [[ "$2" != success && ! ( "$2" == skipped && "$3" == skipped ) ]]; then
+              printf '::error::%s result is %s (success required unless skip is authorized: %s).\n' "$1" "${2:-missing}" "$3"
+              return 1
+            fi
+          }
+          wave4=success history=success secret=success release=success
+          reuse=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/development/v1 &&
+                "$GITHUB_ACTOR" == 'github-merge-queue[bot]' && "$PLAN_RESULT" == success &&
+                "$MERGE_GROUP_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            reuse=true
+            wave4=skipped history=skipped secret=skipped release=skipped
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$PLAN_RESULT" == success ]]; then
+            if [[ "$SECRET_SCAN_CONTRACT" == false ]]; then secret=skipped; fi
+            if [[ "$RELEASE_SCRIPTS" == false ]]; then release=skipped; fi
+          fi
+          failed=0
+          require_result 'Wave 4 Contracts' "$WAVE4_RESULT" "$wave4" || failed=1
+          require_result 'Secret History' "$HISTORY_RESULT" "$history" || failed=1
+          require_result 'Secret Scan Contract' "$SECRET_RESULT" "$secret" || failed=1
+          require_result 'Release Scripts' "$RELEASE_RESULT" "$release" || failed=1
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            require_result 'Validation Plan' "$PLAN_RESULT" success || failed=1
+          fi
+          ((failed == 0))
+          if [[ "$reuse" == true ]]; then
+            printf 'run_id=%s\n' "$MERGE_GROUP_RUN_ID" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$DISTRIBUTION_UNIT_ONLY" == true ]]; then
+            printf 'distribution_unit_only=true\n' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Checkout exact commit
-        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -166,6 +306,7 @@ jobs:
           ./scripts/test:coordination-guard
           ./scripts/test:pr-review-tools
           ./scripts/test:development-v1-ci
+          ./scripts/test:ci-guards-review-v1 MergeGroupTests
           ./scripts/test:development-v1-unit
 
       - name: Check coverage policy
@@ -178,50 +319,6 @@ jobs:
       # replaces docs/images/terminal with them (#1317).
       - name: Test the terminal screenshot converter and script
         run: python3 -m unittest discover -s tests/cli -p 'test_*.py' -v
-
-      # The full-history checkout above is what the scan reads (#1321).
-      - name: Scan history for secrets
-        env:
-          HVO_GITLEAKS_CACHE_DIR: ${{ runner.temp }}/gitleaks
-        run: |
-          ./scripts/ci:secret-scan
-
-      - name: Classify secret scanner contract inputs
-        id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: GITHUB_STEP_SUMMARY='' ./scripts/ci:classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
-
-      # After checkout, missing outputs or classifier failures still run the
-      # contract, and a failed classifier stays red.
-      - name: Test secret scanner contract
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (steps.classify.outcome != 'success' || steps.classify.outputs.secret_scan_contract != 'false') }}
-        env:
-          HVO_GITLEAKS_CACHE_DIR: ${{ runner.temp }}/gitleaks
-        run: |
-          ./scripts/test:ci-secret-scan
-
-      # The same classification selects the pre-release scripts' tests: their
-      # scripts, the pre-release workflow, the release tool or this wiring. As
-      # above, only a successful, explicit false skips them.
-      - name: Test release scripts
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (steps.classify.outcome != 'success' || steps.classify.outputs.release_scripts != 'false') }}
-        run: |
-          ./scripts/test:release-scripts
-
-      - name: Find successful merge-group validation for the pushed SHA
-        id: merge-group
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v1' && github.actor == 'github-merge-queue[bot]'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if run_id="$(./scripts/ci:merge-group-success "$GITHUB_REPOSITORY" "$GITHUB_SHA")" && [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
-            printf 'run_id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
-          else
-            printf 'No verified merge-group run for %s. Running full Build and Unit.\n' "$GITHUB_SHA"
-          fi
 
   build-unit:
     name: Development v1 / Build and Unit
@@ -256,6 +353,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DISTRIBUTION_UNIT_ONLY: ${{ needs.preflight.outputs.distribution_unit_only }}
         run: |
           evidence="$DEV_V1_EVIDENCE_ROOT/classification.md"
           classifier="$DEV_V1_EVIDENCE_ROOT/base-classifier"
@@ -264,6 +362,7 @@ jobs:
           run_full=true
           reason='non-pull-request event requires full validation'
           run_deployment_cli=true
+          distribution_unit_only=false
           deployment_cli_reason='non-pull-request event requires Deployment.Cli.Tests'
           base=''
           merge="$GITHUB_SHA"
@@ -343,6 +442,10 @@ jobs:
                 if [[ "$run_full" == false ]]; then
                   run_deployment_cli=false
                   deployment_cli_reason='documentation fast path skips Unit workload'
+                elif [[ "${DISTRIBUTION_UNIT_ONLY:-}" == true ]]; then
+                  distribution_unit_only=true
+                  run_deployment_cli=false
+                  deployment_cli_reason='PR Unit pilot selects only Deployment.Distribution.Tests'
                 else
                   deploy_cli_skip_eligible=true
                   deployment_cli_reason='pull request touches no deployment, delivery, shared, or complete-matrix paths'
@@ -579,6 +682,8 @@ jobs:
             "$merge" "$base" "$PR_HEAD_SHA" "$run_full" "$reason" "$run_deployment_cli" "$deployment_cli_reason" >> "$evidence"
           printf 'run_full=%s\nreason=%s\nbase_sha=%s\nrun_deployment_cli=%s\ndeployment_cli_reason=%s\n' \
             "$run_full" "$reason" "$base" "$run_deployment_cli" "$deployment_cli_reason" >> "$GITHUB_OUTPUT"
+          printf 'distributionUnitOnly=%s\n' "$distribution_unit_only" >> "$evidence"
+          printf 'distribution_unit_only=%s\n' "$distribution_unit_only" >> "$GITHUB_OUTPUT"
           cat "$evidence"
 
       - name: Setup .NET from global.json
@@ -621,12 +726,17 @@ jobs:
           HVO_TERMINAL_RENDERS_DIR: ${{ runner.temp }}/development-v1/terminal-renders
           WORKLOAD_OUTCOME: ${{ steps.workload.outcome }}
           RUN_DEPLOYMENT_CLI: ${{ steps.workload.outputs.run_deployment_cli }}
+          DISTRIBUTION_UNIT_ONLY: ${{ steps.workload.outputs.distribution_unit_only }}
         run: |
           coverage_args=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$WORKLOAD_OUTCOME" == success && "$RUN_DEPLOYMENT_CLI" == false ]]; then
-            coverage_args+=(--skip-deployment-cli)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$WORKLOAD_OUTCOME" == success && "$DISTRIBUTION_UNIT_ONLY" == true ]]; then
+            coverage_args+=(--distribution-only)
+          else
+            if [[ "$GITHUB_EVENT_NAME" == pull_request && "$WORKLOAD_OUTCOME" == success && "$RUN_DEPLOYMENT_CLI" == false ]]; then
+              coverage_args+=(--skip-deployment-cli)
+            fi
+            ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"
           fi
-          ./scripts/coverage:development-v1 --settings "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT/coverage.runsettings"
           remaining="$((DEV_V1_DEADLINE_EPOCH - $(date +%s)))"
           ((remaining > 0)) || exit 124
           /usr/bin/time -v -o "$DEV_V1_EVIDENCE_ROOT/timing/unit.time" \
@@ -634,7 +744,7 @@ jobs:
             ./scripts/ci:development-v1-unit "${coverage_args[@]}" "$DEV_V1_EVIDENCE_ROOT"
 
       - name: Enforce canonical per-file coverage floors
-        if: ${{ steps.workload.outcome != 'success' || steps.workload.outputs.run_full != 'false' }}
+        if: ${{ steps.workload.outcome != 'success' || (steps.workload.outputs.run_full != 'false' && (github.event_name != 'pull_request' || steps.workload.outputs.distribution_unit_only != 'true')) }}
         id: coverage
         env:
           WORKLOAD_OUTCOME: ${{ steps.workload.outcome }}
@@ -671,6 +781,7 @@ jobs:
           WORKLOAD_REASON: ${{ steps.workload.outputs.reason }}
           RUN_DEPLOYMENT_CLI: ${{ steps.workload.outputs.run_deployment_cli }}
           DEPLOYMENT_CLI_REASON: ${{ steps.workload.outputs.deployment_cli_reason }}
+          DISTRIBUTION_UNIT_ONLY: ${{ steps.workload.outputs.distribution_unit_only }}
           CLASSIFIED_BASE: ${{ steps.workload.outputs.base_sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RESTORE_OUTCOME: ${{ steps.restore.outcome }}
@@ -693,6 +804,10 @@ jobs:
               '{name:$name,outcome:$outcome,elapsed:$elapsed,largestProcessRssKilobytes:($rss|if length==0 then null else tonumber end)}'
           }
           docs_fast_path=false
+          distribution_unit_only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$CLASSIFY_OUTCOME" == success && "${DISTRIBUTION_UNIT_ONLY:-}" == true ]]; then
+            distribution_unit_only=true
+          fi
           reason="${WORKLOAD_REASON:-classification unavailable; full validation required}"
           deployment_cli_included=true
           deployment_cli_reason="${DEPLOYMENT_CLI_REASON:-classification unavailable; Deployment.Cli.Tests required}"
@@ -715,13 +830,14 @@ jobs:
           completed_at="$(date +%s)"
           trx_count="$(find "$DEV_V1_EVIDENCE_ROOT/unit" -name '*.trx' -type f | wc -l)"
           jq -n \
-            --arg schema hvo-development-v1-ci-v6 \
+            --arg schema hvo-development-v1-ci-v7 \
             --arg headSha "$GITHUB_SHA" \
             --arg event "$GITHUB_EVENT_NAME" \
             --argjson docsFastPath "$docs_fast_path" \
             --arg docsFastPathReason "$reason" \
             --argjson deploymentCliTestsIncluded "$deployment_cli_included" \
             --arg deploymentCliTestsReason "$deployment_cli_reason" \
+            --argjson distributionUnitOnly "$distribution_unit_only" \
             --arg mergeGroupRunUrl "$merge_group_run_url" \
             --arg baseSha "$CLASSIFIED_BASE" \
             --arg prHeadSha "$PR_HEAD_SHA" \
@@ -732,7 +848,7 @@ jobs:
             --argjson build "$(stage_json build "$BUILD_OUTCOME")" \
             --argjson unit "$(stage_json unit "$UNIT_OUTCOME")" \
             --argjson coverage "$(stage_json coverage "$COVERAGE_OUTCOME")" \
-            '{schema:$schema,profile:"development-v1",headSha:$headSha,event:$event,baseSha:$baseSha,prHeadSha:$prHeadSha,mergeSha:$headSha,docsFastPath:$docsFastPath,docsFastPathReason:$docsFastPathReason,deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,preflight:"success",sdkVersion:($sdkVersion|if length==0 then null else . end),runnerElapsedThroughSummaryStartSeconds:$elapsed,targetSeconds:600,workloadBudgetSeconds:1080,hardTimeoutSeconds:1320,unitTrxCount:$trxCount,memoryMetric:"GNU time ru_maxrss: largest single process",stages:[$restore,$build,$unit,$coverage],qualificationWorkflow:"ci.yml",qualificationOnlyChecks:["whole-repository-shellcheck","exhaustive-test-category-discovery"],mergeGroupRunUrl:($mergeGroupRunUrl|if length==0 then null else . end)}' \
+            '{schema:$schema,profile:"development-v1",headSha:$headSha,event:$event,baseSha:$baseSha,prHeadSha:$prHeadSha,mergeSha:$headSha,docsFastPath:$docsFastPath,docsFastPathReason:$docsFastPathReason,deploymentCliTestsIncluded:$deploymentCliTestsIncluded,deploymentCliTestsReason:$deploymentCliTestsReason,distributionUnitOnly:$distributionUnitOnly,preflight:"success",sdkVersion:($sdkVersion|if length==0 then null else . end),runnerElapsedThroughSummaryStartSeconds:$elapsed,targetSeconds:600,workloadBudgetSeconds:1080,hardTimeoutSeconds:1320,unitTrxCount:$trxCount,memoryMetric:"GNU time ru_maxrss: largest single process",stages:[$restore,$build,$unit,$coverage],qualificationWorkflow:"ci.yml",qualificationOnlyChecks:["whole-repository-shellcheck","exhaustive-test-category-discovery"],mergeGroupRunUrl:($mergeGroupRunUrl|if length==0 then null else . end)}' \
             > "$DEV_V1_EVIDENCE_ROOT/manifest.json"
           jq . "$DEV_V1_EVIDENCE_ROOT/manifest.json"
 

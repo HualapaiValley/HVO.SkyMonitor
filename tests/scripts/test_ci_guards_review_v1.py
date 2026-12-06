@@ -22,6 +22,7 @@ TRACKING_REF = f"refs/remotes/origin/{BRANCH}"
 PR_URL = f"https://github.com/{REPOSITORY}/pull/42"
 WORKFLOW_RUN = {
     "id": 42,
+    "run_attempt": 3,
     "head_sha": SHA,
     "event": "merge_group",
     "status": "completed",
@@ -29,16 +30,34 @@ WORKFLOW_RUN = {
     "path": ".github/workflows/development-v1.yml",
     "head_branch": f"{QUEUE_PREFIX}pr-17-{'b' * 40}",
 }
+REUSE_JOBS = (
+    "Development v1 / Wave 4 Contracts",
+    "Development v1 / Secret History",
+    "Development v1 / Secret Scan Contract",
+    "Development v1 / Release Scripts",
+    "Development v1 / Preflight",
+    "Development v1 / Build and Unit",
+)
 
 GH_STUB = """#!/usr/bin/env python3
 import json
 import os
 import sys
 
-with open(os.environ["STUB_GH_CALL"], "w") as log:
+endpoint = next(arg for arg in sys.argv[1:] if arg.startswith("repos/"))
+jobs = endpoint.endswith("/jobs")
+with open(os.environ["STUB_GH_CALL"] + (".jobs" if jobs else ""), "w") as log:
     json.dump(sys.argv[1:], log)
-status = int(os.environ["STUB_GH_EXIT"])
-sys.stdout.write(os.environ["STUB_RESPONSE"])
+status = int(os.environ["STUB_JOBS_EXIT" if jobs else "STUB_GH_EXIT"])
+response = os.environ["STUB_JOB_RESPONSE" if jobs else "STUB_RESPONSE"]
+if jobs and not response:
+    run, attempt = endpoint.split("/")[5:8:2]
+    names = json.loads(os.environ["STUB_REUSE_JOBS"])
+    jobs = [{"id": i, "name": name, "run_id": int(run), "run_attempt": int(attempt),
+             "head_sha": "a" * 40, "status": "completed", "conclusion": "success"}
+            for i, name in enumerate(names, 1)]
+    response = json.dumps([{"total_count": len(jobs), "jobs": jobs}])
+sys.stdout.write(response)
 if status:
     print("simulated gh failure", file=sys.stderr)
 sys.exit(status)
@@ -50,7 +69,7 @@ import os
 import sys
 
 args = sys.argv[1:]
-with open(os.environ["STUB_TIMEOUT_CALL"], "w") as log:
+with open(os.environ["STUB_TIMEOUT_CALL"] + (".jobs" if any(arg.endswith("/jobs") for arg in args) else ""), "w") as log:
     json.dump(args, log)
 if args[:3] != ["--kill-after=5s", "20s", "gh"]:
     sys.exit("unexpected timeout invocation")
@@ -91,12 +110,17 @@ class OfflineFixture(unittest.TestCase):
             "GIT_ALLOW_PROTOCOL": "",
         }
 
-    def invoke(self, script, *args, cwd=None, response="", gh_exit=0, timeout_exit=0):
-        for log in (self.gh_call, self.timeout_call, self.git_trace):
+    def invoke(self, script, *args, cwd=None, response="", gh_exit=0, timeout_exit=0,
+               job_response="", jobs_exit=0):
+        for log in (self.gh_call, self.timeout_call, self.git_trace,
+                    Path(f"{self.gh_call}.jobs"), Path(f"{self.timeout_call}.jobs")):
             log.unlink(missing_ok=True)
         env = dict(
             self.env,
             STUB_RESPONSE=response,
+            STUB_JOB_RESPONSE=job_response,
+            STUB_JOBS_EXIT=str(jobs_exit),
+            STUB_REUSE_JOBS=json.dumps(REUSE_JOBS),
             STUB_GH_EXIT=str(gh_exit),
             STUB_TIMEOUT_EXIT=str(timeout_exit),
             STUB_GH_CALL=str(self.gh_call),
@@ -139,6 +163,13 @@ class MergeGroupTests(OfflineFixture):
         self.assertEqual(
             json.loads(self.timeout_call.read_text()), ["--kill-after=5s", "20s", "gh", *expected],
         )
+        expected = [
+            "api", "--method", "GET", "--paginate", "--slurp",
+            f"repos/{REPOSITORY}/actions/runs/42/attempts/3/jobs", "-F", "per_page=100",
+        ]
+        self.assertEqual(json.loads(Path(f"{self.gh_call}.jobs").read_text()), expected)
+        self.assertEqual(json.loads(Path(f"{self.timeout_call}.jobs").read_text()),
+                         ["--kill-after=5s", "20s", "gh", *expected])
 
     def test_maximum_matching_id_across_pages(self):
         self.assert_success(self.lookup([
@@ -152,7 +183,7 @@ class MergeGroupTests(OfflineFixture):
 
     def test_each_mismatch_returns_no_id(self):
         for field, value in (
-            ("head_sha", "c" * 40), ("event", "push"),
+            ("head_sha", "c" * 40), ("event", "push"), ("event", "pull_request"),
             ("status", "in_progress"), ("status", None),
             ("conclusion", "failure"), ("conclusion", None),
             ("path", ".github/workflows/ci.yml"),
@@ -161,6 +192,47 @@ class MergeGroupTests(OfflineFixture):
         ):
             with self.subTest(field=field, value=value):
                 self.assert_success(self.lookup([page(dict(WORKFLOW_RUN, **{field: value}))]), "")
+                self.assertFalse(Path(f"{self.gh_call}.jobs").exists())
+
+    def successful_jobs(self):
+        return [
+            dict(id=index, name=name, run_id=42, run_attempt=3, head_sha=SHA,
+                 status="completed", conclusion="success")
+            for index, name in enumerate(REUSE_JOBS, 1)
+        ]
+
+    def lookup_jobs(self, *job_pages, **kwargs):
+        return self.lookup([page(WORKFLOW_RUN)], job_response=json.dumps(job_pages), **kwargs)
+
+    def test_all_named_jobs_must_succeed_once(self):
+        for index, job in enumerate(self.successful_jobs()):
+            for conclusion in ("missing", "failure", "cancelled", "skipped", "duplicate"):
+                with self.subTest(job=job["name"], conclusion=conclusion):
+                    jobs = self.successful_jobs()
+                    if conclusion == "missing":
+                        del jobs[index]
+                    elif conclusion == "duplicate":
+                        jobs.append(dict(job, id=100))
+                    else:
+                        jobs[index]["conclusion"] = conclusion
+                    self.assert_success(self.lookup_jobs(dict(total_count=len(jobs), jobs=jobs)), "")
+
+    def test_forged_or_partial_job_pages_never_return_receipt(self):
+        jobs = self.successful_jobs()
+        good = dict(total_count=len(jobs), jobs=jobs)
+        first = dict(good, jobs=jobs[:1])
+        second = dict(good, jobs=jobs[1:])
+        self.assert_success(self.lookup_jobs(first, second), "42\n")
+        for label, pages in (
+            ("truncated pagination", [first]),
+            ("wrong SHA", [dict(good, jobs=[dict(jobs[0], head_sha="b" * 40), *jobs[1:]])]),
+            ("wrong run", [dict(good, jobs=[dict(jobs[0], run_id=43), *jobs[1:]])]),
+            ("wrong attempt", [dict(good, jobs=[dict(jobs[0], run_attempt=2), *jobs[1:]])]),
+            ("malformed second page", [first, None]),
+        ):
+            with self.subTest(label=label):
+                self.assert_failure(self.lookup_jobs(*pages), stderr="Development v1 workflow jobs response")
+        self.assert_failure(self.lookup_jobs(good, jobs_exit=17), 17, "simulated gh failure")
 
     def test_malformed_page_or_document_never_returns_prior_match(self):
         good_page = page(WORKFLOW_RUN)

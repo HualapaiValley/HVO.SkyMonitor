@@ -19,13 +19,14 @@ workflow=development-v1.yml
 pages="$(timeout --kill-after=5s 20s gh api --method GET --paginate --slurp \
     "repos/$repository/actions/workflows/$workflow/runs" \
     -f event=merge_group -f head_sha="$sha" -F per_page=100)"
-jq -rs --arg sha "$sha" --arg path ".github/workflows/$workflow" \
+candidate="$(jq -rs --arg sha "$sha" --arg path ".github/workflows/$workflow" \
     --arg queue 'gh-readonly-queue/development/v1/' '
+    def positive_integer: type == "number" and . <= 9007199254740991 and (tostring | test("\\A[1-9][0-9]*\\z"));
     def nonempty_string: type == "string" and length > 0;
     def nullable_string($key): has($key) and (.[$key] | . == null or nonempty_string);
     def valid_run:
         type == "object" and
-        (.id | type == "number" and . <= 9223372036854775807 and (tostring | test("\\A[1-9][0-9]*\\z"))) and
+        (.id | positive_integer) and (.run_attempt | positive_integer) and
         (.head_sha | type == "string" and test("\\A[0-9a-fA-F]{40}\\z")) and
         (.event | nonempty_string) and (.path | nonempty_string) and
         nullable_string("status") and nullable_string("conclusion") and
@@ -41,6 +42,40 @@ jq -rs --arg sha "$sha" --arg path ".github/workflows/$workflow" \
          | select(.head_sha == $sha and .event == "merge_group" and .status == "completed" and
                   .conclusion == "success" and .path == $path and
                   (.head_branch | strings | startswith($queue) and length > ($queue | length)))
-         | .id] | max // empty
+        ] | max_by(.id) // empty | [.id, .run_attempt] | @tsv
+    end
+' <<< "$pages")"
+[[ -n "$candidate" ]] || exit 0
+IFS=$'\t' read -r run_id attempt <<< "$candidate"
+
+# Query the selected attempt explicitly. The default jobs view can mix successful
+# jobs from earlier attempts with a newer partial rerun.
+pages="$(timeout --kill-after=5s 20s gh api --method GET --paginate --slurp \
+    "repos/$repository/actions/runs/$run_id/attempts/$attempt/jobs" -F per_page=100)"
+jq -rs --arg sha "$sha" --argjson id "$run_id" --argjson attempt "$attempt" '
+    def names: [
+        "Development v1 / Wave 4 Contracts",
+        "Development v1 / Secret History",
+        "Development v1 / Secret Scan Contract",
+        "Development v1 / Release Scripts",
+        "Development v1 / Preflight",
+        "Development v1 / Build and Unit"
+    ];
+    if length != 1 or (.[0] | type != "array" or length == 0 or
+        any(.[]; type != "object" or (.jobs | type != "array") or (.total_count | type != "number"))) then
+        error("Invalid Development v1 workflow jobs response")
+    else
+        .[0] as $pages | [$pages[].jobs[]] as $jobs |
+        if any($pages[]; .total_count != ($jobs | length)) or
+           any($jobs[]; type != "object" or (.id | type != "number") or
+               .run_id != $id or .run_attempt != $attempt or .head_sha != $sha or
+               (.name | type != "string")) or
+           ($jobs | map(.id) | unique | length) != ($jobs | length) then
+            error("Incomplete or mismatched Development v1 workflow jobs response")
+        else
+            select(all(names[]; . as $name |
+                [$jobs[] | select(.name == $name) | [.status, .conclusion]] == [["completed", "success"]])) |
+            $id
+        end
     end
 ' <<< "$pages"
