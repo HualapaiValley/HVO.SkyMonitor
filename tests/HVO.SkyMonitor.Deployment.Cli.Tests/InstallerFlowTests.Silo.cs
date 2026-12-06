@@ -47,9 +47,11 @@ public sealed partial class InstallerFlowTests
     public async Task OfflineSiloInstall_RefusesMissingNativeImageBeforeMutation(string architecture, bool foreignIndexCached)
     {
         var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
+        var productRoot = Path.Combine(root, "product");
+        var bundle = Path.Combine(root, "unused-catalog-bundle");
         var instanceId = Guid.NewGuid();
-        var request = SiloRequest(root, RequireCatalogBundle(), instanceId) with { NoDownload = true, Json = true };
-        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId, daemonArchitecture: architecture)
+        var request = SiloRequest(productRoot, bundle, instanceId) with { NoDownload = true, Json = true };
+        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, productRoot, instanceId, daemonArchitecture: architecture)
         {
             CachedSiloImage = foreignIndexCached ? (SiloHarness.Amd64, SiloImagePin.IndexDigest) : null
         };
@@ -66,6 +68,8 @@ public sealed partial class InstallerFlowTests
         Console.SetError(error);
         try
         {
+            // Host preflight measures the directory. An empty directory would fail catalog admission.
+            Directory.CreateDirectory(bundle);
             var exit = await Program.RunAsync(["cameraagent", "install", "--no-download", "--json"], services, CancellationToken.None);
 
             Assert.AreEqual(3, exit, error.ToString());
@@ -75,10 +79,17 @@ public sealed partial class InstallerFlowTests
             StringAssert.Contains(message, $"'docker pull --platform linux/{architecture} " +
                 "docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329'", StringComparison.Ordinal);
             StringAssert.Contains(message, "--silo-image-archive /path/to/silo.tar", StringComparison.Ordinal);
+            StringAssert.Contains(message, "Nothing was changed.", StringComparison.Ordinal);
             Assert.IsTrue(runner.Calls.Any(call => call is ["image", "inspect", "--platform", var platform, SiloImagePin.IndexDigest]
                 && platform == $"linux/{architecture}"));
+
+            error.GetStringBuilder().Clear();
+            var textServices = services with { Parse = _ => new InstallDeploymentCommand(request with { Json = false }) };
+            var textExit = await Program.RunAsync(["cameraagent", "install", "--no-download"], textServices, CancellationToken.None);
+            Assert.AreEqual(3, textExit, error.ToString());
+            StringAssert.EndsWith(error.ToString(), $"Installation refused: {message}{Environment.NewLine}", StringComparison.Ordinal);
             Assert.IsEmpty(runner.Mutations);
-            Assert.IsFalse(Directory.Exists(root));
+            Assert.IsFalse(Directory.Exists(productRoot));
         }
         finally
         {

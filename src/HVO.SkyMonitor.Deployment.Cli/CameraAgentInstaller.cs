@@ -142,10 +142,14 @@ internal sealed partial class CameraAgentInstaller
             if (request.SiloImageArchive is { } staged)
                 stagedSilo.Snapshot = await stageSiloImage(staged, platform, cancellationToken).ConfigureAwait(false);
             else if (request.NoDownload && await docker.ResolvePinnedSiloImageAsync(platform, cancellationToken).ConfigureAwait(false) is null)
+            {
+                // The human error renderer already appends the outcome.
                 throw InstallerException.Refused(
                     "--no-download needs the pinned Silo image. " +
-                    $"Run 'docker pull --platform {platform.Platform} {SiloImagePin.Reference}' on the target daemon " +
-                    "or pass --silo-image-archive /path/to/silo.tar.");
+                    $"Run 'docker pull --platform {platform.Platform} {SiloImagePin.Reference}' " +
+                    "or pass --silo-image-archive /path/to/silo.tar." +
+                    (request.Json ? " Nothing was changed." : string.Empty));
+            }
             if (request.HasSiloArchive)
                 siloArchive = await SiloInstallation.AdmitArchiveAsync(request, cancellationToken).ConfigureAwait(false);
         }

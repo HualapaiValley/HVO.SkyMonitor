@@ -289,21 +289,62 @@ EOF
 
   local catalogs="" catalog_space="" catalog_staging=""
 
-  # Keep the catalog in a persistent cache so a retry names the same bundle. Resolve the path and its nearest
-  # existing directory once, without writing anything (also used by --check). Return 1 for an inaccessible or
-  # unwritable directory and 2 for an unsafe path.
+  # check_catalog_root <base> <relative suffix> <mode>: resolve the base one component at a time, checking each
+  # link and its parent before following it. The installer-owned suffix must consist of real directories.
+  # Keep the resolved path and nearest existing directory for --check and retries. Return 1 for an inaccessible
+  # or unwritable directory and 2 for an unsafe path.
   check_catalog_root() {
-    local path nearest physical
-    IFS= read -r -d '' path < <(realpath -zm -- "$1" 2>/dev/null) || return 2
-    nearest=${path}
-    while [ ! -e "${nearest}" ] && [ ! -L "${nearest}" ]; do
-      nearest=$(dirname -- "${nearest}")
+    local remaining=$1 suffix=$2 mode=$3 path=/ nearest=/ component next target
+    local resolving_base=true links=0
+    [[ ${remaining} == /* ]] || return 2
+    while [ -n "${remaining}" ] || [ -n "${suffix}" ]; do
+      if [ -z "${remaining}" ]; then
+        remaining=${suffix}
+        suffix=""
+        resolving_base=false
+      fi
+      component=${remaining%%/*}
+      remaining=${remaining#"${component}"}
+      remaining=${remaining#/}
+      case "${component}" in
+        '' | .) continue ;;
+        ..)
+          if [ "${path}" = "${nearest}" ]; then
+            nearest=${path%/*}
+            nearest=${nearest:-/}
+          fi
+          path=${path%/*}
+          path=${path:-/}
+          continue ;;
+      esac
+
+      next="${path%/}/${component}"
+      if [ -L "${next}" ]; then
+        ${resolving_base} && [ "${path}" = "${nearest}" ] || return 2
+        [ "$(trusted_folder "${path}")" = "${path}" ] || return 2
+        # A sticky directory can still contain links placed by others. Only follow links in owner-writable parents.
+        [ -n "$(find "${path}" -maxdepth 0 ! -perm -0020 ! -perm -0002 2>/dev/null)" ] || return 2
+        [ -n "$(find "${next}" -maxdepth 0 -type l \( -user "${EUID}" -o -user 0 \) 2>/dev/null)" ] || return 2
+        ((++links <= 40)) || return 2
+        IFS= read -r -d '' target < <(readlink -z -- "${next}" 2>/dev/null) || return 2
+        if [[ ${target} == /* ]]; then
+          path=/
+          nearest=/
+        fi
+        remaining="${target}/${remaining}"
+        continue
+      fi
+      if [ -e "${next}" ]; then
+        [ -d "${next}" ] || return 2
+        [ -x "${next}" ] || return 1
+        [ "$(trusted_folder "${next}")" = "${next}" ] || return 2
+        nearest=${next}
+      fi
+      path=${next}
     done
-    [ -d "${nearest}" ] || return 2
-    [ -x "${nearest}" ] && [ -w "${nearest}" ] || return 1
-    physical=$(trusted_folder "${nearest}") || return 2
-    [ "${physical}" = "${nearest}" ] || return 2
-    if [ "$2" = private ] && [ "${nearest}" = "${path}" ]; then
+    [ -w "${nearest}" ] || return 1
+    [ "$(trusted_folder "${nearest}")" = "${nearest}" ] || return 2
+    if [ "${mode}" = private ] && [ "${nearest}" = "${path}" ]; then
       own_folder "${path}" || return 2
     fi
     catalogs=${path}
@@ -702,12 +743,12 @@ EOF
     [[ ${cache} == /* ]] || cache="${HOME}/.cache"
     preferred="${cache%/}/hvo-sky/catalogs"
     fallback="${HOME}/.local/state/hvo-sky/catalog-cache/catalogs"
-    if check_catalog_root "${preferred}" preferred; then
+    if check_catalog_root "${cache}" hvo-sky/catalogs preferred; then
       :
     elif [ "$?" != 1 ]; then
       failed "The catalog cache ${preferred} is not in a folder only you and root can change. Set XDG_CACHE_HOME to a trusted folder or give the installer --catalog-bundle."
-    elif check_catalog_root "${fallback}" private; then
-      say "Warning: Catalog cache ${preferred} is unwritable. Using ${fallback}."
+    elif check_catalog_root "${HOME}" .local/state/hvo-sky/catalog-cache/catalogs private; then
+      say "Warning: Catalog cache ${preferred} is unwritable. Using ${catalogs}."
     else
       failed "The catalog cache ${preferred} is unwritable and ${fallback} is not a usable private cache. Set XDG_CACHE_HOME to a trusted writable folder or give the installer --catalog-bundle."
     fi
