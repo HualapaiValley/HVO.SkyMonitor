@@ -85,6 +85,14 @@ public sealed partial class SiloRetentionTests
             {
                 ("negative age", (_, _, variant) => variant["maximumAge"] = "-00:00:01"),
                 ("excessive age", (_, _, variant) => variant["maximumAge"] = "36501.00:00:00"),
+                ("negative age without detection", (_, _, variant) => variant["maximumAgeWithoutDetection"] = "-00:00:01"),
+                ("equal ages", (_, _, variant) => variant["maximumAgeWithoutDetection"] = "00:00:00"),
+                ("day-only detection gate", (_, profile, variant) =>
+                {
+                    profile.Remove("windowIds");
+                    variant["maximumAge"] = "1.00:00:00";
+                    variant["maximumAgeWithoutDetection"] = "00:00:00";
+                }),
                 ("empty selectors", (_, profile, _) => { profile["windowIds"] = new JsonArray(); profile["skyConditions"] = new JsonArray(); }),
                 ("invalid condition", (_, profile, _) => profile["skyConditions"] = new JsonArray("rain")),
                 ("malformed name", (_, profile, _) => profile["name"] = "not a token"),

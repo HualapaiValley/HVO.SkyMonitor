@@ -324,6 +324,37 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)));
     }
 
+    internal async ValueTask<IReadOnlySet<string>> ReadCompletedNoDetectionAsync(
+        IReadOnlyCollection<string> captureIds, CancellationToken cancellationToken)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (captureIds.Count == 0) return result;
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        // Installs with the detector off may never have created the runtime tables.
+        if (await CountRuntimeSchemaObjectsAsync(connection, null, cancellationToken).ConfigureAwait(false) == 0)
+            return result;
+
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT raw.capture_id
+            FROM json_each($captures) ids
+            JOIN raw_captures raw ON raw.capture_id = ids.value
+            JOIN transient_worker_frames frame USING(raw_capture_row_id)
+            JOIN transient_capture_work work USING(raw_capture_row_id)
+            WHERE raw.state = 'committed' AND work.state = 'completed' AND frame.state = 'completed'
+                AND frame.causal_succeeded = 1 AND frame.failure_reason = $noCandidate
+                AND NOT EXISTS (
+                    SELECT 1 FROM transient_worker_candidates candidate
+                    WHERE candidate.target_raw_capture_row_id = raw.raw_capture_row_id);
+            """;
+        command.Parameters.AddWithValue("$captures", JsonSerializer.Serialize(captureIds));
+        command.Parameters.AddWithValue("$noCandidate", TransientCandidateExtractionReasonCodes.NoCandidate);
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            result.Add(reader.GetString(0));
+        return result;
+    }
+
     public async ValueTask<IReadOnlyList<TransientCaptureOutcome>> ReadRecentCaptureOutcomesAsync(
         int limit, CancellationToken cancellationToken)
     {

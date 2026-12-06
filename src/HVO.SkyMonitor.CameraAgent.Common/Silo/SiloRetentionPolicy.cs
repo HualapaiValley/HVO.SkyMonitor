@@ -29,7 +29,7 @@ internal sealed record SiloCaptureCondition(string? WindowId = null, string? Sky
 }
 
 internal sealed record SiloCaptureVariantRetention(string Role, [property: JsonRequired] TimeSpan MaximumAge,
-    string? MediaType = null, string? Variant = null);
+    string? MediaType = null, string? Variant = null, TimeSpan? MaximumAgeWithoutDetection = null);
 
 internal sealed record SiloCaptureRetentionProfile(string Name, IReadOnlyList<SiloCaptureVariantRetention> Variants,
     IReadOnlyList<string>? WindowIds = null, IReadOnlyList<string>? SkyConditions = null);
@@ -113,6 +113,13 @@ internal sealed record SiloRetentionPolicy(bool ExpiryHeld, IReadOnlyList<SiloRo
             {
                 ArgumentNullException.ThrowIfNull(variant);
                 new SiloRoleRetention(variant.Role, variant.MaximumAge).Validate();
+                if (variant.MaximumAgeWithoutDetection is { } shorterAge &&
+                    (shorterAge < TimeSpan.Zero || shorterAge >= variant.MaximumAge ||
+                        variant.Role.Equals("manifest", StringComparison.OrdinalIgnoreCase) ||
+                        (profile.WindowIds?.Count is null or 0 &&
+                            profile.SkyConditions?.Contains("night", StringComparer.OrdinalIgnoreCase) != true)))
+                    throw new ArgumentException("A detection-gated age must be shorter than maximumAge and belong to a night or schedule-window profile.",
+                        nameof(CaptureProfiles));
                 if (variant.MediaType is not null) SiloText.RequireText(variant.MediaType, nameof(variant.MediaType), 128);
                 if (variant.Variant is not null) SiloText.RequireText(variant.Variant, nameof(variant.Variant), 256);
                 if (!variants.Add((variant.Role.ToUpperInvariant(), variant.MediaType?.ToUpperInvariant(), variant.Variant)))
@@ -121,13 +128,16 @@ internal sealed record SiloRetentionPolicy(bool ExpiryHeld, IReadOnlyList<SiloRo
         }
     }
 
-    internal (SiloRoleRetention? Rule, string? Profile) FindCaptureRule(SiloRetentionReference reference)
-    {
-        if (CaptureProfiles is null || reference.Condition is not { } condition) return default;
-        var profile = CaptureProfiles.FirstOrDefault(profile => condition.WindowId is { } window &&
+    internal SiloCaptureRetentionProfile? FindCaptureProfile(SiloCaptureCondition condition) =>
+        CaptureProfiles?.FirstOrDefault(profile => condition.WindowId is { } window &&
                 profile.WindowIds?.Contains(window, StringComparer.Ordinal) == true)
-            ?? CaptureProfiles.FirstOrDefault(profile => condition.SkyCondition is { } sky &&
+            ?? CaptureProfiles?.FirstOrDefault(profile => condition.SkyCondition is { } sky &&
                 profile.SkyConditions?.Contains(sky, StringComparer.OrdinalIgnoreCase) == true);
+
+    internal (SiloCaptureVariantRetention? Rule, string? Profile) FindCaptureRule(SiloRetentionReference reference)
+    {
+        if (reference.Condition is not { } condition) return default;
+        var profile = FindCaptureProfile(condition);
         if (profile is null) return default;
 
         var role = reference.GroupKind is "centered-view" or "centered-archive" ? reference.GroupKind : reference.Role;
@@ -146,7 +156,7 @@ internal sealed record SiloRetentionPolicy(bool ExpiryHeld, IReadOnlyList<SiloRo
                 specificity = rank;
             }
         }
-        return rule is null ? default : (new(rule.Role, rule.MaximumAge, AllowLastCopyExpiry: true), profile.Name);
+        return rule is null ? default : (rule, profile.Name);
     }
 }
 
@@ -167,11 +177,21 @@ internal sealed record SiloRetentionHold(SiloHoldKind Kind, string ArtifactId, s
 
 internal sealed record SiloRetentionReference(SiloObjectIdentity Identity, string? Role, DateTimeOffset? PublishedUtc,
     IReadOnlyList<SiloExactLocator> Copies, string? MediaType = null, string? GroupKind = null, SiloCaptureCondition? Condition = null,
-    string? Variant = null);
+    string? Variant = null, string? CaptureId = null, DateTimeOffset? CaptureStartedUtc = null)
+{
+    internal string? NightCaptureId => string.Equals(Condition?.SkyCondition, "night", StringComparison.OrdinalIgnoreCase)
+        ? CaptureId : null;
+}
+
+internal sealed record SiloDetectionExpiryEvidence(IReadOnlySet<string> NoDetection, IReadOnlySet<string> TimeLapseSources);
+
+internal delegate ValueTask<SiloDetectionExpiryEvidence> SiloNoDetectionReader(
+    IReadOnlyCollection<string> captureIds, IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, CancellationToken cancellationToken);
 
 internal sealed record SiloRetentionCandidate(SiloExactLocator Locator, IReadOnlyList<SiloRetentionReference> References,
     string Decision, bool AuthorizesRoleExpiry = false)
 {
     internal long? OrphanLength { get; init; }
     internal IReadOnlyList<string?>? CaptureProfiles { get; init; }
+    internal IReadOnlyList<bool>? DetectionAccelerated { get; init; }
 }

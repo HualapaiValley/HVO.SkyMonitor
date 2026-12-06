@@ -546,6 +546,57 @@ Use `"windowIds": ["morning"]` to bind a profile to a configured schedule
 window named `morning`. Window IDs and variant names are case-sensitive.
 Profile role and media-type matches are case-insensitive.
 
+#### Detection-gated night retention
+
+Set `maximumAgeWithoutDetection` on full-size variant rules in a night or
+schedule-window profile. For example, this profile keeps raw, calibrated, and
+combined copies for seven days at the regular age. A qualifying negative
+scan makes the raw eligible as soon as its holds release and the two derived
+copies eligible after 15 minutes.
+
+```json
+{
+  "expiryHeld": true,
+  "roles": [],
+  "captureProfiles": [
+    {
+      "name": "night-detections",
+      "skyConditions": ["Night"],
+      "variants": [
+        { "role": "raw", "maximumAge": "7.00:00:00", "maximumAgeWithoutDetection": "00:00:00" },
+        { "role": "calibrated", "maximumAge": "7.00:00:00", "maximumAgeWithoutDetection": "00:15:00" },
+        { "role": "combined", "maximumAge": "7.00:00:00", "maximumAgeWithoutDetection": "00:15:00" }
+      ]
+    }
+  ]
+}
+```
+
+The shorter age requires verified night admission and a completed edge
+transient scan with no candidate, after that frame leaves the detector's
+rolling history. Any candidate, including one later rejected, preserves the
+regular age. Pending, skipped, failed, unavailable, or missing scan evidence
+also preserves the regular age. Include the shorter rules in the profile that
+wins schedule precedence. CameraAgent applies the shorter age only to Silo's
+full-size payload class. Preview and evidence rules use their own ages.
+
+Durable raw admission and all exact-source holds still apply. A detection-gated
+raw rule also waits for unfrozen time-lapse jobs that cover the capture. While
+automatic time-lapse generation is enabled, it preserves the supported
+backfill lookback, the longest reporting period and processing allowance, and
+the source reader's one-minute predecessor window. Keep the regular raw age
+long enough for the time-lapse and replay history you need. A capture can be
+irreversibly expired when those limits and holds release. Review the dry run
+before enabling expiry. Silo records early expiry under the selected profile
+with the `no-detection` reason.
+
+**Storage & retention** shows the capture profile applied to the latest
+durable capture and its timestamp. The daily projection scales up to 24 hours
+of sampled local retained payloads to a 24-hour rate, with a one-hour minimum
+sample. It counts distinct active local versions and excludes archive copies,
+manifests, staging, and filesystem overhead. Recent retention, outages, and
+cadence changes affect the estimate.
+
 #### JPEG output in the capture graph
 
 Use the `JpegEncoding` processing step with `durable-local` publication for

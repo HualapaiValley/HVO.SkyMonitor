@@ -99,6 +99,39 @@ public sealed class SiloRestorePanelTests
     }
 
     [TestMethod]
+    public void StoragePanelShowsActiveCaptureProfileAndRefreshesProjection()
+    {
+        using var context = new BunitContext();
+        var now = new DateTimeOffset(2026, 12, 6, 4, 0, 0, TimeSpan.Zero);
+        var operations = new Mock<ICameraAgentSiloOperations>();
+        operations.Setup(service => service.ReadStatus()).Returns(new CameraAgentSiloOperationsStatus(
+            "local-only", "silo-ready", true, "silo-ready", null, 0, 0, 1024, 32, 0, 1024,
+            "idle", null, new("disabled", null), []));
+        var retention = new Mock<ICameraAgentSiloRetention>(MockBehavior.Strict);
+        retention.SetupGet(service => service.Ready).Returns(true);
+        retention.SetupSequence(service => service.ReadStorageForecastAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CameraAgentSiloStorageForecast("night-events", now, 2048, TimeSpan.FromHours(24)))
+            .ThrowsAsync(new InvalidDataException("private error"));
+        ConfigureSiloUi(context, operations.Object, retention.Object);
+
+        var panel = context.Render<SiloStorageStatus>(p => p.Add(component => component.RefreshUtc, now));
+        panel.WaitForAssertion(() =>
+        {
+            StringAssert.Contains(panel.Markup, "night-events", StringComparison.Ordinal);
+            StringAssert.Contains(panel.Markup, "/day", StringComparison.Ordinal);
+            StringAssert.Contains(panel.Markup, "24 hours", StringComparison.Ordinal);
+        });
+
+        panel.Render(p => p.Add(component => component.RefreshUtc, now.AddMinutes(1)));
+        panel.WaitForAssertion(() =>
+        {
+            Assert.DoesNotContain("night-events", panel.Markup, StringComparison.Ordinal);
+            Assert.DoesNotContain("private error", panel.Markup, StringComparison.Ordinal);
+            StringAssert.Contains(panel.Markup, "Unavailable", StringComparison.Ordinal);
+        });
+    }
+
+    [TestMethod]
     public async Task RestoreProgressAfterDisposalCompletesWithoutRendering()
     {
         using var context = new BunitContext();

@@ -59,12 +59,13 @@ internal sealed class SiloRetention(
         }, cancellationToken).ConfigureAwait(false);
 
     internal ValueTask<IReadOnlyList<SiloRetentionCandidate>> DryRunAsync(DateTimeOffset now, bool underPressure,
-        IReadOnlyList<SiloRetentionHold> holds, CancellationToken cancellationToken, SiloRetentionPolicy? proposed = null) =>
+        IReadOnlyList<SiloRetentionHold> holds, CancellationToken cancellationToken, SiloRetentionPolicy? proposed = null,
+        SiloNoDetectionReader? readNoDetection = null) =>
         publisher.WithPublicationLockAsync(async () =>
         {
             await CatchUpAsync(cancellationToken).ConfigureAwait(false);
             var policy = proposed ?? await index.ReadRetentionPolicyAsync(cancellationToken).ConfigureAwait(false);
-            return await PlanAsync(policy, SiloRetentionState.Read(root), now, underPressure, holds, cancellationToken)
+            return await PlanAsync(policy, SiloRetentionState.Read(root), now, underPressure, holds, readNoDetection, cancellationToken)
                 .ConfigureAwait(false);
         }, cancellationToken);
 
@@ -74,13 +75,15 @@ internal sealed class SiloRetention(
         Func<SiloExactLocator, bool>? select = null, Func<CancellationToken, ValueTask>? cleanExpiredCache = null,
         Func<SiloExactLocator, bool>? verifiedStoreExit = null, Func<bool>? canIssue = null,
         SemaphoreSlim? lifecycle = null, Func<IDisposable?>? enterMaintenance = null,
-        Func<CancellationToken, ValueTask>? reclaimAuxiliary = null, StorageLifecycleLock? storageLifecycle = null)
+        Func<CancellationToken, ValueTask>? reclaimAuxiliary = null, StorageLifecycleLock? storageLifecycle = null,
+        SiloNoDetectionReader? readNoDetection = null)
     {
         await publisher.RetentionSweepGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             return await SweepLocalAsync(canStartDelete, readHolds, archive, select, cleanExpiredCache,
-                verifiedStoreExit, canIssue, lifecycle, enterMaintenance, reclaimAuxiliary, storageLifecycle, cancellationToken).ConfigureAwait(false);
+                verifiedStoreExit, canIssue, lifecycle, enterMaintenance, reclaimAuxiliary, storageLifecycle, readNoDetection, cancellationToken)
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -93,7 +96,7 @@ internal sealed class SiloRetention(
         Func<SiloExactLocator, bool>? select, Func<CancellationToken, ValueTask>? cleanExpiredCache,
         Func<SiloExactLocator, bool>? verifiedStoreExit, Func<bool>? canIssue, SemaphoreSlim? lifecycle,
         Func<IDisposable?>? enterMaintenance, Func<CancellationToken, ValueTask>? reclaimAuxiliary,
-        StorageLifecycleLock? storageLifecycle, CancellationToken cancellationToken)
+        StorageLifecycleLock? storageLifecycle, SiloNoDetectionReader? readNoDetection, CancellationToken cancellationToken)
     {
         if (SiloRetentionState.Read(root).Attempt is { } outstanding)
             return await ReconcileAsync(outstanding, verifiedStoreExit, cancellationToken).ConfigureAwait(false);
@@ -145,7 +148,7 @@ internal sealed class SiloRetention(
             if (!(await index.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false)).CompleteThroughPrefixEnd)
                 return ("catalog-authority-incomplete", []);
             return ("no-eligible-versions", await PlanAsync(policy, saved, clock.GetUtcNow(),
-                budget.AdmissionRelease is not null, snapshot, cancellationToken).ConfigureAwait(false));
+                budget.AdmissionRelease is not null, snapshot, readNoDetection, cancellationToken).ConfigureAwait(false));
         }, cancellationToken).ConfigureAwait(false);
 
         foreach (var candidate in candidates)
@@ -165,7 +168,7 @@ internal sealed class SiloRetention(
                 pending.SurvivorReleases.Count < MaximumPendingSurvivors ? archive : null, cancellationToken).ConfigureAwait(false);
             if (attempt is null) continue;
             var fenced = await TryFenceAsync(candidate, attempt, readHolds, canIssue, lifecycle, enterMaintenance,
-                storageLifecycle, cancellationToken)
+                storageLifecycle, readNoDetection, cancellationToken)
                 .ConfigureAwait(false);
             if (fenced is null)
             {
@@ -180,7 +183,8 @@ internal sealed class SiloRetention(
 
     private async ValueTask<SiloRetentionAttempt?> TryFenceAsync(SiloRetentionCandidate planned, SiloRetentionAttempt attempt,
         Func<CancellationToken, ValueTask<IReadOnlyList<SiloRetentionHold>>> readHolds, Func<bool>? canIssue,
-        SemaphoreSlim? lifecycle, Func<IDisposable?>? enterMaintenance, StorageLifecycleLock? storageLifecycle, CancellationToken cancellationToken)
+        SemaphoreSlim? lifecycle, Func<IDisposable?>? enterMaintenance, StorageLifecycleLock? storageLifecycle,
+        SiloNoDetectionReader? readNoDetection, CancellationToken cancellationToken)
     {
         if (lifecycle is not null) await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         var storageEntered = false;
@@ -204,7 +208,7 @@ internal sealed class SiloRetention(
                 if (policy.ExpiryHeld) return null;
                 var holds = await readHolds(cancellationToken).ConfigureAwait(false);
                 var fresh = (await PlanAsync(policy, saved, clock.GetUtcNow(), budget.AdmissionRelease is not null, holds,
-                    cancellationToken, planned.Locator).ConfigureAwait(false)).SingleOrDefault();
+                    readNoDetection, cancellationToken, planned.Locator).ConfigureAwait(false)).SingleOrDefault();
                 if (fresh is null || !SameDecision(planned, fresh)) return null;
                 var (cutoff, sha) = await index.ReadCursorAsync(cancellationToken).ConfigureAwait(false);
                 var writer = await state.ReadHeadAsync(cancellationToken).ConfigureAwait(false);
@@ -232,13 +236,14 @@ internal sealed class SiloRetention(
     private static bool SameDecision(SiloRetentionCandidate planned, SiloRetentionCandidate fresh) =>
         planned.Decision == fresh.Decision && planned.AuthorizesRoleExpiry == fresh.AuthorizesRoleExpiry &&
         (planned.CaptureProfiles ?? []).SequenceEqual(fresh.CaptureProfiles ?? []) &&
+        (planned.DetectionAccelerated ?? []).SequenceEqual(fresh.DetectionAccelerated ?? []) &&
         planned.References.Select(static reference => reference.Identity)
             .SequenceEqual(fresh.References.Select(static reference => reference.Identity)) &&
         planned.References.Zip(fresh.References).All(static pair => pair.First.Copies.SequenceEqual(pair.Second.Copies));
 
     private async ValueTask<IReadOnlyList<SiloRetentionCandidate>> PlanAsync(SiloRetentionPolicy policy,
         SiloRetentionState saved, DateTimeOffset now, bool pressure, IReadOnlyList<SiloRetentionHold> externalHolds,
-        CancellationToken cancellationToken, SiloExactLocator? only = null)
+        SiloNoDetectionReader? readNoDetection, CancellationToken cancellationToken, SiloExactLocator? only = null)
     {
         var authority = await index.ReadAuthorityAsync(cancellationToken).ConfigureAwait(false);
         var configured = policy.Roles.ToDictionary(static item => item.Role, StringComparer.Ordinal);
@@ -255,18 +260,55 @@ internal sealed class SiloRetention(
         var leased = saved.Leases.Where(lease => lease.ExpiresUtc > now).SelectMany(static lease => lease.Versions).ToHashSet();
         lock (_localReadGate) leased.UnionWith(_localReads.SelectMany(static versions => versions));
         var result = new List<SiloRetentionCandidate>();
-        foreach (var (locator, references) in await index.ReadRetentionReferencesAsync(cancellationToken, only,
-            includeCapturePolicy: policy.CaptureProfiles is { Count: > 0 }).ConfigureAwait(false))
+        var physical = await index.ReadRetentionReferencesAsync(cancellationToken, only,
+            includeCapturePolicy: policy.CaptureProfiles is { Count: > 0 }).ConfigureAwait(false);
+        SiloDetectionExpiryEvidence? detectionEvidence = null;
+        if (readNoDetection is not null && policy.CaptureProfiles?.Any(static profile =>
+            profile.Variants.Any(static rule => rule.MaximumAgeWithoutDetection.HasValue)) == true)
+        {
+            var eligible = new HashSet<string>(StringComparer.Ordinal);
+            var rawCaptureTimes = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+            foreach (var (locator, references) in physical)
+            {
+                if (RetentionOrder(locator.Key) != 0) continue;
+                foreach (var reference in references)
+                {
+                    if (reference.NightCaptureId is not { } id || policy.FindCaptureRule(reference).Rule is not { } variant ||
+                        variant.MaximumAgeWithoutDetection is not { } shorter || reference.PublishedUtc is not { } published ||
+                        now - published < shorter)
+                        continue;
+                    if (string.Equals(reference.Role, "raw", StringComparison.OrdinalIgnoreCase) &&
+                        reference.CaptureStartedUtc is { } started)
+                        rawCaptureTimes.TryAdd(id, started);
+                    if (now - published < variant.MaximumAge) eligible.Add(id);
+                }
+            }
+            if (eligible.Count > 0 || rawCaptureTimes.Count > 0)
+                detectionEvidence = await readNoDetection(eligible, rawCaptureTimes, cancellationToken).ConfigureAwait(false);
+        }
+        foreach (var (locator, references) in physical)
         {
             var decision = "within-policy";
             var rules = references.Select(reference =>
             {
-                var (rule, profile) = policy.FindCaptureRule(reference);
-                return (Rule: rule ?? FindPolicy(reference, locator.Key, configured), Profile: profile, reference.PublishedUtc);
+                var (variant, profile) = policy.FindCaptureRule(reference);
+                if (variant is null)
+                    return (Rule: FindPolicy(reference, locator.Key, configured), Profile: profile, reference.PublishedUtc,
+                        Accelerated: false, TimeLapseHeld: false);
+                var captureId = variant.MaximumAgeWithoutDetection is not null && RetentionOrder(locator.Key) == 0
+                    ? reference.NightCaptureId : null;
+                var timeLapseHeld = captureId is not null && string.Equals(reference.Role, "raw", StringComparison.OrdinalIgnoreCase) &&
+                    (reference.CaptureStartedUtc is null || detectionEvidence?.TimeLapseSources.Contains(captureId) == true);
+                var accelerated = captureId is not null && detectionEvidence?.NoDetection.Contains(captureId) == true &&
+                    CanShorten(variant, reference.PublishedUtc, now);
+                var age = accelerated ? variant.MaximumAgeWithoutDetection!.Value : variant.MaximumAge;
+                return (Rule: new SiloRoleRetention(variant.Role, age, AllowLastCopyExpiry: true), Profile: profile,
+                    reference.PublishedUtc, Accelerated: accelerated, TimeLapseHeld: timeLapseHeld);
             }).ToArray();
             var allowRoleExpiry = rules.All(static entry => entry.Rule?.AllowLastCopyExpiry == true);
             var captureRuleApplies = rules.Any(static entry => entry.Profile is not null);
             if (!authority.CompleteThroughPrefixEnd || references.Count is 0 or > MaximumSharedRoles ||
+                rules.Any(static entry => entry.TimeLapseHeld) ||
                 references.Any(static reference => reference.Role is null || reference.PublishedUtc is null) || staged.Contains(locator.Key) ||
                 leased.Contains(locator) || saved.Attempt?.Target == locator ||
                 (captureRuleApplies && references.Any(reference => reference.Copies.Any(leased.Contains))) ||
@@ -287,7 +329,9 @@ internal sealed class SiloRetention(
             }
             result.Add(new(locator, references, decision, allowRoleExpiry)
             {
-                CaptureProfiles = captureRuleApplies ? rules.Select(static entry => entry.Profile).ToArray() : null
+                CaptureProfiles = captureRuleApplies ? rules.Select(static entry => entry.Profile).ToArray() : null,
+                DetectionAccelerated = rules.Any(static entry => entry.Accelerated)
+                    ? rules.Select(static entry => entry.Accelerated).ToArray() : null
             });
         }
 
@@ -324,6 +368,10 @@ internal sealed class SiloRetention(
     private static bool IsDue(SiloRoleRetention? policy, DateTimeOffset? publishedUtc, DateTimeOffset now, bool pressure) =>
         policy is not null && publishedUtc is { } published && published <= now && (pressure && policy.ExpireUnderPressure ||
             policy.MaximumAge is { } age && now - published >= age);
+
+    private static bool CanShorten(SiloCaptureVariantRetention rule, DateTimeOffset? publishedUtc, DateTimeOffset now) =>
+        rule.MaximumAgeWithoutDetection is { } shorter && publishedUtc is { } published &&
+        now - published >= shorter && now - published < rule.MaximumAge;
 
     private async ValueTask<HashSet<string>> ReadStagedKeysAsync(CancellationToken cancellationToken,
         List<SiloRetentionHold>? dependencies = null)
@@ -426,6 +474,7 @@ internal sealed class SiloRetention(
             }
             var reason = candidate.CaptureProfiles?[index] is { } profile && roleExpiry
                 ? $"capture-profile:{profile}" : roleExpiry ? Expire : candidate.Decision;
+            if (candidate.DetectionAccelerated?[index] == true) reason += ":no-detection";
             intents.Add(new(intentId, roleExpiry ? SiloExpiryScope.Role : SiloExpiryScope.Copy, reference.Identity,
                 SiloRetentionPolicy.PolicyId, targets, reason, roleExpiry, null));
         }

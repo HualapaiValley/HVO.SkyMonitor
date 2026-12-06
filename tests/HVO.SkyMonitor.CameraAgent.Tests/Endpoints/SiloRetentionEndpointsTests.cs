@@ -77,6 +77,9 @@ public sealed class SiloRetentionEndpointsTests
         public ValueTask<CameraAgentSiloRetentionSettings> ReadSettingsAsync(string? afterPin, CancellationToken cancellationToken) =>
             ValueTask.FromException<CameraAgentSiloRetentionSettings>(failure);
 
+        public ValueTask<CameraAgentSiloStorageForecast> ReadStorageForecastAsync(CancellationToken cancellationToken) =>
+            ValueTask.FromException<CameraAgentSiloStorageForecast>(failure);
+
         public ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
             CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken) =>
             ValueTask.FromException<IReadOnlyList<CameraAgentSiloRetentionCandidate>>(failure);

@@ -33,22 +33,29 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await page.GotoAsync("/operations/storage").ConfigureAwait(false);
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await page.GetByText("Local-only Silo", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
+        await page.GetByText("Active capture storage profile", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
+        await page.GetByText("Awaiting a recent durable capture", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
+        await page.GetByText("Projected daily storage usage", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.GetByText("Silo filesystem headroom", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.GetByText("Verified restore cache", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.Locator("#storage-policy").ClickAsync().ConfigureAwait(false);
         var dialog = page.GetByRole(AriaRole.Dialog);
         await dialog.GetByText("No active pins.", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await dialog.GetByLabel("Policy document").FillAsync("""
-            {"expiryHeld":true,"roles":[{"role":"raw","maximumAge":"1.00:00:00","expireUnderPressure":true,"allowLastCopyExpiry":false}]}
+            {"expiryHeld":true,"roles":[],
+              "captureProfiles":[{"name":"night-test","skyConditions":["night"],
+                "variants":[{"role":"raw","maximumAge":"1.00:00:00","maximumAgeWithoutDetection":"00:00:00"}]}]}
             """).ConfigureAwait(false);
         await dialog.GetByRole(AriaRole.Button, new() { Name = "Dry run", Exact = true }).ClickAsync().ConfigureAwait(false);
         await dialog.GetByText("0 version decisions.", new() { Exact = false }).WaitForAsync().ConfigureAwait(false);
         var retention = host.Services.GetRequiredService<ICameraAgentSiloRetention>();
-        Assert.IsEmpty((await retention.ReadSettingsAsync(null, TestContext.CancellationToken).ConfigureAwait(false)).Policy.Roles);
+        Assert.IsNull((await retention.ReadSettingsAsync(null, TestContext.CancellationToken).ConfigureAwait(false)).Policy.CaptureProfiles);
         await dialog.GetByRole(AriaRole.Button, new() { Name = "Apply previewed policy" }).ClickAsync().ConfigureAwait(false);
         await dialog.GetByText("Silo expiry policy applied.", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         var settings = await retention.ReadSettingsAsync(null, TestContext.CancellationToken).ConfigureAwait(false);
-        Assert.AreEqual("raw", Assert.ContainsSingle(settings.Policy.Roles).Role);
+        var variant = Assert.ContainsSingle(Assert.ContainsSingle(settings.Policy.CaptureProfiles!).Variants);
+        Assert.AreEqual("raw", variant.Role);
+        Assert.AreEqual(TimeSpan.Zero, variant.MaximumAgeWithoutDetection);
         Assert.DoesNotContain(host.Root, await page.Locator("body").InnerTextAsync().ConfigureAwait(false), StringComparison.Ordinal);
 
         await page.Locator("#storage-policy-close").ClickAsync().ConfigureAwait(false);

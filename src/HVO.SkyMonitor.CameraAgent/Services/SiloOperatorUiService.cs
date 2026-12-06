@@ -15,6 +15,9 @@ internal sealed class SiloOperatorUiService(AuthenticationStateProvider authenti
     internal ValueTask<OperatorUiResult<CameraAgentSiloRetentionSettings>> ReadRetentionAsync(string? afterPin, CancellationToken token) =>
         ExecuteAsync(() => retention.ReadSettingsAsync(afterPin, token), requiresRetention: true);
 
+    internal ValueTask<OperatorUiResult<CameraAgentSiloStorageForecast>> ReadStorageForecastAsync(CancellationToken token) =>
+        ExecuteAsync(() => retention.ReadStorageForecastAsync(token), requiresRetention: true);
+
     internal ValueTask<OperatorUiResult<IReadOnlyList<CameraAgentSiloRetentionCandidate>>> PreviewPolicyAsync(
         CameraAgentSiloRetentionPreview request, CancellationToken token) =>
         ExecuteAsync(() => retention.PreviewAsync(request, token), requiresRetention: true);
