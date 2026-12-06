@@ -32,10 +32,12 @@ public static partial class SmallBodyProviderParser
         {
             using var document = Open(lookup);
             _ = ApiVersion(document.RootElement);
-            var candidates = LookupRows(document.RootElement).Select(row => Text(row, "spkid"))
+            var rows = LookupRows(document.RootElement);
+            var candidates = rows.Select(row => Text(row, "spkid"))
                 .Distinct(StringComparer.Ordinal).Take(SmallBodySnapshotJson.MaximumBodies).ToImmutableArray();
             Check(candidates.All(SmallBodyValidation.IsSpkId));
-            return new(candidates, candidates.Length switch
+            // A unique ID can still have conflicting rows. Normalization also requires one row for the selected ID.
+            return new(candidates, rows.Length switch
             {
                 0 => SmallBodyProviderFailure.NoMatchingDesignation,
                 1 => null,

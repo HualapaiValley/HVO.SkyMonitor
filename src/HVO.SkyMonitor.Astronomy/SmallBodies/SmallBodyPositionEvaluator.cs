@@ -170,18 +170,39 @@ public static class SmallBodyPositionEvaluator
     private static bool ExceedsImageUncertainty(SmallBodyEphemerisKnot ephemeris, ObserverLocation observer,
         OrbitalTimePoint time, SmallBodyImageProjection image, PixelPoint center, RefractionOptions? refraction)
     {
-        var ra = ephemeris.ApparentRaDeg;
-        var dec = ephemeris.ApparentDecDeg;
-        var deltaRa = ephemeris.Ra3SigmaArcsec.GetValueOrDefault() / 3600;
-        var deltaDec = ephemeris.Dec3SigmaArcsec.GetValueOrDefault() / 3600;
-        return (deltaRa > 0 && (Outside(ra - deltaRa, dec) || Outside(ra + deltaRa, dec))) ||
-            (deltaDec > 0 && (Outside(ra, dec - deltaDec) || Outside(ra, dec + deltaDec)));
+        var (sinRa, cosRa) = Math.SinCos(ephemeris.ApparentRaDeg * RadiansPerDegree);
+        var (sinDec, cosDec) = Math.SinCos(ephemeris.ApparentDecDeg * RadiansPerDegree);
+        var direction = new OrbitalVector3(cosDec * cosRa, cosDec * sinRa, sinDec);
+        var east = new OrbitalVector3(-sinRa, cosRa, 0);
+        var north = new OrbitalVector3(-sinDec * cosRa, -sinDec * sinRa, cosDec);
+        return ExceedsAlongAxis(ephemeris.Ra3SigmaArcsec.GetValueOrDefault(), east) ||
+            ExceedsAlongAxis(ephemeris.Dec3SigmaArcsec.GetValueOrDefault(), north);
 
-        bool Outside(double shiftedRa, double shiftedDec)
+        bool ExceedsAlongAxis(double arcseconds, OrbitalVector3 tangent)
         {
-            var direction = Horizontal(shiftedRa, shiftedDec, observer, time);
-            return image.Project(direction, Refract(direction, refraction), null).Pixel is not { } point ||
-                double.Hypot(point.X - center.X, point.Y - center.Y) > 10;
+            if (arcseconds <= 0)
+                return false;
+
+            // Horizons reports plane-of-sky angles. Step along great circles in the local east and north directions.
+            var (sinOffset, cosOffset) = Math.SinCos(arcseconds * RadiansPerArcsecond);
+            var positive = ProjectedDistance(tangent, sinOffset, cosOffset);
+            if (positive is > 10)
+                return true;
+
+            var negative = ProjectedDistance(tangent, -sinOffset, cosOffset);
+            return negative is > 10 || (positive is null && negative is null);
+        }
+
+        double? ProjectedDistance(OrbitalVector3 tangent, double sinOffset, double cosOffset)
+        {
+            var x = cosOffset * direction.X + sinOffset * tangent.X;
+            var y = cosOffset * direction.Y + sinOffset * tangent.Y;
+            var z = cosOffset * direction.Z + sinOffset * tangent.Z;
+            var ra = Math.Atan2(y, x) / RadiansPerDegree;
+            var dec = Math.Atan2(z, double.Hypot(x, y)) / RadiansPerDegree;
+            var horizontal = Horizontal(ra, dec, observer, time);
+            return image.Project(horizontal, Refract(horizontal, refraction), null).Pixel is { } point
+                ? double.Hypot(point.X - center.X, point.Y - center.Y) : null;
         }
     }
 

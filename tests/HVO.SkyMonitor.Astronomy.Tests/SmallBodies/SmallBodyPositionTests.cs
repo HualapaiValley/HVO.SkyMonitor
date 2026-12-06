@@ -87,8 +87,10 @@ public sealed class SmallBodyPositionTests
         {
             var product = Position(snapshot, request with
             {
-                Utc = Instant(freshness, "queryUtc"), ObservedAtUtc = Instant(freshness, "observedAtUtc"),
-                SpkId = Text(row, "spkId"), MaximumFreshAge = TimeSpan.FromSeconds(Number(freshness, "maxFreshAgeSeconds"))
+                Utc = Instant(freshness, "queryUtc"),
+                ObservedAtUtc = Instant(freshness, "observedAtUtc"),
+                SpkId = Text(row, "spkId"),
+                MaximumFreshAge = TimeSpan.FromSeconds(Number(freshness, "maxFreshAgeSeconds"))
             });
             Assert.AreEqual(Text(row, "freshness"), product.Freshness.ToString());
             Assert.AreEqual(Text(row, "labelDisposition"), product.LabelDisposition.ToString());
@@ -99,7 +101,8 @@ public sealed class SmallBodyPositionTests
         {
             var evaluated = SmallBodyPositionEvaluator.Evaluate(snapshot, request with
             {
-                Utc = Instant(row, "queryUtc"), ObservedAtUtc = Instant(row, "nowUtc")
+                Utc = Instant(row, "queryUtc"),
+                ObservedAtUtc = Instant(row, "nowUtc")
             });
             Assert.AreEqual(row.GetProperty("reasonCode").GetString(), evaluated.Reason?.ToString());
             Assert.AreEqual(evaluated.Reason is null, evaluated.Position is not null);
@@ -112,7 +115,8 @@ public sealed class SmallBodyPositionTests
         AssertReason(Replace(original, unverified), cometRequest, SmallBodyEvaluationUnavailableReason.InterpolationBoundExceeded);
         var excessive = SmallBodySnapshotJson.SealSeries(unverified with
         {
-            InterpolationVerificationMethod = SmallBodyInterpolationMethod.HalfStepSample, MaxVerifiedMidpointResidualArcsec = 1.000001
+            InterpolationVerificationMethod = SmallBodyInterpolationMethod.HalfStepSample,
+            MaxVerifiedMidpointResidualArcsec = 1.000001
         });
         AssertReason(Replace(original, excessive), cometRequest, SmallBodyEvaluationUnavailableReason.InterpolationBoundExceeded);
         var asteroid = Body(snapshot, Asteroid);
@@ -202,8 +206,12 @@ public sealed class SmallBodyPositionTests
             asteroid.Knots[i] with { Utc = utc, ApparentRaDeg = 20, AstrometricRaDeg = 20 }).ToImmutableArray();
         var series = SmallBodySnapshotJson.SealSeries(asteroid with
         {
-            StepSeconds = 60, Knots = knots, PaddedStartUtc = knots[0].Utc, PaddedEndUtc = knots[^1].Utc,
-            ValidFromUtc = knots[1].Utc, ValidUntilUtc = knots[^2].Utc
+            StepSeconds = 60,
+            Knots = knots,
+            PaddedStartUtc = knots[0].Utc,
+            PaddedEndUtc = knots[^1].Utc,
+            ValidFromUtc = knots[1].Utc,
+            ValidUntilUtc = knots[^2].Utc
         });
         var revised = SmallBodySnapshotJson.Create(snapshot.Manifest with { OverallValidUntilUtc = series.ValidUntilUtc },
             snapshot.Payload with { Series = [series, Body(snapshot, Comet)] });
@@ -293,13 +301,132 @@ public sealed class SmallBodyPositionTests
                 Readout = geometry.Readout with { RoiX = 0, RoiY = 0, RoiWidth = 32, RoiHeight = 32 },
                 ImageTransform = geometry.ImageTransform with
                 {
-                    CropX = 0, CropY = 0, CropWidth = 32, CropHeight = 32, OutputWidthPixels = 16, OutputHeightPixels = 16
+                    CropX = 0,
+                    CropY = 0,
+                    CropWidth = 32,
+                    CropHeight = 32,
+                    OutputWidthPixels = 16,
+                    OutputHeightPixels = 16
                 }
             };
             var clipped = Position(snapshot, query with { ImageProjection = SmallBodyImageProjection.Measured(crop, calibration, assessment) });
             Assert.IsNull(clipped.Pixel);
             Assert.AreEqual(SmallBodyLabelReason.OutsideSensorBounds, clipped.LabelReason);
         }
+    }
+
+    [TestMethod]
+    public void MeasuredReadoutViewAppliesMirrorAndRotationExactlyOnce()
+    {
+        using var fixture = Open("evaluation/cases.json");
+        var snapshot = Snapshot();
+        var request = Request(snapshot, TimeBundle(fixture.RootElement.GetProperty("timeData"), "synthetic-original"));
+        var geometric = Position(snapshot, request).GeometricDirection;
+        var boresight = geometric with { AzimuthDegrees = geometric.AzimuthDegrees + 2 };
+        var (calibration, assessment, geometry) = MeasuredSetup(request.Observer.ToObserverLocation(), boresight, native: false);
+        var view = geometry with
+        {
+            ImageTransform = geometry.ImageTransform with
+            {
+                HorizontalMirror = true,
+                Rotation = ProjectedSceneQuarterRotation.Degrees90
+            }
+        };
+        var native = view with { ProjectionCoordinates = OrbitalProjectionCoordinates.NativeSensor };
+        var state = new OrbitalTopocentricState(geometric, 1000, 0, 0, CameraBasis.FromHorizontal(geometric));
+        var orbit = new OrbitalSampleProjector(view).Project(request.Utc, state);
+        var untransformed = ProjectorFactory.Create(geometry.Projection).Project(geometric);
+        var result = Project(view);
+
+        Assert.IsNotNull(result);
+        Assert.AreNotEqual(untransformed, result);
+        Assert.IsNull(orbit.ClipReason);
+        Assert.AreEqual(orbit.Sample.Pixel, result);
+        Assert.AreEqual(Project(native), result);
+
+        PixelPoint? Project(OrbitalGeometryFacts evidence) => Position(snapshot, request with
+        {
+            Use = SmallBodyPredictionUse.MeasuredAssociation,
+            ImageProjection = SmallBodyImageProjection.Measured(evidence, calibration, assessment)
+        }).Pixel;
+    }
+
+    [TestMethod]
+    [DataRow(85d)]
+    [DataRow(90d)]
+    public void EastWestUncertaintyUsesPlaneOfSkyAngleAtHighDeclination(double declination)
+    {
+        const double ra3SigmaArcsec = 1200;
+        using var fixture = Open("evaluation/cases.json");
+        var snapshot = Snapshot();
+        var request = Request(snapshot, TimeBundle(fixture.RootElement.GetProperty("timeData"), "synthetic-original"));
+        var asteroid = Body(snapshot, Asteroid);
+        var knots = asteroid.Knots.Select(knot => knot with
+        {
+            ApparentRaDeg = 40,
+            ApparentDecDeg = declination,
+            Ra3SigmaArcsec = ra3SigmaArcsec,
+            Dec3SigmaArcsec = 0
+        }).ToImmutableArray();
+        snapshot = Replace(snapshot, SmallBodySnapshotJson.SealSeries(asteroid with { Knots = knots }));
+        var center = Position(snapshot, request);
+        var image = SmallBodyImageProjection.Configured(Rig(center.GeometricDirection.AltitudeDegrees,
+            center.GeometricDirection.AzimuthDegrees, 3));
+        var result = Position(snapshot, request with { ImageProjection = image });
+        var time = request.TimeBundle!.Data.Evaluate(request.Utc);
+        var site = request.Observer.ToObserverLocation();
+        var knot = center.Ephemeris;
+        var centerPixel = result.Pixel!.Value;
+
+        // The same angular distance along a meridian gives the expected radial displacement in this centered fisheye.
+        var meridian = SmallBodyPositionEvaluator.Horizontal(knot.ApparentRaDeg, knot.ApparentDecDeg - ra3SigmaArcsec / 3600, site, time);
+        Assert.IsGreaterThan(10d, Distance(centerPixel, image.Project(meridian, null, null).Pixel!.Value));
+        foreach (var sign in new[] { -1, 1 })
+        {
+            var coordinateShift = SmallBodyPositionEvaluator.Horizontal(knot.ApparentRaDeg + sign * ra3SigmaArcsec / 3600,
+                knot.ApparentDecDeg, site, time);
+            Assert.IsLessThan(10d, Distance(centerPixel, image.Project(coordinateShift, null, null).Pixel!.Value));
+        }
+        Assert.AreEqual(SmallBodyUncertaintyStatus.LargeUncertainty, result.Uncertainty.UncertaintyStatus);
+        Assert.AreEqual(SmallBodyLabelDisposition.Withheld, result.LabelDisposition);
+        Assert.AreEqual(SmallBodyLabelReason.LargeSkyUncertainty, result.LabelReason);
+    }
+
+    [TestMethod]
+    [DataRow(-1.45, 3d, true, false)]
+    [DataRow(1.45, 3d, false, true)]
+    [DataRow(0d, 0.15, true, true)]
+    public void SkyUncertaintyNearSensorEdgeUsesTheAvailableOppositeProbe(double boresightOffset, double fov,
+        bool positiveClipped, bool negativeClipped)
+    {
+        const double dec3SigmaArcsec = 360;
+        using var fixture = Open("evaluation/cases.json");
+        var snapshot = Snapshot();
+        var request = Request(snapshot, TimeBundle(fixture.RootElement.GetProperty("timeData"), "synthetic-original"));
+        var asteroid = Body(snapshot, Asteroid);
+        var knots = asteroid.Knots.Select(knot => knot with { Ra3SigmaArcsec = 0, Dec3SigmaArcsec = dec3SigmaArcsec }).ToImmutableArray();
+        snapshot = Replace(snapshot, SmallBodySnapshotJson.SealSeries(asteroid with { Knots = knots }));
+        var knot = Position(snapshot, request).Ephemeris;
+        var time = request.TimeBundle!.Data.Evaluate(request.Utc);
+        var site = request.Observer.ToObserverLocation();
+        var boresight = HorizontalAtOffset(boresightOffset);
+        var image = SmallBodyImageProjection.Configured(Rig(boresight.AltitudeDegrees, boresight.AzimuthDegrees, fov));
+        var result = Position(snapshot, request with { ImageProjection = image });
+        Assert.IsNotNull(result.Pixel);
+        var positive = image.Project(HorizontalAtOffset(dec3SigmaArcsec / 3600), null, null);
+        var negative = image.Project(HorizontalAtOffset(-dec3SigmaArcsec / 3600), null, null);
+        Assert.AreEqual(positiveClipped ? SmallBodyLabelReason.OutsideSensorBounds : null, positive.Reason);
+        Assert.AreEqual(negativeClipped ? SmallBodyLabelReason.OutsideSensorBounds : null, negative.Reason);
+        foreach (var probe in new[] { positive.Pixel, negative.Pixel }.OfType<PixelPoint>())
+            Assert.IsLessThan(10d, Distance(result.Pixel.Value, probe));
+
+        var bothClipped = positiveClipped && negativeClipped;
+        Assert.AreEqual(bothClipped ? SmallBodyUncertaintyStatus.LargeUncertainty : SmallBodyUncertaintyStatus.Formal3SigmaAvailable,
+            result.Uncertainty.UncertaintyStatus);
+        Assert.AreEqual(bothClipped ? SmallBodyLabelReason.LargeSkyUncertainty : null, result.LabelReason);
+
+        AltAzPoint HorizontalAtOffset(double offset) =>
+            SmallBodyPositionEvaluator.Horizontal(knot.ApparentRaDeg, knot.ApparentDecDeg + offset, site, time);
     }
 
     [TestMethod]
@@ -314,7 +441,10 @@ public sealed class SmallBodyPositionTests
             .SetItem(1, asteroid.Knots[1] with { Ra3SigmaArcsec = 0.03, SolarElongationDeg = 0, PhaseAngleDeg = 0 })
             .SetItem(2, asteroid.Knots[2] with
             {
-                Ra3SigmaArcsec = 1801, SolarElongationSide = SmallBodyElongationSide.Leading, SolarElongationDeg = 0, PhaseAngleDeg = 0
+                Ra3SigmaArcsec = 1801,
+                SolarElongationSide = SmallBodyElongationSide.Leading,
+                SolarElongationDeg = 0,
+                PhaseAngleDeg = 0
             });
         var series = SmallBodySnapshotJson.SealSeries(asteroid with { Knots = modified });
         var result = Position(Replace(snapshot, series), request);
@@ -378,11 +508,15 @@ public sealed class SmallBodyPositionTests
         var calibration = new AstrometricCalibration(baseCalibration.Projection, "tested-calibration", baseCalibration.ReadoutIdentitySha256);
         var assessment = original with
         {
-            IdentitySha256 = "", CalibrationIdentitySha256 = calibration.IdentitySha256, Frame = frame,
+            IdentitySha256 = "",
+            CalibrationIdentitySha256 = calibration.IdentitySha256,
+            Frame = frame,
             Parameters = original.Parameters! with
             {
-                BoresightAltitudeDegrees = center.AltitudeDegrees, BoresightAzimuthDegrees = center.AzimuthDegrees,
-                BoresightRightAscensionHours = direction.RightAscensionHours, BoresightDeclinationDegrees = direction.DeclinationDegrees
+                BoresightAltitudeDegrees = center.AltitudeDegrees,
+                BoresightAzimuthDegrees = center.AzimuthDegrees,
+                BoresightRightAscensionHours = direction.RightAscensionHours,
+                BoresightDeclinationDegrees = direction.DeclinationDegrees
             }
         };
         assessment = assessment with { IdentitySha256 = AstrometricIdentity.Hash(assessment) };
@@ -393,14 +527,25 @@ public sealed class SmallBodyPositionTests
             readout = readout with { RoiX = 32, RoiY = 16, RoiWidth = 320, RoiHeight = 320, BinX = 2, BinY = 2, BinningAlgorithm = FrameBinningAlgorithm.DigitalAverageV1 };
             transform = transform with
             {
-                CropX = 32, CropY = 16, CropWidth = 320, CropHeight = 320, BinX = 2, BinY = 2,
-                HorizontalMirror = true, Rotation = ProjectedSceneQuarterRotation.Degrees90, OutputWidthPixels = 160, OutputHeightPixels = 160
+                CropX = 32,
+                CropY = 16,
+                CropWidth = 320,
+                CropHeight = 320,
+                BinX = 2,
+                BinY = 2,
+                HorizontalMirror = true,
+                Rotation = ProjectedSceneQuarterRotation.Degrees90,
+                OutputWidthPixels = 160,
+                OutputHeightPixels = 160
             };
         }
         return (calibration, assessment, evidence with
         {
-            CalibrationIdentitySha256 = calibration.IdentitySha256.ToUpperInvariant(), AssessmentIdentitySha256 = assessment.IdentitySha256.ToUpperInvariant(),
-            Projection = AstrometricMapping.Projection(calibration, assessment), Readout = readout, ImageTransform = transform,
+            CalibrationIdentitySha256 = calibration.IdentitySha256.ToUpperInvariant(),
+            AssessmentIdentitySha256 = assessment.IdentitySha256.ToUpperInvariant(),
+            Projection = AstrometricMapping.Projection(calibration, assessment),
+            Readout = readout,
+            ImageTransform = transform,
             ProjectionCoordinates = native ? OrbitalProjectionCoordinates.NativeSensor : OrbitalProjectionCoordinates.ReadoutView
         });
     }
@@ -444,6 +589,8 @@ public sealed class SmallBodyPositionTests
         Assert.AreEqual(reason, result.Reason);
         Assert.IsNull(result.Position);
     }
+
+    private static double Distance(PixelPoint a, PixelPoint b) => double.Hypot(a.X - b.X, a.Y - b.Y);
 
     private static double AngleArcsec(double lat1, double lon1, double lat2, double lon2)
     {

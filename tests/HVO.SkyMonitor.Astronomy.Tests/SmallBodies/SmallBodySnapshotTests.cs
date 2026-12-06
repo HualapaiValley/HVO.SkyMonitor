@@ -117,15 +117,21 @@ public sealed class SmallBodySnapshotTests
         var series = Body(snapshot, Comet);
         var solution = series.Solution with
         {
-            SolutionDateSourceRaw = null, SolutionDateSourceTimeZone = null, SolutionDateUtc = null,
-            FirstObsDateRaw = null, LastObsDateRaw = "1919-??-??", MagnitudeModel = null,
+            SolutionDateSourceRaw = null,
+            SolutionDateSourceTimeZone = null,
+            SolutionDateUtc = null,
+            FirstObsDateRaw = null,
+            LastObsDateRaw = "1919-??-??",
+            MagnitudeModel = null,
             NonGravitationalModel = new(A1: new(1e-8, "au/d^2")),
-            PlanetaryEphemeris = "DE441", HorizonsEopFile = null,
+            PlanetaryEphemeris = "DE441",
+            HorizonsEopFile = null,
             HorizonsEopCoverage = new(null, null, new(2027, 4, 1))
         };
         var valid = SmallBodySnapshotJson.SealSeries(series with
         {
-            Solution = solution, SeriesRetrievedUtc = series.SeriesRetrievedUtc.AddTicks(1234500)
+            Solution = solution,
+            SeriesRetrievedUtc = series.SeriesRetrievedUtc.AddTicks(1234500)
         });
         var bytes = SmallBodySnapshotJson.Encode(valid);
         StringAssert.Contains(Encoding.UTF8.GetString(bytes), ".12345Z", StringComparison.Ordinal);

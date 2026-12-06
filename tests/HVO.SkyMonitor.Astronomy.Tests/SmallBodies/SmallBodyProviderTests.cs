@@ -100,6 +100,23 @@ public sealed class SmallBodyProviderTests
     }
 
     [TestMethod]
+    public void DuplicateLookupRowsAreAmbiguousForResolutionAndNormalization()
+    {
+        var lookup = """{"signature":{"version":"1.1"},"count":2,"result":[{"spkid":"20999999"},{"spkid":"20999999"}]}"""u8.ToArray();
+        var snapshot = Snapshot();
+        var request = Request(snapshot, Body(snapshot, Asteroid));
+
+        var resolved = SmallBodyProviderParser.ResolveLookup(lookup);
+        var normalized = SmallBodyProviderParser.Normalize(request, Read("providers/asteroid.horizons.json"),
+            Read("providers/asteroid.sbdb.json"), lookup);
+
+        Assert.AreEqual(SmallBodyProviderFailure.AmbiguousDesignation, resolved.Failure);
+        CollectionAssert.AreEqual(new[] { Asteroid }, resolved.CandidateSpkIds.ToArray());
+        Assert.AreEqual(resolved.Failure, normalized.Failure);
+        Assert.IsNull(normalized.Series);
+    }
+
+    [TestMethod]
     public void RejectsMissingOrMalformedGridAndMetadata()
     {
         var snapshot = Snapshot();
@@ -117,9 +134,6 @@ public sealed class SmallBodyProviderTests
             Normalize(request with { PaddedStartUtc = request.PaddedStartUtc.AddTicks(1) }, Envelope(original)).Failure);
         Assert.AreEqual(SmallBodyProviderFailure.SolutionMetadataMismatch,
             Normalize(request with { SpkId = Comet }, Envelope(original)).Failure);
-        Assert.AreEqual(SmallBodyProviderFailure.AmbiguousDesignation, SmallBodyProviderParser.Normalize(request, Envelope(original),
-            Read("providers/asteroid.sbdb.json"),
-            """{"signature":{"version":"1.1"},"count":2,"result":[{"spkid":"20999999"},{"spkid":"20999999"}]}"""u8.ToArray()).Failure);
         Reject("$$EOE", "$$SOE", SmallBodyProviderFailure.MalformedResponse);
         Reject("$$SOE", "$$SOE\n$$SOE", SmallBodyProviderFailure.MalformedResponse);
         Reject("$$SOE", "$$SOE\n", SmallBodyProviderFailure.InterpolationBoundExceeded);

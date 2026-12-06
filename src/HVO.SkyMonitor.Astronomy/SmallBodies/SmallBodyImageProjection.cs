@@ -6,14 +6,14 @@ namespace HVO.SkyMonitor.Astronomy.SmallBodies;
 public sealed class SmallBodyImageProjection
 {
     private readonly IImageProjector _projector;
-    private readonly ProjectedSceneImageTransformV1? _nativeTransform;
+    private readonly ProjectedSceneImageTransformV1? _imageTransform;
     private readonly AstrometricFrameContext? _frame;
 
     private SmallBodyImageProjection(IImageProjector projector, ProjectedSceneImageTransformV1? transform,
         AstrometricFrameContext? frame)
     {
         _projector = projector;
-        _nativeTransform = transform;
+        _imageTransform = transform;
         _frame = frame;
     }
 
@@ -26,8 +26,7 @@ public sealed class SmallBodyImageProjection
         ArgumentNullException.ThrowIfNull(evidence);
         evidence.ValidateMeasuredEvidence(calibration, assessment);
         var projector = ProjectorFactory.Create(AstrometricMapping.Projection(calibration, assessment));
-        var transform = evidence.ProjectionCoordinates == OrbitalProjectionCoordinates.NativeSensor
-            ? evidence.ImageTransform : null;
+        var transform = ProjectedSceneImageTransform.IsIdentity(evidence.ImageTransform) ? null : evidence.ImageTransform;
         return new(projector, transform, assessment.Frame);
     }
 
@@ -48,7 +47,7 @@ public sealed class SmallBodyImageProjection
         var pixel = _projector.Project(IsMeasured ? geometric : refracted ?? geometric);
         if (pixel is null)
             return (null, SmallBodyLabelReason.OutsideSensorBounds);
-        if (_nativeTransform is not { } transform)
+        if (_imageTransform is not { } transform)
             return (pixel, null);
         return ProjectedSceneImageTransform.ContainsCrop(transform, pixel.Value)
             ? (ProjectedSceneImageTransform.Apply(transform, pixel.Value), null)
