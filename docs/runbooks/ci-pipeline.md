@@ -488,15 +488,16 @@ A green sync PR is integration evidence and does not replace promotion qualifica
 Each test invocation owns a category/project-specific result directory and TRX name. Coverage requires exactly one report from each configured slot to detect missing or overwritten evidence.
 
 Change Classification, Catalog Contracts, Catalog Reproducibility, Quality,
-Coverage Policy, Unit shards, Unit Tests, the Integration Tests aggregate, and
-Required CI run on pinned `ubuntu-24.04` hosted runners. Deployment Contracts,
-Build, Integration shards, Architecture & Publish, CameraAgent Migrations, active
-component lanes, Coverage, and Coverage Badges run on the labeled self-hosted
-runners and also require `hvo-qualification`. Two x64 runners stay without that
-label so ready `development/v1` checks are not queued behind a qualification
-fan-out; see `docs/runbooks/ci-runner-capacity.md`. This allocation keeps the long
-deployment harness off hosted minutes. Quality performs .NET setup, restore,
-formatting, and package audit only for full-mode changes.
+Coverage Policy, Unit shards, Unit Tests, the Integration Tests aggregate,
+Advisory Summary, and Required CI run on pinned `ubuntu-24.04` hosted runners.
+Deployment Contracts, Integration shards, and Architecture & Publish also run on
+hosted `ubuntu-24.04` runners for PR advisory runs. For promotion, release, and
+nightly qualification, those jobs use the self-hosted `hvo-qualification` pool.
+Build, CameraAgent Migrations, active component lanes, Coverage, and Coverage
+Badges also use that pool. Two x64 runners stay outside the pool so ready
+`development/v1` checks can run independently of qualification fan-out. See the
+[CI runner capacity runbook](ci-runner-capacity.md). Quality performs .NET setup,
+restore, formatting, and package audit only for full-mode changes.
 
 ## Release Script Tests
 
@@ -1108,7 +1109,6 @@ on `development/v1`. It uses
 is a native ARM64 Raspberry Pi 5 before collecting samples. The advisory job
 has a 30-minute budget and runs independently of Required CI, pull-request
 checks, and the merge queue.
-The recurring 30-minute timeouts observed since November 30 are under investigation.
 
 The job pins .NET SDK `10.0.402` in setup-dotnet and `global.json`. It builds
 the Release solution and uses the live category audit matrix to select projects

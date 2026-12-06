@@ -16,7 +16,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github/workflows"
 ADVISORY = "development-v1-advisory.yml"
-SLOT = [{"cron": "0 7 * * *"}]
+NIGHTLY_CRON = "0 7 * * *"
 PATHS = {
     "src/HVO.SkyMonitor.Deployment.*": ("installer", "src/HVO.SkyMonitor.Deployment.probe"),
     "src/HVO.SkyMonitor.Deployment.*/**": ("installer", "src/HVO.SkyMonitor.Deployment.Cli/Installer/Probe.cs"),
@@ -68,7 +68,7 @@ def trigger_matches(path, patterns):
 class AdvisoryContracts(unittest.TestCase):
     def check_routing(self, advisory, ci):
         self.assertEqual(advisory["on"], {
-            "schedule": SLOT,
+            "schedule": [{"cron": NIGHTLY_CRON}],
             "workflow_dispatch": "",
             "pull_request": {"branches": ["development/v1"], "types": ["opened", "synchronize", "reopened"], "paths": list(PATHS)},
         })
@@ -199,7 +199,18 @@ class AdvisoryContracts(unittest.TestCase):
                     self.check_routing(*mutated)
         print(f"Advisory workflow routing passed with {len(controls)} mutation controls.")
 
+    def check_nightly_slot(self, triggers):
+        scheduled = {
+            name for name, events in triggers.items()
+            if isinstance(events, dict) and any(
+                isinstance(entry, dict) and entry.get("cron") == NIGHTLY_CRON
+                for entry in (events.get("schedule") or ())
+            )
+        }
+        self.assertEqual(scheduled, {ADVISORY, "performance-pi5.yml"})
+
     def test_nightly_full_plan_and_schedule(self):
+        policy = ROOT / "scripts/coverage:policy"
         for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event):
                 outputs = subprocess.check_output([ROOT / "scripts/ci:classify", event], text=True, cwd=ROOT)
@@ -207,9 +218,18 @@ class AdvisoryContracts(unittest.TestCase):
                 self.assertEqual(plan["mode"], "full")
                 for key in ("complete", "deployment", "deployment_catalog", "deployment_installer", "catalog_recipe"):
                     self.assertEqual(plan[key], "true")
+                subprocess.run([policy, event, ""], cwd=ROOT, check=True)
+        invalid_base = subprocess.run(
+            [policy, "schedule", "development/v1"], cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(invalid_base.returncode, 2, invalid_base.stderr)
+
         triggers = {path.name: workflow(path.name)["on"] for path in WORKFLOWS.glob("*.y*ml")}
-        self.assertEqual({name for name, events in triggers.items() if isinstance(events, dict) and events.get("schedule") == SLOT},
-                         {ADVISORY, "performance-pi5.yml"})
+        self.check_nightly_slot(triggers)
+        triggers["ci.yml"]["schedule"] = [{"cron": "0 3 * * *"}, {"cron": NIGHTLY_CRON}]
+        with self.assertRaisesRegex(AssertionError, r"ci\.yml"):
+            self.check_nightly_slot(triggers)
+
         release = workflow("release.yml")["jobs"]["ci"]
         self.assertEqual(release["uses"], "./.github/workflows/ci.yml")
         self.assertNotIn("with", release)
