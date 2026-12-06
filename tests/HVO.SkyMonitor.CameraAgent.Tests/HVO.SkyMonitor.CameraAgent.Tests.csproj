@@ -160,4 +160,12 @@
     <Exec Command="cc -std=c11 -shared -fPIC -Wall -Wextra -Werror &quot;$(MSBuildProjectDirectory)/AsiNativeApiTestShim.c&quot; -o &quot;$(TargetDir)libhvo_asi_test_shim.so&quot;" />
   </Target>
 
+  <ItemGroup>
+    <None Include="../fixtures/meteor-showers/v1/identity-only.json" Link="Fixtures/meteor-showers/identity-only.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/meteor-showers/v1/annual-2027.json" Link="Fixtures/meteor-showers/annual-2027.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/meteor-showers/v1/annual-dual.json" Link="Fixtures/meteor-showers/annual-dual.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/meteor-showers/v1/corrupt.json" Link="Fixtures/meteor-showers/corrupt.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/meteor-showers/v1/reject-mismatched-year.json" Link="Fixtures/meteor-showers/reject-mismatched-year.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

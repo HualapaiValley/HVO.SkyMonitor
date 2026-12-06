@@ -3,6 +3,7 @@ using HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.Fetch;
 using System.Globalization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
+using HVO.SkyMonitor.Astronomy.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Distribution;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration;
@@ -10,6 +11,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Focus;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Frames;
+using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.Modules;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
@@ -548,6 +550,13 @@ public static class CameraAgentServiceCollectionExtensions
             typeof(PresentationMaterializerProcessingStepOptions), 81, AutoInclude: false));
         // Registers the orbital store initializer, so it runs before the automation runner's first sweep.
         services.AddCameraAgentOrbitalElements();
+
+        services.AddOptions<MeteorShowerOptions>().Bind(configuration.GetSection(MeteorShowerOptions.Section));
+        services.AddSingleton<MeteorShowerSnapshotStore>();
+        services.AddHostedService(provider => provider.GetRequiredService<MeteorShowerSnapshotStore>());
+        services.AddSingleton<IMeteorShowerSnapshotReader>(provider => provider.GetRequiredService<MeteorShowerSnapshotStore>());
+        services.TryAddSingleton<ISolarEventCalculator, AstronomyEngineSolarEventCalculator>();
+        services.AddSingleton<MeteorShowerObservingService>();
         services.AddCameraAgentSpaceWeather();
         services.AddSingleton<LocalAutomationOffSweepWorker>();
         services.AddSingleton<LocalAutomationScriptCommands>();

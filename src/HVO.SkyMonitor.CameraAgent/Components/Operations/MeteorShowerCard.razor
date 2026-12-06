@@ -1,0 +1,103 @@
+@using HVO.SkyMonitor.Astronomy.MeteorShowers
+@using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers
+
+@if (_view is { } view)
+{
+    <section class="ops-panel" aria-labelledby="meteor-shower-card-heading" data-contract="hvo-meteor-shower-card-v1">
+        <header class="ops-panel-heading">
+            <div>
+                <h2 id="meteor-shower-card-heading">Meteor showers</h2>
+                <p>Observing context for the selected scene time. Shower activity estimates are uncertain.</p>
+            </div>
+        </header>
+        <dl class="ops-facts">
+            <div><dt>Sun at scene time</dt><dd>@view.SolarRegime</dd></div>
+            <div><dt>Cloud conditions</dt><dd>Unknown</dd></div>
+            <div class="full">
+                <dt>Local astronomical darkness (@view.TimeZone.Id)</dt>
+                @if (view.DarkWindows.IsEmpty)
+                {
+                    <dd>No astronomical darkness in this observing day</dd>
+                }
+                @foreach (var window in view.DarkWindows)
+                {
+                    <dd>@Local(window.StartUtc, view.TimeZone) to @Local(window.EndUtc, view.TimeZone)</dd>
+                }
+            </div>
+        </dl>
+        @if (view.Rows.IsEmpty)
+        {
+            <p>No showers match the current status filter.</p>
+        }
+        @foreach (var row in view.Rows)
+        {
+            var shower = row.Activity.Shower;
+            <article class="shower-row" @key="shower.IauNumber">
+                <h3>@shower.Name (@shower.IauCode · IAU @shower.IauNumber) <span class="state-chip">@shower.Status</span></h3>
+                <dl class="ops-facts">
+                    <div>
+                        <dt>Reference radiant (J2000)</dt>
+                        <dd>RA @Degrees(shower.ReferenceRadiant.RaDeg), Dec @Degrees(shower.ReferenceRadiant.DecDeg)</dd>
+                    </div>
+                    <div><dt>Geometric radiant altitude now</dt><dd>@Degrees(row.RadiantAltitudeDegrees)</dd></div>
+                    @if (row.MaximumDarkAltitudeDegrees is { } maximum)
+                    {
+                        <div><dt>Estimated maximum during darkness</dt><dd>@Degrees(maximum)</dd></div>
+                    }
+                    @if ((row.MaximumDarkAltitudeDegrees ?? row.RadiantAltitudeDegrees) <= 0)
+                    {
+                        <div><dt>Radiant horizon</dt><dd>Below horizon at this site</dd></div>
+                    }
+                    <div class="full">
+                        <dt>Moon at @Local(row.Moon.Utc, view.TimeZone)</dt>
+                        <dd>@Percent(row.Moon.IlluminatedFraction) illuminated · altitude @Degrees(row.Moon.Direction.AltitudeDegrees)</dd>
+                    </div>
+                </dl>
+                @if (row.Activity.Mode == MeteorShowerActivityMode.AnnualActivity)
+                {
+                    @foreach (var occurrence in row.Occurrences)
+                    {
+                        var forecast = occurrence.Forecast;
+                        <dl class="ops-facts">
+                            <div class="full">
+                                <dt>@occurrence.Decision occurrence · @forecast.EditionId</dt>
+                                <dd>@Both(forecast.WindowStartUtc, view.TimeZone) to @Both(forecast.WindowEndUtc, view.TimeZone) (end exclusive)</dd>
+                            </div>
+                            <div class="full">
+                                <dt>Peak (@PeakSource(forecast.PeakTimeSource))</dt>
+                                <dd>@(forecast.PeakUtc is { } peak ? Both(peak, view.TimeZone) : "Time unknown")</dd>
+                                @if (forecast.PeakWindowStartUtc is { } from && forecast.PeakWindowEndUtc is { } until)
+                                {
+                                    <dd>Peak window @Both(from, view.TimeZone) to @Both(until, view.TimeZone)</dd>
+                                }
+                            </div>
+                            <div><dt>Peak uncertainty</dt><dd>@Uncertainty(forecast)</dd></div>
+                            <div><dt>Peak profile</dt><dd>@forecast.PeakProfile</dd></div>
+                            <div><dt>Activity confidence</dt><dd>@Confidence(forecast.ActivityConfidence)</dd></div>
+                            <div><dt>Idealized source ZHR</dt><dd>@Rate(forecast)</dd></div>
+                        </dl>
+                    }
+                    <p>Idealized source ZHR under ideal dark zenith conditions — not an expected count for this camera or site.</p>
+                }
+                else
+                {
+                    <p>@Fallback(row.Activity.Mode)</p>
+                    @if (row.NominalPeakUtc is { } reference)
+                    {
+                        <p>Annual calendar forecast unavailable/expired; reference peak date below is derived locally from J2000 solar longitude by HVO SkyMonitor.</p>
+                        <p>@Both(reference, view.TimeZone)</p>
+                    }
+                }
+            </article>
+        }
+        @if (view.TotalShowers > MeteorShowerObservingService.PageSize)
+        {
+            <nav class="shower-pages" aria-label="Meteor shower pages">
+                <button class="button secondary small" type="button" disabled="@(_page == 0)" @onclick="() => MoveAsync(-1)">Previous</button>
+                <span>Page @(_page + 1) of @PageCount</span>
+                <button class="button secondary small" type="button" disabled="@(_page + 1 >= PageCount)" @onclick="() => MoveAsync(1)">Next</button>
+            </nav>
+        }
+        <MeteorShowerSources Snapshot="view.Snapshot" AtUtc="view.AtUtc" />
+    </section>
+}
