@@ -204,7 +204,18 @@ restore/build/Unit/coverage timing, largest-process RSS, Unit TRX and raw/merged
 coverage evidence in the `hvo-development-v1-ci-v6` manifest. Failed runs retain
 their evidence too.
 
-### Short checks and full qualification
+### CI tiers
+
+| Tier | Scope |
+| --- | --- |
+| Fast `development/v1` gate | `Development v1 / Preflight` and `Development v1 / Build and Unit` validate PRs and merge groups. The merge queue also verifies `hvo/reviewed-head`. |
+| PR advisory | Installer, catalog and CI-definition paths select heavy job families from full CI on clean hosted runners, including on draft PR opens. |
+| Nightly advisory | Full qualification of the default branch runs at 07:00 UTC (11 PM PST, midnight PDT) and can be dispatched manually on `development/v1`. Pi 5 Performance runs in the same nightly tier on a separate ARM64 runner. |
+| Promotion and release | `ci.yml` supplies `Required CI` for promotion to `main` and qualification on `release/**`. The release workflow calls the same qualification before building release assets. |
+
+The PR and nightly advisories report failures in GitHub Actions under **Advisory
+Qualification**. Check the nightly **Advisory Summary** before promotion. See
+the [advisory path table and triage procedure](runbooks/ci-pipeline.md#development-v1-advisory-qualification).
 
 The operator-approved #1142 split keeps these checks off the short path:
 
@@ -215,18 +226,17 @@ The operator-approved #1142 split keeps these checks off the short path:
 | Integration, full-suite aggregate/component coverage, architecture/publish and migrations | Existing full-matrix jobs; measurable canonical per-file floors run in Build and Unit |
 | Deployment qualification | Existing selected Deployment Contracts job |
 
-The catalog reproducibility regressions are full-qualification only as well
-(Refs #1774): Catalog Contracts rebuilds HYG 4.4 and Catalog Reproducibility
+The qualification and catalog advisory workloads include the catalog
+reproducibility regressions (Refs #1774). Catalog Contracts rebuilds HYG 4.4 and Catalog Reproducibility
 rebuilds HYG 4.4, OpenNGC and the catalog test fixtures, each under both SQLite
 `secure_delete` defaults. Neither required v1 check runs them or reads the
 classifier's `catalog_recipe` output; see
 [Catalog Reproducibility](runbooks/ci-pipeline.md#catalog-reproducibility).
 
-The short run still builds the entire solution warning-clean and executes the
-positive Unit selection for active assemblies with an invalid Docker endpoint. It does not
-claim exhaustive category or full qualification evidence. Changes to shell or
-category behavior require focused local checks; an inventory/category defect
-not exercised by Unit remains a promotion blocker when full CI discovers it.
+The ordinary short run builds the entire solution warning-clean and executes
+the positive Unit selection for active assemblies with an invalid Docker
+endpoint. Changes to shell or category behavior require focused local checks.
+Full qualification supplies exhaustive category and promotion evidence.
 
 For ordinary v1 PRs, agents must use these two branch-required checks. Record
 `profile=development-v1` with local validation and review evidence.

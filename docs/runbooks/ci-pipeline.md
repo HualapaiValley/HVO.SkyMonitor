@@ -1,13 +1,47 @@
 # CI Pipeline Runbook
 
-This runbook describes the required current-head checks in `.github/workflows/ci.yml` and their local equivalents.
+## CI tiers
 
-This is the **full qualification** profile for main/release and explicitly
-requested qualification. Ordinary PRs targeting `development/v1` use the
-[short v1 profile](../development-v1.md), including after a base sync. Classifier
-output does not by itself authorize an extra full-workflow dispatch for a v1 PR.
-Whole-repository ShellCheck remains in Quality; exhaustive category discovery
-remains in Build. Both are intentionally absent from the short workflow.
+| Tier | When it runs | Evidence |
+| --- | --- | --- |
+| Development v1 gate | PRs, merge groups and pushes on `development/v1` | Preflight, one Release build and the Docker-disabled Unit workload with canonical per-file floors. Ready docs-only PRs can use the documented fast path. |
+| Development v1 PR advisory | Matching paths on PRs targeting `development/v1`, including draft opens | Installer, catalog or full Unit and Integration shard evidence on clean hosted runners. |
+| Development v1 nightly advisory | `0 7 * * *` UTC on the default branch and manual dispatch on `development/v1` | Full promotion job graph, production catalog bundle and merged Coverage. Pi 5 Performance runs in parallel on its own ARM64 runner. |
+| Promotion and release qualification | `main` and `release/**` PRs and pushes, the release workflow call, and explicit full CI dispatch | The existing `ci.yml` classifier and `Required CI` gate. Whole-repository ShellCheck runs in Quality and exhaustive category discovery runs in Build. |
+
+See the [development v1 gate and review policy](../development-v1.md).
+
+### Development v1 advisory qualification
+
+The **Development v1 Advisory** workflow uses the existing `ci.yml` job graph.
+For a PR it selects the union of the affected families. GitHub applies its
+native PR path filter before starting the workflow, and `scripts/ci:advisory-paths`
+then classifies the complete merge-base-to-head diff, including deletions and
+both sides of renames. GitHub evaluates at most 300 changed files for the initial
+trigger, so use the nightly result as a backstop for large changes.
+
+| Family | PR paths | Workload |
+| --- | --- | --- |
+| Installer | `src/HVO.SkyMonitor.Deployment.*` projects, `scripts/test:deployment-installer*`, `scripts/test:release-install`, `deploy/**`, `docker/**` | Deployment Contracts with the production catalog dependency, lifecycle checks and the exhaustive disposable installer suite. |
+| Catalog | `scripts/catalog/**`, `src/HVO.SkyMonitor.Catalog*` projects | Catalog Contracts and the HYG 4.4, OpenNGC and fixture reproducibility regressions. |
+| CI definitions | `ci.yml`, `release.yml`, `prerelease.yml` in `.github/workflows`, `scripts/ci:full-unit`, `scripts/ci:classify`, `scripts/ci/*.json`, `tests/unit-test-projects.json`, `scripts/ci:development-v1-unit` | All Unit and Integration shards, the Architecture and Publish shard, the production catalog dependency, and both evidence assemblers. |
+
+At 07:00 UTC (11 PM PST, midnight PDT), the same workflow runs the complete
+qualification plan on `development/v1`. To start it manually, select
+**Development v1 Advisory** and the `development/v1` ref. The nightly group
+keeps its running attempt and is independent of push and PR groups. Advisory
+PR runs supersede older advisory attempts for the same PR. There is one x64
+qualification workflow in that schedule slot. Pi 5 Performance uses its
+separate ARM64 pool.
+
+Open **Advisory Summary** on the run before promotion at 09:00 UTC (1 AM PST).
+It identifies the event, ref, SHA and run attempt, lists failed or cancelled
+jobs by job ID or matrix family, and fails when any such result is present.
+Open the named matrix family to find the affected shard and its evidence.
+For an entirely cancelled run, use the Actions run status if the summary job
+could not start. Advisory check names are prefixed with **Advisory Qualification**
+and are outside the required contexts. Triage takes place in Actions without
+automated issue or PR comments.
 
 ## Development v1 reviewed diff
 
@@ -377,9 +411,10 @@ superseded or completed. [First sampled push](https://github.com/HualapaiValley/
 | `cameraagent-soak.yml` | Dispatch | One soak group. Keep running work. |
 | `ci-v2-baseline.yml` | Dispatch | No group. |
 | `ci.yml` | `main` and `release/**` PRs and pushes, call, dispatch | Group by workflow, event and PR number or ref. Cancel superseded runs. The queue guard uses run ID and disables cancellation if a queue trigger is added. |
+| `development-v1-advisory.yml` | `development/v1` PRs with matching paths, nightly schedule, dispatch | Separate advisory groups for each PR and the nightly. Cancel superseded advisory PR runs only. |
 | `development-v1.yml` | `development/v1` PRs, pushes and merge groups | Cancel superseded PR runs by PR number and pushes by ref in separate groups. Each merge-group run has its own non-cancelling group. |
 | `merge-queue-reviewed-head.yml` | `development/v1` merge groups | No workflow or job group. |
-| `performance-pi5.yml` | `development/v1` push, schedule, dispatch | Separate Pi 5 group by ref. Cancel superseded runs. |
+| `performance-pi5.yml` | Nightly schedule, dispatch on `development/v1` | Separate Pi 5 group by ref. Cancel superseded runs. |
 | `prerelease.yml` | Integration prerelease tags | Group by tag ref. Keep running work. |
 | `promote-main.yml` | Schedule, dispatch | One promotion group. Keep running work. |
 | `release-image.yml` | Reusable workflow called by release and prerelease | No group of its own. |
@@ -1066,12 +1101,14 @@ Build and Unit and the standard local Unit selection use
 
 ### Raspberry Pi 5 performance
 
-`.github/workflows/performance-pi5.yml` runs on pushes to `development/v1`,
-nightly at 09:00 UTC, and when manually dispatched on `development/v1`. It uses
+`.github/workflows/performance-pi5.yml` runs in the development v1 advisory
+nightly slot at 07:00 UTC (11 PM PST, midnight PDT) and when manually dispatched
+on `development/v1`. It uses
 `[self-hosted, linux, arm64, pi5, hvo-skymonitor-arm64]` and verifies that the runner
 is a native ARM64 Raspberry Pi 5 before collecting samples. The advisory job
 has a 30-minute budget and runs independently of Required CI, pull-request
 checks, and the merge queue.
+The recurring 30-minute timeouts observed since November 30 are under investigation.
 
 The job pins .NET SDK `10.0.402` in setup-dotnet and `global.json`. It builds
 the Release solution and uses the live category audit matrix to select projects

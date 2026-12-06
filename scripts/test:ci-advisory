@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Check advisory routing, qualification reuse, and the executed summary step."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github/workflows"
+ADVISORY = "development-v1-advisory.yml"
+SLOT = [{"cron": "0 7 * * *"}]
+PATHS = {
+    "src/HVO.SkyMonitor.Deployment.*": ("installer", "src/HVO.SkyMonitor.Deployment.probe"),
+    "src/HVO.SkyMonitor.Deployment.*/**": ("installer", "src/HVO.SkyMonitor.Deployment.Cli/Installer/Probe.cs"),
+    "scripts/test:deployment-installer*": ("installer", "scripts/test:deployment-installer-qualification"),
+    "scripts/test:release-install": ("installer", "scripts/test:release-install"),
+    "deploy/**": ("installer", "deploy/acceptance/example/compose.yml"),
+    "docker/**": ("installer", "docker/local/Dockerfile"),
+    "scripts/catalog/**": ("catalog", "scripts/catalog/tests/probe.sh"),
+    "src/HVO.SkyMonitor.Catalog*": ("catalog", "src/HVO.SkyMonitor.Catalog.probe"),
+    "src/HVO.SkyMonitor.Catalog*/**": ("catalog", "src/HVO.SkyMonitor.Catalog.Sqlite/Impl/Probe.cs"),
+    ".github/workflows/ci.yml": ("shards", ".github/workflows/ci.yml"),
+    ".github/workflows/release.yml": ("shards", ".github/workflows/release.yml"),
+    ".github/workflows/prerelease.yml": ("shards", ".github/workflows/prerelease.yml"),
+    "scripts/ci:full-unit": ("shards", "scripts/ci:full-unit"),
+    "scripts/ci:classify": ("shards", "scripts/ci:classify"),
+    "scripts/ci/*.json": ("shards", "scripts/ci/full-unit-shards.json"),
+    "tests/unit-test-projects.json": ("shards", "tests/unit-test-projects.json"),
+    "scripts/ci:development-v1-unit": ("shards", "scripts/ci:development-v1-unit"),
+}
+FAMILIES = {"installer", "catalog", "shards"}
+REQUIRED = {"Required CI", "Development v1 / Preflight", "Development v1 / Build and Unit", "hvo/reviewed-head"}
+FULL = "needs.changes.outputs.mode == 'full'"
+COMPLETE = "needs.changes.outputs.complete == 'true'"
+INSTALLER = "needs.changes.outputs.advisory_installer == 'true'"
+CATALOG = "needs.changes.outputs.advisory_catalog == 'true'"
+SHARDS = "needs.changes.outputs.advisory_shards == 'true'"
+PROTECTED_OR_NIGHTLY = "${{ !inputs.advisory || github.event_name != 'pull_request' }}"
+ADVISORY_RUNNER = (
+    "${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '[\"ubuntu-24.04\"]' || "
+    "'[\"self-hosted\", \"linux\", \"x64\", \"hvo-skymonitor\", \"hvo-qualification\"]') }}"
+)
+
+
+def workflow(name):
+    return yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
+
+
+def steps(job):
+    return {step["name"]: step for step in job["steps"]}
+
+
+def trigger_matches(path, patterns):
+    # This trigger uses only literal paths, * within a segment and ** across segments.
+    wildcards = {"*": "[^/]*", "**": ".*"}
+    return any(re.fullmatch("".join(wildcards.get(part, re.escape(part)) for part in re.split(r"(\*\*|\*)", pattern)), path)
+               for pattern in patterns)
+
+
+class AdvisoryContracts(unittest.TestCase):
+    def check_routing(self, advisory, ci):
+        self.assertEqual(advisory["on"], {
+            "schedule": SLOT,
+            "workflow_dispatch": "",
+            "pull_request": {"branches": ["development/v1"], "types": ["opened", "synchronize", "reopened"], "paths": list(PATHS)},
+        })
+        self.assertEqual(advisory["permissions"], {"contents": "read"})
+        self.assertEqual(advisory["concurrency"], {
+            "group": "development-v1-advisory-${{ github.event_name == 'pull_request' && "
+                     "format('pr-{0}', github.event.pull_request.number) || 'nightly' }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+        })
+        self.assertEqual(set(advisory["jobs"]), {"qualification"})
+        caller = advisory["jobs"]["qualification"]
+        self.assertEqual(caller, {
+            "name": "Advisory Qualification",
+            "if": "github.event_name == 'pull_request' || github.ref == 'refs/heads/development/v1'",
+            "uses": "./.github/workflows/ci.yml",
+            "with": {"advisory": "true"},
+        })
+        self.assertEqual(ci["on"]["pull_request"], {
+            "branches": ["main", "release/**"],
+            "types": ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"],
+        })
+        self.assertEqual(ci["on"]["push"], {"branches": ["main", "release/**"]})
+        self.assertEqual(set(ci["on"]), {"push", "pull_request", "workflow_dispatch", "workflow_call"})
+        self.assertEqual(ci["on"]["workflow_call"]["inputs"]["advisory"]["default"], "false")
+        self.assertEqual(ci["permissions"], {"contents": "read"})
+
+        jobs = ci["jobs"]
+        changes = jobs["changes"]
+        self.assertEqual(changes["if"], "inputs.advisory || github.event_name != 'pull_request' || github.event.pull_request.draft == false")
+        classification = steps(changes)
+        full_plan = classification["Select full or reduced CI"]
+        self.assertEqual(full_plan["if"], PROTECTED_OR_NIGHTLY)
+        self.assertEqual(full_plan["env"]["EVENT_NAME"], "${{ github.event_name }}")
+        self.assertEqual(full_plan["run"], './scripts/ci:classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"')
+        path_plan = classification["Select advisory PR jobs"]
+        self.assertEqual(path_plan["if"], "inputs.advisory && github.event_name == 'pull_request'")
+        self.assertEqual(path_plan["env"], {
+            "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+            "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        })
+        self.assertEqual(path_plan["run"], './scripts/ci:advisory-paths "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"')
+        for family in FAMILIES:
+            self.assertEqual(changes["outputs"][f"advisory_{family}"], f"${{{{ steps.advisory-paths.outputs.{family} }}}}")
+
+        conditions = {
+            "catalog-contracts": f"{FULL} || {CATALOG} || {INSTALLER} || {SHARDS}",
+            "catalog-reproducibility": f"({FULL} && needs.changes.outputs.catalog_recipe == 'true') || {CATALOG}",
+            "deployment-contracts": f"needs.changes.outputs.deployment == 'true' || {INSTALLER}",
+            "architecture": f"{FULL} || {SHARDS}",
+            "unit-shards": f"{COMPLETE} || {SHARDS}",
+            "integration-shards": f"{COMPLETE} || {SHARDS}",
+            "unit": f"always() && ({COMPLETE} || {SHARDS})",
+            "integration": f"always() && ({COMPLETE} || {SHARDS})",
+            "quality": PROTECTED_OR_NIGHTLY,
+            "build": FULL,
+            "coverage-policy": FULL,
+            "migrations-cameraagent": FULL,
+            "coverage": COMPLETE,
+            "shared-libraries": "needs.changes.outputs.complete == 'false' && needs.changes.outputs.shared == 'true'",
+            "cameraagent-component": "needs.changes.outputs.complete == 'false' && needs.changes.outputs.cameraagent == 'true'",
+            "delivery-component": "needs.changes.outputs.complete == 'false' && needs.changes.outputs.delivery == 'true'",
+            "badges": "${{ !inputs.advisory && github.ref == 'refs/heads/main' }}",
+            "required": "always() && !inputs.advisory",
+            "advisory-summary": "always() && inputs.advisory",
+        }
+        self.assertEqual({key: job["if"] for key, job in jobs.items() if key != "changes"}, conditions)
+        installer_steps = steps(jobs["deployment-contracts"])
+        for suite, name in (("catalog", "Run production catalog lifecycle contracts"),
+                            ("installer", "Run exhaustive disposable offline installer contract")):
+            self.assertEqual(installer_steps[name]["if"], f"needs.changes.outputs.deployment_{suite} == 'true' || {INSTALLER}")
+        for key in ("deployment-contracts", "integration-shards", "architecture"):
+            self.assertEqual(jobs[key]["runs-on"], ADVISORY_RUNNER)
+        for key in ("catalog-contracts", "catalog-reproducibility", "unit-shards", "unit", "integration", "advisory-summary"):
+            self.assertEqual(jobs[key]["runs-on"], "ubuntu-24.04")
+        self.assertIn("catalog-contracts", jobs["deployment-contracts"]["needs"])
+        self.assertIn("catalog-contracts", jobs["unit-shards"]["needs"])
+        self.assertIn("architecture", jobs["unit"]["needs"])
+        self.assertEqual(set(jobs["advisory-summary"]["needs"]), set(jobs["required"]["needs"]))
+        self.assertEqual(jobs["advisory-summary"]["permissions"], {})
+        self.assertEqual(steps(jobs["advisory-summary"])["Report advisory qualification results"]["env"], {"RESULTS": "${{ toJSON(needs) }}"})
+        for key, job in jobs.items():
+            label = job.get("name", key)
+            self.assertNotIn(f"{caller['name']} / {label}", REQUIRED)
+            if key != "required":
+                self.assertNotIn(label, REQUIRED)
+
+    def test_workflow_routing_and_mutations(self):
+        advisory, ci = workflow(ADVISORY), workflow("ci.yml")
+        self.check_routing(advisory, ci)
+        controls = [
+            (0, ("on", "schedule"), [{"cron": "0 9 * * *"}]),
+            (0, ("on", "workflow_dispatch"), None),
+            (0, ("on", "push"), ""),
+            (0, ("on", "pull_request", "paths"), list(PATHS)[1:]),
+            (0, ("on", "pull_request", "paths"), [*PATHS, "docs/**"]),
+            (0, ("on", "pull_request", "branches"), ["main"]),
+            (0, ("on", "pull_request", "types"), ["synchronize", "reopened"]),
+            (0, ("concurrency", "group"), ci["concurrency"]["group"]),
+            (0, ("concurrency", "cancel-in-progress"), "true"),
+            (0, ("jobs", "qualification", "name"), "Development v1"),
+            (0, ("jobs", "qualification", "with"), {}),
+            (0, ("jobs", "qualification", "if"), "always()"),
+            (1, ("on", "pull_request", "branches"), ["main", "development/v1"]),
+            (1, ("on", "workflow_call", "inputs", "advisory", "default"), "true"),
+            (1, ("jobs", "changes", "if"), "github.event.pull_request.draft == false"),
+            (1, ("jobs", "changes", "outputs", "advisory_catalog"), "true"),
+            (1, ("jobs", "catalog-contracts", "if"), FULL),
+            (1, ("jobs", "catalog-reproducibility", "if"), f"{FULL} || {INSTALLER}"),
+            (1, ("jobs", "deployment-contracts", "if"), f"{FULL} || {CATALOG}"),
+            (1, ("jobs", "unit-shards", "if"), COMPLETE),
+            (1, ("jobs", "integration-shards", "if"), COMPLETE),
+            (1, ("jobs", "architecture", "if"), FULL),
+            (1, ("jobs", "coverage", "if"), f"{COMPLETE} || {SHARDS}"),
+            (1, ("jobs", "integration-shards", "runs-on"), ["self-hosted", "hvo-qualification"]),
+            (1, ("jobs", "advisory-summary", "if"), "inputs.advisory"),
+            (1, ("jobs", "advisory-summary", "needs"), ["coverage"]),
+            (1, ("jobs", "advisory-summary", "name"), "Required CI"),
+            (1, ("jobs", "required", "if"), "always()"),
+        ]
+        for index, path, value in controls:
+            with self.subTest(mutation=path, value=value):
+                mutated = copy.deepcopy((advisory, ci))
+                target = mutated[index]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.assertRaises(AssertionError):
+                    self.check_routing(*mutated)
+        print(f"Advisory workflow routing passed with {len(controls)} mutation controls.")
+
+    def test_nightly_full_plan_and_schedule(self):
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                outputs = subprocess.check_output([ROOT / "scripts/ci:classify", event], text=True, cwd=ROOT)
+                plan = dict(line.split("=", 1) for line in outputs.splitlines())
+                self.assertEqual(plan["mode"], "full")
+                for key in ("complete", "deployment", "deployment_catalog", "deployment_installer", "catalog_recipe"):
+                    self.assertEqual(plan[key], "true")
+        triggers = {path.name: workflow(path.name)["on"] for path in WORKFLOWS.glob("*.y*ml")}
+        self.assertEqual({name for name, events in triggers.items() if isinstance(events, dict) and events.get("schedule") == SLOT},
+                         {ADVISORY, "performance-pi5.yml"})
+        release = workflow("release.yml")["jobs"]["ci"]
+        self.assertEqual(release["uses"], "./.github/workflows/ci.yml")
+        self.assertNotIn("with", release)
+        print("Both nightly triggers select the full plan. Only the x64 advisory and ARM64 Pi 5 share the slot.")
+
+    def test_path_selection(self):
+        patterns = workflow(ADVISORY)["on"]["pull_request"]["paths"]
+        unrelated = ["src/HVO.SkyMonitor.Imaging/Probe.cs", "docs/runbooks/ci-pipeline.md", "README.md",
+                     ".github/workflows/ci.yml.bak", "scripts/ci/nested/config.json",
+                     "scripts/test:deployment-installer-examples/file", "scripts/test:release-install.bak"]
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.DEVNULL).strip()
+
+            def commit(*paths):
+                for path in paths:
+                    file = repo / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(path + "\n")
+                git("add", "--all")
+                git("commit", "-qm", "fixture")
+                return git("rev-parse", "HEAD")
+
+            def selection(base, head):
+                output = subprocess.check_output([ROOT / "scripts/ci:advisory-paths", base, head], cwd=repo, text=True)
+                return dict(line.split("=") for line in output.splitlines())
+
+            def expected(*selected):
+                return {family: str(family in selected).lower() for family in FAMILIES}
+
+            git("init", "-q")
+            git("config", "user.email", "fixture@example.com")
+            git("config", "user.name", "Fixture")
+            base = commit("fixture")
+            for selected, path in [*PATHS.values(), *((None, path) for path in unrelated)]:
+                with self.subTest(path=path):
+                    head = commit(path)
+                    self.assertEqual(trigger_matches(path, patterns), selected is not None)
+                    self.assertEqual(selection(base, head), expected(selected))
+                    git("checkout", "--detach", base)
+
+            changed = commit("docker/local/Dockerfile", "scripts/catalog/probe.sh", ".github/workflows/ci.yml")
+            self.assertEqual(selection(base, changed), expected(*FAMILIES))
+            git("mv", ".github/workflows/ci.yml", "ci-workflow.txt")
+            git("rm", "docker/local/Dockerfile")
+            renamed = commit()
+            self.assertEqual(selection(changed, renamed), expected("installer", "shards"))
+            invalid = subprocess.run([ROOT / "scripts/ci:advisory-paths", "invalid", renamed], cwd=repo, capture_output=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, b"")
+        print(f"Advisory path routing passed for {len(PATHS)} positive and {len(unrelated)} unrelated cases, plus mixed paths, rename/deletion, and invalid endpoints.")
+
+    def test_summary_step(self):
+        script = steps(workflow("ci.yml")["jobs"]["advisory-summary"])["Report advisory qualification results"]["run"]
+        cases = (
+            ({"changes": "success", "coverage": "success", "deployment-contracts": "skipped"}, 0),
+            ({"changes": "success", "unit-shards": "failure", "unit": "skipped"}, 1),
+            ({"changes": "success", "integration-shards": "cancelled"}, 1),
+            ({"architecture": "failure", "deployment-contracts": "cancelled", "coverage": "skipped"}, 1),
+            ({"changes": "failure", "coverage": "skipped"}, 1),
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            for index, (results, code) in enumerate(cases):
+                with self.subTest(results=results):
+                    summary = Path(scratch) / str(index)
+                    env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="2",
+                               GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="example/repo",
+                               GITHUB_EVENT_NAME="schedule", GITHUB_REF="refs/heads/development/v1", GITHUB_SHA="a" * 40,
+                               RESULTS=json.dumps({key: {"result": result} for key, result in results.items()}))
+                    step = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True)
+                    self.assertEqual(step.returncode, code, step.stderr)
+                    report = summary.read_text()
+                    for metadata in ("https://github.com/example/repo/actions/runs/42", "attempt 2", "schedule", "refs/heads/development/v1", "a" * 40):
+                        self.assertIn(metadata, report)
+                    for job, outcome in results.items():
+                        self.assertEqual(f"- `{job}` — {outcome}" in report, outcome in {"failure", "cancelled"})
+                    self.assertEqual("No failed or cancelled jobs." in report, code == 0)
+        print(f"Advisory summary passed {len(cases)} executed success, failure, and cancellation cases.")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Read both sides of a rename as paths, including deletions. Keep these
+# families in sync with the native trigger in development-v1-advisory.yml.
+paths=$(mktemp)
+trap 'rm -f -- "$paths"' EXIT
+git diff --name-only --no-renames -z "${1:?Base SHA is required}...${2:?Head SHA is required}" -- > "$paths"
+
+installer=false
+catalog=false
+shards=false
+while IFS= read -r -d '' path; do
+  case "$path" in
+    scripts/ci/*/* | scripts/test:deployment-installer*/*)
+      ;;
+    src/HVO.SkyMonitor.Deployment.* | scripts/test:deployment-installer* | scripts/test:release-install | deploy/* | docker/*)
+      installer=true
+      ;;
+    scripts/catalog/* | src/HVO.SkyMonitor.Catalog*)
+      catalog=true
+      ;;
+    .github/workflows/ci.yml | .github/workflows/release.yml | .github/workflows/prerelease.yml | \
+    scripts/ci:full-unit | scripts/ci:classify | scripts/ci/*.json | tests/unit-test-projects.json | scripts/ci:development-v1-unit)
+      shards=true
+      ;;
+  esac
+done < "$paths"
+
+printf 'installer=%s\ncatalog=%s\nshards=%s\n' "$installer" "$catalog" "$shards"

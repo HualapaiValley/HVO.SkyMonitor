@@ -3441,7 +3441,7 @@ run_workflow_shape() {
   local evidence_step evidence_condition job_body architecture_job badges_job badge_continue_count badge_patch_count badge_file
   local deployment_syntax lightweight_contracts wrapper
   deployment_job="$(extract_workflow_job deployment-contracts)"
-  grep -Fxq "    if: needs.changes.outputs.deployment == 'true'" <<< "$deployment_job" || {
+  grep -Fxq "    if: needs.changes.outputs.deployment == 'true' || needs.changes.outputs.advisory_installer == 'true'" <<< "$deployment_job" || {
     printf 'Deployment Contracts must follow the deployment classifier output.\n' >&2
     exit 1
   }
@@ -3471,8 +3471,8 @@ run_workflow_shape() {
     exit 1
   }
   changes_job="$(extract_workflow_job changes)"
-  grep -Fxq "    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false" <<< "$changes_job" || {
-    printf 'Draft pull requests must not start the classifier-selected CI plan.\n' >&2
+  grep -Fxq "    if: inputs.advisory || github.event_name != 'pull_request' || github.event.pull_request.draft == false" <<< "$changes_job" || {
+    printf 'Draft pull requests must start only the advisory classification.\n' >&2
     exit 1
   }
   for output in mode deployment complete shared cameraagent delivery catalog_recipe wave4_contracts; do
@@ -3488,8 +3488,8 @@ run_workflow_shape() {
     printf 'The protected check name must remain Required CI.\n' >&2
     exit 1
   }
-  grep -Fxq '    if: always()' <<< "$required_job" || {
-    printf 'Required CI must report a conclusion for every pull request head.\n' >&2
+  grep -Fxq '    if: always() && !inputs.advisory' <<< "$required_job" || {
+    printf 'Required CI must report a conclusion for every protected pull request head.\n' >&2
     exit 1
   }
   for job in "${result_jobs[@]}"; do
@@ -3534,8 +3534,7 @@ run_workflow_shape() {
     }
   done
 
-  for job in catalog-contracts build architecture coverage-policy \
-    migrations-cameraagent; do
+  for job in build coverage-policy migrations-cameraagent; do
     job_body="$(extract_workflow_job "$job")"
     grep -Fxq "    if: needs.changes.outputs.mode == 'full'" <<< "$job_body" || {
       printf 'Cross-cutting gate must run for every full-mode head: %s\n' "$job" >&2
@@ -3567,23 +3566,32 @@ run_workflow_shape() {
     printf 'Architecture & Publish must run the Architecture Integration selection.\n' >&2
     exit 1
   }
-  for job in unit-shards integration-shards coverage; do
+  grep -Fxq "    if: needs.changes.outputs.mode == 'full' || needs.changes.outputs.advisory_shards == 'true'" \
+    <<< "$architecture_job" || {
+    printf 'Architecture & Publish must run on full-mode heads and advisory shard runs.\n' >&2
+    exit 1
+  }
+  grep -Fxq "    if: needs.changes.outputs.complete == 'true'" <<< "$(extract_workflow_job coverage)" || {
+    printf 'Coverage must follow the complete classifier output.\n' >&2
+    exit 1
+  }
+  for job in unit-shards integration-shards; do
     job_body="$(extract_workflow_job "$job")"
-    grep -Fxq "    if: needs.changes.outputs.complete == 'true'" <<< "$job_body" || {
+    grep -Fxq "    if: needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true'" <<< "$job_body" || {
       printf 'Complete solution gate must follow the complete classifier output: %s\n' "$job" >&2
       exit 1
     }
   done
   for job in unit integration; do
     job_body="$(extract_workflow_job "$job")"
-    grep -Fxq "    if: always() && needs.changes.outputs.complete == 'true'" <<< "$job_body" || {
+    grep -Fxq "    if: always() && (needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true')" <<< "$job_body" || {
       printf 'The %s aggregate must evaluate the complete matrix even after a shard failure.\n' "$job" >&2
       exit 1
     }
   done
 
   badges_job="$(extract_workflow_job badges)"
-  grep -Fxq "    if: github.ref == 'refs/heads/main'" <<< "$badges_job" || {
+  grep -Fxq '    if: ${{ !inputs.advisory && github.ref == '\''refs/heads/main'\'' }}' <<< "$badges_job" || {
     printf 'Coverage badges must publish only from main.\n' >&2
     exit 1
   }
@@ -3801,9 +3809,9 @@ run_workflow_shape() {
 
   local catalog_reproducibility_job catalog_contracts_job previous_step_line catalog_step step_match
   catalog_reproducibility_job="$(extract_workflow_job catalog-reproducibility)"
-  grep -Fxq "    if: needs.changes.outputs.mode == 'full' && needs.changes.outputs.catalog_recipe == 'true'" \
+  grep -Fxq "      (needs.changes.outputs.mode == 'full' && needs.changes.outputs.catalog_recipe == 'true') ||" \
     <<< "$catalog_reproducibility_job" || {
-    printf 'Catalog Reproducibility must run for exactly the full-mode heads that change a catalog recipe.\n' >&2
+    printf 'Protected Catalog Reproducibility must follow the full-mode catalog recipe selection.\n' >&2
     exit 1
   }
   grep -Fxq '    needs: changes' <<< "$catalog_reproducibility_job" || {

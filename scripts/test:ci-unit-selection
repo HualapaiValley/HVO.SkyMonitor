@@ -44,7 +44,7 @@ for job in unit-shards unit integration; do
   mutate "$job-self-hosted" "/^  $job:/,/^  [a-z][a-z-]*:/ { s/runs-on: ubuntu-24.04/runs-on: self-hosted/; }"
   expect_fail "$job must run on ubuntu-24.04" --workflow "$scratch/$job-self-hosted.yml"
 done
-mutate missing-aggregate-condition 's/if: always\(\) \&\& needs.changes.outputs.complete/if: needs.changes.outputs.complete/'
+mutate missing-aggregate-condition '/^  unit:/,/^  integration-shards:/ s/always\(\) \&\& \((.*)\)/\1/'
 expect_fail 'Unit Tests must gate' --workflow "$scratch/missing-aggregate-condition.yml"
 mutate wrong-result 's/UNIT_SHARD_RESULT: \$\{\{ needs.unit-shards.result/UNIT_SHARD_RESULT: ${{ needs.changes.result/'
 expect_fail 'Require successful Unit producers: unexpected' --workflow "$scratch/wrong-result.yml"

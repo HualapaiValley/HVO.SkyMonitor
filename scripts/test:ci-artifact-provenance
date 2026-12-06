@@ -21,8 +21,16 @@ GITHUB_RUN_ID=124 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA="$head" \
 GITHUB_WORKFLOW_REF='HualapaiValley/HVO.SkyMonitor/.github/workflows/release.yml@refs/tags/v0.9.0' \
 GITHUB_JOB=quality "$script" package-audit quality "$root/release"
 jq -e '.runId==124 and .workflowPath==".github/workflows/ci.yml"' "$root/release/ci-artifact-provenance.json" >/dev/null
+for ref in refs/heads/development/v1 refs/pull/42/merge; do
+  GITHUB_RUN_ID=126 GITHUB_RUN_ATTEMPT=2 GITHUB_SHA="$head" \
+    GITHUB_WORKFLOW_REF="HualapaiValley/HVO.SkyMonitor/.github/workflows/development-v1-advisory.yml@$ref" \
+    GITHUB_JOB=unit-shards "$script" unit-test-evidence unit-shards "$root/advisory/$ref"
+  jq -e --arg head "$head" '.runId==126 and .attempt==2 and .headSha==$head and .workflowPath==".github/workflows/ci.yml"' \
+    "$root/advisory/$ref/ci-artifact-provenance.json" >/dev/null
+done
 for reference in .github/workflows/release.yml@refs/heads/main .github/workflows/prerelease.yml@refs/tags/v0.9.0-dev.1 \
-  .github/workflows/other.yml@refs/tags/v0.9.0; do
+  .github/workflows/other.yml@refs/tags/v0.9.0 .github/workflows/development-v1-advisory.yml@refs/heads/main \
+  .github/workflows/development-v1-advisory.yml@refs/pull/42/head; do
   if GITHUB_RUN_ID=125 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA="$head" \
     GITHUB_WORKFLOW_REF="HualapaiValley/HVO.SkyMonitor/$reference" \
     GITHUB_JOB=quality "$script" package-audit quality "$root/refused" >/dev/null 2>&1; then
