@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Deployment;
 using HVO.SkyMonitor.Deployment.Contracts;
@@ -36,6 +37,104 @@ public sealed partial class InstallerFlowTests
         finally
         {
             root.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow("amd64", false)]
+    [DataRow("arm64", true)]
+    public async Task OfflineSiloInstall_RefusesMissingNativeImageBeforeMutation(string architecture, bool foreignIndexCached)
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"hvo-installer-silo-{Guid.NewGuid():N}");
+        var instanceId = Guid.NewGuid();
+        var request = SiloRequest(root, RequireCatalogBundle(), instanceId) with { NoDownload = true, Json = true };
+        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId, daemonArchitecture: architecture)
+        {
+            CachedSiloImage = foreignIndexCached ? (SiloHarness.Amd64, SiloImagePin.IndexDigest) : null
+        };
+        var services = ProgramServices.Production with
+        {
+            Parse = _ => new InstallDeploymentCommand(request),
+            Install = (install, token) => CameraAgentInstaller.InstallAsync(
+                install, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, token,
+                portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment()),
+            Wizard = null
+        };
+        var originalError = Console.Error;
+        using var error = new StringWriter();
+        Console.SetError(error);
+        try
+        {
+            var exit = await Program.RunAsync(["cameraagent", "install", "--no-download", "--json"], services, CancellationToken.None);
+
+            Assert.AreEqual(3, exit, error.ToString());
+            using var report = JsonDocument.Parse(error.ToString());
+            Assert.AreEqual("refused", report.RootElement.GetProperty("errorCode").GetString());
+            var message = report.RootElement.GetProperty("message").GetString()!;
+            StringAssert.Contains(message, $"'docker pull --platform linux/{architecture} " +
+                "docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329'", StringComparison.Ordinal);
+            StringAssert.Contains(message, "--silo-image-archive /path/to/silo.tar", StringComparison.Ordinal);
+            Assert.IsTrue(runner.Calls.Any(call => call is ["image", "inspect", "--platform", var platform, SiloImagePin.IndexDigest]
+                && platform == $"linux/{architecture}"));
+            Assert.IsEmpty(runner.Mutations);
+            Assert.IsFalse(Directory.Exists(root));
+        }
+        finally
+        {
+            Console.SetError(originalError);
+            DeleteRoot(root);
+        }
+    }
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task OfflineSiloInstall_UsesPreloadedOrVerifiedStagedImageWithoutPulling(bool stageArchive)
+    {
+        var bundle = RequireCatalogBundle();
+        var workspace = Directory.CreateTempSubdirectory("hvo-offline-silo-");
+        var root = Path.Combine(workspace.FullName, "product");
+        var instanceId = Guid.NewGuid();
+        var request = SiloRequest(root, bundle, instanceId) with { NoDownload = true };
+        using var runner = new SiloInstallerRunner(SiloCameraAgentImage, root, instanceId);
+        var originalClient = SiloCommands.ClientFactory;
+        SiloCommands.ClientFactory = uri => new SiloFirstBootClient(uri, runner.CameraAgent);
+        try
+        {
+            Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>>? stage = null;
+            string? archiveHash = null;
+            if (stageArchive)
+            {
+                var archive = SiloImageArchiveTests.Build();
+                var path = Path.Combine(workspace.FullName, "silo-amd64.tar");
+                SiloImageArchiveTests.WriteTar(path, archive.Entries);
+                archiveHash = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(path)));
+                request = request with { SiloImageArchive = path };
+                runner.CachedSiloImage = null;
+                stage = (suppliedPath, platform, token) =>
+                {
+                    Assert.AreEqual(path, suppliedPath);
+                    Assert.AreEqual(SiloHarness.Amd64, platform);
+                    // Use the real snapshot verifier with the fixture's digests in place of the upstream image bytes.
+                    return SiloImageSnapshot.CreateAsync(suppliedPath, archive.Platform, token);
+                };
+            }
+
+            var installed = await CameraAgentInstaller.InstallAsync(
+                request, runner, _ => new InstallerOwnerClient(), RuntimeUid, RuntimeGid, CancellationToken.None,
+                portAvailabilityProbe: new RecordingPortProbe().Probe, hostEnvironment: new FakeHostEnvironment(),
+                stageSiloImage: stage);
+
+            Assert.AreEqual(InstallationOutcome.Installed, installed.Outcome);
+            Assert.AreEqual(archiveHash, runner.LoadedSiloArchiveSha256);
+            Assert.IsFalse(runner.Calls.Any(call => call is ["image", "pull", ..]));
+        }
+        finally
+        {
+            SiloCommands.ClientFactory = originalClient;
+            DeleteRoot(workspace.FullName);
         }
     }
 
@@ -388,7 +487,8 @@ public sealed partial class InstallerFlowTests
         private readonly SiloHarness silo;
 
         /// <param name="firstBootContract">The CameraAgent image's first-boot contract label, or none.</param>
-        public SiloInstallerRunner(string imageId, string root, Guid instanceId, string? firstBootContract = SiloInstallation.FirstBootContract)
+        public SiloInstallerRunner(string imageId, string root, Guid instanceId,
+            string? firstBootContract = SiloInstallation.FirstBootContract, string daemonArchitecture = "amd64")
         {
             Paths = InstallationPaths.Create(root, instanceId, ProductionCatalog.DefaultCatalogId);
             var labels = new Dictionary<string, string>(ReleaseFixture.ContractLabels)
@@ -396,12 +496,17 @@ public sealed partial class InstallerFlowTests
                 ["org.opencontainers.image.revision"] = new string('a', 40)
             };
             if (firstBootContract is not null) labels[SiloInstallation.FirstBootContractLabel] = firstBootContract;
-            inner = new InstallerProcessRunner(imageId, root, instanceId) { Labels = labels };
-            silo = new SiloHarness(Paths, instanceId, seed: false).Defaults();
+            inner = new InstallerProcessRunner(imageId, root, instanceId)
+            {
+                Labels = labels,
+                DockerInfo = SupportedDockerInfo.Replace("\"amd64\"", $"\"{daemonArchitecture}\"", StringComparison.Ordinal)
+            };
+            silo = new SiloHarness(Paths, instanceId, seed: false, architecture: daemonArchitecture).Defaults();
             silo.SiloImage = silo.Platform.ConfigDigest;
             silo.SiloManifest = null;
             silo.CameraAgentExists = false;
             silo.NetworkMembers.Remove(silo.CameraAgentId);
+            CachedSiloImage = (silo.Platform, silo.Platform.ConfigDigest);
             CameraAgent = new FirstBootStatus(this);
         }
 
@@ -414,6 +519,8 @@ public sealed partial class InstallerFlowTests
         public List<string> Mutations { get; } = [];
         public List<string> Events { get; } = [];
         public FirstBootStatus CameraAgent { get; }
+        public (SiloImagePin.PlatformImage Platform, string Id)? CachedSiloImage { get; set; }
+        public string? LoadedSiloArchiveSha256 { get; private set; }
 
         /// <summary>What the first-boot initialization leaves: the pause (default), nothing, or a pause no longer in force.</summary>
         public string Seed { get; init; } = "persisted";
@@ -439,11 +546,18 @@ public sealed partial class InstallerFlowTests
                 return await inner.RunAsync(fileName, arguments, cancellationToken);
             string[] args = arguments.Count >= 2 && arguments[0] == "--host" ? [.. arguments.Skip(2)] : [.. arguments];
             Calls.Add(args);
-            if (args is ["image", "inspect", var image] && SiloImagePin.Platforms.Any(candidate => candidate.ConfigDigest == image))
-                return ScriptedDocker.Ok(new JsonArray(SiloImage(image)));
-            if (args is ["image", "inspect", ..] && args.Any(static arg => arg.Contains(SiloImagePin.IndexDigest, StringComparison.Ordinal) ||
-                                                                           SiloImagePin.Platforms.Any(candidate => candidate.ManifestDigest == arg)))
-                return ScriptedDocker.NoSuch("image", args[^1]);
+            if (args is ["image", "inspect", .., var image] && (image == SiloImagePin.IndexDigest ||
+                SiloImagePin.Platforms.Any(candidate => candidate.ConfigDigest == image || candidate.ManifestDigest == image)))
+                return CachedSiloImage is { } cached && cached.Id == image
+                    ? ScriptedDocker.Ok(new JsonArray(SiloImage(cached.Id, cached.Platform)))
+                    : ScriptedDocker.NoSuch("image", image);
+            if (args is ["image", "load", "--input", var archivePath])
+            {
+                Mutations.Add(string.Join(' ', args));
+                LoadedSiloArchiveSha256 = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(archivePath, cancellationToken)));
+                CachedSiloImage = (silo.Platform, silo.Platform.ConfigDigest);
+                return ScriptedDocker.Ok(string.Empty);
+            }
             if (args is ["compose", ..])
                 return await ComposeAsync(args, cancellationToken);
             if (args is ["exec", "--interactive", _, "bash", "-s"] && input is not null)
@@ -504,11 +618,12 @@ public sealed partial class InstallerFlowTests
             return await inner.RunAsync("docker", args, cancellationToken);
         }
 
-        private static JsonObject SiloImage(string id) => new()
+        private static JsonObject SiloImage(string id, SiloImagePin.PlatformImage platform) => new()
         {
             ["Id"] = id,
             ["Os"] = "linux",
-            ["Architecture"] = SiloImagePin.Platforms.Single(candidate => candidate.ConfigDigest == id).Architecture,
+            ["Architecture"] = platform.Architecture,
+            ["Descriptor"] = id == platform.ConfigDigest ? null : new JsonObject { ["digest"] = platform.ManifestDigest },
             ["Config"] = new JsonObject
             {
                 ["Labels"] = new JsonObject

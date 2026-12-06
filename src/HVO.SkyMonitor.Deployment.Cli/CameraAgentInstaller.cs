@@ -42,10 +42,11 @@ internal sealed partial class CameraAgentInstaller
         uint gid,
         CancellationToken cancellationToken,
         Action<string, int>? portAvailabilityProbe = null,
-        IHostEnvironment? hostEnvironment = null)
+        IHostEnvironment? hostEnvironment = null,
+        Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>>? stageSiloImage = null)
     {
         var result = await InstallCoreAsync(request, processRunner, ownerClientFactory, uid, gid,
-            portAvailabilityProbe, hostEnvironment, cancellationToken).ConfigureAwait(false);
+            portAvailabilityProbe, hostEnvironment, stageSiloImage ?? SiloImageSnapshot.CreateAsync, cancellationToken).ConfigureAwait(false);
         var paths = InstallationPaths.Create(request.ProductRoot, result.InstanceId, ProductionCatalog.DefaultCatalogId);
         var programs = await PathPrograms.PlanAsync(paths, request.ProductionProductRoot, request.Release, result.Image.ImageId,
             operation: null, cancellationToken).ConfigureAwait(false);
@@ -56,7 +57,9 @@ internal sealed partial class CameraAgentInstaller
     private static async Task<InstallationResult> InstallCoreAsync(
         InstallRequest request, IProcessRunner processRunner, Func<Uri, IOwnerBootstrapClient> ownerClientFactory,
         uint uid, uint gid, Action<string, int>? portAvailabilityProbe,
-        IHostEnvironment? hostEnvironment, CancellationToken cancellationToken)
+        IHostEnvironment? hostEnvironment,
+        Func<string, SiloImagePin.PlatformImage, CancellationToken, Task<SiloImageSnapshot>> stageSiloImage,
+        CancellationToken cancellationToken)
     {
         request.Validate();
         // The public entry point never supplies a host environment, so a production install always measures the real
@@ -137,10 +140,12 @@ internal sealed partial class CameraAgentInstaller
             if (acquiredImage?.VerifiedRelease.Manifest is { } release)
                 SiloInstallation.AdmitRelease(release);
             if (request.SiloImageArchive is { } staged)
-                stagedSilo.Snapshot = await SiloImageSnapshot.CreateAsync(staged, platform, cancellationToken).ConfigureAwait(false);
+                stagedSilo.Snapshot = await stageSiloImage(staged, platform, cancellationToken).ConfigureAwait(false);
             else if (request.NoDownload && await docker.ResolvePinnedSiloImageAsync(platform, cancellationToken).ConfigureAwait(false) is null)
                 throw InstallerException.Refused(
-                    "--no-download needs the pinned Silo image on this Docker daemon, or a staged --silo-image-archive. Nothing was changed.");
+                    "--no-download needs the pinned Silo image. " +
+                    $"Run 'docker pull --platform {platform.Platform} {SiloImagePin.Reference}' on the target daemon " +
+                    "or pass --silo-image-archive /path/to/silo.tar.");
             if (request.HasSiloArchive)
                 siloArchive = await SiloInstallation.AdmitArchiveAsync(request, cancellationToken).ConfigureAwait(false);
         }

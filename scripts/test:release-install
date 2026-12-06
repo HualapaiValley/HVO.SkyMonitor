@@ -18,7 +18,7 @@
 # Everything is under its own instance, product root, containers and port, and is removed afterwards, along with the
 # images the run added to Docker, however far it got: the release's image identities are registered for removal before
 # the install loads anything, unless Docker held them when the run began. HVO_INSTALLER_ALLOW_TEST_ROOT admits the
-# temporary product root, which is created under TMPDIR (/tmp by default).
+# temporary product root. Set HVO_RELEASE_INSTALL_TMPDIR to choose its local ext4 parent.
 set -euo pipefail
 
 usage() {
@@ -46,7 +46,7 @@ done
 [[ "$install_source" == archive || "$install_source" == registry ]] || usage
 [[ "$upgrade_source" == archive || "$upgrade_source" == registry ]] || usage
 [[ "$port" =~ ^[0-9]{4,5}$ ]] || usage
-for tool in docker jq sha256sum tar; do
+for tool in docker jq sha256sum tar findmnt realpath; do
     command -v "$tool" >/dev/null || fail "$tool is required."
 done
 
@@ -61,7 +61,62 @@ case "$(uname -m)" in
     *) fail "unsupported host architecture $(uname -m)." ;;
 esac
 
-root="$(mktemp -d "${TMPDIR:-/tmp}/hvo-ri.XXXXXX")"
+root_name=hvo-ri.XXXXXX
+
+validate_parent() {
+    local LC_ALL=C candidate="$1" existing="$2" fs options socket
+    socket="${candidate%/}/$root_name/product/cameraagents/00000000-0000-0000-0000-000000000000/state/identity/owner.sock"
+    (( ${#socket} <= 107 )) || { printf 'the physical path would make owner.sock exceed 107 bytes\n' >&2; return 1; }
+    [[ -d "$existing" && -w "$existing" && -x "$existing" ]] ||
+        { printf '%s is not a writable, searchable directory\n' "$existing" >&2; return 1; }
+    fs="$(findmnt -n -o FSTYPE -T "$existing")" ||
+        { printf 'findmnt could not identify the filesystem at %s\n' "$existing" >&2; return 1; }
+    [[ "$fs" == ext4 ]] || { printf '%s is on %s, not local ext4\n' "$existing" "$fs" >&2; return 1; }
+    options="$(findmnt -n -o OPTIONS -T "$existing")" ||
+        { printf 'findmnt could not read the mount options at %s\n' "$existing" >&2; return 1; }
+    [[ ",$options," == *,rw,* && ",$options," != *,noexec,* && ",$options," != *,ro,* ]] ||
+        { printf '%s is on a read-only or noexec mount\n' "$existing" >&2; return 1; }
+}
+
+if [[ -v HVO_RELEASE_INSTALL_TMPDIR ]]; then
+    requested="$HVO_RELEASE_INSTALL_TMPDIR"
+    if ! IFS= read -r -d '' parent < <(realpath -ze -- "$requested" 2>/dev/null); then
+        if [[ -L "$requested" ]] || ! IFS= read -r -d '' parent < <(realpath -zm -- "$requested" 2>/dev/null); then
+            fail "invalid HVO_RELEASE_INSTALL_TMPDIR '$requested'."
+        fi
+        existing="$parent"
+        while [[ ! -e "$existing" && ! -L "$existing" ]]; do
+            existing="$(dirname -- "$existing")"
+        done
+        validate_parent "$parent" "$existing" || fail "invalid HVO_RELEASE_INSTALL_TMPDIR '$requested'."
+        (umask 077; mkdir -p -- "$requested") || fail "cannot create HVO_RELEASE_INSTALL_TMPDIR '$requested'."
+        IFS= read -r -d '' parent < <(realpath -ze -- "$requested" 2>/dev/null) ||
+            fail "cannot resolve HVO_RELEASE_INSTALL_TMPDIR '$requested'."
+    fi
+    validate_parent "$parent" "$parent" || fail "invalid HVO_RELEASE_INSTALL_TMPDIR '$requested'."
+else
+    parent=""
+    declare -A tried=()
+    for requested in "${TMPDIR:-/tmp}" /var/tmp /tmp; do
+        IFS= read -r -d '' candidate < <(realpath -ze -- "$requested" 2>/dev/null) || continue
+        [[ ! -v 'tried[$candidate]' ]] || continue
+        tried["$candidate"]=1
+        if validate_parent "$candidate" "$candidate" 2>/dev/null; then
+            parent="$candidate"
+            break
+        fi
+    done
+    [[ -n "$parent" ]] || fail "no usable release-install parent in TMPDIR (${TMPDIR:-/tmp}), /var/tmp, or /tmp. Set HVO_RELEASE_INSTALL_TMPDIR to a writable, searchable directory on executable local ext4 with room for the owner.sock path."
+fi
+
+cleanup_root() {
+    chmod -R u+w "$root" >/dev/null 2>&1 || true
+    rm -rf -- "$root"
+}
+
+root="$(mktemp -d "${parent%/}/$root_name")" || fail "cannot create a private release-install root under '$parent'."
+trap cleanup_root EXIT
+trap 'exit 130' INT TERM
 chmod 700 "$root"
 instance_id="$(tr -d '\n' </proc/sys/kernel/random/uuid)"
 container="hvo-skymonitor-${instance_id//-/}"
@@ -84,8 +139,7 @@ cleanup() {
     for image in "${!owned_images[@]}"; do
         docker image rm --force "$image" >/dev/null 2>&1
     done
-    chmod -R u+w "$root" >/dev/null 2>&1
-    rm -rf "$root"
+    cleanup_root
 }
 trap cleanup EXIT
 

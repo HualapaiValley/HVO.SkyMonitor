@@ -98,8 +98,9 @@ files, checks them against the release's SHA256SUMS (and its attestation, when g
 Options, before the installer's arguments:
   --from DIR   Take hvo-sky-install, SHA256SUMS, the catalog and CameraAgent's image (the release's offline image
                archive for this machine) from DIR, a folder holding the release's files, not from GitHub and ghcr.io.
-               cameraagent install and cameraagent upgrade are given --release DIR and --no-download, so nothing is
-               pulled.
+               cameraagent install and cameraagent upgrade are given --release DIR and --no-download.
+               For a fresh install, pre-pull the pinned Silo image for the target Docker platform while connected,
+               or transfer a verified archive and pass --silo-image-archive FILE to cameraagent install.
   --check      Check this machine, then stop: download nothing and change nothing.
   -h, --help   This help. (--help after the installer's arguments is the installer's.)
 
@@ -109,8 +110,9 @@ asks on the terminal for what it needs. Instances from before 0.10.0-beta.1 requ
 Without --from, cameraagent install and
 cameraagent upgrade are given the release's release.json and SHA256SUMS (--release, a private folder) and
 --image-source registry: Docker pulls CameraAgent's image from ghcr.io by the digest release.json names. cameraagent
-install is also given the release's catalog (--catalog-bundle), unpacked in ${XDG_CACHE_HOME:-~/.cache}/hvo-sky/catalogs
-so that running it again names the same catalog. Whatever the installer is already given (--release, --image-ref,
+install is also given the release's catalog (--catalog-bundle). The catalog is unpacked in hvo-sky/catalogs under
+an absolute XDG_CACHE_HOME or ~/.cache, with ~/.local/state/hvo-sky/catalog-cache/catalogs as the fallback when the
+preferred cache is unwritable. Whatever the installer is already given (--release, --image-ref,
 --image-archive, --catalog-bundle or --config) is not given again. Run this as the user that runs Docker, not as root:
 hvo-sky-install asks sudo itself for the steps that need root.
 
@@ -285,13 +287,35 @@ EOF
     awk '{ name = $2; sub(/^\*/, "", name); if (name ~ /^[A-Za-z0-9][A-Za-z0-9._-]*\.bundle\.tar\.gz$/ && name !~ /^openngc-/) print name }' "$1"
   }
 
-  # catalog_root: where the release's catalog is unpacked, ${XDG_CACHE_HOME:-~/.cache}/hvo-sky/catalogs. It is kept
-  # there, not in the download folder, because the installer binds an install to the catalog folder it was given: a
-  # second run, or a --resume, must name the same one.
-  catalog_root() {
-    local cache=${XDG_CACHE_HOME:-}
-    [[ ${cache} == /* ]] || cache="${HOME}/.cache"
-    printf '%s/hvo-sky/catalogs' "${cache%/}"
+  local catalogs="" catalog_space="" catalog_staging=""
+
+  # Keep the catalog in a persistent cache so a retry names the same bundle. Resolve the path and its nearest
+  # existing directory once, without writing anything (also used by --check). Return 1 for an inaccessible or
+  # unwritable directory and 2 for an unsafe path.
+  check_catalog_root() {
+    local path nearest physical
+    IFS= read -r -d '' path < <(realpath -zm -- "$1" 2>/dev/null) || return 2
+    nearest=${path}
+    while [ ! -e "${nearest}" ] && [ ! -L "${nearest}" ]; do
+      nearest=$(dirname -- "${nearest}")
+    done
+    [ -d "${nearest}" ] || return 2
+    [ -x "${nearest}" ] && [ -w "${nearest}" ] || return 1
+    physical=$(trusted_folder "${nearest}") || return 2
+    [ "${physical}" = "${nearest}" ] || return 2
+    if [ "$2" = private ] && [ "${nearest}" = "${path}" ]; then
+      own_folder "${path}" || return 2
+    fi
+    catalogs=${path}
+    catalog_space=${nearest}
+  }
+
+  # shellcheck disable=SC2317 # Invoked by the EXIT trap.
+  clean_catalog_staging() {
+    if [ -n "${catalog_staging}" ] && own_folder "${catalog_staging}"; then
+      chmod -R u+w -- "${catalog_staging}" 2>/dev/null || true
+      rm -rf -- "${catalog_staging}"
+    fi
   }
 
   # The download: the installer for this machine and the release's files the hand-over needs, each checked against the
@@ -316,7 +340,7 @@ EOF
     local quoted_work
     printf -v quoted_work '%q' "${work}"
     # shellcheck disable=SC2064 # The folder is named now, so the trap needs no variable when it runs.
-    trap "if own_folder ${quoted_work}; then rm -rf -- ${quoted_work}/hvo-sky-install ${quoted_work}/release; rmdir -- ${quoted_work} 2>/dev/null || true; fi" EXIT
+    trap "clean_catalog_staging; if own_folder ${quoted_work}; then rm -rf -- ${quoted_work}/hvo-sky-install ${quoted_work}/release; rmdir -- ${quoted_work} 2>/dev/null || true; fi" EXIT
     mkdir -- "${work}/release" || die "Could not make a folder in ${work} for the release's files."
     installer="${work}/hvo-sky-install"
     sums="${work}/release/SHA256SUMS"
@@ -453,15 +477,11 @@ EOF
     exit "${status}"
   }
 
-  # supply_catalog <archive> <name>: unpacks the checked catalog archive into catalog_root, replacing what an earlier run
+  # supply_catalog <archive> <name>: unpacks the checked catalog archive into the selected cache, replacing what an earlier run
   # unpacked there, and sets catalog_dir to the catalog's folder. The archive must hold only files in its one folder,
   # <catalog version>.bundle; the installer checks the catalog itself.
   supply_catalog() {
-    local archive=$1 name=$2 base=${2%.tar.gz} wanted folder staging entry
-    wanted=$(catalog_root)
-    mkdir -p -- "${wanted}" || die "Could not make ${wanted} for the catalog."
-    folder=$(trusted_folder "${wanted}") \
-      || refuse "${wanted} is not a folder only you and root can change, so the catalog cannot be unpacked there: set XDG_CACHE_HOME to a folder that is, or give the installer --catalog-bundle yourself. Nothing was installed."
+    local archive=$1 name=$2 base=${2%.tar.gz} entry
     while IFS= read -r entry; do
       case "${entry}" in
         "${base}/"?*) ;;
@@ -475,20 +495,32 @@ EOF
       [ "${entry:0:1}" = - ] \
         || refuse "${name} holds something other than files (${entry}): it is not a catalog the installer takes, and nothing was installed."
     done < <(tar -tvzf "${archive}" 2>/dev/null || printf '%s\n' "?")
-    staging=$(mktemp -d "${folder}/.${base}.XXXXXXXX") || die "Could not make a folder in ${folder} for the catalog."
-    if ! tar -xzf "${archive}" -C "${staging}" --no-same-owner --no-same-permissions 2>/dev/null || [ ! -d "${staging}/${base}" ]; then
-      chmod -R u+w -- "${staging}" 2>/dev/null || true
-      rm -rf -- "${staging}"
+    # Recheck the existing directory before writing. Create missing components one at a time so a competing
+    # directory or link under a sticky parent cannot redirect mkdir into an unchecked path.
+    local folder=${catalog_space} remaining component
+    [ "$(trusted_folder "${folder}")" = "${folder}" ] || refuse "${folder} changed during the checks. Nothing was installed."
+    while [ "${folder}" != "${catalogs}" ]; do
+      remaining=${catalogs#"${folder%/}/"}
+      component=${remaining%%/*}
+      folder="${folder%/}/${component}"
+      mkdir -m 0700 -- "${folder}" 2>/dev/null || own_folder "${folder}" ||
+        die "Could not make a private catalog folder at ${folder}."
+    done
+    catalog_staging=$(mktemp -d "${folder}/.${base}.XXXXXXXX") || die "Could not make a folder in ${folder} for the catalog."
+    if ! tar -xzf "${archive}" -C "${catalog_staging}" --no-same-owner --no-same-permissions 2>/dev/null || [ ! -d "${catalog_staging}/${base}" ]; then
       die "${name} could not be unpacked into ${folder}."
     fi
-    if [ -e "${folder}/${base}" ] || [ -L "${folder}/${base}" ]; then
-      chmod -R u+w -- "${folder}/${base}" 2>/dev/null || true
-      rm -rf -- "${folder:?}/${base}"
+    catalog_dir="${folder}/${base}"
+    if [ -e "${catalog_dir}" ] || [ -L "${catalog_dir}" ]; then
+      if [ ! -L "${catalog_dir}" ]; then
+        chmod -R u+w -- "${catalog_dir}" 2>/dev/null || true
+      fi
+      rm -rf -- "${catalog_dir}"
     fi
-    if ! mv -- "${staging}/${base}" "${folder}/${base}" || ! rmdir -- "${staging}"; then
+    if ! mv -T -- "${catalog_staging}/${base}" "${catalog_dir}" || ! rmdir -- "${catalog_staging}"; then
       die "${name} could not be put in ${folder}."
     fi
-    catalog_dir="${folder}/${base}"
+    catalog_staging=""
     ok "the catalog ${base} is unpacked in ${catalog_dir}"
   }
 
@@ -664,18 +696,23 @@ EOF
   # Free space, the network and the clock
 
   check_space "${TMPDIR:-/tmp}" "${need_download_kib}" "the installer's download (TMPDIR)"
-  # The catalog is unpacked where a second run finds it again (catalog_root): only you and root may change the folder.
+  # Use the same resolved destination for the space check and extraction, even if an XDG path is a link.
   if [ "${deploys}" = install ] && ! ${names_catalog}; then
-    local catalogs nearest
-    catalogs=$(catalog_root)
-    nearest=${catalogs}
-    while [ ! -e "${nearest}" ] && [ "${nearest}" != / ]; do
-      nearest=$(dirname "${nearest}")
-    done
-    if trusted_folder "${nearest}" >/dev/null; then
-      check_space "${nearest}" "${need_catalog_kib}" "the catalog (${catalogs})"
+    local cache=${XDG_CACHE_HOME:-} preferred fallback
+    [[ ${cache} == /* ]] || cache="${HOME}/.cache"
+    preferred="${cache%/}/hvo-sky/catalogs"
+    fallback="${HOME}/.local/state/hvo-sky/catalog-cache/catalogs"
+    if check_catalog_root "${preferred}" preferred; then
+      :
+    elif [ "$?" != 1 ]; then
+      failed "The catalog cache ${preferred} is not in a folder only you and root can change. Set XDG_CACHE_HOME to a trusted folder or give the installer --catalog-bundle."
+    elif check_catalog_root "${fallback}" private; then
+      say "Warning: Catalog cache ${preferred} is unwritable. Using ${fallback}."
     else
-      failed "${nearest} is not a folder only you and root can change, and the catalog is unpacked in ${catalogs}: set XDG_CACHE_HOME to a folder that is, or give the installer --catalog-bundle yourself, then run this again."
+      failed "The catalog cache ${preferred} is unwritable and ${fallback} is not a usable private cache. Set XDG_CACHE_HOME to a trusted writable folder or give the installer --catalog-bundle."
+    fi
+    if [ -n "${catalogs}" ]; then
+      check_space "${catalog_space}" "${need_catalog_kib}" "the catalog (${catalogs})"
     fi
   fi
 
