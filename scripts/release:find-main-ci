@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Print Release outputs for one verified main-push CI attempt, or reuse_ci=0.
+set -euo pipefail
+export LC_ALL=C
+shopt -u nocasematch
+
+miss() {
+    printf 'Full CI fallback: %s\n' "$*" >&2
+    printf 'reuse_ci=0\n'
+    exit 0
+}
+
+repository="${GITHUB_REPOSITORY:-}"
+repo_name="${repository#*/}"
+[[ "$repository" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && "$repo_name" != . && "$repo_name" != .. ]] ||
+    miss 'GITHUB_REPOSITORY is missing or invalid'
+[[ $# == 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || miss 'expected the full commit SHA admitted by Release Gate'
+commit="$1"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/github-api.sh
+source "$script_dir/lib/github-api.sh"
+
+# Bound both a single API call and time spent looking through multiple candidates.
+# github_api_read calls gh through this function.
+SECONDS=0
+# shellcheck disable=SC2317
+gh() {
+    local remaining=$((45 - SECONDS))
+    if ((remaining <= 0)); then
+        printf 'main CI lookup timed out\n' >&2
+        return 124
+    fi
+    ((remaining <= 10)) || remaining=10
+    timeout --verbose --kill-after=2s "${remaining}s" gh "$@"
+}
+
+read_response() {
+    local response
+    if response="$(github_api_read "$@" 2>&1)"; then
+        printf '%s\n' "$response"
+    else
+        # An unavailable cache read is a Release decision, so log its cause as plain text.
+        printf '%s\n' "${response#::error::}" >&2
+        return 1
+    fi
+}
+
+integer='type == "number" and . >= 0 and . <= 9007199254740991 and floor == .'
+positive="$integer and . > 0"
+run_shape="type == \"object\" and (.id | $positive) and (.run_number | $positive) and (.run_attempt | $positive)"
+job_shape="type == \"object\" and (.id | $positive) and (.run_id | $positive) and (.run_attempt | $positive)"'
+    and (.name | type == "string" and length > 0)
+    and (.head_sha | type == "string") and (.status | type == "string")
+    and has("conclusion") and (.conclusion | . == null or type == "string")'
+run_fields='{id, run_number, run_attempt, repository: .repository.full_name, head_repository: .head_repository.full_name,
+             head_sha, event, head_branch, path, status, conclusion}'
+
+# GitHub's filtered run search is capped at 1,000 records. Require the same
+# count on every page and the exact page sizes for that count.
+read_pages() {
+    local what="$1" endpoint="$2" key="$3" shape="$4"
+    local page=1 total=0 response counts count size expected
+    local page_size=100 limit=1000
+    while :; do
+        response="$(read_response "$what page $page" \
+            "type == \"object\" and (.total_count | $integer) and (.$key | type == \"array\" and all(.[]; $shape))" \
+            "${endpoint}per_page=$page_size&page=$page")" || return 1
+        counts="$(jq -r "[.total_count, (.$key | length)] | @tsv" <<<"$response")" || return 1
+        read -r count size <<<"$counts"
+        if ((count > limit)); then
+            printf '%s exceeds the %s-record lookup limit\n' "$what" "$limit" >&2
+            return 1
+        fi
+        ((page != 1)) || total="$count"
+        expected=$((total - (page - 1) * page_size))
+        ((expected <= page_size)) || expected="$page_size"
+        if ((count != total || size != expected)); then
+            printf '%s page %s has inconsistent total_count or page size\n' "$what" "$page" >&2
+            return 1
+        fi
+        jq -c ".${key}[]" <<<"$response" || return 1
+        ((page * page_size < total)) || return 0
+        page=$((page + 1))
+    done
+}
+
+inventory="$(jq -ces 'if length == 1 and (.[0] | type == "array" and length > 0 and
+    all(.[]; type == "string" and length > 0) and (unique | length) == length)
+    then .[0] else error("expected one nonempty list of unique job names") end' \
+    "$script_dir/ci/release-main-ci-jobs.json")" || miss 'the required job inventory is unreadable or invalid'
+
+actions="repos/$repository/actions"
+runs="$(read_pages 'main-push CI runs' \
+    "$actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$commit&" workflow_runs "$run_shape")" ||
+    miss 'the main-push CI run list could not be verified'
+candidates="$(jq -cs "
+    if (unique_by(.id) | length) != length or (unique_by(.run_number) | length) != length
+    then error(\"duplicate run ID or run number\")
+    else sort_by(.run_number) | reverse | .[] | $run_fields end" <<<"$runs")" ||
+    miss 'the main-push CI run list is inconsistent'
+[[ -n "$candidates" ]] || miss "no main-push CI run for $commit"
+
+while IFS= read -r run; do
+    ids="$(jq -r '[.id, .run_attempt] | @tsv' <<<"$run")" || miss 'could not read the run ID and attempt'
+    read -r id attempt <<<"$ids"
+    reason="$(jq -r --arg repo "$repository" --arg sha "$commit" '
+        if .repository != $repo or .head_repository != $repo then "repository provenance mismatch"
+        elif .head_sha != $sha then "head SHA mismatch"
+        elif .event != "push" then "event is not push"
+        elif .head_branch != "main" then "head branch is not main"
+        elif .path != ".github/workflows/ci.yml" then "workflow path mismatch"
+        elif .status != "completed" or .conclusion != "success"
+        then "run is not completed successfully (status=\(.status | @json), conclusion=\(.conclusion | @json))"
+        else "" end' <<<"$run")" || miss "could not check run $id attempt $attempt"
+    if [[ -z "$reason" ]]; then
+        jobs="$(read_pages "jobs for run $id attempt $attempt" \
+            "$actions/runs/$id/attempts/$attempt/jobs?" jobs "$job_shape")" ||
+            miss "the jobs for run $id attempt $attempt could not be verified"
+        reason="$(jq -rs --argjson names "$inventory" --argjson id "$id" --argjson attempt "$attempt" --arg sha "$commit" '
+            if any(.[]; .run_id != $id or .run_attempt != $attempt or .head_sha != $sha)
+            then "job run ID, attempt, or head SHA mismatch"
+            elif (unique_by(.id) | length) != length then "duplicate job ID"
+            elif (unique_by(.name) | length) != length then "duplicate job name"
+            else
+                (map({key: .name, value: .}) | from_entries) as $jobs
+                | [$names[] as $name
+                    | $jobs[$name] as $job
+                    | if $job == null then "missing required job \($name | @json)"
+                      elif ($job | .status != "completed" or .conclusion != "success")
+                      then "required job did not complete successfully: \($name | @json) (status=\($job.status | @json), conclusion=\($job.conclusion | @json))"
+                      else empty end] | join("; ")
+            end' <<<"$jobs")" || miss "could not check the job inventory for run $id attempt $attempt"
+    fi
+    if [[ -z "$reason" ]]; then
+        latest="$(read_response "latest metadata for run $id" "$run_shape" "$actions/runs/$id")" ||
+            miss "could not recheck run $id attempt $attempt"
+        latest="$(jq -c "$run_fields" <<<"$latest")" || miss "invalid metadata on recheck of run $id"
+        if [[ "$latest" == "$run" ]]; then
+            ((SECONDS < 45)) || miss 'main CI lookup timed out'
+            url="https://github.com/$repository/actions/runs/$id/attempts/$attempt"
+            printf 'Reusing full main-push CI for %s from run %s attempt %s (%s)\n' "$commit" "$id" "$attempt" "$url" >&2
+            printf 'reuse_ci=1\nci_run_id=%s\nci_run_attempt=%s\nci_run_url=%s\n' "$id" "$attempt" "$url"
+            exit 0
+        fi
+        reason='latest attempt or run metadata changed during lookup'
+    fi
+    printf 'Main-push CI run %s attempt %s rejected: %s\n' "$id" "$attempt" "$reason" >&2
+done <<<"$candidates"
+
+miss "no complete, verified main-push CI attempt for $commit"

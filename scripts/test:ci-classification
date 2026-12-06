@@ -2191,6 +2191,9 @@ release_scripts_paths=(
   "scripts/release:notes"
   "scripts/release:changelog"
   "scripts/release:gate"
+  "scripts/release:find-main-ci"
+  "scripts/ci/release-main-ci-jobs.json"
+  "tests/scripts/test_release_main_ci.py"
   "scripts/release:check-environment"
   "scripts/release:publish"
   "scripts/release:tag-latest"
@@ -2208,6 +2211,7 @@ release_scripts_paths=(
   ".github/workflows/prerelease.yml"
   ".github/workflows/release-image.yml"
   ".github/workflows/release.yml"
+  ".github/workflows/ci.yml"
   "Directory.Build.props"
   "tools/HVO.SkyMonitor.Deployment.ReleaseTool/Program.cs"
   "tools/HVO.SkyMonitor.Deployment.ReleaseTool/HVO.SkyMonitor.Deployment.ReleaseTool.csproj"
@@ -2249,7 +2253,7 @@ run_work_release_shard() {
     local -a neg_paths=(
       "scripts/release:other" "scripts/test:release-installer" ".github/workflows/release-other.yml"
       "tools/HVO.SkyMonitor.Deployment.ReleaseToolkit/Program.cs" "src/HVO.SkyMonitor.Deployment.Cli/ReleaseManifest.cs"
-      ".gitleaks.toml" ".github/workflows/ci.yml" "Directory.Build.targets"
+      ".gitleaks.toml" ".github/workflows/ci.yml.bak" "Directory.Build.targets"
     )
     local -a neg_specs=() neg_pairs=()
     for path in "${neg_paths[@]}"; do

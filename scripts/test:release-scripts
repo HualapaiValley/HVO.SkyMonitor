@@ -17,6 +17,7 @@
 #   scripts/release:check-image-labels   refuses an image archive that is not release.json's CameraAgent image, with
 #                                        its version, commit, created time and state contract;
 #   scripts/release:version              reads the one product version, and refuses a version or tag for another;
+#   scripts/release:find-main-ci         proves one complete main-push CI attempt or selects full CI fallback;
 #   scripts/release:assets               refuses bad arguments, a version that is not the product's, and a release without
 #                                        its third-party notices, before it builds
 #                                        anything;
@@ -39,7 +40,7 @@ fail() {
 }
 
 # The workflow runs each script by its path, so each must be executable as committed.
-for script in release:assets release:check-image-labels release:version release:push-image release:prerelease-gate release:prerelease-check \
+for script in release:assets release:check-image-labels release:version release:push-image release:prerelease-gate release:prerelease-check release:find-main-ci \
     release:publish-prerelease test:release-install test:release-scripts test:lib-github-api-releases test:install-sh; do
     [[ -x "$repo_root/scripts/$script" ]] || fail "scripts/$script is not executable."
 done
@@ -1451,7 +1452,7 @@ require(re.findall(r"^      - '(.*)'$", on, re.M) == tag_patterns,
         "release.yml must trigger on final, rc and beta tags")
 require(re.search(r"^on:\n(?:.*\n)*?  workflow_call:\n", ci, re.M) is not None, "ci.yml cannot be called")
 jobs = re.findall(r"^  ([\w-]+):\n", release.split("\njobs:\n", 1)[1], re.M)
-require(jobs == ["gate", "ci", "build-amd64", "build-arm64", "build", "draft", "install-test", "publish", "latest"], f"release.yml's jobs are {jobs}")
+require(jobs == ["gate", "ci-fallback", "ci", "build-amd64", "build-arm64", "build", "draft", "install-test", "publish", "latest"], f"release.yml's jobs are {jobs}")
 gate = job("gate")
 require("./scripts/release:gate " in gate and "prerelease: ${{ steps.gate.outputs.prerelease }}" in gate,
         "the gate must validate the tag and expose its prerelease classification")
@@ -1460,7 +1461,7 @@ require("PRERELEASE: ${{ needs.gate.outputs.prerelease }}" in draft and "and .pr
         '[[ "$PRERELEASE" != true ]] || prerelease=(--prerelease)' in draft and
         '--verify-tag --draft "${prerelease[@]}" --latest=false' in draft,
         "release.yml must check the manifest's prerelease flag and draft the release without moving latest")
-require("uses: ./.github/workflows/ci.yml" in job("ci"), "the ci job does not call ci.yml")
+require("uses: ./.github/workflows/ci.yml" in job("ci-fallback"), "the fallback job does not call ci.yml")
 for arch in ("amd64", "arm64"):
     require("needs: [gate, ci]" in job(f"build-{arch}"), "the image build does not wait for CI")
 require("needs: [gate, build-amd64, build-arm64]" in job("build"), "packaging does not wait for both native images")
@@ -1490,12 +1491,14 @@ for name in jobs:
     promotion = ["    concurrency:\n      group: release-promotion\n      cancel-in-progress: false\n"]
     require(concurrency == (promotion if name in ("publish", "latest") else []), f"the {name} job's concurrency is {concurrency}")
 latest = job("latest")
-require("needs: [gate, draft, publish]" in latest and "if: needs.publish.outputs.moved == 'true'" in latest,
+require("needs: [gate, draft, publish]" in latest and "needs.publish.outputs.moved == 'true'" in latest,
         "the latest job runs without publishing having moved the latest release")
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
 PY
+
+python3 "$repo_root/tests/scripts/test_release_main_ci.py" || fail "the Release CI reuse contracts failed."
 
 : > "$FAKE_SKOPEO_LOG"
 PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:release-images" || fail "the native release image tests failed."
