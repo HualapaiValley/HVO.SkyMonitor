@@ -2,6 +2,9 @@ using System.Security.Cryptography;
 using HVO.SkyMonitor.Astronomy.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Tests.Orbital;
+using HVO.SkyMonitor.LocalFiles;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -98,11 +101,118 @@ public sealed class MeteorShowerSnapshotStoreTests
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => candidate.ReadAsync(canceled).AsTask()).ConfigureAwait(false);
         CollectionAssert.AreEqual(prior, await File.ReadAllBytesAsync(scratch.Pointer, TestContext.CancellationToken).ConfigureAwait(false));
 
-        Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(scratch.Pointer)!, "snapshot-1.json"));
+        Directory.CreateDirectory(scratch.Slot(1));
         await candidate.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
-        Assert.AreEqual(MeteorShowerSnapshotUnavailableReason.ReadFailed, candidate.Status.ImportFailure);
+        Assert.AreEqual(MeteorShowerSnapshotUnavailableReason.WriteFailed, candidate.Status.ImportFailure);
         Assert.AreEqual("identity-only", candidate.Status.Active.Snapshot?.SnapshotId);
         CollectionAssert.AreEqual(prior, await File.ReadAllBytesAsync(scratch.Pointer, TestContext.CancellationToken).ConfigureAwait(false));
+    }
+
+    [TestMethod]
+    public async Task CancellationAfterPointerFileFlushKeepsThePriorPointerAsync()
+    {
+        using var scratch = new Scratch();
+        var first = Fixture("identity-only");
+        await Store(scratch, first, Digest(first)).StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        var prior = await File.ReadAllBytesAsync(scratch.Pointer, TestContext.CancellationToken).ConfigureAwait(false);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var replacement = Fixture("annual-2027");
+        var candidate = Store(scratch, replacement, Digest(replacement), observePointer: phase =>
+        {
+            Assert.AreEqual(PublicationPhase.FileFlushed, phase);
+            Assert.AreEqual(Digest(replacement), Digest(scratch.Slot(1)));
+            cancellation.Cancel();
+        });
+
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => candidate.StartAsync(cancellation.Token)).ConfigureAwait(false);
+        CollectionAssert.AreEqual(prior, await File.ReadAllBytesAsync(scratch.Pointer, TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.IsEmpty(Directory.GetFiles(scratch.DirectoryPath, "*.tmp"));
+        var restarted = Store(scratch);
+        await restarted.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(Digest(first), restarted.Status.Active.RawSha256);
+    }
+
+    [TestMethod]
+    [DataRow(FileSystemFaultKind.NoSpace)]
+    [DataRow(FileSystemFaultKind.PermissionDenied)]
+    public async Task PointerWriteFaultReportsItsKindAndKeepsThePriorSnapshotAsync(FileSystemFaultKind kind)
+    {
+        using var scratch = new Scratch();
+        var first = Fixture("identity-only");
+        await Store(scratch, first, Digest(first)).StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        var prior = await File.ReadAllBytesAsync(scratch.Pointer, TestContext.CancellationToken).ConfigureAwait(false);
+        var logger = new OrbitalTestLogger<MeteorShowerSnapshotStore>();
+        var replacement = Fixture("annual-2027");
+        var candidate = Store(scratch, replacement, Digest(replacement), logger, phase =>
+        {
+            Assert.AreEqual(PublicationPhase.FileFlushed, phase);
+            throw new FileSystemFaultException(kind, "publish-write", scratch.Pointer);
+        });
+
+        await candidate.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(MeteorShowerSnapshotUnavailableReason.WriteFailed, candidate.Status.ImportFailure);
+        Assert.AreEqual(Digest(first), candidate.Status.Active.RawSha256);
+        CollectionAssert.AreEqual(prior, await File.ReadAllBytesAsync(scratch.Pointer, TestContext.CancellationToken).ConfigureAwait(false));
+        Assert.Contains(kind.ToString(), logger.Entries.Single(entry => entry.EventId == 16302).Message, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task PointerSyncFaultAfterRenameReportsTheCommittedImportEvenWhenCancelledAsync()
+    {
+        using var scratch = new Scratch();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var logger = new OrbitalTestLogger<MeteorShowerSnapshotStore>();
+        var replacement = Fixture("annual-2027");
+        var candidate = Store(scratch, replacement, Digest(replacement), logger, phase =>
+        {
+            if (phase == PublicationPhase.Renamed)
+            {
+                cancellation.Cancel();
+                throw new FileSystemFaultException(FileSystemFaultKind.Io, "fsync-directory", scratch.DirectoryPath);
+            }
+        });
+
+        await candidate.StartAsync(cancellation.Token).ConfigureAwait(false);
+
+        Assert.IsTrue(cancellation.IsCancellationRequested);
+        Assert.IsNull(candidate.Status.ImportFailure);
+        Assert.AreEqual(Digest(replacement), candidate.Status.Active.RawSha256);
+        Assert.Contains("could not be synchronized to disk", logger.Entries.Single(entry => entry.EventId == 16301).Message, StringComparison.Ordinal);
+        var restarted = Store(scratch);
+        await restarted.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(Digest(replacement), restarted.Status.Active.RawSha256);
+    }
+
+    [TestMethod]
+    public async Task ReplacementCleansOrphanedTemporariesAndPreservesThePointedToUnreadableSlotAsync()
+    {
+        using var scratch = new Scratch();
+        var first = Fixture("identity-only");
+        await Store(scratch, first, Digest(first)).StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        var original = Path.Combine(scratch.Root, "original-slot.json");
+        File.Move(scratch.Slot(0), original);
+        File.CreateSymbolicLink(scratch.Slot(0), original);
+        await File.WriteAllTextAsync(scratch.Pointer + $".{Guid.NewGuid():N}.tmp", "interrupted pointer write",
+            TestContext.CancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(scratch.Slot(1) + $".{Guid.NewGuid():N}.tmp", "interrupted snapshot write",
+            TestContext.CancellationToken).ConfigureAwait(false);
+        var unreadable = Store(scratch);
+        await unreadable.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(MeteorShowerSnapshotUnavailableReason.ReadFailed, unreadable.Status.Active.UnavailableReason);
+
+        var replacement = Fixture("annual-2027");
+        var candidate = Store(scratch, replacement, Digest(replacement));
+        await candidate.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+
+        Assert.AreEqual(Digest(replacement), candidate.Status.Active.RawSha256);
+        Assert.AreEqual(Digest(replacement), Digest(scratch.Slot(1)));
+        Assert.AreEqual(original, new FileInfo(scratch.Slot(0)).LinkTarget);
+        Assert.AreEqual(Digest(first), Digest(original));
+        Assert.IsEmpty(Directory.GetFiles(scratch.DirectoryPath, "*.tmp"));
+        var restarted = Store(scratch);
+        await restarted.StartAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(Digest(replacement), restarted.Status.Active.RawSha256);
     }
 
     [TestMethod]
@@ -140,10 +250,14 @@ public sealed class MeteorShowerSnapshotStoreTests
 
     internal static string Digest(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
 
-    internal static MeteorShowerSnapshotStore Store(Scratch scratch, string? path = null, string? hash = null) =>
+    internal static MeteorShowerSnapshotStore Store(Scratch scratch, string? path = null, string? hash = null,
+        ILogger<MeteorShowerSnapshotStore>? logger = null, Action<PublicationPhase>? observePointer = null) =>
         new(Options.Create(new MeteorShowerOptions { SnapshotPath = path, SnapshotSha256 = hash }),
             Options.Create(new CameraAgentHostOptions { RawIngressRoot = scratch.Root }),
-            NullLogger<MeteorShowerSnapshotStore>.Instance);
+            logger ?? NullLogger<MeteorShowerSnapshotStore>.Instance)
+        {
+            PointerPublicationObserver = observePointer
+        };
 
     private static (string? Path, string? Hash) FailedInput(Scratch scratch, string testCase, string identity)
     {
@@ -181,7 +295,9 @@ public sealed class MeteorShowerSnapshotStoreTests
     internal sealed class Scratch : IDisposable
     {
         internal string Root { get; } = Directory.CreateTempSubdirectory("meteor-tests-").FullName;
-        internal string Pointer => Path.Combine(Root, ".meteor-showers", "current.json");
+        internal string DirectoryPath => Path.Combine(Root, ".meteor-showers");
+        internal string Pointer => Path.Combine(DirectoryPath, "current.json");
+        internal string Slot(int slot) => Path.Combine(DirectoryPath, $"snapshot-{slot}.json");
 
         public void Dispose() => Directory.Delete(Root, recursive: true);
     }

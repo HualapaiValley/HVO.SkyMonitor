@@ -108,7 +108,8 @@ public enum MeteorShowerSnapshotUnavailableReason
     UnmatchedEdition,
     MismatchedEditionYear,
     ForecastValidityOutsideSource,
-    ReadFailed
+    ReadFailed,
+    WriteFailed
 }
 
 /// <summary>Outcome of reading one immutable snapshot, with the exact file digest when bytes were read.</summary>

@@ -378,7 +378,8 @@ $V_\infty$ into $V_g$).
    To import, set `CameraAgent:MeteorShowers:SnapshotPath` to an absolute local
    file path and `CameraAgent:MeteorShowers:SnapshotSha256` to the SHA-256 of
    that exact file, then restart CameraAgent. The file must be a regular file
-   under a real directory. Set `CameraAgent:MeteorShowers:Enabled` to `true`
+   with a single hard link under a real directory, on the same mount as that
+   directory. Set `CameraAgent:MeteorShowers:Enabled` to `true`
    for the Observatory card, and optionally set `IncludeWorking` to `true`
    to include working showers. Both display settings default to off. Disabling
    the card leaves the verified snapshot available in Software & Catalog.

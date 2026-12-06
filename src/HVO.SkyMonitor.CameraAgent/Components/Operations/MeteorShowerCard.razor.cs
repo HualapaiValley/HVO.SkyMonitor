@@ -35,7 +35,13 @@ public sealed partial class MeteorShowerCard
 
     private async Task MoveAsync(int direction)
     {
-        _page += direction;
+        var next = Math.Clamp(_page + direction, 0, Math.Max(0, PageCount - 1));
+        if (next == _page)
+        {
+            return;
+        }
+
+        _page = next;
         _view = await Observing.ReadAsync(Observer, AtUtc, _page);
     }
 

@@ -34,6 +34,10 @@
             var shower = row.Activity.Shower;
             <article class="shower-row" @key="shower.IauNumber">
                 <h3>@shower.Name (@shower.IauCode · IAU @shower.IauNumber) <span class="state-chip">@shower.Status</span></h3>
+                @if (shower.Status == MeteorShowerStatus.Working)
+                {
+                    <p>IAU Working List — not yet officially established</p>
+                }
                 <dl class="ops-facts">
                     <div>
                         <dt>Reference radiant (J2000)</dt>
@@ -93,7 +97,7 @@
         @if (view.TotalShowers > MeteorShowerObservingService.PageSize)
         {
             <nav class="shower-pages" aria-label="Meteor shower pages">
-                <button class="button secondary small" type="button" disabled="@(_page == 0)" @onclick="() => MoveAsync(-1)">Previous</button>
+                <button class="button secondary small" type="button" disabled="@(_page <= 0)" @onclick="() => MoveAsync(-1)">Previous</button>
                 <span>Page @(_page + 1) of @PageCount</span>
                 <button class="button secondary small" type="button" disabled="@(_page + 1 >= PageCount)" @onclick="() => MoveAsync(1)">Next</button>
             </nav>

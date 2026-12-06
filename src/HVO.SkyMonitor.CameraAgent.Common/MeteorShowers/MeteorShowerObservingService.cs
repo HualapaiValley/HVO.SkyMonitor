@@ -39,6 +39,7 @@ public sealed class MeteorShowerObservingService(
     public async ValueTask<MeteorShowerObservingView?> ReadAsync(
         CameraAgentSkyMapObserver observer, DateTimeOffset atUtc, int page, CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(page);
         if (!options.Value.Enabled || (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)).Snapshot is not { } snapshot)
         {
             return null;
@@ -59,7 +60,8 @@ public sealed class MeteorShowerObservingService(
             .ToArray();
 
         var rows = ImmutableArray.CreateBuilder<MeteorShowerObservingRow>();
-        foreach (var activity in activities.Skip(page * PageSize).Take(PageSize))
+        var offset = (int)Math.Min((long)page * PageSize, activities.Length);
+        foreach (var activity in activities.Skip(offset).Take(PageSize))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var occurrences = activity.Forecasts.Where(forecast => forecast.IsListed).ToImmutableArray();
@@ -80,26 +82,36 @@ public sealed class MeteorShowerObservingService(
 
     private ImmutableArray<MeteorShowerDarkWindow> FindDarkness(ObservingDay day, ObserverLocation site)
     {
-        var dusk = Find(SolarEventKind.AstronomicalDusk);
-        var dawn = Find(SolarEventKind.AstronomicalDawn);
-
-        // An interval with dawn before dusk contains two dark portions on either side of daylight.
-        if (dawn is { } dawnUtc && dusk is { } duskUtc && dawnUtc < duskUtc)
+        var windows = ImmutableArray.CreateBuilder<MeteorShowerDarkWindow>();
+        var cursor = day.StartUtc;
+        var darkStart = cursor;
+        var isDark = SolarAt(cursor, site) == SolarAltitudeRegime.Night;
+        while (cursor < day.EndUtc)
         {
-            return [new(day.StartUtc, dawnUtc), new(duskUtc, day.EndUtc)];
+            var kind = isDark ? SolarEventKind.AstronomicalDawn : SolarEventKind.AstronomicalDusk;
+            var next = solarEvents.Find(kind, cursor, day.EndUtc,
+                site.LatitudeDegrees, site.LongitudeDegrees, site.ElevationMeters).Utc;
+            if (next is not { } transition)
+            {
+                if (isDark)
+                {
+                    windows.Add(new(darkStart, day.EndUtc));
+                }
+                break;
+            }
+
+            if (!isDark)
+            {
+                darkStart = transition;
+            }
+            else if (darkStart < transition)
+            {
+                windows.Add(new(darkStart, transition));
+            }
+            isDark = !isDark;
+            cursor = transition;
         }
-
-        var darkAtStart = dawn is not null && dusk is null ||
-            (dawn is null && dusk is null && SolarAt(day.StartUtc, site) == SolarAltitudeRegime.Night);
-        if (dusk is null && !darkAtStart)
-        {
-            return [];
-        }
-
-        return [new(dusk ?? day.StartUtc, dawn ?? day.EndUtc)];
-
-        DateTimeOffset? Find(SolarEventKind kind) => solarEvents.Find(kind, day.StartUtc, day.EndUtc,
-            site.LatitudeDegrees, site.LongitudeDegrees, site.ElevationMeters).Utc;
+        return windows.ToImmutable();
     }
 
     private static double Altitude(MeteorShowerRecord shower, DateTimeOffset utc, ObserverLocation site) =>

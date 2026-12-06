@@ -26,12 +26,15 @@ public sealed partial class MeteorShowerSnapshotStore(
     private const string DirectoryName = ".meteor-showers";
     private const string PointerFile = "current.json";
     private const string PointerSchema = "hvo-meteor-shower-pointer-v1";
+    private const int MaximumTemporariesToInspect = 16;
     private static readonly JsonSerializerOptions PointerJson = new(JsonSerializerDefaults.Web);
     private static readonly MeteorShowerSnapshotReadResult Absent = new(null, MeteorShowerSnapshotUnavailableReason.Absent);
     private static readonly MeteorShowerSnapshotReadResult ReadFailed = new(null, MeteorShowerSnapshotUnavailableReason.ReadFailed);
     private MeteorShowerSnapshotStatus _status = new(Absent);
 
     public MeteorShowerSnapshotStatus Status => Volatile.Read(ref _status);
+
+    internal Action<PublicationPhase>? PointerPublicationObserver { get; init; }
 
     public ValueTask<MeteorShowerSnapshotReadResult> ReadAsync(CancellationToken cancellationToken = default)
     {
@@ -69,6 +72,7 @@ public sealed partial class MeteorShowerSnapshotStore(
     private static async Task<(MeteorShowerSnapshotReadResult Result, SnapshotPointer? Pointer)> ReadRetainedAsync(
         string directory, CancellationToken cancellationToken)
     {
+        SnapshotPointer? pointer = null;
         try
         {
             var pointerPath = Path.Combine(directory, PointerFile);
@@ -79,18 +83,19 @@ public sealed partial class MeteorShowerSnapshotStore(
 
             using var parent = new ConfinedReadDirectory(directory);
             var bytes = await ReadBoundedAsync(parent, PointerFile, 512, cancellationToken).ConfigureAwait(false);
-            var pointer = JsonSerializer.Deserialize<SnapshotPointer>(bytes.Span, PointerJson);
-            if (pointer is not { Schema: PointerSchema, Slot: 0 or 1 } || !IsSha256(pointer.RawSha256))
+            var candidate = JsonSerializer.Deserialize<SnapshotPointer>(bytes.Span, PointerJson);
+            if (candidate is not { Schema: PointerSchema, Slot: 0 or 1 } || !IsSha256(candidate.RawSha256))
             {
                 return (ReadFailed, null);
             }
+            pointer = candidate;
             var snapshot = await ReadBoundedAsync(parent, SlotName(pointer.Slot), MeteorShowerSnapshot.MaximumBytes, cancellationToken)
                 .ConfigureAwait(false);
             return (MeteorShowerSnapshotParser.Parse(snapshot, pointer.RawSha256), pointer);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
-            return (ReadFailed, null);
+            return (ReadFailed, pointer);
         }
     }
 
@@ -105,36 +110,13 @@ public sealed partial class MeteorShowerSnapshotStore(
             return new(null, MeteorShowerSnapshotUnavailableReason.InvalidSchema);
         }
 
-        var committed = false;
-        MeteorShowerSnapshotReadResult imported = ReadFailed;
+        ReadOnlyMemory<byte> bytes;
         try
         {
             var fullPath = Path.GetFullPath(path);
             using var parent = new ConfinedReadDirectory(Path.GetDirectoryName(fullPath)!);
-            var bytes = await ReadBoundedAsync(parent, Path.GetFileName(fullPath), MeteorShowerSnapshot.MaximumBytes, cancellationToken)
+            bytes = await ReadBoundedAsync(parent, Path.GetFileName(fullPath), MeteorShowerSnapshot.MaximumBytes, cancellationToken)
                 .ConfigureAwait(false);
-            imported = MeteorShowerSnapshotParser.Parse(bytes, sha256.ToUpperInvariant());
-            if (imported.Snapshot is null || (retained.Snapshot is not null && retained.RawSha256 == imported.RawSha256))
-            {
-                return imported;
-            }
-
-            var root = PhysicalRoot.Open(rawRoot);
-            var next = new SnapshotPointer(PointerSchema, current?.Slot == 0 ? 1 : 0, imported.RawSha256!);
-            await PublishAsync(root, SlotName(next.Slot), bytes, null, cancellationToken).ConfigureAwait(false);
-            var pointerBytes = JsonSerializer.SerializeToUtf8Bytes(next, PointerJson);
-            await PublishAsync(root, PointerFile, pointerBytes, phase =>
-            {
-                if (phase == PublicationPhase.FileFlushed)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-                if (phase == PublicationPhase.Renamed)
-                {
-                    committed = true;
-                }
-            }, cancellationToken).ConfigureAwait(false);
-            return imported;
         }
         catch (InvalidDataException)
         {
@@ -143,12 +125,53 @@ public sealed partial class MeteorShowerSnapshotStore(
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            return ReadFailed;
+        }
+
+        var imported = MeteorShowerSnapshotParser.Parse(bytes, sha256.ToUpperInvariant());
+        if (imported.Snapshot is null || (retained.Snapshot is not null && retained.RawSha256 == imported.RawSha256))
+        {
+            return imported;
+        }
+
+        var committed = false;
+        try
+        {
+            var root = PhysicalRoot.Open(rawRoot);
+            var directory = root.Resolve(DirectoryName);
+            if (Directory.Exists(directory))
+            {
+                AtomicPublisher.CleanupTemporaries(root, directory, MaximumTemporariesToInspect);
+            }
+
+            var next = new SnapshotPointer(PointerSchema, current?.Slot == 0 ? 1 : 0, imported.RawSha256!);
+            await PublishAsync(root, SlotName(next.Slot), bytes, null, cancellationToken).ConfigureAwait(false);
+            var pointerBytes = JsonSerializer.SerializeToUtf8Bytes(next, PointerJson);
+            await PublishAsync(root, PointerFile, pointerBytes, phase =>
+            {
+                if (phase == PublicationPhase.Renamed)
+                {
+                    committed = true;
+                }
+                PointerPublicationObserver?.Invoke(phase);
+                if (phase == PublicationPhase.FileFlushed)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+            }, cancellationToken).ConfigureAwait(false);
+            return imported;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            var kind = FileSystemFaultException.From("meteor-shower-publish", DirectoryName, exception).Kind;
             if (committed)
             {
-                LogSyncFailed();
+                LogSyncFailed(kind);
                 return imported;
             }
-            return ReadFailed;
+            cancellationToken.ThrowIfCancellationRequested();
+            LogWriteFailed(kind);
+            return new(null, MeteorShowerSnapshotUnavailableReason.WriteFailed);
         }
     }
 
@@ -186,6 +209,9 @@ public sealed partial class MeteorShowerSnapshotStore(
     [LoggerMessage(EventId = 16300, Level = LogLevel.Warning, Message = "Meteor-shower snapshot import rejected ({Reason}).")]
     private partial void LogImportRejected(MeteorShowerSnapshotUnavailableReason reason);
 
-    [LoggerMessage(EventId = 16301, Level = LogLevel.Warning, Message = "Meteor-shower snapshot was activated, but its pointer could not be synchronized to disk.")]
-    private partial void LogSyncFailed();
+    [LoggerMessage(EventId = 16301, Level = LogLevel.Warning, Message = "Meteor-shower snapshot was activated, but its pointer could not be synchronized to disk ({Kind}).")]
+    private partial void LogSyncFailed(FileSystemFaultKind kind);
+
+    [LoggerMessage(EventId = 16302, Level = LogLevel.Warning, Message = "Meteor-shower snapshot could not be written to local storage ({Kind}).")]
+    private partial void LogWriteFailed(FileSystemFaultKind kind);
 }

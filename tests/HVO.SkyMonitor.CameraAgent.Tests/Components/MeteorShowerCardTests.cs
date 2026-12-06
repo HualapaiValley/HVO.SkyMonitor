@@ -2,6 +2,7 @@ using Bunit;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Astronomy.MeteorShowers;
+using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers;
 using HVO.SkyMonitor.CameraAgent.Common.SkyMap;
 using HVO.SkyMonitor.CameraAgent.Components.Operations;
@@ -81,9 +82,13 @@ public sealed class MeteorShowerCardTests
         Assert.Contains("19–54 source range", card.Find("article").TextContent, StringComparison.Ordinal);
         Assert.Contains("Peak window", card.Find("article").TextContent, StringComparison.Ordinal);
         Assert.Contains("Variable or uncertain", card.Find("article").TextContent, StringComparison.Ordinal);
-        Assert.Contains("Working", card.Markup, StringComparison.Ordinal);
+        var working = card.FindAll("article").Single(row => row.QuerySelector(".state-chip")?.TextContent == "Working");
+        Assert.Contains("IAU Working List — not yet officially established", working.TextContent, StringComparison.Ordinal);
         card.Render(parameters => parameters.Add(component => component.AtUtc, new DateTimeOffset(2026, 12, 28, 0, 0, 0, TimeSpan.Zero)));
         Assert.Contains("Active occurrence · hvo-synthetic-2027", card.Find("article").TextContent, StringComparison.Ordinal);
+
+        using var defaultContext = Context(Read("annual-dual"));
+        Assert.DoesNotContain("IAU Working List", Render(defaultContext, JanuaryNight).Markup, StringComparison.Ordinal);
     }
 
     [TestMethod]
@@ -135,17 +140,86 @@ public sealed class MeteorShowerCardTests
     }
 
     [TestMethod]
+    [DataRow(3, 14, 23, "-08:00", "-07:00")]
+    [DataRow(11, 7, 25, "-07:00", "-08:00")]
+    public async Task ObservingNightCrossesTheLocalDstChangeAsync(
+        int month, int day, int observingHours, string eveningOffset, string morningOffset)
+    {
+        using var context = Context(Read("identity-only"));
+        var observer = Site with { TimeZoneId = "America/Los_Angeles" };
+        var at = new DateTimeOffset(2027, month, day, 9, 30, 0, TimeSpan.Zero);
+        var observingDay = ObservingDayCalendar.Create(observer.TimeZoneId).Resolve(at);
+        Assert.AreEqual(TimeSpan.FromHours(observingHours), observingDay.Duration);
+
+        var view = await context.Services.GetRequiredService<MeteorShowerObservingService>()
+            .ReadAsync(observer, at, 0).ConfigureAwait(false);
+        var window = view!.DarkWindows.Single();
+        Assert.IsTrue(observingDay.StartUtc < window.StartUtc && window.EndUtc < observingDay.EndUtc);
+        Assert.IsTrue(window.StartUtc < at && at < window.EndUtc);
+        var darkness = Render(context, at, observer).FindAll("dt").Single(term =>
+            term.TextContent.StartsWith("Local astronomical darkness", StringComparison.Ordinal));
+        Assert.Contains($"{eveningOffset} to {day:00} {(month == 3 ? "Mar" : "Nov")} 2027",
+            darkness.ParentElement!.TextContent, StringComparison.Ordinal);
+        Assert.EndsWith(morningOffset, darkness.ParentElement.QuerySelector("dd")!.TextContent, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task FallObservingDayWithSkewedLongitudeUsesBothDawnCrossingsAsync()
+    {
+        using var context = Context(Read("identity-only"));
+        var observer = Site with { LatitudeDegrees = 0, LongitudeDegrees = 137, TimeZoneId = "America/Los_Angeles" };
+        var at = new DateTimeOffset(2027, 11, 7, 11, 0, 0, TimeSpan.Zero);
+        var day = ObservingDayCalendar.Create(observer.TimeZoneId).Resolve(at);
+        var view = await context.Services.GetRequiredService<MeteorShowerObservingService>()
+            .ReadAsync(observer, at, 0).ConfigureAwait(false);
+
+        Assert.HasCount(2, view!.DarkWindows);
+        var first = view.DarkWindows[0];
+        var second = view.DarkWindows[1];
+        Assert.AreEqual(day.StartUtc, first.StartUtc);
+        Assert.IsTrue(first.StartUtc < first.EndUtc && first.EndUtc < second.StartUtc);
+        Assert.IsTrue(second.StartUtc < at && at < second.EndUtc);
+        Assert.IsTrue(second.EndUtc < day.EndUtc);
+        Assert.AreEqual(24, (second.EndUtc - first.EndUtc).TotalHours, 0.05);
+    }
+
+    [TestMethod]
+    public void SouthernFixtureShowsQuadrantidsBelowTheHorizon()
+    {
+        // The south site and QUA altitude are from the qua-southern-site observing fixture.
+        using var context = Context(Read("annual-dual"));
+        var card = Render(context, JanuaryNight, Site with { LatitudeDegrees = -45 });
+        var quadrantids = card.FindAll("article").Single(row => row.TextContent.Contains("QUA", StringComparison.Ordinal));
+        Assert.Contains("-24.5°", quadrantids.TextContent, StringComparison.Ordinal);
+        Assert.Contains("Estimated maximum during darkness", quadrantids.TextContent, StringComparison.Ordinal);
+        Assert.Contains("Below horizon at this site", quadrantids.TextContent, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public void PublishedPageSizeBoundsProjectionAndPagingResetsForNewScene()
     {
         var snapshot = Read("identity-only");
-        using var context = Context(snapshot with
+        var reader = new Reader(snapshot with
         {
             Showers = [.. Enumerable.Range(1, 13).Select(number => snapshot.Showers[0] with { IauNumber = number })]
         });
+        using var context = Context(reader, enabled: true, includeWorking: false);
         var card = Render(context, JanuaryNight);
         Assert.HasCount(12, card.FindAll("article"));
+        var previous = card.Find(".shower-pages button:first-child");
+        Assert.IsTrue(previous.HasAttribute("disabled"));
+        previous.RemoveAttribute("disabled"); // Deliver a stale click to the handler even at the boundary.
+        previous.Click();
+        Assert.AreEqual(1, reader.ReadCount);
+        Assert.Contains("Page 1 of 2", card.Find("nav").TextContent, StringComparison.Ordinal);
+
         card.Find(".shower-pages button:last-child").Click();
         Assert.HasCount(1, card.FindAll("article"));
+        var next = card.Find(".shower-pages button:last-child");
+        Assert.IsTrue(next.HasAttribute("disabled"));
+        next.RemoveAttribute("disabled");
+        next.Click();
+        Assert.AreEqual(2, reader.ReadCount);
         Assert.Contains("Page 2 of 2", card.Find("nav").TextContent, StringComparison.Ordinal);
         card.Find(".shower-pages button:first-child").Click();
         Assert.HasCount(12, card.FindAll("article"));
@@ -154,6 +228,21 @@ public sealed class MeteorShowerCardTests
         Assert.HasCount(1, card.FindAll("article"));
         card.Render(parameters => parameters.Add(component => component.AtUtc, JanuaryNight.AddMinutes(1)));
         Assert.HasCount(12, card.FindAll("article"));
+    }
+
+    [TestMethod]
+    public async Task ServiceRejectsNegativePagesAndLargePositivePagesStayEmptyAsync()
+    {
+        var reader = new Reader(Read("identity-only"));
+        using var context = Context(reader, enabled: true, includeWorking: false);
+        var observing = context.Services.GetRequiredService<MeteorShowerObservingService>();
+        var exception = await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            observing.ReadAsync(Site, JanuaryNight, -1).AsTask()).ConfigureAwait(false);
+        Assert.AreEqual("page", exception.ParamName);
+        Assert.AreEqual(0, reader.ReadCount);
+
+        var view = await observing.ReadAsync(Site, JanuaryNight, int.MaxValue).ConfigureAwait(false);
+        Assert.IsEmpty(view!.Rows);
     }
 
     [TestMethod]
