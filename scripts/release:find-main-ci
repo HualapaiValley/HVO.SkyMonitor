@@ -15,6 +15,7 @@ repo_name="${repository#*/}"
 [[ "$repository" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && "$repo_name" != . && "$repo_name" != .. ]] ||
     miss 'GITHUB_REPOSITORY is missing or invalid'
 [[ $# == 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || miss 'expected the full commit SHA admitted by Release Gate'
+command -v python3 >/dev/null 2>&1 || miss 'python3 is required to verify main-push CI responses'
 commit="$1"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/github-api.sh
@@ -43,12 +44,29 @@ gh() {
     return "$status"
 }
 
-# jq 1.6 normalizes decimals and newer jq can still normalize exponents.
-# Preserve quoted strings and replace noncanonical numbers with arrays so they
-# fail the shape checks that require numbers.
-wire_numbers='gsub(
-    "(?<quoted>\"(?:[^\"\\\\]++|\\\\.)*\")|(?<number>[+-]?(?:[0-9]|\\.[0-9])[0-9.eE+-]*)";
-    .quoted // (if .number | test("^(0|-?[1-9][0-9]*)$") then .number else "[]" end))'
+# Inspect number tokens before jq can normalize them. Use arrays for numbers
+# that cannot satisfy the integer checks so unrelated fields can be ignored.
+wire_numbers() {
+    python3 -I -c '
+import json
+import sys
+
+def noninteger(_token):
+    return []
+
+def integer(token):
+    # The jq range check admits at most 16 digits. Bound conversion cost here.
+    if token == "-0" or len(token.lstrip("-")) > 16:
+        return []
+    return int(token)
+
+response = json.loads(sys.stdin.buffer.read().decode("utf-8"),
+                      parse_int=integer, parse_float=noninteger,
+                      parse_constant=noninteger)
+print(json.dumps(response, separators=(",", ":")))
+'
+}
+
 read_response() {
     local what="$1" shape="$2" response
     shift 2
@@ -57,7 +75,7 @@ read_response() {
         printf '%s\n' "${response#::error::}" >&2
         return 1
     fi
-    if ! jq -cRes "$wire_numbers | fromjson | select($shape)" <<<"$response" 2>/dev/null; then
+    if ! wire_numbers <<<"$response" 2>/dev/null | jq -ce "select($shape)" 2>/dev/null; then
         printf 'cannot read %s (200, but not the expected answer)\n' "$what" >&2
         return 1
     fi

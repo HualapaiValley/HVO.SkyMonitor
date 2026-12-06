@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import unittest
 
 import yaml
@@ -100,7 +101,8 @@ if i >= len(responses):
     sys.exit(90)
 status, body, exit_code, delay = responses[i]
 if status:
-    print(f"HTTP/2.0 {status} Response\r\nContent-Type: application/json\r\n\r\n{body}", end="", flush=True)
+    sys.stdout.buffer.write(f"HTTP/2.0 {status} Response\r\nContent-Type: application/json\r\n\r\n{body}".encode("utf-8"))
+    sys.stdout.buffer.flush()
 time.sleep(delay)
 sys.exit(exit_code)
 """
@@ -113,6 +115,7 @@ class MainCiLookup(unittest.TestCase):
         self.bin.mkdir()
         for name in ("bash", "cat", "cut", "dirname", "jq", "mktemp", "rm", "sed", "timeout", "tr"):
             (self.bin / name).symlink_to(shutil.which(name))
+        (self.bin / "python3").symlink_to(sys.executable)
         gh = self.bin / "gh"
         gh.write_text(f"#!{sys.executable}\n{GH}")
         gh.chmod(0o700)
@@ -185,6 +188,50 @@ class MainCiLookup(unittest.TestCase):
         ):
             with self.subTest(reason=reason, last=last):
                 self.assert_miss(reason, run_page([run]), first_page, last)
+
+    def test_full_job_page_fits_tight_lookup_budget(self):
+        run = run_record()
+        jobs = required_jobs() + [job_record(1000 + i, f"Ancillary {i}") for i in range(100 - len(REQUIRED))]
+        # Include step metadata to approximate a full GitHub API page (~280 KB).
+        steps = [{"name": f"Run check {i}", "number": i, "status": "completed", "conclusion": "success",
+                  "started_at": ATTEMPT_STARTED, "completed_at": "2026-12-05T23:01:00Z"}
+                 for i in range(1, 17)]
+        for job in jobs:
+            job["steps"] = steps
+        started = monotonic()
+        outputs, diagnostics = self.lookup(run_page([run]), job_page(run, jobs), reread(run))
+        elapsed = monotonic() - started
+        self.assertEqual(outputs, PROOF, diagnostics)
+        self.assertLess(elapsed, 2.0, f"100-job lookup took {elapsed:.3f} s")
+
+    def test_unrelated_numbers_and_utf8_do_not_prevent_reuse(self):
+        run = run_record()
+        jobs = required_jobs() + [job_record(1000 + i, f'Ancillary "星-é" \\ {text}', metric=metric)
+                                 for i, (text, metric) in enumerate((("1.0", 1.0), ("1e2", float("inf"))))]
+        endpoint, page_body = job_page(run, jobs)
+        outputs, diagnostics = self.lookup(run_page([run]), (endpoint, json.dumps(page_body, ensure_ascii=False)),
+                                           reread(run))
+        self.assertEqual(outputs, PROOF, diagnostics)
+
+    def test_noncanonical_job_numbers_fail_closed(self):
+        run = run_record()
+        jobs = required_jobs()
+        endpoint, page_body = job_page(run, jobs)
+        for field in ("id", "run_id", "run_attempt"):
+            for number in ("1.0", "1e2", "1.", "+1", "01", "-0"):
+                with self.subTest(field=field, number=number):
+                    invalid = json.dumps(page_body).replace(f'"{field}": {jobs[0][field]}', f'"{field}": {number}', 1)
+                    self.assert_miss("not the expected answer", run_page([run]), (endpoint, invalid))
+
+    def test_missing_or_failing_python_falls_back(self):
+        python = self.bin / "python3"
+        python.unlink()
+        self.assert_miss("python3 is required")
+
+        # A filter that writes a valid answer and then fails must still be rejected.
+        python.write_text("#!/bin/sh\n/bin/cat\nexit 1\n")
+        python.chmod(0o700)
+        self.assert_miss("not the expected answer", run_page([run_record()]))
 
     def test_run_identity_and_result(self):
         for fields, reason in (
@@ -291,7 +338,7 @@ class MainCiLookup(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assert_miss(reason, response)
         endpoint, _ = run_page([run])
-        for number in ("1e0", "1.", "+1", "01", "-0"):
+        for number in ("1e0", "1.", "+1", "01", "-0", "NaN", "Infinity", "-Infinity"):
             with self.subTest(number=number):
                 invalid = f'{{"total_count": {number}, "workflow_runs": {json.dumps([run])}}}'
                 self.assert_miss("not the expected answer", (endpoint, invalid))
