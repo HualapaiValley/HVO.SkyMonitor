@@ -335,7 +335,7 @@ sudo() {
 }
 systemctl() { [[ "$XDG_RUNTIME_DIR" == /run/user/1001 && "$*" == '--user show-environment' ]]; }
 findmnt() { echo "$MOCK_MOUNT"; }
-env() { [[ "$*" == '-i PATH=/usr/bin:/bin /usr/bin/gcc -E -x c -o /dev/null -' ]]; }
+env() { IFS= read -r header && [[ "$header" == '#include <asm/unistd.h>' && "$*" == '-i PATH=/usr/bin:/bin /usr/bin/gcc -E -x c -o /dev/null -' ]]; }
 bwrap() { :; }
 busybox() { :; }
 prlimit() { :; }
