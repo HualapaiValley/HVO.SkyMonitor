@@ -111,6 +111,15 @@ internal sealed partial class SqliteTimeLapseStore(IOptions<CameraAgentHostOptio
             occurrence.Definition.TaskTarget != "time-lapse:" + preset.IdentitySha256)
             throw new ArgumentException("The frozen video preset does not match its occurrence.", nameof(preset));
         await InitializeAsync(token).ConfigureAwait(false);
+        var lifecycle = RawIngressLifecycleLock.ForRoot(options.Value.RawIngressRoot);
+        await lifecycle.WaitAsync(token).ConfigureAwait(false);
+        try { await EnqueueUnderLifecycleLockAsync(occurrence, preset, hourlyWindows, window, token).ConfigureAwait(false); }
+        finally { lifecycle.Release(); }
+    }
+
+    private async ValueTask EnqueueUnderLifecycleLockAsync(LocalAutomationOccurrence occurrence, CameraAgentTimeLapsePreset preset,
+        IReadOnlyList<LocalAutomationSourceWindow> hourlyWindows, LocalAutomationSourceWindow window, CancellationToken token)
+    {
         await _writes.WaitAsync(token).ConfigureAwait(false);
         try
         {

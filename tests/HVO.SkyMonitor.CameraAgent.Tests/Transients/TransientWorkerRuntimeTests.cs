@@ -432,6 +432,9 @@ public sealed partial class TransientWorkerRuntimeTests
             var targetId = Guid.ParseExact((string)(await targetQuery.ExecuteScalarAsync().ConfigureAwait(false))!, "N");
             var runEvents = await provider.GetRequiredService<ITransientRuntimeManagement>()
                 .ReadCaptureStageEventsAsync(targetId, CancellationToken.None).ConfigureAwait(false);
+            var expiryEvidence = await provider.GetRequiredService<SqliteTransientRuntimeStore>()
+                .ReadCompletedNoDetectionAsync([targetId.ToString("N")], CancellationToken.None).ConfigureAwait(false);
+            Assert.IsEmpty(expiryEvidence, "A durable candidate must never qualify for shortened expiry.");
             Assert.IsTrue(runEvents.Any(static stage => stage.StageKey == "frame-staged"));
             Assert.IsTrue(runEvents.Any(static stage => stage.StageKey == "candidate-allocated"));
             Assert.IsTrue(runEvents.Any(static stage => stage.StageKey == "candidate-persisted"));
@@ -526,6 +529,11 @@ public sealed partial class TransientWorkerRuntimeTests
                 outcome.Reason == TransientCandidateExtractionReasonCodes.NoCandidate));
             Assert.IsTrue(outcomes.Skip(3).All(static outcome =>
                 outcome.CausalSucceeded == false && outcome.Reason == "causal-context-pending"));
+            var expiryEvidence = await provider.GetRequiredService<SqliteTransientRuntimeStore>().ReadCompletedNoDetectionAsync(
+                [.. outcomes.Select(static outcome => outcome.CaptureId.ToString("N")), Guid.NewGuid().ToString("N")],
+                CancellationToken.None).ConfigureAwait(false);
+            CollectionAssert.AreEqual(new[] { outcomes.Single(static outcome => outcome.CaptureSequence == 3).CaptureId.ToString("N") },
+                expiryEvidence.ToArray(), "Only the completed negative with retired detector history can authorize early expiry.");
             var newest = await runtime.ReadRecentCaptureOutcomesAsync(2, CancellationToken.None).ConfigureAwait(false);
             CollectionAssert.AreEqual(
                 outcomes.Take(2).Select(static outcome => outcome.CaptureId).ToArray(),
@@ -4121,7 +4129,8 @@ public sealed partial class TransientWorkerRuntimeTests
         int? crowdedFrameCandidates = null,
         bool invalidLevels = false,
         Func<int, CameraModuleConfig>? configurationForFrame = null,
-        Func<int, (int Count, int Offset)>? candidatesPerFrame = null)
+        Func<int, (int Count, int Offset)>? candidatesPerFrame = null,
+        byte? firstDistinctByte = null)
     {
         var ingress = provider.GetRequiredService<IRawCaptureIngress>();
         await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
@@ -4151,6 +4160,12 @@ public sealed partial class TransientWorkerRuntimeTests
             if (untilStart > TimeSpan.Zero) clock.Advance(untilStart);
             var capture = await module.CaptureAsync(request, CancellationToken.None).ConfigureAwait(false);
             var frame = capture.Frame!;
+            if (firstDistinctByte is { } first)
+            {
+                var pixels = frame.PixelData.ToArray();
+                pixels[0] = checked((byte)(first + index));
+                frame = frame with { PixelData = pixels };
+            }
             if (crowdedFrameCandidates is not null || candidatesPerFrame is not null)
             {
                 var width = cameraConfiguration.Rig.Sensor.WidthPixels;
@@ -4560,7 +4575,8 @@ public sealed partial class TransientWorkerRuntimeTests
         TransientOperatingMode mode = TransientOperatingMode.Edge,
         bool exposureIntegratedStarMask = false, bool causalSatellites = false, bool required = false,
         int? optionalMaximumPendingCount = null,
-        long? optionalMaximumPendingBytes = null)
+        long? optionalMaximumPendingBytes = null,
+        Action<IServiceCollection>? configureServices = null, TimeLapseOptions? timeLapses = null)
     {
         var values = new Dictionary<string, string?>
         {
@@ -4586,6 +4602,11 @@ public sealed partial class TransientWorkerRuntimeTests
             values["CameraAgent:CaptureDistribution:OptionalMaximumPendingBytes"] =
                 optionalMaximumPendingBytes.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
+        if (timeLapses is not null)
+        {
+            values["CameraAgent:TimeLapses:Enabled"] = timeLapses.Enabled.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            values["CameraAgent:TimeLapses:RigProfileSha256"] = timeLapses.RigProfileSha256;
+        }
         var services = new ServiceCollection();
         services.AddLogging();
         if (timeProvider is not null)
@@ -4604,6 +4625,7 @@ public sealed partial class TransientWorkerRuntimeTests
             services.AddSingleton(candidateFaultInjector);
             services.AddSingleton<ITransientCandidateFaultInjector>(candidateFaultInjector);
         }
+        configureServices?.Invoke(services);
         return services.BuildServiceProvider();
     }
 

@@ -5,18 +5,43 @@ using Microsoft.AspNetCore.Components;
 
 namespace HVO.SkyMonitor.CameraAgent.Components.Operations;
 
-public sealed partial class SiloStorageStatus : ComponentBase
+public sealed partial class SiloStorageStatus : SiteTimeComponent, IDisposable
 {
+    private readonly CancellationTokenSource _lifetime = new();
     private CameraAgentSiloOperationsStatus? _status;
+    private OperatorUiResult<CameraAgentSiloStorageForecast>? _forecast;
+    private int _loadVersion;
 
-    [Inject] private IServiceProvider Services { get; set; } = default!;
     [Parameter] public bool Compact { get; set; }
     [Parameter] public DateTimeOffset RefreshUtc { get; set; }
 
     protected override async Task OnParametersSetAsync()
     {
-        if (Services.GetService<SiloOperatorUiService>() is { } silo)
-            _status = await silo.ReadStatusAsync();
+        var loadVersion = ++_loadVersion;
+        if (SiteServices.GetService<SiloOperatorUiService>() is { } silo)
+        {
+            var token = _lifetime.Token;
+            var status = await silo.ReadStatusAsync();
+            if (token.IsCancellationRequested || loadVersion != _loadVersion) return;
+            _status = status;
+            if (Compact || status is null) return;
+            _forecast = null;
+            try
+            {
+                var loaded = await silo.ReadStorageForecastAsync(token);
+                if (!token.IsCancellationRequested && loadVersion == _loadVersion)
+                    _forecast = loaded;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        _lifetime.Cancel();
+        _lifetime.Dispose();
     }
 
     private static string Bytes(long? bytes) => bytes is { } known ? OperationsPage.FormatBytes(known) : "Unavailable";

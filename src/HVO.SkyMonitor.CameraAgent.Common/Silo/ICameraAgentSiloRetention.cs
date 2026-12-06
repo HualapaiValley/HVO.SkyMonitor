@@ -7,7 +7,7 @@ public sealed record CameraAgentSiloRolePolicy(string Role, TimeSpan? MaximumAge
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record CameraAgentSiloCaptureVariantRetention(string Role, [property: JsonRequired] TimeSpan MaximumAge,
-    string? MediaType = null, string? Variant = null);
+    string? MediaType = null, string? Variant = null, TimeSpan? MaximumAgeWithoutDetection = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record CameraAgentSiloCaptureRetentionProfile(string Name,
@@ -33,11 +33,16 @@ public sealed record CameraAgentSiloRetentionSettings(CameraAgentSiloRetentionPo
 
 public sealed record CameraAgentSiloRetentionPreview(DateTimeOffset AsOfUtc, bool UnderPressure, CameraAgentSiloRetentionPolicy Policy);
 
+public sealed record CameraAgentSiloStorageForecast(string? ActiveProfile, DateTimeOffset? CaptureUtc,
+    long? ProjectedDailyBytes, TimeSpan ObservationPeriod);
+
 public interface ICameraAgentSiloRetention
 {
     bool Ready { get; }
 
     ValueTask<CameraAgentSiloRetentionSettings> ReadSettingsAsync(string? afterPin, CancellationToken cancellationToken);
+
+    ValueTask<CameraAgentSiloStorageForecast> ReadStorageForecastAsync(CancellationToken cancellationToken);
 
     ValueTask<IReadOnlyList<CameraAgentSiloRetentionCandidate>> PreviewAsync(
         CameraAgentSiloRetentionPreview request, CancellationToken cancellationToken);

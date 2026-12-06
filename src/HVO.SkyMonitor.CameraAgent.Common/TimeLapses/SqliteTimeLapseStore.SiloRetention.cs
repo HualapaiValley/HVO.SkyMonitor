@@ -1,10 +1,31 @@
 using HVO.SkyMonitor.AgentCore;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 
 internal sealed partial class SqliteTimeLapseStore
 {
+    internal async ValueTask<IReadOnlyList<LocalAutomationSourceWindow>> ReadUnfrozenSourceWindowsAsync(CancellationToken cancellationToken)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = Command(connection, null, """
+            SELECT window_json FROM jobs
+            WHERE state IN ('Queued','Working') AND plan_json IS NULL LIMIT $limit;
+            """, ("$limit", MaximumPendingJobs + 1));
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var windows = new List<LocalAutomationSourceWindow>();
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var window = Deserialize<LocalAutomationSourceWindow>(reader.GetString(0));
+            if (windows.Count >= MaximumPendingJobs || !window.IsValid())
+                throw new InvalidDataException("The unfrozen time-lapse source windows are invalid or exceed the queue bound.");
+            windows.Add(window);
+        }
+        return windows;
+    }
+
     internal async ValueTask<IReadOnlyList<SiloRetentionHold>> ReadSiloTimeLapseHoldsAsync(CancellationToken cancellationToken)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);

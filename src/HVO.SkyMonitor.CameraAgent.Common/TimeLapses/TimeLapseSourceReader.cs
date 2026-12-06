@@ -19,6 +19,8 @@ internal sealed class TimeLapseSourceReader(IOptions<CameraAgentHostOptions> opt
     SqliteCaptureProcessingStore processing, SqliteTimeLapseStore store,
     Func<IDeploymentLocationStore?> locations, IPlanetEphemeris ephemeris, SiloArtifactStorage silo)
 {
+    internal static readonly TimeSpan PredecessorLookback = TimeSpan.FromMinutes(1);
+
     internal async ValueTask<CameraAgentTimeLapseSourcePlan> FreezeAsync(CameraAgentTimeLapseJob job, CancellationToken token)
     {
         if (await store.GetPlanAsync(job.JobId, token).ConfigureAwait(false) is { } frozen) return frozen;
@@ -28,7 +30,8 @@ internal sealed class TimeLapseSourceReader(IOptions<CameraAgentHostOptions> opt
         await lifecycle.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            var candidates = await processing.ReadTimeLapseRawSourcesAsync(job.Preset.AgentId, job.Window.StartUtc.AddMinutes(-1), job.Window.EndUtc, 8192, token)
+            var candidates = await processing.ReadTimeLapseRawSourcesAsync(job.Preset.AgentId,
+                job.Window.StartUtc - PredecessorLookback, job.Window.EndUtc, 8192, token)
                 .ConfigureAwait(false);
             if (candidates.Count > 8192) throw new InvalidDataException("The hourly source window exceeds 8192 captures.");
             var accepted = new List<CameraAgentTimeLapseRawSource>();

@@ -11,7 +11,15 @@ public sealed partial class SiloStockStoreTests
 {
     [TestMethod]
     [TestCategory("Integration")]
-    public async Task StockSiloDaytimeProfileKeepsJpegAndSettlesFullSizeExpiryAfterHolds()
+    public Task StockSiloDaytimeProfileKeepsJpegAndSettlesFullSizeExpiryAfterHolds() =>
+        VerifyStockSiloCaptureProfileAsync(gateOnDetection: false);
+
+    [TestMethod]
+    [TestCategory("Integration")]
+    public Task StockSiloNightProfileKeepsJpegAndSettlesFullSizeExpiryAfterHolds() =>
+        VerifyStockSiloCaptureProfileAsync(gateOnDetection: true);
+
+    private async Task VerifyStockSiloCaptureProfileAsync(bool gateOnDetection)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromMinutes(3));
@@ -40,12 +48,17 @@ public sealed partial class SiloStockStoreTests
         var physical = await ReadPhysicalHeadroomAsync(container, token).ConfigureAwait(false);
         var budget = new SiloDiskBudget(() => physical, 1, 1, 1, 1);
         var retention = new SiloRetention(state, index, publisher, catalog, journal, root.Root, local, budget, clock);
+        var sky = gateOnDetection ? "Night" : "Day";
+        var fullSizeAge = gateOnDetection ? TimeSpan.FromDays(7) : TimeSpan.Zero;
+        TimeSpan? negativeAge = gateOnDetection ? TimeSpan.Zero : null;
         await retention.SetPolicyAsync(new(false, [],
-            [new("daytime",
-                [new("Raw", TimeSpan.Zero), new("Calibrated", TimeSpan.Zero), new("Combined", TimeSpan.Zero),
+            [new("capture-profile",
+                [new("Raw", fullSizeAge, MaximumAgeWithoutDetection: negativeAge),
+                 new("Calibrated", fullSizeAge, MaximumAgeWithoutDetection: negativeAge),
+                 new("Combined", fullSizeAge, MaximumAgeWithoutDetection: negativeAge),
                  new("Preview", TimeSpan.Zero), new("AnnotatedPreview", TimeSpan.Zero),
                  new("Preview", TimeSpan.FromDays(2), "image/jpeg"),
-                 new("AnnotatedPreview", TimeSpan.FromDays(2), "image/jpeg")], SkyConditions: ["Day"])]), token)
+                 new("AnnotatedPreview", TimeSpan.FromDays(2), "image/jpeg")], SkyConditions: [sky])]), token)
             .ConfigureAwait(false);
 
         const int width = 1936;
@@ -82,7 +95,7 @@ public sealed partial class SiloStockStoreTests
 
         var now = clock.GetUtcNow();
         var captureId = Guid.NewGuid().ToString("N");
-        var input = await PublishAsync("raw-capture", captureId, new([], CaptureCondition: new(null, "Day")),
+        var input = await PublishAsync("raw-capture", captureId, new([], CaptureCondition: new(null, sky)),
             [("raw", packed, raw)]).ConfigureAwait(false);
         var initial = (await catalog.ReopenAsync(captureId, "1", token).ConfigureAwait(false)).Items
             .Single(static item => item.Role.Kind == SiloIdentityKind.Member);
@@ -105,13 +118,19 @@ public sealed partial class SiloStockStoreTests
             new SiloRetentionHold(SiloHoldKind.ProcessingInput, members[1].ArtifactId),
             new SiloRetentionHold(SiloHoldKind.RestoreOrReplay, members[2].ArtifactId)
         };
-        var planned = await retention.DryRunAsync(clock.GetUtcNow(), false, holds, token).ConfigureAwait(false);
+        if (gateOnDetection)
+        {
+            var beforeScan = await retention.DryRunAsync(clock.GetUtcNow(), false, [], token).ConfigureAwait(false);
+            foreach (var member in members.Take(3))
+                Assert.AreEqual("within-policy", beforeScan.Single(item => item.References.Any(r => r.Identity.Id == member.ArtifactId)).Decision);
+        }
+        var planned = await retention.DryRunAsync(clock.GetUtcNow(), false, holds, token, readNoDetection: ReadNoDetection).ConfigureAwait(false);
         foreach (var hold in holds)
             Assert.AreEqual("held-reference", planned.Single(item => item.References.Any(r => r.Identity.Id == hold.ArtifactId)).Decision);
         var replay = await retention.TryAcquireAsync([initial.ServedFrom], TimeSpan.FromMinutes(5), token).ConfigureAwait(false);
         Assert.IsNotNull(replay);
         Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, _ => ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]),
-            null, token, locator => locator == initial.ServedFrom).ConfigureAwait(false));
+            null, token, locator => locator == initial.ServedFrom, readNoDetection: ReadNoDetection).ConfigureAwait(false));
         await retention.ReleaseAsync(replay, token).ConfigureAwait(false);
         var stored = new long[members.Length];
         for (var i = 0; i < members.Length; i++)
@@ -131,7 +150,8 @@ public sealed partial class SiloStockStoreTests
 
         for (var i = 0; i < 5; i++)
         {
-            Assert.AreEqual("deleted", await retention.SweepAsync(true, NoHolds, null, token).ConfigureAwait(false));
+            Assert.AreEqual("deleted", await retention.SweepAsync(true, NoHolds, null, token,
+                readNoDetection: ReadNoDetection).ConfigureAwait(false));
             physical = await ReadPhysicalHeadroomAsync(container, token).ConfigureAwait(false);
         }
         Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, null, token).ConfigureAwait(false));
@@ -162,6 +182,15 @@ public sealed partial class SiloStockStoreTests
 
         ValueTask<IReadOnlyList<SiloRetentionHold>> NoHolds(CancellationToken _) =>
             ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]);
+
+        ValueTask<SiloDetectionExpiryEvidence> ReadNoDetection(IReadOnlyCollection<string> ids,
+            IReadOnlyDictionary<string, DateTimeOffset> _, DateTimeOffset asOfUtc, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CollectionAssert.AreEqual(new[] { captureId }, ids.ToArray());
+            return ValueTask.FromResult(new SiloDetectionExpiryEvidence(new HashSet<string>(StringComparer.Ordinal) { captureId },
+                new HashSet<string>(StringComparer.Ordinal)));
+        }
 
         async Task<SiloDraftMember[]> PublishAsync(string kind, string id, SiloManifestProvenance provenance,
             (string Role, string MediaType, byte[] Bytes)[] payloads)

@@ -35,6 +35,23 @@ public sealed partial class SiloRetentionTests
     }
 
     [TestMethod]
+    [DataRow("preview", null, null)]
+    [DataRow("AnnotatedPreview", "application/octet-stream", null)]
+    [DataRow("calibrated", "IMAGE/JPEG", "jpeg")]
+    [DataRow("raw", "application/vnd.hvo.evidence+json", null)]
+    [DataRow("combined", null, "annotated-final-jpeg")]
+    public void DetectionGatedAgeRejectsNonFullSizeVariants(string role, string? mediaType, string? variant)
+    {
+        var policy = new SiloRetentionPolicy(false, [], [new("night",
+            [new(role, TimeSpan.FromDays(1), mediaType, variant, TimeSpan.Zero)], SkyConditions: ["night"])]);
+
+        var error = Assert.ThrowsExactly<ArgumentException>(() => policy.ToRecord());
+
+        Assert.AreEqual(nameof(SiloRetentionPolicy.CaptureProfiles), error.ParamName);
+        StringAssert.Contains(error.Message, "full-size rule", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public async Task PreviewRejectsNullBeforeReadingRetentionState()
     {
         var root = Directory.CreateTempSubdirectory("hvo-silo-preview-");
@@ -85,6 +102,27 @@ public sealed partial class SiloRetentionTests
             {
                 ("negative age", (_, _, variant) => variant["maximumAge"] = "-00:00:01"),
                 ("excessive age", (_, _, variant) => variant["maximumAge"] = "36501.00:00:00"),
+                ("negative age without detection", (_, _, variant) => variant["maximumAgeWithoutDetection"] = "-00:00:01"),
+                ("equal ages", (_, _, variant) => variant["maximumAgeWithoutDetection"] = "00:00:00"),
+                ("day-only detection gate", (_, profile, variant) =>
+                {
+                    profile.Remove("windowIds");
+                    variant["maximumAge"] = "1.00:00:00";
+                    variant["maximumAgeWithoutDetection"] = "00:00:00";
+                }),
+                ("preview detection gate", (_, _, variant) =>
+                {
+                    variant["role"] = "preview";
+                    variant["maximumAge"] = "1.00:00:00";
+                    variant["maximumAgeWithoutDetection"] = "00:00:00";
+                }),
+                ("JPEG detection gate", (_, _, variant) =>
+                {
+                    variant["role"] = "combined";
+                    variant["mediaType"] = "image/jpeg";
+                    variant["maximumAge"] = "1.00:00:00";
+                    variant["maximumAgeWithoutDetection"] = "00:00:00";
+                }),
                 ("empty selectors", (_, profile, _) => { profile["windowIds"] = new JsonArray(); profile["skyConditions"] = new JsonArray(); }),
                 ("invalid condition", (_, profile, _) => profile["skyConditions"] = new JsonArray("rain")),
                 ("malformed name", (_, profile, _) => profile["name"] = "not a token"),
