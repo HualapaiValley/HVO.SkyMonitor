@@ -24,7 +24,7 @@ RELEASE_URL="https://github.com/HualapaiValley/HVO.SkyMonitor/releases/download/
 CATALOG="hyg-v4.4-p4-s3-r1.bundle"
 PI_DESCRIPTION="Linux on aarch64, Debian GNU/Linux 12 (bookworm), Raspberry Pi 5 Model B Rev 1.0 (linux-arm64)"
 # The real commands install.sh and the fakes use; everything else on the PATH is a fake, or missing.
-REAL_TOOLS="cat tr awk sed grep tail head dirname mktemp rm rmdir cp mv chmod mkdir ln wc find date gzip"
+REAL_TOOLS="cat tr awk sed grep tail head dirname mktemp rm rmdir cp mv chmod mkdir ln wc find date gzip realpath readlink"
 # The fakes (tests/fixtures/install-sh/fake-command, linked under each name).
 FAKES="uname getconf ldd id curl docker df timedatectl tar sha256sum gh"
 
@@ -741,6 +741,18 @@ test_from_a_folder_works_offline_and_never_asks_ghcr() {
   assert_output_contains "ok    ${CATALOG}.tar.gz's SHA-256 is the one SHA256SUMS lists"
 }
 
+test_from_passes_the_staged_silo_image_archive_to_the_offline_installer() {
+  local staged="${WORK}/silo arm64.tar"
+  : >"${staged}"
+  install_sh FAKE_GITHUB_EXIT=6 FAKE_GHCR_EXIT=6 FAKE_GH_AUTH=no -- \
+    --from "${WORK}/release" cameraagent install --silo-image-archive "${staged}"
+
+  assert_status 0
+  assert_not_called "ghcr.io"
+  assert_not_called "docker image pull"
+  assert_installer "args=[cameraagent][install][--silo-image-archive][${staged}][--release][${WORK}/release][--no-download][--catalog-bundle][${CATALOG_DIR}]"
+}
+
 test_check_from_a_folder_without_the_image_archive_fails() {
   rm "${WORK}/release/skymonitor-cameraagent-${VERSION}-linux-arm64.oci.tar"
   install_sh -- --from "${WORK}/release" --check
@@ -1107,6 +1119,176 @@ test_xdg_cache_home_moves_the_catalog() {
 
   assert_status 0
   assert_installer_matches "\\[--catalog-bundle\\]\\[$(re "${WORK}/cache/hvo-sky/catalogs/${CATALOG}")\\]$"
+  assert_output_not_contains "Warning: Catalog cache"
+  [ ! -e "${WORK}/home/.local" ] || fail_test "the writable cache created a fallback"
+}
+
+test_trusted_xdg_cache_links_resolve_to_the_physical_catalog() {
+  mkdir -m 0700 "${WORK}/xdg"
+  ln -s "${WORK}/xdg" "${WORK}/cache-target"
+  ln -s ./cache-target "${WORK}/cache-link"
+  install_sh XDG_CACHE_HOME="${WORK}/cache-link" -- cameraagent install
+
+  assert_status 0
+  assert_installer_matches "\\[--catalog-bundle\\]\\[$(re "${WORK}/xdg/hvo-sky/catalogs/${CATALOG}")\\]$"
+  assert_output_not_contains "Warning: Catalog cache"
+}
+
+expect_private_catalog_fallback() {
+  local preferred="$1" cache="$2/.local/state/hvo-sky/catalog-cache/catalogs" attempt
+  shift 2
+  for attempt in install retry; do
+    rm -f "${FAKE_STATE_DIR}/installer.log"
+    build_command "$@" FAKE_INSTALLER_OUTPUT='{"outcome":"installed"}' -- cameraagent install --json
+    OUTPUT=$(setsid -w "${RUN_CMD[@]}" 2>&1 >"${WORK}/stdout" </dev/null)
+    STATUS=$?
+    assert_status 0
+    [ "$(cat "${WORK}/stdout")" = '{"outcome":"installed"}' ] || fail_test "$attempt mixed bootstrap output into JSON stdout"
+    [ "$(grep -cF 'Warning: Catalog cache ' <<<"${OUTPUT}")" = 1 ] || fail_test "$attempt did not emit one cache warning"
+    grep -Fxq -- "Warning: Catalog cache ${preferred} is unwritable. Using ${cache}." <<<"${OUTPUT}" ||
+      fail_test "$attempt did not name the requested cache and the physical fallback in the warning"
+    assert_output_contains "for the catalog (${cache})"
+    assert_installer_matches "\\[--catalog-bundle\\]\\[$(re "${cache}/${CATALOG}")\\]$"
+    assert_installer "catalog-files=hyg_v44.sqlite manifest.json "
+    [ "$(find "${cache}" -maxdepth 0 -perm 0700 -user "$(id -u)")" = "${cache}" ] ||
+      fail_test "$attempt did not leave an owner-only catalog cache"
+    [ -z "$(find "${cache}" -mindepth 1 -maxdepth 1 -name '.*')" ] || fail_test "$attempt left a staging directory"
+  done
+}
+
+test_unwritable_default_catalog_cache_uses_the_same_private_fallback_on_retry() {
+  local preferred="${WORK}/home/.cache"
+  mkdir "${preferred}"
+  printf 'keep\n' >"${preferred}/sentinel"
+  chmod 0500 "${preferred}"
+  expect_private_catalog_fallback "${preferred}/hvo-sky/catalogs" "${WORK}/home"
+  if [ "$(find "${preferred}" -mindepth 1 -printf '%P\n')" != sentinel ] || [ "$(cat "${preferred}/sentinel")" != keep ]; then
+    fail_test "the bootstrap changed the preferred cache"
+  fi
+}
+
+test_unwritable_xdg_cache_uses_the_same_private_fallback_on_retry() {
+  local preferred="${WORK}/xdg"
+  mkdir -m 0500 "${preferred}"
+  expect_private_catalog_fallback "${preferred}/hvo-sky/catalogs" "${WORK}/home" XDG_CACHE_HOME="${preferred}"
+  [ -z "$(find "${preferred}" -mindepth 1 -print -quit)" ] || fail_test "the bootstrap wrote to the unwritable XDG cache"
+}
+
+test_root_owned_xdg_cache_uses_the_same_private_fallback_on_retry() {
+  local preferred="/sys/hvo-install-sh-cache-${BASHPID}"
+  expect_private_catalog_fallback "${preferred}/hvo-sky/catalogs" "${WORK}/home" XDG_CACHE_HOME="${preferred}"
+  [ ! -e "${preferred}" ] || fail_test "the bootstrap wrote into the root-owned sysfs directory"
+}
+
+test_trusted_home_link_uses_the_physical_private_fallback_on_retry() {
+  mkdir -m 0500 "${WORK}/home/.cache"
+  ln -s home "${WORK}/home-link"
+  expect_private_catalog_fallback "${WORK}/home-link/.cache/hvo-sky/catalogs" "${WORK}/home" HOME="${WORK}/home-link"
+}
+
+test_catalog_extraction_failure_cleans_private_staging() {
+  local cache="${WORK}/home/.local/state/hvo-sky/catalog-cache/catalogs"
+  mkdir -m 0500 "${WORK}/home/.cache"
+  rm -- "${WORK}/fakebin/tar"
+  cat >"${WORK}/fakebin/tar" <<'FAIL_AFTER_EXTRACT'
+#!/usr/bin/env bash
+"${FAKE_REAL_TAR}" "$@" || exit
+[[ $1 != -xzf ]]
+FAIL_AFTER_EXTRACT
+  chmod +x "${WORK}/fakebin/tar"
+  install_sh -- cameraagent install
+
+  assert_status 1
+  assert_output_contains "could not be unpacked into ${cache}"
+  assert_installer_did_not_run
+  assert_no_download_folder_left
+  if [ ! -d "${cache}" ] || [ -n "$(find "${cache}" -mindepth 1 -print -quit)" ]; then
+    fail_test "the failed extraction left files in the private cache"
+  fi
+}
+
+test_untrusted_fallback_refuses_before_creating_catalog_directories() {
+  mkdir -m 0500 "${WORK}/home/.cache"
+  mkdir -p "${WORK}/home/.local/state"
+  chmod 0777 "${WORK}/home/.local/state"
+  install_sh -- cameraagent install
+
+  assert_stopped_by_checks
+  assert_output_contains "is not a usable private cache"
+  [ ! -e "${WORK}/home/.local/state/hvo-sky" ] || fail_test "the bootstrap wrote to an untrusted fallback"
+}
+
+test_link_in_world_writable_state_is_refused() {
+  mkdir -m 0500 "${WORK}/home/.cache"
+  mkdir -p "${WORK}/home/.local/state" "${WORK}/home/victim"
+  chmod 0777 "${WORK}/home/.local/state"
+  ln -s "${WORK}/home/victim" "${WORK}/home/.local/state/hvo-sky"
+  install_sh -- cameraagent install
+
+  assert_stopped_by_checks
+  assert_output_contains "is not a usable private cache"
+  [ -z "$(find "${WORK}/home/victim" -mindepth 1 -print -quit)" ] || fail_test "the bootstrap wrote through the link"
+}
+
+test_link_in_sticky_xdg_cache_is_refused() {
+  mkdir -m 1777 "${WORK}/xdg"
+  mkdir "${WORK}/home/victim"
+  ln -s "${WORK}/home/victim" "${WORK}/xdg/hvo-sky"
+  install_sh XDG_CACHE_HOME="${WORK}/xdg" -- cameraagent install
+
+  assert_stopped_by_checks
+  assert_output_contains "is not in a folder only you and root can change"
+  [ -z "$(find "${WORK}/home/victim" -mindepth 1 -print -quit)" ] || fail_test "the bootstrap wrote through the link"
+}
+
+test_xdg_cache_link_target_cannot_follow_a_link_in_a_sticky_folder() {
+  mkdir -m 1777 "${WORK}/sticky"
+  mkdir "${WORK}/home/victim"
+  ln -s "${WORK}/home/victim" "${WORK}/sticky/target"
+  ln -s sticky/target "${WORK}/xdg"
+  install_sh XDG_CACHE_HOME="${WORK}/xdg" -- cameraagent install
+
+  assert_stopped_by_checks
+  assert_output_contains "is not in a folder only you and root can change"
+  [ -z "$(find "${WORK}/home/victim" -mindepth 1 -print -quit)" ] || fail_test "the bootstrap wrote through the link"
+}
+
+test_link_at_private_catalog_root_is_refused() {
+  local cache="${WORK}/home/.local/state/hvo-sky/catalog-cache"
+  mkdir -m 0500 "${WORK}/home/.cache"
+  mkdir -m 0700 "${WORK}/home/victim"
+  mkdir -p "${cache}"
+  ln -s "${WORK}/home/victim" "${cache}/catalogs"
+  install_sh -- cameraagent install
+
+  assert_stopped_by_checks
+  assert_output_contains "is not a usable private cache"
+  [ -z "$(find "${WORK}/home/victim" -mindepth 1 -print -quit)" ] || fail_test "the bootstrap wrote through the link"
+}
+
+test_check_with_an_unwritable_catalog_cache_leaves_both_paths_untouched() {
+  mkdir -m 0500 "${WORK}/home/.cache"
+  install_sh -- --check
+
+  assert_status 0
+  assert_output_contains "for the catalog (${WORK}/home/.local/state/hvo-sky/catalog-cache/catalogs)"
+  assert_nothing_downloaded
+  assert_installer_did_not_run
+  if [ -e "${WORK}/home/.local" ] || [ -e "${WORK}/home/.cache/hvo-sky" ]; then
+    fail_test "--check created a catalog cache"
+  fi
+}
+
+test_explicit_catalog_bundle_bypasses_an_unwritable_cache() {
+  mkdir -m 0500 "${WORK}/home/.cache"
+  install_sh -- cameraagent install --catalog-bundle /srv/operator-catalog
+
+  assert_status 0
+  assert_output_not_contains "Warning: Catalog cache"
+  assert_installer_matches '\[--catalog-bundle\]\[/srv/operator-catalog\]'
+  if [ -e "${WORK}/home/.local" ] || [ -e "${WORK}/home/.cache/hvo-sky" ]; then
+    fail_test "an explicit bundle created a catalog cache"
+  fi
 }
 
 test_a_catalog_location_others_can_change_fails() {
@@ -1114,7 +1296,7 @@ test_a_catalog_location_others_can_change_fails() {
   install_sh -- cameraagent install
 
   assert_stopped_by_checks
-  assert_output_contains "FAIL  ${WORK}/home is not a folder only you and root can change, and the catalog is unpacked in ${WORK}/home/.cache/hvo-sky/catalogs"
+  assert_output_contains "FAIL  The catalog cache ${WORK}/home/.cache/hvo-sky/catalogs is not in a folder only you and root can change."
 }
 
 # --- 2. Exit codes ---------------------------------------------------------------------------------------------------
@@ -1496,6 +1678,8 @@ test_help_is_on_standard_output() {
 
   assert_status 0
   assert_output_contains "install.sh for HVO SkyMonitor ${VERSION}"
+  assert_output_contains "pre-pull the pinned Silo image for the target Docker platform"
+  assert_output_contains "pass --silo-image-archive FILE"
 }
 
 test_the_installer_runs_with_your_umask() {

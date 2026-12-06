@@ -190,7 +190,7 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    ```bash
    # A new instance, from the offline archive (the default image source).
    ./hvo-sky-install-linux-arm64 cameraagent install \
-     --release "$release" \
+     --release "$release" --no-download \
      --catalog-bundle "$release/catalog/hyg-v4.4-p4-s3-r1.bundle" \
      --friendly-name "SkyMonitor 01" --bind-address 127.0.0.1 --port 5130 \
      --latitude 35.2 --longitude -114.1 --elevation 800 --time-zone America/Phoenix
@@ -199,13 +199,22 @@ operations manual's change-management rules for a live host. An upgrade pauses c
    ./hvo-sky-install-linux-arm64 cameraagent upgrade --instance-id <uuid> --release "$release"
    ```
 
-   The release's OCI archive supplies the CameraAgent image. For a fresh install with `--no-download`, preload the
-   pinned Silo image on the target Docker daemon or pass `--silo-image-archive` with a staged archive for that
-   architecture. See [staging the Silo image](cameraagent-silo-runtime.md#install).
+   The release's OCI archive supplies the CameraAgent image. Before a fresh offline install, pre-pull the pinned
+   Silo image on the target daemon while connected, using its platform (`linux/arm64` or `linux/amd64`).
+
+   ```bash
+   docker pull --platform linux/arm64 docker.io/pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
+   ```
+
+   For a disconnected target, save the pinned platform image on a connected machine with Docker's containerd
+   image store, transfer it, and pass `--silo-image-archive /path/to/silo.tar`. The installer verifies the archive
+   before loading it. See [staging the Silo image](cameraagent-silo-runtime.md#install) for the save command.
 
    The release's [`install.sh --from`](deployment-installer.md#installsh) checks the host, verifies the installer and
-   catalog again, and supplies `--release`, `--no-download` and `--catalog-bundle`. Stage the pinned Silo image before a
-   fresh install with this bootstrap, or pass `--silo-image-archive` with the install arguments.
+   catalog again, and supplies `--release`, `--no-download` and `--catalog-bundle`. The same Silo pre-pull and archive
+   options apply. When the preferred catalog cache under an absolute `XDG_CACHE_HOME` or `$HOME/.cache` is unwritable,
+   the bootstrap warns on stderr and uses the private `$HOME/.local/state/hvo-sky/catalog-cache/catalogs` directory.
+   Keep the catalog bundle path the same when you retry an installation.
    It takes the release only from a folder that you alone can change, so take the group's and others' write access
    away first (a umask of `002` leaves the downloaded files group-writable):
 
@@ -260,6 +269,10 @@ scripts/release:assets --version "$(scripts/release:version)-dev.0" --platforms 
   --output /tmp/hvo-release --image-oci /tmp/hvo-release.oci.tar
 scripts/test:release-install --release /tmp/hvo-release --upgrade-source archive
 ```
+
+Set `HVO_RELEASE_INSTALL_TMPDIR` to a short, writable parent on executable local ext4 to choose where the test
+creates its throwaway root. By default it tries `$TMPDIR` (default `/tmp`), `/var/tmp`, and `/tmp` in order,
+skipping duplicates. A parent must leave room in the physical pathname for the instance's `owner.sock`.
 
 A single-platform build holds one offline archive, and its `release.json` names that platform's manifest digest, because
 buildx writes no index over a single platform. A build for both platforms needs QEMU or an arm64 builder. To test a

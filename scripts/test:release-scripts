@@ -1264,6 +1264,41 @@ grep -Fq "THIRD-PARTY-NOTICES.md, the release's third-party notices, is missing 
 # test:release-install leaves nothing behind, however far it gets: an install that fails after loading the release's
 # image, and a stand-in image that fails to be created or committed. A fake Docker keeps its images and containers as
 # files under $FAKE_DOCKER, and a fake installer loads the release's image the way the real one does before it can fail.
+(
+release_test_parent="$(mktemp -d /tmp/rXXX)"
+trap 'rmdir -- "$release_test_parent" 2>/dev/null || true' EXIT
+unset HVO_RELEASE_INSTALL_TMPDIR
+export FAKE_REAL_MKTEMP
+FAKE_REAL_MKTEMP="$(command -v mktemp)"
+cat >"$fake_bin/mktemp" <<'FAKE_MKTEMP'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${2:-}" in
+    */hvo-ri.XXXXXX)
+        root="$("$FAKE_REAL_MKTEMP" "$@")"
+        printf '%s\n' "$root" >"$FAKE_DOCKER/root"
+        printf '%s\n' "$root"
+        ;;
+    *) exec "$FAKE_REAL_MKTEMP" "$@" ;;
+esac
+FAKE_MKTEMP
+cat >"$fake_bin/findmnt" <<'FAKE_FINDMNT'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# -eq 5 && "$1" == -n && "$2" == -o && "$4" == -T ]] || exit 90
+printf '%s %s\n' "$3" "$5" >>"$FAKE_DOCKER/mounts"
+case "$5" in
+    /tmp) fs="${FAKE_TMP_FS:-ext4}" ;;
+    /var/tmp) fs="${FAKE_VAR_TMP_FS:-ext4}" ;;
+    *) fs="${FAKE_PARENT_FS:-ext4}" ;;
+esac
+[[ "$fs" != failed ]] || exit 1
+case "$3" in
+    FSTYPE) printf '%s\n' "$fs" ;;
+    OPTIONS) printf '%s\n' "${FAKE_MOUNT_OPTIONS:-rw,relatime}" ;;
+    *) exit 90 ;;
+esac
+FAKE_FINDMNT
 cat >"$fake_bin/docker" <<'FAKE_DOCKER'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -1282,6 +1317,9 @@ image_file() {
 }
 case "$1 ${2:-}" in
     "image ls")
+        root="$(cat "$state/root")"
+        [[ -d "$root" && "$(stat -c %a "$root")" == 700 ]] || exit 90
+        [[ "${FAKE_DOCKER_FAIL:-}" != snapshot ]] || { printf 'injected snapshot failure\n' >&2; exit 1; }
         for file in "$state"/images/*; do [[ -e "$file" ]] && head -n 1 "$file"; done
         exit 0
         ;;
@@ -1323,7 +1361,7 @@ fi
 printf 'fake docker: unexpected %s\n' "$*" >&2
 exit 90
 FAKE_DOCKER
-chmod +x "$fake_bin/docker"
+chmod +x "$fake_bin/docker" "$fake_bin/findmnt" "$fake_bin/mktemp"
 
 release_version=1.2.0-dev.3
 index_id="sha256:$(printf 'index' | sha256sum | cut -d ' ' -f 1)"
@@ -1375,6 +1413,9 @@ case "${command[0]} ${command[1]}" in
     "status --instance-id")
         printf '{"outcome":"status","image":{"imageId":"%s"},"running":true,"healthy":true}\n' "$(cat "$FAKE_DOCKER/active")"
         ;;
+    "cameraagent first-resume")
+        exit 0
+        ;;
     *)
         exit 1
         ;;
@@ -1385,20 +1426,18 @@ cp "$fake_release/hvo-sky-install-linux-x64" "$fake_release/hvo-sky-install-linu
 (cd "$fake_release" && sha256sum release.json hyg-test.bundle.tar.gz hvo-sky-install-linux-x64 hvo-sky-install-linux-arm64 >SHA256SUMS)
 export FAKE_RELEASE_IDENTITY="$release_version+$commit" FAKE_VERSION="$release_version" FAKE_IMAGE_ID="$config_id"
 
-# Runs test:release-install against the fake release and requires it to fail with Docker and TMPDIR as they began.
+# Runs test:release-install against the fake release and requires it to fail with Docker and the temp root cleaned up.
 # Pass "held" to start with the release's image already in Docker, which the run must then leave there.
 expect_install_cleanup() {
-    local label="$1" held="${2:-}"
+    local label="$1" expected_parent="$2" held="${3:-}" before root
     export FAKE_DOCKER="$test_root/docker-$label"
-    rm -rf "$FAKE_DOCKER" "$test_root/tmp-$label"
-    mkdir -p "$FAKE_DOCKER/images" "$FAKE_DOCKER/containers" "$test_root/tmp-$label"
+    mkdir -p "$FAKE_DOCKER/images" "$FAKE_DOCKER/containers"
     printf '%s\n' "$unrelated_id" >"$FAKE_DOCKER/images/${unrelated_id#sha256:}"
     if [[ "$held" == held ]]; then
         printf '%s\n' "$config_id" >"$FAKE_DOCKER/images/${config_id#sha256:}"
     fi
-    local before
     before="$(ls "$FAKE_DOCKER/images")"
-    if TMPDIR="$test_root/tmp-$label" "$repo_root/scripts/test:release-install" --release "$fake_release" --upgrade-source archive \
+    if "$repo_root/scripts/test:release-install" --release "$fake_release" --upgrade-source archive \
         >"$test_root/install-$label.out" 2>"$test_root/install-$label.err"; then
         fail "test:release-install passed although $label."
     fi
@@ -1407,14 +1446,54 @@ expect_install_cleanup() {
         fail "test:release-install left Docker's images changed after $label: $(ls "$FAKE_DOCKER/images" | tr '\n' ' ')"
     }
     [[ -z "$(ls "$FAKE_DOCKER/containers")" ]] || fail "test:release-install left a container after $label."
-    [[ -z "$(ls "$test_root/tmp-$label")" ]] || fail "test:release-install left its temporary root after $label."
+    if [[ -z "$expected_parent" ]]; then
+        [[ ! -e "$FAKE_DOCKER/root" && ! -e "$FAKE_DOCKER/calls.log" ]] ||
+            fail "test:release-install made a root or contacted Docker after $label."
+    else
+        [[ -f "$FAKE_DOCKER/root" ]] || { cat "$test_root/install-$label.err" >&2; fail "test:release-install made no root after $label."; }
+        root="$(cat "$FAKE_DOCKER/root")"
+        [[ "$root" == "$expected_parent"/hvo-ri.* && ! -e "$root" ]] ||
+            fail "test:release-install chose the wrong parent or left its temporary root after $label: $root"
+    fi
 }
-FAKE_INSTALL=fail expect_install_cleanup "the install failed after loading the image"
-FAKE_DOCKER_FAIL=create expect_install_cleanup "the stand-in container could not be created"
-FAKE_DOCKER_FAIL=commit expect_install_cleanup "the stand-in image could not be committed"
-FAKE_INSTALL=fail expect_install_cleanup "the install failed with the image already held" held
-grep -Fq -- "${config_id}" "$test_root/docker-the install failed with the image already held/images/${config_id#sha256:}" ||
+export TMPDIR="$release_test_parent"
+FAKE_INSTALL=fail expect_install_cleanup install "$TMPDIR"
+grep -Fq '"message":"injected"' "$test_root/install-install.err" || fail "the fixture never reached the install failure."
+FAKE_DOCKER_FAIL=create expect_install_cleanup create "$TMPDIR"
+grep -q '^create --name ' "$FAKE_DOCKER/calls.log" || fail "the fixture never reached docker create."
+FAKE_DOCKER_FAIL=commit expect_install_cleanup commit "$TMPDIR"
+grep -q '^commit --change ' "$FAKE_DOCKER/calls.log" || fail "the fixture never reached docker commit."
+FAKE_INSTALL=fail expect_install_cleanup held "$TMPDIR" held
+grep -Fq -- "${config_id}" "$FAKE_DOCKER/images/${config_id#sha256:}" ||
     fail "test:release-install removed an image Docker held before it began."
+FAKE_DOCKER_FAIL=snapshot expect_install_cleanup snapshot "$TMPDIR"
+grep -Fq 'injected snapshot failure' "$test_root/install-snapshot.err" || fail "the fixture never reached the snapshot failure."
+[[ "$(cat "$FAKE_DOCKER/calls.log")" == 'image ls --all --no-trunc --quiet' ]] ||
+    fail "test:release-install mutated Docker after the snapshot failed."
+
+FAKE_PARENT_FS=tmpfs FAKE_INSTALL=fail expect_install_cleanup tmpfs /var/tmp
+FAKE_PARENT_FS=overlay FAKE_VAR_TMP_FS=overlay FAKE_INSTALL=fail expect_install_cleanup overlay /tmp
+FAKE_PARENT_FS=failed FAKE_INSTALL=fail expect_install_cleanup probe-failed /var/tmp
+FAKE_PARENT_FS=tmpfs FAKE_VAR_TMP_FS=failed FAKE_TMP_FS=overlay expect_install_cleanup no-ext4 ""
+grep -Fq 'no usable release-install parent' "$test_root/install-no-ext4.err" || fail "missing diagnostic for no usable ext4 parent."
+TMPDIR=/tmp FAKE_VAR_TMP_FS=overlay FAKE_TMP_FS=tmpfs expect_install_cleanup duplicate ""
+[[ "$(grep -cFx 'FSTYPE /tmp' "$FAKE_DOCKER/mounts")" == 1 ]] || fail "test:release-install probed /tmp twice."
+
+HVO_RELEASE_INSTALL_TMPDIR="$release_test_parent" FAKE_PARENT_FS=tmpfs expect_install_cleanup override-tmpfs ""
+grep -Fq 'invalid HVO_RELEASE_INSTALL_TMPDIR' "$test_root/install-override-tmpfs.err" || fail "missing diagnostic for invalid override."
+HVO_RELEASE_INSTALL_TMPDIR="$release_test_parent" FAKE_MOUNT_OPTIONS=rw,noexec expect_install_cleanup override-noexec ""
+HVO_RELEASE_INSTALL_TMPDIR="" expect_install_cleanup override-empty ""
+HVO_RELEASE_INSTALL_TMPDIR=/dev/null expect_install_cleanup override-file ""
+grep -Fq 'not a writable, searchable directory' "$test_root/install-override-file.err" || fail "missing diagnostic for a file override."
+HVO_RELEASE_INSTALL_TMPDIR="$fake_release" expect_install_cleanup override-too-long ""
+grep -Fq 'owner.sock exceed 107 bytes' "$test_root/install-override-too-long.err" || fail "missing diagnostic for the socket path limit."
+
+ln -s "$release_test_parent" "$test_root/release-parent"
+HVO_RELEASE_INSTALL_TMPDIR="$test_root/release-parent" FAKE_INSTALL=fail expect_install_cleanup override-link "$release_test_parent"
+rmdir -- "$release_test_parent"
+HVO_RELEASE_INSTALL_TMPDIR="$release_test_parent" FAKE_INSTALL=fail expect_install_cleanup override-create "$release_test_parent"
+rm -f -- "$fake_bin/findmnt" "$fake_bin/mktemp"
+)
 
 # The release workflow's shape (#1310), which actionlint does not check: CI qualifies the commit before anything is built,
 # both platforms install from the draft, publishing waits for production-release's approval and checks its rule first,
