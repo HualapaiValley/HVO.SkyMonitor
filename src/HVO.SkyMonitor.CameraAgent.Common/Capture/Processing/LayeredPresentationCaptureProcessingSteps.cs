@@ -776,7 +776,8 @@ internal sealed class OverlayManifestProcessingStepOptions : IValidatableObject
         if ((SatelliteVariant is null) != (SatelliteStatusVariant is null) ||
             SatelliteVariant is { Length: < 1 or > 128 } || SatelliteStatusVariant is { Length: < 1 or > 128 })
             yield return new ValidationResult("Satellite layer and status variants must be supplied together.");
-        if (Layers.Count > 10 || Layers.Any(item => item is null || !PresentationLayerKinds.IsSupported(item.Kind)) ||
+        if (Layers.Count > PresentationLayerKindSelection.MaximumSelectionCount ||
+            Layers.Any(item => item is null || !PresentationLayerKinds.IsSupported(item.Kind)) ||
             Layers.Select(static item => PresentationLayerKinds.Canonicalize(item.Kind)).Distinct(StringComparer.Ordinal).Count() != Layers.Count)
             yield return new ValidationResult("Layer overrides must be unique supported layer kinds.", [nameof(Layers)]);
     }

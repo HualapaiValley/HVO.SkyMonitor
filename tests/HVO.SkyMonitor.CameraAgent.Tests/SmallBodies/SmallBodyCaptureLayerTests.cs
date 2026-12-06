@@ -153,7 +153,19 @@ public sealed class SmallBodyCaptureLayerTests
         missing.BeginNode("small-body-layer", [], ["$raw"]);
         await replayStep.ProcessAsync(missing, CancellationToken.None).ConfigureAwait(false);
         Assert.IsEmpty(missing.ProcessingProducts);
+        Assert.AreEqual(ProcessingOutcomeStatus.TerminalFailure, missing.ProcessingOutcomes.Single().Status);
         Assert.AreEqual("small-body.retained-evidence-unavailable", missing.ProcessingOutcomes.Single().ReasonCode);
+
+        foreach (var invalidPayload in new byte[][] { [], "{"u8.ToArray(), "null"u8.ToArray() })
+        {
+            var invalid = new CaptureProcessingContext(config, submission, receipt, null, execution);
+            invalid.BeginNode("small-body-layer", [], ["$raw"]);
+            invalid.SetFrozenAuxiliaryInputs([evidenceArtifact with { Payload = invalidPayload }]);
+            await replayStep.ProcessAsync(invalid, CancellationToken.None).ConfigureAwait(false);
+            Assert.IsEmpty(invalid.ProcessingProducts);
+            Assert.AreEqual(ProcessingOutcomeStatus.TerminalFailure, invalid.ProcessingOutcomes.Single().Status);
+            Assert.AreEqual("small-body.retained-evidence-invalid", invalid.ProcessingOutcomes.Single().ReasonCode);
+        }
     }
 
     [TestMethod]
@@ -189,6 +201,10 @@ public sealed class SmallBodyCaptureLayerTests
         var warm = await step.EvaluateAsync(config, descriptor, hash, exposure, CancellationToken.None).ConfigureAwait(false);
         Assert.HasCount(32, warm.Tracks);
         Assert.IsTrue(warm.Tracks.All(static track => track.Points.Length == 3 && track.Points.All(static point => point.Position is not null)));
+        var evidence = PredictedSmallBodyLayer.CreateEvidence(warm, "maximum-watchlist-evidence",
+            f.Raw with { DescriptorIdentitySha256 = hash });
+        Assert.IsLessThanOrEqualTo(256 * 1024, evidence.Payload.Length,
+            $"The maximum watchlist produced {evidence.Payload.Length} bytes of evidence for one exposure.");
 
         const int count = 120;
         static (double Milliseconds, long AllocatedBytes) Measure(Func<SmallBodyLayerEvidence> evaluate)
@@ -217,5 +233,5 @@ public sealed class SmallBodyCaptureLayerTests
 
     private static CaptureSmallBodyLayerProcessingStep CreateStep(IOptions<SmallBodyOptions> options,
         SmallBodyRefreshService refresh, ISmallBodySnapshotReader store, ISmallBodyTimeDataResolver resolver) =>
-        new(new("small-body-layer", PredictedSmallBodyLayer.LayerKind, 0), new(), options, refresh, store, resolver);
+        new(new("small-body-layer", PredictedSmallBodyLayer.LayerKind, 0), new(), options, refresh, store, resolver, new Locations(null));
 }

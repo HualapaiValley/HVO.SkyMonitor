@@ -38,11 +38,18 @@ public static class PredictedSmallBodyLayer
     {
         if (bytes.Length is 0 or > MaximumEvidenceBytes)
             throw new InvalidDataException("Small-body presentation evidence exceeds its byte bound.");
-        var evidence = CaptureOrbitalPredictionJson.Deserialize<SmallBodyLayerEvidence>(bytes);
-        Validate(evidence);
-        if (!bytes.SequenceEqual(OrbitalContract.SerializeCanonical(evidence)))
-            throw new InvalidDataException("Small-body presentation evidence is not canonical.");
-        return evidence;
+        try
+        {
+            var evidence = CaptureOrbitalPredictionJson.Deserialize<SmallBodyLayerEvidence>(bytes);
+            Validate(evidence);
+            if (!bytes.SequenceEqual(OrbitalContract.SerializeCanonical(evidence)))
+                throw new InvalidDataException("Small-body presentation evidence is not canonical.");
+            return evidence;
+        }
+        catch (Exception exception) when (exception is System.Text.Json.JsonException or ArgumentException)
+        {
+            throw new InvalidDataException("Small-body presentation evidence is invalid.", exception);
+        }
     }
 
     public static ProcessingProduct CreateEvidence(SmallBodyLayerEvidence evidence, string variant, ProcessingArtifact raw)

@@ -86,10 +86,17 @@ public sealed partial class ProcessingNodeOptionsTests
     public void ManifestRowLimitIsEnforcedForSourceAndTypedEdits()
     {
         var descriptor = OverlayManifestOptionDescriptors.Descriptor;
-        var rows = Enumerable.Repeat("{\"kind\":\"environment\"}", 11).ToArray();
+        var rows = PresentationLayerKindSelection.Supported.Select(PresentationLayerKindSelection.Canonicalize)
+            .Distinct(StringComparer.Ordinal).Select(kind => "{\"kind\":\"" + kind + "\"}").ToArray();
+        Assert.HasCount(11, rows);
+        Assert.IsTrue(ProcessingNodeOptionsCodec.Decode(descriptor,
+            Json("{\"layers\":[" + string.Join(',', rows) + "]}")).IsValid);
+        Assert.IsTrue(ProcessingNodeOptionsCodec.Encode(descriptor, Json("{}"),
+            new Dictionary<string, ProcessingOptionValue> { ["layers"] = ProcessingOptionValue.FromRows(rows) }).IsValid);
+        string[] tooMany = [.. rows, rows[0]];
         Assert.AreEqual(ProcessingOptionReasonCodes.OutOfRange, ProcessingNodeOptionsCodec.Decode(descriptor,
-            Json("{\"layers\":[" + string.Join(',', rows) + "]}")).Diagnostics.Single().Code);
+            Json("{\"layers\":[" + string.Join(',', tooMany) + "]}")).Diagnostics.Single().Code);
         Assert.AreEqual(ProcessingOptionReasonCodes.OutOfRange, ProcessingNodeOptionsCodec.Encode(descriptor, Json("{}"),
-            new Dictionary<string, ProcessingOptionValue> { ["layers"] = ProcessingOptionValue.FromRows(rows) }).Diagnostics.Single().Code);
+            new Dictionary<string, ProcessingOptionValue> { ["layers"] = ProcessingOptionValue.FromRows(tooMany) }).Diagnostics.Single().Code);
     }
 }

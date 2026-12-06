@@ -880,7 +880,8 @@ acquisition and leaves the last verified snapshot retained.
 
 Software & Catalog links to the reserved Local Automation definition. The
 periodic definition supplies the cadence (six hours through seven days, with a
-daily default). Refresh now queues a durable occurrence of the enabled
+daily default). `SmallBodies:RefreshInterval` supplies the default for direct
+refresh helpers. Refresh now queues a durable occurrence of the enabled
 definition. Every scheduled and manual attempt is still subject to the
 six-hour provider floor and any persisted backoff. When network acquisition is
 enabled, the existing runner polls at most every 120 seconds. A scheduled
@@ -915,8 +916,8 @@ the layer to off and the materializer can select it independently.
 The node uses the capture's site and configured rig and evaluates its recorded
 exposure midpoint for up to 32 targets. For exposures up to 10 minutes, it also
 samples the recorded start and end for short paths. Positions and time-data
-identities are retained as capture
-metadata, and archived replay consumes that evidence. Live lookup uses the
+identities are retained in a capture evidence payload bounded to 256 KiB per
+exposure, and archived replay consumes that evidence. Live lookup uses the
 verified in-memory snapshot and time bundles warmed on startup, on successful
 refresh, and when Observatory reads the catalog. The layer uses the configured
 geometry basis for planning annotations. It leaves measured calibration

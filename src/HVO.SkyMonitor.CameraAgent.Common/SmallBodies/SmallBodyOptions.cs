@@ -15,6 +15,7 @@ public sealed class SmallBodyOptions : IValidatableObject
     public bool Enabled { get; set; }
     public bool NetworkEnabled { get; set; }
     public IReadOnlyList<SmallBodyWatchTarget> Watchlist { get; set; } = [];
+    /// <summary>Default interval for direct refresh helpers. The host's Local Automation definition sets its periodic cadence.</summary>
     public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromDays(1);
     public TimeSpan FailureBackoff { get; set; } = TimeSpan.FromHours(6);
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);

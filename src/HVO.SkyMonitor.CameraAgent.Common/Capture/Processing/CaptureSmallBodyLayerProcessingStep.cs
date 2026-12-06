@@ -3,6 +3,7 @@ using System.ComponentModel.DataAnnotations;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
+using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using HVO.SkyMonitor.Imaging;
@@ -15,7 +16,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 internal sealed class CaptureSmallBodyLayerProcessingStep(
     CaptureProcessingStepMetadata metadata, CaptureSmallBodyLayerOptions options,
     IOptions<SmallBodyOptions> settings, SmallBodyRefreshService refresh,
-    ISmallBodySnapshotReader snapshots, ISmallBodyTimeDataResolver timeData)
+    ISmallBodySnapshotReader snapshots, ISmallBodyTimeDataResolver timeData, IDeploymentLocationStore locations)
     : ConfigurableCaptureProcessingStep<CaptureSmallBodyLayerOptions>(metadata, options), ICaptureProcessingGraphStep,
       IMultiOutputCaptureProcessingGraphStep, IFrozenAuxiliaryInputCaptureProcessingStep, IDescriptorOnlyCaptureProcessingStep
 {
@@ -60,7 +61,15 @@ internal sealed class CaptureSmallBodyLayerProcessingStep(
                 context.AddProcessingOutcome(ProcessingOutcome.TerminalFailure("small-body.retained-evidence-unavailable"));
                 return;
             }
-            evidence = PredictedSmallBodyLayer.ReadEvidence(frozen.Payload.Span);
+            try
+            {
+                evidence = PredictedSmallBodyLayer.ReadEvidence(frozen.Payload.Span);
+            }
+            catch (InvalidDataException)
+            {
+                context.AddProcessingOutcome(ProcessingOutcome.TerminalFailure("small-body.retained-evidence-invalid"));
+                return;
+            }
             if (evidence.Exposure != exposure)
             {
                 context.AddProcessingOutcome(ProcessingOutcome.TerminalFailure("small-body.retained-exposure-mismatch"));
@@ -127,6 +136,15 @@ internal sealed class CaptureSmallBodyLayerProcessingStep(
             return Unavailable(SmallBodyLayerState.GeometryUnavailable);
 
         var site = configuration.DeploymentLocation;
+        if (configuration.DeploymentLocationRedacted && descriptor.Location is { } provenance)
+        {
+            // The durable lane retains provenance while coordinates stay in protected location history.
+            try { site = locations.Resolve(provenance, exposure.StartUtc); }
+            catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException)
+            {
+                return Unavailable(SmallBodyLayerState.ObserverMismatch);
+            }
+        }
         if (site is null || descriptor.Location != site.ToProvenance() || !site.IsEffectiveAt(exposure.StartUtc) ||
             SmallBodyOptions.Bind(site) is not { } observer)
             return Unavailable(SmallBodyLayerState.ObserverMismatch);

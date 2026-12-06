@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.CameraAgent.Authorization;
 using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using Microsoft.AspNetCore.Antiforgery;
@@ -88,8 +89,11 @@ internal static partial class CameraAgentSmallBodyOperationsEndpoints
     [LoggerMessage(EventId = 7793, Level = LogLevel.Warning, Message = "CameraAgent small-body operator request failed.")]
     private static partial void OperationFailed(ILogger logger, Exception exception);
 
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed record WatchlistRequest(string? ExpectedRevisionSha256, IReadOnlyList<SmallBodyWatchTarget>? Targets);
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed record RefreshRequest(string? Reason);
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed record ResumeRequest(DateTimeOffset? ExpectedHaltSinceUtc);
 
     private sealed class RequiredAntiforgeryMetadata : IAntiforgeryMetadata
