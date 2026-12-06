@@ -152,6 +152,7 @@ internal static class SmallBodyTestData
     internal sealed class TimeData(SmallBodyTimeBundle? bundle) : ISmallBodyTimeDataResolver
     {
         internal bool ExactAvailable { get; set; } = true;
+        public SmallBodyTimeBundle? GetCached(OrbitalUtcInterval interval) => bundle;
         public ValueTask<SmallBodyTimeBundle?> ResolveAsync(OrbitalUtcInterval interval, CancellationToken cancellationToken) =>
             ValueTask.FromResult(bundle);
         public ValueTask<SmallBodyTimeBundle?> ResolveExactAsync(SmallBodyPositionProvenance pin, CancellationToken cancellationToken) =>

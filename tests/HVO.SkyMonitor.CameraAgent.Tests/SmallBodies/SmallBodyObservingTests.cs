@@ -208,7 +208,7 @@ public sealed class SmallBodyObservingTests
         Assert.IsNull(await resolver.ResolveExactAsync(pin, Token).ConfigureAwait(false));
     }
 
-    private static SmallBodyTimeBundle FixtureTime()
+    internal static SmallBodyTimeBundle FixtureTime()
     {
         using var vectors = JsonDocument.Parse(Fixture("evaluation/cases.json"));
         var (eop, leap) = TimeParts(vectors);

@@ -12,6 +12,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Frames;
 using HVO.SkyMonitor.CameraAgent.Common.MeteorShowers;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Common.Modules;
 using HVO.SkyMonitor.CameraAgent.Common.Modules.VirtualSky;
 using HVO.SkyMonitor.CameraAgent.Common.NightlyProducts;
@@ -543,6 +544,9 @@ public static class CameraAgentServiceCollectionExtensions
             FrameFactsPresentation.StepAlias, typeof(FrameFactsPresentationCaptureProcessingStep),
             typeof(FrameFactsPresentationProcessingStepOptions), 72, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
+            PredictedSmallBodyLayer.LayerKind, typeof(CaptureSmallBodyLayerProcessingStep),
+            typeof(CaptureSmallBodyLayerOptions), 74, AutoInclude: false));
+        services.AddSingleton(new CaptureProcessingStepRegistration(
             "OverlayManifest", typeof(OverlayManifestCaptureProcessingStep),
             typeof(OverlayManifestProcessingStepOptions), 80, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
@@ -557,6 +561,8 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton<IMeteorShowerSnapshotReader>(provider => provider.GetRequiredService<MeteorShowerSnapshotStore>());
         services.TryAddSingleton<ISolarEventCalculator, AstronomyEngineSolarEventCalculator>();
         services.AddSingleton<MeteorShowerObservingService>();
+        services.AddSmallBodyEphemeris(configuration.GetSection("CameraAgent"));
+        services.TryAddSingleton<SmallBodyOperations>();
         services.AddCameraAgentSpaceWeather();
         services.AddSingleton<LocalAutomationOffSweepWorker>();
         services.AddSingleton<LocalAutomationScriptCommands>();

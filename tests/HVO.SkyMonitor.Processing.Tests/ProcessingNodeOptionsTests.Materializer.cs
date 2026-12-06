@@ -11,7 +11,7 @@ public sealed partial class ProcessingNodeOptionsTests
         Assert.AreSame(descriptor, ProcessingNodeOptionsCatalog.BuiltIn.Resolve("presentationmaterializer", "typed-presentation-materialization-v1").Descriptor);
         Assert.IsNull(ProcessingNodeOptionsCatalog.BuiltIn.Resolve(descriptor.StepAlias, "future-version").Descriptor);
         var option = descriptor.Options.Single();
-        Assert.AreEqual(10, option.MaximumItems);
+        Assert.AreEqual(11, option.MaximumItems);
         CollectionAssert.AreEqual(PresentationLayerKindSelection.Supported.ToArray(), option.AllowedValues.ToArray());
         Assert.IsEmpty(ProcessingNodeOptionsCodec.Decode(descriptor, Json("{}")).Get(option.Key).Value.AsCollection().Items);
         foreach (var kind in option.AllowedValues)

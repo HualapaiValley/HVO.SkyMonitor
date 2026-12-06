@@ -6,7 +6,7 @@ namespace HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 
 public enum SmallBodyRefreshOutcome
 {
-    Disabled, Offline, Unconfigured, Busy, NotDue, Halted, Activated, AllFailed, ObserverMismatch, StorageUnavailable, Interrupted
+    Disabled, Offline, Unconfigured, Busy, NotDue, Halted, Activated, AllFailed, ObserverMismatch, StorageUnavailable, Interrupted, Ready
 }
 
 public sealed record SmallBodyProviderHalt(DateTimeOffset SinceUtc, int? HttpStatus, string Reason);
@@ -23,7 +23,17 @@ public sealed record SmallBodyRefreshStatus(bool Enabled, bool NetworkEnabled, i
     string Reason, string? RecoveryAction)
 {
     public string SchemaVersion { get; } = "hvo-small-body-refresh-status-v1";
+    public SmallBodySnapshotMetadata? ActiveSnapshot { get; init; }
+    public SmallBodySnapshotUnavailableReason? SnapshotUnavailableReason { get; init; }
+    public int? ScheduleIntervalSeconds { get; init; }
+    public bool ScheduleEnabled { get; init; }
 }
+
+public sealed record SmallBodySnapshotMetadata(string Attribution, string TermsReference, DateTimeOffset RetrievedUtc,
+    DateTimeOffset ValidFromUtc, DateTimeOffset ValidUntilUtc, string HorizonsApiVersion, string SbdbApiVersion,
+    string LookupApiVersion, string ParserVersion, string NormalizerVersion);
+
+public sealed record SmallBodyWatchlist(string RevisionSha256, ImmutableArray<SmallBodyWatchTarget> Targets);
 
 internal sealed record SmallBodyRefreshState
 {
@@ -45,6 +55,8 @@ internal sealed record SmallBodyRefreshState
     [JsonRequired]
     public SmallBodyProviderHalt? Halt { get; init; }
     public SmallBodyCandidateQuarantine? Quarantine { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImmutableArray<SmallBodyWatchTarget>? WatchlistOverride { get; init; }
     public ImmutableArray<SmallBodyRefreshFailure> Failures { get; init; } = [];
 
     internal DateTimeOffset? GetNextDueUtc(TimeSpan interval)

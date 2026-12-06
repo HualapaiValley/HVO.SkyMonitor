@@ -15,7 +15,9 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 public sealed class CaptureSatelliteManifestTests
 {
     [TestMethod]
-    public async Task ExistingOverlayManifestAggregatesActualSatellitePayloadAndItsQueryStatus()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ExistingOverlayManifestAggregatesActualSatellitePayloadAndItsQueryStatus(bool includeSmallBodies)
     {
         var f = new CaptureSatelliteFixture();
         var manifest = new ArtifactManifestV2(ArtifactManifestV2.CurrentSchemaVersion, f.Descriptor, "raw.bin");
@@ -55,12 +57,20 @@ public sealed class CaptureSatelliteManifestTests
         context.BeginNode("satellite", []);
         var products = CaptureSatelliteProducts.Create(f.Evidence, f.Raw, "capture-satellites-v1", numerical.Payload);
         LayeredPresentationCaptureProcessing.Add(context, products.ToArray());
-        context.BeginNode("manifest", ["preview", "scene", "environment", "satellite"]);
+        const string smallBodyVariant = "capture-small-bodies-v1";
+        context.BeginNode("small-body", []);
+        var smallBodyPayload = PresentationLayerPayloadJson.Create(source.ContentIdentitySha256!, 640, 640,
+            markers: [new(new(10, 10), 3, new(132, 217, 218))]);
+        var smallBodyProduct = PresentationProcessingProducts.CreateLayerProduct(smallBodyPayload, smallBodyVariant, [source],
+            PredictedSmallBodyLayer.ProducerVersion);
+        LayeredPresentationCaptureProcessing.Add(context, smallBodyProduct);
+        context.BeginNode("manifest", ["preview", "scene", "environment", "satellite", "small-body"]);
         await new OverlayManifestCaptureProcessingStep(new("manifest", "OverlayManifest", 3), new OverlayManifestProcessingStepOptions
         {
             BasePreviewVariant = "default",
             SatelliteVariant = "capture-satellites-v1-layer",
-            SatelliteStatusVariant = "capture-satellites-v1-status"
+            SatelliteStatusVariant = "capture-satellites-v1-status",
+            SmallBodyVariant = includeSmallBodies ? smallBodyVariant : null
         }).ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
         var result = LayeredPresentationJson.ParseManifest(context.ProcessingProducts[^1].Payload).Document!;
         var satellite = result.Layers.Single(static l => l.LayerKind == OrbitalTrackPresentation.LayerKind);
@@ -69,6 +79,17 @@ public sealed class CaptureSatelliteManifestTests
             satellite.SourceProduct.ArtifactId);
         Assert.IsTrue(CaptureSatelliteProducts.ParseStatus(HVO.SkyMonitor.Astronomy.OrbitalContract.SerializeCanonical(
             satellite.Options.GetProperty("Satellite"))).Renderable);
-        Assert.HasCount(6, result.Layers);
+        var smallBody = result.Layers.SingleOrDefault(static layer => layer.LayerKind == PredictedSmallBodyLayer.LayerKind);
+        if (includeSmallBodies)
+        {
+            Assert.IsNotNull(smallBody);
+            Assert.IsFalse(smallBody.EnabledByDefault);
+            Assert.AreEqual(ProcessingIdentity.CreateArtifactId(smallBodyProduct.OutputIdentitySha256), smallBody.SourceProduct.ArtifactId);
+        }
+        else
+        {
+            Assert.IsNull(smallBody);
+        }
+        Assert.HasCount(includeSmallBodies ? 7 : 6, result.Layers);
     }
 }

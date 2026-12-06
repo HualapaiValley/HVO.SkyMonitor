@@ -97,6 +97,8 @@ public sealed class ProcessingNodeOptionsForm
             return ProcessingNodeOptionsCatalog.BuiltIn.Resolve(alias, ExposureAssociationProducts.ImplementationVersion).Descriptor;
         if (string.Equals(alias, CaptureAnalysisOptionDescriptors.CenteredAstrometryAlias, StringComparison.OrdinalIgnoreCase))
             return ProcessingNodeOptionsCatalog.BuiltIn.Resolve(alias, CaptureAnalysisOptionDescriptors.CenteredAstrometry.StepVersion).Descriptor;
+        if (string.Equals(alias, PredictedSmallBodyLayer.LayerKind, StringComparison.OrdinalIgnoreCase))
+            return PredictedSmallBodyLayer.OptionsDescriptor;
         var version = alias.ToUpperInvariant() switch
         {
             "SCENESTYLEPRESENTATIONLAYERV1" => SceneStylePresentation.ProducerVersion,
@@ -262,7 +264,7 @@ public sealed class ProcessingNodeOptionsForm
         if (string.Equals(Descriptor.DescriptorId, OverlayManifestOptionDescriptors.Layer.DescriptorId, StringComparison.Ordinal) &&
             string.Equals(option.Key, "enabled", StringComparison.Ordinal) &&
             _inputs.TryGetValue("kind", out var kind) &&
-            PresentationLayerKindSelection.Canonicalize(kind) is OrbitalTrackPresentation.LayerKind or MeasuredAssociationPresentation.ExpectedNotDetectedLayerKind)
+            PresentationLayerKindSelection.Canonicalize(kind) is OrbitalTrackPresentation.LayerKind or MeasuredAssociationPresentation.ExpectedNotDetectedLayerKind or PredictedSmallBodyLayer.LayerKind)
         {
             return ProcessingOptionValue.FromToggle(false);
         }

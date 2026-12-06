@@ -11,6 +11,9 @@ public interface ISmallBodyTimeDataResolver
 {
     ValueTask<SmallBodyTimeBundle?> ResolveAsync(OrbitalUtcInterval interval, CancellationToken cancellationToken);
 
+    /// <summary>Returns the best previously verified in-memory pair for capture presentation.</summary>
+    SmallBodyTimeBundle? GetCached(OrbitalUtcInterval interval) => null;
+
     ValueTask<SmallBodyTimeBundle?> ResolveExactAsync(SmallBodyPositionProvenance pin, CancellationToken cancellationToken);
 }
 
@@ -18,11 +21,24 @@ public interface ISmallBodyTimeDataResolver
 internal sealed class SmallBodyTimeDataResolver(CameraAgentManagedTimeDataStore managed, IOptions<SmallBodyOptions> options,
     string bundledDirectory) : ISmallBodyTimeDataResolver
 {
+    private SmallBodyTimeBundle[] _cached = [];
+
     public async ValueTask<SmallBodyTimeBundle?> ResolveAsync(OrbitalUtcInterval interval, CancellationToken cancellationToken)
     {
         var local = await ReadLocalAsync(cancellationToken).ConfigureAwait(false);
-        return local.OrderByDescending(bundle => CameraAgentPinnedOrbitalTimeSource.Covers(bundle.Data, interval))
-            .ThenByDescending(bundle => CameraAgentPinnedOrbitalTimeSource.PlanningCoverageEnd(bundle.Data)).FirstOrDefault();
+        var ordered = local.OrderByDescending(bundle => CameraAgentPinnedOrbitalTimeSource.PlanningCoverageEnd(bundle.Data)).ToArray();
+        Volatile.Write(ref _cached, ordered);
+        return Select(interval, ordered);
+    }
+
+    public SmallBodyTimeBundle? GetCached(OrbitalUtcInterval interval) => Select(interval, Volatile.Read(ref _cached));
+
+    private static SmallBodyTimeBundle? Select(OrbitalUtcInterval interval, SmallBodyTimeBundle[] ordered)
+    {
+        foreach (var bundle in ordered)
+            if (CameraAgentPinnedOrbitalTimeSource.Covers(bundle.Data, interval))
+                return bundle;
+        return ordered.Length == 0 ? null : ordered[0];
     }
 
     public async ValueTask<SmallBodyTimeBundle?> ResolveExactAsync(SmallBodyPositionProvenance pin, CancellationToken cancellationToken)

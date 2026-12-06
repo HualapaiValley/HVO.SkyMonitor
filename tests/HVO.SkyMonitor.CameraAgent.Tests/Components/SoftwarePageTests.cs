@@ -270,6 +270,7 @@ public sealed class SoftwarePageTests
     {
         context.JSInterop.Mode = JSRuntimeMode.Loose;
         context.ComponentFactories.AddStub<MeteorShowerSnapshotPanel>();
+        context.ComponentFactories.AddStub<SmallBodySnapshotPanel>();
         var system = new TestSystemUiService();
         var orbital = new TestOrbitalUiService();
         context.Services.AddSingleton<ICameraAgentSystemUiService>(system);

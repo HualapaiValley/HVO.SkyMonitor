@@ -343,6 +343,7 @@ public class Program
                     metrics.AddMeter(DeploymentLocationTelemetry.MeterName);
                     metrics.AddMeter(LocalAutomationTelemetry.MeterName);
                     metrics.AddMeter(HVO.SkyMonitor.CameraAgent.Common.Orbital.OrbitalElementsTelemetry.MeterName);
+                    metrics.AddMeter(HVO.SkyMonitor.CameraAgent.Common.SmallBodies.SmallBodyRefreshService.MeterName);
                     metrics.AddMeter(HVO.SkyMonitor.CameraAgent.Common.SpaceWeather.SpaceWeatherTelemetry.MeterName);
                     metrics.AddMeter(HVO.SkyMonitor.CameraAgent.Common.Capture.Calibration.CalibrationTelemetry.MeterName);
                     metrics.AddMeter(CameraAgentOperatorTelemetry.InstrumentationName);
@@ -523,6 +524,7 @@ public class Program
         app.MapCameraAgentDeploymentLocationOperationsEndpoints();
         app.MapCameraAgentAutomationOperationsEndpoints();
         app.MapCameraAgentOrbitalOperationsEndpoints();
+        app.MapCameraAgentSmallBodyOperationsEndpoints();
         app.MapCameraAgentTimeDataOperationsEndpoints();
         app.MapCameraAgentSpaceWeatherOperationsEndpoints();
         app.MapCameraAgentScheduleOperationsEndpoints();
