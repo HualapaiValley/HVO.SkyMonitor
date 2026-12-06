@@ -44,7 +44,7 @@ import json
 import os
 import sys
 
-endpoint = next(arg for arg in sys.argv[1:] if arg.startswith("repos/"))
+endpoint = next((arg for arg in sys.argv[1:] if arg.startswith("repos/")), "")
 jobs = endpoint.endswith("/jobs")
 with open(os.environ["STUB_GH_CALL"] + (".jobs" if jobs else ""), "w") as log:
     json.dump(sys.argv[1:], log)
