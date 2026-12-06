@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -87,15 +86,13 @@ public static partial class MeteorShowerSnapshotParser
         }
 
         public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
-            writer.WriteStringValue(value.UtcDateTime);
+            throw new NotSupportedException();
     }
 
     private sealed class ExactEnumConverter<TEnum> : JsonConverter<TEnum> where TEnum : struct, Enum
     {
         private readonly Dictionary<string, TEnum> values = Enum.GetValues<TEnum>()
             .ToDictionary(static value => value.ToString(), StringComparer.Ordinal);
-        private readonly string? alias;
-        private readonly TEnum aliasValue;
 
         public ExactEnumConverter()
         {
@@ -103,8 +100,6 @@ public static partial class MeteorShowerSnapshotParser
 
         public ExactEnumConverter(string alias, TEnum aliasValue)
         {
-            this.alias = alias;
-            this.aliasValue = aliasValue;
             values.Remove(aliasValue.ToString());
             values.Add(alias, aliasValue);
         }
@@ -114,7 +109,6 @@ public static partial class MeteorShowerSnapshotParser
                 ? value : throw new JsonException($"Invalid {typeof(TEnum).Name}.");
 
         public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options) =>
-            writer.WriteStringValue(alias is not null && EqualityComparer<TEnum>.Default.Equals(value, aliasValue)
-                ? alias : value.ToString());
+            throw new NotSupportedException();
     }
 }

@@ -32,7 +32,7 @@ public static class MeteorShowerSolarLongitudeEvaluator
             : longitudeDeg >= start || longitudeDeg <= end;
     }
 
-    /// <summary>Finds the first whole UTC second at or after the nominal solar-longitude crossing in the given civil year.</summary>
+    /// <summary>Finds the earliest nominal solar-longitude crossing that rounds up to a whole UTC second in the given civil year.</summary>
     internal static DateTimeOffset? FindNominalPeakUtc(MeteorShowerRecord shower, int utcYear)
     {
         if (shower.NominalActivity?.PeakSolarLonDeg is not { } peak)
@@ -43,7 +43,9 @@ public static class MeteorShowerSolarLongitudeEvaluator
         var lower = new DateTimeOffset(utcYear, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
         var last = new DateTimeOffset(utcYear, 12, 31, 23, 59, 59, TimeSpan.Zero).ToUnixTimeSeconds();
         var lowerDelta = SignedDelta(LongitudeAt(DateTimeOffset.FromUnixTimeSeconds(lower)), peak);
-        if (lowerDelta == 0)
+        // A crossing in the preceding fractional second also rounds up to this year's first second.
+        if (lowerDelta == 0 || (lowerDelta > 0 && utcYear > 1 &&
+            SignedDelta(LongitudeAt(DateTimeOffset.FromUnixTimeSeconds(lower - 1)), peak) < 0))
         {
             return DateTimeOffset.FromUnixTimeSeconds(lower);
         }

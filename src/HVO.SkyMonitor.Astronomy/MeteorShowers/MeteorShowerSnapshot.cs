@@ -74,10 +74,10 @@ public sealed record MeteorShowerRecord(
     double? GeocentricVelocityKmPerSec,
     string? ParentBodyName,
     ImmutableArray<MeteorShowerAnnualForecast> AnnualForecasts,
-    MeteorShowerNominalActivity? NominalActivity = null);
+    MeteorShowerNominalActivity? NominalActivity);
 
 public sealed record RemovedMeteorShowerTombstone(
-    int IauNumber, string IauCode, string FormerName, string RemovedNote, int? SupersededByIauNumber = null);
+    int IauNumber, string IauCode, string FormerName, string RemovedNote, int? SupersededByIauNumber);
 
 public sealed record MeteorShowerSnapshot(
     string SchemaVersion,
