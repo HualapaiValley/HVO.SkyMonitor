@@ -312,5 +312,93 @@ class AdvisoryContracts(unittest.TestCase):
         print(f"Advisory summary passed {len(cases)} executed success, failure, and cancellation cases.")
 
 
+class SandboxProvisioningContracts(unittest.TestCase):
+    PROFILE = "sudo apparmor_parser --replace /usr/share/apparmor/extra-profiles/bwrap-userns-restrict"
+    START_USER_MANAGER = "sudo systemctl start user@1001.service"
+    INSTALL = ("sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "
+               "bubblewrap busybox-static gcc libc6-dev linux-libc-dev")
+
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.stub = Path(scratch) / "commands"
+        self.stub.write_text("""\
+id() { printf '%s\\n' "${MOCK_UID:-1001}"; }
+uname() { echo Linux; }
+sysctl() {
+    [[ "$*" == '-n kernel.apparmor_restrict_unprivileged_userns' ]] || return 99
+    [[ "$MOCK_RESTRICTION" != absent ]] || return 1
+    echo "$MOCK_RESTRICTION"
+}
+sudo() {
+    printf 'sudo %s\\n' "$*"
+    if [[ "$1" == apparmor_parser ]]; then return "$MOCK_PROFILE_EXIT"; fi
+}
+systemctl() { [[ "$XDG_RUNTIME_DIR" == /run/user/1001 && "$*" == '--user show-environment' ]]; }
+findmnt() { echo "$MOCK_MOUNT"; }
+env() { [[ "$*" == '-i PATH=/usr/bin:/bin /usr/bin/gcc -E -x c -o /dev/null -' ]]; }
+bwrap() { :; }
+busybox() { :; }
+prlimit() { :; }
+gcc() { :; }
+systemd-run() { :; }
+timeout() {
+    printf 'smoke %s\\n' "$*"
+    return "$MOCK_SMOKE_EXIT"
+}
+""")
+
+    def check(self, mode, *, code=0, privileged=(), launches=True, **overrides):
+        env = dict(os.environ, BASH_ENV=str(self.stub), RUNNER_ENVIRONMENT="github-hosted",
+                   MOCK_UID="1001", MOCK_RESTRICTION="1", MOCK_PROFILE_EXIT="0", MOCK_SMOKE_EXIT="0", MOCK_MOUNT="rw,nsdelegate")
+        env.update(overrides)
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts/ci:script-sandbox"), mode], env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        calls = result.stdout.splitlines()
+        self.assertEqual(tuple(line for line in calls if line.startswith("sudo ")), privileged)
+        smoke = [line for line in calls if line.startswith("smoke ")]
+        self.assertEqual(len(smoke), int(launches))
+        if launches:
+            for required in (
+                "10s env -i XDG_RUNTIME_DIR=/run/user/1001 /usr/bin/systemd-run --user --scope",
+                "--property=MemoryMax=67108864 --property=MemorySwapMax=0 --property=TasksMax=16 --property=CPUQuota=50%",
+                "/usr/bin/bwrap --unshare-all --unshare-user --disable-userns --assert-userns-disabled",
+                "--cap-drop ALL", "--remount-ro / -- /bin/sh -c :",
+            ):
+                self.assertIn(required, smoke[0])
+            if privileged:
+                self.assertGreater(calls.index(smoke[0]), calls.index(privileged[-1]))
+        self.assertEqual("prerequisites present" in result.stdout, code == 0)
+        return result.stderr
+
+    def test_hosted_provision_uses_packaged_profile(self):
+        self.check("--provision", privileged=(
+            "sudo apt-get update -qq", self.INSTALL + " apparmor-profiles", self.PROFILE, self.START_USER_MANAGER,
+        ))
+
+    def test_only_restricted_hosted_provision_touches_apparmor(self):
+        self.check("--verify")
+        for overrides in (
+            {"RUNNER_ENVIRONMENT": "self-hosted"}, {"RUNNER_ENVIRONMENT": ""}, {"MOCK_RESTRICTION": "0"},
+            {"MOCK_RESTRICTION": "absent"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.check("--provision", privileged=("sudo apt-get update -qq", self.INSTALL, self.START_USER_MANAGER), **overrides)
+
+    def test_verification_rejects_unavailable_isolation(self):
+        stderr = self.check("--verify", code=1, MOCK_SMOKE_EXIT="1")
+        self.assertIn("could not launch rootless Bubblewrap in a systemd user scope", stderr)
+        self.assertIn("AppArmor userns restriction: 1", stderr)
+        stderr = self.check("--verify", code=1, launches=False, MOCK_MOUNT="rw")
+        self.assertIn("requires a cgroup v2 mount with nsdelegate", stderr)
+
+    def test_provisioning_propagates_failure(self):
+        attempted_profile = ("sudo apt-get update -qq", self.INSTALL + " apparmor-profiles", self.PROFILE)
+        self.check("--provision", code=1, launches=False, privileged=attempted_profile, MOCK_PROFILE_EXIT="1")
+        self.check("--provision", code=1, privileged=(*attempted_profile, self.START_USER_MANAGER), MOCK_SMOKE_EXIT="1")
+        self.check("--provision", code=1, launches=False, MOCK_UID="0")
+
+
 if __name__ == "__main__":
     unittest.main()

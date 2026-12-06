@@ -1,22 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Only the disposable Linux Integration runner uses --provision. Runtime/installer profiles are unchanged.
-case "${1:---verify}" in
-  --provision)
-    # Other qualification runners can share this host's package manager.
-    for attempt in {1..6}; do
-      if sudo apt-get update -qq; then break; fi
-      if [[ "$attempt" == 6 ]]; then exit 1; fi
-      sleep 5
-    done
-    sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends bubblewrap busybox-static gcc libc6-dev linux-libc-dev
-    sudo systemctl start "user@$(id -u).service"
-    ;;
-  --verify) ;;
+mode="${1:---verify}"
+case "$mode" in
+  --verify|--provision) ;;
   *) printf 'Usage: scripts/ci:script-sandbox [--verify|--provision]\n' >&2; exit 2 ;;
 esac
-[[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]] || { echo 'Script qualification requires non-root Linux.' >&2; exit 1; }
+
+runner_uid="$(id -u)"
+[[ "$(uname -s)" == Linux && "$runner_uid" != 0 ]] || { echo 'Script qualification requires non-root Linux.' >&2; exit 1; }
+
+apparmor_userns_restriction() {
+  sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || printf 'unavailable\n'
+}
+
+if [[ "$mode" == --provision ]]; then
+  packages=(bubblewrap busybox-static gcc libc6-dev linux-libc-dev)
+  hosted_bwrap_profile=false
+  if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$(apparmor_userns_restriction)" == 1 ]]; then
+    # Ubuntu 24.04 ships this profile in apparmor-profiles, disabled by default.
+    hosted_bwrap_profile=true
+    packages+=(apparmor-profiles)
+  fi
+  # Other qualification runners can share this host's package manager.
+  for attempt in {1..6}; do
+    if sudo apt-get update -qq; then break; fi
+    if [[ "$attempt" == 6 ]]; then exit 1; fi
+    sleep 5
+  done
+  sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "${packages[@]}"
+  if [[ "$hosted_bwrap_profile" == true ]]; then
+    # Load the package profile into the disposable runner's kernel for this job.
+    sudo apparmor_parser --replace /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+  fi
+  sudo systemctl start "user@${runner_uid}.service"
+fi
 for executable in bwrap busybox prlimit gcc systemd-run; do
   command -v "$executable" >/dev/null || { printf 'Script qualification prerequisite missing: %s\n' "$executable" >&2; exit 1; }
 done
@@ -25,8 +43,24 @@ if ! printf '#include <asm/unistd.h>\n' | env -i PATH=/usr/bin:/bin /usr/bin/gcc
   printf 'Script qualification could not preprocess <asm/unistd.h> with gcc. Install libc6-dev and linux-libc-dev.\n' >&2
   exit 1
 fi
-XDG_RUNTIME_DIR="/run/user/$(id -u)"
-export XDG_RUNTIME_DIR
-systemctl --user show-environment >/dev/null
-findmnt -n -t cgroup2 -o FS-OPTIONS --target /sys/fs/cgroup | tr ',' '\n' | grep -qx nsdelegate
+runner_runtime="/run/user/$runner_uid"
+XDG_RUNTIME_DIR="$runner_runtime" systemctl --user show-environment >/dev/null
+if ! findmnt -n -t cgroup2 -o FS-OPTIONS --target /sys/fs/cgroup | tr ',' '\n' | grep -qx nsdelegate; then
+  printf 'Script qualification requires a cgroup v2 mount with nsdelegate.\n' >&2
+  exit 1
+fi
+# Exercise the launcher as the runner UID with a fixed no-op payload. The Integration
+# probe separately verifies the kernel cgroup budgets and installs the real seccomp policy.
+if ! timeout --kill-after=2s 10s env -i XDG_RUNTIME_DIR="$runner_runtime" \
+  /usr/bin/systemd-run --user --scope --quiet --collect --no-ask-password \
+  --property=MemoryMax=67108864 --property=MemorySwapMax=0 \
+  --property=TasksMax=16 --property=CPUQuota=50% \
+  -- /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --assert-userns-disabled \
+  --die-with-parent --new-session --cap-drop ALL --ro-bind /usr/bin/busybox /bin/sh \
+  --proc /proc --remount-ro /proc --dev-bind /dev/null /dev/null --clearenv --remount-ro / \
+  -- /bin/sh -c ':'; then
+  printf 'Script qualification could not launch rootless Bubblewrap in a systemd user scope (AppArmor userns restriction: %s).\n' \
+    "$(apparmor_userns_restriction)" >&2
+  exit 1
+fi
 printf 'Script sandbox qualification prerequisites present; Integration setup must also execute the complete kernel-policy probe.\n'

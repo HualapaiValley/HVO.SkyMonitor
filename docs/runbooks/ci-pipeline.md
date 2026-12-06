@@ -1266,6 +1266,13 @@ cache. Kestrel fixtures acquire loopback ports from the OS, and Docker fixtures
 use random host ports and per-test resources. The sandbox shard is the sole
 full-matrix consumer that prepares sandbox packages. It verifies existing
 prerequisites first and uses native package-manager locking during installation.
+The verifier launches a rootless Bubblewrap no-op in a systemd user scope and
+reports launcher errors before the test run. When AppArmor restricts unprivileged
+user namespaces on a disposable GitHub-hosted Ubuntu 24.04 runner, provisioning
+loads Ubuntu's packaged `bwrap-userns-restrict` profile from `apparmor-profiles`.
+The system-wide restriction stays enabled. Self-hosted qualification runners use
+their existing host policy. The Integration tests still exercise the full
+sandbox probe and check the kernel-enforced resource and syscall limits.
 
 The CameraAgent pending-model check uses the pinned `dotnet-ef` tool.
 
