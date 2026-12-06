@@ -34,8 +34,9 @@ public sealed partial class CameraAgentBrowserAcceptanceTests
         await WaitForInteractiveShellAsync(page).ConfigureAwait(false);
         await page.GetByText("Local-only Silo", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.GetByText("Active capture storage profile", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
-        await page.GetByText("Awaiting a recent durable capture", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
+        await page.GetByText("Awaiting a recent durable raw capture", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.GetByText("Projected daily storage usage", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
+        await page.GetByText("Awaiting at least one hour of publication history", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.GetByText("Silo filesystem headroom", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.GetByText("Verified restore cache", new() { Exact = true }).WaitForAsync().ConfigureAwait(false);
         await page.Locator("#storage-policy").ClickAsync().ConfigureAwait(false);

@@ -53,18 +53,22 @@
                     }
                     else
                     {
-                        <dd>@(_forecast is null ? "Loading" : _forecast.IsSuccess ? "Awaiting a recent durable capture" : "Unavailable")</dd>
+                        <dd>@(_forecast is null ? "Loading" : _forecast.IsSuccess ? "Awaiting a recent durable raw capture" : "Unavailable")</dd>
                     }
                 </div>
                 <div>
                     <dt>Projected daily storage usage</dt>
                     @if (_forecast?.Value is { ProjectedDailyBytes: { } dailyBytes } estimate)
                     {
-                        <dd>@Bytes(dailyBytes)/day <small>From @estimate.ObservationPeriod.TotalHours.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) hours of local retained payloads</small></dd>
+                        <dd>@(dailyBytes == 0 ? "0 B" : Bytes(dailyBytes))/day <small>From @estimate.ObservationPeriod.TotalHours.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) hours of publication history</small></dd>
+                    }
+                    else if (_forecast is { IsSuccess: true, Value: { } history } && history.ObservationPeriod < TimeSpan.FromHours(1))
+                    {
+                        <dd>Awaiting at least one hour of publication history</dd>
                     }
                     else
                     {
-                        <dd>@(_forecast is null ? "Loading" : _forecast.IsSuccess ? "Awaiting at least one hour of publication history" : "Unavailable")</dd>
+                        <dd>@(_forecast is null ? "Loading" : "Unavailable")</dd>
                     }
                 </div>
             </dl>

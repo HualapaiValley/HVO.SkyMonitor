@@ -10,23 +10,26 @@ public sealed partial class SiloStorageStatus : SiteTimeComponent, IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private CameraAgentSiloOperationsStatus? _status;
     private OperatorUiResult<CameraAgentSiloStorageForecast>? _forecast;
+    private int _loadVersion;
 
     [Parameter] public bool Compact { get; set; }
     [Parameter] public DateTimeOffset RefreshUtc { get; set; }
 
     protected override async Task OnParametersSetAsync()
     {
+        var loadVersion = ++_loadVersion;
         if (SiteServices.GetService<SiloOperatorUiService>() is { } silo)
         {
             var token = _lifetime.Token;
-            var refresh = RefreshUtc;
-            _status = await silo.ReadStatusAsync();
-            if (Compact || _status is null || token.IsCancellationRequested) return;
+            var status = await silo.ReadStatusAsync();
+            if (token.IsCancellationRequested || loadVersion != _loadVersion) return;
+            _status = status;
+            if (Compact || status is null) return;
             _forecast = null;
             try
             {
                 var loaded = await silo.ReadStorageForecastAsync(token);
-                if (!token.IsCancellationRequested && refresh == RefreshUtc)
+                if (!token.IsCancellationRequested && loadVersion == _loadVersion)
                     _forecast = loaded;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)

@@ -184,7 +184,7 @@ public sealed partial class SiloStockStoreTests
             ValueTask.FromResult<IReadOnlyList<SiloRetentionHold>>([]);
 
         ValueTask<SiloDetectionExpiryEvidence> ReadNoDetection(IReadOnlyCollection<string> ids,
-            IReadOnlyDictionary<string, DateTimeOffset> _, CancellationToken cancellationToken)
+            IReadOnlyDictionary<string, DateTimeOffset> _, DateTimeOffset asOfUtc, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             CollectionAssert.AreEqual(new[] { captureId }, ids.ToArray());

@@ -34,23 +34,25 @@ internal sealed partial class SiloCatalogIndex
             SELECT latest_capture.from_utc_ticks,
                 json_extract(p.manifest_json, '$.provenance.captureCondition.windowId'),
                 json_extract(p.manifest_json, '$.provenance.captureCondition.skyCondition'),
-                (SELECT MIN(published_utc_ticks) FROM sample), (SELECT SUM(CAST(length AS REAL)) FROM local_versions)
+                (SELECT MIN(published_utc_ticks) FROM sample), (SELECT COALESCE(SUM(CAST(length AS REAL)), 0.0) FROM local_versions)
             FROM (SELECT 1) LEFT JOIN latest_capture ON 1 = 1
                 LEFT JOIN publications p USING(group_id, revision_id);
             """, ("$from", now.AddDays(-1).UtcTicks), ("$now", now.UtcTicks), ("$store", Binding.StoreId), ("$bucket", Binding.Bucket));
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ||
-            NullableLong(reader, 0) is not { } captured || NullableLong(reader, 3) is not { } earliest)
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             return new(null, null, null, TimeSpan.Zero);
 
-        var profile = policy.FindCaptureProfile(new(NullableString(reader, 1), NullableString(reader, 2)))?.Name;
-        var period = now - FromTicks(earliest);
+        var captured = NullableLong(reader, 0) is { } ticks ? FromTicks(ticks) : (DateTimeOffset?)null;
+        var profile = captured.HasValue
+            ? policy.FindCaptureProfile(new(NullableString(reader, 1), NullableString(reader, 2)))?.Name
+            : null;
+        var period = NullableLong(reader, 3) is { } earliest ? now - FromTicks(earliest) : TimeSpan.Zero;
         long? projected = null;
-        if (period >= TimeSpan.FromHours(1) && !await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false))
+        if (period >= TimeSpan.FromHours(1))
         {
             var scaled = reader.GetDouble(4) / period.TotalDays;
             if (scaled < long.MaxValue) projected = (long)Math.Ceiling(scaled);
         }
-        return new(profile, FromTicks(captured), projected, period);
+        return new(profile, captured, projected, period);
     }
 }

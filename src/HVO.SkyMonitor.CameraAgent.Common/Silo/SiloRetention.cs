@@ -274,7 +274,8 @@ internal sealed class SiloRetention(
                 foreach (var reference in references)
                 {
                     if (reference.NightCaptureId is not { } id || policy.FindCaptureRule(reference).Rule is not { } variant ||
-                        variant.MaximumAgeWithoutDetection is not { } shorter || reference.PublishedUtc is not { } published ||
+                        !variant.SupportsDetectionExpiry || variant.MaximumAgeWithoutDetection is not { } shorter ||
+                        reference.PublishedUtc is not { } published ||
                         now - published < shorter)
                         continue;
                     if (string.Equals(reference.Role, "raw", StringComparison.OrdinalIgnoreCase) &&
@@ -284,7 +285,7 @@ internal sealed class SiloRetention(
                 }
             }
             if (eligible.Count > 0 || rawCaptureTimes.Count > 0)
-                detectionEvidence = await readNoDetection(eligible, rawCaptureTimes, cancellationToken).ConfigureAwait(false);
+                detectionEvidence = await readNoDetection(eligible, rawCaptureTimes, now, cancellationToken).ConfigureAwait(false);
         }
         foreach (var (locator, references) in physical)
         {
@@ -295,12 +296,15 @@ internal sealed class SiloRetention(
                 if (variant is null)
                     return (Rule: FindPolicy(reference, locator.Key, configured), Profile: profile, reference.PublishedUtc,
                         Accelerated: false, TimeLapseHeld: false);
-                var captureId = variant.MaximumAgeWithoutDetection is not null && RetentionOrder(locator.Key) == 0
+                var captureId = variant.MaximumAgeWithoutDetection is not null && variant.SupportsDetectionExpiry && RetentionOrder(locator.Key) == 0
                     ? reference.NightCaptureId : null;
-                var timeLapseHeld = captureId is not null && string.Equals(reference.Role, "raw", StringComparison.OrdinalIgnoreCase) &&
-                    (reference.CaptureStartedUtc is null || detectionEvidence?.TimeLapseSources.Contains(captureId) == true);
-                var accelerated = captureId is not null && detectionEvidence?.NoDetection.Contains(captureId) == true &&
+                var shorten = captureId is not null && detectionEvidence?.NoDetection.Contains(captureId) == true &&
                     CanShorten(variant, reference.PublishedUtc, now);
+                var timeLapseHeld = captureId is not null && string.Equals(reference.Role, "raw", StringComparison.OrdinalIgnoreCase) &&
+                    (detectionEvidence?.UnfrozenTimeLapseSources.Contains(captureId) == true ||
+                        (shorten && (reference.CaptureStartedUtc is null ||
+                            reference.CaptureStartedUtc >= detectionEvidence?.AutomaticTimeLapseCutoff)));
+                var accelerated = shorten && !timeLapseHeld;
                 var age = accelerated ? variant.MaximumAgeWithoutDetection!.Value : variant.MaximumAge;
                 return (Rule: new SiloRoleRetention(variant.Role, age, AllowLastCopyExpiry: true), Profile: profile,
                     reference.PublishedUtc, Accelerated: accelerated, TimeLapseHeld: timeLapseHeld);

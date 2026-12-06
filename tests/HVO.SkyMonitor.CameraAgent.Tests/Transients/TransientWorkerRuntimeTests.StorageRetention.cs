@@ -8,6 +8,8 @@ using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.Silo;
 using HVO.SkyMonitor.CameraAgent.Common.TimeLapses;
 using HVO.SkyMonitor.CameraAgent.Common.Transients;
+using HVO.SkyMonitor.Processing;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 
@@ -15,6 +17,93 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Transients;
 
 public sealed partial class TransientWorkerRuntimeTests
 {
+    [TestMethod]
+    public async Task PendingAndFinalizedTransientWindowsKeepTheirRegularRetentionAge()
+    {
+        var token = CancellationToken.None;
+        var root = Directory.CreateTempSubdirectory("transient-retention").FullName;
+        try
+        {
+            var epoch = new DateTimeOffset(2025, 1, 15, 8, 1, 0, TimeSpan.Zero);
+            var clock = new SiloTestClock(epoch.AddMinutes(1));
+            var location = DeploymentLocationSnapshot.Create("fixture", 1, "fixture", null, epoch.AddDays(-2), null,
+                35.347, -113.878, 0, "America/Phoenix");
+            var locations = new Mock<IDeploymentLocationStore>();
+            locations.SetupGet(store => store.Active).Returns(location);
+            locations.Setup(store => store.Resolve(location.ToProvenance(), It.IsAny<DateTimeOffset?>())).Returns(location);
+            var configuration = CreateConfiguration(CreateOneFrameScenario(epoch, offsetSeconds: 25)) with { DeploymentLocation = location };
+            using var provider = CreateProvider(root, timeProvider: clock, optionalMaximumPendingCount: 150,
+                configureServices: services => services.AddSingleton(locations.Object));
+            provider.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(configuration);
+            await StageVirtualFramesAsync(provider, configuration, epoch, frameCount: 11, firstDistinctByte: 0).ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+            var detector = provider.GetRequiredService<TransientWorkerService>();
+            for (var i = 0; i < 11; i++) Assert.IsTrue(await detector.ProcessFrameAsync(token).ConfigureAwait(false));
+
+            var runtime = provider.GetRequiredService<SqliteTransientRuntimeStore>();
+            var outcomes = await runtime.ReadRecentCaptureOutcomesAsync(11, token).ConfigureAwait(false);
+            var center = outcomes.Single(static outcome => outcome.CandidateCount > 0).CaptureSequence;
+            Assert.AreEqual(6L, center);
+            var neighbors = new[] { center - 2, center - 1, center + 1, center + 2 };
+            var unrelated = center + 3;
+            var captureIds = outcomes.ToDictionary(static outcome => outcome.CaptureSequence,
+                static outcome => outcome.CaptureId.ToString("N"));
+            foreach (var sequence in neighbors.Append(unrelated))
+            {
+                var outcome = outcomes.Single(item => item.CaptureSequence == sequence);
+                Assert.AreEqual("completed", outcome.WorkState);
+                Assert.AreEqual("completed", outcome.FrameState);
+                Assert.AreEqual(TransientCandidateExtractionReasonCodes.NoCandidate, outcome.Reason);
+            }
+            using var database = new SqliteConnection($"Data Source={Path.Combine(root, "journal", "raw-ingress.db")}");
+            await database.OpenAsync(token).ConfigureAwait(false);
+            Assert.AreEqual("pending", await ScalarStringAsync(database, "SELECT state FROM transient_worker_candidates;").ConfigureAwait(false));
+
+            clock.Advance(TimeSpan.FromMinutes(10));
+            await StageVirtualFramesAsync(provider, configuration, epoch.AddSeconds(55), frameCount: 100, firstDistinctByte: 11)
+                .ConfigureAwait(false);
+            await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
+            var retention = provider.GetRequiredService<ICameraAgentSiloRetention>();
+            await retention.SetPolicyAsync(new(false, [], [new("night",
+                [new("raw", TimeSpan.FromDays(30), MaximumAgeWithoutDetection: TimeSpan.Zero)], SkyConditions: ["Night"])]),
+                token).ConfigureAwait(false);
+            var storage = provider.GetRequiredService<SiloInstalledStorage>();
+            var locators = new Dictionary<long, SiloExactLocator>();
+            foreach (var sequence in neighbors.Append(unrelated))
+            {
+                var admission = Assert.ContainsSingle(await storage.Index.ReadRevisionsAsync(captureIds[sequence], token).ConfigureAwait(false));
+                var capture = await storage.Catalog.ReopenAsync(admission.GroupId, admission.RevisionId, token).ConfigureAwait(false);
+                var raw = capture.Items.Single(static item => item.Role.Kind == SiloIdentityKind.Member &&
+                    item.Role.Revision != SiloArtifactStorage.RawEvidenceRevision);
+                Assert.IsNotNull(raw.ServedFrom);
+                locators.Add(sequence, raw.ServedFrom);
+            }
+
+            await AssertRetentionAsync([center + 1, center + 2]).ConfigureAwait(false);
+            Assert.IsTrue(await detector.ProcessCandidateAsync(token).ConfigureAwait(false));
+            Assert.AreEqual(1L, await ScalarAsync(database, """
+                SELECT COUNT(*) FROM transient_candidates
+                WHERE phase = 'finalized' AND source_hold_released = 1;
+                """).ConfigureAwait(false));
+            await AssertRetentionAsync(neighbors).ConfigureAwait(false);
+
+            async Task AssertRetentionAsync(long[] protectedSequences)
+            {
+                var evidence = await runtime.ReadCompletedNoDetectionAsync(
+                    protectedSequences.Append(unrelated).Select(sequence => captureIds[sequence]).ToArray(), token).ConfigureAwait(false);
+                Assert.AreEqual(captureIds[unrelated], Assert.ContainsSingle(evidence));
+                var plan = await retention.DryRunAsync(clock.GetUtcNow(), false, token).ConfigureAwait(false);
+                foreach (var sequence in protectedSequences)
+                    Assert.AreEqual("within-policy", Decision(sequence), $"Capture {sequence} should retain its regular age.");
+                Assert.AreEqual("expire-role", Decision(unrelated));
+
+                string Decision(long sequence) => plan.Single(item =>
+                    item.Key == locators[sequence].Key && item.Version == locators[sequence].VersionId).Decision;
+            }
+        }
+        finally { Cleanup(root); }
+    }
+
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
@@ -44,9 +133,9 @@ public sealed partial class TransientWorkerRuntimeTests
             await SiloInfrastructureFixture.SettleRawAdmissionsAsync(provider, token).ConfigureAwait(false);
 
             var retention = provider.GetRequiredService<ICameraAgentSiloRetention>();
-            await retention.SetPolicyAsync(new(false, [], [new("night",
-                [new("raw", TimeSpan.FromDays(30), MaximumAgeWithoutDetection: TimeSpan.Zero)], SkyConditions: ["Night"])]),
-                token).ConfigureAwait(false);
+            var nightPolicy = new CameraAgentSiloRetentionPolicy(false, [], [new("night",
+                [new("raw", TimeSpan.FromDays(30), MaximumAgeWithoutDetection: TimeSpan.Zero)], SkyConditions: ["Night"])]);
+            await retention.SetPolicyAsync(nightPolicy, token).ConfigureAwait(false);
             var storage = provider.GetRequiredService<SiloInstalledStorage>();
             var runtime = provider.GetRequiredService<ITransientRuntimeManagement>();
             var capture = (await runtime.ReadRecentCaptureOutcomesAsync(5, token).ConfigureAwait(false))
@@ -95,11 +184,24 @@ public sealed partial class TransientWorkerRuntimeTests
 
             await videos.CompleteAsync(job.JobId, CameraAgentTimeLapseState.Failed, "fixture-complete", null, token).ConfigureAwait(false);
             Assert.AreEqual(automaticTimeLapses ? "held-reference" : "expire-role", await DecisionAsync().ConfigureAwait(false));
-            clock.Advance(TimeSpan.FromDays(11));
-            Assert.AreEqual("expire-role", await DecisionAsync().ConfigureAwait(false));
+            var future = clock.GetUtcNow().AddDays(11);
+            Assert.AreEqual("expire-role", await DecisionAsync(future).ConfigureAwait(false));
+            Assert.AreEqual("expire-role", Decision(await retention.PreviewAsync(new(future, false, nightPolicy), token).ConfigureAwait(false)));
 
-            async Task<string> DecisionAsync() => (await retention.DryRunAsync(clock.GetUtcNow(), false, token).ConfigureAwait(false))
-                .Single(item => item.Key == locator.Key && item.Version == locator.VersionId).Decision;
+            var regularAge = nightPolicy with
+            {
+                CaptureProfiles = [new("night",
+                    [new("raw", TimeSpan.FromHours(1), MaximumAgeWithoutDetection: TimeSpan.Zero)], SkyConditions: ["Night"])]
+            };
+            await retention.SetPolicyAsync(regularAge, token).ConfigureAwait(false);
+            Assert.AreEqual("expire-role", await DecisionAsync(clock.GetUtcNow().AddHours(2)).ConfigureAwait(false),
+                "The automatic lookback cannot extend the regular age.");
+
+            async Task<string> DecisionAsync(DateTimeOffset? asOfUtc = null) =>
+                Decision(await retention.DryRunAsync(asOfUtc ?? clock.GetUtcNow(), false, token).ConfigureAwait(false));
+
+            string Decision(IReadOnlyList<CameraAgentSiloRetentionCandidate> plan) =>
+                plan.Single(item => item.Key == locator.Key && item.Version == locator.VersionId).Decision;
         }
         finally { Cleanup(root); }
     }

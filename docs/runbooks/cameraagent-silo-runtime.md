@@ -574,17 +574,21 @@ copies eligible after 15 minutes.
 
 The shorter age requires verified night admission and a completed edge
 transient scan with no candidate, after that frame leaves the detector's
-rolling history. Any candidate, including one later rejected, preserves the
-regular age. Pending, skipped, failed, unavailable, or missing scan evidence
+rolling history. Every frame used by a candidate, including one later rejected,
+preserves the regular age. This covers its recorded source frames and the five-frame
+causal and centered evidence window from two captures before the target to two
+after it. Pending, skipped, failed, unavailable, or missing scan evidence
 also preserves the regular age. Include the shorter rules in the profile that
 wins schedule precedence. CameraAgent applies the shorter age only to Silo's
-full-size payload class. Preview and evidence rules use their own ages.
+full-size raw, calibrated, and combined payloads. Specify a full-size media type
+when selecting a variant by name. Preview and evidence rules use their own ages.
 
 Durable raw admission and all exact-source holds still apply. A detection-gated
 raw rule also waits for unfrozen time-lapse jobs that cover the capture. While
-automatic time-lapse generation is enabled, it preserves the supported
+automatic time-lapse generation is enabled, early expiry respects the supported
 backfill lookback, the longest reporting period and processing allowance, and
-the source reader's one-minute predecessor window. Keep the regular raw age
+the source reader's one-minute predecessor window. The automatic lookback only
+limits early expiry. Keep the regular raw age
 long enough for the time-lapse and replay history you need. A capture can be
 irreversibly expired when those limits and holds release. Review the dry run
 before enabling expiry. Silo records early expiry under the selected profile
@@ -593,7 +597,8 @@ with the `no-detection` reason.
 **Storage & retention** shows the capture profile applied to the latest
 durable capture and its timestamp. The daily projection scales up to 24 hours
 of sampled local retained payloads to a 24-hour rate, with a one-hour minimum
-sample. It counts distinct active local versions and excludes archive copies,
+sample. It can show a rate without a recent raw capture and shows `0 B/day`
+when the sample contains no retained local payloads. It counts distinct active local versions and excludes archive copies,
 manifests, staging, and filesystem overhead. Recent retention, outages, and
 cadence changes affect the estimate.
 

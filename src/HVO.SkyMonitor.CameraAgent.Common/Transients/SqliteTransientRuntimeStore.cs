@@ -344,8 +344,13 @@ internal sealed class SqliteTransientRuntimeStore : ITransientRuntimeManagement,
             WHERE raw.state = 'committed' AND work.state = 'completed' AND frame.state = 'completed'
                 AND frame.causal_succeeded = 1 AND frame.failure_reason = $noCandidate
                 AND NOT EXISTS (
-                    SELECT 1 FROM transient_worker_candidates candidate
-                    WHERE candidate.target_raw_capture_row_id = raw.raw_capture_row_id);
+                    SELECT 1 FROM transient_candidate_sources source
+                    WHERE source.raw_capture_row_id = raw.raw_capture_row_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM raw_captures target
+                    JOIN transient_worker_candidates candidate ON candidate.target_raw_capture_row_id = target.raw_capture_row_id
+                    WHERE target.agent_id = raw.agent_id
+                        AND target.capture_sequence BETWEEN raw.capture_sequence - 2 AND raw.capture_sequence + 2);
             """;
         command.Parameters.AddWithValue("$captures", JsonSerializer.Serialize(captureIds));
         command.Parameters.AddWithValue("$noCandidate", TransientCandidateExtractionReasonCodes.NoCandidate);

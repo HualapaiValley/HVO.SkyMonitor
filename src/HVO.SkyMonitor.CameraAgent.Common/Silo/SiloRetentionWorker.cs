@@ -237,11 +237,12 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
     }
 
     private async ValueTask<SiloDetectionExpiryEvidence> ReadDetectionExpiryEvidenceAsync(IReadOnlyCollection<string> captureIds,
-        IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var negatives = await services.GetRequiredService<SqliteTransientRuntimeStore>()
             .ReadCompletedNoDetectionAsync(captureIds, cancellationToken).ConfigureAwait(false);
-        var protectedSources = new HashSet<string>(StringComparer.Ordinal);
+        var unfrozenSources = new HashSet<string>(StringComparer.Ordinal);
+        DateTimeOffset? automaticCutoff = null;
         if (rawCaptureTimes.Count > 0)
         {
             var videos = services.GetRequiredService<SqliteTimeLapseStore>();
@@ -249,15 +250,16 @@ internal sealed partial class SiloRetentionWorker(SiloInstalledStorage storage, 
             // One reporting period can span up to 48 hours, plus up to one day of processing settle time.
             var lookback = TimeSpan.FromDays(LocalAutomationWindowPlanner.MaximumLookbackDays + 3) +
                 TimeLapseSourceReader.PredecessorLookback;
-            var cutoff = options.Value.TimeLapses.Enabled ? clock.GetUtcNow() - lookback : DateTimeOffset.MaxValue;
+            if (options.Value.TimeLapses.Enabled)
+                automaticCutoff = now - DateTimeOffset.MinValue < lookback ? DateTimeOffset.MinValue : now - lookback;
             foreach (var (id, exposure) in rawCaptureTimes)
             {
-                if (exposure >= cutoff || unfrozen.Any(window =>
+                if (unfrozen.Any(window =>
                     exposure >= window.StartUtc - TimeLapseSourceReader.PredecessorLookback && exposure < window.EndUtc))
-                    protectedSources.Add(id);
+                    unfrozenSources.Add(id);
             }
         }
-        return new(negatives, protectedSources);
+        return new(negatives, unfrozenSources, automaticCutoff);
     }
 
     private async ValueTask ReclaimSatelliteWorkAsync(string root, CameraAgentControlStore? controls, CancellationToken cancellationToken)

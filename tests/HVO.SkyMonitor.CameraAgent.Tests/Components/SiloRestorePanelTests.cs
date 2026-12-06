@@ -132,6 +132,66 @@ public sealed class SiloRestorePanelTests
     }
 
     [TestMethod]
+    [DataRow(null, "Awaiting at least one hour of publication history")]
+    [DataRow(0L, "0 B/day")]
+    [DataRow(1024L, "1.0 KiB/day")]
+    public void StoragePanelReportsForecastIndependentlyOfRecentRawCapture(long? dailyBytes, string expected)
+    {
+        using var context = new BunitContext();
+        var operations = new Mock<ICameraAgentSiloOperations>();
+        operations.Setup(service => service.ReadStatus()).Returns(new CameraAgentSiloOperationsStatus(
+            "local-only", "silo-ready", true, "silo-ready", null, 0, 0, 1024, 32, 0, 1024,
+            "idle", null, new("disabled", null), []));
+        var retention = new Mock<ICameraAgentSiloRetention>();
+        retention.SetupGet(service => service.Ready).Returns(true);
+        var period = dailyBytes.HasValue ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(30);
+        retention.Setup(service => service.ReadStorageForecastAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CameraAgentSiloStorageForecast(null, null, dailyBytes, period));
+        ConfigureSiloUi(context, operations.Object, retention.Object);
+
+        var panel = context.Render<SiloStorageStatus>();
+
+        panel.WaitForAssertion(() =>
+        {
+            var facts = panel.Find(".silo-status").TextContent;
+            StringAssert.Contains(facts, "Awaiting a recent durable raw capture", StringComparison.Ordinal);
+            StringAssert.Contains(facts, expected, StringComparison.Ordinal);
+        });
+    }
+
+    [TestMethod]
+    public void StoragePanelIgnoresOlderForecastWithTheSameRefreshTime()
+    {
+        using var context = new BunitContext();
+        var now = new DateTimeOffset(2026, 12, 6, 4, 0, 0, TimeSpan.Zero);
+        var operations = new Mock<ICameraAgentSiloOperations>();
+        operations.Setup(service => service.ReadStatus()).Returns(new CameraAgentSiloOperationsStatus(
+            "local-only", "silo-ready", true, "silo-ready", null, 0, 0, 1024, 32, 0, 1024,
+            "idle", null, new("disabled", null), []));
+        var older = new TaskCompletionSource<CameraAgentSiloStorageForecast>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retention = new Mock<ICameraAgentSiloRetention>();
+        retention.SetupGet(service => service.Ready).Returns(true);
+        retention.SetupSequence(service => service.ReadStorageForecastAsync(It.IsAny<CancellationToken>()))
+            .Returns(new ValueTask<CameraAgentSiloStorageForecast>(older.Task))
+            .ReturnsAsync(new CameraAgentSiloStorageForecast("new-profile", now, 1024, TimeSpan.FromHours(24)));
+        ConfigureSiloUi(context, operations.Object, retention.Object);
+
+        var panel = context.Render<SiloStorageStatus>(p => p.Add(component => component.RefreshUtc, now));
+        retention.Verify(service => service.ReadStorageForecastAsync(It.IsAny<CancellationToken>()), Times.Once);
+        panel.Render(p => p.Add(component => component.RefreshUtc, now));
+        panel.WaitForAssertion(() => StringAssert.Contains(panel.Markup, "new-profile", StringComparison.Ordinal));
+
+        var renders = panel.RenderCount;
+        older.SetResult(new("old-profile", now, 2048, TimeSpan.FromHours(24)));
+        panel.WaitForAssertion(() =>
+        {
+            Assert.IsGreaterThan(renders, panel.RenderCount);
+            StringAssert.Contains(panel.Markup, "new-profile", StringComparison.Ordinal);
+            Assert.DoesNotContain("old-profile", panel.Markup, StringComparison.Ordinal);
+        });
+    }
+
+    [TestMethod]
     public async Task RestoreProgressAfterDisposalCompletesWithoutRendering()
     {
         using var context = new BunitContext();

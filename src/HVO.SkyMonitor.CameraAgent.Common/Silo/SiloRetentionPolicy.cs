@@ -29,7 +29,15 @@ internal sealed record SiloCaptureCondition(string? WindowId = null, string? Sky
 }
 
 internal sealed record SiloCaptureVariantRetention(string Role, [property: JsonRequired] TimeSpan MaximumAge,
-    string? MediaType = null, string? Variant = null, TimeSpan? MaximumAgeWithoutDetection = null);
+    string? MediaType = null, string? Variant = null, TimeSpan? MaximumAgeWithoutDetection = null)
+{
+    internal bool SupportsDetectionExpiry =>
+        (Role.Equals("raw", StringComparison.OrdinalIgnoreCase) || Role.Equals("calibrated", StringComparison.OrdinalIgnoreCase) ||
+            Role.Equals("combined", StringComparison.OrdinalIgnoreCase)) &&
+        (MediaType is { } mediaType
+            ? SiloArtifactStorage.RetentionClass(mediaType, StringComparison.OrdinalIgnoreCase) == SiloRetentionClass.Full
+            : Variant is null);
+}
 
 internal sealed record SiloCaptureRetentionProfile(string Name, IReadOnlyList<SiloCaptureVariantRetention> Variants,
     IReadOnlyList<string>? WindowIds = null, IReadOnlyList<string>? SkyConditions = null);
@@ -71,6 +79,12 @@ internal sealed record SiloRetentionPolicy(bool ExpiryHeld, IReadOnlyList<SiloRo
             string.Equals(variant.Role, "manifest", StringComparison.OrdinalIgnoreCase))) == true)
         {
             throw new ArgumentException("Capture profile variants cannot use the 'manifest' role.", nameof(CaptureProfiles));
+        }
+        if (CaptureProfiles?.Any(static profile => profile.Variants.Any(static variant =>
+            variant.MaximumAgeWithoutDetection.HasValue && !variant.SupportsDetectionExpiry)) == true)
+        {
+            throw new ArgumentException("A detection-gated age requires a raw, calibrated or combined full-size rule. A named variant must specify a full-size media type.",
+                nameof(CaptureProfiles));
         }
     }
 
@@ -183,10 +197,12 @@ internal sealed record SiloRetentionReference(SiloObjectIdentity Identity, strin
         ? CaptureId : null;
 }
 
-internal sealed record SiloDetectionExpiryEvidence(IReadOnlySet<string> NoDetection, IReadOnlySet<string> TimeLapseSources);
+internal sealed record SiloDetectionExpiryEvidence(IReadOnlySet<string> NoDetection, IReadOnlySet<string> UnfrozenTimeLapseSources,
+    DateTimeOffset? AutomaticTimeLapseCutoff = null);
 
 internal delegate ValueTask<SiloDetectionExpiryEvidence> SiloNoDetectionReader(
-    IReadOnlyCollection<string> captureIds, IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, CancellationToken cancellationToken);
+    IReadOnlyCollection<string> captureIds, IReadOnlyDictionary<string, DateTimeOffset> rawCaptureTimes, DateTimeOffset now,
+    CancellationToken cancellationToken);
 
 internal sealed record SiloRetentionCandidate(SiloExactLocator Locator, IReadOnlyList<SiloRetentionReference> References,
     string Decision, bool AuthorizesRoleExpiry = false)

@@ -37,8 +37,8 @@ public sealed partial class SiloRetentionTests
 
         var reads = 0;
         ValueTask<SiloDetectionExpiryEvidence> Unstable(IReadOnlyCollection<string> ids,
-            IReadOnlyDictionary<string, DateTimeOffset> exposures, CancellationToken ct) =>
-            ++reads == 1 ? Negative(ids, exposures, ct) : ValueTask.FromResult(new SiloDetectionExpiryEvidence(
+            IReadOnlyDictionary<string, DateTimeOffset> exposures, DateTimeOffset asOfUtc, CancellationToken ct) =>
+            ++reads == 1 ? Negative(ids, exposures, asOfUtc, ct) : ValueTask.FromResult(new SiloDetectionExpiryEvidence(
                 new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal)));
         Assert.AreEqual("no-eligible-versions", await retention.SweepAsync(true, NoHolds, null, token,
             select: locator => locator == target, readNoDetection: Unstable).ConfigureAwait(false));
@@ -58,15 +58,47 @@ public sealed partial class SiloRetentionTests
             (await silo.Index.ReadRetentionPolicyAsync(token).ConfigureAwait(false)).CaptureProfiles!).Variants).MaximumAgeWithoutDetection);
 
         ValueTask<SiloDetectionExpiryEvidence> Negative(IReadOnlyCollection<string> ids,
-            IReadOnlyDictionary<string, DateTimeOffset> exposures, CancellationToken cancellationToken)
+            IReadOnlyDictionary<string, DateTimeOffset> exposures, DateTimeOffset asOfUtc, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Assert.AreEqual(silo.Clock.GetUtcNow(), asOfUtc);
             Assert.DoesNotContain(daytime.GroupId, ids);
             Assert.DoesNotContain(unknown.GroupId, ids);
             Assert.AreEqual(negative.FromUtc, exposures[negative.GroupId]);
             return ValueTask.FromResult(new SiloDetectionExpiryEvidence(new HashSet<string>(StringComparer.Ordinal) { negative.GroupId },
                 new HashSet<string>(StringComparer.Ordinal)));
         }
+    }
+
+    [TestMethod]
+    public async Task StorageForecastUsesNonRawPublicationsAndReportsZeroAfterPayloadExpiry()
+    {
+        var token = TestContext.CancellationToken;
+        using var silo = await SiloHarness.CreateAsync().ConfigureAwait(false);
+        var draft = SiloDrafts.Capture(silo.Payloads, 1);
+        var preview = draft.Members[1];
+        await silo.PublishAsync(draft with { Members = [preview] }).ConfigureAwait(false);
+        var retention = OpenForFixture(silo);
+        await retention.SetPolicyAsync(new(false, [new("preview", TimeSpan.Zero, AllowLastCopyExpiry: true)]), token).ConfigureAwait(false);
+        await silo.CatchUpAsync().ConfigureAwait(false);
+
+        var recent = await silo.Index.ReadStorageForecastAsync(draft.PublishedUtc.AddMinutes(30), token).ConfigureAwait(false);
+        Assert.IsNull(recent.CaptureUtc);
+        Assert.IsNull(recent.ActiveProfile);
+        Assert.IsNull(recent.ProjectedDailyBytes);
+        Assert.AreEqual(TimeSpan.FromMinutes(30), recent.ObservationPeriod);
+
+        var now = draft.PublishedUtc.AddHours(1);
+        silo.Clock.Advance(now - silo.Clock.GetUtcNow());
+        var estimate = await silo.Index.ReadStorageForecastAsync(now, token).ConfigureAwait(false);
+        Assert.IsNull(estimate.CaptureUtc);
+        Assert.IsNull(estimate.ActiveProfile);
+        Assert.AreEqual(24 * preview.Length, estimate.ProjectedDailyBytes);
+
+        Assert.AreEqual("deleted", await SweepAsync(retention, token).ConfigureAwait(false));
+        estimate = await silo.Index.ReadStorageForecastAsync(now, token).ConfigureAwait(false);
+        Assert.AreEqual(TimeSpan.FromHours(1), estimate.ObservationPeriod);
+        Assert.AreEqual(0L, estimate.ProjectedDailyBytes);
     }
 
     [TestMethod]

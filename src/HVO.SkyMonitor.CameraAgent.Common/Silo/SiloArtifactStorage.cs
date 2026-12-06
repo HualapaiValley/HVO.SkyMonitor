@@ -492,7 +492,8 @@ internal sealed class SiloArtifactStorage(SiloInstalledStorage storage, TimeProv
 
     private static string? LowerHex(string? sha256) => sha256 is null ? null : SiloCenteredViews.LowerHex(sha256);
 
-    private static SiloRetentionClass RetentionClass(string mediaType) => mediaType.StartsWith("image/", StringComparison.Ordinal)
-        ? SiloRetentionClass.Display : mediaType == "application/json" || mediaType.EndsWith("+json", StringComparison.Ordinal)
+    internal static SiloRetentionClass RetentionClass(string mediaType, StringComparison comparison = StringComparison.Ordinal) =>
+        mediaType.StartsWith("image/", comparison) ? SiloRetentionClass.Display :
+        mediaType.Equals("application/json", comparison) || mediaType.EndsWith("+json", comparison)
             ? SiloRetentionClass.Metadata : SiloRetentionClass.Full;
 }
