@@ -205,7 +205,7 @@
         "required": true
       },
       {
-        "type": "ScenePresentationLayer",
+        "type": "SceneStylePresentationLayerV1",
         "id": "ScenePresentation",
         "order": 70,
         "options": {
@@ -231,13 +231,25 @@
         }
       },
       {
-        "type": "EnvironmentPresentationLayer",
+        "type": "FrameFactsPresentationLayerV1",
         "id": "EnvironmentPresentation",
         "order": 72,
         "options": {
           "widthPixels": 1936,
           "heightPixels": 1216,
-          "stackPreviewVariant": "combined-preview"
+          "stackPreviewVariant": "combined-preview",
+          "environmentalKinds": [
+            "AirTemperature",
+            "RelativeHumidity",
+            "AtmosphericPressure",
+            "WindSpeed",
+            "RainState",
+            "CloudCover"
+          ],
+          "topLeftTemplate": "CAPTURE {{capture.sequence}}\n{{capture.width}} \u00D7 {{capture.height}} PIXELS\nUTC {{time.captureLegacyUtc}}",
+          "topRightTemplate": "ACQUISITION\nSCHEDULE {{acquisition.scheduleProfile}}\nEXPOSURE {{acquisition.exposureSeconds|fixed3}} S\nGAIN {{acquisition.gain|fixed3}}\nOFFSET {{acquisition.offset|fixed1}}\nSETPOINT {{acquisition.sensorSetpointC|fixed1}} C",
+          "bottomLeftTemplate": "ENVIRONMENT\nAirTemperature {{environment.airTemperature}} C\nRelativeHumidity {{environment.relativeHumidity}} %\nAtmosphericPressure {{environment.atmosphericPressure}} Pa\nWindSpeed {{environment.windSpeed}} m/s\nRainState {{environment.rainState}} TRUE/FALSE\nCloudCover {{environment.cloudCover}} fraction [0,1]",
+          "bottomRightTemplate": "LINEAGE\nCATALOG {{lineage.catalog.name}} {{lineage.catalog.version}}\nCALIBRATION {{lineage.calibration.version}} / {{lineage.calibration.shortHash}}\nSTACK {{stack.count}} {{stack.integrationSeconds|fixed3}} S\nPROFILE {{lineage.processing.version}} / {{lineage.processing.shortHash}}"
         },
         "dependsOn": [
           "ProjectedScene",
@@ -252,7 +264,12 @@
         "type": "OverlayManifest",
         "id": "OverlayManifest",
         "order": 80,
-        "options": {},
+        "options": {
+          "useSceneStyle": true,
+          "useRichFrameFacts": true,
+          "environmentFactsVariant": "presentation-metadata-facts-v3",
+          "environmentVariant": "environment-layer-v2"
+        },
         "dependsOn": [
           "CombinedPreview",
           "ScenePresentation",
@@ -268,7 +285,11 @@
         "id": "PresentationMaterializer",
         "order": 81,
         "options": {
-          "outputVariant": "installer-annotated-preview"
+          "outputVariant": "installer-annotated-preview",
+          "useSceneStyle": true,
+          "useRichFrameFacts": true,
+          "environmentFactsVariant": "presentation-metadata-facts-v3",
+          "environmentVariant": "environment-layer-v2"
         },
         "dependsOn": [
           "CombinedPreview",

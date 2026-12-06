@@ -190,9 +190,9 @@ public sealed class FrameFactsPresentationTests
         Assert.IsFalse(document.RootElement.TryGetProperty("richText", out _));
         Assert.AreEqual(payload.ContentIdentitySha256, PresentationLayerPayloadJson.Parse(bytes).Payload!.ContentIdentitySha256);
         Assert.IsEmpty(ProcessingNodeOptionsCatalog.BuiltIn.Upgrades.Where(static upgrade =>
-            upgrade.StepAlias == "EnvironmentPresentationLayer"));
-        Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.Described,
-            ProcessingNodeOptionsCatalog.BuiltIn.Resolve("EnvironmentPresentationLayer", PresentationLayerProducers.MetadataProducerVersion).Status);
+            upgrade.StepAlias == "FrameFactsPresentationLayerV1"));
+        Assert.AreEqual(ProcessingNodeOptionsResolutionStatus.UnsupportedVersion,
+            ProcessingNodeOptionsCatalog.BuiltIn.Resolve(FrameFactsPresentation.StepAlias, PresentationLayerProducers.MetadataProducerVersion).Status);
     }
 
     [TestMethod]

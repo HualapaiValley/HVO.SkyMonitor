@@ -63,11 +63,11 @@ public sealed class ProcessingNodeOptionsShippedPipelineTests
         var plan = SharedPlan(await LoadAsync(W6).ConfigureAwait(false));
         var scene = plan.Nodes.Single(static node => node.Definition.Id == "scene-presentation").Definition;
         var descriptor = ProcessingNodeOptionsCatalog.BuiltIn.Resolve(scene.StepAlias, scene.StepVersion).Descriptor!;
-        var stepDefaults = new ScenePresentationLayerProcessingStepOptions();
+        var stepDefaults = new SceneStylePresentationStepOptions();
 
         var decoded = ProcessingNodeOptionsCodec.Decode(descriptor, scene.EffectiveOptions);
 
-        Assert.AreSame(ProcessingNodeOptionsDescriptors.ScenePresentationLayer, descriptor);
+        Assert.AreSame(SceneStylePresentation.Descriptor, descriptor);
         var expectedColor = new PresentationColor(
             stepDefaults.ConstellationLineRed, stepDefaults.ConstellationLineGreen, stepDefaults.ConstellationLineBlue);
         Assert.AreEqual(expectedColor, descriptor.Find("constellationLineColor")!.DefaultValue.AsColor());
@@ -142,7 +142,7 @@ public sealed class ProcessingNodeOptionsShippedPipelineTests
         var edited = WithSceneMember(await LoadAsync(W6).ConfigureAwait(false), member, token);
 
         var descriptorAccepts = ProcessingNodeOptionsCodec.Decode(
-            ProcessingNodeOptionsDescriptors.ScenePresentationLayer, SceneOptions(edited)).IsValid;
+            SceneStylePresentation.Descriptor, SceneOptions(edited)).IsValid;
 
         Assert.AreEqual(BinderAccepts(edited), descriptorAccepts, $"{member}={token}");
     }
@@ -150,26 +150,22 @@ public sealed class ProcessingNodeOptionsShippedPipelineTests
     [TestMethod]
     [DataRow("-30.01")]
     [DataRow("30.01")]
-    public async Task MagnitudeEditorUsesDeclaredBoundsWithoutTheLegacyIntegerRangeRounding(string token)
+    public async Task SceneStyleBinderAndEditorEnforceDeclaredMagnitudeBounds(string token)
     {
         var edited = WithSceneMember(await LoadAsync(W6).ConfigureAwait(false), "maximumLabelMagnitude", token);
-        // The legacy [Range(-30, 30)] converts to integer before comparing. The editor enforces the declared
-        // finite real interval; it does not change that runtime binder or rewrite retained JSON.
-        Assert.IsTrue(BinderAccepts(edited));
+        Assert.IsFalse(BinderAccepts(edited));
         Assert.AreEqual(ProcessingOptionReasonCodes.OutOfRange, ProcessingNodeOptionsCodec.Decode(
-            ProcessingNodeOptionsDescriptors.ScenePresentationLayer, SceneOptions(edited)).Diagnostics.Single().Code);
+            SceneStylePresentation.Descriptor, SceneOptions(edited)).Diagnostics.Single().Code);
     }
 
-    // The codec is stricter than the binder on quoted numbers and duplicate members. It reads an element rather than
-    // re-parsing its text, so it does not see comments or trailing commas that the binder rejects; the graph and
-    // configuration parsers admit neither, so no parsed node carries them.
+    // The runtime accepts retained quoted numbers. An editor validates its typed input before writing JSON.
     [TestMethod]
     [DataRow("quoted-number", true, ProcessingOptionReasonCodes.WrongType)]
-    [DataRow("duplicate-member", true, ProcessingOptionReasonCodes.DuplicateMember)]
-    [DataRow("case-variant-duplicate-member", true, ProcessingOptionReasonCodes.DuplicateMember)]
+    [DataRow("duplicate-member", false, ProcessingOptionReasonCodes.DuplicateMember)]
+    [DataRow("case-variant-duplicate-member", false, ProcessingOptionReasonCodes.DuplicateMember)]
     [DataRow("comment", false, null)]
     [DataRow("trailing-comma", false, null)]
-    public async Task TheDeclaredDifferencesFromTheBinderAreQuotedNumbersDuplicateMembersAndCommentSyntax(
+    public async Task SceneStyleBinderAndEditorHandleRetainedJsonSyntax(
         string difference,
         bool binderAccepts,
         string? codecReason)
@@ -189,10 +185,10 @@ public sealed class ProcessingNodeOptionsShippedPipelineTests
         };
 
         var decoded = ProcessingNodeOptionsCodec.Decode(
-            ProcessingNodeOptionsDescriptors.ScenePresentationLayer, SceneOptions(edited));
+            SceneStylePresentation.Descriptor, SceneOptions(edited));
 
         Assert.AreEqual(binderAccepts, BinderAccepts(edited));
-        Assert.AreEqual(!binderAccepts, decoded.IsValid);
+        Assert.AreEqual(codecReason is null, decoded.IsValid);
         Assert.AreEqual(codecReason, decoded.Diagnostics.SingleOrDefault()?.Code);
     }
 
@@ -251,41 +247,6 @@ public sealed class ProcessingNodeOptionsShippedPipelineTests
             node.Window,
             node.CapabilityLabels,
             node.HostApplicability);
-    }
-
-    [TestMethod]
-    [DataRow("ScenePresentationLayer", "markerValue")]
-    [DataRow("ScenePresentationLayer", "labelValue")]
-    [DataRow("ScenePresentationLayer", "imageCircleValue")]
-    [DataRow("ScenePresentationLayer", "cardinalValue")]
-    [DataRow("EnvironmentPresentationLayer", "value")]
-    public async Task NullableIntensitySignedZeroIsRejectedAndExplicitZeroRepairsProducerBinding(string alias, string key)
-    {
-        ArgumentNullException.ThrowIfNull(key);
-        var baseline = await LoadAsync(W6).ConfigureAwait(false);
-        var originalOptions = baseline.Pipeline!.Steps.Single(step => string.Equals(step.Type, alias, StringComparison.OrdinalIgnoreCase)).Options!.Value.GetRawText();
-        var source = JsonSerializer.Deserialize<JsonElement>(originalOptions[..^1] + ", \"" + key.ToUpperInvariant() + "\" : -0, \"future\":[1e+02] }");
-        CameraModuleConfig Configuration(JsonElement options) => baseline with
-        {
-            Pipeline = baseline.Pipeline! with
-            {
-                Steps = baseline.Pipeline.Steps.Select(step => string.Equals(step.Type, alias, StringComparison.OrdinalIgnoreCase)
-                    ? step with { Options = options } : step).ToArray()
-            }
-        };
-        using var provider = CreateProvider();
-        var factory = provider.GetRequiredService<ICaptureProcessingPipelineFactory>();
-        Assert.ThrowsExactly<JsonException>(() => factory.CreateGraph(Configuration(source)));
-        var descriptor = alias == "ScenePresentationLayer" ? ProcessingNodeOptionsDescriptors.ScenePresentationLayer : RetainedLayerOptionDescriptors.Environment;
-        var decoded = ProcessingNodeOptionsCodec.Decode(descriptor, source);
-        Assert.IsFalse(decoded.IsValid, "The shared editor must reject the token rejected by the real byte binder.");
-        Assert.AreEqual(ProcessingOptionReasonCodes.OutOfRange, decoded.Diagnostics.Single().Code);
-        Assert.IsFalse(ProcessingNodeOptionsCodec.Encode(descriptor, source, new Dictionary<string, ProcessingOptionValue>()).IsValid);
-        var repaired = ProcessingNodeOptionsCodec.Encode(descriptor, source,
-            new Dictionary<string, ProcessingOptionValue> { [key] = ProcessingOptionValue.FromNullableWholeNumber(0) });
-        Assert.IsTrue(repaired.IsValid);
-        Assert.AreEqual(source.GetRawText().Replace("-0", "0", StringComparison.Ordinal), repaired.Options!.Value.GetRawText());
-        factory.CreateGraph(Configuration(repaired.Options.Value)).DisposeSteps();
     }
 
     private static bool BinderAccepts(CameraModuleConfig configuration)

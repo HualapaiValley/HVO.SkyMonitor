@@ -40,8 +40,7 @@ in the VirtualSky module options:
 }
 ```
 
-The existing `Annotation` step must consume the retained projected-scene product
-(`RequireProjectedSceneDependency: true`). VirtualSky refuses a curated capture
+Connect `SceneStylePresentationLayerV1` to the retained projected-scene product. VirtualSky refuses a curated capture
 without its retained scene staging route. Defaults omit this option; no catalog
 installation or automatic default replacement is performed.
 
@@ -108,9 +107,7 @@ processing manifests, archived replay selection and central readers accept v3
 together. Ordinary star/Sun/Moon annotation excludes v3's curated footprints,
 which are rendered once with dashed expected-position styling and a visible
 `CATALOG POSITIONS - NOT DETECTIONS` legend.
-The actual annotation recipe places that caption after existing top-left
-metadata and reserves the legacy star-label rectangles. Shared presentation
-groups keep the same 64-text-block ceiling, reserving a caption block and
+Shared presentation groups keep the same 64-text-block ceiling, reserving a caption block and
 spending only the remaining label budget on curated objects.
 The caption's two lines, stellar markers, solar footprints and curated primitives
 share the final layer's 4096-primitive ceiling. Geometry falls back to a glyph or
@@ -118,12 +115,6 @@ is omitted in deterministic priority order when its complete outline cannot fit.
 The bounded footprint sampler breaks unresolved projection discontinuities;
 it never substitutes a chord through the fisheye image interior.
 
-Central v3 annotation jobs retain the scene as an authenticated auxiliary
-artifact, including its capture identity and frozen recipe/source lineage.
-Local execution and remote-runner preparation use the same inputs. Released
-v1/v2 selectors keep their legacy annotation mapping and JSON shape. A pre-fix
-v3 selector missing the payload schema binding is rejected by the strict scene
-resolver; schema compatibility does not silently upgrade a frozen job.
 If an emitted-image crop removes every admitted object, v3 retains an empty
 curated selection. It does not invent a center, magnitude or extent to keep the
 schema alive. A view with no curated admission in the first place keeps v1/v2.
@@ -132,7 +123,7 @@ schema alive. A view with no curated admission in the first place keeps v1/v2.
 
 Focused tests cover cached selection, alias deduplication/dispute, nullable
 fields, independent basic geometry, transformed/retained reconstruction and
-the actual source-bound annotation recipe. Existing frozen scene, staging,
+the source-bound scene layer. Existing frozen scene, staging,
 replay and host tests remain applicable. Runtime results belong to their exact
 source fingerprints; no historical broad PR result is new-candidate evidence.
 

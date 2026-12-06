@@ -66,6 +66,12 @@ internal static partial class CameraAgentLog
     [LoggerMessage(EventId = 2014, Level = LogLevel.Debug, Message = "Built capture processing pipeline with {StepCount} steps")]
     public static partial void CaptureProcessingPipelineBuilt(this ILogger logger, int StepCount);
 
+    [LoggerMessage(EventId = 2015, Level = LogLevel.Warning, Message = "Ignoring capture processing node {NodeId} with retired kind {StepKind}")]
+    public static partial void CaptureProcessingRetiredNodeIgnored(this ILogger logger, string nodeId, string stepKind);
+
+    [LoggerMessage(EventId = 2017, Level = LogLevel.Warning, Message = "Ignoring capture processing node {NodeId} because a required input was removed with a retired presentation node")]
+    public static partial void CaptureProcessingDependentNodeIgnored(this ILogger logger, string nodeId);
+
     [LoggerMessage(EventId = 2016, Level = LogLevel.Warning, Message = "Live astrometry node {NodeId} in graph revision {RevisionId} is skipped because its solver and measured associations use different scene producers")]
     public static partial void CaptureAstrometryCrossedSceneDependencies(this ILogger logger, string nodeId, string? revisionId);
 

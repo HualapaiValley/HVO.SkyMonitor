@@ -23,7 +23,7 @@ public sealed class FrameFactsOptionsEditorTests
     public void AliasUsesItsActualDescriptorAndTypeChangesDiscardTheOldForm()
     {
         Assert.AreEqual(FrameFactsPresentation.ProducerVersion, ProcessingNodeOptionsForm.DescriptorFor("framefactspresentationlayerv1")!.StepVersion);
-        var node = new ProcessingGraphDraftModel.NodeRow { Type = "ScenePresentationLayer" };
+        var node = new ProcessingGraphDraftModel.NodeRow { Type = "SceneStylePresentationLayerV1" };
         var previous = node.OptionsForm;
         node.Type = FrameFactsPresentation.StepAlias;
         Assert.AreNotSame(previous, node.OptionsForm);
@@ -271,39 +271,10 @@ public sealed class FrameFactsOptionsEditorTests
     }
 
     [TestMethod]
-    public void ExplicitConversionReviewCancelApplySaveAndUnchangedDraftUseExistingFlow()
-    {
-        using var context = Context();
-        var service = Configure(context, LegacyPipeline());
-        var source = JsonSerializer.Serialize(service.RevisionDetail!.Pipeline);
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        cut.Find("form").Submit();
-        Assert.IsTrue(cut.Find(".editor-actions .btn-primary").HasAttribute("disabled"));
-        cut.Find("#frame-facts button").Click();
-        Assert.IsNotNull(cut.Find(".conversion-columns"));
-        Assert.IsEmpty(service.Created);
-        Assert.AreEqual(source, JsonSerializer.Serialize(service.RevisionDetail.Pipeline));
-        cut.Find(".conversion-review .btn-outline-light").Click();
-        Assert.IsEmpty(cut.FindAll(".conversion-review"));
-        cut.Find("#frame-facts button").Click();
-        cut.Find(".conversion-review .btn-primary").Click();
-        Assert.HasCount(4, cut.FindAll("textarea"));
-        Assert.IsTrue(cut.Find(".editor-actions .btn-primary").HasAttribute("disabled"));
-        cut.Find("#node-options-0-topLeftTemplate").Change("__{{capture.sequence}}__");
-        cut.Find("form").Submit();
-        cut.Find(".editor-actions .btn-primary").Click();
-        var saved = service.Created.Single().Pipeline;
-        Assert.AreEqual(FrameFactsPresentation.StepAlias, saved.Steps[0].Type);
-        Assert.AreEqual("{\"keep\":[1, 2]}", saved.Steps[0].Options!.Value.GetProperty("future").GetRawText());
-        Assert.AreEqual(source, JsonSerializer.Serialize(service.RevisionDetail.Pipeline));
-        Assert.IsEmpty(service.Commands);
-    }
-
-    [TestMethod]
     public void RollbackEligibilityMatchesTheDurableStoreForConfiguredAndPreviouslyActivatedRevisions()
     {
         using var context = Context();
-        var service = Configure(context, LegacyPipeline());
+        var service = Configure(context, FrameFactsPipeline());
         var registry = service.Registry!;
         var prior = registry.Revisions.Single(revision => revision.RevisionId == "rev-retired") with
         {
@@ -324,38 +295,21 @@ public sealed class FrameFactsOptionsEditorTests
     }
 
     [TestMethod]
-    public void MixedLegacyAndRichDraftHasOneDeepLinkTargetAndKeepsBothPanels()
-    {
-        using var context = Context();
-        var legacy = LegacyPipeline();
-        Configure(context, legacy with
-        {
-            Steps = [new(FrameFactsPresentation.StepAlias, "rich", 1,
-                JsonSerializer.SerializeToElement(new { widthPixels = 1936, heightPixels = 1216 }), ["$raw"]), .. legacy.Steps]
-        });
-        var cut = context.Render<ProcessingGraphEditorPage>();
-        Assert.HasCount(1, cut.FindAll("#frame-facts"));
-        Assert.IsNotNull(cut.Find("#frame-facts-conversion button"));
-        Assert.HasCount(4, cut.FindAll("#frame-facts textarea"));
-    }
-
-    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task InFlightCompilationCannotRestoreAPlanOrConversionAfterTheDraftChanges(bool conversion)
     {
         using var context = Context();
-        var service = Configure(context, LegacyPipeline());
+        var service = Configure(context, FrameFactsPipeline());
         var completion = new TaskCompletionSource<OperatorUiResult<HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.CaptureProcessingPlanPreview>>(TaskCreationOptions.RunContinuationsAsynchronously);
         service.PendingPreview = completion.Task;
         var cut = context.Render<ProcessingGraphEditorPage>();
-        var pending = conversion ? cut.Find("#frame-facts button").ClickAsync(new())
-            : cut.Find("form").TriggerEventAsync("onsubmit", EventArgs.Empty);
+        var pending = cut.Find("form").TriggerEventAsync("onsubmit", EventArgs.Empty);
         await cut.Find("input[aria-label='Node identifier']").ChangeAsync(new() { Value = "new-id" }).ConfigureAwait(false);
         completion.SetResult(OperatorUiResult<HVO.SkyMonitor.CameraAgent.Common.Capture.Processing.CaptureProcessingPlanPreview>.Success(
             new(service.RevisionDetail!.Pipeline.SchemaVersion, service.RevisionDetail.Pipeline.DependencyPolicy, new string('A', 64), new string('B', 64), [], [])));
         await pending.ConfigureAwait(false);
-        Assert.IsEmpty(cut.FindAll(conversion ? ".conversion-review" : ".editor-preview"));
+        Assert.IsEmpty(cut.FindAll(".editor-preview"));
         Assert.AreEqual("new-id", cut.Find("input[aria-label='Node identifier']").GetAttribute("value"));
         Assert.IsEmpty(service.Created);
     }
@@ -364,7 +318,7 @@ public sealed class FrameFactsOptionsEditorTests
     public void DeepLinkLoadsActiveRevision()
     {
         using var context = Context();
-        var service = Configure(context, LegacyPipeline());
+        var service = Configure(context, FrameFactsPipeline());
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=frame-facts#frame-facts");
         var cut = context.Render<ProcessingGraphEditorPage>();
         Assert.IsNotNull(cut.Find("#frame-facts"));
@@ -394,8 +348,8 @@ public sealed class FrameFactsOptionsEditorTests
         return snapshot with { IdentitySha256 = snapshot.ComputeIdentity() };
     }
 
-    internal static CapturePipelineConfig LegacyPipeline() => new([
-        new CaptureProcessingStepConfig("EnvironmentPresentationLayer", "facts", 70,
+    internal static CapturePipelineConfig FrameFactsPipeline() => new([
+        new CaptureProcessingStepConfig("FrameFactsPresentationLayerV1", "facts", 70,
             JsonDocument.Parse("""{ "widthPixels":1936, "heightPixels":1216, "future":{"keep":[1, 2]} }""").RootElement.Clone(), ["$raw"]),
         new CaptureProcessingStepConfig("OverlayManifest", "manifest", 80, DependsOn: ["facts"]),
         new CaptureProcessingStepConfig("PresentationMaterializer", "materialized", 90, DependsOn: ["facts"])

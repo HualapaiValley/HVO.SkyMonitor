@@ -6,7 +6,6 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Components;
 public sealed partial class CaptureScalarOptionsEditorTests
 {
     [TestMethod]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public void RollingPanelsKeepSceneDeepLinksDistinctWithRepeatedNodes(string sceneAlias)
     {

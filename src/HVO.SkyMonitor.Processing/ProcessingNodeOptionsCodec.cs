@@ -177,8 +177,6 @@ public static class ProcessingNodeOptionsCodec
             diagnostics.Add(new(ProcessingOptionReasonCodes.OutOfRange, MemberPath(path, "deepSkyMinimumSizeArcminutes"),
                 "Deep-sky minimum size must be less than or equal to maximum size."));
         }
-        if (diagnostics.Count == 0)
-            diagnostics.AddRange(AnnotationOptionDescriptors.ValidateSelections(descriptor, decoded, path));
         if (diagnostics.Count == 0 && descriptor.StepAlias == FrameFactsPresentation.StepAlias &&
             descriptor.StepVersion == FrameFactsPresentation.ProducerVersion)
         {

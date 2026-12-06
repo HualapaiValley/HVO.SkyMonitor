@@ -38,7 +38,7 @@ public sealed class FullResolutionProductionCatalogStandaloneSmokeTests
     private static readonly DateTimeOffset FixedStartUtc = CreateRunAnchorUtc();
     private static readonly JsonSerializerOptions EvidenceJson = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private static readonly string[] ExpectedGraph =
-        ["Calibration", "RollingCombination", "CalibratedPreview", "Preview", "Annotation", "LocalStorage", "Telemetry"];
+        ["Calibration", "RollingCombination", "CalibratedPreview", "Preview", "ScenePresentation", "FrameFacts", "OverlayManifest", "PresentationMaterializer", "LocalStorage", "Telemetry"];
     private static readonly FrameArtifactRole[] ExpectedRoles =
     [
         FrameArtifactRole.Raw,
@@ -143,7 +143,7 @@ public sealed class FullResolutionProductionCatalogStandaloneSmokeTests
             AssertOverlayPixels(fixture.Root, evidenceCapture, manifests);
             var annotatedManifest = manifests.Read(annotated.ArtifactId);
             var preview = evidenceCapture.Artifacts.Single(artifact =>
-                artifact.ArtifactId == annotatedManifest.Descriptor.Artifact.SourceArtifactIds.Single());
+                artifact.Role == FrameArtifactRole.Preview && annotatedManifest.Descriptor.Artifact.SourceArtifactIds.Contains(artifact.ArtifactId));
             using var previewResponse = await ownerClient.GetAsync(new Uri(
                 $"/api/v1/operations/artifacts/{preview.ArtifactId:D}/preview",
                 UriKind.Relative)).ConfigureAwait(false);
@@ -849,8 +849,8 @@ public sealed class FullResolutionProductionCatalogStandaloneSmokeTests
     {
         var annotated = capture.Artifacts.Single(static artifact => artifact.Role == FrameArtifactRole.AnnotatedPreview);
         var annotatedManifest = manifests.Read(annotated.ArtifactId);
-        var sourceId = annotatedManifest.Descriptor.Artifact.SourceArtifactIds.Single();
-        var preview = capture.Artifacts.Single(artifact => artifact.ArtifactId == sourceId);
+        var preview = capture.Artifacts.Single(artifact => artifact.Role == FrameArtifactRole.Preview &&
+            annotatedManifest.Descriptor.Artifact.SourceArtifactIds.Contains(artifact.ArtifactId));
         var annotatedPixels = ReadPayload(root, annotatedManifest);
         var previewPixels = ReadPayload(root, manifests.Read(preview.ArtifactId));
         Assert.AreEqual(1936 * 1216, annotatedPixels.Length);

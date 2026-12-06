@@ -324,32 +324,6 @@ public sealed class CameraCaptureServiceTests
                 Assert.AreEqual(CameraRigProfileIdentity.ComputeSha256(running.Rig), captured.Manifest.Descriptor.Profiles.Rig.Sha256);
                 Assert.AreNotEqual(CameraRigProfileIdentity.ComputeSha256(config.Rig), captured.Manifest.Descriptor.Profiles.Rig.Sha256);
 
-                // The annotation step, given the configuration carried alongside the capture as the processing worker
-                // gives it, draws east and west mirrored against the rig the camera was configured with.
-                var journal = new SqliteRawCaptureJournal(Path.Combine(root, "journal", "raw-ingress.db"), 5);
-                var entry = (await journal.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
-                    .Single(item => item.CaptureId == captured.Manifest.Descriptor.Capture.CaptureId);
-                var envelope = await journal.ReadRecoveredLaneEnvelopeAsync(entry, CancellationToken.None).ConfigureAwait(false);
-                Assert.IsTrue(envelope!.Configuration.Rig.Optics.HorizontalFlip, "The capture carries an unflipped rig.");
-                var configuredAnnotation = await AnnotateAsync(config, envelope.Submission, captured).ConfigureAwait(false);
-                var shownAnnotation = await AnnotateAsync(envelope.Configuration, envelope.Submission, captured)
-                    .ConfigureAwait(false);
-                Assert.AreNotEqual(configuredAnnotation.Overlay.East.X, shownAnnotation.Overlay.East.X, 1,
-                    "The annotation east mark did not move with the flip.");
-                AssertMirrored(configuredAnnotation.Overlay.East.X, configuredAnnotation.Overlay.East.Y,
-                    shownAnnotation.Overlay.East.X, shownAnnotation.Overlay.East.Y, "annotation east");
-                AssertMirrored(configuredAnnotation.Overlay.West.X, configuredAnnotation.Overlay.West.Y,
-                    shownAnnotation.Overlay.West.X, shownAnnotation.Overlay.West.Y, "annotation west");
-                // The drawn letters trade sides: the one at the right edge of the configured image is the one at the left
-                // edge of the annotated capture, and the other way round.
-                var configuredLeft = LetterAt(configuredAnnotation.Drawn, 0, 16);
-                var configuredRight = LetterAt(configuredAnnotation.Drawn, 48, 64);
-                Assert.IsFalse(string.IsNullOrEmpty(configuredLeft), "No letter is drawn at the left edge.");
-                Assert.IsFalse(string.IsNullOrEmpty(configuredRight), "No letter is drawn at the right edge.");
-                Assert.AreNotEqual(configuredLeft, configuredRight, "East and west are drawn as the same letter.");
-                Assert.AreEqual(configuredRight, LetterAt(shownAnnotation.Drawn, 0, 16), "The left edge letter was not flipped.");
-                Assert.AreEqual(configuredLeft, LetterAt(shownAnnotation.Drawn, 48, 64), "The right edge letter was not flipped.");
-
                 // The sky map projects the running rig, so its stars and compass points are mirrored too. Orion is
                 // overhead at this instant, which puts the fixture stars inside the image.
                 var stars = CameraAgentSkyMapProjectionTests.CreateCatalog(CameraAgentSkyMapProjectionTests.BrightStars());
@@ -398,82 +372,6 @@ public sealed class CameraCaptureServiceTests
 
     // Runs the annotation step over the committed capture the way the processing worker does: the raw frame is rebuilt
     // from the stored evidence and the step reads its rig from the configuration it is given.
-    private static async Task<(ProjectedAnnotationOverlay Overlay, bool[] Drawn)> AnnotateAsync(
-        CameraModuleConfig configuration, CaptureLoopSubmission submission, RawCaptureReceipt capture)
-    {
-        var payload = await File.ReadAllBytesAsync(capture.StoredFrame.AbsolutePath).ConfigureAwait(false);
-        var reconstruction = FrameReconstructor.TryReconstruct(capture.Manifest.Descriptor, payload, out var raw);
-        Assert.IsTrue(reconstruction.IsValid, reconstruction.ReasonCode);
-        var artifact = new FrameArtifact(capture.Manifest.Descriptor.Artifact.ArtifactId, FrameArtifactRole.Raw, raw!,
-            recipeVersion: ProcessingIdentity.CreateRecipeIdentity(capture.Manifest.Descriptor.Artifact.Recipe).IdentitySha256);
-        var context = new CaptureProcessingContext(configuration,
-            submission with { Result = submission.Result with { Frame = raw, Artifacts = new FrameArtifactSet(artifact) } },
-            capture);
-        var executor = new RecordingRecipeExecutor();
-        var adapter = new CameraAgentRecipeExecutionAdapter(executor);
-        await new PreviewCaptureProcessingStep(new CaptureProcessingStepMetadata("Preview", "Preview", 0),
-            new PreviewProcessingStepOptions(), adapter).ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
-        var step = new AnnotationCaptureProcessingStep(
-            new CaptureProcessingStepMetadata("Annotation", "Annotation", 1),
-            new AnnotationProcessingStepOptions { DrawLabels = false, DrawCardinalDirections = true, CardinalScale = 1 },
-            new ProjectedSceneStore(), new NoAnnotationSceneProvider(), adapter);
-
-        await step.ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
-
-        var overlay = executor.Requests.Single(request => request.Annotation is not null).Annotation!.ProjectionOverlay;
-        Assert.IsNotNull(overlay, "The annotation step drew no projection overlay.");
-        var preview = context.Artifacts![FrameArtifactRole.Preview].Frame.PixelData.ToArray();
-        var annotated = context.Artifacts[FrameArtifactRole.AnnotatedPreview].Frame.PixelData.ToArray();
-        Assert.HasCount(preview.Length, annotated);
-        // Only what annotation drew over the preview.
-        return (overlay, annotated.Select((value, index) => value != preview[index]).ToArray());
-    }
-
-    // The shape of the mark drawn between two columns of the 64-pixel annotation, independent of where it sits.
-    private static string LetterAt(bool[] drawn, int fromX, int toX)
-    {
-        var lit = Enumerable.Range(0, 64)
-            .SelectMany(y => Enumerable.Range(fromX, toX - fromX).Select(x => (X: x, Y: y)))
-            .Where(point => drawn[point.Y * 64 + point.X])
-            .ToArray();
-        if (lit.Length == 0)
-        {
-            return string.Empty;
-        }
-        var left = lit.Min(point => point.X);
-        var top = lit.Min(point => point.Y);
-        var rows = lit.Max(point => point.Y) - top + 1;
-        var columns = lit.Max(point => point.X) - left + 1;
-        return string.Join('/', Enumerable.Range(top, rows).Select(y => new string(Enumerable.Range(left, columns)
-            .Select(x => drawn[y * 64 + x] ? '#' : '.').ToArray())));
-    }
-
-    private sealed class RecordingRecipeExecutor : IProcessingRecipeExecutor
-    {
-        private readonly ProcessingRecipeExecutor _inner = new();
-
-        public List<ProcessingExecutionRequest> Requests { get; } = [];
-
-        public ValueTask<ProcessingOutcome> ExecuteAsync(
-            ProcessingExecutionRequest request, CancellationToken cancellationToken = default)
-        {
-            Requests.Add(request);
-            return _inner.ExecuteAsync(request, cancellationToken);
-        }
-    }
-
-    private sealed class NoAnnotationSceneProvider : IAnnotationSceneProvider
-    {
-        public ValueTask<AnnotationSceneResult> BuildAsync(
-            CameraModuleConfig config,
-            ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame,
-            IReadOnlyList<string> constellationIds,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<AnnotationSceneResult>(
-                new InvalidOperationException("The cardinal annotation should not build a sky scene."));
-    }
-
     private static RecordingIngress CreateDurableIngress(IOptions<CameraAgentHostOptions> options, TimeProvider clock)
     {
         var state = new RawIngressState(clock);

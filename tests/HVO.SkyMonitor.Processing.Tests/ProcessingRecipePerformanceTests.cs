@@ -23,7 +23,6 @@ public sealed class ProcessingRecipePerformanceTests
         "reference-calibration",
         "shared-preview-packed",
         "encoded-preview-jpeg",
-        "annotation-packed",
         "rolling-mean-5",
         "image-quality",
         "no-op-analyzer"
@@ -124,12 +123,6 @@ public sealed class ProcessingRecipePerformanceTests
                 "packed"),
             "encoded-preview-jpeg" => CreateRequest(
                 BuiltInProcessingRecipes.EncodedPreview, EmptyOptions(), workload, "jpeg"),
-            "annotation-packed" => CreateRequest(
-                BuiltInProcessingRecipes.Annotation,
-                JsonSerializer.SerializeToElement(new AnnotationRecipeOptions(OutputEncoding: "Packed")),
-                workload,
-                "annotation",
-                CreateAnnotation(workload)),
             "rolling-mean-5" => CreateRollingRequest(workload),
             "image-quality" => CreateRequest(
                 BuiltInProcessingRecipes.ImageQuality, EmptyOptions(), workload, "quality"),
@@ -238,7 +231,6 @@ public sealed class ProcessingRecipePerformanceTests
                 "reference-calibration" => 6,
                 "shared-preview-packed" => workload.Format == CameraPixelFormat.BayerRggb16 ? 3 : 2,
                 "rolling-mean-5" => 10,
-                "annotation-packed" => workload.Format == CameraPixelFormat.BayerRggb16 ? 7 : 5,
                 "encoded-preview-jpeg" => workload.Format == CameraPixelFormat.BayerRggb16 ? 5 : 3,
                 _ => 1
             },
@@ -249,7 +241,6 @@ public sealed class ProcessingRecipePerformanceTests
                 "reference-calibration" => 1,
                 "shared-preview-packed" => workload.Format == CameraPixelFormat.BayerRggb16 ? 2 : 1,
                 "encoded-preview-jpeg" => workload.Format == CameraPixelFormat.BayerRggb16 ? 4 : 2,
-                "annotation-packed" => workload.Format == CameraPixelFormat.BayerRggb16 ? 6 : 4,
                 "rolling-mean-5" => 1,
                 _ => 0
             },
@@ -257,7 +248,6 @@ public sealed class ProcessingRecipePerformanceTests
             recipe switch
             {
                 "rolling-mean-5" => "O(width*height*source-count)",
-                "annotation-packed" => "O(width*height+geometry)",
                 "no-op-analyzer" => "O(1)",
                 _ => "O(width*height)"
             },
@@ -416,33 +406,6 @@ public sealed class ProcessingRecipePerformanceTests
             "synthetic-corrected",
             AuxiliaryInputs: auxiliaries,
             InputArtifactId: light.ArtifactId);
-    }
-
-    private static ProcessingAnnotationInput CreateAnnotation(Workload workload)
-    {
-        var objects = Enumerable.Range(0, workload.Id == "W1" ? 2000 : 309)
-            .Select(index => new ProjectedAnnotationObject(
-                $"object:{index}",
-                $"OBJ{index}",
-                new PixelPoint(
-                    (index * 7919L + 2025) % workload.Width,
-                    (index * 1543L + 2025) % workload.Height),
-                DrawLabel: index < 50))
-            .ToArray();
-        var segmentCount = workload.Id == "W1" ? 163 : 155;
-        var segments = Enumerable.Range(0, segmentCount)
-            .Select(index => new ProjectedAnnotationSegment(
-                $"C{index % 20}",
-                objects[index].Pixel,
-                objects[(index + 17) % objects.Length].Pixel))
-            .ToArray();
-        return new ProcessingAnnotationInput(
-            objects,
-            segments,
-            new PreviewTransform(1, 1),
-            null,
-            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                System.Text.Encoding.UTF8.GetBytes($"{workload.Id}-annotation-seed-2025"))));
     }
 
     private static Workload CreateWorkload(

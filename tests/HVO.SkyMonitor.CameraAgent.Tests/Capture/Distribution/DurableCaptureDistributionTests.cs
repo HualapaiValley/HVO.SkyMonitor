@@ -321,7 +321,7 @@ public sealed partial class DurableCaptureDistributionTests
     public async Task InFlightPrePipelineEnvelopeNormalizesAndSurvivesConfigurationMigrationUntilDrain()
     {
         using var fixture = CreateFixture(new CaptureDistributionOptions());
-        var oldStep = new CaptureProcessingStepConfig("Annotation", "sky-annotation", DependsOn: ["preview"]);
+        var oldStep = new CaptureProcessingStepConfig("Preview", "sky-preview", DependsOn: ["$raw"]);
         var oldConfiguration = fixture.Configuration with
         {
             Rig = fixture.Configuration.Rig with
@@ -366,7 +366,7 @@ public sealed partial class DurableCaptureDistributionTests
             "restart-owner", newConfiguration, CancellationToken.None).ConfigureAwait(false);
 
         Assert.IsNotNull(oldLease);
-        Assert.AreEqual("sky-annotation", oldLease.Context.Configuration.Pipeline!.Steps.Single().Id);
+        Assert.AreEqual("sky-preview", oldLease.Context.Configuration.Pipeline!.Steps.Single().Id);
         Assert.AreEqual(CapturePipelineSchemaVersions.LegacyV1, oldLease.Context.Configuration.Pipeline.SchemaVersion);
         Assert.IsNull(oldLease.Context.Configuration.ProcessingSteps);
         Assert.AreEqual(
@@ -379,7 +379,7 @@ public sealed partial class DurableCaptureDistributionTests
         var newEnvelope = CaptureLaneEnvelopeSerializer.Serialize(newConfiguration, fixture.CreateSubmission(1));
         var decoded = CaptureLaneEnvelopeSerializer.Deserialize(newEnvelope.Json, newEnvelope.Sha256);
         Assert.AreEqual("overlay-manifest", decoded.Configuration.Pipeline!.Steps.Single().Id);
-        Assert.AreEqual("sky-annotation", oldLease.Context.Configuration.Pipeline!.Steps.Single().Id);
+        Assert.AreEqual("sky-preview", oldLease.Context.Configuration.Pipeline!.Steps.Single().Id);
     }
 
     [TestMethod]

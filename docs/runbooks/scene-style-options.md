@@ -2,20 +2,10 @@
 
 Open **Named graphs → Edit → Scene overlay** (the existing
 `/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay` deep link).
-For an existing `ScenePresentationLayer`, select **Review whole-draft scene
-style upgrade**, inspect the before/after graph and apply it to the draft.
-Every legacy scene node, including disabled nodes, becomes
-`SceneStylePresentationLayerV1`. Manifest and materializer consumers explicitly
-accept the new retained payload together. IDs, variants, dependencies,
-publication controls and unrelated JSON remain attached to the draft.
-
-The upgrade preserves constellation controls and maps non-null grayscale
-intensities to equal RGB channels. Absent/null intensities select the previous
-palette: marker 144/144/144, label and cardinal 255/255/255, image circle
-96/96/96. Labels/cardinals default to MonoBold; point markers default to Circle.
-The portable v12 upgrade explicitly disables expected-position diagnostic labels
-when that flag is absent; it never reintroduces historical unqualified star names.
-The installed legacy alias continues to bind its existing v15 producer.
+Select the `SceneStylePresentationLayerV1` node and its `ProjectedScene` input.
+The installer defaults include this node. When adding it to a graph, connect
+its outputs to the manifest and materializer and set `useSceneStyle: true`
+on both consumers.
 
 Choose marker, label, cardinal and image-circle RGB colours, independent label
 and cardinal packaged faces, and Circle or Crosshair point markers. The pinned
@@ -28,9 +18,7 @@ and decluttering still apply. Larger glyph bounds may admit fewer labels.
 **Preview plan**, then **Save immutable draft**. Validate the saved revision
 and activate it from Named graphs. Validation is required before activation;
 stale registry versions and denied edits cannot activate a graph. Rollback
-selects the actual previous revision. Saving or previewing alone changes no
-active graph. Reading, validating or saving an unchanged old draft never
-selects the styled producer.
+selects the actual previous revision. Previewing and saving leave the active graph unchanged.
 
 Point glyphs retain their existing projected coordinates and cannot turn
 expected positions into measurements. Catalog/expected scientific captions,
@@ -46,8 +34,7 @@ shared descriptor is `scene-style-presentation-options-v1`. New layers use
 pinned font-set identity through that hash, scene identity and actual source
 lineage. Readers that do not support the new payload reject it. CameraAgent uses shared payload readers, raster materialization and grouped
 SVG glyph paths; retained layers do not consult the currently active style.
-Old v12/v13/v14 graph JSON and v1–v4 retained payloads (as well as retained v14
-scene-style payloads) retain their previous identities and rendering.
+Retained payloads keep their recorded identities and rendering.
 
 Packed Mono8 composition uses the red channel, matching the existing colour
 contract. Display composition promotes a monochrome base to RGB so chosen

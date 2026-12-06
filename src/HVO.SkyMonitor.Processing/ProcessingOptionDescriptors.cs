@@ -767,104 +767,14 @@ public static class ProcessingOptionReasonCodes
 /// <summary>The built-in option descriptors. Each binds one exact step version, pinned literally.</summary>
 public static class ProcessingNodeOptionsDescriptors
 {
-    public const string ScenePresentationLayerStepAlias = "ScenePresentationLayer";
-
-    /// <summary>
-    /// The scene presentation layer's existing visibility and scalar controls. The defaults are CameraAgent's
-    /// <c>ScenePresentationLayerProcessingStepOptions</c> defaults, the overlay defaults #1383 restored.
-    /// </summary>
-    public static ProcessingNodeOptionsDescriptor ScenePresentationLayerV12 { get; } = new(
-        "scene-presentation-layer-options-v1",
-        ScenePresentationLayerStepAlias,
-        "projected-scene-presentation-v12-plain-circle-markers",
-        "Scene overlay",
-        "Stars, constellations, the image circle and the cardinal directions drawn over the sky.",
-        [
-            ProcessingOptionDescriptor.Toggle("drawMarkers", "drawMarkers", "Show markers",
-                "Draw markers and resolved solar-system outlines at the existing scene positions.", true),
-            ProcessingOptionDescriptor.WholeNumber("markerRadius", "markerRadius", "Marker radius",
-                "The radius of point markers; resolved bodies retain their existing outline rules.", 6, 0, 32, "px"),
-            ProcessingOptionDescriptor.NullableByte("markerValue", "markerValue", "Marker intensity",
-                "Optional grayscale override for markers and resolved outlines. Clear to restore the existing palette.",
-                null, nullValueLabel: "Default palette", nullActionLabel: "Use default palette"),
-            ProcessingOptionDescriptor.Toggle("drawLabels", "drawLabels", "Show labels",
-                "Draw eligible labels using the existing measured/expected qualification rules.", true),
-            ProcessingOptionDescriptor.WholeNumber("labelScale", "labelScale", "Label scale",
-                "The existing label size multiplier.", 2, 1, 8, "×"),
-            ProcessingOptionDescriptor.NullableByte("labelValue", "labelValue", "Label intensity",
-                "Optional grayscale override for eligible labels; qualification and captions stay unchanged. Clear to restore the existing palette.",
-                null, nullValueLabel: "Default palette", nullActionLabel: "Use default palette"),
-            ProcessingOptionDescriptor.WholeNumber("maximumLabelCharacters", "maximumLabelCharacters", "Maximum label length",
-                "The total label character budget; zero hides object labels. Expected markers stay complete or the label is suppressed.", 24, 0, 64, "characters"),
-            ProcessingOptionDescriptor.RealNumber("maximumLabelMagnitude", "maximumLabelMagnitude", "Maximum label magnitude",
-                "Select named stellar markers and labels through this magnitude; solar-system bodies keep their existing rules.", 2.5, -30, 30, "mag"),
-            ProcessingOptionDescriptor.Toggle("drawConstellationLines", "drawConstellationLines", "Show constellation lines",
-                "Draw the retained constellation selection with its existing colour and thickness.", true),
-            ProcessingOptionDescriptor.TextCollection("constellationIds", "constellationIds", "Constellation IDs",
-                "Draw only these retained scene constellation figures. An empty list draws all retained figures. IDs outside the installed display choices are retained; duplicates and source order are allowed.", 256, 16),
-            ProcessingOptionDescriptor.Color(
-                "constellationLineColor",
-                "constellationLineRed",
-                "constellationLineGreen",
-                "constellationLineBlue",
-                "Constellation line colour",
-                "The colour of the constellation figure lines.",
-                new PresentationColor(96, 160, 255)),
-            ProcessingOptionDescriptor.WholeNumber(
-                "constellationLineThickness",
-                "constellationLineThickness",
-                "Constellation line thickness",
-                "The width of the constellation figure lines.",
-                2,
-                1,
-                8,
-                "px"),
-            ProcessingOptionDescriptor.Toggle("drawImageCircle", "drawImageCircle", "Show image circle",
-                "Draw the existing projection image circle when the scene supplies one.", true),
-            ProcessingOptionDescriptor.NullableByte("imageCircleValue", "imageCircleValue", "Image circle intensity",
-                "Optional grayscale override for the image circle. Clear to restore the existing palette.",
-                null, nullValueLabel: "Default palette", nullActionLabel: "Use default palette"),
-            ProcessingOptionDescriptor.Toggle("drawCardinalDirections", "drawCardinalDirections", "Show cardinal directions",
-                "Draw the available N, E, S and W landmarks using the existing layout.", true),
-            ProcessingOptionDescriptor.NullableByte("cardinalValue", "cardinalValue", "Cardinal intensity",
-                "Optional grayscale override for N, E, S and W. Clear to restore the existing palette.",
-                null, nullValueLabel: "Default palette", nullActionLabel: "Use default palette"),
-            ProcessingOptionDescriptor.WholeNumber("cardinalScale", "cardinalScale", "Cardinal scale",
-                "The existing cardinal-direction size multiplier.", 2, 1, 8, "×")
-        ]);
-
-    /// <summary>The shipped v13 sky-context descriptor retained for saved-draft inspection and explicit scene-style upgrade.</summary>
-    public static ProcessingNodeOptionsDescriptor ScenePresentationLayerV13 { get; } = new(
-        "scene-presentation-layer-options-v2",
-        ScenePresentationLayerStepAlias,
-        "projected-scene-presentation-v13-plain-circle-bounded-expected-labels",
-        ScenePresentationLayerV12.Title,
-        ScenePresentationLayerV12.Help,
-        ScenePresentationLayerV12.Options.AddRange(DeepSkyOptionDescriptors.Presentation).Add(ProcessingOptionDescriptor.Toggle(
-            "expectedPositionDiagnostics", "expectedPositionDiagnostics", "Show expected star names",
-            "Label catalog positions with (expected) when measured associations are unavailable. Turning this off keeps only qualified measured star labels.", true)));
-
-    /// <summary>The current sky-context producer also exposes its explicitly qualified catalog-position labels.</summary>
-    public static ProcessingNodeOptionsDescriptor ScenePresentationLayer { get; } = new(
-        "scene-presentation-layer-options-v2",
-        ScenePresentationLayerStepAlias,
-        "projected-scene-presentation-v15-plain-circle-bounded-point-source-labels",
-        ScenePresentationLayerV12.Title,
-        ScenePresentationLayerV12.Help,
-        ScenePresentationLayerV12.Options.AddRange(DeepSkyOptionDescriptors.Presentation).Add(ProcessingOptionDescriptor.Toggle(
-            "expectedPositionDiagnostics", "expectedPositionDiagnostics", "Show expected star names",
-            "Label catalog positions with (expected) when measured associations are unavailable. Turning this off keeps only qualified measured star and point-source planet labels.", true)));
-
     public static ImmutableArray<ProcessingNodeOptionsDescriptor> All =>
-        [ScenePresentationLayerV12, ScenePresentationLayerV13, ScenePresentationLayer,
-            SceneStylePresentation.DescriptorV14, SceneStylePresentation.Descriptor,
+        [SceneStylePresentation.DescriptorV14, SceneStylePresentation.Descriptor,
             FrameFactsPresentationOptionDescriptors.Descriptor,
             CaptureScalarOptionDescriptors.ImageQuality, CaptureScalarOptionDescriptors.Telemetry,
             CaptureScalarOptionDescriptors.VirtualSkyCloudObservation, WeatherCloudOverlayOptionDescriptors.Descriptor,
             CloudAssessmentOptionDescriptors.Descriptor, RegionalStellarVisibilityOptionDescriptors.Descriptor, RollingCombinationOptionDescriptors.Descriptor, RollingCombinationOptionDescriptors.MixedGain, CalibrationOptionDescriptors.Normalization,
             CalibrationOptionDescriptors.References, ProjectedSceneOptionDescriptors.Descriptor,
-            AnnotationOptionDescriptors.DescriptorV4, AnnotationOptionDescriptors.Descriptor,
-            RetainedLayerOptionDescriptors.Cloud, RetainedLayerOptionDescriptors.Environment, PresentationMaterializerOptionDescriptors.Descriptor,
+            RetainedLayerOptionDescriptors.Cloud, PresentationMaterializerOptionDescriptors.Descriptor,
             OverlayManifestOptionDescriptors.Descriptor,
             CaptureAnalysisOptionDescriptors.Prediction,
             CaptureAnalysisOptionDescriptors.StellarAssociationsV1, CaptureAnalysisOptionDescriptors.StellarAssociations,

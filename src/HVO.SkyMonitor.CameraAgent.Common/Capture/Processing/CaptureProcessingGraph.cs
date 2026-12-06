@@ -179,6 +179,8 @@ public sealed class CaptureProcessingGraph
 
     public ProcessingGraphExecutionPlan? SharedPlan { get; }
 
+    internal CapturePipelineConfig? LoadedPipeline { get; init; }
+
     public void DisposeSteps()
     {
         foreach (var disposable in Nodes.Select(static node => node.Step).OfType<IDisposable>())

@@ -100,12 +100,13 @@ public sealed partial class ProcessingGraphOperationsTests
                 {
                     Steps = [
                         scene,
-                        new("Preview", "preview", DependsOn: ["$raw"],
+                        new("Calibration", "calibration", DependsOn: ["$raw"]),
+                        new("Preview", "preview", DependsOn: ["calibration"],
                             Options: JsonSerializer.SerializeToElement(new { outputEncoding = "Packed" })),
-                        new("Annotation", "annotation", DependsOn: ["preview", "projected-scene"],
-                            Options: JsonSerializer.SerializeToElement(new { requireProjectedSceneDependency = true })),
-                        new("JpegEncoding", "jpeg", DependsOn: ["annotation"]),
-                        new("Storage", "archive", DependsOn: ["jpeg", "annotation", "projected-scene"],
+                        new(SceneStylePresentation.StepAlias, "annotation", DependsOn: ["projected-scene"]),
+                        new("JpegEncoding", "jpeg", DependsOn: ["preview"],
+                            Options: JsonSerializer.SerializeToElement(new { sourceRole = "Preview" })),
+                        new("Storage", "archive", Order: 1000, DependsOn: ["jpeg", "annotation", "projected-scene"],
                             Options: JsonSerializer.SerializeToElement(new SiloCaptureProcessingStepOptions
                             { UpdateLatestFrame = false }))
                     ]
@@ -258,7 +259,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Assert.AreEqual(0L, standardBacklog.QuarantineCount);
                 Assert.AreEqual(DurableProcessingNodeStatus.Completed, observed?.Status);
                 Assert.IsTrue(archived);
-                var annotated = (await store.ReadNodeAsync(captureId, "annotation", token).ConfigureAwait(false))!.Outputs.Single();
+                var annotated = (await store.ReadNodeAsync(captureId, "annotation", token).ConfigureAwait(false))!.Outputs.Single(output => output.Artifact.Variant == "scene-annotation-layer-v1");
                 var canonical = (await store.ReadNodeAsync(captureId, "projected-scene", token).ConfigureAwait(false))!.Outputs.Single();
                 var inputs = archive!.Inputs;
                 Assert.IsNotNull(inputs);

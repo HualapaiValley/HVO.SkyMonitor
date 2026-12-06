@@ -504,7 +504,6 @@ else
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay">Edit scene visibility, sizes and constellation style</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=deep-sky#deep-sky">Edit deep-sky overlay style and labels</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=projected-scene#projected-scene">Edit deep-sky catalog query</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=legacy-annotation#legacy-annotation">Edit legacy Annotation styling</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=frame-facts#frame-facts">Edit Frame Facts corner templates</a>
                         @foreach (var layer in RetainedLayers("Sky context")) { @LayerToggle(layer) }
                         @if (!HasLayer("scene-annotation", "star-annotations")) { <label><input type="checkbox" disabled /><span class="layer-swatch stars"></span><span><strong>Sky annotations</strong><small>expected / not retained for this capture</small></span></label> }
@@ -514,7 +513,6 @@ else
                     <div class="overlay-group" role="group" aria-label="Diagnostics layers"><p><strong>Diagnostics</strong><span>Never a measured-visibility claim</span></p>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=weather-cloud-overlay#weather-cloud-overlay">Edit weather and cloud overlay</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=cloud-layer#cloud-layer">Edit existing cloud layer</a>
-                        <a class="text-button" href="/operations/pipeline/graphs/new?section=environment-layer#environment-layer">Edit existing environment layer</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=predicted-satellite-layer#predicted-satellite-layer">Edit predicted satellite layer</a>
                         <a class="text-button" href="/operations/pipeline/graphs/new?section=capture-satellite-tracks#capture-satellite-tracks">Edit satellite object labels</a>
                         @SatelliteSourceCredit

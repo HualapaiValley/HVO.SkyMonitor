@@ -33,8 +33,8 @@ public sealed partial class VirtualSkyCameraModuleTests
             {
                 Steps = [
             .. profile.Pipeline.Steps,
-            new("ScenePresentationLayer", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
-                Options: JsonSerializer.SerializeToElement(new ScenePresentationLayerProcessingStepOptions
+            new("SceneStylePresentationLayerV1", "scene-overlay", DependsOn: ["scene"], Required: false, Publication: durable,
+                Options: JsonSerializer.SerializeToElement(new SceneStylePresentationStepOptions
                 {
                     ImageCircleOutputVariant = "configured-image-circle"
                 })),

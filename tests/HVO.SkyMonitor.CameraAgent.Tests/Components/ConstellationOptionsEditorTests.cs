@@ -73,7 +73,7 @@ public sealed class ConstellationOptionsEditorTests
 
         var created = service.Created.Single();
         Assert.AreEqual("2", created.Revision);
-        Assert.AreEqual("sCeNePrEsEnTaTiOnLaYeR", created.Pipeline.Steps[0].Type);
+        Assert.AreEqual("sCeNeStYlEpReSeNtAtIoNlAyErV1", created.Pipeline.Steps[0].Type);
         var options = created.Pipeline.Steps[0].Options!.Value;
         Assert.AreEqual(18, options.GetProperty("ConstellationLineRed").GetInt32());
         Assert.AreEqual(171, options.GetProperty("constellationLineGreen").GetInt32());
@@ -165,7 +165,7 @@ public sealed class ConstellationOptionsEditorTests
     public void SceneScalarPanelEditsOnlySelectedMembersAndHasAccessibleLabelsAndHelp()
     {
         using var context = new BunitContext();
-        var service = Configure(context, """{ "constellationIds":["Ori"], "markerValue":null, "labelValue":17, "imageCircleValue":null, "cardinalValue":128, "future": [ 1.50 ] }""");
+        var service = Configure(context, """{ "constellationIds":["Ori"], "markerRed":44, "labelBlue":17, "cardinalGreen":128, "future": [ 1.50 ] }""");
         context.Services.GetRequiredService<NavigationManager>().NavigateTo("/operations/pipeline/graphs/new?section=scene-overlay#scene-overlay");
         var cut = context.Render<ProcessingGraphEditorPage>();
         Assert.IsNotNull(cut.Find("#scene-overlay"));
@@ -195,10 +195,9 @@ public sealed class ConstellationOptionsEditorTests
         Assert.AreEqual(-1.25, saved.GetProperty("maximumLabelMagnitude").GetDouble());
         Assert.AreEqual(4, saved.GetProperty("cardinalScale").GetInt32());
         Assert.AreEqual("[\"Ori\"]", saved.GetProperty("constellationIds").GetRawText());
-        Assert.AreEqual("null", saved.GetProperty("markerValue").GetRawText());
-        Assert.AreEqual(17, saved.GetProperty("labelValue").GetInt32());
-        Assert.AreEqual("null", saved.GetProperty("imageCircleValue").GetRawText());
-        Assert.AreEqual(128, saved.GetProperty("cardinalValue").GetInt32());
+        Assert.AreEqual(44, saved.GetProperty("markerRed").GetInt32());
+        Assert.AreEqual(17, saved.GetProperty("labelBlue").GetInt32());
+        Assert.AreEqual(128, saved.GetProperty("cardinalGreen").GetInt32());
         Assert.AreEqual("[ 1.50 ]", saved.GetProperty("future").GetRawText());
         Assert.IsEmpty(service.Commands);
     }
@@ -311,9 +310,9 @@ public sealed class ConstellationOptionsEditorTests
         var service = new ProcessingExecutionPagesTests.GraphUiService
         {
             Registry = ProcessingGraphPagesTests.Registry(),
-            StepAliases = ["ScenePresentationLayer", "ProjectedScene"],
+            StepAliases = ["SceneStylePresentationLayerV1", "ProjectedScene"],
             RevisionDetail = new(ProcessingGraphPagesTests.Registry().Revisions[0],
-                new CapturePipelineConfig([new CaptureProcessingStepConfig("sCeNePrEsEnTaTiOnLaYeR", "scene", 10,
+                new CapturePipelineConfig([new CaptureProcessingStepConfig("sCeNeStYlEpReSeNtAtIoNlAyErV1", "scene", 10,
                     json is null ? null : JsonDocument.Parse(json).RootElement.Clone(), ["$raw"])]), null, null),
             Preview = Plan,
             Create = command => OperatorUiResult<ProcessingGraphRevisionState>.Success(new("rev-new", command.Name, command.Revision,

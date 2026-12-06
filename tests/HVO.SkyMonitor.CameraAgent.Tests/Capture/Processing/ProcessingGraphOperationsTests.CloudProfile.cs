@@ -51,7 +51,7 @@ public sealed partial class ProcessingGraphOperationsTests
                     },
                     Pipeline = source.Pipeline with
                     {
-                        Steps = source.Pipeline.Steps.Select(step => step.Type is "CloudPresentationLayer" or "EnvironmentPresentationLayer"
+                        Steps = source.Pipeline.Steps.Select(step => step.Type is "CloudPresentationLayer" or "FrameFactsPresentationLayerV1"
                             ? step with { Options = Resize(step.Options!.Value) } : step).ToArray()
                     }
                 };

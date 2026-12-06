@@ -31,7 +31,7 @@ public sealed class HorizonCuratedPresentationTests
         foreach (var replay in new[] { false, true })
         {
             var context = Context(fixture, replay);
-            var step = new ScenePresentationLayerCaptureProcessingStep(new("layer", "ScenePresentationLayer", 1),
+            var step = new SceneStylePresentationCaptureProcessingStep(new("layer", "SceneStylePresentationLayerV1", 1),
                 new() { IncludeDeepSkyLayer = true, DeepSkyLabels = false, DeepSkyOutlines = false }, services);
             Assert.HasCount(5, step.Outputs);
             await step.ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
@@ -86,7 +86,6 @@ public sealed class HorizonCuratedPresentationTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public async Task InlineDeepSkyStyleOptionsRequireExplicitOptInAndAreReflectedInRenderingAndPlanIdentity(string alias)
     {
@@ -96,12 +95,12 @@ public sealed class HorizonCuratedPresentationTests
 
         // Without explicit opt-in (ApplyInlineDeepSkyStyle = false), pre-existing deepSky* fields do not alter inline rendering.
         var baselineContext = Context(fixture, replay: false);
-        var defaultStep = CreateSceneStep(alias, new(), services);
+        var defaultStep = new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new(), services);
         await defaultStep.ProcessAsync(baselineContext, CancellationToken.None).ConfigureAwait(false);
         var baselineProduct = baselineContext.ProcessingOutcomes.Single().Products[0];
 
         var unoptedContext = Context(fixture, replay: false);
-        var unoptedStep = CreateSceneStep(alias, new()
+        var unoptedStep = new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new()
         {
             IncludeDeepSkyLayer = false,
             ApplyInlineDeepSkyStyle = false,
@@ -116,7 +115,7 @@ public sealed class HorizonCuratedPresentationTests
 
         // With explicit opt-in (ApplyInlineDeepSkyStyle = true), inline deep-sky rendering consumes configured style options.
         var optedContext = Context(fixture, replay: false);
-        var optedStep = CreateSceneStep(alias, new()
+        var optedStep = new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new()
         {
             IncludeDeepSkyLayer = false,
             ApplyInlineDeepSkyStyle = true,
@@ -193,8 +192,6 @@ public sealed class HorizonCuratedPresentationTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer", false)]
-    [DataRow("ScenePresentationLayer", true)]
     [DataRow("SceneStylePresentationLayerV1", false)]
     [DataRow("SceneStylePresentationLayerV1", true)]
     public async Task EveryAdvertisedDeepSkyFontChoiceValidatesSerializesAndRendersEndToEnd(string alias, bool independentLayer)
@@ -208,9 +205,9 @@ public sealed class HorizonCuratedPresentationTests
 
         foreach (var activeInvalid in new[]
         {
-            new ScenePresentationLayerProcessingStepOptions { IncludeDeepSkyLayer = true, DeepSkyFont = "PlexRegular" },
-            new ScenePresentationLayerProcessingStepOptions { ApplyInlineDeepSkyStyle = true, DeepSkyFont = "PlexRegular" },
-            new ScenePresentationLayerProcessingStepOptions { DeepSkyFont = "PlexBold" }
+            new SceneStylePresentationStepOptions { IncludeDeepSkyLayer = true, DeepSkyFont = "PlexRegular" },
+            new SceneStylePresentationStepOptions { ApplyInlineDeepSkyStyle = true, DeepSkyFont = "PlexRegular" },
+            new SceneStylePresentationStepOptions { DeepSkyFont = "PlexBold" }
         })
         {
             var validationResults = new List<System.ComponentModel.DataAnnotations.ValidationResult>();
@@ -219,7 +216,7 @@ public sealed class HorizonCuratedPresentationTests
         }
 
         // Pre-upgrade saved graphs with inactive deep-sky styling and legacy PlexRegular remain valid.
-        var inactiveLegacy = new ScenePresentationLayerProcessingStepOptions
+        var inactiveLegacy = new SceneStylePresentationStepOptions
         {
             IncludeDeepSkyLayer = false,
             ApplyInlineDeepSkyStyle = false,
@@ -230,7 +227,7 @@ public sealed class HorizonCuratedPresentationTests
 
         // Even if a retained graph carries PlexRegular while active, render-time fallback normalizes safely to MonoRegular.
         var fallbackContext = Context(fixture, replay: false);
-        var fallbackStep = CreateSceneStep(alias, new()
+        var fallbackStep = new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new()
         {
             IncludeDeepSkyLayer = independentLayer,
             ApplyInlineDeepSkyStyle = !independentLayer,
@@ -255,7 +252,7 @@ public sealed class HorizonCuratedPresentationTests
         {
             var expectedFace = Enum.Parse<PresentationFontFaceV3>(fontName);
             var context = Context(fixture, replay: false);
-            var step = CreateSceneStep(alias, new()
+            var step = new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new()
             {
                 IncludeDeepSkyLayer = independentLayer,
                 ApplyInlineDeepSkyStyle = !independentLayer,
@@ -286,46 +283,12 @@ public sealed class HorizonCuratedPresentationTests
         }
     }
 
-    private static ScenePresentationLayerCaptureProcessingStep CreateSceneStep(
-        string alias,
-        ScenePresentationLayerProcessingStepOptions options,
-        IServiceProvider services)
-    {
-        if (alias == "ScenePresentationLayer")
-        {
-            return new ScenePresentationLayerCaptureProcessingStep(new("layer", alias, 1), options, services);
-        }
-        return new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new()
-        {
-            IncludeDeepSkyLayer = options.IncludeDeepSkyLayer,
-            ApplyInlineDeepSkyStyle = options.ApplyInlineDeepSkyStyle,
-            DeepSkyOutputVariant = options.DeepSkyOutputVariant,
-            DeepSkyLabels = options.DeepSkyLabels,
-            DeepSkyMaximumLabels = options.DeepSkyMaximumLabels,
-            DeepSkyMaximumLabelCharacters = options.DeepSkyMaximumLabelCharacters,
-            DeepSkyLabelCatalogObjects = options.DeepSkyLabelCatalogObjects,
-            DeepSkyOutlines = options.DeepSkyOutlines,
-            DeepSkyLabelScale = options.DeepSkyLabelScale,
-            DeepSkyLineThickness = options.DeepSkyLineThickness,
-            DeepSkyMinimumGlyphRadius = options.DeepSkyMinimumGlyphRadius,
-            DeepSkyRed = options.DeepSkyRed,
-            DeepSkyGreen = options.DeepSkyGreen,
-            DeepSkyBlue = options.DeepSkyBlue,
-            DeepSkyFont = options.DeepSkyFont,
-            AllowRetainedLegacyDeepSkyFont = options.AllowRetainedLegacyDeepSkyFont
-        }, services);
-    }
-
     [TestMethod]
-    [DataRow("ScenePresentationLayer", "blocked")]
-    [DataRow("ScenePresentationLayer", "unknown")]
-    [DataRow("ScenePresentationLayer", "incompatible")]
-    [DataRow("ScenePresentationLayer", "clear")]
     [DataRow("SceneStylePresentationLayerV1", "blocked")]
     [DataRow("SceneStylePresentationLayerV1", "unknown")]
     [DataRow("SceneStylePresentationLayerV1", "incompatible")]
     [DataRow("SceneStylePresentationLayerV1", "clear")]
-    public async Task CuratedGlyphsFootprintsAndLabelsUseHorizonThroughBothAliasesAndArchivedExecution(string alias, string mode)
+    public async Task CuratedGlyphsFootprintsAndLabelsUseHorizonInLiveAndArchivedExecution(string alias, string mode)
     {
         var fixture = await FixtureAsync(mode).ConfigureAwait(false);
         using var services = Services(fixture);
@@ -334,9 +297,7 @@ public sealed class HorizonCuratedPresentationTests
         foreach (var replay in new[] { false, true })
         {
             var context = Context(fixture, replay);
-            ScenePresentationLayerCaptureProcessingStep step = alias == "ScenePresentationLayer"
-                ? new ScenePresentationLayerCaptureProcessingStep(new("layer", alias, 1), new() { DrawMarkers = true, DrawConstellationLines = true }, services)
-                : new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new() { DrawMarkers = true, DrawConstellationLines = true }, services);
+            var step = new SceneStylePresentationCaptureProcessingStep(new("layer", alias, 1), new() { DrawMarkers = true, DrawConstellationLines = true }, services);
             await step.ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
             var product = context.ProcessingOutcomes.Single().Products[0];
             var payload = PresentationLayerPayloadJson.Parse(product.Payload).Payload!;
@@ -350,46 +311,6 @@ public sealed class HorizonCuratedPresentationTests
             identity = product.OutputIdentitySha256;
             CollectionAssert.AreEqual(retained, ProjectedSceneJson.Serialize(fixture.Scene).ToArray());
             Assert.IsTrue(context.Artifacts!.Raw.Frame.PixelData.Span.IndexOfAnyExcept((byte)0) < 0);
-        }
-    }
-
-    [TestMethod]
-    [DataRow("blocked")]
-    [DataRow("unknown")]
-    [DataRow("incompatible")]
-    [DataRow("clear")]
-    public async Task ActualFlattenedExecutorFiltersCuratedCompositionInLiveAndArchivedExecution(string mode)
-    {
-        var fixture = await FixtureAsync(mode).ConfigureAwait(false);
-        using var services = Services(fixture);
-        var retained = ProjectedSceneJson.Serialize(fixture.Scene).ToArray();
-        byte[]? first = null;
-        foreach (var replay in new[] { false, true })
-        {
-            var context = Context(fixture, replay);
-            var step = new AnnotationCaptureProcessingStep(new("annotation", "Annotation", 2), new()
-            {
-                RequireProjectedSceneDependency = true,
-                DrawMetadataCorners = false,
-                DrawImageCircle = false,
-                DrawCardinalDirections = false,
-                DrawConstellationLines = false,
-                DrawLabels = true
-            }, new ProjectedSceneStore(), new NeverGenerateScene(),
-                new(new ProcessingRecipeExecutor()), services);
-            await step.ProcessAsync(context, CancellationToken.None).ConfigureAwait(false);
-            var outcome = context.ProcessingOutcomes.Single();
-            Assert.AreEqual(ProcessingOutcomeStatus.Produced, outcome.Status, $"{outcome.ReasonCode}: {outcome.Field}");
-            var product = outcome.Products.Single();
-            Assert.IsTrue(product.Algorithms.Any(static algorithm => algorithm.Name == "horizon-curated-selection"));
-            var frame = context.Artifacts![FrameArtifactRole.AnnotatedPreview].Frame;
-            // The mandatory scientific caption is above row 40. Curated objects are near the image centre.
-            Assert.AreEqual(mode == "clear", frame.PixelData.Span[(40 * frame.Width)..].IndexOfAnyExcept((byte)0) >= 0,
-                "The real executor must not composite excluded catalog objects after filtering the ordinary annotation.");
-            if (first is not null) CollectionAssert.AreEqual(first, frame.PixelData.ToArray());
-            first = frame.PixelData.ToArray();
-            CollectionAssert.AreEqual(retained, ProjectedSceneJson.Serialize(fixture.Scene).ToArray());
-            Assert.IsTrue(context.Artifacts.Raw.Frame.PixelData.Span.IndexOfAnyExcept((byte)0) < 0);
         }
     }
 
@@ -511,14 +432,8 @@ public sealed class HorizonCuratedPresentationTests
     {
         var fixture = await FixtureAsync("clear").ConfigureAwait(false);
         await Assert.ThrowsAsync<InvalidDataException>(async () =>
-            await new ScenePresentationLayerCaptureProcessingStep(new("layer", "ScenePresentationLayer", 1), new())
+            await new SceneStylePresentationCaptureProcessingStep(new("layer", "SceneStylePresentationLayerV1", 1), new())
                 .ProcessAsync(Context(fixture, true), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
     }
 
-    private sealed class NeverGenerateScene : IAnnotationSceneProvider
-    {
-        public ValueTask<AnnotationSceneResult> BuildAsync(CameraModuleConfig config, ReconstructionDescriptor? descriptor,
-            CameraFrame rawFrame, IReadOnlyList<string> constellationIds, CancellationToken cancellationToken = default)
-            => throw new AssertFailedException("Archived curated geometry must come from its retained scene.");
-    }
 }

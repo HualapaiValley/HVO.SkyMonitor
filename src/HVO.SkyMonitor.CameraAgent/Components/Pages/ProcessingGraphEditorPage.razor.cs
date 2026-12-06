@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -26,14 +25,6 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private IJSObjectReference? _module;
     private bool _graphChanged;
     private long _draftGeneration;
-    private CapturePipelineConfig? _conversion;
-    private string? _conversionBefore;
-    private ElementReference _conversionReview;
-    private ElementReference _conversionTrigger;
-    private ElementReference _sceneUpgradeTrigger;
-    private string? _focusConvertedNode;
-    private bool _sceneStyleUpgrade;
-
     [SupplyParameterFromQuery(Name = "from")]
     public string? From { get; set; }
 
@@ -99,84 +90,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
         _message = null;
         _savedRevisionId = null;
         _graphChanged = false;
-        _conversion = null;
-        _conversionBefore = null;
     }
-
-    private Task ReviewConversionAsync() => ReviewConversionAsync(false);
-
-    private Task ReviewSceneStyleUpgradeAsync() => ReviewConversionAsync(true);
-
-    private async Task ReviewConversionAsync(bool sceneStyle)
-    {
-        FormChanged();
-        if (!_model.TryBuild(out var pipeline, out var errors))
-        {
-            SetMessage(string.Join(' ', errors), true);
-            return;
-        }
-        _busy = true;
-        var generation = _draftGeneration;
-        try
-        {
-            var converted = sceneStyle ? _model.UpgradeSceneStyle(pipeline) : FrameFactsDraftConversion.Convert(pipeline);
-            var preview = await GraphService.PreviewAsync(converted, _model.SourceRevisionId, CancellationToken.None).ConfigureAwait(true);
-            if (preview.Kind == OperatorUiResultKind.Unauthorized)
-            {
-                NavigationManager.NavigateTo("/Account/AccessDenied");
-                return;
-            }
-            if (generation != _draftGeneration) return;
-            if (!preview.IsSuccess)
-            {
-                SetMessage(preview.Message ?? "The converted draft could not compile.", true);
-                return;
-            }
-            _conversionBefore = JsonSerializer.Serialize(pipeline, DisplayJson);
-            _sceneStyleUpgrade = sceneStyle;
-            _conversion = converted;
-            _focusConversion = true;
-        }
-        catch (Exception exception) when (exception is ArgumentException or JsonException)
-        {
-            SetMessage("Conversion rejected: " + exception.Message, true);
-        }
-        finally { _busy = false; }
-    }
-
-    private static readonly JsonSerializerOptions DisplayJson = new() { WriteIndented = true };
-
-    private void AcceptConversion()
-    {
-        if (_conversion is null) return;
-        _model = _model.WithConvertedPipeline(_conversion);
-        _focusConvertedNode = _model.Nodes.First(node => node.OptionsForm?.Descriptor.StepAlias ==
-            (_sceneStyleUpgrade ? SceneStylePresentation.StepAlias : HVO.SkyMonitor.Processing.FrameFactsPresentation.StepAlias)).Id;
-        FormChanged();
-        SetMessage((_sceneStyleUpgrade ? "Scene style upgrade" : "Frame Facts conversion") + " applied to this draft only. Review the selected options, then preview the plan and save a new revision. Validate and activate separately.", false);
-    }
-
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (_conversion is not null && _focusConversion)
-        {
-            _focusConversion = false;
-            await _conversionReview.FocusAsync().ConfigureAwait(false);
-        }
-        if (_focusConvertedNode is { } nodeId)
-        {
-            _focusConvertedNode = null;
-            await FocusRowAsync(nodeId).ConfigureAwait(false);
-        }
-    }
-
-    private async Task CancelConversionAsync()
-    {
-        FormChanged();
-        await (_sceneStyleUpgrade ? _sceneUpgradeTrigger : _conversionTrigger).FocusAsync().ConfigureAwait(false);
-    }
-
-    private bool _focusConversion;
 
     private bool CanLinkToSourceRevision(ProcessingGraphDraftModel.NodeRow node)
         => _model.SourceRevisionId is not null &&
@@ -188,11 +102,6 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
     private bool HasRichFrameFactsNode
         => _model.Nodes.Any(static node => node.OptionsForm?.Descriptor.StepAlias == FrameFactsPresentation.StepAlias);
 
-    private bool HasLegacyFrameFactsConversionNode
-        => _model.CanConvertAll(FrameFactsDraftConversion.IsLegacy);
-
-    private bool HasFrameFactsAnchor => HasRichFrameFactsNode || HasLegacyFrameFactsConversionNode;
-
     private (string Message, string Role)? MissingSectionNotice()
     {
         if (ProcessingNodeSectionRegistry.FindSection(Section) is not { } entry)
@@ -200,7 +109,7 @@ public sealed partial class ProcessingGraphEditorPage : ComponentBase, IAsyncDis
             return null;
         }
         var hasMatchingNode = entry.Slug == "frame-facts"
-            ? HasFrameFactsAnchor
+            ? HasRichFrameFactsNode
             : _model.Nodes.Any(node => ProcessingNodeSectionRegistry.MatchesSection(entry.Slug, node.OptionsForm?.Descriptor.StepAlias));
         if (hasMatchingNode)
         {

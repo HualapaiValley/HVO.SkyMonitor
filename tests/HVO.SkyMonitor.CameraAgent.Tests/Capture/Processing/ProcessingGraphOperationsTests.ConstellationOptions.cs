@@ -32,7 +32,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Rig = config.Rig with { Sensor = config.Rig.Sensor with { WidthPixels = 64, HeightPixels = 64 } },
                 Pipeline = new CapturePipelineConfig([
                     new CaptureProcessingStepConfig("ProjectedScene", "projected-scene", 10, DependsOn: ["$raw"]),
-                    new CaptureProcessingStepConfig("ScenePresentationLayer", "overlay", 20,
+                    new CaptureProcessingStepConfig("SceneStylePresentationLayerV1", "overlay", 20,
                         JsonSerializer.SerializeToElement(new { future = new { keep = 17 } }), ["projected-scene"])
                 ])
             };
@@ -115,7 +115,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Rig = config.Rig with { Sensor = config.Rig.Sensor with { WidthPixels = 512, HeightPixels = 512 } },
                 Pipeline = new CapturePipelineConfig([
                     new CaptureProcessingStepConfig("ProjectedScene", "projected-scene", 10, DependsOn: ["$raw"]),
-                    new CaptureProcessingStepConfig("ScenePresentationLayer", "overlay", 20,
+                    new CaptureProcessingStepConfig("SceneStylePresentationLayerV1", "overlay", 20,
                         JsonSerializer.SerializeToElement(new { expectedPositionDiagnostics = true, future = new { keep = 17 } }), ["projected-scene"])
                 ])
             };

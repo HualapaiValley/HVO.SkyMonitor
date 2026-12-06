@@ -217,10 +217,6 @@ public static class CameraAgentServiceCollectionExtensions
             provider.GetRequiredService<ProcessingGraphOperationsCoordinator>(),
             (provider.GetRequiredService<ICelestialCatalog>() as IDeepSkyCatalogSource)?.DeepSky?.Semantics.SnapshotIdentity is not null));
         services.AddSingleton<IConstellationTopology>(StandardConstellationTopology.CreateD3Celestial());
-        services.AddSingleton<IAnnotationSceneProvider>(provider => new AnnotationSceneProvider(
-            () => provider.GetService<ICelestialCatalog>(),
-            provider.GetRequiredService<IConstellationTopology>(),
-            () => provider.GetService<IDeploymentLocationStore>()));
         services.AddSingleton<IPlanetEphemeris, AstronomyEnginePlanetEphemeris>();
         services.AddSingleton(CreateSceneObjectBound(configuration));
         services.AddSingleton<ICameraAgentSkyMapProjection>(provider =>
@@ -484,8 +480,6 @@ public static class CameraAgentServiceCollectionExtensions
         services.AddSingleton(new CaptureProcessingStepRegistration(
             "RollingCombination", typeof(RollingCombinationCaptureProcessingStep), typeof(RollingCombinationProcessingStepOptions), 25));
         services.AddSingleton(new CaptureProcessingStepRegistration(
-            "Annotation", typeof(AnnotationCaptureProcessingStep), typeof(AnnotationProcessingStepOptions), 75));
-        services.AddSingleton(new CaptureProcessingStepRegistration(
             "JpegEncoding", typeof(JpegEncodingCaptureProcessingStep),
             typeof(JpegEncodingProcessingStepOptions), 80, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
@@ -532,14 +526,8 @@ public static class CameraAgentServiceCollectionExtensions
             SceneStylePresentation.StepAlias, typeof(SceneStylePresentationCaptureProcessingStep),
             typeof(SceneStylePresentationStepOptions), 70, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
-            "ScenePresentationLayer", typeof(ScenePresentationLayerCaptureProcessingStep),
-            typeof(ScenePresentationLayerProcessingStepOptions), 70, AutoInclude: false));
-        services.AddSingleton(new CaptureProcessingStepRegistration(
             "CloudPresentationLayer", typeof(CloudPresentationLayerCaptureProcessingStep),
             typeof(CloudPresentationLayerProcessingStepOptions), 71, AutoInclude: false));
-        services.AddSingleton(new CaptureProcessingStepRegistration(
-            "EnvironmentPresentationLayer", typeof(EnvironmentPresentationLayerCaptureProcessingStep),
-            typeof(EnvironmentPresentationLayerProcessingStepOptions), 72, AutoInclude: false));
         services.AddSingleton(new CaptureProcessingStepRegistration(
             FrameFactsPresentation.StepAlias, typeof(FrameFactsPresentationCaptureProcessingStep),
             typeof(FrameFactsPresentationProcessingStepOptions), 72, AutoInclude: false));

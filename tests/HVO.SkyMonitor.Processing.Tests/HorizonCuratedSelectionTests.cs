@@ -25,43 +25,6 @@ public sealed partial class ProjectedSceneAnnotationTests
         var changed = new HorizonObstructionSceneSelection(selection.SchemaVersion, scene.SceneIdentitySha256,
             new string('F', 64), selection.EligibleObjectIds);
         Assert.AreNotEqual(auxiliary.IdentitySha256, changed.ToAuxiliaryInput().IdentitySha256);
-        var (primary, sceneArtifact) = Artifacts(scene);
-        var request = Request(primary, sceneArtifact);
-        var firstRequest = request with { AuxiliaryInputs = request.AuxiliaryInputs!.Append(auxiliary).ToArray() };
-        var secondRequest = request with { AuxiliaryInputs = request.AuxiliaryInputs!.Append(changed.ToAuxiliaryInput()).ToArray() };
-        var first = await new ProcessingRecipeExecutor().ExecuteAsync(firstRequest).ConfigureAwait(false);
-        var second = await new ProcessingRecipeExecutor().ExecuteAsync(secondRequest).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, first.Status);
-        Assert.AreEqual(ProcessingOutcomeStatus.Produced, second.Status);
-        ProcessingRecipeTests.AssertProductMatchesContract(firstRequest, first.Products.Single());
-        ProcessingRecipeTests.AssertProductMatchesContract(secondRequest, second.Products.Single());
-        Assert.AreEqual(first.Products.Single().ChecksumSha256, second.Products.Single().ChecksumSha256);
-        Assert.AreNotEqual(first.Products.Single().OutputIdentitySha256, second.Products.Single().OutputIdentitySha256);
-    }
-
-    [TestMethod]
-    [DataRow("source")]
-    [DataRow("object")]
-    [DataRow("hash")]
-    [DataRow("schema")]
-    [DataRow("missing-scene")]
-    public async Task ActualCuratedExecutorRejectsMismatchedOrMalformedHorizonSelection(string mismatch)
-    {
-        var scene = await SceneAsync().ConfigureAwait(false);
-        var ids = mismatch == "object" ? ["unknown-object"] : scene.DeepSky!.Objects
-            .Select(static item => item.Id).Order(StringComparer.Ordinal).ToArray();
-        var selection = new HorizonObstructionSceneSelection(HorizonObstructionSceneSelection.CurrentSchemaVersion,
-            mismatch == "source" ? new string('F', 64) : scene.SceneIdentitySha256, new string('E', 64), ids);
-        var auxiliary = selection.ToAuxiliaryInput();
-        if (mismatch == "hash") auxiliary = auxiliary with { IdentitySha256 = new string('F', 64) };
-        if (mismatch == "schema") auxiliary = auxiliary with { SchemaVersion = "other-schema" };
-        var (primary, sceneArtifact) = Artifacts(scene);
-        var request = Request(primary, sceneArtifact);
-        request = mismatch == "missing-scene" ? request with { Inputs = [primary], AuxiliaryInputs = [auxiliary] }
-            : request with { AuxiliaryInputs = request.AuxiliaryInputs!.Append(auxiliary).ToArray() };
-        var outcome = await new ProcessingRecipeExecutor().ExecuteAsync(request).ConfigureAwait(false);
-        Assert.AreEqual(ProcessingOutcomeStatus.TerminalFailure, outcome.Status);
-        Assert.IsEmpty(outcome.Products);
     }
 
     [TestMethod]

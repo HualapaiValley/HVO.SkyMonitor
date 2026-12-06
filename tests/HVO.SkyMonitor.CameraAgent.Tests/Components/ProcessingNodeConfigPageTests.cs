@@ -148,7 +148,7 @@ public sealed class ProcessingNodeConfigPageTests
         const string sourceJson = """{ "constellationLineThickness": 7, "future": { "keep": 1 } }""";
         var pipeline = new CapturePipelineConfig(
         [
-            new("ScenePresentationLayer", "scene", 10,
+            new("SceneStylePresentationLayerV1", "scene", 10,
                 JsonDocument.Parse(sourceJson).RootElement.Clone(), ["$raw"], Enabled: true)
         ]);
         var service = Configure(context, pipeline);
@@ -573,23 +573,23 @@ public sealed class ProcessingNodeConfigPageTests
     }
 
     [TestMethod]
-    public void CurrentSkyFrameFactsLinkShowsMissingNoticeOnAnnotationOnlyGraph()
+    public void CurrentSkyFrameFactsLinkShowsMissingNoticeWithoutAFrameFactsNode()
     {
         using var context = new BunitContext();
         Configure(context, new CapturePipelineConfig(
         [
-            new("Annotation", "legacy-annot", 10, null, ["$raw"], Enabled: true)
+            new("Preview", "preview", 10, null, ["$raw"], Enabled: true)
         ]));
         context.Services.GetRequiredService<NavigationManager>()
             .NavigateTo("/operations/pipeline/graphs/new?section=frame-facts#frame-facts");
 
         var cut = context.Render<ProcessingGraphEditorPage>();
-        cut.WaitForElement("#legacy-annotation");
-        Assert.IsEmpty(cut.FindAll("#frame-facts"), "An Annotation-only graph renders no #frame-facts target.");
+        cut.WaitForElement("#preview");
+        Assert.IsEmpty(cut.FindAll("#frame-facts"), "A preview-only graph renders no #frame-facts target.");
         Assert.IsTrue(
             cut.FindAll("p[role='status']").Any(static notice =>
                 notice.TextContent.Contains("This graph has no Frame Facts node.", StringComparison.Ordinal)),
-            "Expected Frame Facts missing-node notice on an Annotation-only graph.");
+            "Expected Frame Facts missing-node notice on a preview-only graph.");
     }
 
     [TestMethod]
@@ -763,7 +763,6 @@ public sealed class ProcessingNodeConfigPageTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public void CurrentSkyDeepSkyLinkTargetsAnchorOnPresentGraphAndShowsMissingNoticeWhenAbsent(string alias)
     {
@@ -785,12 +784,12 @@ public sealed class ProcessingNodeConfigPageTests
         using var missingContext = new BunitContext();
         Configure(missingContext, new CapturePipelineConfig(
         [
-            new("Annotation", "legacy-annot", 10, null, ["$raw"], Enabled: true)
+            new("Preview", "preview", 10, null, ["$raw"], Enabled: true)
         ]));
         missingContext.Services.GetRequiredService<NavigationManager>()
             .NavigateTo("/operations/pipeline/graphs/new?section=deep-sky#deep-sky");
         var missingCut = missingContext.Render<ProcessingGraphEditorPage>();
-        missingCut.WaitForElement("#legacy-annotation");
+        missingCut.WaitForElement("#preview");
         Assert.IsEmpty(missingCut.FindAll("#deep-sky"), "A graph without a scene overlay node must not render #deep-sky.");
         Assert.IsTrue(
             missingCut.FindAll("p[role='status']").Any(static notice =>
@@ -806,7 +805,7 @@ public sealed class ProcessingNodeConfigPageTests
         [
             new("Preview", "preview-primary", 10, null, ["$raw"], Enabled: true),
             new("Preview", "preview-secondary", 20, null, ["$raw"], Enabled: true),
-            new("ScenePresentationLayer", "scene-legacy", 30, null, ["$raw"], Enabled: true),
+            new("SceneStylePresentationLayerV1", "scene-primary", 30, null, ["$raw"], Enabled: true),
             new(SceneStylePresentation.StepAlias, "scene-styled", 40, null, ["$raw"], Enabled: true)
         ]);
         Configure(context, pipeline);
@@ -823,7 +822,7 @@ public sealed class ProcessingNodeConfigPageTests
         // Verify each dedicated node page's FullEditorHref matches the full editor's actual section ID.
         AssertFullEditorHref("preview-primary", "/operations/pipeline/graphs/new?from=rev-active#preview");
         AssertFullEditorHref("preview-secondary", "/operations/pipeline/graphs/new?from=rev-active#preview-1");
-        AssertFullEditorHref("scene-legacy", "/operations/pipeline/graphs/new?from=rev-active#constellations");
+        AssertFullEditorHref("scene-primary", "/operations/pipeline/graphs/new?from=rev-active#constellations");
         AssertFullEditorHref("scene-styled", "/operations/pipeline/graphs/new?from=rev-active#constellations-3");
 
         void AssertFullEditorHref(string nodeId, string expectedHref)
@@ -845,7 +844,7 @@ public sealed class ProcessingNodeConfigPageTests
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-quoted-zorder-e2e");
         try
         {
-            const string manifestJson = """{ "outputVariant": "overlay-manifest-v1", "basePreviewVariant": "combined-preview", "layers": [ { "kind": "scene-constellations", "enabled": false, "zOrder": "12", "future": 1e+02 } ] }""";
+            const string manifestJson = """{ "useSceneStyle":true,"useRichFrameFacts":true,"environmentFactsVariant":"presentation-metadata-facts-v3","environmentVariant":"environment-layer-v2", "outputVariant": "overlay-manifest-v1", "basePreviewVariant": "combined-preview", "layers": [ { "kind": "scene-constellations", "enabled": false, "zOrder": "12", "future": 1e+02 } ] }""";
             using var provider = ProcessingGraphOperationsTests.CreateRemainingOptionsProvider(root);
             var pipeline = new CapturePipelineConfig(
             [
@@ -853,13 +852,13 @@ public sealed class ProcessingNodeConfigPageTests
                 new("RollingCombination", "rolling", 20, null, ["calibration"], Enabled: true),
                 new("CombinedPreview", "preview", 30, null, ["rolling"], Enabled: true),
                 new("ProjectedScene", "scene", 40, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 50, null, ["scene"], Enabled: true),
-                new("EnvironmentPresentationLayer", "env-layer", 60,
+                new("SceneStylePresentationLayerV1", "scene-layer", 50, null, ["scene"], Enabled: true),
+                new("FrameFactsPresentationLayerV1", "env-layer", 60,
                     JsonDocument.Parse("""{ "widthPixels": 1936, "heightPixels": 1216 }""").RootElement.Clone(), ["scene", "preview"], Enabled: true),
                 new("OverlayManifest", "manifest", 70,
                     JsonDocument.Parse(manifestJson).RootElement.Clone(), ["preview", "scene-layer", "env-layer"], Enabled: true),
                 new("PresentationMaterializer", "materializer", 75,
-                    null, ["preview", "manifest", "scene-layer", "env-layer"], Enabled: true),
+                    JsonSerializer.SerializeToElement(new { useSceneStyle = true, useRichFrameFacts = true, environmentFactsVariant = "presentation-metadata-facts-v3", environmentVariant = "environment-layer-v2" }), ["preview", "manifest", "scene-layer", "env-layer"], Enabled: true),
                 new("JpegEncoding", "jpeg", 80,
                     JsonDocument.Parse("""{ "jpegQuality": 85 }""").RootElement.Clone(), ["materializer"], Enabled: true)
             ]);
@@ -932,7 +931,6 @@ public sealed class ProcessingNodeConfigPageTests
     private static readonly string[] ExpectedDeepSkyFonts = ["MonoRegular", "MonoBold"];
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public void LegacyInactivePlexRegularFontIsOmittedFromPickerSurfacedAsRepairableAndAllowsUnrelatedEdits(string alias)
     {

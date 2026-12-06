@@ -880,27 +880,12 @@ public sealed partial class SiloStockStoreTests
                 """));
             configured.Add(JsonNode.Parse("""
                 {
-                  "id": "PackedAnnotation", "type": "Annotation", "order": 75,
-                  "dependsOn": ["PackedPreview", "ProjectedScene"],
-                  "publication": { "persistence": "memory-only" },
-                  "options": { "drawMetadataCorners": true, "requireProjectedSceneDependency": true }
-                }
-                """));
-            configured.Add(JsonNode.Parse("""
-                {
                   "id": "JpegPreview", "type": "JpegEncoding", "order": 80,
                   "dependsOn": ["PackedPreview"], "publication": { "persistence": "durable-local" },
                   "options": { "sourceRole": "Preview", "outputVariant": "retained-preview-jpeg", "jpegQuality": 85 }
                 }
                 """));
-            configured.Add(JsonNode.Parse("""
-                {
-                  "id": "JpegAnnotation", "type": "JpegEncoding", "order": 81,
-                  "dependsOn": ["PackedAnnotation"], "publication": { "persistence": "durable-local" },
-                  "options": { "outputVariant": "retained-annotation-jpeg", "jpegQuality": 85 }
-                }
-                """));
-            storage["dependsOn"] = new JsonArray("Calibration", "JpegPreview", "JpegAnnotation");
+            storage["dependsOn"] = new JsonArray("Calibration", "JpegPreview");
         }
         return configuration.ToJsonString();
     }
@@ -914,7 +899,6 @@ public sealed partial class SiloStockStoreTests
         foreach (var (variant, role) in new[]
         {
             ("retained-preview-jpeg", FrameArtifactRole.Preview),
-            ("retained-annotation-jpeg", FrameArtifactRole.AnnotatedPreview)
         })
         {
             var jpeg = detail.Artifacts.Single(artifact => artifact.Variant == variant);
@@ -931,7 +915,7 @@ public sealed partial class SiloStockStoreTests
             Assert.AreEqual(64, dimensions.Width);
             Assert.AreEqual(48, dimensions.Height);
         }
-        Assert.IsFalse(detail.Artifacts.Any(static artifact => artifact.ProcessingNodeId is "PackedPreview" or "PackedAnnotation"));
+        Assert.IsFalse(detail.Artifacts.Any(static artifact => artifact.ProcessingNodeId == "PackedPreview"));
     }
 
     internal static Dictionary<string, string?> InstalledSettings(SiloStorageBinding binding, Uri endpoint,

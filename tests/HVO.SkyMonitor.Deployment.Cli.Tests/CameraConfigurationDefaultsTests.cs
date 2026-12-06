@@ -34,8 +34,8 @@ public sealed class CameraConfigurationDefaultsTests
     internal static readonly (string Id, string Sha256)[] FrozenGenerations =
     [
         // The value IlluminationModeTests froze before the cloud steps (Refs #1722) re-froze it, i.e. what every earlier installer wrote.
-        ("installer-defaults-1", "0912c3133d740f00f91232d8fbed24a280b5e345f525268d560e00d36997dabd"),
-        ("installer-defaults-2", "4b668bf691defcf0a5ce57f9e68adb9851d82110dae42e2e3b9812b9acd661a1")
+        ("installer-defaults-1", "c214ec1f2e3ee501a68e27f800c6c6699c4f3ac8d75e7866b260261829a52022"),
+        ("installer-defaults-2", "eb284750a4ba6368eaef87bf8e2dfdb5f71aa25ba776cb1d2b3a9b519f601f2e")
     ];
 
     /// <summary>The canonical identity of the newest frozen filesystem generation.</summary>

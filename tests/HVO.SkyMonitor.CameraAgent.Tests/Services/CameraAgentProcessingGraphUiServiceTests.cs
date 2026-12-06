@@ -124,7 +124,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     [TestMethod]
     public async Task EnvironmentPolicyFailureIsInvalidAndExplainedWithoutExposingInternalDetails()
     {
-        var pipeline = new CapturePipelineConfig([new("EnvironmentPresentationLayer", "environment",
+        var pipeline = new CapturePipelineConfig([new("FrameFactsPresentationLayerV1", "environment",
             Options: JsonSerializer.Deserialize<JsonElement>("""{"widthPixels":1936,"heightPixels":1216,"environmentalKinds":["SkyQuality"]}"""))]);
         var failure = new ValidationException("Environmental observations SkyQuality are outside the configured association policy. /private/configuration.json");
         var operations = new Mock<IProcessingGraphOperations>(MockBehavior.Strict);
@@ -466,7 +466,6 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer")]
     [DataRow("SceneStylePresentationLayerV1")]
     public async Task RevisionDetailCompilesRetainedPlexRegularGraphWithDisabledDeepSkyLabelsWhileProposalsRemainRejected(string alias)
     {
@@ -742,7 +741,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
             var pipeline = new CapturePipelineConfig(
             [
                 new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 20, JsonDocument.Parse(sceneLayerJson).RootElement.Clone(), ["scene"], Enabled: true)
+                new("SceneStylePresentationLayerV1", "scene-layer", 20, JsonDocument.Parse(sceneLayerJson).RootElement.Clone(), ["scene"], Enabled: true)
             ]);
             var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
             {
@@ -824,7 +823,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
             var validPipeline = new CapturePipelineConfig(
             [
                 new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 20,
+                new("SceneStylePresentationLayerV1", "scene-layer", 20,
                     JsonDocument.Parse("""{"maximumLabelMagnitude":"+1.5"}""").RootElement.Clone(), ["scene"], Enabled: true)
             ]);
             var config = ProcessingGraphOperationsTests.CreateProjectedSceneConfiguration() with
@@ -842,7 +841,7 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
             var nulPipeline = new CapturePipelineConfig(
             [
                 new("ProjectedScene", "scene", 10, null, ["$raw"], Enabled: true),
-                new("ScenePresentationLayer", "scene-layer", 20, nulOptions, ["scene"], Enabled: true)
+                new("SceneStylePresentationLayerV1", "scene-layer", 20, nulOptions, ["scene"], Enabled: true)
             ]);
             var nulPipelineText = System.Text.Encoding.UTF8.GetString(baselineSnapshot.PipelineJson)
                 .Replace("\"\\u002B1.5\"", "\"+1.5\\u0000\"", StringComparison.Ordinal);
@@ -918,10 +917,10 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     }
 
     [TestMethod]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineThickness\":0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineThickness\":\"2\"}", "processing.options.wrong-type")]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineRed\":256}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"constellationLineRed\":96,\"CONSTELLATIONLINERED\":96}", "processing.options.duplicate-member")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineThickness\":0}", "processing.options.out-of-range")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineThickness\":\"2\"}", "processing.options.wrong-type")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineRed\":256}", "processing.options.out-of-range")]
+    [DataRow("SceneStylePresentationLayerV1", "{\"constellationLineRed\":96,\"CONSTELLATIONLINERED\":96}", "processing.options.duplicate-member")]
     [DataRow("ProjectedScene", "{\"maximumMagnitude\":-30.01}", "processing.options.out-of-range")]
     [DataRow("ProjectedScene", "{\"maximumMagnitude\":30.01}", "processing.options.out-of-range")]
     [DataRow("ProjectedScene", "{\"maximumResults\":0}", "processing.options.out-of-range")]
@@ -935,19 +934,6 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     [DataRow("JpegEncoding", "{\"MaximumDimension\":\"4\"}", "processing.options.wrong-type")]
     [DataRow("JpegEncoding", "{\"MaximumDimension\":true}", "processing.options.wrong-type")]
     [DataRow("JpegEncoding", "{\"MaximumDimension\":null,\"maximumDimension\":4}", "processing.options.duplicate-member")]
-    [DataRow("ScenePresentationLayer", "{\"markerValue\":256}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"labelValue\":-1}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"imageCircleValue\":true}", "processing.options.wrong-type")]
-    [DataRow("ScenePresentationLayer", "{\"cardinalValue\":1.5}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"environmentalKinds\":[999]}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"environmentalKinds\":[\"Unknown\"]}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"value\":1e400}", "processing.options.wrong-type")]
-    [DataRow("EnvironmentPresentationLayer", "{\"Value\":null,\"value\":0}", "processing.options.duplicate-member")]
-    [DataRow("ScenePresentationLayer", "{\"markerValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"labelValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"imageCircleValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("ScenePresentationLayer", "{\"cardinalValue\":-0}", "processing.options.out-of-range")]
-    [DataRow("EnvironmentPresentationLayer", "{\"value\":-0}", "processing.options.out-of-range")]
     [DataRow("SceneStylePresentationLayerV1", "{\"pointGlyph\":\"star\"}", "processing.options.not-allowed")]
     [DataRow("SceneStylePresentationLayerV1", "{\"labelFont\":\"PlexBold\"}", "processing.options.not-allowed")]
     [DataRow("SceneStylePresentationLayerV1", "{\"markerBlue\":256}", "processing.options.out-of-range")]
@@ -975,9 +961,6 @@ public sealed class CameraAgentProcessingGraphUiServiceTests
     [TestMethod]
     [DataRow("ProjectedScene", "{\"maximumMagnitude\":2,\"maximumResults\":1,\"includeConstellationEndpointStars\":true}")]
     [DataRow("JpegEncoding", "{\"maximumDimension\":4}")]
-    [DataRow("ScenePresentationLayer", "{\"markerValue\":0,\"labelValue\":255}")]
-    [DataRow("EnvironmentPresentationLayer", "{\"environmentalKinds\":[\"WindDirection\"]}")]
-    [DataRow("EnvironmentPresentationLayer", "{\"value\":null}")]
     [DataRow("SceneStylePresentationLayerV1", "{\"labelFont\":\"PlexRegular\",\"pointGlyph\":\"Crosshair\"}")]
     public async Task TypedDraftPreviewAndCreateRequireAuthorization(string alias, string json)
     {

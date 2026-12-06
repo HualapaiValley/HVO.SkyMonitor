@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Text.Json;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
@@ -40,7 +39,7 @@ public sealed record ScenePresentationStyleV1(PresentationAnnotationStyleV1 Anno
     };
 }
 
-/// <summary>Opt-in scene style producer and exact descriptor; legacy aliases and defaults remain unchanged.</summary>
+/// <summary>Scene style producer and its exact option descriptors.</summary>
 public static class SceneStylePresentation
 {
     public const string StepAlias = "SceneStylePresentationLayerV1";
@@ -68,8 +67,51 @@ public static class SceneStylePresentation
 
     private static ImmutableArray<ProcessingOptionDescriptor> Options()
     {
-        var options = ProcessingNodeOptionsDescriptors.ScenePresentationLayer.Options
-            .Where(option => option.Key is not ("markerValue" or "labelValue" or "cardinalValue" or "imageCircleValue")).ToImmutableArray();
+        ImmutableArray<ProcessingOptionDescriptor> options =
+        [
+            ProcessingOptionDescriptor.Toggle("drawMarkers", "drawMarkers", "Show markers",
+                "Draw markers and resolved solar-system outlines at the existing scene positions.", true),
+            ProcessingOptionDescriptor.WholeNumber("markerRadius", "markerRadius", "Marker radius",
+                "The radius of point markers; resolved bodies retain their existing outline rules.", 6, 0, 32, "px"),
+            ProcessingOptionDescriptor.Toggle("drawLabels", "drawLabels", "Show labels",
+                "Draw eligible labels using the existing measured/expected qualification rules.", true),
+            ProcessingOptionDescriptor.WholeNumber("labelScale", "labelScale", "Label scale",
+                "The existing label size multiplier.", 2, 1, 8, "×"),
+            ProcessingOptionDescriptor.WholeNumber("maximumLabelCharacters", "maximumLabelCharacters", "Maximum label length",
+                "The total label character budget; zero hides object labels. Expected markers stay complete or the label is suppressed.", 24, 0, 64, "characters"),
+            ProcessingOptionDescriptor.RealNumber("maximumLabelMagnitude", "maximumLabelMagnitude", "Maximum label magnitude",
+                "Select named stellar markers and labels through this magnitude; solar-system bodies keep their existing rules.", 2.5, -30, 30, "mag"),
+            ProcessingOptionDescriptor.Toggle("drawConstellationLines", "drawConstellationLines", "Show constellation lines",
+                "Draw the retained constellation selection with its existing colour and thickness.", true),
+            ProcessingOptionDescriptor.TextCollection("constellationIds", "constellationIds", "Constellation IDs",
+                "Draw only these retained scene constellation figures. An empty list draws all retained figures. IDs outside the installed display choices are retained; duplicates and source order are allowed.", 256, 16),
+            ProcessingOptionDescriptor.Color(
+                "constellationLineColor",
+                "constellationLineRed",
+                "constellationLineGreen",
+                "constellationLineBlue",
+                "Constellation line colour",
+                "The colour of the constellation figure lines.",
+                new PresentationColor(96, 160, 255)),
+            ProcessingOptionDescriptor.WholeNumber(
+                "constellationLineThickness",
+                "constellationLineThickness",
+                "Constellation line thickness",
+                "The width of the constellation figure lines.",
+                2,
+                1,
+                8,
+                "px"),
+            ProcessingOptionDescriptor.Toggle("drawImageCircle", "drawImageCircle", "Show image circle",
+                "Draw the existing projection image circle when the scene supplies one.", true),
+            ProcessingOptionDescriptor.Toggle("drawCardinalDirections", "drawCardinalDirections", "Show cardinal directions",
+                "Draw the available N, E, S and W landmarks using the existing layout.", true),
+            ProcessingOptionDescriptor.WholeNumber("cardinalScale", "cardinalScale", "Cardinal scale",
+                "The existing cardinal-direction size multiplier.", 2, 1, 8, "×"),
+            ProcessingOptionDescriptor.Toggle("expectedPositionDiagnostics", "expectedPositionDiagnostics", "Show expected star names",
+                "Label catalog positions with (expected) when measured associations are unavailable. Turning this off keeps only qualified measured star and point-source planet labels.", true),
+            .. DeepSkyOptionDescriptors.Presentation
+        ];
         foreach (var (prefix, label, color) in new (string, string, PresentationColor)[]
         {
             ("marker", "Marker colour", new(144, 144, 144)), ("label", "Label colour", new(255, 255, 255)),
@@ -93,73 +135,5 @@ public static class SceneStylePresentation
         return payload.SchemaVersion != PresentationLayerPayloadV1.SceneStyleSchemaVersion ||
             layer.RendererVersion == PresentationLayerCompositor.SceneStyleAlgorithmVersion &&
             (layer.StyleVersion == ProducerVersion || layer.StyleVersion == PreviousProducerVersion);
-    }
-
-    /// <summary>Losslessly opts a consumer into the versioned scene payload; no other setting changes.</summary>
-    public static JsonElement OptInConsumer(JsonElement? source)
-    {
-        var descriptor = new ProcessingNodeOptionsDescriptor("scene-style-consumer-opt-in-v1", "SceneStyleConsumer", "1",
-            "Scene style consumer", "Explicit whole-draft upgrade.",
-            [ProcessingOptionDescriptor.Toggle("useSceneStyle", "useSceneStyle", "Use scene style", "Accept the versioned scene payload.", false)]);
-        var result = ProcessingNodeOptionsCodec.Encode(descriptor, source ?? JsonSerializer.SerializeToElement(new { }),
-            new Dictionary<string, ProcessingOptionValue> { ["useSceneStyle"] = ProcessingOptionValue.FromToggle(true) });
-        if (!result.IsValid) throw new ArgumentException(string.Join(' ', result.Diagnostics.Select(item => item.Message)), nameof(source));
-        return result.Options!.Value;
-    }
-}
-
-/// <summary>Whole-draft-only conversion from an exact legacy version. Unknown and unedited options stay untouched.</summary>
-public sealed class SceneStylePresentationUpgrade(string fromStepVersion) : IProcessingNodeOptionsUpgrade
-{
-    public string StepAlias => ProcessingNodeOptionsDescriptors.ScenePresentationLayerStepAlias;
-    public string ToStepAlias => SceneStylePresentation.StepAlias;
-    public string FromStepVersion { get; } = fromStepVersion;
-    public string ToStepVersion => SceneStylePresentation.ProducerVersion;
-
-    public ProcessingGraphNodeDefinition Upgrade(ProcessingGraphNodeDefinition node)
-    {
-        ArgumentNullException.ThrowIfNull(node);
-        var options = UpgradeOptions(node.EffectiveOptions);
-        var outputs = node.Outputs.Select(output => output with
-        {
-            SchemaVersion = PresentationLayerPayloadV1.SceneStyleSchemaVersion,
-            Recipe = output.Recipe is null ? null : output.Recipe with { ImplementationVersion = ToStepVersion }
-        }).ToImmutableArray();
-        return CopyNode(node, ToStepAlias, ToStepVersion, options, outputs: outputs);
-    }
-
-    public JsonElement UpgradeOptions(JsonElement source)
-    {
-        var old = ProcessingNodeOptionsCodec.Decode(ProcessingNodeOptionsCatalog.BuiltIn.Resolve(StepAlias, FromStepVersion).Descriptor!, source);
-        if (!old.IsValid) throw new ArgumentException(string.Join(' ', old.Diagnostics.Select(item => item.Message)), nameof(source));
-        var edits = new Dictionary<string, ProcessingOptionValue>();
-        foreach (var prefix in new[] { "marker", "label", "cardinal", "imageCircle" })
-            if (old.Get(prefix + "Value").Value.AsNullableWholeNumber() is { } channel)
-                edits[prefix + "Color"] = ProcessingOptionValue.FromColor(new((byte)channel, (byte)channel, (byte)channel));
-        // v12 never opted into expected-position diagnostics; preserve its strict labels when explicitly upgrading.
-        if (FromStepVersion == ProcessingNodeOptionsDescriptors.ScenePresentationLayerV12.StepVersion &&
-            !source.EnumerateObject().Any(property => property.Name.Equals("expectedPositionDiagnostics", StringComparison.OrdinalIgnoreCase)))
-            edits["expectedPositionDiagnostics"] = ProcessingOptionValue.FromToggle(false);
-        var encoded = ProcessingNodeOptionsCodec.Encode(SceneStylePresentation.Descriptor, source, edits);
-        if (!encoded.IsValid) throw new ArgumentException(string.Join(' ', encoded.Diagnostics.Select(item => item.Message)), nameof(source));
-        return encoded.Options!.Value;
-    }
-
-    internal static ProcessingGraphNodeDefinition CopyNode(ProcessingGraphNodeDefinition node, string alias, string version,
-        JsonElement options, ImmutableArray<ProcessingGraphProductContract>? outputs = null,
-        ImmutableArray<ProcessingGraphInputContract>? inputs = null) => new(node.Id, alias, version, node.OperationKind,
-            node.Enabled, node.FailurePolicy, node.Order, options, node.Dependencies, inputs ?? node.Inputs,
-            outputs ?? node.Outputs, node.Window, node.CapabilityLabels, node.HostApplicability);
-
-    internal static ProcessingGraphNodeDefinition UpgradeConsumer(ProcessingGraphNodeDefinition node, IReadOnlySet<string> sceneVariants)
-    {
-        var inputs = node.Inputs.Select(input =>
-            (input.RecipeNames.Contains(PresentationProcessingProducts.LayerRecipeName, StringComparer.Ordinal) ||
-                input.RecipeNames.Contains("scene-presentation-layer", StringComparer.Ordinal)) &&
-            (input.Variants.IsEmpty || input.Variants.Any(sceneVariants.Contains)) && !input.SchemaVersions.IsEmpty &&
-            !input.SchemaVersions.Contains(PresentationLayerPayloadV1.SceneStyleSchemaVersion, StringComparer.Ordinal)
-            ? input with { SchemaVersions = input.SchemaVersions.Add(PresentationLayerPayloadV1.SceneStyleSchemaVersion) }
-            : input).ToImmutableArray();
-        return CopyNode(node, node.StepAlias, node.StepVersion, SceneStylePresentation.OptInConsumer(node.EffectiveOptions), inputs: inputs);
     }
 }

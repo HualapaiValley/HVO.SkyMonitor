@@ -11,7 +11,6 @@ public static class BuiltInProcessingRecipes
     public const string FixedPreview = "fixed-preview";
     public const string EncodedPreview = "encoded-preview";
     public const string JpegEncoding = "jpeg-encoding";
-    public const string Annotation = "annotation";
     public const string RollingMean = "rolling-mean";
     public const string ImageQuality = "image-quality";
     public const string ExposureMeasurement = "exposure-measurement";
@@ -28,7 +27,7 @@ public static class BuiltInProcessingRecipes
     public const string KeogramAssembly = "keogram-assembly";
     public const string MixedGainNormalizedMean = "mixed-gain-normalized-mean";
 
-    /// <summary>Auxiliary input through which Annotation receives the frame's measured stellar associations.</summary>
+    /// <summary>Auxiliary input binding for measured stellar associations.</summary>
     public const string MeasuredStellarAssociationsInputName = "measured-stellar-associations";
 
     /// <summary>Canonical-JSON auxiliary input through which the association recipe receives the projected scene.</summary>
@@ -77,7 +76,7 @@ public static class BuiltInProcessingRecipes
 
     internal static BayerPattern? ResolveDeliveredBayerPhase(ProcessingExecutionRequest request)
     {
-        if (request.RecipeName is not (EncodedPreview or FixedPreview or Annotation))
+        if (request.RecipeName is not (EncodedPreview or FixedPreview))
         {
             return null;
         }
@@ -147,7 +146,6 @@ public static class BuiltInProcessingRecipes
         new EncodedPreviewRecipe(),
         new FixedPreviewRecipe(),
         new JpegEncodingRecipe(),
-        new AnnotationRecipe(),
         new RollingMeanRecipe(),
         new ImageQualityRecipe(),
         new ExposureMeasurementRecipe(),
@@ -683,358 +681,6 @@ internal sealed class EncodedPreviewRecipe : IProcessingRecipe
     }
 }
 
-public sealed record AnnotationRecipeOptions(
-    int MarkRadius = 6,
-    byte MarkerValue = 144,
-    bool DrawLabels = true,
-    int LabelScale = 1,
-    bool DrawImageCircle = false,
-    bool DrawCardinalDirections = false,
-    byte ImageCircleValue = 96,
-    byte CardinalValue = byte.MaxValue,
-    int CardinalScale = 2,
-    byte ConstellationLineValue = 160,
-    byte ConstellationLineRed = 96,
-    byte ConstellationLineGreen = 160,
-    byte ConstellationLineBlue = byte.MaxValue,
-    int ConstellationLineThickness = 1,
-    double ConstellationLineOpacity = 0.8,
-    int JpegQuality = JpegImageCodec.DefaultQuality,
-    double BlackPercentile = 0.5,
-    double WhitePercentile = 0.9999,
-    double AsinhStrength = 4,
-    string OutputEncoding = "Jpeg",
-    bool ExpectedPositionDiagnostics = false)
-{
-    /// <summary>Normalized by the recipe only for diagnostic output; omitted for released ordinary label identities.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? ExpectedPositionLabelFormatVersion { get; init; }
-}
-
-internal sealed class AnnotationRecipe : IProcessingRecipe
-{
-    internal const string MeasuredAssociationsAuxiliaryInputName = BuiltInProcessingRecipes.MeasuredStellarAssociationsInputName;
-    internal const string ProjectedSceneAuxiliaryInputName = "projected-scene";
-
-    public ProcessingRecipeDefinition Definition { get; } = new(
-        BuiltInProcessingRecipes.Annotation, "1.0.0", "projected-annotation-v5",
-        ProcessingOperationKind.Transform);
-
-    public JsonElement NormalizeOptions(JsonElement options)
-    {
-        var parsed = ProcessingRecipeSupport.ParseOptions<AnnotationRecipeOptions>(options);
-        parsed = parsed with
-        {
-            ExpectedPositionLabelFormatVersion = parsed.ExpectedPositionDiagnostics ? AnnotationLabelFormatter.Version : null
-        };
-        CreateAnnotationOptions(parsed).ValidateForProcessing();
-        _ = CreateStretch(parsed);
-        if (parsed.JpegQuality is < 1 or > 100 ||
-            parsed.OutputEncoding is not ("Jpeg" or "Packed"))
-        {
-            throw new ArgumentOutOfRangeException(nameof(options));
-        }
-        return ProcessingRecipeSupport.Normalize(parsed);
-    }
-
-    public ValueTask<ProcessingOutcome> ExecuteAsync(
-        ProcessingExecutionRequest request,
-        ProcessingRecipeIdentity identity,
-        CancellationToken cancellationToken)
-    {
-        if (request.Annotation is null || string.IsNullOrWhiteSpace(request.Annotation.ProvenanceSha256))
-        {
-            return ValueTask.FromResult(ProcessingOutcome.TerminalFailure(
-                ProcessingReasonCodes.MissingAnnotation,
-                nameof(request.Annotation)));
-        }
-        if (request.Input.Kind == ProcessingInputKind.RecipeResult &&
-            request.Input.Role != FrameArtifactRole.Preview)
-        {
-            return ValueTask.FromResult(ProcessingOutcome.TerminalFailure(
-                ProcessingReasonCodes.InvalidSelector,
-                nameof(request.Input)));
-        }
-        var input = ProcessingRecipeSupport.ResolveSingle(request, out var failure);
-        if (input is null)
-        {
-            return ValueTask.FromResult(failure!);
-        }
-        var auxiliarySources = (request.AuxiliaryInputs ?? [])
-            .Where(static auxiliary => auxiliary.Kind == ProcessingAuxiliaryInputKind.Artifact)
-            .Select(auxiliary => request.Inputs.SingleOrDefault(candidate =>
-                candidate.ArtifactId == auxiliary.ArtifactId &&
-                ProcessingRecipeSupport.Matches(candidate, auxiliary.Selector!)))
-            .ToArray();
-        if (auxiliarySources.Any(static source => source is null))
-        {
-            return ValueTask.FromResult(ProcessingOutcome.TerminalFailure(
-                ProcessingReasonCodes.InvalidInput,
-                nameof(request.AuxiliaryInputs)));
-        }
-
-        if (!TryResolveMeasuredAssociations(request, input, auxiliarySources!, out var associations, out var associationFailure))
-        {
-            return ValueTask.FromResult(associationFailure!);
-        }
-
-        var options = ProcessingRecipeSupport.ParseOptions<AnnotationRecipeOptions>(
-            identity.Descriptor.Options.GetProperty("parameters"));
-        if (!TryCreateDisplay(input, options, cancellationToken, out var display, out var format, out var algorithms, out var displayFailure))
-        {
-            return ValueTask.FromResult(displayFailure!);
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        var annotationOptions = CreateAnnotationOptions(options);
-        var objects = StellarLabelPolicy.Apply(request.Annotation.Objects, associations, options.ExpectedPositionDiagnostics);
-        var annotation = format == CameraPixelFormat.Rgb24
-            ? AnnotationRenderer.AnnotateRgb24WithSegments(
-                display.PixelData, display.Width, display.Height, objects,
-                request.Annotation.Segments, request.Annotation.Transform, annotationOptions,
-                request.Annotation.ProjectionOverlay, request.Annotation.MetadataOverlay, cancellationToken)
-            : AnnotationRenderer.AnnotateMono8WithSegments(
-                display.PixelData, display.Width, display.Height, objects,
-                request.Annotation.Segments, request.Annotation.Transform, annotationOptions,
-                request.Annotation.ProjectionOverlay, request.Annotation.MetadataOverlay, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        var packedStride = checked(display.Width * ImageLayout.BytesPerPixel(format));
-        ReadOnlyMemory<byte> annotatedPixels = annotation.Pixels;
-        var curatedScene = CuratedDeepSkyAnnotation.FindScene(input, auxiliarySources);
-        var curatedHorizon = CuratedDeepSkyAnnotation.ResolveHorizon(request, curatedScene);
-        if (curatedScene is not null)
-        {
-            var layer = PresentationDeepSkyLayerProducer.Create(curatedScene,
-                new PresentationDeepSkyStyleV1(MaximumLabels: options.DrawLabels ? 24 : 0,
-                    LegendBaselinePixels: CuratedDeepSkyAnnotation.LegendBaseline(request.Annotation.MetadataOverlay)),
-                request.Annotation.Transform, display.Width, display.Height,
-                CuratedDeepSkyAnnotation.ReservedLabels(objects, request.Annotation.Transform, annotationOptions), horizon: curatedHorizon);
-            annotatedPixels = PresentationLayerCompositor.Composite(
-                new ImageLayout(display.Width, display.Height, format, packedStride), annotatedPixels,
-                [new(layer.Payload, true, PresentationRasterBlendMode.Normal, 1_000_000)], cancellationToken);
-            algorithms.AddRange(CuratedDeepSkyAnnotation.Algorithms(curatedScene, curatedHorizon));
-        }
-        algorithms.Add(new("annotation-renderer", AnnotationRenderer.AlgorithmVersionFor(
-            request.Annotation.Objects, request.Annotation.ProjectionOverlay, options.ExpectedPositionDiagnostics)));
-        algorithms.Add(new("stellar-label-policy", StellarLabelPolicy.Version));
-        ReadOnlyMemory<byte> output;
-        string mediaType;
-        FrameLayoutDescriptor? outputLayout;
-        if (options.OutputEncoding == "Packed")
-        {
-            output = annotatedPixels;
-            mediaType = "application/x-hvo-packed-image";
-            outputLayout = ProcessingRecipeSupport.CreatePackedLayout(display.Width, display.Height, format);
-        }
-        else
-        {
-            output = JpegImageCodec.EncodeToJpeg(
-                new ImageLayout(display.Width, display.Height, format, packedStride),
-                annotatedPixels,
-                options.JpegQuality,
-                cancellationToken);
-            mediaType = JpegImageCodec.MediaType;
-            outputLayout = null;
-            algorithms.Add(new("jpeg", JpegImageCodec.AlgorithmVersion));
-        }
-        var product = ProcessingRecipeSupport.CreateProduct(
-            FrameArtifactRole.AnnotatedPreview,
-            request.OutputVariant,
-            mediaType,
-            outputLayout,
-            output,
-            identity,
-            algorithms,
-            [input, .. auxiliarySources!],
-            input.Integration,
-            input.Compatibility);
-        return ValueTask.FromResult(ProcessingOutcome.Produced(product));
-    }
-
-    /// <summary>
-    /// Resolves the optional measured-association product bound as an artifact auxiliary. It must describe the capture
-    /// of the annotated input and, when the projected scene is also bound, that exact scene; at least one of the two
-    /// bindings must be present. Absence of the product is not a failure: the fail-closed label policy then suppresses
-    /// every star label.
-    /// </summary>
-    internal static bool TryResolveMeasuredAssociations(
-        ProcessingExecutionRequest request,
-        ProcessingArtifact input,
-        IReadOnlyList<ProcessingArtifact> auxiliarySources,
-        out MeasuredStellarAssociationsV1? associations,
-        out ProcessingOutcome? failure)
-    {
-        associations = null;
-        failure = null;
-        var auxiliaries = (request.AuxiliaryInputs ?? [])
-            .Where(static auxiliary => auxiliary.Kind == ProcessingAuxiliaryInputKind.Artifact)
-            .ToArray();
-        var matches = auxiliaries.Select((auxiliary, index) => (auxiliary, source: auxiliarySources[index]))
-            .Where(static pair => string.Equals(pair.auxiliary.Name, MeasuredAssociationsAuxiliaryInputName, StringComparison.Ordinal))
-            .ToArray();
-        if (matches.Length == 0)
-            return true;
-        var source = matches[0].source;
-        if (matches.Length != 1 || source.ProductKind != ProcessingProductKind.Metadata ||
-            !string.Equals(source.MediaType, StructuredProcessingProductContracts.MeasuredStellarAssociationsMediaType, StringComparison.Ordinal) ||
-            !MeasuredStellarAssociationsV1.IsSupportedSchemaVersion(source.SchemaVersion))
-        {
-            failure = ProcessingOutcome.TerminalFailure(ProcessingReasonCodes.InvalidMeasuredStellarAssociations, nameof(request.AuxiliaryInputs));
-            return false;
-        }
-        var parsed = MeasuredStellarAssociationJson.Parse(source.Payload);
-        if (!parsed.Validation.IsValid || parsed.Associations is not { } product ||
-            !string.Equals(product.SchemaVersion, source.SchemaVersion, StringComparison.Ordinal) ||
-            (source.ContentIdentitySha256 is { } content &&
-             !string.Equals(content, product.AssociationIdentitySha256, StringComparison.OrdinalIgnoreCase)))
-        {
-            failure = ProcessingOutcome.TerminalFailure(ProcessingReasonCodes.InvalidMeasuredStellarAssociations,
-                parsed.Validation.FieldPath ?? nameof(request.AuxiliaryInputs));
-            return false;
-        }
-        var scene = auxiliaries.Select((auxiliary, index) => (auxiliary, source: auxiliarySources[index]))
-            .Where(static pair => string.Equals(pair.auxiliary.Name, ProjectedSceneAuxiliaryInputName, StringComparison.Ordinal))
-            .Select(static pair => pair.source)
-            .SingleOrDefault();
-        var sceneIdentity = scene?.ContentIdentitySha256;
-        if (input.CaptureId is null && sceneIdentity is null ||
-            input.CaptureId is { } captureId && product.Source.CaptureId != captureId)
-        {
-            failure = ProcessingOutcome.TerminalFailure(ProcessingReasonCodes.MeasuredStellarAssociationsSourceMismatch,
-                nameof(product.Source));
-            return false;
-        }
-        if (sceneIdentity is not null &&
-            !string.Equals(sceneIdentity, product.Scene.SceneIdentitySha256, StringComparison.OrdinalIgnoreCase))
-        {
-            var compatibleExposureAssociation = false;
-            if (source.RecipeDescriptor?.Name == ExposureAssociationProducts.RecipeName && scene is not null)
-            {
-                var parsedScene = HVO.SkyMonitor.Astronomy.ProjectedSceneJson.Parse(scene.Payload);
-                compatibleExposureAssociation = parsedScene.IsValid && parsedScene.Scene is { } verifiedScene &&
-                    string.Equals(verifiedScene.SceneIdentitySha256, sceneIdentity, StringComparison.OrdinalIgnoreCase) &&
-                    ExposureAssociationProducts.IsCompatibleWithScene(source, product, verifiedScene);
-            }
-            if (!compatibleExposureAssociation)
-            {
-                failure = ProcessingOutcome.TerminalFailure(ProcessingReasonCodes.MeasuredStellarAssociationsSourceMismatch,
-                    nameof(product.Source));
-                return false;
-            }
-        }
-        associations = product;
-        return true;
-    }
-
-    private static bool TryCreateDisplay(
-        ProcessingArtifact input,
-        AnnotationRecipeOptions options,
-        CancellationToken cancellationToken,
-        out DecodedImage display,
-        out CameraPixelFormat format,
-        out List<ProcessingAlgorithmIdentity> algorithms,
-        out ProcessingOutcome? failure)
-    {
-        algorithms = [];
-        if (string.Equals(input.MediaType, JpegImageCodec.MediaType, StringComparison.OrdinalIgnoreCase))
-        {
-            if (input.Role != FrameArtifactRole.Preview || input.Layout is not null)
-            {
-                display = null!;
-                format = default;
-                failure = ProcessingOutcome.TerminalFailure(
-                    ProcessingReasonCodes.InvalidLayout,
-                    nameof(input.Layout));
-                return false;
-            }
-            display = JpegImageCodec.DecodeJpeg(input.Payload, cancellationToken);
-            format = display.PixelFormat;
-            algorithms.Add(new("jpeg-decode", JpegImageCodec.AlgorithmVersion));
-            failure = null;
-            return true;
-        }
-        if (!ProcessingRecipeSupport.TryValidateFrame(input, out var layout, out failure))
-        {
-            display = null!;
-            format = default;
-            return false;
-        }
-
-        var stretch = CreateStretch(options);
-        byte[] pixels;
-        switch (layout.PixelFormat)
-        {
-            case CameraPixelFormat.Mono16:
-                pixels = Mono16DisplayStretch.Apply(
-                    layout.Width, layout.Height, input.Payload, cancellationToken, layout.StrideBytes, stretch);
-                format = CameraPixelFormat.Mono8;
-                algorithms.Add(new("display-stretch", Mono16DisplayStretch.AlgorithmVersion));
-                break;
-            case CameraPixelFormat.BayerRggb16:
-                {
-                    var pattern = BayerRggb16Demosaicer.ResolvePattern(layout);
-                    pixels = BayerRggb16Demosaicer.DemosaicToRgb24(
-                        layout.Width, layout.Height, input.Payload, cancellationToken, layout.StrideBytes, stretch, pattern);
-                    format = CameraPixelFormat.Rgb24;
-                    algorithms.Add(new("display-stretch", Mono16DisplayStretch.AlgorithmVersion));
-                    algorithms.Add(new("rggb-demosaic", BayerRggb16Demosaicer.AlgorithmVersionFor(pattern)));
-                    break;
-                }
-            case CameraPixelFormat.Mono8:
-            case CameraPixelFormat.Rgb24:
-                pixels = ProcessingRecipeSupport.PackRows(layout, input.Payload, cancellationToken);
-                format = layout.PixelFormat;
-                algorithms.Add(new("row-packing", "packed-copy-v1"));
-                break;
-            default:
-                display = null!;
-                failure = ProcessingOutcome.TerminalFailure(
-                    ProcessingReasonCodes.UnsupportedFormat,
-                    nameof(input.Layout.PixelFormat));
-                format = default;
-                return false;
-        }
-
-        display = new DecodedImage(
-            layout.Width,
-            layout.Height,
-            format,
-            checked(layout.Width * ImageLayout.BytesPerPixel(format)),
-            pixels,
-            "application/x-hvo-packed-image",
-            "processing-display-v1");
-        failure = null;
-        return true;
-    }
-
-    private static AnnotationOptions CreateAnnotationOptions(AnnotationRecipeOptions options) => new()
-    {
-        MarkRadius = options.MarkRadius,
-        MarkerValue = options.MarkerValue,
-        DrawLabels = options.DrawLabels,
-        LabelScale = options.LabelScale,
-        DrawImageCircle = options.DrawImageCircle,
-        DrawCardinalDirections = options.DrawCardinalDirections,
-        ImageCircleValue = options.ImageCircleValue,
-        CardinalValue = options.CardinalValue,
-        CardinalScale = options.CardinalScale,
-        ConstellationLineValue = options.ConstellationLineValue,
-        ConstellationLineRed = options.ConstellationLineRed,
-        ConstellationLineGreen = options.ConstellationLineGreen,
-        ConstellationLineBlue = options.ConstellationLineBlue,
-        ConstellationLineThickness = options.ConstellationLineThickness,
-        ConstellationLineOpacity = options.ConstellationLineOpacity
-    };
-
-    private static Mono16DisplayStretchOptions CreateStretch(AnnotationRecipeOptions options)
-    {
-        var stretch = new Mono16DisplayStretchOptions(
-            options.BlackPercentile, options.WhitePercentile, options.AsinhStrength);
-        stretch.Validate();
-        return stretch;
-    }
-}
-
 public sealed record RollingMeanOptions(
     int MaximumFrameCount = 5,
     double? MaximumIntegrationMilliseconds = null,
@@ -1324,18 +970,5 @@ internal sealed class NoOpAnalyzerRecipe : IProcessingRecipe
             input.Integration,
             input.Compatibility);
         return ValueTask.FromResult(ProcessingOutcome.Produced(product));
-    }
-}
-
-internal static class AnnotationOptionsValidation
-{
-    internal static void ValidateForProcessing(this AnnotationOptions options)
-    {
-        if (options.MarkRadius is < 0 or > 32 || options.LabelScale is < 1 or > 8 ||
-            options.CardinalScale is < 1 or > 8 || options.ConstellationLineThickness is < 1 or > 8 ||
-            !double.IsFinite(options.ConstellationLineOpacity) || options.ConstellationLineOpacity is < 0 or > 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options));
-        }
     }
 }
