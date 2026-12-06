@@ -280,6 +280,15 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 }
             }
 
+            if (configured.Count(static item => item.Step is CaptureSmallBodyLayerProcessingStep) > 1)
+                throw new InvalidOperationException("A capture graph supports one predicted small-body layer producer.");
+            foreach (var layer in configured.Where(static item => item.Step is CaptureSmallBodyLayerProcessingStep))
+            {
+                if (!explicitV2 || layer.Config.DependsOn?.Count != 1 ||
+                    !IsRawDependency(layer.Config.DependsOn[0]) ||
+                    layer.Config.Publication?.Persistence != CaptureProcessingPersistenceMode.DurableLocal)
+                    throw new InvalidOperationException("PredictedSmallBodyLayer requires an explicit v2 raw dependency and durable local publication.");
+            }
             ValidateOutputs(config, effectiveLayout, configured, nodesById, explicitV2);
             if (configured.Count(static item => item.Step is MeasuredAstrometryCaptureProcessingStep) > 1)
                 throw new InvalidOperationException("A capture graph supports one bounded astrometry producer.");

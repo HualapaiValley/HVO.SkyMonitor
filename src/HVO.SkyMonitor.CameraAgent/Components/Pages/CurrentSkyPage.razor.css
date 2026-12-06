@@ -354,3 +354,5 @@
 .layer-readiness-tag--pending { color: var(--blue); background: var(--blue-soft); }
 .layer-readiness-tag--nodetection, .layer-readiness-tag--nosegment, .layer-readiness-tag--disabled { color: var(--muted-strong); background: var(--surface-raised); }
 .layer-readiness-tag--incompatible, .layer-readiness-tag--unavailable { color: #ff9b95; background: var(--red-soft); }
+
+.layer-swatch.PredictedSmallBodyLayer { border: 1px dashed #84d9da; background: transparent; }

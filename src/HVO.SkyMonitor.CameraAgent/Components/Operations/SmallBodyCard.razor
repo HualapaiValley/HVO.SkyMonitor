@@ -1,0 +1,74 @@
+@using HVO.SkyMonitor.Astronomy.SmallBodies
+@using HVO.SkyMonitor.CameraAgent.Common.SmallBodies
+
+@if (Options.Value.Enabled)
+{
+    <section class="ops-panel ops-grid" aria-labelledby="small-body-heading">
+        <header class="ops-panel-heading">
+            <div><h2 id="small-body-heading">Comets and asteroids</h2><p>Planning for the selected site and time.</p></div>
+            <label><input type="checkbox" checked="@_visible" @onchange="ToggleAsync" /> Show small-body predictions</label>
+        </header>
+        @if (_visible)
+        {
+            @if (!Options.Value.NetworkEnabled)
+            {
+                <p role="status">Offline · using the last verified local snapshot if available.</p>
+            }
+            @if (_view is null || _view.Samples.IsEmpty)
+            {
+                <p role="status">@StatusMessage</p>
+            }
+            else
+            {
+                var first = _view.Samples[0];
+                <p>@LocalAndUtc(first.Utc). Directions are geometric. Predicted magnitudes are uncertain estimates of brightness.</p>
+                @if (_tracks.Count > 0)
+                {
+                    <figure class="small-body-track">
+                        <svg viewBox="@($"0 0 {Scene.Geometry.WidthPixels} {Scene.Geometry.HeightPixels}")"
+                             role="img" aria-label="Predicted small-body paths in the configured camera view">
+                            @foreach (var track in _tracks)
+                            {
+                                <g><title>@track.Name</title>
+                                    @foreach (var segment in track.Segments)
+                                    {
+                                        <polyline points="@segment" vector-effect="non-scaling-stroke" />
+                                    }
+                                </g>
+                            }
+                        </svg>
+                        <figcaption>Predicted paths over the next hour, clipped at the horizon, terrain and image boundary.</figcaption>
+                    </figure>
+                }
+                <ul class="small-body-observations">
+                    @foreach (var body in first.Bodies)
+                    {
+                        <li @key="body.SpkId">
+                            <h3>@(body.Position?.Identity.FullName ?? $"SPK {body.SpkId}")</h3>
+                            @if (body.Position is { } position)
+                            {
+                                <p>Altitude @Degrees(position.GeometricDirection.AltitudeDegrees) · Azimuth @Degrees(position.GeometricDirection.AzimuthDegrees)</p>
+                                <p>@Visibility(position) · @position.Freshness</p>
+                                <p>@Magnitude(position.Photometry)</p>
+                                <p>@Uncertainty(position)</p>
+                            }
+                            else
+                            {
+                                <p>@Unavailable(body.Reason)</p>
+                            }
+                            @if (body.CarriedForward)
+                            {
+                                <p>Carried forward from an earlier snapshot</p>
+                            }
+                            @if (body.ValidUntilUtc is { } valid)
+                            {
+                                <p>Series valid through @LocalAndUtc(valid)</p>
+                            }
+                        </li>
+                    }
+                </ul>
+            }
+            <small>@SmallBodyManifest.JplAttribution <a href="/operations/software#small-body-snapshot-heading">Check catalog status</a>.</small>
+        }
+    </section>
+}

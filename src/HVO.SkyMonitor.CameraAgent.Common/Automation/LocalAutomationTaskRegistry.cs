@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using HVO.SkyMonitor.CameraAgent.Common.Environmental;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.Automation;
@@ -253,6 +254,8 @@ public static class LocalAutomationDefinitionValidator
         }
         var (minimum, maximum) = definition.TriggerKind switch
         {
+            LocalAutomationTriggerKind.Periodic when definition.TaskKind == LocalAutomationTaskKind.SmallBodyEphemerisRefresh => (
+                SmallBodyAutomationAdapter.MinimumIntervalSeconds, SmallBodyAutomationAdapter.MaximumIntervalSeconds),
             LocalAutomationTriggerKind.Periodic => (
                 LocalAutomationContract.MinimumPeriodicIntervalSeconds,
                 LocalAutomationContract.MaximumPeriodicIntervalSeconds),

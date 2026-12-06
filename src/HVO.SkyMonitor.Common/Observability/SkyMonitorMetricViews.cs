@@ -65,6 +65,7 @@ internal sealed class SkyMonitorMetricViews
             "skymonitor.environment.local.journal.commit.duration" or "skymonitor.environment.local.payload.size" => ["schema", "outcome"],
         Camera + "EnvironmentalAcquisition" => ["trigger", "observation_kind", "outcome", "reason", "association_status"],
         Camera + "OrbitalElements" => ["outcome", "disposition"],
+        Camera + "SmallBodies" when name == "hvo.small_bodies.refresh.attempts" => ["outcome"],
         Camera + "SpaceWeather" => ["product", "outcome", "family", "kind", "scope"],
         Camera + "ReplayRunner" => ["outcome", "direction", "kind"],
         Camera + "CausalSatellite" => ["outcome", "disposition"],

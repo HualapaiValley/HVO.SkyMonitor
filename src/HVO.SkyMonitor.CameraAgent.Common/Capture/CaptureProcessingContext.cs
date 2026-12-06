@@ -566,6 +566,13 @@ internal sealed class CaptureDescriptorProcessingContext(CaptureProcessingContex
         return outcome;
     }
 
+    internal void RegisterMetadataProducts(params ProcessingProduct[] products)
+    {
+        if (products.Any(static product => product.Role != FrameArtifactRole.Metadata))
+            throw new ArgumentException("A descriptor-only step can register only metadata.", nameof(products));
+        LayeredPresentationCaptureProcessing.Add(context, products);
+    }
+
     public void AddProcessingOutcome(ProcessingOutcome outcome) => context.AddProcessingOutcome(outcome);
 }
 

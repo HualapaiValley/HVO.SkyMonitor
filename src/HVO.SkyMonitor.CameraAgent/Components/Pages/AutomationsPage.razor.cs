@@ -1045,6 +1045,10 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
             return false;
         }
         var (minimum, maximum) = IntervalBounds(_triggerKindInput);
+        if (_taskKindInput == LocalAutomationTaskKind.SmallBodyEphemerisRefresh && SelectedReservedTask is { } reserved)
+        {
+            (minimum, maximum) = (reserved.MinimumIntervalSeconds, reserved.MaximumIntervalSeconds);
+        }
         if (interval < minimum || interval > maximum)
         {
             SetCommandMessage(
@@ -1073,8 +1077,6 @@ public sealed partial class AutomationsPage : ComponentBase, IAsyncDisposable
         var (minimum, maximum) = IntervalBounds(_triggerKindInput);
         if (SelectedReservedTask is { } reserved && _triggerKindInput == reserved.TriggerKind)
         {
-            // The adapter, not this page, enforces the task's own bounds, so a value outside them is still sent and
-            // its reason is shown exactly as the server returns it.
             return int.TryParse(_intervalInput, NumberStyles.Integer, Invariant, out var reservedInterval) &&
                    reservedInterval >= reserved.MinimumIntervalSeconds &&
                    reservedInterval <= reserved.MaximumIntervalSeconds

@@ -1,7 +1,9 @@
 using System.Collections.Immutable;
 using System.Diagnostics.Metrics;
 using System.Text.Json;
+using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.DeploymentLocation;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
@@ -17,7 +19,8 @@ public sealed class SmallBodyRefreshService : IDisposable
 
     public const string MeterName = "HVO.SkyMonitor.CameraAgent.SmallBodies";
 
-    private static readonly TimeSpan MaximumPrecisionWait = TimeSpan.FromMinutes(2);
+    internal const int MaximumPrecisionWaitSeconds = 120;
+    private static readonly TimeSpan MaximumPrecisionWait = TimeSpan.FromSeconds(MaximumPrecisionWaitSeconds);
     private readonly Meter _meter = new(MeterName);
     private readonly Counter<long> _attempts;
     private readonly Histogram<double> _duration;
@@ -44,23 +47,73 @@ public sealed class SmallBodyRefreshService : IDisposable
         _duration = _meter.CreateHistogram<double>("hvo.small_bodies.refresh.duration", "s");
     }
 
+    internal IReadOnlyList<SmallBodyWatchTarget> CurrentWatchlist => EffectiveWatchlist(Volatile.Read(ref _state));
+
+    private IReadOnlyList<SmallBodyWatchTarget> EffectiveWatchlist(SmallBodyRefreshState state) =>
+        state.WatchlistOverride is { } saved ? saved : _settings.Watchlist;
+
+    public SmallBodyWatchlist GetWatchlist() => DescribeWatchlist([.. CurrentWatchlist]);
+
+    private static SmallBodyWatchlist DescribeWatchlist(ImmutableArray<SmallBodyWatchTarget> targets) =>
+        new(CaptureContractJson.ComputeCanonicalJsonSha256(targets), targets);
+
+    internal async ValueTask<SmallBodyCommandResult> ReplaceWatchlistAsync(string expectedRevision,
+        ImmutableArray<SmallBodyWatchTarget> targets, CancellationToken cancellationToken)
+    {
+        if (!_settings.Enabled)
+            return new(SmallBodyCommandDisposition.Conflict, "small-body.disabled");
+        if (!await _singleFlight.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            return new(SmallBodyCommandDisposition.Conflict, "small-body.busy");
+
+        try
+        {
+            var current = _journal.Read();
+            var watchlist = DescribeWatchlist([.. EffectiveWatchlist(current)]);
+            var replacement = DescribeWatchlist(targets);
+            if (current.WatchlistOverride.HasValue && replacement.RevisionSha256 == watchlist.RevisionSha256)
+                return new(SmallBodyCommandDisposition.Applied, "small-body.watchlist-current", Watchlist: watchlist);
+            if (expectedRevision != watchlist.RevisionSha256)
+                return new(SmallBodyCommandDisposition.Conflict, "small-body.watchlist-changed");
+
+            var next = current with { WatchlistOverride = targets };
+            _journal.Save(next);
+            Volatile.Write(ref _state, next);
+            return new(SmallBodyCommandDisposition.Applied, "small-body.watchlist-saved", Watchlist: replacement);
+        }
+        catch (Exception exception) when (IsStorageFailure(exception))
+        {
+            return new(SmallBodyCommandDisposition.Unavailable, "small-body.storage-unavailable");
+        }
+        finally
+        {
+            _singleFlight.Release();
+        }
+    }
+
     public ValueTask<SmallBodyRefreshOutcome> RefreshAsync(CancellationToken cancellationToken) =>
-        RunAsync(scheduled: false, null, null, cancellationToken);
+        RunAsync(scheduled: false, _settings.RefreshInterval, null, null, cancellationToken);
+
+    internal ValueTask<SmallBodyRefreshOutcome> ExecuteOccurrenceAsync(LocalAutomationOccurrence occurrence,
+        CancellationToken cancellationToken) =>
+        // The durable occurrence is already spaced by its definition. Only provider admission and backoff
+        // are based on the actual attempt time, so a late start does not silently reset a multi-day cadence.
+        RunAsync(!LocalAutomationRunKeys.IsRunNow(occurrence.RunKey), SmallBodyOptions.ProviderFloor,
+            occurrence.RunKey, occurrence.RevisionSha256, cancellationToken);
 
     public ValueTask<SmallBodyRefreshOutcome> ExecuteScheduledAsync(string runKey, string revisionHash, CancellationToken cancellationToken)
     {
-        if (!_settings.Enabled || _settings.Watchlist.Count == 0)
+        if (!_settings.Enabled || CurrentWatchlist.Count == 0)
             return ValueTask.FromResult(SmallBodyRefreshOutcome.Disabled);
         ArgumentException.ThrowIfNullOrWhiteSpace(runKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(revisionHash);
         if (runKey.Length > 128 || !SmallBodySnapshotStore.IsHash(revisionHash))
             throw new ArgumentException("Invalid small-body automation identity.");
-        return RunAsync(scheduled: true, runKey, revisionHash, cancellationToken);
+        return RunAsync(scheduled: true, _settings.RefreshInterval, runKey, revisionHash, cancellationToken);
     }
 
     internal async ValueTask InitializeAsync(CancellationToken cancellationToken)
     {
-        if (!_settings.Enabled || _settings.Watchlist.Count == 0)
+        if (!_settings.Enabled)
             return;
 
         await _singleFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -91,45 +144,69 @@ public sealed class SmallBodyRefreshService : IDisposable
 
     public async ValueTask<SmallBodyRefreshStatus> GetStatusAsync(CancellationToken cancellationToken)
     {
-        var current = (await _store.ReadCurrentAsync(cancellationToken).ConfigureAwait(false)).Snapshot;
+        var read = await _store.ReadCurrentAsync(cancellationToken).ConfigureAwait(false);
+        var current = read.Snapshot;
         var state = Volatile.Read(ref _state);
+        var watchlist = EffectiveWatchlist(state);
         var binding = SmallBodyOptions.Bind(_locations.Active);
         var now = _clock.GetUtcNow();
         var reason = !_settings.Enabled ? SmallBodyRefreshOutcome.Disabled :
-            _settings.Watchlist.Count == 0 || binding is null ? SmallBodyRefreshOutcome.Unconfigured :
-            state.Outcome == SmallBodyRefreshOutcome.StorageUnavailable ? SmallBodyRefreshOutcome.StorageUnavailable :
+            state.Outcome == SmallBodyRefreshOutcome.StorageUnavailable ||
+                read.Reason is SmallBodySnapshotUnavailableReason.StorageUnavailable or SmallBodySnapshotUnavailableReason.IntegrityFailure
+                ? SmallBodyRefreshOutcome.StorageUnavailable :
+            watchlist.Count == 0 || binding is null ? SmallBodyRefreshOutcome.Unconfigured :
             state.InProgress && _singleFlight.CurrentCount != 0 && state.Halt is null ? SmallBodyRefreshOutcome.Interrupted :
             !_settings.NetworkEnabled ? SmallBodyRefreshOutcome.Offline :
             state.Halt is not null ? SmallBodyRefreshOutcome.Halted :
-            state.InProgress ? SmallBodyRefreshOutcome.Busy : state.Outcome;
-        var summaries = _settings.Watchlist.Select(target =>
+            state.InProgress ? SmallBodyRefreshOutcome.Busy :
+            state.Outcome == SmallBodyRefreshOutcome.Unconfigured ? SmallBodyRefreshOutcome.Ready : state.Outcome;
+        var summaries = watchlist.Select(target =>
         {
             var series = current?.Payload.Series.FirstOrDefault(series => series.Identity.SpkId == target.SpkId);
             return new SmallBodyObjectSummary(target.SpkId, series?.Identity.FullName, series?.Solution.OrbitId, series?.SeriesRetrievedUtc,
                 series?.CarriedForward ?? false, series?.ValidUntilUtc,
                 series is null ? null : now - series.SeriesRetrievedUtc > _settings.MaximumFreshAge ||
-                    now > series.ValidUntilUtc || now > series.Solution.NotValidAfterUtc
+                    now < series.ValidFromUtc || now > series.ValidUntilUtc ||
+                    now < series.Solution.NotValidBeforeUtc || now > series.Solution.NotValidAfterUtc
                     ? SmallBodyFreshness.Stale : SmallBodyFreshness.Fresh,
                 state.Failures.FirstOrDefault(failure => failure.SpkId == target.SpkId)?.ReasonCode);
         }).ToImmutableArray();
-        return new(_settings.Enabled, _settings.NetworkEnabled, _settings.Watchlist.Count, current?.Manifest.ManifestSha256,
+        return new(_settings.Enabled, _settings.NetworkEnabled, watchlist.Count, current?.Manifest.ManifestSha256,
             current?.Manifest.NormalizedPayloadSha256, current is not null && current.Manifest.ObserverBinding == binding,
             state.LastAttemptUtc, state.LastRetrievalSuccessUtc, _store.LastActivationUtc,
             state.GetNextDueUtc(_settings.RefreshInterval), state.NextPermittedUtc,
             new(DefinitionId, TaskKind, TaskTarget, state.RevisionHash, state.LastRunKey), state.Halt, state.Quarantine,
-            summaries, reason.ToString(), state.Halt is null ? null : "Resume after verifying the provider and observing the next permitted attempt.");
+            summaries, reason.ToString(), state.Halt is null ? null : "Resume after verifying the provider and observing the next permitted attempt.")
+        {
+            SnapshotUnavailableReason = read.Reason,
+            ActiveSnapshot = current is null ? null : new(current.Manifest.AttributionText, current.Manifest.TermsReference,
+                current.Manifest.RetrievedUtc, current.Manifest.OverallValidFromUtc, current.Manifest.OverallValidUntilUtc,
+                current.Manifest.HorizonsApiVersion, current.Manifest.SbdbApiVersion, current.Manifest.LookupApiVersion,
+                current.Manifest.ParserVersion, current.Manifest.NormalizerVersion)
+        };
     }
 
-    public async ValueTask<bool> ResumeAsync(CancellationToken cancellationToken)
+    public async ValueTask<bool> ResumeAsync(CancellationToken cancellationToken) =>
+        Volatile.Read(ref _state).Halt is { } halt &&
+        (await ResumeAsync(halt.SinceUtc, cancellationToken).ConfigureAwait(false)).Disposition == SmallBodyCommandDisposition.Applied;
+
+    internal async ValueTask<SmallBodyCommandResult> ResumeAsync(DateTimeOffset expectedHaltSinceUtc, CancellationToken cancellationToken)
     {
-        if (!_settings.Enabled || !_settings.NetworkEnabled || _settings.Watchlist.Count == 0 ||
-            !await _singleFlight.WaitAsync(0, cancellationToken).ConfigureAwait(false))
-            return false;
+        if (!_settings.Enabled || !_settings.NetworkEnabled)
+            return new(SmallBodyCommandDisposition.Conflict, "small-body.offline");
+        if (!await _singleFlight.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            return new(SmallBodyCommandDisposition.Conflict, "small-body.busy");
 
         try
         {
-            Volatile.Write(ref _state, _journal.Resume());
-            return true;
+            if (_journal.Resume(expectedHaltSinceUtc) is not { } state)
+                return new(SmallBodyCommandDisposition.Conflict, "small-body.halt-changed");
+            Volatile.Write(ref _state, state);
+            return new(SmallBodyCommandDisposition.Applied, "small-body.resumed", state.NextPermittedUtc);
+        }
+        catch (Exception exception) when (IsStorageFailure(exception))
+        {
+            return new(SmallBodyCommandDisposition.Unavailable, "small-body.storage-unavailable");
         }
         finally
         {
@@ -137,10 +214,10 @@ public sealed class SmallBodyRefreshService : IDisposable
         }
     }
 
-    private async ValueTask<SmallBodyRefreshOutcome> RunAsync(bool scheduled, string? runKey, string? revisionHash,
+    private async ValueTask<SmallBodyRefreshOutcome> RunAsync(bool scheduled, TimeSpan interval, string? runKey, string? revisionHash,
         CancellationToken cancellationToken)
     {
-        if (!_settings.Enabled || _settings.Watchlist.Count == 0)
+        if (!_settings.Enabled || CurrentWatchlist.Count == 0)
             return SmallBodyRefreshOutcome.Disabled;
         if (!_settings.NetworkEnabled)
             return SmallBodyRefreshOutcome.Offline;
@@ -154,11 +231,13 @@ public sealed class SmallBodyRefreshService : IDisposable
         var attemptStarted = false;
         try
         {
+            if (CurrentWatchlist.Count == 0)
+                return SmallBodyRefreshOutcome.Disabled;
             await _store.InitializeAsync(cancellationToken).ConfigureAwait(false);
             var now = _clock.GetUtcNow();
             var (state, skipped) = Begin(now);
             if (scheduled && skipped == SmallBodyRefreshOutcome.NotDue &&
-                state.GetNextDueUtc(_settings.RefreshInterval) is { } due)
+                state.GetNextDueUtc(interval) is { } due)
             {
                 // Recheck durable admission after a short scheduler jitter without shortening the provider floor.
                 var shortfall = due - _clock.GetUtcNow();
@@ -197,7 +276,7 @@ public sealed class SmallBodyRefreshService : IDisposable
         }
 
         (SmallBodyRefreshState State, SmallBodyRefreshOutcome? Skipped) Begin(DateTimeOffset utc) =>
-            _journal.Begin(utc, _settings.RefreshInterval, SmallBodyOptions.AddDelay(utc, _settings.FailureBackoff),
+            _journal.Begin(utc, interval, SmallBodyOptions.AddDelay(utc, _settings.FailureBackoff),
                 scheduled, runKey, revisionHash);
     }
 
@@ -213,7 +292,7 @@ public sealed class SmallBodyRefreshService : IDisposable
         _journal.PruneRaw(_store.RetainedHashes);
         var refreshed = 0;
         var providerBackoff = false;
-        var watchlist = _settings.Watchlist;
+        var watchlist = EffectiveWatchlist(state);
 
         foreach (var target in watchlist)
         {

@@ -17,6 +17,21 @@ namespace HVO.SkyMonitor.CameraAgent.Tests.Capture.Processing;
 public sealed class PresentationOverlayDefaultOptionsTests
 {
     [TestMethod]
+    public void OverlayManifestValidatesOverridesForAllElevenLayerKinds()
+    {
+        var layers = PresentationLayerKindSelection.Supported.Select(PresentationLayerKindSelection.Canonicalize)
+            .Distinct(StringComparer.Ordinal).Select(static kind => new PresentationLayerSelectionOptions { Kind = kind }).ToArray();
+        Assert.HasCount(11, layers);
+        var options = new OverlayManifestProcessingStepOptions { Layers = layers };
+        Assert.IsTrue(Validator.TryValidateObject(options, new ValidationContext(options), [], validateAllProperties: true));
+
+        options = new OverlayManifestProcessingStepOptions { Layers = [.. layers, layers[0]] };
+        var results = new List<ValidationResult>();
+        Assert.IsFalse(Validator.TryValidateObject(options, new ValidationContext(options), results, validateAllProperties: true));
+        Assert.AreEqual(nameof(options.Layers), results.Single().MemberNames.Single());
+    }
+
+    [TestMethod]
     public async Task LayerStepsRestoreOverlayDefaultsAndExpectedStarNames()
     {
         var scene = new ScenePresentationLayerProcessingStepOptions();

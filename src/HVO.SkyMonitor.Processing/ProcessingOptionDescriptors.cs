@@ -871,6 +871,7 @@ public static class ProcessingNodeOptionsDescriptors
             CaptureAnalysisOptionDescriptors.Astrometry,
             CaptureAnalysisOptionDescriptors.CenteredStellarAssociationsV1, CaptureAnalysisOptionDescriptors.CenteredStellarAssociations,
             CaptureAnalysisOptionDescriptors.CenteredAstrometry,
-            CaptureSatelliteOptionDescriptors.Tracks, CaptureSatelliteOptionDescriptors.Layer, StorageOptionDescriptors.Descriptor,
+            CaptureSatelliteOptionDescriptors.Tracks, CaptureSatelliteOptionDescriptors.Layer, PredictedSmallBodyLayer.OptionsDescriptor,
+            StorageOptionDescriptors.Descriptor,
             .. PreviewOptionDescriptors.All];
 }

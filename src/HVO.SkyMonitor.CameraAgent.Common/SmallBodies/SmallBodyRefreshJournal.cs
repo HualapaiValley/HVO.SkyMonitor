@@ -85,11 +85,20 @@ internal sealed class SmallBodyRefreshJournal(string rawIngressRoot)
         transaction.Commit();
     }
 
-    internal SmallBodyRefreshState Resume()
+    internal SmallBodyRefreshState? Resume(DateTimeOffset expectedHaltSinceUtc)
     {
         using var connection = Open();
         using var transaction = connection.BeginTransaction();
-        var state = Read(connection, transaction) with { Halt = null, ConsecutiveRateLimits = 0, ConsecutiveFormatFailures = 0 };
+        var current = Read(connection, transaction);
+        if (current.Halt?.SinceUtc != expectedHaltSinceUtc)
+            return null;
+        var state = current with
+        {
+            Halt = null,
+            ConsecutiveRateLimits = 0,
+            ConsecutiveFormatFailures = 0,
+            Outcome = current.Outcome == SmallBodyRefreshOutcome.Halted ? SmallBodyRefreshOutcome.AllFailed : current.Outcome
+        };
         Write(connection, transaction, state);
         transaction.Commit();
         return state;
@@ -226,7 +235,8 @@ internal sealed class SmallBodyRefreshJournal(string rawIngressRoot)
         var state = JsonSerializer.Deserialize<SmallBodyRefreshState>(bytes, StateJson);
         if (state is null || !Enum.IsDefined(state.Outcome) || state.ConsecutiveRateLimits < 0 || state.ConsecutiveFormatFailures < 0 ||
             state.InProgress && state.LastAttemptUtc is null || state.NextPermittedUtc < state.LastAttemptUtc ||
-            state.PendingManifestSha256 is { } pending && !SmallBodySnapshotStore.IsHash(pending))
+            state.PendingManifestSha256 is { } pending && !SmallBodySnapshotStore.IsHash(pending) ||
+            state.WatchlistOverride is { } targets && (targets.IsDefault || !SmallBodyOptions.IsValidWatchlist(targets)))
             throw new InvalidDataException("Invalid small-body refresh state.");
         return state;
     }

@@ -2,6 +2,7 @@ using Bunit;
 using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Components.Pages;
 using HVO.SkyMonitor.CameraAgent.Services;
+using HVO.SkyMonitor.Processing;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -104,7 +105,12 @@ public sealed partial class CaptureScalarOptionsEditorTests
         cut.Find("#node-options-0-layers-add").Click();
         cut.Find("#node-options-0-layers-1-kind").Change("corner-annotations");
         Assert.IsNotEmpty(cut.FindAll(".option-errors[role='alert'] li"));
-        for (var i = 2; i < 10; i++) cut.Find("#node-options-0-layers-add").Click();
+        var maximumRows = PresentationLayerKindSelection.MaximumSelectionCount;
+        for (var i = 2; i < maximumRows; i++)
+        {
+            cut.Find("#node-options-0-layers-add").Click();
+        }
+        Assert.HasCount(maximumRows, cut.FindAll("#node-options-0-layers > ol > li"));
         Assert.IsTrue(cut.Find("#node-options-0-layers-add").HasAttribute("disabled"));
         cut.Find("#node-options-0-layers-clear").Click();
         cut.Find("form").Submit();

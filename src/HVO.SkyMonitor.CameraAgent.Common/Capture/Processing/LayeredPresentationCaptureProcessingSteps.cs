@@ -1,6 +1,7 @@
 using HVO.SkyMonitor.CameraAgent.Common.Diagnostics;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Imaging;
@@ -429,7 +430,11 @@ internal sealed class OverlayManifestCaptureProcessingStep(
                 PresentationLayerPayloadV1.RichTextSchemaVersion }, Options.SatelliteVariant, Required: false),
         new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
             new HashSet<string> { "capture-satellite-status" }, new HashSet<string> { CaptureSatelliteProducts.StatusSchema },
-            Options.SatelliteStatusVariant, Required: false)])
+            Options.SatelliteStatusVariant, Required: false)]),
+        .. (Options.SmallBodyVariant is null ? Array.Empty<CaptureProcessingDependencyRequirement>() :
+        [new(new HashSet<FrameArtifactRole> { FrameArtifactRole.Metadata },
+            new HashSet<string> { PresentationProcessingProducts.LayerRecipeName },
+            new HashSet<string> { PresentationLayerPayloadV1.CurrentSchemaVersion }, Options.SmallBodyVariant, Required: false)])
     ];
 
     public override ValueTask ProcessAsync(CaptureProcessingContext context, CancellationToken cancellationToken)
@@ -478,6 +483,13 @@ internal sealed class OverlayManifestCaptureProcessingStep(
                 PresentationBlendMode.Normal, 1_000_000, selection?.Enabled ?? false,
                 JsonSerializer.SerializeToElement(new { Satellite = statusDocument.RootElement }));
             layerProducts.Add(new(layer, artifact));
+        }
+        if (Options.SmallBodyVariant is not null &&
+            products.SingleOrDefault(product => product.Variant == Options.SmallBodyVariant) is { } smallBodies &&
+            PresentationLayerPayloadJson.Parse(smallBodies.Payload).Payload is { Markers.Count: > 0 })
+        {
+            layerProducts.Add(CreateLayer(smallBodies, PredictedSmallBodyLayer.LayerKind, 46,
+                PresentationBlendMode.Normal, 1_000_000, defaultEnabled: false));
         }
         var manifest = PresentationProcessingProducts.CreateManifestProduct(
             reference, scenePayload.SourceIdentitySha256, layerProducts, Options.OutputVariant, baseArtifact);
@@ -728,6 +740,10 @@ internal sealed class OverlayManifestProcessingStepOptions : IValidatableObject
     public string? SatelliteVariant { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? SatelliteStatusVariant { get; init; }
+
+    [MinLength(1), MaxLength(128)]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SmallBodyVariant { get; init; }
     /// <summary>Explicit graph opt-in; omitted false preserves legacy effective options and input-contract identities.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool UseRichFrameFacts { get; init; }
@@ -760,7 +776,8 @@ internal sealed class OverlayManifestProcessingStepOptions : IValidatableObject
         if ((SatelliteVariant is null) != (SatelliteStatusVariant is null) ||
             SatelliteVariant is { Length: < 1 or > 128 } || SatelliteStatusVariant is { Length: < 1 or > 128 })
             yield return new ValidationResult("Satellite layer and status variants must be supplied together.");
-        if (Layers.Count > 10 || Layers.Any(item => item is null || !PresentationLayerKinds.IsSupported(item.Kind)) ||
+        if (Layers.Count > PresentationLayerKindSelection.MaximumSelectionCount ||
+            Layers.Any(item => item is null || !PresentationLayerKinds.IsSupported(item.Kind)) ||
             Layers.Select(static item => PresentationLayerKinds.Canonicalize(item.Kind)).Distinct(StringComparer.Ordinal).Count() != Layers.Count)
             yield return new ValidationResult("Layer overrides must be unique supported layer kinds.", [nameof(Layers)]);
     }
@@ -789,7 +806,8 @@ internal sealed class PresentationMaterializerProcessingStepOptions : IValidatab
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
-        if (EnabledLayerKinds.Count > 10 || EnabledLayerKinds.Any(kind => !PresentationLayerKinds.IsSupported(kind)) ||
+        if (EnabledLayerKinds.Count > PresentationLayerKindSelection.MaximumSelectionCount ||
+            EnabledLayerKinds.Any(kind => !PresentationLayerKinds.IsSupported(kind)) ||
             EnabledLayerKinds.Select(PresentationLayerKinds.Canonicalize).Distinct(StringComparer.Ordinal).Count() != EnabledLayerKinds.Count)
             yield return new ValidationResult("Enabled layers must be unique supported layer kinds.", [nameof(EnabledLayerKinds)]);
     }

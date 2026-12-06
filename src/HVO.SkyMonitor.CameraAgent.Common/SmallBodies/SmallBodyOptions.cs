@@ -15,6 +15,7 @@ public sealed class SmallBodyOptions : IValidatableObject
     public bool Enabled { get; set; }
     public bool NetworkEnabled { get; set; }
     public IReadOnlyList<SmallBodyWatchTarget> Watchlist { get; set; } = [];
+    /// <summary>Default interval for direct refresh helpers. The host's Local Automation definition sets its periodic cadence.</summary>
     public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromDays(1);
     public TimeSpan FailureBackoff { get; set; } = TimeSpan.FromHours(6);
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -23,9 +24,7 @@ public sealed class SmallBodyOptions : IValidatableObject
 
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
-        if (Watchlist is null || Watchlist.Count > SmallBodySnapshotJson.MaximumBodies ||
-            Watchlist.Any(static target => target is null || !target.IsValid()) ||
-            Watchlist.Select(static target => target.SpkId).Distinct(StringComparer.Ordinal).Count() != Watchlist.Count)
+        if (!IsValidWatchlist(Watchlist))
             yield return new("Supply up to 32 distinct, valid JPL SPK IDs and optional lookup designations.", [nameof(Watchlist)]);
         if (RefreshInterval < ProviderFloor || RefreshInterval > MaximumRefreshDelay)
             yield return new("Refresh interval must be from six hours through seven days.", [nameof(RefreshInterval)]);
@@ -38,6 +37,11 @@ public sealed class SmallBodyOptions : IValidatableObject
         if (MaximumFreshAge < ProviderFloor || MaximumFreshAge > TimeSpan.FromDays(14))
             yield return new("Maximum freshness age must be from six hours through 14 days.", [nameof(MaximumFreshAge)]);
     }
+
+    internal static bool IsValidWatchlist(IReadOnlyList<SmallBodyWatchTarget>? targets) =>
+        targets is not null && targets.Count <= SmallBodySnapshotJson.MaximumBodies &&
+        targets.All(static target => target is not null && target.IsValid()) &&
+        targets.Select(static target => target.SpkId).Distinct(StringComparer.Ordinal).Count() == targets.Count;
 
     internal static DateTimeOffset AddDelay(DateTimeOffset now, TimeSpan delay) =>
         now.ToUniversalTime().AddTicks(Math.Min(delay.Ticks, DateTimeOffset.MaxValue.UtcTicks - now.UtcTicks));

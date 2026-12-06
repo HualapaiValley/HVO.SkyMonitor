@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
+using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,7 +27,8 @@ public sealed partial class LocalAutomationRunnerService(
     ILogger<LocalAutomationRunnerService> logger,
     LocalAutomationTelemetry? telemetry = null,
     LocalAutomationWindowPlanner? windowPlanner = null,
-    LocalAutomationOffSweepWorker? offSweepWorker = null) : BackgroundService
+    LocalAutomationOffSweepWorker? offSweepWorker = null,
+    IOptions<SmallBodyOptions>? smallBodies = null) : BackgroundService
 {
     private readonly LocalAutomationOptions _options = options.Value.Automation;
     private string? _lastOffSweepDefinitionId;
@@ -63,6 +65,11 @@ public sealed partial class LocalAutomationRunnerService(
         }
     }
 
+    // A periodic occurrence can land one poll early relative to the previous attempt's provider floor.
+    internal TimeSpan PollInterval => smallBodies?.Value is { Enabled: true, NetworkEnabled: true }
+        ? TimeSpan.FromSeconds(Math.Min(_options.PollIntervalSeconds, SmallBodyRefreshService.MaximumPrecisionWaitSeconds))
+        : TimeSpan.FromSeconds(_options.PollIntervalSeconds);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!_options.Enabled)
@@ -70,7 +77,7 @@ public sealed partial class LocalAutomationRunnerService(
             RunnerDisabled(logger);
             return;
         }
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.PollIntervalSeconds), timeProvider);
+        using var timer = new PeriodicTimer(PollInterval, timeProvider);
         while (!stoppingToken.IsCancellationRequested)
         {
             try

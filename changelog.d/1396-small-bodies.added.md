@@ -1,0 +1,1 @@
+- Enable optional comet and asteroid predictions for your Observatory and capture overlays, and manage the JPL watchlist and refreshes in Software & Catalog. (#1396)

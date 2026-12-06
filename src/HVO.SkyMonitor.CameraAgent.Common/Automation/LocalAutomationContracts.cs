@@ -186,7 +186,10 @@ public enum LocalAutomationTaskKind
     ScheduledCameraAgentRestart,
 
     /// <summary>An owner-registered, digest-pinned invocation in the restricted script sandbox.</summary>
-    CustomScript
+    CustomScript,
+
+    /// <summary>Refreshes the CameraAgent-local JPL small-body ephemeris watchlist.</summary>
+    SmallBodyEphemerisRefresh
 }
 
 /// <summary>

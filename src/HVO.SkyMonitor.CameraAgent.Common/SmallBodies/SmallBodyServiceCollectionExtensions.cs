@@ -1,4 +1,6 @@
+using HVO.SkyMonitor.Astronomy;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
+using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Options;
 using HVO.SkyMonitor.CameraAgent.Common.OrbitalPlanning;
 using Microsoft.Extensions.Configuration;
@@ -51,6 +53,7 @@ public static class SmallBodyServiceCollectionExtensions
             provider.GetRequiredService<DeploymentLocation.IDeploymentLocationStore>(), provider.GetRequiredService<IOptions<SmallBodyOptions>>(),
             provider.GetRequiredService<TimeProvider>()));
         services.TryAddSingleton<SmallBodyObservingService>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ILocalAutomationPeriodicTaskAdapter, SmallBodyAutomationAdapter>());
         services.AddHostedService<SmallBodyStartup>();
         services.AddHealthChecks().AddCheck<SmallBodyHealth>("small-body-ephemeris", tags: ["optional"]);
         return services;
@@ -59,9 +62,18 @@ public static class SmallBodyServiceCollectionExtensions
     private static string RawRoot(IServiceProvider provider) =>
         provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.RawIngressRoot;
 
-    private sealed class SmallBodyStartup(SmallBodyRefreshService refresh) : IHostedService
+    private sealed class SmallBodyStartup(SmallBodyRefreshService refresh, ISmallBodyTimeDataResolver timeData,
+        IOptions<SmallBodyOptions> options, TimeProvider clock) : IHostedService
     {
-        public Task StartAsync(CancellationToken cancellationToken) => refresh.InitializeAsync(cancellationToken).AsTask();
+        public async Task StartAsync(CancellationToken cancellationToken)
+        {
+            await refresh.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            if (options.Value.Enabled)
+            {
+                var now = clock.GetUtcNow();
+                await timeData.ResolveAsync(new OrbitalUtcInterval(now, now), cancellationToken).ConfigureAwait(false);
+            }
+        }
 
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
@@ -71,10 +83,14 @@ public static class SmallBodyServiceCollectionExtensions
         public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
         {
             var status = await refresh.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-            if (!status.Enabled || status.WatchlistCount == 0)
+            if (!status.Enabled)
+                return HealthCheckResult.Healthy(status.Reason);
+            if (status.Reason == nameof(SmallBodyRefreshOutcome.StorageUnavailable))
+                return HealthCheckResult.Degraded(status.Reason);
+            if (status.WatchlistCount == 0)
                 return HealthCheckResult.Healthy(status.Reason);
 
-            return status.Reason is not (nameof(SmallBodyRefreshOutcome.StorageUnavailable) or nameof(SmallBodyRefreshOutcome.Interrupted) or
+            return status.Reason is not (nameof(SmallBodyRefreshOutcome.Interrupted) or
                     nameof(SmallBodyRefreshOutcome.Halted) or nameof(SmallBodyRefreshOutcome.AllFailed) or nameof(SmallBodyRefreshOutcome.ObserverMismatch)) &&
                 status.ObserverBindingMatchesCurrentSite && status.ProviderHalt is null &&
                 status.PerObjectSummary.All(static body => body.Freshness == SmallBodyFreshness.Fresh && body.LastErrorReason is null)
