@@ -7,7 +7,7 @@
 | Development v1 gate | PRs, merge groups and pushes on `development/v1` | Preflight, one Release build and the Docker-disabled Unit workload with canonical per-file floors. Ready docs-only PRs can use the documented fast path. |
 | Development v1 PR advisory | Matching paths on PRs targeting `development/v1`, including draft opens | Installer, catalog or full Unit and Integration shard evidence on clean hosted runners. |
 | Development v1 nightly advisory | `0 7 * * *` UTC on the default branch and manual dispatch on `development/v1` | Full promotion job graph, production catalog bundle and merged Coverage. Pi 5 Performance runs in parallel on its own ARM64 runner. |
-| Promotion and release qualification | `main` and `release/**` PRs and pushes, the release workflow call, and explicit full CI dispatch | The existing `ci.yml` classifier and `Required CI` gate. Whole-repository ShellCheck runs in Quality and exhaustive category discovery runs in Build. |
+| Promotion and release qualification | `main` and `release/**` PRs and pushes, the Release fallback workflow call, and explicit full CI dispatch | The existing `ci.yml` classifier and `Required CI` gate. Whole-repository ShellCheck runs in Quality and exhaustive category discovery runs in Build. |
 
 See the [development v1 gate and review policy](../development-v1.md).
 
@@ -506,6 +506,8 @@ restore, formatting, and package audit only for full-mode changes.
 can fail after a complete-looking 200, so the tests prove every GitHub read (`scripts/lib/github-api.sh`) refuses a
 transport failure, a 404 that is not GitHub's, and an empty, repeated or malformed body, before and after publishing.
 It also runs `scripts/test:lib-github-api-releases` with Python 3.11 or newer to test the release libraries offline.
+The offline `tests/scripts/test_release_main_ci.py` suite exercises tagged-release CI reuse and fallback against
+fixture API responses and checks the job inventory and Release dependencies against their workflow YAML.
 It then runs `scripts/test:install-sh`, which pipes the release's `install.sh` into bash as `curl ... | bash` does,
 with fake commands (`tests/fixtures/install-sh/`), and proves its checks, `--check`, `--from DIR`, the online
 download of the release's small files, the verification of each file, the catalog, the exit codes and the hand-over ([deployment-installer.md](deployment-installer.md#installsh), #1311). Its tests run in
@@ -515,17 +517,37 @@ output selects it. On a PR that output is `true` when the change touches `script
 `scripts/release:check-image-labels`, `scripts/release:push-image`, `scripts/release:prerelease-gate`,
 `scripts/release:prerelease-check`, `scripts/release:publish-prerelease`, the final-release scripts
 (`scripts/release:version`, `scripts/release:notes`, `scripts/release:changelog`,
-`scripts/release:gate`, `scripts/release:check-environment`,
+`scripts/release:gate`, `scripts/release:find-main-ci`, `scripts/release:check-environment`,
 `scripts/release:publish` and `scripts/release:tag-latest`, #1310), `scripts/test:release-install`,
 `scripts/test:release-scripts`, `scripts/test:lib-github-api-releases`, `tests/scripts/test_lib_github_api_releases.py`,
 the CameraAgent image reproducibility tests, the libraries those scripts source (`scripts/lib/deployment-installer-qualification.sh`,
 `scripts/lib/github-api.sh` and `scripts/lib/releases.sh`), `src/HVO.SkyMonitor.Deployment.Cli/install.sh`,
 `scripts/test:install-sh`, anything under `tests/fixtures/install-sh/`, `.github/workflows/prerelease.yml`,
-`.github/workflows/release.yml`, the product version (`Directory.Build.props`), anything under
+`.github/workflows/release.yml`, `.github/workflows/ci.yml`, `scripts/ci/release-main-ci-jobs.json`,
+`tests/scripts/test_release_main_ci.py`, the product version (`Directory.Build.props`), anything under
 `tools/HVO.SkyMonitor.Deployment.ReleaseTool/`, or the wiring that runs it (`.github/workflows/development-v1.yml`,
 `scripts/ci:classify`). Deleting one of those paths selects it too. Pushes, missing commits, empty ranges, failed or
 malformed diffs, missing or non-regular tree entries, missing outputs and classifier-step failures all run it: only a
-successful, explicit `false` skips it. It takes a few seconds.
+successful, explicit `false` skips it.
+
+### Tagged release CI qualification
+
+After admitting the tag, Release Gate looks for a successful, completed push run of `.github/workflows/ci.yml` on
+`main` in the same repository for the admitted commit SHA. The lookup checks GitHub's attempt-specific job pages
+against `scripts/ci/release-main-ci-jobs.json`. The inventory includes every required full-CI job, all Unit and
+Integration shards, and the `Required CI` aggregator. It excludes the component lanes covered by the full matrix,
+`Advisory Summary` and the ancillary `Coverage Badges`. Every required job must succeed in the same attempt
+with valid UTC timestamps and `completed_at >= started_at >= run_started_at`. GitHub may assign a carried-over
+job a new ID and the current attempt number on a partial rerun. Its earlier `started_at` disqualifies it.
+The lookup re-reads the run and requires its metadata, including the attempt start time, to match.
+
+Missing or unusable proof selects a fresh call to full `ci.yml` for the tagged commit. This includes partial reruns,
+missing or unsuccessful required jobs, a changing attempt, invalid pages, API errors and timeouts. The Release Gate
+log records the verified run ID, attempt and URL, or the reason it selected fallback. **Release / CI Qualification**
+requires verified reuse with the fallback skipped, or a successful full fallback, before either native image can
+build. Downstream jobs explicitly require each direct dependency to succeed so GitHub Actions can continue past
+the skipped fallback on reuse. See the [Release runbook](releases.md#what-the-workflow-does) for where to check
+this evidence in Actions.
 
 ## Wave 4 Offline Contract Tests
 

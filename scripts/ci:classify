@@ -83,6 +83,7 @@ is_release_scripts_path() {
   # (Directory.Build.props) or the release tool change, or the Preflight wiring that runs it. Its CameraAgent tests
   # (scripts/test:cameraagent-r2r) also prove the bundled time-data update's rollback with fake curl and dotnet,
   # and scripts/test:cameraagent-image-reproducibility protects the image build scripts and Dockerfile.
+  # The main-push CI lookup contract also checks the full CI graph against the required job inventory.
   case "$1" in
     scripts/build:cameraagent-image | scripts/test:cameraagent-image-reproducibility | scripts/release:check-cameraagent-image | \
       scripts/test:cameraagent-arm64-ci | src/HVO.SkyMonitor.CameraAgent/Dockerfile | \
@@ -91,6 +92,7 @@ is_release_scripts_path() {
       scripts/release:prerelease-gate | scripts/release:prerelease-check | scripts/release:publish-prerelease | \
       scripts/release:version | scripts/release:notes | scripts/release:changelog | scripts/release:gate | scripts/release:check-environment | \
       scripts/release:publish | scripts/release:tag-latest | \
+      scripts/release:find-main-ci | scripts/ci/release-main-ci-jobs.json | tests/scripts/test_release_main_ci.py | .github/workflows/ci.yml | \
       scripts/test:release-images | scripts/test:release-install | scripts/test:release-scripts | scripts/lib/deployment-installer-qualification.sh | \
       scripts/lib/github-api.sh | scripts/lib/releases.sh | scripts/test:lib-github-api-releases | tests/scripts/test_lib_github_api_releases.py | \
       src/HVO.SkyMonitor.Deployment.Cli/install.sh | scripts/test:install-sh | tests/fixtures/install-sh/* | \

@@ -15,8 +15,8 @@ if GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA="$head" \
   GITHUB_JOB=build "$script" package-audit quality "$root/bad" >/dev/null 2>&1; then
   printf 'Wrong producer job unexpectedly passed.\n' >&2; exit 1
 fi
-# The release workflow calls ci.yml as its qualification (#1310): a called run's workflow reference is the caller's,
-# release.yml at a release tag, and only that.
+# Release calls ci.yml as a fallback when it cannot verify a main-push CI attempt for the tagged commit.
+# The fallback run's workflow reference points to release.yml at the release tag.
 GITHUB_RUN_ID=124 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA="$head" \
 GITHUB_WORKFLOW_REF='HualapaiValley/HVO.SkyMonitor/.github/workflows/release.yml@refs/tags/v0.9.0' \
 GITHUB_JOB=quality "$script" package-audit quality "$root/release"

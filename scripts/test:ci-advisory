@@ -230,7 +230,7 @@ class AdvisoryContracts(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"ci\.yml"):
             self.check_nightly_slot(triggers)
 
-        release = workflow("release.yml")["jobs"]["ci"]
+        release = workflow("release.yml")["jobs"]["ci-fallback"]
         self.assertEqual(release["uses"], "./.github/workflows/ci.yml")
         self.assertNotIn("with", release)
         print("Both nightly triggers select the full plan. Only the x64 advisory and ARM64 Pi 5 share the slot.")

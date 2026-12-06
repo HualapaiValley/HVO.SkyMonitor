@@ -2,8 +2,8 @@ name: CI
 
 on:
   workflow_dispatch:
-  # The release workflow calls this workflow as the qualification of the commit a release tag names, before it builds
-  # anything from it (release.yml, #1310). A called run sees the caller's push of the tag, so it runs in full.
+  # Release calls this workflow as a fallback when it cannot verify a main-push CI attempt for the tagged commit.
+  # The called run sees the caller's tag push, so it runs in full.
   workflow_call:
     inputs:
       advisory:
