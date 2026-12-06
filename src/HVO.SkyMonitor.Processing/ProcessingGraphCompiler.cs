@@ -28,9 +28,16 @@ public static class ProcessingGraphCompiler
             return Failure(diagnostics);
         }
 
-        var enabledNodes = definition.Nodes.Where(static node => node.Enabled).ToArray();
         var nodesById = definition.Nodes.ToDictionary(static node => node.Id, StringComparer.Ordinal);
         var sourcesById = definition.Sources.ToDictionary(static source => source.Id, StringComparer.Ordinal);
+        var enabledNodes = definition.Nodes.Where(static node => node.Enabled).Select(node =>
+            node.Dependencies.Any(IsDisabledOptionalDependency)
+                ? node with { Dependencies = node.Dependencies.Where(dependency => !IsDisabledOptionalDependency(dependency)).ToImmutableArray() }
+                : node).ToArray();
+
+        bool IsDisabledOptionalDependency(ProcessingGraphDependencyDefinition dependency)
+            => !dependency.Required && nodesById.GetValueOrDefault(dependency.ProducerId) is { Enabled: false };
+
         var remainingDependencies = enabledNodes.ToDictionary(
             static node => node.Id,
             node => node.Dependencies
@@ -302,7 +309,7 @@ public static class ProcessingGraphCompiler
                         Add(diagnostics, ProcessingGraphReasonCodes.MissingProducer, $"{path}.dependencies",
                             $"Processing graph node '{node.Id}' depends on missing producer '{dependency.ProducerId}'.");
                     }
-                    else if (!producer.Enabled)
+                    else if (!producer.Enabled && dependency.Required)
                     {
                         Add(diagnostics, ProcessingGraphReasonCodes.DisabledProducer, $"{path}.dependencies",
                             $"Processing graph node '{node.Id}' depends on disabled producer '{dependency.ProducerId}'.");

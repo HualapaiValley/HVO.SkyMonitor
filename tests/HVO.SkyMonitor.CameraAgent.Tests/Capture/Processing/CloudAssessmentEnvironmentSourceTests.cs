@@ -427,7 +427,7 @@ public sealed partial class CloudAssessmentEnvironmentSourceTests
                         "Telemetry", "Telemetry", Order: 1000, DependsOn: ["Calibration", "LocalStorage"])
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "ci1777-regression-agent");
 
     private static CaptureLoopSubmission CreateSubmission(int index)

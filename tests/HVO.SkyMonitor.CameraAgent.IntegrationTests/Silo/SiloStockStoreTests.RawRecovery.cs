@@ -334,7 +334,7 @@ public sealed partial class SiloStockStoreTests
                 requireRawFrame
                     ? [new("Preview", "preview", DependsOn: ["$raw"]), new("ProjectedScene", "scene", DependsOn: ["$raw"], Required: false)]
                     : [new("ProjectedScene", "scene", DependsOn: ["$raw"])],
-                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
         services.GetRequiredService<ICameraAgentConfigurationAccessor>().SetConfiguration(config);
         return config;

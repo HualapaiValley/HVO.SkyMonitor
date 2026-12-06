@@ -33,7 +33,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(fault);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         var original = CameraAgentInstaller.StepCompleted;
         try
@@ -90,8 +90,8 @@ public sealed partial class InstallerFlowTests
                 var installerFailure = Assert.IsInstanceOfType<InstallerException>(failure);
                 Assert.IsFalse(installerFailure.IsRefusal, "a step that failed part way is a failure, which re-running continues");
                 StringAssert.Contains(failure.Message, withLimits
-                    ? $"and adopting the installer's new configuration defaults ({PlainCloudChange}) failed, so the recorded limits and configuration were restored"
-                    : $"Adopting the installer's new configuration defaults ({PlainCloudChange}) failed, so the recorded configuration was restored",
+                    ? $"and adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, so the recorded limits and configuration were restored"
+                    : $"Adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, so the recorded configuration was restored",
                     StringComparison.Ordinal);
             }
             // Every record, the configuration file included, is as it was; the container was put back on the recorded
@@ -138,7 +138,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         var original = CameraAgentInstaller.StepCompleted;
         try
@@ -213,7 +213,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         var original = CameraAgentInstaller.StepCompleted;
         try
@@ -268,7 +268,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -311,7 +311,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -351,7 +351,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -394,7 +394,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {

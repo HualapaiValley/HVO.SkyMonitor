@@ -1399,7 +1399,7 @@ public sealed class SqliteCaptureScheduleStoreTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Calibration", "calibration", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
                 Schedule = Definition("night", 2)
             };
 

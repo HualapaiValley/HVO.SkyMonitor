@@ -44,7 +44,7 @@ public sealed record LocalCaptureProfileDefinition(
             configuration.Rig,
             configuration.Pipeline.Steps,
             schedule,
-            CapturePipelineDependencyPolicy.RejectEnabledDependent)
+            CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         { CenteredExposure = configuration.CenteredExposure };
     }
 
@@ -224,7 +224,7 @@ public static class LocalCaptureProfileContract
                 CaptureContractReasonCodes.InvalidSchedule,
                 "localProfile.schemaVersion");
         }
-        if (profile.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledDependent)
+        if (profile.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         {
             return CaptureContractValidationResult.Failure(
                 CaptureContractReasonCodes.InvalidSchedule,

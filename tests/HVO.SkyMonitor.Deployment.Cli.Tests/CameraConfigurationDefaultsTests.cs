@@ -35,7 +35,8 @@ public sealed class CameraConfigurationDefaultsTests
     [
         // The value IlluminationModeTests froze before the cloud steps (Refs #1722) re-froze it, i.e. what every earlier installer wrote.
         ("installer-defaults-1", "0912c3133d740f00f91232d8fbed24a280b5e345f525268d560e00d36997dabd"),
-        ("installer-defaults-2", "4b668bf691defcf0a5ce57f9e68adb9851d82110dae42e2e3b9812b9acd661a1")
+        ("installer-defaults-2", "4b668bf691defcf0a5ce57f9e68adb9851d82110dae42e2e3b9812b9acd661a1"),
+        ("installer-defaults-3", "db972ee4f3e93030a4f70be10b4d8d3d40ffddf24e35c23581d30cdc65be3474")
     ];
 
     /// <summary>The canonical identity of the newest frozen filesystem generation.</summary>
@@ -101,6 +102,20 @@ public sealed class CameraConfigurationDefaultsTests
         Assert.IsTrue(cloud.RequiresImageSupport, "the cloud steps need an image that includes the change of Refs #1777");
         Assert.IsNull(CameraConfigurationDefaults.Shipped[0].Change);
         Assert.IsFalse(CameraConfigurationDefaults.Shipped[0].RequiresImageSupport);
+    }
+
+    [TestMethod]
+    public void TheDependencyPolicyGeneration_UsesTheNewPolicyAndRequiresImageSupport()
+    {
+        var generation = CameraConfigurationDefaults.Shipped[2];
+        var written = generation.Generate(FrozenRequest, FixtureIdentity);
+        using var document = JsonDocument.Parse(written.Json);
+
+        Assert.AreEqual("installer-defaults-3", generation.Id);
+        Assert.AreEqual("reject-enabled-hard-dependent-v1",
+            document.RootElement.GetProperty("pipeline").GetProperty("dependencyPolicy").GetString());
+        Assert.IsTrue(generation.RequiresImageSupport);
+        Assert.AreEqual("processing graph: optional inputs can be disabled independently", generation.Change);
     }
 
     /// <summary>A generation that describes a pipeline change describes the one its output makes.</summary>
@@ -242,6 +257,7 @@ public sealed class CameraConfigurationDefaultsTests
     }
 
     [TestMethod]
+    [DataRow("installer-defaults-3", 3)]
     [DataRow("installer-defaults-2", 2)]
     [DataRow("installer-defaults-1", 1)]
     [DataRow("installer-defaults-10", 10)]
@@ -262,18 +278,18 @@ public sealed class CameraConfigurationDefaultsTests
     public void RequiredImageGeneration_IsTheNewestAdoptedGenerationThatNeedsTheImage()
     {
         var shipped = CameraConfigurationDefaults.Shipped;
-        var later = new CameraConfigurationGeneration(3, "test-only change", false, shipped[1].Generate);
+        var later = new CameraConfigurationGeneration(4, "test-only change", false, shipped[2].Generate);
 
         Assert.AreEqual(0, CameraConfigurationDefaults.RequiredImageGeneration([]));
         Assert.AreEqual(2, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1]]));
-        Assert.AreEqual(2, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], later]));
+        Assert.AreEqual(3, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], shipped[2], later]));
         Assert.AreEqual(0, CameraConfigurationDefaults.RequiredImageGeneration([later]));
-        Assert.AreEqual(3, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], later with { RequiresImageSupport = true }]));
+        Assert.AreEqual(4, CameraConfigurationDefaults.RequiredImageGeneration([shipped[1], later with { RequiresImageSupport = true }]));
         Assert.AreEqual(
             "pipeline: 11 → 13 steps (adds CloudAssessment, CloudPresentation); test-only change",
             CameraConfigurationDefaults.Describe([shipped[1], later]));
-        CollectionAssert.AreEqual(new[] { shipped[1] }, CameraConfigurationDefaults.AdoptedAfter(shipped[0]).ToArray());
-        Assert.IsEmpty(CameraConfigurationDefaults.AdoptedAfter(shipped[1]));
+        CollectionAssert.AreEqual(shipped.Skip(1).ToArray(), CameraConfigurationDefaults.AdoptedAfter(shipped[0]).ToArray());
+        Assert.IsEmpty(CameraConfigurationDefaults.AdoptedAfter(shipped[2]));
     }
 
     /// <summary>

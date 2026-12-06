@@ -52,7 +52,7 @@ public sealed class StandaloneW6ProfileTests
         Assert.AreEqual($"rig-{rigSha256[..16]}", sensorTemperature.RigId);
         var processingSha256 = RawCaptureDescriptorFactory.CreateProcessingProfile(configuration).Sha256;
         Assert.AreEqual(
-            "1ACBF2EF0D064A66C605DC6954E6C5F39DE5B84B8D2FC08B0200AB546F5C5DF8",
+            "288CDC84FAC3A8AF0AC6AE345FF90E9905C2627DD1FC038A1EEDAB1BB58C1DCF",
             processingSha256,
             processingSha256);
         Assert.AreEqual(
@@ -61,7 +61,7 @@ public sealed class StandaloneW6ProfileTests
         var localProfileSha256 = LocalCaptureProfileContract.ComputeSha256(
             LocalCaptureProfileDefinition.CreateForConfiguration(configuration, configuration.Schedule!));
         Assert.AreEqual(
-            "2570113E69869AECC075AF1E67E4A49C5F897860015AE1396E6D75DFC0521FBB",
+            "2DC1D43DEAC4B5DBAE26928EE17577BE917F979D77847444DB59B9C8DB8FD0F1",
             localProfileSha256,
             localProfileSha256);
         Assert.AreEqual(32768, configuration.Module.Options!.Value.GetProperty("maximumResults").GetInt32());
@@ -69,11 +69,11 @@ public sealed class StandaloneW6ProfileTests
         Assert.AreEqual("Exhaustive", configuration.Module.Options.Value.GetProperty("stellarCandidateSelection").GetString());
         Assert.AreNotEqual(localProfileSha256, LimitedCatalogProfileSha256(configuration));
         Assert.AreEqual(
-            "07319B2D44782E622E8B7F65A1C7663DE8C81468E9D867F0BB58EF7AD76776BE",
+            "20C7B4BA3F532C62CE90EC327CE815FE99BE40A6A538AB7D2F59904F41758852",
             preview.DesiredSha256,
             preview.DesiredSha256);
         Assert.AreEqual(
-            "D345EC6D5F5F57BC663A8535AB83E4FDD817D66E1FF4C3181CA7FC72541ABF34",
+            "5720216AAB7F3FCFC0A6D92FD1200EA1E35A624E7CDFF519C6E9AE87A0B81B05",
             preview.EffectiveSha256,
             preview.EffectiveSha256);
         Assert.HasCount(14, preview.EffectiveNodes);
@@ -152,7 +152,7 @@ public sealed class StandaloneW6ProfileTests
             CameraRigProfileIdentity.ComputeSha256(configuration.Rig));
         var processingSha256 = RawCaptureDescriptorFactory.CreateProcessingProfile(configuration).Sha256;
         Assert.AreEqual(
-            "5C61635D7CDE598CB3FF284E286E030DBD96DFEC0DEC74B56A6153468CCCFC92",
+            "94753FBA746EB489C259127CEC2BABFB97B0FC2E745FD29A64856BE4BBD55BE6",
             processingSha256,
             processingSha256);
         Assert.AreEqual(
@@ -160,16 +160,16 @@ public sealed class StandaloneW6ProfileTests
             CaptureScheduleContract.ComputeSha256(configuration.Schedule!));
         var localProfileSha256 = LocalCaptureProfileContract.ComputeSha256(
             LocalCaptureProfileDefinition.CreateForConfiguration(configuration, configuration.Schedule!));
-        Assert.AreEqual("4F766993D001F743C4979E76D63988BBAFDA8CEC6B01E3DD39E06B9FE6BC1A7A", localProfileSha256);
+        Assert.AreEqual("7C3DC46EE8F46B548671ECF048E16FF72024EBE8541BC1C8D1F7736C35CDC2D0", localProfileSha256);
         Assert.AreEqual(32768, configuration.Module.Options!.Value.GetProperty("maximumResults").GetInt32());
         // The mono8 W6 control keeps full catalog depth instead of the operator's scene object limit.
         Assert.AreEqual("Exhaustive", configuration.Module.Options.Value.GetProperty("stellarCandidateSelection").GetString());
         Assert.AreNotEqual(localProfileSha256, LimitedCatalogProfileSha256(configuration));
         Assert.AreEqual(
-            "927499D9AAEE0358B615B9A4122DF2F59B0AC88870B06F706240280F0F93AB99",
+            "507B5720D3D0004592D37E95851AB7531FF9AE57968F73BD66C89FBF5B77CF58",
             preview.DesiredSha256);
         Assert.AreEqual(
-            "2DD7F9CDB24AC4D660F421B2B9A2C3CF660E2137CD4D2EA21DCE6B609F6932A2",
+            "DE8F2718EBFDFC8F8BCC114805EAA664C1C4E765895EE96EF907A8EA5D67AEBD",
             preview.EffectiveSha256,
             preview.EffectiveSha256);
         Assert.HasCount(5, preview.EffectiveNodes);
@@ -412,7 +412,7 @@ public sealed class StandaloneW6ProfileTests
                 ? ReconstructSceneConsumerHash(node, removeV3: true) : node.PlanSha256).ToArray()
         }));
         Assert.AreEqual(preview.EffectiveSha256, Aggregate(removeV3: false));
-        Assert.AreEqual("6DEA3AA6642C10F13F8A938E667CEBEFF8796541786840265137DA2DCCCF3E60", Aggregate(removeV3: true),
+        Assert.AreEqual("85358B80ACCAAB4AB5F8E143B066AA1590CFB2945459CA864BC7B9EAE61DAE26", Aggregate(removeV3: true),
             "The versioned effective graph without v3 requirements is pinned independently of the current graph.");
     }
 

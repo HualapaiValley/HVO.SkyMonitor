@@ -116,7 +116,7 @@ public sealed class ZwoAsiCameraModuleTests
             Assert.IsNull(sample.Rig.Sensor.SimulationResponse);
             Assert.IsNotNull(sample.Pipeline);
             Assert.AreEqual(CapturePipelineSchemaVersions.ExplicitV2, sample.Pipeline.SchemaVersion);
-            Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledDependent,
+            Assert.AreEqual(CapturePipelineDependencyPolicy.RejectEnabledHardDependent,
                 sample.Pipeline.DependencyPolicy);
             Assert.IsEmpty(sample.Pipeline.Steps);
             if (profile == Asi178Mc)

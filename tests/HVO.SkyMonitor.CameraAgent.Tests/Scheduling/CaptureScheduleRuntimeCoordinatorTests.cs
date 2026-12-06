@@ -566,7 +566,7 @@ public sealed class CaptureScheduleRuntimeCoordinatorTests
             : CapturePipelineSchemaVersions.ExplicitV2;
         var expectedDependencyPolicy = schemaVersion == LocalCaptureProfileDefinition.LegacySchemaVersion
             ? CapturePipelineDependencyPolicy.LegacyInference
-            : CapturePipelineDependencyPolicy.RejectEnabledDependent;
+            : CapturePipelineDependencyPolicy.RejectEnabledHardDependent;
 
         Assert.AreEqual(schemaVersion, runtime.Revision.Profile.SchemaVersion);
         Assert.AreEqual(expectedPipelineSchema, runtime.Configuration.Pipeline.SchemaVersion);

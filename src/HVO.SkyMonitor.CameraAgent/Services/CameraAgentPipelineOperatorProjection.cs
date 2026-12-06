@@ -106,9 +106,10 @@ internal static class CameraAgentPipelineOperatorProjection
     internal static string SanitizeValidationFailure(InvalidOperationException exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        if (exception.Message.Contains("depends on disabled step", StringComparison.Ordinal))
+        if (exception is CaptureProcessingDisabledDependencyException dependency)
         {
-            return "An enabled node still depends on the disabled node. Disable its dependents and preview again.";
+            return string.Join(" ", dependency.Conflicts.Select(conflict =>
+                $"Disabled node '{conflict.DisabledNodeId}' is required by: {string.Join(", ", conflict.BlockingDependents)}."));
         }
         if (exception.Message.Contains("cameraagent-local-profile-v2", StringComparison.Ordinal))
         {

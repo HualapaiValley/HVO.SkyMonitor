@@ -156,7 +156,7 @@ public sealed partial class VirtualSkyCameraModuleTests
             {
                 AgentId = "dense-scene-agent",
                 Pipeline = new([new("ProjectedScene", "scene", DependsOn: ["$raw"])],
-                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var request = SceneLimitRequest();
             async Task<CaptureResult> CaptureAsync(IProjectedSceneStagingStore? store)

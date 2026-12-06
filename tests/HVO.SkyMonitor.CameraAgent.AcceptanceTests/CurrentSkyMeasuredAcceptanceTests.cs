@@ -47,7 +47,7 @@ public sealed partial class RetainedAstrometryBrowserAcceptanceTests
             var path = Path.Combine(root, "cameraagent.browser.json");
             var document = JsonNode.Parse(await File.ReadAllTextAsync(path).ConfigureAwait(false))!;
             var installer = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
-                "Fixtures", "installer-defaults-2.camera-module.json")).ConfigureAwait(false))!;
+                "Fixtures", "installer-defaults-3.camera-module.json")).ConfigureAwait(false))!;
             var sensor = document["rig"]!["sensor"]!;
             sensor["widthPixels"] = 1024; sensor["heightPixels"] = 1024; sensor["strideBytes"] = 2048;
             document["rig"]!["readout"] = JsonNode.Parse("""

@@ -24,8 +24,9 @@ public sealed partial class InstallerFlowTests
     private const string CloudChange = "pipeline: 11 → 13 steps (adds CloudAssessment, CloudPresentation)";
 
     /// <summary>The cloud change as a refusal or failure message prints it: its fields are escaped as JSON text.</summary>
-    private const string PlainCloudChange = "pipeline: 11 to 13 steps (adds CloudAssessment, CloudPresentation)";
-    private const string CloudDefaults = "installer-defaults-2";
+    private const string PlainDefaultsChange = "pipeline: 11 to 13 steps (adds CloudAssessment, CloudPresentation); " + GraphPolicyChange;
+    private const string GraphPolicyChange = "processing graph: optional inputs can be disabled independently";
+    private const string GraphPolicyDefaults = "installer-defaults-3";
     private const string NothingToChangeSummary = "Nothing to change: the instance is installed as the answers describe.";
     private static readonly string[] CloudSteps = ["CloudAssessment", "CloudPresentation"];
 
@@ -35,7 +36,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.Parse("1779b001-0000-4000-8000-000000000001"));
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var verified = new List<string>();
         var owner = new InstallerOwnerClient { InspectVerification = expectation => verified.Add(expectation.ConfigurationSha256) };
         try
@@ -136,7 +137,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.Parse("1779b001-0000-4000-8000-000000000002"));
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -189,7 +190,7 @@ public sealed partial class InstallerFlowTests
         {
             // The baseline instance, on an image from before the cloud fix.
             var files = InstalledFiles.Of(await InstallBefore1722Async(installed, DefaultsDaemon(installed, root, null), new InstallerOwnerClient()), root);
-            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, fixedImage ? CloudDefaults : null);
+            var candidate = await LifecycleContractTests.UpgradeInstalledRootAsync(root, installed.InstanceId!.Value, fixedImage ? GraphPolicyDefaults : null);
             var retained = await files.ManifestAsync();
             var retainedResult = await files.ResultAsync();
             Assert.AreEqual(candidate.ImageId, retained.Image.ImageId);
@@ -240,7 +241,7 @@ public sealed partial class InstallerFlowTests
     }
 
     /// <summary>
-    /// The running-image prerequisite: an instance whose running image does not declare the cloud defaults is refused,
+    /// The running-image prerequisite: an instance whose running image does not declare the current defaults is refused,
     /// by the plan and the run alike, human and JSON, with nothing rewritten, no compose-up, and no image imported, so the
     /// re-run never becomes an image upgrade. An image that declares an older generation, or a value that is not a
     /// generation, is the same as one that declares none.
@@ -249,8 +250,9 @@ public sealed partial class InstallerFlowTests
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow((string?)null)]
     [DataRow("installer-defaults-1")]
+    [DataRow("installer-defaults-2")]
     [DataRow("cloud")]
-    public async Task F3_B_Pre1722Install_OnARunningImageWithoutTheCloudFix_IsRefusedAndNothingChanges(string? declared)
+    public async Task F3_B_Pre1722Install_OnARunningImageWithoutCurrentDefaults_IsRefusedAndNothingChanges(string? declared)
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
@@ -276,8 +278,8 @@ public sealed partial class InstallerFlowTests
             {
                 Assert.AreEqual((int)InstallerExitCode.Refused, attempt.ExitCode, attempt.Output);
                 StringAssert.StartsWith(attempt.Error, "Installation refused: ", StringComparison.Ordinal);
-                StringAssert.Contains(attempt.Error, $"({PlainCloudChange})", StringComparison.Ordinal);
-                StringAssert.Contains(attempt.Error, $"{CameraConfigurationDefaults.ImageLabel} {CloudDefaults} or later", StringComparison.Ordinal);
+                StringAssert.Contains(attempt.Error, $"({PlainDefaultsChange})", StringComparison.Ordinal);
+                StringAssert.Contains(attempt.Error, $"{CameraConfigurationDefaults.ImageLabel} {GraphPolicyDefaults} or later", StringComparison.Ordinal);
                 StringAssert.Contains(attempt.Error, "A re-run keeps the image", StringComparison.Ordinal);
                 StringAssert.EndsWith(attempt.Error, "Nothing was changed.", StringComparison.Ordinal);
                 attempt.AssertChangedNothing("a refused re-run changed something");
@@ -310,7 +312,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -413,7 +415,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -483,9 +485,9 @@ public sealed partial class InstallerFlowTests
     /// <summary>A default change that needs the image's support is adopted only on an image that declares it.</summary>
     [TestMethod]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
-    [DataRow("installer-defaults-2", false)]
-    [DataRow("installer-defaults-3", true)]
+    [DataRow("installer-defaults-3", false)]
     [DataRow("installer-defaults-4", true)]
+    [DataRow("installer-defaults-5", true)]
     public async Task SyntheticDefaultChangeNeedingTheImage_IsAdoptedOnlyOnAnImageThatDeclaresIt(string declared, bool adopted)
     {
         ArgumentNullException.ThrowIfNull(declared);
@@ -509,7 +511,7 @@ public sealed partial class InstallerFlowTests
             else
             {
                 Assert.AreEqual((int)InstallerExitCode.Refused, run.ExitCode, run.Output);
-                StringAssert.Contains(run.Error, "installer-defaults-3 or later", StringComparison.Ordinal);
+                StringAssert.Contains(run.Error, "installer-defaults-4 or later", StringComparison.Ordinal);
                 StringAssert.Contains(run.Error, SyntheticChange.Replace("→", "to", StringComparison.Ordinal), StringComparison.Ordinal);
                 run.AssertChangedNothing("a refused adoption changed something");
             }
@@ -534,7 +536,7 @@ public sealed partial class InstallerFlowTests
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         request = request with { IlluminationMode = lighting };
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -552,7 +554,7 @@ public sealed partial class InstallerFlowTests
 
             Assert.AreEqual((int)InstallerExitCode.Done, run.ExitCode, run.Error);
             Assert.IsTrue(run.PlanLines.Any(line => line.EndsWith(
-                $"adopts the installer's new defaults: {CloudChange}; {SyntheticChange})", StringComparison.Ordinal)), run.Output);
+                $"adopts the installer's new defaults: {CloudChange}; {GraphPolicyChange}; {SyntheticChange})", StringComparison.Ordinal)), run.Output);
             var configuration = await File.ReadAllTextAsync(files.Configuration);
             Assert.AreEqual(target.Json, configuration);
             using var document = JsonDocument.Parse(configuration);
@@ -588,7 +590,7 @@ public sealed partial class InstallerFlowTests
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
         request = request with { IlluminationMode = installed };
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -634,7 +636,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -677,7 +679,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(fault);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -758,7 +760,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {

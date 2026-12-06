@@ -900,7 +900,7 @@ public sealed partial class RollingCombinationWindowLineageTests
                         Options: JsonSerializer.SerializeToElement(new { updateLatestFrame = true }))
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "rolling-window-agent");
 
     private static readonly SyntheticCalibrationModelV1 SyntheticCalibration = new()

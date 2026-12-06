@@ -1687,7 +1687,7 @@ public sealed partial class DurableCaptureProcessingTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Changed", Enabled: false)],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var item = fixture.Item with { Config = fallbackConfig };
             var step = new CountingStep();

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HVO.SkyMonitor.AgentCore;
 
 namespace HVO.SkyMonitor.Deployment;
@@ -18,6 +19,7 @@ internal sealed record GeneratedConfiguration(
 internal static class CameraConfiguration
 {
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+    private static readonly Lazy<string> HistoricalDependencyPolicy = new(ReadHistoricalDependencyPolicy);
     private static readonly string[] ConstellationIds = ["ORI", "UMA", "UMI", "CAS", "CYG", "LYR"];
     private static readonly string[] SolarSystemBodies = ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn"];
     private static readonly string[] RawDependency = ["$raw"];
@@ -84,18 +86,26 @@ internal static class CameraConfiguration
                 request.TimeZoneId),
             new CameraModuleDescriptor("VirtualSky", JsonSerializer.SerializeToElement(moduleOptions)),
             rig,
-            new CapturePipelineConfig(CreateProcessingSteps(generation, request.StorageLayout)),
+            new CapturePipelineConfig(CreateProcessingSteps(generation, request.StorageLayout),
+                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             AgentId: applicationIdentity.ToString("D"))
         {
             Schedule = schedule
         };
 
+        var pipeline = CaptureContractJson.SerializeToElement(config.Pipeline);
+        if (generation <= 2)
+        {
+            var historical = JsonObject.Create(pipeline)!;
+            historical["dependencyPolicy"] = HistoricalDependencyPolicy.Value;
+            pipeline = JsonSerializer.SerializeToElement(historical);
+        }
         var element = CaptureContractJson.SerializeToElement(new
         {
             config.AgentId,
             config.Module,
             config.Rig,
-            config.Pipeline,
+            Pipeline = pipeline,
             config.Schedule
         });
         var json = JsonSerializer.Serialize(element, IndentedJson);
@@ -169,7 +179,17 @@ internal static class CameraConfiguration
             64, 4095, 3872));
 
     /// <summary>The newest generation <see cref="Generate(InstallRequest, Guid, int)"/> writes.</summary>
-    internal const int LatestGeneration = 2;
+    internal const int LatestGeneration = 3;
+
+    private static string ReadHistoricalDependencyPolicy()
+    {
+        using var record = typeof(CameraConfiguration).Assembly.GetManifestResourceStream(
+            "HVO.SkyMonitor.Deployment.HistoricalInstallerDefaults.json")
+            ?? throw new InvalidOperationException("The historical installer defaults are missing.");
+        using var document = JsonDocument.Parse(record);
+        return document.RootElement.GetProperty("pipeline").GetProperty("dependencyPolicy").GetString()
+            ?? throw new InvalidOperationException("The historical installer defaults have no dependency policy.");
+    }
 
     /// <summary>
     /// The processing pipeline of <paramref name="generation"/>. Generation 2 (Refs #1722) adds the cloud assessment and its

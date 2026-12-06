@@ -566,7 +566,7 @@ public sealed class AnnotationEnvironmentSourceTests
                     new CaptureProcessingStepConfig("Telemetry", "telemetry", Order: 40, DependsOn: ["storage"])
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
 
     // Annotation without scene provenance or a projected scene: metadata corners alone (regression for Refs #1789),
@@ -600,7 +600,7 @@ public sealed class AnnotationEnvironmentSourceTests
                     new CaptureProcessingStepConfig("Telemetry", "telemetry", Order: 40, DependsOn: ["storage"])
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
 
     private static CameraModuleConfig CreateFrameFactsConfiguration(string alias)
@@ -617,7 +617,7 @@ public sealed class AnnotationEnvironmentSourceTests
                         ["scene", "preview"])
                 ],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         };
 
     private static CaptureLoopSubmission CreateSubmission(int index)

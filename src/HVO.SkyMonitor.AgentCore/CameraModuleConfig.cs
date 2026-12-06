@@ -60,7 +60,7 @@ public sealed record CapturePipelineConfig(
     [property: JsonRequired] IReadOnlyList<CaptureProcessingStepConfig> Steps,
     [property: JsonRequired] string SchemaVersion = CapturePipelineSchemaVersions.ExplicitV2,
     [property: JsonRequired]
-    CapturePipelineDependencyPolicy DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledDependent)
+    CapturePipelineDependencyPolicy DependencyPolicy = CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
 {
     public static CapturePipelineConfig Empty { get; } = new(Array.Empty<CaptureProcessingStepConfig>());
 }
@@ -71,13 +71,16 @@ public static class CapturePipelineSchemaVersions
     public const string ExplicitV2 = "cameraagent-capture-pipeline-v2";
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<CapturePipelineDependencyPolicy>))]
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1027:Mark enums with FlagsAttribute",
+    Justification = "These are distinct wire policies. The retired policy's numeric value remains reserved.")]
 public enum CapturePipelineDependencyPolicy
 {
     [System.Text.Json.Serialization.JsonStringEnumMemberName("legacy-inference-v1")]
     LegacyInference,
 
-    [System.Text.Json.Serialization.JsonStringEnumMemberName("reject-enabled-dependent-v1")]
-    RejectEnabledDependent
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("reject-enabled-hard-dependent-v1")]
+    RejectEnabledHardDependent = 2
 }
 
 public sealed record CaptureProcessingStepConfig(

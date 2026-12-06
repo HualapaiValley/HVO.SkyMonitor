@@ -51,6 +51,9 @@
     <!-- CameraAgent owns how an owner password file is read; the installer compiles the same reader so it validates,
          authenticates with, and classifies exactly the password CameraAgent seeds (#1278). -->
     <Compile Include="..\HVO.SkyMonitor.CameraAgent\Configuration\OwnerPasswordFileText.cs" Link="Shared/OwnerPasswordFileText.cs" />
+    <!-- Earlier defaults are reproduced from the frozen validation record when recognizing an installed identity. -->
+    <EmbeddedResource Include="../../tests/fixtures/installer-configuration-defaults/installer-defaults-2.camera-module.json"
+                      LogicalName="HVO.SkyMonitor.Deployment.HistoricalInstallerDefaults.json" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.DataProtection" />

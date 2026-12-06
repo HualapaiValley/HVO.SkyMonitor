@@ -1002,10 +1002,10 @@ internal sealed class ProcessingGraphOperationsCoordinator :
     {
         ArgumentNullException.ThrowIfNull(pipeline);
         if (pipeline.SchemaVersion != CapturePipelineSchemaVersions.ExplicitV2 ||
-            pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledDependent)
+            pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         {
             throw new InvalidOperationException(
-                "Durable processing graph revisions require cameraagent-capture-pipeline-v2 with reject-enabled-dependent-v1 policy.");
+                "Durable processing graph revisions require cameraagent-capture-pipeline-v2 with reject-enabled-hard-dependent-v1 policy.");
         }
     }
 

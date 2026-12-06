@@ -604,7 +604,7 @@ public sealed class NightlyProductGenerationPerformanceTests
                 [new CaptureProcessingStepConfig("Preview", NightlyProductFixture.NodeId,
                     Options: JsonSerializer.SerializeToElement(new { fixedTransfer = new FixedDisplayTransferOptions(), recipeVersion = "fixed-native-gamma-v1" }), DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "issue-993-performance");
 
     private static async Task<object> CountSiloPayloadVersionsAsync(string root)

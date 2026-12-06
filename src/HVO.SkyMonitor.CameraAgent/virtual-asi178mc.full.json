@@ -106,7 +106,7 @@
   },
   "pipeline": {
     "schemaVersion": "cameraagent-capture-pipeline-v2",
-    "dependencyPolicy": "reject-enabled-dependent-v1",
+    "dependencyPolicy": "reject-enabled-hard-dependent-v1",
     "steps": [
       { "id": "ProjectedScene", "type": "ProjectedScene", "order": 15, "dependsOn": ["$raw"] },
       { "id": "RollingCombination", "type": "RollingCombination", "order": 25, "dependsOn": ["$raw"] },

@@ -309,7 +309,7 @@ public sealed class TimeLapseGenerationTests
         new CapturePipelineConfig(
             [new("ProjectedScene", "scene", DependsOn: ["$raw"])],
             CapturePipelineSchemaVersions.ExplicitV2,
-            CapturePipelineDependencyPolicy.RejectEnabledDependent),
+            CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
         "video-fixture");
 
     private static CameraRigConfig Rig() => NightlyProductFixture.Rig with

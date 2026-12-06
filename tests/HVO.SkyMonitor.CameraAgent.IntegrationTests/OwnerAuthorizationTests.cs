@@ -14,6 +14,7 @@ using HVO.SkyMonitor.CameraAgent.Common.Automation;
 using HVO.SkyMonitor.CameraAgent.Common.Gallery;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 
@@ -22,6 +23,9 @@ namespace HVO.SkyMonitor.CameraAgent.IntegrationTests;
 [SuppressMessage("Performance", "CA1515:Consider making type internal", Justification = "MSTest requires public test classes.")]
 public sealed class OwnerAuthorizationTests
 {
+    private static readonly string[] RequiredAnnotationInputs = ["Preview", "ProjectedScene"];
+    private static readonly string[] PreviewBlockingDependents = ["Annotation", "LocalStorage", "Telemetry"];
+
     [TestMethod]
     [DoNotParallelize]
     public async Task PendingOwnerCanReadBootstrapStatusButCannotUseOperationsAsync()
@@ -1057,6 +1061,61 @@ public sealed class OwnerAuthorizationTests
         using var result = JsonDocument.Parse(await mutation.Content.ReadAsStringAsync().ConfigureAwait(false));
         Assert.AreEqual((int)HVO.SkyMonitor.CameraAgent.Common.Capture.CaptureAdmissionState.Running,
             result.RootElement.GetProperty("state").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task PipelinePreviewClassifiesAndAppliesDisabledDependencyPolicyAsync()
+    {
+        using var scope = AssemblyHooks.Fixture.CreateCameraAgentScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var owner = await userManager.FindByEmailAsync("owner@cameraagent.integration").ConfigureAwait(false);
+        Assert.IsNotNull(owner);
+        using var client = AssemblyHooks.Fixture.CreateCameraAgentClient();
+        client.DefaultRequestHeaders.Add(IntegrationUserAuthenticationHandler.UserIdHeader, owner.Id);
+        using var schedule = await client.GetAsync(new Uri("/api/v1/operations/schedule", UriKind.Relative)).ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.OK, schedule.StatusCode);
+        using var state = JsonDocument.Parse(await schedule.Content.ReadAsStringAsync().ConfigureAwait(false));
+        var active = state.RootElement.GetProperty("activeRevision");
+        var basisRevisionId = active.GetProperty("revisionId").GetString();
+        var profile = JsonNode.Parse(active.GetProperty("profile").GetRawText())!;
+        var steps = profile["processingSteps"]!.AsArray();
+        var association = steps.Single(step => step!["id"]!.GetValue<string>() == "MeasuredStellarAssociations")!;
+        association["enabled"] = false;
+
+        var route = new Uri("/api/v1/operations/pipeline/preview", UriKind.Relative);
+        using var accepted = await client.PostAsJsonAsync(route, new { profile, basisRevisionId }).ConfigureAwait(false);
+        var payload = await accepted.Content.ReadAsStringAsync().ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, payload);
+        using var preview = JsonDocument.Parse(payload);
+        Assert.AreEqual("reject-enabled-hard-dependent-v1", preview.RootElement.GetProperty("dependencyPolicy").GetString());
+        var annotation = preview.RootElement.GetProperty("nodeCatalog").EnumerateArray()
+            .Single(node => node.GetProperty("id").GetString() == "Annotation");
+        var dependencies = annotation.GetProperty("dependencies").EnumerateArray()
+            .ToDictionary(edge => edge.GetProperty("producerId").GetString()!, edge => edge.GetProperty("required").GetBoolean(),
+                StringComparer.Ordinal);
+        Assert.IsTrue(dependencies["Preview"]);
+        Assert.IsTrue(dependencies["ProjectedScene"]);
+        Assert.IsFalse(dependencies["MeasuredStellarAssociations"]);
+        var effective = preview.RootElement.GetProperty("effectiveNodes").EnumerateArray()
+            .Single(node => node.GetProperty("id").GetString() == "Annotation");
+        CollectionAssert.AreEqual(RequiredAnnotationInputs,
+            effective.GetProperty("dependencies").EnumerateArray().Select(dependency => dependency.GetString()).ToArray());
+        Console.WriteLine(annotation.GetRawText());
+        Console.WriteLine(effective.GetProperty("dependencies").GetRawText());
+
+        association["enabled"] = true;
+        steps.Single(step => step!["id"]!.GetValue<string>() == "Preview")!["enabled"] = false;
+        using var rejected = await client.PostAsJsonAsync(route, new { profile, basisRevisionId }).ConfigureAwait(false);
+        var rejectedPayload = await rejected.Content.ReadAsStringAsync().ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.UnprocessableEntity, rejected.StatusCode, rejectedPayload);
+        using var problem = JsonDocument.Parse(rejectedPayload);
+        Assert.AreEqual("reject-enabled-hard-dependent-v1", problem.RootElement.GetProperty("dependencyPolicy").GetString());
+        Assert.AreEqual("processing-graph.disabled-required-dependency", problem.RootElement.GetProperty("code").GetString());
+        var conflict = Assert.ContainsSingle(problem.RootElement.GetProperty("conflicts").EnumerateArray());
+        Assert.AreEqual("Preview", conflict.GetProperty("disabledNodeId").GetString());
+        CollectionAssert.AreEqual(PreviewBlockingDependents,
+            conflict.GetProperty("blockingDependents").EnumerateArray().Select(dependent => dependent.GetString()).ToArray());
+        Console.WriteLine(rejectedPayload);
     }
 
     [TestMethod]

@@ -80,6 +80,11 @@ internal static class CameraAgentPipelineOperationsEndpoints
             outcome = "valid";
             return Results.Ok(plan);
         }
+        catch (CaptureProcessingDisabledDependencyException exception)
+        {
+            outcome = "invalid";
+            return DisabledDependencyProblem(exception);
+        }
         catch (InvalidOperationException exception)
         {
             outcome = "invalid";
@@ -123,6 +128,17 @@ internal static class CameraAgentPipelineOperationsEndpoints
 
     private static IResult Invalid(string title)
         => Results.Problem(statusCode: StatusCodes.Status422UnprocessableEntity, title: title);
+
+    internal static IResult DisabledDependencyProblem(CaptureProcessingDisabledDependencyException exception)
+        => Results.Problem(
+            statusCode: StatusCodes.Status422UnprocessableEntity,
+            title: "Enabled processing nodes require disabled inputs.",
+            extensions: new Dictionary<string, object?>
+            {
+                ["code"] = "processing-graph.disabled-required-dependency",
+                ["dependencyPolicy"] = exception.DependencyPolicy,
+                ["conflicts"] = exception.Conflicts
+            });
 
     private sealed record PipelinePreviewRequest(
         LocalCaptureProfileDefinition Profile,

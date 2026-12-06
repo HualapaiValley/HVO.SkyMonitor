@@ -39,7 +39,7 @@ internal static class CameraConfigurationDefaults
 
     /// <summary>
     /// The CameraAgent image label that declares the newest configuration-default generation the image runs, such as
-    /// <c>installer-defaults-2</c>. An image without it declares none.
+    /// <c>installer-defaults-3</c>. An image without it declares none.
     /// </summary>
     public const string ImageLabel = "io.hvo.skymonitor.configuration-defaults";
 
@@ -58,7 +58,9 @@ internal static class CameraConfigurationDefaults
         // Refs #1722. Turning the cloud node on for an instance needs an image that records a missing rain environment
         // instead of failing the step (Refs #1777), so the running image must declare this generation first.
         new(2, "pipeline: 11 → 13 steps (adds CloudAssessment, CloudPresentation)", true,
-            static (request, identity) => CameraConfiguration.Generate(request, identity, 2))
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 2)),
+        new(3, "processing graph: optional inputs can be disabled independently", true,
+            static (request, identity) => CameraConfiguration.Generate(request, identity, 3))
     ];
 
     private static readonly AsyncLocal<IReadOnlyList<CameraConfigurationGeneration>?> Substitute = new();

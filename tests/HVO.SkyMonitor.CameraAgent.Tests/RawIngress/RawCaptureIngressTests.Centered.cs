@@ -1894,7 +1894,7 @@ public sealed partial class RawCaptureIngressTests
         {
             CenteredExposure = new(camera, CenteredExposureProfile.CurrentExecutionVersion),
             Pipeline = new([new("Calibration", "linear", DependsOn: ["$raw"], Required: false)],
-                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             DeploymentLocation = DeploymentLocationSnapshot.Create("test-site", 1, "test", null,
                 DateTimeOffset.UnixEpoch, null, 35, -113, 500, "UTC")
         };

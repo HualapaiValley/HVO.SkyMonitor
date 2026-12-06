@@ -34,18 +34,18 @@
     },
     {
       "path": "settings-hvo.json",
-      "bytes": 2743,
-      "sha256": "7F8F6E1F4CD52F7DFB69BE832911EBB125EDFB97F34C530720747C9E102238F9"
+      "bytes": 2748,
+      "sha256": "83BAB6EC1B388D14FAFAF7AD62E1FD14DB0F20A1A868069C71657E0EA4FA3773"
     },
     {
       "path": "settings-seattle.json",
-      "bytes": 2750,
-      "sha256": "5E0A65F70E4D6C7B5A72F08D48DA73E5DE03FB12876B236D811D81AA002ECC13"
+      "bytes": 2755,
+      "sha256": "44205C63534C8D7A6EBC5DC0F765ABAEA057874359ABE05556CCE3D0EDED7DDF"
     },
     {
       "path": "settings-sydney.json",
-      "bytes": 2748,
-      "sha256": "3253C2A08FEE9067C09B6018AD741A36EF799A97CFA9172619210F5BA7F9B0BF"
+      "bytes": 2753,
+      "sha256": "3ABA958D6078051588D480C9FA3C7265C70797B1006F97A7D7FB059BE9F57627"
     },
     {
       "path": "snapshots/inactive/manifest.json",

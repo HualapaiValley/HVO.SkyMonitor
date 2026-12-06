@@ -32,7 +32,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(written);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -73,7 +73,7 @@ public sealed partial class InstallerFlowTests
             foreach (var attempt in new[] { plan, run })
             {
                 Assert.IsTrue(attempt.PlanLines.Any(line => line.Contains(files.Configuration, StringComparison.Ordinal) &&
-                    line.EndsWith($"adopts the installer's new defaults: {CloudChange}; {SyntheticChange})", StringComparison.Ordinal)), attempt.Output);
+                    line.EndsWith($"adopts the installer's new defaults: {CloudChange}; {GraphPolicyChange}; {SyntheticChange})", StringComparison.Ordinal)), attempt.Output);
             }
             Assert.AreEqual(1, run.ComposeUps);
             CollectionAssert.Contains(runner.ComposeUps[^1].ToArray(), "--force-recreate");
@@ -100,7 +100,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -174,7 +174,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(field);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -222,7 +222,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -246,7 +246,9 @@ public sealed partial class InstallerFlowTests
             var run = await RunInstallProgramAsync(request, runner, owner);
 
             Assert.AreEqual((int)InstallerExitCode.Refused, run.ExitCode, run.Output);
-            StringAssert.Contains(run.Message, "adopting the installer's configuration defaults installer-defaults-3 would change its rig profile or schedule identity", StringComparison.Ordinal);
+            StringAssert.Contains(run.Message,
+                $"adopting the installer's configuration defaults {moving.Id} would change its rig profile or schedule identity",
+                StringComparison.Ordinal);
             run.AssertChangedNothing("a refused rig move changed something");
             Assert.AreEqual(CameraConfigurationDefaults.Shipped[^1].Id,
                 CameraConfigurationDefaults.Recognize(request, (await files.ManifestAsync()).ApplicationIdentity,
@@ -282,7 +284,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(edit);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -345,7 +347,7 @@ public sealed partial class InstallerFlowTests
     {
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new AdoptionOwnerClient();
         try
         {
@@ -375,7 +377,7 @@ public sealed partial class InstallerFlowTests
             if (restoreAlsoFails)
             {
                 StringAssert.StartsWith(message,
-                    $"Changing the container limits and adopting the installer's new configuration defaults ({PlainCloudChange}) failed, and restoring the recorded limits and configuration also failed: ",
+                    $"Changing the container limits and adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, and restoring the recorded limits and configuration also failed: ",
                     StringComparison.Ordinal);
                 StringAssert.Contains(message, "cannot recreate the container", StringComparison.Ordinal);
                 StringAssert.EndsWith(message, "Re-run the same install to carry on.", StringComparison.Ordinal);
@@ -383,7 +385,7 @@ public sealed partial class InstallerFlowTests
             else
             {
                 Assert.AreEqual(
-                    $"Changing the container limits to 3 CPUs, 6 GiB of memory and 256 PIDs and adopting the installer's new configuration defaults ({PlainCloudChange}) failed, so the recorded limits and configuration were restored: injected verification failure",
+                    $"Changing the container limits to 3 CPUs, 6 GiB of memory and 256 PIDs and adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, so the recorded limits and configuration were restored: injected verification failure",
                     message);
                 CollectionAssert.AreEqual(before, await RecordsAsync(files));
             }
@@ -420,7 +422,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(mode);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {
@@ -483,7 +485,7 @@ public sealed partial class InstallerFlowTests
         // existing control for instances recorded without limits does.
         var runner = new InstallerProcessRunner(request.ImageReference, root, request.InstanceId!.Value)
         {
-            Labels = DefaultsImageLabels(CloudDefaults)
+            Labels = DefaultsImageLabels(GraphPolicyDefaults)
         };
         var owner = new AdoptionOwnerClient();
         try
@@ -514,7 +516,7 @@ public sealed partial class InstallerFlowTests
             if (restoreAlsoFails)
             {
                 StringAssert.StartsWith(message,
-                    $"Adopting the installer's new configuration defaults ({PlainCloudChange}) failed, and restoring the recorded configuration also failed: ",
+                    $"Adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, and restoring the recorded configuration also failed: ",
                     StringComparison.Ordinal);
                 StringAssert.Contains(message, "cannot recreate the container", StringComparison.Ordinal);
                 StringAssert.EndsWith(message, "Re-run the same install to carry on.", StringComparison.Ordinal);
@@ -522,7 +524,7 @@ public sealed partial class InstallerFlowTests
             else
             {
                 Assert.AreEqual(
-                    $"Adopting the installer's new configuration defaults ({PlainCloudChange}) failed, so the recorded configuration was restored: injected verification failure",
+                    $"Adopting the installer's new configuration defaults ({PlainDefaultsChange}) failed, so the recorded configuration was restored: injected verification failure",
                     message);
                 CollectionAssert.AreEqual(before, await RecordsAsync(files), "the restore put every record back");
                 Assert.AreEqual(before[0], runner.LastComposeUpConfiguration, "the container was put back on the recorded configuration");
@@ -570,7 +572,7 @@ public sealed partial class InstallerFlowTests
         ArgumentNullException.ThrowIfNull(mode);
         var bundle = RequireProductionCatalogBundle();
         var (request, root) = ResourceRequest(bundle, Guid.NewGuid());
-        var runner = DefaultsDaemon(request, root, CloudDefaults);
+        var runner = DefaultsDaemon(request, root, GraphPolicyDefaults);
         var owner = new InstallerOwnerClient();
         try
         {

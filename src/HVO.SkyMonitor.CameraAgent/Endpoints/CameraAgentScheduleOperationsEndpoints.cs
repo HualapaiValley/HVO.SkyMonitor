@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Security.Claims;
 using HVO.SkyMonitor.AgentCore;
 using HVO.SkyMonitor.CameraAgent.Authorization;
+using HVO.SkyMonitor.CameraAgent.Common.Capture.Processing;
 using HVO.SkyMonitor.CameraAgent.Common.Configuration;
 using HVO.SkyMonitor.CameraAgent.Common.Scheduling;
 using HVO.SkyMonitor.CameraAgent.Services;
@@ -89,6 +90,11 @@ internal static class CameraAgentScheduleOperationsEndpoints
                 request.Profile,
                 basis.Profile);
             return Results.Ok(runtime.Preview(profile, request.DayCount));
+        }
+        catch (CaptureProfileCompatibilityException exception)
+            when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)
+        {
+            return CameraAgentPipelineOperationsEndpoints.DisabledDependencyProblem(dependency);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or
             KeyNotFoundException or CaptureProfileCompatibilityException)
@@ -261,6 +267,11 @@ internal static class CameraAgentScheduleOperationsEndpoints
         catch (ArgumentException)
         {
             return Invalid("The schedule command is invalid.");
+        }
+        catch (CaptureProfileCompatibilityException exception)
+            when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)
+        {
+            return CameraAgentPipelineOperationsEndpoints.DisabledDependencyProblem(dependency);
         }
         catch (CaptureProfileCompatibilityException)
         {

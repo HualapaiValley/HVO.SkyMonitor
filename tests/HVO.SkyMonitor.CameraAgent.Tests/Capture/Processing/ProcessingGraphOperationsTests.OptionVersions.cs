@@ -277,8 +277,8 @@ public sealed partial class ProcessingGraphOperationsTests
     }
 
     [TestMethod]
-    [DataRow("cameraagent.standalone-w6.json", "3433567E31A46BC9540428801CCE9CA7043477B4DAFB97210F1C94EC2ACBAB7C")]
-    [DataRow("cameraagent.standalone-w6-mono8.json", "3BD8B7876E5156F2D393EEC20432D3560A25C1902140F5E2635B1266338A43B9")]
+    [DataRow("cameraagent.standalone-w6.json", "A41987D806516F88FB358B96DD70746BBEFDE44B2BFD2F91E1A4679520C3B093")]
+    [DataRow("cameraagent.standalone-w6-mono8.json", "A1525E1D9332F30642B8D447CB7D3BEFCA75EC9583CFA541EAEF886725D63BDE")]
     public async Task OpeningShippedPipelineWithProducerPinsPreservesNoOpIdentities(string fileName, string baseline)
     {
         var root = FileSystemTestPaths.CreatePhysicalTemporaryDirectory("hvo-option-identity");
@@ -308,7 +308,7 @@ public sealed partial class ProcessingGraphOperationsTests
             Assert.AreEqual(source.State.DefinitionIdentitySha256, saved.DefinitionIdentitySha256);
             Assert.AreEqual(source.State.SharedPlanIdentitySha256, saved.SharedPlanIdentitySha256);
             Assert.AreEqual(source.State.LocalPlanIdentitySha256, saved.LocalPlanIdentitySha256);
-            // Independently compiled at bcdf7890. This also catches identities changing on both sides of the round trip.
+            // Pin the hard-dependent policy's identities so matching changes on both sides of the round trip still fail.
             string[] identities = [saved.DefinitionIdentitySha256, saved.SharedPlanIdentitySha256, saved.LocalPlanIdentitySha256, after.DesiredSha256, after.EffectiveSha256];
             Assert.AreEqual(baseline, CaptureContractJson.ComputeCanonicalJsonSha256(identities), string.Join(' ', identities));
         }

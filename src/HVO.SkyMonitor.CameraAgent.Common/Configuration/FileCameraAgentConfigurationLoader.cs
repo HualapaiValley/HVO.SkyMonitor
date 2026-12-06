@@ -376,7 +376,7 @@ public sealed class FileCameraAgentConfigurationLoader(
             throw new InvalidOperationException(
                 $"Unsupported current capture pipeline schema '{config.Pipeline.SchemaVersion}'.");
         }
-        if (config.Pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledDependent)
+        if (config.Pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         {
             throw new InvalidOperationException(
                 $"Unsupported current capture pipeline dependency policy '{config.Pipeline.DependencyPolicy}'.");

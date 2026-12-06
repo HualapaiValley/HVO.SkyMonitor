@@ -67,7 +67,7 @@ public sealed partial class ProcessingGraphOperationsTests
         var explicitPipeline = new CapturePipelineConfig(
             [],
             CapturePipelineSchemaVersions.ExplicitV2,
-            CapturePipelineDependencyPolicy.RejectEnabledDependent);
+            CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
         ProcessingGraphOperationsCoordinator.EnsureExplicitPipeline(explicitPipeline);
         Assert.ThrowsExactly<ArgumentNullException>(() =>
             ProcessingGraphOperationsCoordinator.EnsureExplicitPipeline(null!));
@@ -129,7 +129,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             using (var provider = CreateProvider(root, new Dictionary<string, string?>
             {
@@ -259,7 +259,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             using var provider = CreateReplayTransportProvider(root, new Dictionary<string, string?>
             {
@@ -348,7 +348,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var runnerOptions = new LocalReplayRunnerOptions
             {
@@ -487,7 +487,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             ProcessingReplayLease staleLease;
             Guid executionId;
@@ -599,7 +599,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             RawCaptureReceipt receipt;
             Guid executionId;
@@ -735,7 +735,7 @@ public sealed partial class ProcessingGraphOperationsTests
                         Options: JsonSerializer.SerializeToElement(new { windowSize = 3, outputVariant = "rolling-mean" }),
                         DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var receipts = new List<RawCaptureReceipt>();
             Guid executionId;
@@ -829,7 +829,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             Guid executionId;
             string nodeId;
@@ -1187,7 +1187,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             string revisionId;
             RawCaptureReceipt receipt;
@@ -1393,7 +1393,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             using (var provider = CreateProvider(root))
                 await provider.GetRequiredService<SqliteCaptureProcessingStore>().InitializeAsync(CancellationToken.None).ConfigureAwait(false);
@@ -1505,7 +1505,7 @@ public sealed partial class ProcessingGraphOperationsTests
                         Options: JsonSerializer.SerializeToElement(new { windowSize = 3, outputVariant = "rolling-mean" }),
                         DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var registry = await operations.EnsureConfiguredBasicAsync(configuration, CancellationToken.None).ConfigureAwait(false);
@@ -1626,7 +1626,7 @@ public sealed partial class ProcessingGraphOperationsTests
                     }),
                     DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent);
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
             var centeredRevision = await operations.CreateRevisionAsync(
                 "centered", "v1", centeredPipeline, "centered-create-key", "owner-test", null,
                 CancellationToken.None).ConfigureAwait(false);
@@ -1849,7 +1849,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var receipt = await ingress.AcceptAsync(
                 configuration, CreateSubmission(capturedUtc: clock.GetUtcNow().AddMinutes(-1)), CancellationToken.None)
@@ -1921,7 +1921,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var receipt = await ingress.AcceptAsync(
                 configuration, CreateSubmission(capturedUtc: clock.GetUtcNow().AddMinutes(-1)), CancellationToken.None)
@@ -2010,7 +2010,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("ReplayPreemptionBarrier", "barrier", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var registry = await operations.EnsureConfiguredBasicAsync(configuration, CancellationToken.None)
@@ -2135,7 +2135,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("ReplayPreemptionBarrier", "barrier", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var registry = await operations.EnsureConfiguredBasicAsync(configuration, CancellationToken.None)
@@ -2307,7 +2307,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 {
                     Pipeline = new CapturePipelineConfig(
                     [new("ProjectedScene", "scene", DependsOn: ["$raw"])],
-                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineSchemaVersions.ExplicitV2, CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
                 };
                 await ingress.InitializeAsync(CancellationToken.None).ConfigureAwait(false);
                 _ = await operations.EnsureConfiguredBasicAsync(CreateConfiguration(), CancellationToken.None).ConfigureAwait(false);
@@ -2434,7 +2434,7 @@ public sealed partial class ProcessingGraphOperationsTests
                 Pipeline = new CapturePipelineConfig(
                     [new CaptureProcessingStepConfig("Preview", "preview", DependsOn: ["$raw"])],
                     CapturePipelineSchemaVersions.ExplicitV2,
-                    CapturePipelineDependencyPolicy.RejectEnabledDependent)
+                    CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
             };
             var operations = provider.GetRequiredService<ProcessingGraphOperationsCoordinator>();
             var registry = await operations.EnsureConfiguredBasicAsync(configuration, CancellationToken.None)
@@ -2477,7 +2477,7 @@ public sealed partial class ProcessingGraphOperationsTests
                     Options: JsonSerializer.SerializeToElement(new { outputVariant = "replay-only" }),
                     DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent);
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
             var replayRevision = await operations.CreateRevisionAsync(
                 "replay-preview", "v1", replayPipeline, "replay-preview-create-key", "owner-test", null,
                 CancellationToken.None).ConfigureAwait(false);
@@ -2487,7 +2487,7 @@ public sealed partial class ProcessingGraphOperationsTests
             var renamedPipeline = new CapturePipelineConfig(
                 [new CaptureProcessingStepConfig("Preview", "renamed-preview", DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent);
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent);
             var renamedRevision = await operations.CreateRevisionAsync(
                 "renamed-preview", "v1", renamedPipeline, "renamed-preview-create-key", "owner-test", null,
                 CancellationToken.None).ConfigureAwait(false);
@@ -3375,7 +3375,7 @@ public sealed partial class ProcessingGraphOperationsTests
             new CapturePipelineConfig(
                 [new CaptureProcessingStepConfig("ProjectedScene", "projected-scene", DependsOn: ["$raw"])],
                 CapturePipelineSchemaVersions.ExplicitV2,
-                CapturePipelineDependencyPolicy.RejectEnabledDependent),
+                CapturePipelineDependencyPolicy.RejectEnabledHardDependent),
             "agent-test");
 
     internal static ValueTask<VisibleScene> CreateProjectedSceneAsync() =>
