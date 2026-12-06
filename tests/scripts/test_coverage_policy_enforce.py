@@ -194,7 +194,7 @@ class PolicyTests(ScriptFixture):
     def test_invalid_invocations_are_usage_errors(self):
         for args in ((), ("", ""), ("pull_requset", ""), ("--development-v1",),
                      ("pull_request",), ("pull_request", ""), ("push", "main"),
-                     ("pull_request", "main", "extra")):
+                     ("schedule", "development/v1"), ("pull_request", "main", "extra")):
             with self.subTest(args=args):
                 self.assert_result(self.policy(*args), 2, "Usage:")
 
@@ -202,7 +202,7 @@ class PolicyTests(ScriptFixture):
         self.git("update-ref", "-d", "refs/remotes/origin/development/v1")
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         for args in (("push",), ("push", ""), ("merge_group", ""),
-                     ("workflow_dispatch", ""), ("workflow_call", "")):
+                     ("workflow_dispatch", ""), ("workflow_call", ""), ("schedule", "")):
             with self.subTest(args=args):
                 self.assert_result(self.policy(*args), 0, "validated 4 baselines")
 

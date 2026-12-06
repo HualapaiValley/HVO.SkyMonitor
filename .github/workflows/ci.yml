@@ -5,6 +5,11 @@ on:
   # The release workflow calls this workflow as the qualification of the commit a release tag names, before it builds
   # anything from it (release.yml, #1310). A called run sees the caller's push of the tag, so it runs in full.
   workflow_call:
+    inputs:
+      advisory:
+        description: Select development v1 advisory qualification
+        type: boolean
+        default: false
   push:
     branches: [main, 'release/**']
   pull_request:
@@ -25,7 +30,7 @@ env:
 jobs:
   changes:
     name: Change Classification
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: inputs.advisory || github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -39,6 +44,9 @@ jobs:
       delivery: ${{ steps.classify.outputs.delivery }}
       catalog_recipe: ${{ steps.classify.outputs.catalog_recipe }}
       wave4_contracts: ${{ steps.classify.outputs.wave4_contracts }}
+      advisory_installer: ${{ steps.advisory-paths.outputs.installer }}
+      advisory_catalog: ${{ steps.advisory-paths.outputs.catalog }}
+      advisory_shards: ${{ steps.advisory-paths.outputs.shards }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,16 +55,26 @@ jobs:
           persist-credentials: false
       - name: Select full or reduced CI
         id: classify
+        if: ${{ !inputs.advisory || github.event_name != 'pull_request' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./scripts/ci:classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+      - name: Select advisory PR jobs
+        id: advisory-paths
+        if: inputs.advisory && github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/ci:advisory-paths "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
   catalog-contracts:
     name: Catalog Contracts
     needs: changes
-    if: needs.changes.outputs.mode == 'full'
+    if: >-
+      needs.changes.outputs.mode == 'full' || needs.changes.outputs.advisory_catalog == 'true' ||
+      needs.changes.outputs.advisory_installer == 'true' || needs.changes.outputs.advisory_shards == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -90,7 +108,9 @@ jobs:
   catalog-reproducibility:
     name: Catalog Reproducibility
     needs: changes
-    if: needs.changes.outputs.mode == 'full' && needs.changes.outputs.catalog_recipe == 'true'
+    if: >-
+      (needs.changes.outputs.mode == 'full' && needs.changes.outputs.catalog_recipe == 'true') ||
+      needs.changes.outputs.advisory_catalog == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -116,6 +136,7 @@ jobs:
   quality:
     name: Quality
     needs: changes
+    if: ${{ !inputs.advisory || github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -254,8 +275,8 @@ jobs:
   deployment-contracts:
     name: Deployment Contracts
     needs: [changes, catalog-contracts]
-    if: needs.changes.outputs.deployment == 'true'
-    runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
+    if: needs.changes.outputs.deployment == 'true' || needs.changes.outputs.advisory_installer == 'true'
+    runs-on: ${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]') }}
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -300,7 +321,7 @@ jobs:
             scripts/lib/deployment-installer-qualification.sh
           ./scripts/test:deployment-installer-qualification
       - name: Run production catalog lifecycle contracts
-        if: needs.changes.outputs.deployment_catalog == 'true'
+        if: needs.changes.outputs.deployment_catalog == 'true' || needs.changes.outputs.advisory_installer == 'true'
         env:
           DOCKER_HOST: unix:///tmp/hvo-catalog-docker-disabled.sock
         run: |
@@ -314,7 +335,7 @@ jobs:
           ./scripts/test:cameraagent-silo-qualification 2>&1 | tee TestResults/deployment-contracts/cameraagent-silo-qualification.log
           ./scripts/test:cameraagent-silo-canary 2>&1 | tee TestResults/deployment-contracts/cameraagent-silo-canary.log
       - name: Run exhaustive disposable offline installer contract
-        if: needs.changes.outputs.deployment_installer == 'true'
+        if: needs.changes.outputs.deployment_installer == 'true' || needs.changes.outputs.advisory_installer == 'true'
         run: ./scripts/test:deployment-installer
       - name: Bind deployment contract evidence
         if: always()
@@ -356,7 +377,7 @@ jobs:
 
   unit-shards:
     needs: [changes, catalog-contracts]
-    if: needs.changes.outputs.complete == 'true'
+    if: needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -416,7 +437,7 @@ jobs:
   unit:
     name: Unit Tests
     needs: [changes, unit-shards, architecture]
-    if: always() && needs.changes.outputs.complete == 'true'
+    if: always() && (needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -454,8 +475,8 @@ jobs:
 
   integration-shards:
     needs: changes
-    if: needs.changes.outputs.complete == 'true'
-    runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
+    if: needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true'
+    runs-on: ${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]') }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -520,7 +541,7 @@ jobs:
   integration:
     name: Integration Tests
     needs: [changes, integration-shards]
-    if: always() && needs.changes.outputs.complete == 'true'
+    if: always() && (needs.changes.outputs.complete == 'true' || needs.changes.outputs.advisory_shards == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -553,8 +574,8 @@ jobs:
   architecture:
     name: Architecture & Publish
     needs: changes
-    if: needs.changes.outputs.mode == 'full'
-    runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
+    if: needs.changes.outputs.mode == 'full' || needs.changes.outputs.advisory_shards == 'true'
+    runs-on: ${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64", "hvo-skymonitor", "hvo-qualification"]') }}
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -953,7 +974,7 @@ jobs:
 
   badges:
     name: Coverage Badges
-    if: github.ref == 'refs/heads/main'
+    if: ${{ !inputs.advisory && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]
     timeout-minutes: 5
     needs: coverage
@@ -1050,7 +1071,7 @@ jobs:
 
   required:
     name: Required CI
-    if: always()
+    if: always() && !inputs.advisory
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit-shards, unit, integration-shards, integration, coverage, shared-libraries, cameraagent-component, delivery-component]
@@ -1096,3 +1117,32 @@ jobs:
             cameraagent-component=${{ needs.cameraagent-component.result }}
             delivery-component=${{ needs.delivery-component.result }}
         run: ./scripts/ci:require "$EVENT_NAME" "$PLAN" "$RESULTS"
+
+  advisory-summary:
+    name: Advisory Summary
+    if: always() && inputs.advisory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    needs: [changes, quality, catalog-contracts, catalog-reproducibility, deployment-contracts, build, architecture, coverage-policy, migrations-cameraagent, unit-shards, unit, integration-shards, integration, coverage, shared-libraries, cameraagent-component, delivery-component]
+    steps:
+      - name: Report advisory qualification results
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          failures=$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") |
+            "- `\(.key)` — \(.value.result)"' <<< "$RESULTS")
+          {
+            printf '### Development v1 advisory qualification\n\n'
+            # shellcheck disable=SC2016 # Backticks are Markdown delimiters.
+            printf 'Run [%s attempt %s](%s/%s/actions/runs/%s) · `%s` · `%s` · `%s`\n\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" \
+              "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA"
+            if [[ -n "$failures" ]]; then
+              printf 'Failed or cancelled jobs (matrix jobs reported by family)\n\n%s\n' "$failures"
+            else
+              printf 'No failed or cancelled jobs.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          test -z "$failures"

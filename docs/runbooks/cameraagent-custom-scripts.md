@@ -309,9 +309,14 @@ Local Linux Integration evidence remains separately required for this adapter.
 The `Integration Tests` and `CameraAgent Component` jobs run
 `./scripts/ci:script-sandbox --provision` on disposable CI runners. This installs
 `bubblewrap`, `busybox-static` and `gcc`, starts the runner's systemd user manager,
-and then checks prerequisites. The standalone `./scripts/ci:script-sandbox --verify`
-checks the existing non-root Linux environment for `bwrap`, `busybox`, `prlimit`,
-`gcc`, `systemd-run`, a working systemd user manager, and cgroup v2 `nsdelegate`.
+and then checks prerequisites. On GitHub-hosted Ubuntu 24.04 runners with
+AppArmor's unprivileged user-namespace restriction enabled, provisioning also
+loads the Ubuntu `bwrap-userns-restrict` profile for Bubblewrap.
+The read-only `./scripts/ci:script-sandbox --verify` command checks the existing
+non-root Linux environment for `bwrap`, `busybox`, `prlimit`, `gcc`, `systemd-run`,
+a working systemd user manager, and cgroup v2 `nsdelegate`. It also launches a
+rootless Bubblewrap no-op in a systemd user scope before the Integration tests
+exercise the full probe.
 A Docker container needs its own working user manager and delegated CPU, memory
 and PID controllers to exercise the full adapter.
 

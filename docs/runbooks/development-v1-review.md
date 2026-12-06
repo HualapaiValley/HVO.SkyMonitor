@@ -14,11 +14,11 @@ where older detail below differs.
 
 Hosted Preflight runs on draft and ready PRs. Self-hosted Build and Unit runs only on non-draft PRs and pushes to `development/v1`.
 
-Use these two checks for ordinary v1 merge qualification. The full
-`ci.yml` matrix runs for main/release or explicit issue/operator qualification;
-do not dispatch it merely because a local classifier or base-sync delta selects
-`complete=true`. Keep focused local acceptance evidence and risk-tier gates.
-See [the short/full check ownership](../development-v1.md#short-checks-and-full-qualification).
+Use these two checks for ordinary v1 merge qualification. Promotion and release
+qualification use the full `ci.yml` matrix. The nightly and PR path-triggered
+tiers are advisory. Reserve manual `ci.yml` dispatch for explicit issue or
+operator qualification. Keep focused local acceptance evidence and risk-tier
+gates. See the [CI tiers](../development-v1.md#ci-tiers).
 
 ## Flow
 

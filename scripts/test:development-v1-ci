@@ -55,6 +55,7 @@ full = (root / ".github/workflows/ci.yml").read_text()
 promotion = (root / ".github/workflows/promote-main.yml").read_text()
 queue_gate = read_queue_source(root / ".github/workflows/merge-queue-reviewed-head.yml")
 pi5 = (root / ".github/workflows/performance-pi5.yml").read_text()
+advisory = (root / ".github/workflows/development-v1-advisory.yml").read_text()
 
 
 def read_workflows(directory):
@@ -172,6 +173,7 @@ wave4_title = "Test Wave 4 offline contracts"
 wave4_required_step = "Require Wave 4 contract validation"
 wave4_required_command = 'test "$WAVE4_RESULT" = success'
 wave4_required_condition = "always()"
+quality_condition = "${{ !inputs.advisory || github.event_name != 'pull_request' }}"
 wave4_conditions = {
     "wave4-contracts": ("${{ !cancelled() && (steps.classify.outcome != 'success' || "
                         "steps.classify.outputs.wave4_contracts != 'false') }}"),
@@ -224,7 +226,9 @@ def wave4_run(workflow, job_id):
     # Check the executable YAML nodes so comments or a folded no-op cannot
     # stand in for a selected, failure-propagating test step.
     properties = job_fields(workflow, job_id)
-    if {"if", "continue-on-error"} & properties.keys() or scalar(properties["runs-on"][1], "runner") != "ubuntu-24.04":
+    condition = scalar(properties["if"][1], "job condition") if "if" in properties else None
+    expected = quality_condition if job_id == "quality" else None
+    if condition != expected or "continue-on-error" in properties or scalar(properties["runs-on"][1], "runner") != "ubuntu-24.04":
         raise ValueError(f"{job_id} must keep the required hosted job")
     steps = [unique_mapping(node, "step") for node in properties["steps"][1].value]
     matches = [i for i, fields in enumerate(steps)
@@ -830,12 +834,15 @@ def violations(short, full, queue=None, extra=None, unit_source=None):
     # carrying hvo-skymonitor-build. Qualification retains its own label; v1
     # selects the hvo-skymonitor-build pool.
     reserved = "[self-hosted, linux, x64, hvo-skymonitor, hvo-qualification]"
-    # A selector is either a bare GitHub-hosted image or the exact reserved list;
-    # anything else (a self-hosted list carrying an image label, a mapping or an
-    # expression) could reach the general runners and is rejected.
+    advisory_selector = (
+        "${{ fromJSON(inputs.advisory && github.event_name == 'pull_request' && "
+        "'[\"ubuntu-24.04\"]' || '[\"self-hosted\", \"linux\", \"x64\", \"hvo-skymonitor\", \"hvo-qualification\"]') }}"
+    )
+    # The audited expression can use a hosted runner for advisory PRs. Every
+    # self-hosted selection, including its fallback, must use the reserved pool.
     selectors = [value.strip() for value in re.findall(r"^\s+runs-on:(.*)$", full, re.M)]
     require(reserved in selectors and all(
-        value == reserved or re.fullmatch(r"ubuntu-(latest|\d+\.\d+)", value) for value in selectors),
+        value in (reserved, advisory_selector) or re.fullmatch(r"ubuntu-(latest|\d+\.\d+)", value) for value in selectors),
         "every self-hosted qualification job requires hvo-qualification")
     require(re.findall(r"^    runs-on: .+$", build, re.M) == [build_runner],
             "v1 Build and Unit uses the hvo-skymonitor-build pool and hosts only the verified fast path")
@@ -1063,6 +1070,8 @@ mutations = (
         "runs-on:\n      labels: [self-hosted, linux, x64, hvo-skymonitor]", 1)),
     ("qualification selector with an image label", short, full.replace(
         "x64, hvo-skymonitor, hvo-qualification]", "x64, hvo-skymonitor, ubuntu-24.04]", 1)),
+    ("advisory fallback uses general runners", short, full.replace(
+        ', "hvo-qualification"]', ']', 1)),
     ("v1 confined to qualification runners", short.replace(
         '"x64", "hvo-skymonitor-build"]', '"x64", "hvo-skymonitor-build", "hvo-qualification"]'), full),
     ("v1 returns to the general runner pool", short.replace(
@@ -1120,6 +1129,9 @@ mutations = (
         "          HEAD_SHA: ${{ github.sha }}", "          HEAD_SHA: ${{ github.event.before }}", 1), full),
     ("v1 shallow checkout", short.replace("fetch-depth: 0", "fetch-depth: 1"), full),
     ("full shallow checkout", short, full.replace("fetch-depth: 0", "fetch-depth: 1")),
+    ("Quality skips all qualification", short, full.replace(
+        f"    name: Quality\n    needs: changes\n    if: {quality_condition}",
+        "    name: Quality\n    needs: changes\n    if: false")),
 )
 readiness_block = textwrap.indent(wave4_readiness, "          ")
 for job_id, source in (("wave4-contracts", short), ("quality", full)):
@@ -2642,6 +2654,13 @@ def queue_safe_concurrency(path, workflow):
     if path == "merge-queue-reviewed-head.yml":
         return (set(events) == {"merge_group"} and "concurrency" not in config and
                 all("concurrency" not in job for job in config["jobs"].values()))
+    if path == "development-v1-advisory.yml":
+        return (set(events) == {"pull_request", "schedule", "workflow_dispatch"} and
+                config.get("concurrency") == {
+                    "group": "development-v1-advisory-${{ github.event_name == 'pull_request' && "
+                             "format('pr-{0}', github.event.pull_request.number) || 'nightly' }}",
+                    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+                } and all("concurrency" not in job for job in config["jobs"].values()))
     return not {"pull_request", "pull_request_target", "merge_group"}.intersection(events)
 
 
@@ -2669,10 +2688,18 @@ def pi5_contract(workflow):
     restore = steps["Restore last accepted Pi baseline"]
     run = steps["Run and compare Performance cases"]
     save = steps["Save accepted Pi baseline"]
+    verify = steps["Verify baseline save"]
+    cache = {
+        "path": "${{ env.BASELINE_PATH }}",
+        "key": "${{ env.BASELINE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}",
+    }
     return (
-        set(triggers) == {"push", "schedule", "workflow_dispatch"}
-        and triggers["push"] == {"branches": ["development/v1"]}
-        and triggers["schedule"] == [{"cron": "0 9 * * *"}]
+        set(triggers) == {"schedule", "workflow_dispatch"}
+        and triggers["schedule"] == yaml.load(advisory, Loader=yaml.BaseLoader)["on"]["schedule"]
+        and triggers["schedule"] == [{"cron": "0 7 * * *"}]
+        and triggers["workflow_dispatch"] == {"inputs": {"reset_baseline": {
+            "description": "Start a new rolling baseline from this run", "type": "boolean", "default": "false",
+        }}}
         and config["concurrency"] == {"group": "skymonitor-perf-${{ github.ref }}", "cancel-in-progress": "true"}
         and set(config["jobs"]) == {"performance"}
         and performance["if"] == "github.ref == 'refs/heads/development/v1'"
@@ -2684,22 +2711,31 @@ def pi5_contract(workflow):
         and "needs" not in performance and "continue-on-error" not in performance
         and restore.get("id") == "restore-baseline"
         and restore.get("if") == "${{ !inputs.reset_baseline }}"
+        and config["env"]["BASELINE_PREFIX"] == "skymonitor-development-v1-pi5-performance-v1-"
+        and restore["with"] == {**cache, "restore-keys": "${{ env.BASELINE_PREFIX }}"}
         and run.get("env", {}).get("PI5_CACHE_MATCHED_KEY") == "${{ steps.restore-baseline.outputs.cache-matched-key }}"
         and run.get("env", {}).get("PI5_CACHE_RESTORE_OUTCOME") == "${{ steps.restore-baseline.outcome }}"
         and "ci/pi5_performance.py" in run["run"]
         and "continue-on-error" not in run and "if" not in run
         and "if" not in save and "continue-on-error" not in save
-        and list(steps).index(run["name"]) < list(steps).index(save["name"])
+        and "if" not in verify and "continue-on-error" not in verify
+        and save["with"] == cache
+        and verify["with"] == {**cache, "lookup-only": "true", "fail-on-cache-miss": "true"}
+        and list(steps).index(run["name"]) < list(steps).index(save["name"]) < list(steps).index(verify["name"])
     )
 
 
 if not pi5_contract(pi5):
     raise SystemExit("Pi 5 Performance workflow lost its standalone, fail-closed contract")
-for original, replacement in (
+pi5_mutations = (
     ("on:\n", "on:\n  pull_request:\n"),
     ("on:\n", "on:\n  merge_group:\n"),
-    ("development/v1]", "main]"),
-    ("0 9 * * *", "17 9 * * *"),
+    ("on:\n", "on:\n  push:\n    branches: [development/v1]\n"),
+    ("refs/heads/development/v1", "refs/heads/main"),
+    ("0 7 * * *", "0 9 * * *"),
+    ("  schedule:\n    - cron: '0 7 * * *' # 11 PM PST / midnight PDT on the default branch\n", ""),
+    ("workflow_dispatch:", "workflow_call:"),
+    ("default: false", "default: true"),
     ("skymonitor-perf-", "cameraagent-arm64-advisory-"),
     ("cancel-in-progress: true", "cancel-in-progress: false"),
     ("timeout-minutes: 30", "timeout-minutes: 45"),
@@ -2708,12 +2744,18 @@ for original, replacement in (
     ("hvo-skymonitor-arm64", "hvo-skymonitor"),
     ("outputs.cache-matched-key", "outputs.cache-hit"),
     ("steps.restore-baseline.outcome", "'success'"),
+    ("!inputs.reset_baseline", "github.event_name == 'push'"),
+    ("restore-keys: ${{ env.BASELINE_PREFIX }}", "restore-keys: unrelated-"),
+    ("BASELINE_PREFIX }}${{ github.run_id }}", "BASELINE_PREFIX }}${{ github.sha }}"),
+    ("fail-on-cache-miss: true", "fail-on-cache-miss: false"),
     ("- name: Run and compare Performance cases", "- name: Run and compare Performance cases\n        continue-on-error: true"),
     ("- name: Save accepted Pi baseline", "- name: Save accepted Pi baseline\n        if: always()"),
-):
+)
+for original, replacement in pi5_mutations:
     if pi5_contract(pi5.replace(original, replacement, 1)):
         raise SystemExit(f"Pi 5 Performance mutation passed: {replacement}")
-print("Pi 5 Performance workflow contract and 14 mutation controls passed.")
+print(f"Pi 5 Performance workflow contract and {len(pi5_mutations)} mutation controls passed.")
+subprocess.run([sys.executable, "-B", str(root / "scripts/test:ci-advisory")], cwd=root, check=True)
 PY
 
 # Keep the cheap image and runtime-directory fixtures on the Preflight contract path.

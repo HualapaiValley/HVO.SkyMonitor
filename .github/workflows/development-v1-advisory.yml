@@ -1,0 +1,44 @@
+name: Development v1 Advisory
+
+on:
+  schedule:
+    - cron: '0 7 * * *' # 11 PM PST / midnight PDT on the default branch
+  workflow_dispatch:
+  pull_request:
+    branches: [development/v1]
+    types: [opened, synchronize, reopened]
+    paths:
+      # Keep the trigger in sync with ci:advisory-paths. The classifier reads
+      # the entire PR diff once the workflow is triggered.
+      - 'src/HVO.SkyMonitor.Deployment.*'
+      - 'src/HVO.SkyMonitor.Deployment.*/**'
+      - 'scripts/test:deployment-installer*'
+      - 'scripts/test:release-install'
+      - 'deploy/**'
+      - 'docker/**'
+      - 'scripts/catalog/**'
+      - 'src/HVO.SkyMonitor.Catalog*'
+      - 'src/HVO.SkyMonitor.Catalog*/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/prerelease.yml'
+      - 'scripts/ci:full-unit'
+      - 'scripts/ci:classify'
+      - 'scripts/ci/*.json'
+      - 'tests/unit-test-projects.json'
+      - 'scripts/ci:development-v1-unit'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: development-v1-advisory-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'nightly' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  qualification:
+    name: Advisory Qualification
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/development/v1'
+    uses: ./.github/workflows/ci.yml
+    with:
+      advisory: true
