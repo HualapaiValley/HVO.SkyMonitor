@@ -54,4 +54,9 @@
     </None>
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="../fixtures/meteor-showers/v1/identity-only.json" Link="Fixtures/meteor-showers/identity-only.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../fixtures/meteor-showers/v1/annual-2027.json" Link="Fixtures/meteor-showers/annual-2027.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
