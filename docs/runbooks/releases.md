@@ -246,7 +246,7 @@ tag where they are.
 
 | Job | Runs on | Permissions | What it does |
 | --- | --- | --- | --- |
-| Gate | GitHub-hosted | `contents: read`, `actions: read` | `scripts/release:gate` admits the tag, read-only. The tag names the product version (`scripts/release:version --tag`), is annotated and names the commit. The commit is `main`'s head or behind it. A final release has its CHANGELOG section and upgrade notes (`scripts/release:notes --check`). No published release has the tag. `scripts/release:check-environment` finds a required reviewer on `production-release`. Every GitHub read is strict (`scripts/lib/github-api.sh`): a read that fails, is cut short or is malformed stops the gate, naming the read, and only GitHub's own 404 means a tag or environment does not exist |
+| Gate | GitHub-hosted | `contents: read`, `actions: read` | `scripts/release:gate` admits the tag, read-only. The tag names the product version (`scripts/release:version --tag`), is annotated and names the commit. The commit is `main`'s head or behind it. A final release has its CHANGELOG section and upgrade notes (`scripts/release:notes --check`). No published release has the tag. `scripts/release:check-environment` finds a required reviewer on `production-release`. GitHub reads during tag admission are strict (`scripts/lib/github-api.sh`). A failed, truncated or malformed read stops admission and names the read. Only GitHub's own 404 means a tag or environment does not exist. After admission, `scripts/release:find-main-ci` looks for a verified main-push CI attempt and selects full CI fallback on any miss or read error. |
 | CI (fallback) | The CI workflow's runners | `contents: read` | When Gate cannot verify a prior full CI attempt, call the whole `ci.yml` workflow. It sees the tag push and runs in full for the tagged commit |
 | CI Qualification | GitHub-hosted | None | Require Gate's verified main-push CI proof with the fallback skipped, or require the full fallback to succeed |
 | Image (amd64), Image (arm64) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `contents: read` | Only after CI passed: shared `release-image.yml` builds each image natively and returns its archive SHA-256 |
@@ -259,8 +259,9 @@ tag where they are.
 In **Release / Gate**, open **Look for verified full CI on main**. On reuse, the log gives the admitted SHA and a link
 to the verified run and attempt. **Release / CI** is skipped and **Release / CI Qualification** logs the same proof.
 On a miss, Gate logs the fallback reason and **Release / CI Qualification** waits for **Release / CI** to pass.
-The [CI runbook](ci-pipeline.md#tagged-release-ci-qualification) describes what GitHub evidence is required, including
-how missing or partial attempts and API errors select fallback.
+The lookup requires every required job to have succeeded in one attempt, with valid UTC timestamps and
+`completed_at >= started_at >= run_started_at`. This sends partial reruns with carried-over jobs to fallback.
+The [CI runbook](ci-pipeline.md#tagged-release-ci-qualification) details the required evidence.
 
 The native image and packaging jobs retain the 120-minute limit. See [native build timing and first-run validation](prereleases.md#native-build-timing-and-first-run-validation) for the expected duration and next-tag checks.
 

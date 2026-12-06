@@ -1498,7 +1498,7 @@ if errors:
     sys.exit(1)
 PY
 
-python3 "$repo_root/tests/scripts/test_release_main_ci.py" || fail "the Release CI reuse contracts failed."
+PATH="${PATH#"$fake_bin:"}" python3 "$repo_root/tests/scripts/test_release_main_ci.py" || fail "the Release CI reuse contracts failed."
 
 : > "$FAKE_SKOPEO_LOG"
 PATH="${PATH#"$fake_bin:"}" "$repo_root/scripts/test:release-images" || fail "the native release image tests failed."

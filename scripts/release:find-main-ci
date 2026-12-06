@@ -21,39 +21,60 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/lib/github-api.sh"
 
 # Bound both a single API call and time spent looking through multiple candidates.
+# Tests can shorten the cumulative budget without extending the Release limit.
+lookup_budget="${RELEASE_MAIN_CI_LOOKUP_BUDGET_SECONDS-45}"
+[[ "$lookup_budget" =~ ^[1-9][0-9]?$ ]] && ((lookup_budget <= 45)) ||
+    miss 'invalid main CI lookup budget (expected 1-45 seconds)'
 # github_api_read calls gh through this function.
 SECONDS=0
 # shellcheck disable=SC2317
 gh() {
-    local remaining=$((45 - SECONDS))
+    local remaining=$((lookup_budget - SECONDS)) status=0
     if ((remaining <= 0)); then
         printf 'main CI lookup timed out\n' >&2
         return 124
     fi
     ((remaining <= 10)) || remaining=10
-    timeout --verbose --kill-after=2s "${remaining}s" gh "$@"
+    timeout --verbose --kill-after=2s "${remaining}s" gh "$@" || status=$?
+    if ((SECONDS >= lookup_budget)); then
+        printf 'main CI lookup timed out\n' >&2
+        return 124
+    fi
+    return "$status"
 }
 
+# jq 1.6 normalizes decimals and newer jq can still normalize exponents.
+# Preserve quoted strings and replace noncanonical numbers with arrays so they
+# fail the shape checks that require numbers.
+wire_numbers='gsub(
+    "(?<quoted>\"(?:[^\"\\\\]++|\\\\.)*\")|(?<number>[+-]?(?:[0-9]|\\.[0-9])[0-9.eE+-]*)";
+    .quoted // (if .number | test("^(0|-?[1-9][0-9]*)$") then .number else "[]" end))'
 read_response() {
-    local response
-    if response="$(github_api_read "$@" 2>&1)"; then
-        printf '%s\n' "$response"
-    else
+    local what="$1" shape="$2" response
+    shift 2
+    if ! response="$(github_api_read "$what" 'true' "$@" 2>&1)"; then
         # An unavailable cache read is a Release decision, so log its cause as plain text.
         printf '%s\n' "${response#::error::}" >&2
         return 1
     fi
+    if ! jq -cRes "$wire_numbers | fromjson | select($shape)" <<<"$response" 2>/dev/null; then
+        printf 'cannot read %s (200, but not the expected answer)\n' "$what" >&2
+        return 1
+    fi
 }
 
-integer='type == "number" and . >= 0 and . <= 9007199254740991 and floor == .'
+integer='type == "number" and . >= 0 and . <= 9007199254740991 and floor == . and (tostring | test("^[0-9]+$"))'
 positive="$integer and . > 0"
-run_shape="type == \"object\" and (.id | $positive) and (.run_number | $positive) and (.run_attempt | $positive)"
+timestamp='type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+    and (try (fromdateiso8601 | todateiso8601) catch null) == .'
+run_shape="type == \"object\" and (.id | $positive) and (.run_number | $positive) and (.run_attempt | $positive)
+    and (.run_started_at | $timestamp)"
 job_shape="type == \"object\" and (.id | $positive) and (.run_id | $positive) and (.run_attempt | $positive)"'
     and (.name | type == "string" and length > 0)
     and (.head_sha | type == "string") and (.status | type == "string")
     and has("conclusion") and (.conclusion | . == null or type == "string")'
 run_fields='{id, run_number, run_attempt, repository: .repository.full_name, head_repository: .head_repository.full_name,
-             head_sha, event, head_branch, path, status, conclusion}'
+             head_sha, event, head_branch, path, status, conclusion, run_started_at}'
 
 # GitHub's filtered run search is capped at 1,000 records. Require the same
 # count on every page and the exact page sizes for that count.
@@ -116,8 +137,8 @@ while IFS= read -r run; do
         jobs="$(read_pages "jobs for run $id attempt $attempt" \
             "$actions/runs/$id/attempts/$attempt/jobs?" jobs "$job_shape")" ||
             miss "the jobs for run $id attempt $attempt could not be verified"
-        reason="$(jq -rs --argjson names "$inventory" --argjson id "$id" --argjson attempt "$attempt" --arg sha "$commit" '
-            if any(.[]; .run_id != $id or .run_attempt != $attempt or .head_sha != $sha)
+        reason="$(jq -rs --argjson names "$inventory" --argjson run "$run" "def valid_timestamp: $timestamp;"'
+            if any(.[]; .run_id != $run.id or .run_attempt != $run.run_attempt or .head_sha != $run.head_sha)
             then "job run ID, attempt, or head SHA mismatch"
             elif (unique_by(.id) | length) != length then "duplicate job ID"
             elif (unique_by(.name) | length) != length then "duplicate job name"
@@ -128,6 +149,12 @@ while IFS= read -r run; do
                     | if $job == null then "missing required job \($name | @json)"
                       elif ($job | .status != "completed" or .conclusion != "success")
                       then "required job did not complete successfully: \($name | @json) (status=\($job.status | @json), conclusion=\($job.conclusion | @json))"
+                      elif ($job | all(.started_at, .completed_at; valid_timestamp) | not)
+                      then "required job has invalid timestamps: \($name | @json)"
+                      elif $job.started_at < $run.run_started_at
+                      then "required job started before the attempt: \($name | @json)"
+                      elif $job.completed_at < $job.started_at
+                      then "required job completed before it started: \($name | @json)"
                       else empty end] | join("; ")
             end' <<<"$jobs")" || miss "could not check the job inventory for run $id attempt $attempt"
     fi
@@ -136,7 +163,7 @@ while IFS= read -r run; do
             miss "could not recheck run $id attempt $attempt"
         latest="$(jq -c "$run_fields" <<<"$latest")" || miss "invalid metadata on recheck of run $id"
         if [[ "$latest" == "$run" ]]; then
-            ((SECONDS < 45)) || miss 'main CI lookup timed out'
+            ((SECONDS < lookup_budget)) || miss 'main CI lookup timed out'
             url="https://github.com/$repository/actions/runs/$id/attempts/$attempt"
             printf 'Reusing full main-push CI for %s from run %s attempt %s (%s)\n' "$commit" "$id" "$attempt" "$url" >&2
             printf 'reuse_ci=1\nci_run_id=%s\nci_run_attempt=%s\nci_run_url=%s\n' "$id" "$attempt" "$url"

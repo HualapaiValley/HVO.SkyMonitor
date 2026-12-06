@@ -536,8 +536,10 @@ After admitting the tag, Release Gate looks for a successful, completed push run
 `main` in the same repository for the admitted commit SHA. The lookup checks GitHub's attempt-specific job pages
 against `scripts/ci/release-main-ci-jobs.json`. The inventory includes every required full-CI job, all Unit and
 Integration shards, and the `Required CI` aggregator. It excludes the component lanes covered by the full matrix,
-`Advisory Summary` and the ancillary `Coverage Badges`. The lookup checks the run's latest attempt again after
-verifying the jobs.
+`Advisory Summary` and the ancillary `Coverage Badges`. Every required job must succeed in the same attempt
+with valid UTC timestamps and `completed_at >= started_at >= run_started_at`. GitHub may assign a carried-over
+job a new ID and the current attempt number on a partial rerun. Its earlier `started_at` disqualifies it.
+The lookup re-reads the run and requires its metadata, including the attempt start time, to match.
 
 Missing or unusable proof selects a fresh call to full `ci.yml` for the tagged commit. This includes partial reruns,
 missing or unsuccessful required jobs, a changing attempt, invalid pages, API errors and timeouts. The Release Gate

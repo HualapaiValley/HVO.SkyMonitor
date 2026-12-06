@@ -23,6 +23,7 @@ SHA = "a" * 40
 OTHER_SHA = "b" * 40
 ACTIONS = f"repos/{REPO}/actions"
 RUNS = f"{ACTIONS}/workflows/ci.yml/runs?branch=main&event=push&head_sha={SHA}&"
+ATTEMPT_STARTED = "2026-12-05T23:00:00Z"
 PROOF = {"reuse_ci": "1", "ci_run_id": "15", "ci_run_attempt": "2",
          "ci_run_url": f"https://github.com/{REPO}/actions/runs/15/attempts/2"}
 OPTIONAL = {
@@ -39,14 +40,15 @@ def run_record(run_id=15, number=300, attempt=2, **fields):
                  "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
                  "head_sha": SHA, "event": "push", "head_branch": "main",
                  "path": ".github/workflows/ci.yml", "status": "completed",
-                 "conclusion": "success"}, **fields)
+                 "conclusion": "success", "run_started_at": ATTEMPT_STARTED}, **fields)
 
 
 def job_record(job_id, name, run=None, **fields):
     if run is None:
         run = run_record()
     return dict({"id": job_id, "name": name, "run_id": run["id"], "run_attempt": run["run_attempt"],
-                 "head_sha": SHA, "status": "completed", "conclusion": "success"}, **fields)
+                 "head_sha": SHA, "status": "completed", "conclusion": "success",
+                 "started_at": "2026-12-05T23:00:04Z", "completed_at": "2026-12-05T23:01:00Z"}, **fields)
 
 
 def required_jobs(run=None):
@@ -58,7 +60,7 @@ class Reply:
     body: object
     status: int = 200
     exit_code: int = 0
-    delay: bool = False
+    delay: float = 0
 
 
 def page(endpoint, key, records, number=1, total=None):
@@ -99,8 +101,7 @@ if i >= len(responses):
 status, body, exit_code, delay = responses[i]
 if status:
     print(f"HTTP/2.0 {status} Response\r\nContent-Type: application/json\r\n\r\n{body}", end="", flush=True)
-if delay:
-    time.sleep(5)
+time.sleep(delay)
 sys.exit(exit_code)
 """
 
@@ -141,10 +142,12 @@ class MainCiLookup(unittest.TestCase):
         self.assertIn("Full CI fallback:", diagnostics)
         self.assertIn(reason, diagnostics)
 
-    def test_complete_attempt_allows_skipped_lanes_and_optional_badges(self):
+    def test_full_rerun_allows_skipped_lanes_and_optional_badges(self):
         run = run_record()
-        jobs = required_jobs() + [job_record(101 + i, name, conclusion="skipped")
-                                  for i, name in enumerate(OPTIONAL.values()) if name != "Coverage Badges"]
+        jobs = required_jobs(run)
+        jobs[0].update(started_at=ATTEMPT_STARTED, completed_at=ATTEMPT_STARTED)
+        jobs.extend(job_record(101 + i, name, conclusion="skipped", completed_at=None)
+                    for i, name in enumerate(OPTIONAL.values()) if name != "Coverage Badges")
         for extra in ([], [job_record(200, "Coverage Badges")]):
             with self.subTest(extra=extra):
                 outputs, diagnostics = self.lookup(run_page([run]), job_page(run, jobs + extra), reread(run))
@@ -222,7 +225,7 @@ class MainCiLookup(unittest.TestCase):
                         jobs[index]["conclusion"] = change
                     self.assert_miss(reason, run_page([run]), job_page(run, jobs))
 
-    def test_mixed_jobs_and_partial_rerun(self):
+    def test_mixed_job_provenance_and_missing_jobs(self):
         run = run_record()
         for fields in ({"run_id": 199}, {"run_attempt": 1}, {"head_sha": OTHER_SHA}):
             with self.subTest(fields=fields):
@@ -233,10 +236,37 @@ class MainCiLookup(unittest.TestCase):
         self.assert_miss("missing required job", run_page([run]), job_page(run, required_jobs()[:1]))
         self.assert_miss("missing required job", run_page([run]), job_page(run, []))
 
+    def test_partial_rerun_relabels_carried_over_jobs(self):
+        run = run_record()
+        previous = run_record(attempt=1, run_started_at="2026-12-05T22:00:00Z")
+        jobs = required_jobs(run)
+        for index, job in enumerate(jobs):
+            if job["name"] in ("Build", "Catalog Contracts"):
+                original = job_record(job["id"], job["name"], previous,
+                                      started_at="2026-12-05T22:00:04Z", completed_at="2026-12-05T22:06:00Z")
+                jobs[index] = dict(original, id=100 + job["id"], run_attempt=run["run_attempt"])
+        self.assert_miss('required job started before the attempt: "Build"', run_page([run]), job_page(run, jobs))
+
+    def test_required_job_timestamps(self):
+        run = run_record()
+        for field in ("started_at", "completed_at"):
+            for value in (None, "invalid", "2026-02-30T23:00:00Z", "2026-12-05T23:00:00+00:00"):
+                with self.subTest(field=field, value=value):
+                    jobs = required_jobs(run)
+                    if value is None:
+                        del jobs[0][field]
+                    else:
+                        jobs[0][field] = value
+                    self.assert_miss("required job has invalid timestamps", run_page([run]), job_page(run, jobs))
+        jobs = required_jobs(run)
+        jobs[0]["completed_at"] = ATTEMPT_STARTED
+        self.assert_miss("required job completed before it started", run_page([run]), job_page(run, jobs))
+
     def test_run_is_rechecked_before_proof(self):
         run = run_record()
         for fields in ({"run_attempt": 3}, {"id": 16}, {"head_sha": OTHER_SHA}, {"conclusion": "cancelled"},
-                       {"head_repository": {"full_name": "fork/project"}}, {"status": "queued"}):
+                       {"head_repository": {"full_name": "fork/project"}}, {"status": "queued"},
+                       {"run_started_at": "2026-12-05T23:00:01Z"}):
             with self.subTest(fields=fields):
                 self.assert_miss("latest attempt or run metadata changed", run_page([run]),
                                  job_page(run, required_jobs()), reread(run, dict(run, **fields)))
@@ -252,10 +282,19 @@ class MainCiLookup(unittest.TestCase):
             ("inconsistent total_count or page size", run_page([run], total=0)),
             ("exceeds the 1000-record lookup limit", run_page([], total=1001)),
             ("not the expected answer", run_page([run], total=-1)),
+            ("not the expected answer", run_page([run], total=1.0)),
             ("not the expected answer", run_page([dict(run, id="15")])),
+            ("not the expected answer", run_page([dict(run, id=15.0)])),
+            ("not the expected answer", run_page([{key: value for key, value in run.items() if key != "run_started_at"}])),
+            ("not the expected answer", run_page([dict(run, run_started_at="2026-02-30T00:00:00Z")])),
         ):
             with self.subTest(reason=reason):
                 self.assert_miss(reason, response)
+        endpoint, _ = run_page([run])
+        for number in ("1e0", "1.", "+1", "01", "-0"):
+            with self.subTest(number=number):
+                invalid = f'{{"total_count": {number}, "workflow_runs": {json.dumps([run])}}}'
+                self.assert_miss("not the expected answer", (endpoint, invalid))
 
     def test_api_and_transport_errors_at_each_lookup_stage(self):
         run = run_record()
@@ -277,7 +316,22 @@ class MainCiLookup(unittest.TestCase):
         timeout.unlink()
         timeout.write_text(f'#!/bin/bash\nexec "{executable}" "$1" "$2" 0.1s "${{@:4}}"\n')
         timeout.chmod(0o700)
-        self.assert_miss("sending signal TERM", (requests[0][0], Reply(requests[0][1], delay=True)))
+        self.assert_miss("sending signal TERM", (requests[0][0], Reply(requests[0][1], delay=5)))
+
+    def test_slow_replies_exhaust_cumulative_budget(self):
+        self.environment["RELEASE_MAIN_CI_LOOKUP_BUDGET_SECONDS"] = "3"
+        run = run_record()
+        runs_endpoint, runs = run_page([run])
+        jobs_endpoint, jobs = job_page(run, required_jobs(run))
+        self.assert_miss("main CI lookup timed out",
+                         (runs_endpoint, Reply(runs, delay=1.5)),
+                         (jobs_endpoint, Reply(jobs, delay=2.5)))
+
+    def test_invalid_lookup_budgets_fail_closed(self):
+        for value in ("", "0", "05", "46", "999999999999999999999999", "1+1"):
+            with self.subTest(value=value):
+                self.environment["RELEASE_MAIN_CI_LOOKUP_BUDGET_SECONDS"] = value
+                self.assert_miss("invalid main CI lookup budget")
 
 
 def workflow(name):
