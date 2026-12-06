@@ -118,6 +118,7 @@ internal static class SmallBodyTestData
         internal Handler(Func<Uri, HttpResponseMessage> respond) : this((uri, _) => Task.FromResult(respond(uri))) { }
 
         internal List<Uri> Requests { get; } = [];
+        internal string? UserAgent { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -128,6 +129,7 @@ internal static class SmallBodyTestData
             Assert.IsNull(request.Headers.Authorization);
             Assert.IsFalse(request.Headers.Contains("Cookie"));
             Assert.IsNotNull(request.Headers.UserAgent.FirstOrDefault());
+            UserAgent = request.Headers.UserAgent.ToString();
             var response = await respond(uri, cancellationToken).ConfigureAwait(false);
             response.RequestMessage ??= request;
             return response;

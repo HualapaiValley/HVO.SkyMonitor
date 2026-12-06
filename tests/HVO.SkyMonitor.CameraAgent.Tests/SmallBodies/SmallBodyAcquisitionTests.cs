@@ -2,12 +2,15 @@ using System.ComponentModel.DataAnnotations;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Http.Logging;
 using Microsoft.Extensions.Options;
 using static HVO.SkyMonitor.CameraAgent.Tests.SmallBodies.SmallBodyTestData;
 
@@ -84,6 +87,9 @@ public sealed class SmallBodyAcquisitionTests
         Assert.IsTrue(result.Series.InterpolationBoundVerified);
         Assert.AreEqual(SmallBodyInterpolationMethod.HalfStepSample, result.Series.InterpolationVerificationMethod);
         Assert.HasCount(3, result.Sources);
+        var version = typeof(SmallBodyAcquisitionClient).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
+            .InformationalVersion.Split('+')[0];
+        Assert.AreEqual($"HVO.SkyMonitor.CameraAgent/{version} (+https://github.com/HualapaiValley/HVO.SkyMonitor)", handler.UserAgent);
         CollectionAssert.AreEqual(ApprovedEndpoints, handler.Requests.Select(static uri => uri.GetLeftPart(UriPartial.Path)).ToArray());
         Assert.AreEqual(target.Designation ?? target.SpkId, Parameters(handler.Requests[0])["sstr"]);
         Assert.AreEqual(target.SpkId, Parameters(handler.Requests[1])["spk"]);
@@ -133,7 +139,7 @@ public sealed class SmallBodyAcquisitionTests
     }
 
     [TestMethod]
-    public void StandaloneHttpRegistrationDisablesRedirectsCookiesAndCredentials()
+    public void StandaloneHttpRegistrationBoundsTheTransportAndSuppressesRequestLogging()
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -141,15 +147,70 @@ public sealed class SmallBodyAcquisitionTests
         using var provider = services.BuildServiceProvider();
         var handler = provider.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler(nameof(SmallBodyAcquisitionClient));
         while (handler is DelegatingHandler { InnerHandler: { } inner })
+        {
+            Assert.IsNotInstanceOfType<LoggingScopeHttpMessageHandler>(handler);
+            Assert.IsNotInstanceOfType<LoggingHttpMessageHandler>(handler);
             handler = inner;
+        }
 
         Assert.IsInstanceOfType<SocketsHttpHandler>(handler);
         var transport = (SocketsHttpHandler)handler;
         Assert.IsFalse(transport.AllowAutoRedirect);
         Assert.IsFalse(transport.UseCookies);
-        Assert.IsFalse(transport.UseProxy);
+        Assert.IsTrue(transport.UseProxy);
         Assert.IsFalse(transport.PreAuthenticate);
         Assert.IsNull(transport.Credentials);
+        Assert.IsNull(transport.ActivityHeadersPropagator);
+        Assert.AreEqual(32, transport.MaxResponseHeadersLength);
+        Assert.AreEqual(0, transport.MaxResponseDrainSize);
+        Assert.AreEqual(TimeSpan.FromMinutes(5), transport.PooledConnectionLifetime);
+    }
+
+    [TestMethod]
+    public async Task AcceptsCompatibleMinorVersionsAndRecordsEachProviderVersion()
+    {
+        using var handler = new Handler(uri =>
+        {
+            if (uri.AbsolutePath == "/api/horizons.api")
+                return Reply(Grid(uri, "asteroid", version: "1.3"));
+
+            var lookup = uri.AbsolutePath == "/api/horizons_lookup.api";
+            var product = lookup ? "lookup" : "sbdb";
+            var json = JsonNode.Parse(Fixture($"providers/asteroid.{product}.json"))!;
+            json["signature"]!["version"] = lookup ? "1.2" : "1.4";
+            return Reply(JsonSerializer.SerializeToUtf8Bytes(json));
+        });
+        using var http = new HttpClient(handler);
+        using var client = new SmallBodyAcquisitionClient(http, Options.Create(EnabledOptions(AsteroidTarget)), new Clock());
+
+        var result = await client.AcquireAsync(AsteroidTarget, Observer, Start, TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.IsNull(result.Failure);
+        Assert.IsNotNull(result.Series);
+        Assert.AreEqual("1.3", result.Series.HorizonsApiVersion);
+        Assert.AreEqual("1.4", result.Series.SbdbApiVersion);
+        Assert.AreEqual("1.2", result.Series.LookupApiVersion);
+    }
+
+    [TestMethod]
+    [DataRow("2147483647", false, 7)]
+    [DataRow("2147483647", true, 1)]
+    [DataRow("Fri, 31 Dec 9999 23:59:59 GMT", false, 7)]
+    [DataRow("0", false, 0)]
+    [DataRow("Wed, 01 Jan 2025 00:00:00 GMT", false, 0)]
+    public async Task RetryAfterHeadersAreBoundedAndIgnoreElapsedDelays(string header, bool nearMaximum, int expectedDays)
+    {
+        var clock = new Clock(nearMaximum ? DateTimeOffset.MaxValue.AddDays(-1) : Start);
+        using var handler = new Handler(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Headers = { RetryAfter = RetryConditionHeaderValue.Parse(header) }
+        });
+        using var http = new HttpClient(handler);
+        using var client = new SmallBodyAcquisitionClient(http, Options.Create(EnabledOptions(AsteroidTarget)), clock);
+
+        var result = await client.AcquireAsync(AsteroidTarget, Observer, Start, TestContext.CancellationToken).ConfigureAwait(false);
+        Assert.AreEqual(SmallBodyAcquisitionFailure.HttpFailure, result.Failure);
+        Assert.AreEqual(429, result.HttpStatus);
+        Assert.AreEqual(expectedDays == 0 ? null : (DateTimeOffset?)clock.Now.AddDays(expectedDays), result.RetryAfterUtc);
     }
 
     [TestMethod]
@@ -176,6 +237,10 @@ public sealed class SmallBodyAcquisitionTests
     [DataRow("wrong-observer", SmallBodyAcquisitionFailure.ObserverMismatch)]
     [DataRow("no-match", SmallBodyAcquisitionFailure.NoMatchingDesignation)]
     [DataRow("version", SmallBodyAcquisitionFailure.UnsupportedApiVersion)]
+    [DataRow("version-null", SmallBodyAcquisitionFailure.MalformedResponse)]
+    [DataRow("version-empty", SmallBodyAcquisitionFailure.MalformedResponse)]
+    [DataRow("version-missing", SmallBodyAcquisitionFailure.MalformedResponse)]
+    [DataRow("version-invalid", SmallBodyAcquisitionFailure.MalformedResponse)]
     [DataRow("malformed", SmallBodyAcquisitionFailure.MalformedResponse)]
     [DataRow("oversize", SmallBodyAcquisitionFailure.PayloadTooLarge)]
     [DataRow("decoded-oversize", SmallBodyAcquisitionFailure.PayloadTooLarge)]
@@ -199,6 +264,10 @@ public sealed class SmallBodyAcquisitionTests
                 transform: text => text.Replace("35.5599378", "36", StringComparison.Ordinal))),
             "no-match" => Reply("""{"signature":{"version":"1.1"},"count":0}"""u8.ToArray()),
             "version" => Reply("""{"signature":{"version":"2.0"}}"""u8.ToArray()),
+            "version-null" => Reply("""{"signature":{"version":null}}"""u8.ToArray()),
+            "version-empty" => Reply("""{"signature":{"version":""}}"""u8.ToArray()),
+            "version-missing" => Reply("""{"signature":{}}"""u8.ToArray()),
+            "version-invalid" => Reply("""{"signature":{"version":"unknown"}}"""u8.ToArray()),
             "malformed" => Reply("{"u8.ToArray()),
             "oversize" => Reply(new byte[SmallBodySnapshotJson.MaximumWireBytes + 1]),
             "decoded-oversize" => Gzip(new byte[SmallBodySnapshotJson.MaximumDecodedWireBytes + 1]),
@@ -347,7 +416,11 @@ public sealed class SmallBodyAcquisitionTests
         using var http = new HttpClient(handler);
         using var client = new SmallBodyAcquisitionClient(http, Options.Create(EnabledOptions(AsteroidTarget)), TimeProvider.System);
         var first = client.AcquireAsync(AsteroidTarget, Observer, Start, TestContext.CancellationToken).AsTask();
-        await ready.Task.WaitAsync(TestContext.CancellationToken).ConfigureAwait(false);
+        if (await Task.WhenAny(ready.Task, first).WaitAsync(TestContext.CancellationToken).ConfigureAwait(false) == first)
+        {
+            await first.ConfigureAwait(false);
+            Assert.Fail("The first acquisition completed before entering the provider handler.");
+        }
         var second = client.AcquireAsync(AsteroidTarget, Observer, Start, TestContext.CancellationToken).AsTask();
         Assert.HasCount(1, handler.Requests);
         release.SetResult();

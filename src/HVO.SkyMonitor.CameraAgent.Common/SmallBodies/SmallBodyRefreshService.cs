@@ -17,6 +17,7 @@ public sealed class SmallBodyRefreshService : IDisposable
 
     public const string MeterName = "HVO.SkyMonitor.CameraAgent.SmallBodies";
 
+    private static readonly TimeSpan MaximumPrecisionWait = TimeSpan.FromMinutes(2);
     private readonly Meter _meter = new(MeterName);
     private readonly Counter<long> _attempts;
     private readonly Histogram<double> _duration;
@@ -62,24 +63,29 @@ public sealed class SmallBodyRefreshService : IDisposable
         if (!_settings.Enabled || _settings.Watchlist.Count == 0)
             return;
 
-        await _store.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        if (_settings.NetworkEnabled)
+        await _singleFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            try
+            await _store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            var state = _journal.Read();
+            if (state.InProgress && state.PendingManifestSha256 is { } pending)
             {
-                var state = _journal.Read();
                 var active = (await _store.ReadCurrentAsync(cancellationToken).ConfigureAwait(false)).Snapshot;
-                if (state.InProgress && state.PendingManifestSha256 is { } pending && active?.Manifest.ManifestSha256 == pending)
+                if (active?.Manifest.ManifestSha256 == pending)
                 {
                     state = state with { InProgress = false, PendingManifestSha256 = null, Outcome = SmallBodyRefreshOutcome.Activated };
                     _journal.Save(state);
                 }
-                Volatile.Write(ref _state, state);
             }
-            catch (Exception exception) when (IsStorageFailure(exception))
-            {
-                Volatile.Write(ref _state, new SmallBodyRefreshState { Outcome = SmallBodyRefreshOutcome.StorageUnavailable });
-            }
+            Volatile.Write(ref _state, state);
+        }
+        catch (Exception exception) when (IsStorageFailure(exception))
+        {
+            Volatile.Write(ref _state, new SmallBodyRefreshState { Outcome = SmallBodyRefreshOutcome.StorageUnavailable });
+        }
+        finally
+        {
+            _singleFlight.Release();
         }
     }
 
@@ -91,23 +97,25 @@ public sealed class SmallBodyRefreshService : IDisposable
         var now = _clock.GetUtcNow();
         var reason = !_settings.Enabled ? SmallBodyRefreshOutcome.Disabled :
             _settings.Watchlist.Count == 0 || binding is null ? SmallBodyRefreshOutcome.Unconfigured :
+            state.Outcome == SmallBodyRefreshOutcome.StorageUnavailable ? SmallBodyRefreshOutcome.StorageUnavailable :
+            state.InProgress && _singleFlight.CurrentCount != 0 && state.Halt is null ? SmallBodyRefreshOutcome.Interrupted :
             !_settings.NetworkEnabled ? SmallBodyRefreshOutcome.Offline :
             state.Halt is not null ? SmallBodyRefreshOutcome.Halted :
-            state.InProgress ? _singleFlight.CurrentCount == 0 ? SmallBodyRefreshOutcome.Busy : SmallBodyRefreshOutcome.Interrupted : state.Outcome;
+            state.InProgress ? SmallBodyRefreshOutcome.Busy : state.Outcome;
         var summaries = _settings.Watchlist.Select(target =>
         {
             var series = current?.Payload.Series.FirstOrDefault(series => series.Identity.SpkId == target.SpkId);
             return new SmallBodyObjectSummary(target.SpkId, series?.Identity.FullName, series?.Solution.OrbitId, series?.SeriesRetrievedUtc,
                 series?.CarriedForward ?? false, series?.ValidUntilUtc,
-                series is null ? null : now - series.SeriesRetrievedUtc > _settings.MaximumFreshAge || now > series.ValidUntilUtc
+                series is null ? null : now - series.SeriesRetrievedUtc > _settings.MaximumFreshAge ||
+                    now > series.ValidUntilUtc || now > series.Solution.NotValidAfterUtc
                     ? SmallBodyFreshness.Stale : SmallBodyFreshness.Fresh,
                 state.Failures.FirstOrDefault(failure => failure.SpkId == target.SpkId)?.ReasonCode);
         }).ToImmutableArray();
-        var due = state.LastAttemptUtc + _settings.RefreshInterval;
         return new(_settings.Enabled, _settings.NetworkEnabled, _settings.Watchlist.Count, current?.Manifest.ManifestSha256,
             current?.Manifest.NormalizedPayloadSha256, current is not null && current.Manifest.ObserverBinding == binding,
             state.LastAttemptUtc, state.LastRetrievalSuccessUtc, _store.LastActivationUtc,
-            due < state.NextPermittedUtc ? state.NextPermittedUtc : due, state.NextPermittedUtc,
+            state.GetNextDueUtc(_settings.RefreshInterval), state.NextPermittedUtc,
             new(DefinitionId, TaskKind, TaskTarget, state.RevisionHash, state.LastRunKey), state.Halt, state.Quarantine,
             summaries, reason.ToString(), state.Halt is null ? null : "Resume after verifying the provider and observing the next permitted attempt.");
     }
@@ -146,10 +154,23 @@ public sealed class SmallBodyRefreshService : IDisposable
         var attemptStarted = false;
         try
         {
-            var now = _clock.GetUtcNow();
             await _store.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            var (state, skipped) = _journal.Begin(now, _settings.RefreshInterval, now + _settings.FailureBackoff,
-                scheduled, runKey, revisionHash);
+            var now = _clock.GetUtcNow();
+            var (state, skipped) = Begin(now);
+            if (scheduled && skipped == SmallBodyRefreshOutcome.NotDue &&
+                state.GetNextDueUtc(_settings.RefreshInterval) is { } due)
+            {
+                // Recheck durable admission after a short scheduler jitter without shortening the provider floor.
+                var shortfall = due - _clock.GetUtcNow();
+                if (shortfall <= MaximumPrecisionWait)
+                {
+                    if (shortfall > TimeSpan.Zero)
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Ceiling(shortfall.TotalMilliseconds)), _clock, cancellationToken)
+                            .ConfigureAwait(false);
+                    now = _clock.GetUtcNow();
+                    (state, skipped) = Begin(now);
+                }
+            }
             Volatile.Write(ref _state, state);
             if (skipped is { } outcome)
                 return outcome;
@@ -174,6 +195,10 @@ public sealed class SmallBodyRefreshService : IDisposable
             _duration.Record(_clock.GetElapsedTime(timestamp).TotalSeconds);
             _singleFlight.Release();
         }
+
+        (SmallBodyRefreshState State, SmallBodyRefreshOutcome? Skipped) Begin(DateTimeOffset utc) =>
+            _journal.Begin(utc, _settings.RefreshInterval, SmallBodyOptions.AddDelay(utc, _settings.FailureBackoff),
+                scheduled, runKey, revisionHash);
     }
 
     private async ValueTask<SmallBodyRefreshOutcome> AcquireAsync(SmallBodyObserverBinding observer, DateTimeOffset started,
@@ -247,7 +272,7 @@ public sealed class SmallBodyRefreshService : IDisposable
             state = state with
             {
                 PendingManifestSha256 = snapshot.Manifest.ManifestSha256,
-                NextPermittedUtc = failures.Count == 0 ? started + SmallBodyOptions.ProviderFloor : state.NextPermittedUtc,
+                NextPermittedUtc = failures.Count == 0 ? SmallBodyOptions.AddDelay(started, SmallBodyOptions.ProviderFloor) : state.NextPermittedUtc,
                 Failures = failures.ToImmutable()
             };
             _journal.Save(state);
@@ -276,7 +301,9 @@ public sealed class SmallBodyRefreshService : IDisposable
             SmallBodyAcquisitionFailure.SolutionMetadataMismatch or SmallBodyAcquisitionFailure.InterpolationBoundExceeded;
         var raw = quarantine ? result.Sources.LastOrDefault() : null;
         quarantined = raw is not null;
-        var next = result.RetryAfterUtc > state.NextPermittedUtc ? result.RetryAfterUtc : state.NextPermittedUtc;
+        var retryAfter = result.RetryAfterUtc is { } retry
+            ? SmallBodyOptions.ClampRetryAfter(now, retry - now) : null;
+        var next = retryAfter > state.NextPermittedUtc ? retryAfter : state.NextPermittedUtc;
 
         return state with
         {

@@ -5,6 +5,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
+using HVO.SkyMonitor.CameraAgent.Common.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
@@ -13,7 +14,8 @@ namespace HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
 public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBodyOptions> options, TimeProvider clock)
     : ISmallBodyAcquisitionClient, IDisposable
 {
-    private const string ProductAgent = "HVO-SkyMonitor/1.0 (+https://github.com/HualapaiValley/HVO.SkyMonitor)";
+    private static readonly string ProductAgent = OrbitalElementsServiceCollectionExtensions.UserAgent +
+        " (+https://github.com/HualapaiValley/HVO.SkyMonitor)";
     private static readonly Uri LookupEndpoint = new("https://ssd.jpl.nasa.gov/api/horizons_lookup.api");
     private static readonly Uri HorizonsEndpoint = new("https://ssd.jpl.nasa.gov/api/horizons.api");
     private static readonly Uri SbdbEndpoint = new("https://ssd-api.jpl.nasa.gov/sbdb.api");
@@ -33,7 +35,7 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
             return new(null, [], SmallBodyAcquisitionFailure.Disabled);
 
         var sources = ImmutableArray.CreateBuilder<SmallBodyRawResponse>(3);
-        var lookup = await GetAsync(LookupEndpoint, "1.1", target.SpkId, "Horizons Lookup",
+        var lookup = await GetAsync(LookupEndpoint, target.SpkId, "Horizons Lookup",
             [("sstr", target.Designation ?? target.SpkId)], settings.RequestTimeout, cancellationToken).ConfigureAwait(false);
         AddSource(lookup);
         if (lookup.Failure is not null)
@@ -45,7 +47,7 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
         if (resolution.CandidateSpkIds[0] != target.SpkId)
             return new(null, sources.ToImmutable(), SmallBodyAcquisitionFailure.SolutionMetadataMismatch);
 
-        var sbdb = await GetAsync(SbdbEndpoint, "1.3", target.SpkId, "SBDB orbit and physical metadata",
+        var sbdb = await GetAsync(SbdbEndpoint, target.SpkId, "SBDB orbit and physical metadata",
             [("spk", target.SpkId), ("alt-des", "1"), ("phys-par", "1"), ("full-prec", "1")], settings.RequestTimeout,
             cancellationToken).ConfigureAwait(false);
         AddSource(sbdb);
@@ -61,7 +63,7 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
         {
             var request = new SmallBodyProviderRequest(target.SpkId, observer, clock.GetUtcNow(),
                 start.AddSeconds(-step), step, hours * 3600 / step + 3);
-            var horizons = await GetAsync(HorizonsEndpoint, "1.2", target.SpkId,
+            var horizons = await GetAsync(HorizonsEndpoint, target.SpkId,
                 FormattableString.Invariant($"Horizons airless observer, {start:yyyy-MM-dd'T'HH:mm:ss'Z'}, {step}s with half-step samples"),
                 ObserverQuery(command.Value!, request), settings.RequestTimeout, cancellationToken).ConfigureAwait(false);
             if (sources.Count == 3)
@@ -88,7 +90,7 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
             new(null, sources.ToImmutable(), response.Failure, response.Status, response.RetryAfterUtc);
     }
 
-    private async ValueTask<Response> GetAsync(Uri endpoint, string version, string spkId, string summary,
+    private async ValueTask<Response> GetAsync(Uri endpoint, string spkId, string summary,
         (string Key, string Value)[] query, TimeSpan timeout, CancellationToken cancellationToken)
     {
         await _requests.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -120,9 +122,13 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
                     !string.Equals(effectiveUri.AbsoluteUri, uri.AbsoluteUri, StringComparison.Ordinal))
                     return new(Failure: SmallBodyAcquisitionFailure.UntrustedResponse, Status: status);
                 if (response.StatusCode != HttpStatusCode.OK)
+                {
+                    var now = clock.GetUtcNow();
+                    var retryAfter = response.Headers.RetryAfter;
+                    var delay = retryAfter?.Date is { } date ? date - now : retryAfter?.Delta ?? TimeSpan.Zero;
                     return new(Failure: SmallBodyAcquisitionFailure.HttpFailure, Status: status,
-                        RetryAfterUtc: response.Headers.RetryAfter?.Date ??
-                            (response.Headers.RetryAfter?.Delta is { } delay ? clock.GetUtcNow() + delay : null));
+                        RetryAfterUtc: SmallBodyOptions.ClampRetryAfter(now, delay));
+                }
                 if (response.Content.Headers.ContentLength > SmallBodySnapshotJson.MaximumWireBytes)
                     return new(Failure: SmallBodyAcquisitionFailure.PayloadTooLarge, Status: status);
 
@@ -159,7 +165,7 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
 
                 return decoded is null
                     ? new(Raw: raw, Failure: SmallBodyAcquisitionFailure.PayloadTooLarge, Status: status)
-                    : new(decoded, raw, CheckVersion(decoded, version), status);
+                    : new(decoded, raw, CheckVersion(decoded), status);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -180,13 +186,15 @@ public sealed class SmallBodyAcquisitionClient(HttpClient http, IOptions<SmallBo
         }
     }
 
-    private static SmallBodyAcquisitionFailure? CheckVersion(ReadOnlyMemory<byte> data, string version)
+    private static SmallBodyAcquisitionFailure? CheckVersion(ReadOnlyMemory<byte> data)
     {
         try
         {
             using var json = JsonDocument.Parse(data, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var actual = json.RootElement.GetProperty("signature").GetProperty("version").GetString();
-            return actual == version ? null : SmallBodyAcquisitionFailure.UnsupportedApiVersion;
+            if (!Version.TryParse(actual, out var parsed))
+                return SmallBodyAcquisitionFailure.MalformedResponse;
+            return parsed.Major == 1 ? null : SmallBodyAcquisitionFailure.UnsupportedApiVersion;
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
         {

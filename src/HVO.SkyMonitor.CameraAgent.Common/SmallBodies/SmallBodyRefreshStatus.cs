@@ -46,4 +46,10 @@ internal sealed record SmallBodyRefreshState
     public SmallBodyProviderHalt? Halt { get; init; }
     public SmallBodyCandidateQuarantine? Quarantine { get; init; }
     public ImmutableArray<SmallBodyRefreshFailure> Failures { get; init; } = [];
+
+    internal DateTimeOffset? GetNextDueUtc(TimeSpan interval)
+    {
+        DateTimeOffset? due = LastAttemptUtc is { } last ? SmallBodyOptions.AddDelay(last, interval) : null;
+        return due > NextPermittedUtc ? due : NextPermittedUtc ?? due;
+    }
 }

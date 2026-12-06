@@ -50,8 +50,8 @@ internal sealed class SmallBodyRefreshJournal(string rawIngressRoot)
         var state = Read(connection, transaction);
         if (state.Halt is not null)
             return (state, SmallBodyRefreshOutcome.Halted);
-        if (state.LastAttemptUtc is { } last && (now < last + SmallBodyOptions.ProviderFloor || scheduled && now < last + interval) ||
-            now < state.NextPermittedUtc)
+        var minimumInterval = scheduled && interval > SmallBodyOptions.ProviderFloor ? interval : SmallBodyOptions.ProviderFloor;
+        if (now - state.LastAttemptUtc < minimumInterval || now < state.NextPermittedUtc)
             return (state, SmallBodyRefreshOutcome.NotDue);
 
         var next = state with

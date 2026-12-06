@@ -21,12 +21,17 @@ public static class SmallBodyServiceCollectionExtensions
             .ValidateDataAnnotations().ValidateOnStart();
         services.TryAddSingleton(TimeProvider.System);
         services.AddHttpClient(nameof(SmallBodyAcquisitionClient), static client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(static () => new SocketsHttpHandler
             {
                 AllowAutoRedirect = false,
                 UseCookies = false,
-                UseProxy = false,
                 Credentials = null,
+                PreAuthenticate = false,
+                ActivityHeadersPropagator = null,
+                MaxResponseHeadersLength = 32,
+                MaxResponseDrainSize = 0,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 MaxConnectionsPerServer = 1
             });
         services.TryAddSingleton<ISmallBodyAcquisitionClient>(static provider => new SmallBodyAcquisitionClient(
@@ -54,9 +59,11 @@ public static class SmallBodyServiceCollectionExtensions
     private static string RawRoot(IServiceProvider provider) =>
         provider.GetRequiredService<IOptions<CameraAgentHostOptions>>().Value.RawIngressRoot;
 
-    private sealed class SmallBodyStartup(SmallBodyRefreshService refresh) : BackgroundService
+    private sealed class SmallBodyStartup(SmallBodyRefreshService refresh) : IHostedService
     {
-        protected override Task ExecuteAsync(CancellationToken stoppingToken) => refresh.InitializeAsync(stoppingToken).AsTask();
+        public Task StartAsync(CancellationToken cancellationToken) => refresh.InitializeAsync(cancellationToken).AsTask();
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class SmallBodyHealth(SmallBodyRefreshService refresh) : IHealthCheck
@@ -67,7 +74,9 @@ public static class SmallBodyServiceCollectionExtensions
             if (!status.Enabled || status.WatchlistCount == 0)
                 return HealthCheckResult.Healthy(status.Reason);
 
-            return status.ObserverBindingMatchesCurrentSite && status.ProviderHalt is null &&
+            return status.Reason is not (nameof(SmallBodyRefreshOutcome.StorageUnavailable) or nameof(SmallBodyRefreshOutcome.Interrupted) or
+                    nameof(SmallBodyRefreshOutcome.Halted) or nameof(SmallBodyRefreshOutcome.AllFailed) or nameof(SmallBodyRefreshOutcome.ObserverMismatch)) &&
+                status.ObserverBindingMatchesCurrentSite && status.ProviderHalt is null &&
                 status.PerObjectSummary.All(static body => body.Freshness == SmallBodyFreshness.Fresh && body.LastErrorReason is null)
                 ? HealthCheckResult.Healthy(status.Reason) : HealthCheckResult.Degraded(status.Reason);
         }

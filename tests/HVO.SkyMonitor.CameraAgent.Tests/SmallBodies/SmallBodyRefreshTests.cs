@@ -4,7 +4,12 @@ using System.Net;
 using System.Security.Cryptography;
 using HVO.SkyMonitor.Astronomy.SmallBodies;
 using HVO.SkyMonitor.CameraAgent.Common.SmallBodies;
+using HVO.SkyMonitor.CameraAgent.Tests.Orbital;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using static HVO.SkyMonitor.CameraAgent.Tests.SmallBodies.SmallBodyTestData;
 
@@ -49,10 +54,17 @@ public sealed class SmallBodyRefreshTests
         var settings = EnabledOptions(AsteroidTarget, CometTarget);
         var initial = await ImportAsync(store).ConfigureAwait(false);
         var raw = Raw(Asteroid, 12);
-        var normalized = initial.Payload.Series.Single(series => series.Identity.SpkId == Asteroid);
+        var normalized = SmallBodySnapshotJson.SealSeries(initial.Payload.Series.Single(series => series.Identity.SpkId == Asteroid) with
+        {
+            ParserVersion = "jpl-horizons-csv-v2",
+            NormalizerVersion = "small-body-normalizer-v2",
+            HorizonsApiVersion = "1.3",
+            SbdbApiVersion = "1.4",
+            LookupApiVersion = "1.2"
+        });
         var failing = false;
         var client = new ScriptClient((target, _, _) => ValueTask.FromResult(target == AsteroidTarget && !failing
-            ? new SmallBodyAcquisitionResult(normalized, [raw])
+            ? new SmallBodyAcquisitionResult(normalized with { SeriesRetrievedUtc = clock.Now }, [raw])
             : new SmallBodyAcquisitionResult(null, [Raw(target.SpkId, 20)], SmallBodyAcquisitionFailure.SolutionMetadataMismatch)));
         using var service = Build(temp, store, client, settings, clock);
 
@@ -76,14 +88,57 @@ public sealed class SmallBodyRefreshTests
             CollectionAssert.AreEqual(raw.WireBytes.ToArray(), (byte[]?)await sql.ExecuteScalarAsync(Token).ConfigureAwait(false));
         }
 
+        clock.Now = Start.AddHours(6);
+        Assert.AreEqual(SmallBodyRefreshOutcome.Activated, await service.RefreshAsync(Token).ConfigureAwait(false));
+        var next = (await store.ReadCurrentAsync(Token).ConfigureAwait(false)).Snapshot!;
+        Assert.AreNotEqual(initial.Manifest.ManifestSha256, active.Manifest.ManifestSha256);
+        Assert.AreNotEqual(active.Manifest.ManifestSha256, next.Manifest.ManifestSha256);
+        Assert.AreEqual(normalized.ParserVersion, next.Manifest.ParserVersion);
+        Assert.AreEqual(normalized.NormalizerVersion, next.Manifest.NormalizerVersion);
+        Assert.AreEqual(normalized.HorizonsApiVersion, next.Manifest.HorizonsApiVersion);
+        Assert.AreEqual(normalized.SbdbApiVersion, next.Manifest.SbdbApiVersion);
+        Assert.AreEqual(normalized.LookupApiVersion, next.Manifest.LookupApiVersion);
+        var carriedAgain = next.Payload.Series.Single(series => series.Identity.SpkId == Comet);
+        CollectionAssert.AreEqual(SmallBodySnapshotJson.Encode(carried), SmallBodySnapshotJson.Encode(carriedAgain));
+        Assert.AreEqual(initial.Manifest.ManifestSha256, carriedAgain.OriginManifestSha256);
+        Assert.IsTrue(next.Manifest.FailedRefreshObjects.Single().CarryForwardApplied);
+
         var pointer = Path.Combine(temp.Storage, SmallBodySnapshotStore.PointerFile);
         var old = await File.ReadAllBytesAsync(pointer, Token).ConfigureAwait(false);
         Assert.AreEqual(SmallBodyRefreshOutcome.NotDue, await service.RefreshAsync(Token).ConfigureAwait(false));
         failing = true;
-        clock.Now = Start.AddHours(6);
+        clock.Now = Start.AddHours(12);
         Assert.AreEqual(SmallBodyRefreshOutcome.AllFailed, await service.RefreshAsync(Token).ConfigureAwait(false));
         CollectionAssert.AreEqual(old, await File.ReadAllBytesAsync(pointer, Token).ConfigureAwait(false));
-        Assert.AreEqual(active.Manifest.ManifestSha256, (await service.GetStatusAsync(Token).ConfigureAwait(false)).CurrentManifestSha256);
+        Assert.AreEqual(next.Manifest.ManifestSha256, (await service.GetStatusAsync(Token).ConfigureAwait(false)).CurrentManifestSha256);
+    }
+
+    [TestMethod]
+    public async Task PartialRefreshAtChangedSiteOmitsThePriorSiteSeries()
+    {
+        using var temp = new TempDirectory();
+        var clock = new Clock();
+        using var store = new SmallBodySnapshotStore(temp.Root, clock: clock);
+        var prior = await ImportAsync(store).ConfigureAwait(false);
+        var locations = new Locations(Site(4));
+        var currentBinding = SmallBodyOptions.Bind(locations.Active);
+        Assert.AreNotEqual(prior.Manifest.ObserverBinding, currentBinding);
+        var asteroid = prior.Payload.Series.Single(series => series.Identity.SpkId == Asteroid);
+        var client = new ScriptClient((target, binding, _) =>
+        {
+            Assert.AreEqual(currentBinding, binding);
+            return ValueTask.FromResult(target == AsteroidTarget
+                ? new SmallBodyAcquisitionResult(asteroid, [Raw(Asteroid, 12)])
+                : new SmallBodyAcquisitionResult(null, [], SmallBodyAcquisitionFailure.Timeout));
+        });
+        using var service = Build(temp, store, client, EnabledOptions(AsteroidTarget, CometTarget), clock, locations);
+
+        Assert.AreEqual(SmallBodyRefreshOutcome.Activated, await service.RefreshAsync(Token).ConfigureAwait(false));
+        var active = (await store.ReadCurrentAsync(Token).ConfigureAwait(false)).Snapshot!;
+        Assert.AreEqual(currentBinding, active.Manifest.ObserverBinding);
+        Assert.AreEqual(Asteroid, active.Payload.Series.Single().Identity.SpkId);
+        Assert.AreEqual(0, active.Manifest.CarriedForwardCount);
+        Assert.AreEqual(new SmallBodyRefreshFailure(Comet, "Timeout", false), active.Manifest.FailedRefreshObjects.Single());
     }
 
     [TestMethod]
@@ -146,6 +201,108 @@ public sealed class SmallBodyRefreshTests
     }
 
     [TestMethod]
+    public async Task ThreeMalformedResponsesPersistHaltAndOfflineStartupRestoresJournal()
+    {
+        using var temp = new TempDirectory();
+        var clock = new Clock();
+        var settings = EnabledOptions(AsteroidTarget);
+        var raw = Raw(Asteroid, 13);
+        var client = new ScriptClient((_, _, _) => ValueTask.FromResult(
+            new SmallBodyAcquisitionResult(null, [raw], SmallBodyAcquisitionFailure.MalformedResponse, 200)));
+        using (var store = new SmallBodySnapshotStore(temp.Root, clock: clock))
+        using (var service = Build(temp, store, client, settings, clock))
+        {
+            Assert.AreEqual(SmallBodyRefreshOutcome.AllFailed, await service.RefreshAsync(Token).ConfigureAwait(false));
+            clock.Now = Start.AddHours(6);
+            Assert.AreEqual(SmallBodyRefreshOutcome.AllFailed, await service.RefreshAsync(Token).ConfigureAwait(false));
+            clock.Now = Start.AddHours(12);
+            Assert.AreEqual(SmallBodyRefreshOutcome.Halted, await service.RefreshAsync(Token).ConfigureAwait(false));
+        }
+
+        settings.NetworkEnabled = false;
+        using var reopened = new SmallBodySnapshotStore(temp.Root, clock: clock);
+        using var restarted = Build(temp, reopened, client, settings, clock);
+        using var provider = BuildProvider(restarted);
+        await StartSmallBodiesAsync(provider).ConfigureAwait(false);
+        var status = await restarted.GetStatusAsync(Token).ConfigureAwait(false);
+        Assert.AreEqual("Offline", status.Reason);
+        Assert.AreEqual(clock.Now, status.LastAttemptUtc);
+        Assert.AreEqual(new SmallBodyProviderHalt(clock.Now, null, "MalformedResponse"), status.ProviderHalt);
+        Assert.AreEqual(new SmallBodyCandidateQuarantine(clock.Now, raw.Descriptor.RawSha256, "MalformedResponse"), status.CandidateQuarantine);
+        Assert.AreEqual("MalformedResponse", status.PerObjectSummary.Single().LastErrorReason);
+        Assert.AreEqual(SmallBodyRefreshOutcome.Offline, await restarted.RefreshAsync(Token).ConfigureAwait(false));
+        Assert.AreEqual(3, client.Calls);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FarFutureRetryAfterIsClampedInTheJournalAndResumeHonorsIt(bool nearMaximum)
+    {
+        using var temp = new TempDirectory();
+        var clock = new Clock(nearMaximum ? DateTimeOffset.MaxValue.AddHours(-1) : Start);
+        using var store = new SmallBodySnapshotStore(temp.Root, clock: clock);
+        var config = EnabledOptions(AsteroidTarget);
+        var client = new ScriptClient((_, _, _) => ValueTask.FromResult(
+            new SmallBodyAcquisitionResult(null, [], SmallBodyAcquisitionFailure.HttpFailure, 403, DateTimeOffset.MaxValue)));
+        using (var service = Build(temp, store, client, config, clock))
+            Assert.AreEqual(SmallBodyRefreshOutcome.Halted, await service.RefreshAsync(Token).ConfigureAwait(false));
+
+        var persisted = new SmallBodyRefreshJournal(temp.Root).Read();
+        Assert.IsFalse(persisted.InProgress);
+        var next = nearMaximum ? DateTimeOffset.MaxValue : Start.AddDays(7);
+        Assert.AreEqual(next, persisted.NextPermittedUtc);
+        using var restarted = Build(temp, store, client, config, clock);
+        await restarted.InitializeAsync(Token).ConfigureAwait(false);
+        Assert.IsTrue(await restarted.ResumeAsync(Token).ConfigureAwait(false));
+        clock.Now = next.AddMilliseconds(-1);
+        Assert.AreEqual(SmallBodyRefreshOutcome.NotDue, await restarted.RefreshAsync(Token).ConfigureAwait(false));
+        clock.Now = next;
+        Assert.AreEqual(nearMaximum ? SmallBodyRefreshOutcome.NotDue : SmallBodyRefreshOutcome.Halted,
+            await restarted.RefreshAsync(Token).ConfigureAwait(false));
+        Assert.AreEqual(nearMaximum ? 1 : 2, client.Calls);
+    }
+
+    [TestMethod]
+    [DataRow(6)]
+    [DataRow(24)]
+    public async Task ScheduledRefreshWaitsThroughPrecisionJitterAtTheDueBoundary(int intervalHours)
+    {
+        using var temp = new TempDirectory();
+        var clock = new SignalingTimeProvider(Start);
+        using var store = new SmallBodySnapshotStore(temp.Root, clock: clock);
+        var settings = EnabledOptions(AsteroidTarget);
+        settings.RefreshInterval = TimeSpan.FromHours(intervalHours);
+        var client = new ScriptClient((_, _, _) => ValueTask.FromResult(
+            new SmallBodyAcquisitionResult(null, [], SmallBodyAcquisitionFailure.Timeout)));
+        using var service = Build(temp, store, client, settings, clock);
+        var revisionHash = new string('A', 64);
+        Assert.AreEqual(SmallBodyRefreshOutcome.AllFailed,
+            await service.ExecuteScheduledAsync("first", revisionHash, Token).ConfigureAwait(false));
+
+        var jitter = TimeSpan.FromMilliseconds(1);
+        clock.Advance(settings.RefreshInterval - jitter);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var second = service.ExecuteScheduledAsync("second", revisionHash, cancel.Token).AsTask();
+        try
+        {
+            Assert.IsFalse(second.IsCompleted, "The early scheduled run should wait for durable admission.");
+            Assert.AreEqual(jitter, await clock.WaitForTimerAsync().ConfigureAwait(false));
+            Assert.AreEqual(1, client.Calls);
+            clock.Advance(jitter);
+            Assert.AreEqual(SmallBodyRefreshOutcome.AllFailed, await second.WaitAsync(Token).ConfigureAwait(false));
+            Assert.AreEqual(2, client.Calls);
+            var status = await service.GetStatusAsync(Token).ConfigureAwait(false);
+            Assert.AreEqual(Start + settings.RefreshInterval, status.LastAttemptUtc);
+            Assert.AreEqual("second", status.Automation.LastRunKey);
+        }
+        finally
+        {
+            await cancel.CancelAsync().ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
     public async Task ConcurrentAndInterruptedAttemptsKeepThePersistedFloor()
     {
         using var temp = new TempDirectory();
@@ -162,12 +319,27 @@ public sealed class SmallBodyRefreshTests
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Token);
         using var service = Build(temp, store, client, config, clock);
         var first = service.ExecuteScheduledAsync("small-body-run", new string('A', 64), cancel.Token).AsTask();
-        await entered.Task.WaitAsync(Token).ConfigureAwait(false);
-        Assert.AreEqual(SmallBodyRefreshOutcome.Busy, await service.RefreshAsync(Token).ConfigureAwait(false));
-        Assert.IsFalse(await service.ResumeAsync(Token).ConfigureAwait(false));
-        Assert.AreEqual("Busy", (await service.GetStatusAsync(Token).ConfigureAwait(false)).Reason);
-        await cancel.CancelAsync().ConfigureAwait(false);
-        await Assert.ThrowsAsync<OperationCanceledException>(() => first).ConfigureAwait(false);
+        if (await Task.WhenAny(entered.Task, first).WaitAsync(Token).ConfigureAwait(false) == first)
+        {
+            await first.ConfigureAwait(false);
+            Assert.Fail("The first refresh completed before entering the acquisition client.");
+        }
+        using var provider = BuildProvider(service);
+        var starting = StartSmallBodiesAsync(provider);
+        try
+        {
+            Assert.IsFalse(starting.IsCompleted, "Hosted startup should wait for the refresh lock.");
+            Assert.AreEqual(SmallBodyRefreshOutcome.Busy, await service.RefreshAsync(Token).ConfigureAwait(false));
+            Assert.IsFalse(await service.ResumeAsync(Token).ConfigureAwait(false));
+            Assert.AreEqual("Busy", (await service.GetStatusAsync(Token).ConfigureAwait(false)).Reason);
+        }
+        finally
+        {
+            await cancel.CancelAsync().ConfigureAwait(false);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => first).ConfigureAwait(false);
+            await starting.ConfigureAwait(false);
+        }
+        Assert.AreEqual("Interrupted", (await service.GetStatusAsync(Token).ConfigureAwait(false)).Reason);
 
         using var restarted = Build(temp, store, client, config, clock);
         await restarted.InitializeAsync(Token).ConfigureAwait(false);
@@ -282,6 +454,71 @@ public sealed class SmallBodyRefreshTests
     }
 
     [TestMethod]
+    [DataRow(SmallBodyRefreshOutcome.Activated, true, HealthStatus.Healthy)]
+    [DataRow(SmallBodyRefreshOutcome.StorageUnavailable, true, HealthStatus.Degraded)]
+    [DataRow(SmallBodyRefreshOutcome.StorageUnavailable, false, HealthStatus.Degraded)]
+    [DataRow(SmallBodyRefreshOutcome.Interrupted, true, HealthStatus.Degraded)]
+    [DataRow(SmallBodyRefreshOutcome.Interrupted, false, HealthStatus.Degraded)]
+    [DataRow(SmallBodyRefreshOutcome.AllFailed, true, HealthStatus.Degraded)]
+    [DataRow(SmallBodyRefreshOutcome.ObserverMismatch, true, HealthStatus.Degraded)]
+    public async Task HealthChecksOperationalStateEvenWithFreshActiveData(SmallBodyRefreshOutcome outcome, bool networkEnabled,
+        HealthStatus expected)
+    {
+        using var temp = new TempDirectory();
+        var clock = new Clock();
+        using (var store = new SmallBodySnapshotStore(temp.Root, clock: clock))
+            await ImportAsync(store).ConfigureAwait(false);
+        var journal = new SmallBodyRefreshJournal(temp.Root);
+        journal.Save(new SmallBodyRefreshState
+        {
+            Outcome = outcome == SmallBodyRefreshOutcome.Interrupted ? SmallBodyRefreshOutcome.Activated : outcome,
+            LastAttemptUtc = Start,
+            InProgress = outcome == SmallBodyRefreshOutcome.Interrupted
+        });
+        if (outcome == SmallBodyRefreshOutcome.StorageUnavailable)
+            await File.WriteAllTextAsync(Path.Combine(temp.Storage, "refresh.db"), "invalid SQLite", Token).ConfigureAwait(false);
+
+        var settings = EnabledOptions(AsteroidTarget);
+        settings.NetworkEnabled = networkEnabled;
+        using var reopened = new SmallBodySnapshotStore(temp.Root, clock: clock);
+        var client = new ScriptClient((_, _, _) => throw new InvalidOperationException());
+        using var service = Build(temp, reopened, client, settings, clock);
+        using var provider = BuildProvider(service);
+
+        await StartSmallBodiesAsync(provider).ConfigureAwait(false);
+        var status = await service.GetStatusAsync(Token).ConfigureAwait(false);
+        Assert.IsTrue(status.ObserverBindingMatchesCurrentSite);
+        Assert.AreEqual(SmallBodyFreshness.Fresh, status.PerObjectSummary.Single().Freshness);
+        var report = await provider.GetRequiredService<HealthCheckService>().CheckHealthAsync(Token).ConfigureAwait(false);
+        Assert.AreEqual(expected, report.Status);
+        Assert.AreEqual(outcome.ToString(), report.Entries["small-body-ephemeris"].Description);
+        Assert.AreEqual(0, client.Calls);
+    }
+
+    [TestMethod]
+    public async Task ExpiredOrbitSolutionDegradesHealthInsideTheFreshGrid()
+    {
+        using var temp = new TempDirectory();
+        var clock = new Clock();
+        using var store = new SmallBodySnapshotStore(temp.Root, clock: clock);
+        var fixture = Snapshot();
+        var series = fixture.Payload.Series.Select(body => body.Identity.SpkId != Asteroid ? body :
+            SmallBodySnapshotJson.SealSeries(body with { Solution = body.Solution with { NotValidAfterUtc = Start.AddSeconds(-1) } }));
+        await store.PublishAsync(SmallBodySnapshotJson.Create(fixture.Manifest, fixture.Payload with { Series = [.. series] }), Token)
+            .ConfigureAwait(false);
+        var client = new ScriptClient((_, _, _) => throw new InvalidOperationException());
+        using var service = Build(temp, store, client, EnabledOptions(AsteroidTarget), clock);
+        using var provider = BuildProvider(service);
+
+        var status = await service.GetStatusAsync(Token).ConfigureAwait(false);
+        var body = status.PerObjectSummary.Single();
+        Assert.IsTrue(body.ValidUntilUtc > Start);
+        Assert.AreEqual(SmallBodyFreshness.Stale, body.Freshness);
+        var report = await provider.GetRequiredService<HealthCheckService>().CheckHealthAsync(Token).ConfigureAwait(false);
+        Assert.AreEqual(HealthStatus.Degraded, report.Status);
+    }
+
+    [TestMethod]
     [DataRow("outcome")]
     [DataRow("rate-limit")]
     [DataRow("drift")]
@@ -353,8 +590,20 @@ public sealed class SmallBodyRefreshTests
     }
 
     private static SmallBodyRefreshService Build(TempDirectory temp, SmallBodySnapshotStore store, ScriptClient client,
-        SmallBodyOptions settings, Clock clock, Locations? locations = null) =>
+        SmallBodyOptions settings, TimeProvider clock, Locations? locations = null) =>
         new(store, new SmallBodyRefreshJournal(temp.Root), client, locations ?? new Locations(Site()), Options.Create(settings), clock);
+
+    private static ServiceProvider BuildProvider(SmallBodyRefreshService service)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(service);
+        services.AddSmallBodyEphemeris(new ConfigurationBuilder().Build());
+        return services.BuildServiceProvider();
+    }
+
+    private Task StartSmallBodiesAsync(ServiceProvider provider) => provider.GetServices<IHostedService>()
+        .Single(static service => service.GetType().DeclaringType == typeof(SmallBodyServiceCollectionExtensions)).StartAsync(Token);
 
     private static SmallBodyRawResponse Raw(string id, byte value)
     {
