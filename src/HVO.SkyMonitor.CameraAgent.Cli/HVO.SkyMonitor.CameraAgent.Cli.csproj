@@ -20,6 +20,15 @@
     <PublishTrimmed>false</PublishTrimmed>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
+  <!-- Ordinary restore prefetches the publish packs for both RIDs. The default runtime minimum stays SDK-owned. -->
+  <ItemGroup>
+    <KnownFrameworkReference Update="Microsoft.NETCore.App;Microsoft.AspNetCore.App">
+      <LatestRuntimeFrameworkVersion Condition="'%(TargetFramework)' == 'net10.0'">$(HvoCliRuntimePackVersion)</LatestRuntimeFrameworkVersion>
+    </KnownFrameworkReference>
+    <KnownAppHostPack Update="Microsoft.NETCore.App">
+      <AppHostPackVersion Condition="'%(TargetFramework)' == 'net10.0'">$(HvoCliRuntimePackVersion)</AppHostPackVersion>
+    </KnownAppHostPack>
+  </ItemGroup>
   <!--
     The client's build identity (install contract section 1), as the installer's: its informational version is
     <version>+<40-character commit>, which hvo-sky's version option prints. A build with neither a checkout nor a
