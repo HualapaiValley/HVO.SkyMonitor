@@ -155,8 +155,12 @@ jobs:
       - name: Setup .NET from global.json
         if: needs.changes.outputs.mode == 'full'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          # Replay must see only the pinned SDK's bundled packs.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/quality-dotnet
         with:
           global-json-file: global.json
+          skip-lts-prepass: true
       - name: Restore dependencies and tools
         if: needs.changes.outputs.mode == 'full'
         run: |
