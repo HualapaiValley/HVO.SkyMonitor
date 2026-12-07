@@ -1,5 +1,6 @@
 """Keep case activity while VSTest's full diagnostic logs stay private."""
 
+from contextlib import suppress
 import json
 from pathlib import Path
 import signal
@@ -80,7 +81,10 @@ def run_with_activity(trace_dir, activity_path, command):
                     test.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     test.kill()
-                    test.wait(timeout=1)
+                    # The harness still owns the process group. Preserve the
+                    # last activity even if the killed process is slow to exit.
+                    with suppress(subprocess.TimeoutExpired):
+                        test.wait(timeout=1)
         drain_activity(trace_dir, activity, offsets)
     if interrupted is not None:
         return 128 + interrupted

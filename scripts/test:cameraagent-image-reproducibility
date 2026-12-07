@@ -123,7 +123,7 @@ class ImageReproducibility(unittest.TestCase):
 
     def test_arm64_advisory_uses_loaded_image_id_for_inspect_smoke_and_history(self):
         script = (ROOT / 'scripts/test:cameraagent-arm64-ci').read_text()
-        workload = script[script.index('run_workload() {'):script.index('publish_trx() {')]
+        workload = script[script.index('start_background() {'):script.index('publish_trx() {')]
         build = script[script.index('run_workload docker build --pull --platform linux/arm64'):script.index('readonly IMAGE_ID')]
         self.assertRegex(build, r'--output [^\n]*type=docker,dest=')
         self.assertIn('rewrite-timestamp=true', build)

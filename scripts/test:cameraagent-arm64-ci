@@ -2,6 +2,7 @@
 # Produce bounded native Linux ARM64 CameraAgent CI evidence.
 
 set -euo pipefail
+readonly SCRIPT_PID=$$ INITIAL_PPID=$PPID
 export LC_ALL=C
 export MSBUILDDISABLENODEREUSE=1
 
@@ -24,6 +25,8 @@ readonly UPLOAD_RESULTS="${HVO_ARM64_RESULTS_ROOT:-$REPO_ROOT/TestResults/issue-
 readonly UPLOAD_STAGING="$TEMP_ROOT/upload-staging"
 readonly HOST_SAMPLES="$UPLOAD_RESULTS/host-samples.csv"
 readonly PHASE_DURATIONS="$UPLOAD_RESULTS/phase-durations.csv"
+# Only harness-generated error labels are written directly to this file.
+readonly CLEANUP_ERRORS="$UPLOAD_RESULTS/cleanup-errors.txt"
 readonly STATE_ROOT="$TEMP_ROOT/state"
 readonly AGENT_ROOT="$STATE_ROOT/agent"
 readonly CATALOG_ROOT="$STATE_ROOT/catalogs/hyg-v44-production"
@@ -48,6 +51,10 @@ SAMPLER_PID=""
 CONTAINER_SAMPLER_PID=""
 PUBLISH_PID=""
 WORKLOAD_PID=""
+WATCHDOG_PID=""
+STARTING_BACKGROUND_JOB=false
+DEFERRED_SIGNAL=""
+DEFERRED_STATUS=""
 ACTIVE_PHASE=""
 DOCKER_RESOURCES_ACTIVE=false
 
@@ -71,20 +78,74 @@ finish_phase() {
 }
 
 interrupt() {
+    local signal="${DEFERRED_SIGNAL:-$1}" status="${DEFERRED_STATUS:-$2}"
+    if [[ "$STARTING_BACKGROUND_JOB" == true ]]; then
+        DEFERRED_SIGNAL="$signal" DEFERRED_STATUS="$status"
+        return
+    fi
     trap '' INT TERM
-    local signal="$1" status="$2"
     if [[ -n "$ACTIVE_PHASE" ]]; then
         printf '%s-interrupted-%s,%s\n' "$ACTIVE_PHASE" "$signal" "$((SECONDS - phase_started))" >> "$PHASE_DURATIONS" || true
     fi
     exit "$status"
 }
 
+# Defer cancellation across the fork and PID assignment so cleanup can always
+# find the job, including a setsid workload that has already started children.
+start_background() {
+    local pid_variable="$1"
+    shift
+    STARTING_BACKGROUND_JOB=true
+    "$@" &
+    printf -v "$pid_variable" '%s' "$!"
+    STARTING_BACKGROUND_JOB=false
+    if [[ -n "${DEFERRED_SIGNAL:-}" ]]; then
+        interrupt "$DEFERRED_SIGNAL" "$DEFERRED_STATUS"
+    fi
+}
+
+watch_parent() {
+    # The runner can terminate the step shell alone. Detect reparenting even
+    # if the original parent's PID still exists or has already been reused.
+    # Use a single process so stopping the watchdog also stops its polling.
+    exec python3 -c '
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+script_pid, initial_parent = map(int, sys.argv[1:])
+script_stat = Path(f"/proc/{script_pid}/stat")
+while os.getppid() == script_pid:
+    try:
+        # The command name is parenthesized and can contain spaces or ")".
+        current_parent = int(script_stat.read_bytes().rsplit(b")", 1)[1].split()[1])
+    except FileNotFoundError:
+        break
+    if current_parent != initial_parent:
+        break
+    try:
+        os.kill(initial_parent, 0)
+    except ProcessLookupError:
+        break
+    except PermissionError:
+        pass  # The parent still exists.
+    time.sleep(0.2)
+
+if os.getppid() == script_pid:
+    try:
+        os.kill(script_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+' "$SCRIPT_PID" "$INITIAL_PPID"
+}
+
 # Bash runs its traps while waiting for a background command. Give long-running
 # workloads their own process group so cleanup can signal their descendants.
 run_workload() {
     local status=0
-    setsid -- "$@" &
-    WORKLOAD_PID=$!
+    start_background WORKLOAD_PID setsid -- "$@"
     wait "$WORKLOAD_PID" || status=$?
     if kill -0 -- "-$WORKLOAD_PID" 2>/dev/null; then
         stop_process_group "$WORKLOAD_PID" 3 || fail "workload process group did not stop"
@@ -225,7 +286,7 @@ remove_owned_docker_resources() {
     local -a flags
     for kind in container image network; do
         inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL")" || {
-            printf '%s-inventory-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+            printf '%s-inventory-failed\n' "$kind" >> "$CLEANUP_ERRORS"
             failed=1
             continue
         }
@@ -239,10 +300,10 @@ remove_owned_docker_resources() {
             [[ -n "$identity" ]] || continue
             if ! label="$(timeout 30 docker "$kind" inspect --format "{{index $label_map \"$OWNERSHIP_LABEL_KEY\"}}" "$identity")" ||
                 [[ "$label" != "$RUN_KEY" ]]; then
-                printf '%s-ownership-mismatch\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+                printf '%s-ownership-mismatch\n' "$kind" >> "$CLEANUP_ERRORS"
                 failed=1
             elif ! timeout 30 docker "$kind" rm "${flags[@]}" "$identity" >/dev/null 2>&1; then
-                printf '%s-removal-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+                printf '%s-removal-failed\n' "$kind" >> "$CLEANUP_ERRORS"
                 failed=1
             fi
         done <<< "$inventory"
@@ -260,7 +321,7 @@ arm64_docker_inventory() {
 record_remaining_docker_resources() {
     local kind="$1" inventory
     if ! inventory="$(arm64_docker_inventory "$kind" "$OWNERSHIP_LABEL_KEY")"; then
-        printf '%s-final-inventory-failed\n' "$kind" >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf '%s-final-inventory-failed\n' "$kind" >> "$CLEANUP_ERRORS"
         printf '%s\n' -1
         return 1
     fi
@@ -286,14 +347,18 @@ cleanup() {
     local secret_patterns="$TEMP_ROOT/secret-patterns" secret_matches="$TEMP_ROOT/secret-matches"
     local -a secrets=("${INSTALL_TOKEN:-}" "${OWNER_PASSWORD:-}")
     set +e
+    if [[ -n "$WATCHDOG_PID" ]]; then
+        kill "$WATCHDOG_PID" 2>/dev/null || true
+        wait "$WATCHDOG_PID" 2>/dev/null || true
+    fi
     mkdir -m 700 -- "$UPLOAD_STAGING" || { cleanup_failed=1; evidence_safe=0; }
-    # Leave time for evidence publication and Docker cleanup before the runner
-    # escalates cancellation from SIGINT to SIGTERM after 7.5 seconds.
+    # Direct signals and SIGTERM from the wrapper-death watchdog use the same
+    # path. Bound the workload grace period to leave time for evidence and Docker cleanup.
     if [[ -n "$WORKLOAD_PID" ]]; then
         if stop_process_group "$WORKLOAD_PID" 3; then
             wait "$WORKLOAD_PID" 2>/dev/null || true
         else
-            printf 'workload-process-cleanup-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            printf 'workload-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
             processes_stopped=0
         fi
@@ -310,7 +375,7 @@ cleanup() {
         if stop_process_group "$PUBLISH_PID" 3; then
             wait "$PUBLISH_PID" 2>/dev/null || true
         else
-            printf 'published-process-cleanup-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            printf 'published-process-cleanup-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
             processes_stopped=0
         fi
@@ -323,22 +388,22 @@ cleanup() {
         '{schemaVersion:"hvo-arm64-runner-postflight-v1",finalThrottle:$finalThrottle,finalTemperatureMillic:$finalTemperatureMillic,completedUtc:$completedUtc}' \
         > "$RESULTS/postflight.json" || cleanup_failed=1
     if [[ "${PI_MODEL:-}" == *Raspberry\ Pi* && "$final_throttle" != "throttled=0x0" ]]; then
-        printf 'postflight-throttle-state-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'postflight-throttle-state-failed\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
     fi
     if [[ -n "$SAMPLER_PID" ]]; then
         sample_count="$(awk -F, 'NR > 1 && NF == 9 { count++ } END { print count + 0 }' "$HOST_SAMPLES" 2>/dev/null)"
         if (( sample_count < 1 )) || ! awk -F, 'NR == 1 { next } NF != 9 { exit 1 }' "$HOST_SAMPLES"; then
-            printf 'host-sample-validation-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+            printf 'host-sample-validation-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
         fi
     elif (( status == 0 )); then
-        printf 'host-sampler-not-started\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+        printf 'host-sampler-not-started\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
     fi
     if [[ "$DOCKER_RESOURCES_ACTIVE" == true ]]; then
         capture_docker_logs || {
-            printf 'container-evidence-ownership-check-failed\n' >> "$UPLOAD_STAGING/cleanup-errors.txt"
+            printf 'container-evidence-ownership-check-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
         }
         remove_owned_docker_resources || cleanup_failed=1
@@ -382,16 +447,16 @@ cleanup() {
     fi
     if (( processes_stopped != 0 )); then
         chmod -R u+w "$TEMP_ROOT" >/dev/null 2>&1 || {
-            printf 'temp-root-permission-reset-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            printf 'temp-root-permission-reset-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
         }
         python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$TEMP_ROOT" || {
-            printf 'temp-root-removal-failed\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+            printf 'temp-root-removal-failed\n' >> "$CLEANUP_ERRORS"
             cleanup_failed=1
         }
     fi
     if [[ -e "$TEMP_ROOT" || -L "$TEMP_ROOT" ]]; then
-        printf 'temp-root-remains\n' >> "$UPLOAD_RESULTS/cleanup-errors.txt"
+        printf 'temp-root-remains\n' >> "$CLEANUP_ERRORS"
         cleanup_failed=1
     fi
     if (( status == 0 && cleanup_failed != 0 )); then
@@ -440,6 +505,7 @@ trap 'interrupt TERM 143' TERM
 printf 'phase,elapsed_seconds\n' > "$PHASE_DURATIONS"
 printf 'timestamp_utc,temperature_millic,throttle,mem_available_kib,load_1m,temp_available_kib,docker_available_kib,disk_read_sectors,disk_write_sectors\n' > "$HOST_SAMPLES"
 start_phase preflight
+start_background WATCHDOG_PID watch_parent </dev/null >/dev/null 2>&1
 chmod 700 "$TEMP_ROOT" "$STATE_ROOT" "$AGENT_ROOT" "$DATA_PROTECTION_ROOT" "$PUBLISH_SMOKE_ROOT"
 
 HOST_ARCH="$(uname -m)"
@@ -492,8 +558,7 @@ readonly NETWORK_TRANSPORT
 DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}')"
 readonly DOCKER_ROOT
 [[ -n "$DOCKER_ROOT" && -d "$DOCKER_ROOT" ]] || fail "Docker root is unavailable"
-sample_host >> "$HOST_SAMPLES" &
-SAMPLER_PID=$!
+start_background SAMPLER_PID sample_host >> "$HOST_SAMPLES"
 DOCKER_SOURCE="$(findmnt -no SOURCE --target "$DOCKER_ROOT")"
 TEMP_SOURCE="$(findmnt -no SOURCE --target "$TEMP_BASE")"
 WORKSPACE_SOURCE="$(findmnt -no SOURCE --target "$REPO_ROOT")"
@@ -743,7 +808,7 @@ readonly INSTALL_TOKEN
 )
 
 start_phase publish-smoke
-(
+run_published_apphost() {
     cd "$TEMP_ROOT/publish"
     exec setsid -- env \
         ASPNETCORE_ENVIRONMENT=Production \
@@ -767,8 +832,8 @@ start_phase publish-smoke
         DeviceProvisioning__StateDirectory="$PUBLISH_SMOKE_ROOT/provisioning" \
         InstallationVerification__Token="$INSTALL_TOKEN" \
         ./HVO.SkyMonitor.CameraAgent
-) > "$RESULTS/publish-smoke.log" 2>&1 &
-PUBLISH_PID=$!
+}
+start_background PUBLISH_PID run_published_apphost > "$RESULTS/publish-smoke.log" 2>&1
 # CameraCaptureService emits this only after ApplicationStarted and module initialization.
 readonly PUBLISH_READY_SIGNAL='Camera module Virtual Sky Camera initialized'
 readonly SILO_READY_SIGNAL='CameraAgent Silo storage state silo-ready'
@@ -846,14 +911,14 @@ done
 [[ "$(docker exec "$CONTAINER" uname -m)" == aarch64 ]] || fail "container process is not native AArch64"
 [[ "$(docker inspect --format '{{.Image}}' "$CONTAINER")" == "$IMAGE_ID" ]] || fail "container did not start from the retained image ID"
 docker stats --no-stream --format '{{json .}}' "$CONTAINER" > "$RESULTS/container-stats.json"
-(
+sample_container() {
     while timeout 30 docker container inspect "$CONTAINER" >/dev/null 2>&1; do
         timeout 30 docker stats --no-stream --format '{{json .}}' "$CONTAINER" |
             jq -c --arg sampledUtc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '. + {sampledUtc:$sampledUtc}' || true
         sleep 5
     done
-) > "$RESULTS/container-samples.jsonl" &
-CONTAINER_SAMPLER_PID=$!
+}
+start_background CONTAINER_SAMPLER_PID sample_container > "$RESULTS/container-samples.jsonl"
 
 run_workload timeout 45 docker exec "$CONTAINER" curl -fsS --connect-timeout 5 --max-time 30 \
     -H "X-HVO-Installation-Token: $INSTALL_TOKEN" \
