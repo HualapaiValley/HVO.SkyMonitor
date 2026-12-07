@@ -59,5 +59,10 @@
       "SceneScalarEditChangesItsExistingOutputAndRollbackReconstructsOriginal",
       "ShippedCloudProfileRetainsVirtualSkyEvidenceAndIsolatesUnavailableReference"
     ]
+  },
+  "classGroup": {
+    "area": "Capture.Calibration",
+    "shard": "cameraagent-shard-4",
+    "class": "HVO.SkyMonitor.CameraAgent.Tests.Capture.Calibration.VirtualCalibrationAcquisitionCoordinatorTests"
   }
 }

@@ -198,6 +198,20 @@ def add_duplicate_result(path):
     tree.write(path)
 
 
+def replace_assembly(path):
+    tree = ET.parse(path)
+    tree.find(f".//{{{namespace}}}TestMethod").set("codeBase", str(scratch / "foreign" / f"{camera}.dll"))
+    tree.write(path)
+
+
+camera_trx = second / "cameraagent-shard-2/unit-cameraagent-shard-2.trx"
+reject("missing-cameraagent-row", camera_trx,
+       lambda path: write_trx(path, "unused.dll", {}, {}), "1 missing and 0 unexpected Unit cases")
+reject("duplicate-cameraagent-result", camera_trx, add_duplicate_result, "invalid or repeated execution")
+reject("foreign-cameraagent-assembly", camera_trx, replace_assembly, "foreign test definition")
+print("CameraAgent Unit assembly rejected missing, duplicate, and foreign shard results.")
+
+
 def add_cross_producer_case(path):
     duplicate, = cases["cameraagent-shard-1"]
     planned = {**arch_cases, duplicate: f"{arch_project}.Fixture.CrossProducerCase"}
