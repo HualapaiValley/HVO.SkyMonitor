@@ -1100,22 +1100,113 @@ public sealed class OwnerAuthorizationTests
             .Single(node => node.GetProperty("id").GetString() == "Annotation");
         CollectionAssert.AreEqual(RequiredAnnotationInputs,
             effective.GetProperty("dependencies").EnumerateArray().Select(dependency => dependency.GetString()).ToArray());
-        Console.WriteLine(annotation.GetRawText());
-        Console.WriteLine(effective.GetProperty("dependencies").GetRawText());
 
         association["enabled"] = true;
-        steps.Single(step => step!["id"]!.GetValue<string>() == "Preview")!["enabled"] = false;
+        var previewStep = steps.Single(step => step!["id"]!.GetValue<string>() == "Preview")!;
+        previewStep["enabled"] = false;
+        var token = await GetAntiforgeryTokenAsync(client).ConfigureAwait(false);
+        var expectedVersion = state.RootElement.GetProperty("stateVersion").GetInt64();
+        var pipeline = new JsonObject
+        {
+            ["schemaVersion"] = "cameraagent-capture-pipeline-v2",
+            ["dependencyPolicy"] = profile["dependencyPolicy"]!.DeepClone(),
+            ["steps"] = steps.DeepClone()
+        };
+        var requests = new (string Path, object Body)[]
+        {
+            ("pipeline/preview", new { profile, basisRevisionId }),
+            ("processing-graphs/revisions", new { name = "dependency-check", revision = "1", pipeline }),
+            ("schedule/preview", new { profile, basisRevisionId }),
+            ("schedule/stage", new { profile, basisRevisionId, expectedVersion })
+        };
+        foreach (var (path, body) in requests)
+        {
+            using var rejected = await ProposeAsync(path, body).ConfigureAwait(false);
+            var rejectedPayload = await rejected.Content.ReadAsStringAsync().ConfigureAwait(false);
+            Assert.AreEqual(HttpStatusCode.UnprocessableEntity, rejected.StatusCode, $"{path}: {rejectedPayload}");
+            using var problem = JsonDocument.Parse(rejectedPayload);
+            Assert.AreEqual("reject-enabled-hard-dependent-v1", problem.RootElement.GetProperty("dependencyPolicy").GetString(), path);
+            Assert.AreEqual("processing-graph.disabled-required-dependency", problem.RootElement.GetProperty("code").GetString(), path);
+            var conflict = Assert.ContainsSingle(problem.RootElement.GetProperty("conflicts").EnumerateArray());
+            Assert.AreEqual("Preview", conflict.GetProperty("disabledNodeId").GetString(), path);
+            // Named graph drafts use the submitted steps. Profile routes restore the same nodes from the basis.
+            CollectionAssert.AreEqual(PreviewBlockingDependents,
+                conflict.GetProperty("blockingDependents").EnumerateArray().Select(dependent => dependent.GetString()).ToArray(), path);
+        }
+
+        previewStep["enabled"] = true;
+        profile["dependencyPolicy"] = "reject-enabled-dependent-v1";
+        pipeline["dependencyPolicy"] = "reject-enabled-dependent-v1";
+        pipeline["steps"] = steps.DeepClone();
+        foreach (var (path, body) in requests)
+        {
+            using var retired = await ProposeAsync(path, body).ConfigureAwait(false);
+            var response = await retired.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var expectedStatus = path.StartsWith("schedule/", StringComparison.Ordinal)
+                ? HttpStatusCode.BadRequest : HttpStatusCode.UnprocessableEntity;
+            Assert.AreEqual(expectedStatus, retired.StatusCode, $"{path}: {response}");
+            using var problem = JsonDocument.Parse(response);
+            Assert.IsFalse(problem.RootElement.TryGetProperty("conflicts", out _), path);
+        }
+
+        async Task<HttpResponseMessage> ProposeAsync(string path, object body)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri($"/api/v1/operations/{path}", UriKind.Relative));
+            request.Headers.Add("Idempotency-Key", $"dependency-check-{Guid.NewGuid():N}");
+            request.Headers.Add("RequestVerificationToken", token);
+            request.Content = JsonContent.Create(body);
+            return await client.SendAsync(request).ConfigureAwait(false);
+        }
+    }
+
+    [TestMethod]
+    public async Task PipelinePreviewTreatsNonRequiredMeasuredAstrometryAsSupplementaryForStorageAndTelemetryAsync()
+    {
+        using var scope = AssemblyHooks.Fixture.CreateCameraAgentScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var owner = await userManager.FindByEmailAsync("owner@cameraagent.integration").ConfigureAwait(false);
+        Assert.IsNotNull(owner);
+        using var client = AssemblyHooks.Fixture.CreateCameraAgentClient();
+        client.DefaultRequestHeaders.Add(IntegrationUserAuthenticationHandler.UserIdHeader, owner.Id);
+        using var schedule = await client.GetAsync(new Uri("/api/v1/operations/schedule", UriKind.Relative)).ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.OK, schedule.StatusCode);
+        using var state = JsonDocument.Parse(await schedule.Content.ReadAsStringAsync().ConfigureAwait(false));
+        var active = state.RootElement.GetProperty("activeRevision");
+        var basisRevisionId = active.GetProperty("revisionId").GetString();
+        var profile = JsonNode.Parse(active.GetProperty("profile").GetRawText())!;
+        var steps = profile["processingSteps"]!.AsArray();
+        const string fitId = "optional-fit";
+        var fit = new JsonObject { ["type"] = "MeasuredAstrometry", ["id"] = fitId, ["enabled"] = false, ["required"] = false };
+        steps.Add(fit);
+        string[] consumers = ["LocalStorage", "Telemetry"];
+        foreach (var id in consumers)
+        {
+            steps.Single(step => step!["id"]!.GetValue<string>() == id)!["dependsOn"]!.AsArray().Add(fitId);
+        }
+
+        var route = new Uri("/api/v1/operations/pipeline/preview", UriKind.Relative);
+        using var accepted = await client.PostAsJsonAsync(route, new { profile, basisRevisionId }).ConfigureAwait(false);
+        var payload = await accepted.Content.ReadAsStringAsync().ConfigureAwait(false);
+        Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode, payload);
+        using var preview = JsonDocument.Parse(payload);
+        foreach (var id in consumers)
+        {
+            var node = preview.RootElement.GetProperty("nodeCatalog").EnumerateArray().Single(item => item.GetProperty("id").GetString() == id);
+            var edge = node.GetProperty("dependencies").EnumerateArray().Single(item => item.GetProperty("producerId").GetString() == fitId);
+            Assert.IsFalse(edge.GetProperty("required").GetBoolean(), id);
+            var effective = preview.RootElement.GetProperty("effectiveNodes").EnumerateArray().Single(item => item.GetProperty("id").GetString() == id);
+            Assert.IsFalse(effective.GetProperty("dependencies").EnumerateArray().Any(dependency => dependency.GetString() == fitId), id);
+        }
+
+        fit["required"] = true;
         using var rejected = await client.PostAsJsonAsync(route, new { profile, basisRevisionId }).ConfigureAwait(false);
         var rejectedPayload = await rejected.Content.ReadAsStringAsync().ConfigureAwait(false);
         Assert.AreEqual(HttpStatusCode.UnprocessableEntity, rejected.StatusCode, rejectedPayload);
         using var problem = JsonDocument.Parse(rejectedPayload);
-        Assert.AreEqual("reject-enabled-hard-dependent-v1", problem.RootElement.GetProperty("dependencyPolicy").GetString());
-        Assert.AreEqual("processing-graph.disabled-required-dependency", problem.RootElement.GetProperty("code").GetString());
         var conflict = Assert.ContainsSingle(problem.RootElement.GetProperty("conflicts").EnumerateArray());
-        Assert.AreEqual("Preview", conflict.GetProperty("disabledNodeId").GetString());
-        CollectionAssert.AreEqual(PreviewBlockingDependents,
+        Assert.AreEqual(fitId, conflict.GetProperty("disabledNodeId").GetString());
+        CollectionAssert.AreEqual(consumers,
             conflict.GetProperty("blockingDependents").EnumerateArray().Select(dependent => dependent.GetString()).ToArray());
-        Console.WriteLine(rejectedPayload);
     }
 
     [TestMethod]

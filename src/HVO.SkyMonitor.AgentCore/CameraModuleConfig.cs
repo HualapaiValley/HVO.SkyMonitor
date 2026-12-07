@@ -72,15 +72,26 @@ public static class CapturePipelineSchemaVersions
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<CapturePipelineDependencyPolicy>))]
-[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1027:Mark enums with FlagsAttribute",
-    Justification = "These are distinct wire policies. The retired policy's numeric value remains reserved.")]
 public enum CapturePipelineDependencyPolicy
 {
     [System.Text.Json.Serialization.JsonStringEnumMemberName("legacy-inference-v1")]
     LegacyInference,
 
+    /// <summary>Retained for reading and verifying v0.10.0-beta.1 configurations and durable records.</summary>
+    [JsonStringEnumMemberName("reject-enabled-dependent-v1")]
+    Beta1RejectEnabledDependent = 1,
+
     [System.Text.Json.Serialization.JsonStringEnumMemberName("reject-enabled-hard-dependent-v1")]
     RejectEnabledHardDependent = 2
+}
+
+public static class CapturePipelineDependencyPolicies
+{
+    /// <summary>Gets the policy used at runtime for an already loaded configuration or revision.</summary>
+    public static CapturePipelineDependencyPolicy ForLoadedPolicy(CapturePipelineDependencyPolicy policy)
+        => policy == CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent
+            ? CapturePipelineDependencyPolicy.RejectEnabledHardDependent
+            : policy;
 }
 
 public sealed record CaptureProcessingStepConfig(

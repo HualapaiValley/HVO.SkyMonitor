@@ -570,6 +570,11 @@ internal sealed class CameraAgentProcessingGraphUiService(
             logger.LogInformation(exception, "CameraAgent processing graph UI mutation rejected.");
             return OperatorUiResult<T>.Failure(OperatorUiResultKind.Invalid, LocalPolicyFailure(exception)!);
         }
+        catch (CaptureProcessingDisabledDependencyException exception)
+        {
+            return OperatorUiResult<T>.Failure(OperatorUiResultKind.Invalid,
+                CameraAgentPipelineOperatorProjection.SanitizeValidationFailure(exception));
+        }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or InvalidDataException)
         {
             logger.LogInformation(exception, "CameraAgent processing graph UI mutation rejected.");

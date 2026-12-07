@@ -85,7 +85,7 @@ internal static class ReferenceAstrometryPreset
 
     private static ExistingBranch? ReadBasis(CapturePipelineConfig pipeline)
     {
-        ProcessingGraphOperationsCoordinator.EnsureExplicitPipeline(pipeline);
+        ProcessingGraphOperationsCoordinator.EnsureExplicitPipeline(pipeline, allowRetainedPolicy: true);
         var solve = FindSolver(pipeline);
         // Associations and predictions can have their own consumers in a graph without a solver.
         if (solve is null)

@@ -362,6 +362,11 @@ internal sealed class CameraAgentScheduleUiService(
                 basis.Profile);
             return OperatorUiResult<T>.Success(operation(profile));
         }
+        catch (CaptureProfileCompatibilityException exception)
+            when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)
+        {
+            return Invalid<T>(CameraAgentPipelineOperatorProjection.SanitizeValidationFailure(dependency));
+        }
         catch (Exception exception) when (exception is JsonException or ArgumentException or InvalidOperationException or
             KeyNotFoundException or CaptureProfileCompatibilityException)
         {
@@ -418,6 +423,12 @@ internal sealed class CameraAgentScheduleUiService(
         catch (ArgumentException)
         {
             return Invalid<CaptureScheduleStoreSnapshot>("The schedule command is invalid.");
+        }
+        catch (CaptureProfileCompatibilityException exception)
+            when (exception.InnerException is CaptureProcessingDisabledDependencyException dependency)
+        {
+            return Invalid<CaptureScheduleStoreSnapshot>(
+                CameraAgentPipelineOperatorProjection.SanitizeValidationFailure(dependency));
         }
         catch (CaptureProfileCompatibilityException)
         {

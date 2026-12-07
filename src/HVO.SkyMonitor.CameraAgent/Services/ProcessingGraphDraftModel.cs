@@ -177,7 +177,7 @@ internal sealed class ProcessingGraphDraftModel
             _sourcePipeline = pipeline,
             _sourceVersions = sourceVersions,
             SchemaVersion = pipeline.SchemaVersion,
-            DependencyPolicy = pipeline.DependencyPolicy
+            DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(pipeline.DependencyPolicy)
         };
         foreach (var step in pipeline.Steps)
         {

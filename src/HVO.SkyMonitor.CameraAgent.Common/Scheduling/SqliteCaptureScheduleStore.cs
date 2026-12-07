@@ -188,8 +188,10 @@ public sealed class SqliteCaptureScheduleStore(
                 using (var command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
-                    command.CommandText = "SELECT profile_sha256 FROM capture_schedule_revisions WHERE source IN ('file-bootstrap', 'legacy-bootstrap', 'file-draft') ORDER BY revision_number DESC LIMIT 1;";
-                    lastFileSha256 = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+                    command.CommandText = "SELECT revision_id FROM capture_schedule_revisions WHERE source IN ('file-bootstrap', 'legacy-bootstrap', 'file-draft') ORDER BY revision_number DESC LIMIT 1;";
+                    var lastFileId = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+                    lastFileSha256 = lastFileId is null ? null :
+                        (await ReadRevisionAsync(connection, transaction, lastFileId, cancellationToken).ConfigureAwait(false))?.ProfileSha256;
                 }
                 if (!namedRigPending && !string.Equals(fileSha256, lastFileSha256, StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(fileSha256, snapshot.ActiveRevision.ProfileSha256, StringComparison.OrdinalIgnoreCase) &&

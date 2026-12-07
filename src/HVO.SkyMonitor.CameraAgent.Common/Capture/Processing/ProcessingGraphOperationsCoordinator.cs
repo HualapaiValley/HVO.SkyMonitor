@@ -99,7 +99,7 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         ArgumentNullException.ThrowIfNull(configuration);
         var sourceConfiguration = configuration;
         if (!retainedCapture) configuration = ExpandConfiguredProfile(sourceConfiguration);
-        EnsureExplicitPipeline(configuration.Pipeline);
+        EnsureExplicitPipeline(configuration.Pipeline, allowRetainedPolicy: retainedCapture);
         await _configurationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -431,6 +431,10 @@ internal sealed class ProcessingGraphOperationsCoordinator :
         var legacyScene = LegacyVirtualSkySceneGraph.FindLegacyScene(profile, basis.Pipeline);
         // Use the capture-compatible producers while keeping the caller's immutable basis in the receipt.
         var basisPipeline = legacyScene is null ? basis.Pipeline : DeriveSceneCompatibilityPipeline(basis, legacyScene).Pipeline;
+        basisPipeline = basisPipeline with
+        {
+            DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(basisPipeline.DependencyPolicy)
+        };
         var (pipeline, _) = await ReferenceAstrometryPreset.ApplyAsync(
             basisPipeline, referenceMagnitude, _astrometricCatalog?.Invoke(), cancellationToken, basis).ConfigureAwait(false);
         var snapshot = CreateRevisionSnapshot(profile with { Pipeline = pipeline },
@@ -998,11 +1002,14 @@ internal sealed class ProcessingGraphOperationsCoordinator :
                 state.LocalPlanIdentitySha256
             })[..16]);
 
-    internal static void EnsureExplicitPipeline(CapturePipelineConfig pipeline)
+    internal static void EnsureExplicitPipeline(CapturePipelineConfig pipeline, bool allowRetainedPolicy = false)
     {
         ArgumentNullException.ThrowIfNull(pipeline);
+        var policy = allowRetainedPolicy
+            ? CapturePipelineDependencyPolicies.ForLoadedPolicy(pipeline.DependencyPolicy)
+            : pipeline.DependencyPolicy;
         if (pipeline.SchemaVersion != CapturePipelineSchemaVersions.ExplicitV2 ||
-            pipeline.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
+            policy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         {
             throw new InvalidOperationException(
                 "Durable processing graph revisions require cameraagent-capture-pipeline-v2 with reject-enabled-hard-dependent-v1 policy.");

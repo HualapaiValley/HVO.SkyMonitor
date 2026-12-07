@@ -109,7 +109,8 @@ public sealed record LocalCaptureProfileDefinition(
         }
         return this with
         {
-            Rig = Rig with { ControlPolicy = NormalizeLegacyControlPolicy(Rig.ControlPolicy) }
+            Rig = Rig with { ControlPolicy = NormalizeLegacyControlPolicy(Rig.ControlPolicy) },
+            DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(DependencyPolicy)
         };
     }
 
@@ -161,6 +162,12 @@ public static class LocalCaptureProfileContract
             return CaptureContractValidationResult.Failure(
                 CaptureContractReasonCodes.InvalidSchedule,
                 "localProfile.schemaVersion");
+        }
+        if (profile.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
+        {
+            return CaptureContractValidationResult.Failure(
+                CaptureContractReasonCodes.InvalidSchedule,
+                "localProfile.dependencyPolicy");
         }
         if (profile.Schedule.WeeklyWindows.Count == 0 || profile.Schedule.LegacyAlwaysOpen ||
             profile.Schedule.LegacySetpointProfileId is not null)
@@ -224,7 +231,8 @@ public static class LocalCaptureProfileContract
                 CaptureContractReasonCodes.InvalidSchedule,
                 "localProfile.schemaVersion");
         }
-        if (profile.DependencyPolicy != CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
+        if (CapturePipelineDependencyPolicies.ForLoadedPolicy(profile.DependencyPolicy) !=
+            CapturePipelineDependencyPolicy.RejectEnabledHardDependent)
         {
             return CaptureContractValidationResult.Failure(
                 CaptureContractReasonCodes.InvalidSchedule,

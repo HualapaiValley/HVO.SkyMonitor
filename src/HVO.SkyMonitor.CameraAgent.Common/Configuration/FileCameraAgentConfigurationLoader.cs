@@ -227,7 +227,10 @@ public sealed class FileCameraAgentConfigurationLoader(
             Observatory: _options.Observatory,
             Module: document.Module,
             Rig: document.Rig,
-            Pipeline: document.Pipeline,
+            Pipeline: document.Pipeline with
+            {
+                DependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(document.Pipeline.DependencyPolicy)
+            },
             AgentId: agentId)
         {
             DeploymentLocation = location,

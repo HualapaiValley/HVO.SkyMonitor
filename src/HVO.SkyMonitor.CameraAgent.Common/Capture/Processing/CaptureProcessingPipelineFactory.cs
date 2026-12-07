@@ -77,6 +77,7 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
     {
         ArgumentNullException.ThrowIfNull(config);
         var pipeline = config.Pipeline;
+        var appliedPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(pipeline.DependencyPolicy);
         var schemaVersion = pipeline.SchemaVersion;
         var desired = pipeline.Steps.Select(static step => new CaptureProcessingPlanNode(
             string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim(),
@@ -116,17 +117,17 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
             }).ToArray();
             return new CaptureProcessingPlanPreview(
                 schemaVersion,
-                pipeline.DependencyPolicy,
+                appliedPolicy,
                 CaptureContractJson.ComputeCanonicalJsonSha256(CaptureContractJson.SerializeToElement(new
                 {
                     SchemaVersion = schemaVersion,
-                    pipeline.DependencyPolicy,
+                    DependencyPolicy = appliedPolicy,
                     Nodes = desired
                 })),
                 CaptureContractJson.ComputeCanonicalJsonSha256(CaptureContractJson.SerializeToElement(new
                 {
                     SchemaVersion = schemaVersion,
-                    pipeline.DependencyPolicy,
+                    DependencyPolicy = appliedPolicy,
                     Nodes = graph.Nodes.Select(static node => node.PlanSha256).ToArray()
                 })),
                 projectedDesired,
@@ -166,11 +167,11 @@ internal sealed partial class CaptureProcessingPipelineFactory : ICaptureProcess
         var stopwatch = Stopwatch.StartNew();
         using var activity = CaptureProcessingTelemetry.ActivitySource.StartActivity("processing-graph.validate");
         ArgumentNullException.ThrowIfNull(config);
-        var explicitV2 = config.Pipeline is
-        {
-            SchemaVersion: CapturePipelineSchemaVersions.ExplicitV2,
-            DependencyPolicy: CapturePipelineDependencyPolicy.RejectEnabledHardDependent
-        };
+        var dependencyPolicy = config.Pipeline.DependencyPolicy;
+        if (compilation != CaptureProcessingGraphCompilation.Proposal)
+            dependencyPolicy = CapturePipelineDependencyPolicies.ForLoadedPolicy(dependencyPolicy);
+        var explicitV2 = config.Pipeline.SchemaVersion == CapturePipelineSchemaVersions.ExplicitV2 &&
+            dependencyPolicy == CapturePipelineDependencyPolicy.RejectEnabledHardDependent;
         var legacyV1 = config.Pipeline is
         {
             SchemaVersion: CapturePipelineSchemaVersions.LegacyV1,

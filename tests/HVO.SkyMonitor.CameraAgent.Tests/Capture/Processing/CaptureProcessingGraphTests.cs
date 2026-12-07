@@ -28,6 +28,8 @@ public sealed class CaptureProcessingGraphTests
 
     private static readonly string[] AutomaticAliases = ["Preview", "RollingCombination", "Annotation"];
     private static readonly string[] ExpectedBlockingDependents = ["another-required", "required", "required-tail"];
+    private static readonly string[] EnabledBranch = ["z-source", "z-consumer"];
+    private static readonly string[] CyclicDependents = ["cycle-a", "cycle-b"];
 
     [TestMethod]
     [DataRow("missing")]
@@ -577,6 +579,67 @@ public sealed class CaptureProcessingGraphTests
     }
 
     [TestMethod]
+    public void CreateGraph_ReportsMultipleConflictsAndAllowsDisablingASoleDependentTogether()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var first = Step("a-source", 0, ["$raw"]) with { Enabled = false };
+        var last = Step("z-source", 0, ["$raw"]) with { Enabled = false };
+        var firstConsumer = Step("a-consumer", 1, [first.Id!]);
+        var lastConsumer = Step("z-consumer", 1, [last.Id!]);
+
+        var error = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(
+            CreateExplicitConfig(last, lastConsumer, firstConsumer, first)));
+
+        Assert.HasCount(2, error.Conflicts);
+        Assert.AreEqual(first.Id, error.Conflicts[0].DisabledNodeId);
+        Assert.AreEqual(firstConsumer.Id, Assert.ContainsSingle(error.Conflicts[0].BlockingDependents));
+        Assert.AreEqual(last.Id, error.Conflicts[1].DisabledNodeId);
+        Assert.AreEqual(lastConsumer.Id, Assert.ContainsSingle(error.Conflicts[1].BlockingDependents));
+        var preview = factory.PreviewPlan(CreateExplicitConfig(first, firstConsumer with { Enabled = false },
+            last with { Enabled = true }, lastConsumer));
+        CollectionAssert.AreEqual(EnabledBranch, preview.EffectiveNodes.Select(node => node.Id).ToArray());
+    }
+
+    [TestMethod]
+    public void CreateGraph_StopsBlockerTraversalAtAnOptionalEdgeAfterARequiredEdge()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var config = CreateExplicitConfig(
+            Step("a", 0, ["$raw"]) with { Enabled = false },
+            new CaptureProcessingStepConfig("Schema", "b", DependsOn: ["a"]),
+            new CaptureProcessingStepConfig("Optional", "c", DependsOn: ["b"]));
+
+        var error = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(config));
+
+        var conflict = Assert.ContainsSingle(error.Conflicts);
+        Assert.AreEqual("a", conflict.DisabledNodeId);
+        Assert.AreEqual("b", Assert.ContainsSingle(conflict.BlockingDependents));
+    }
+
+    [TestMethod]
+    [Timeout(5_000)]
+    public void CreateGraph_BlockerTraversalTerminatesOnARequiredCycle()
+    {
+        using var telemetry = new CaptureProcessingTelemetry();
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var factory = CreateDependencyPolicyFactory(services, telemetry);
+        var config = CreateExplicitConfig(
+            Step("disabled", 0, ["$raw"]) with { Enabled = false },
+            Step("cycle-b", 0, ["cycle-a"]),
+            Step("cycle-a", 0, ["disabled", "cycle-b"]));
+
+        var error = Assert.ThrowsExactly<CaptureProcessingDisabledDependencyException>(() => factory.CreateGraph(config));
+
+        var conflict = Assert.ContainsSingle(error.Conflicts);
+        Assert.AreEqual("disabled", conflict.DisabledNodeId);
+        CollectionAssert.AreEqual(CyclicDependents, conflict.BlockingDependents.ToArray());
+    }
+
+    [TestMethod]
     public async Task PreviewPlan_OptionalDisabledInputIsOmittedAndRestoredWhenReenabled()
     {
         using var telemetry = new CaptureProcessingTelemetry();
@@ -628,6 +691,18 @@ public sealed class CaptureProcessingGraphTests
         Assert.HasCount(3, enabled.EffectiveNodes);
         Assert.AreEqual("producer", Assert.ContainsSingle(enabled.EffectiveNodes.Single(node => node.Id == "optional").Dependencies!));
         Assert.AreNotEqual(preview.EffectiveSha256, enabled.EffectiveSha256);
+        var retained = disabled with
+        {
+            Pipeline = disabled.Pipeline with
+            {
+                DependencyPolicy = CapturePipelineDependencyPolicy.Beta1RejectEnabledDependent
+            }
+        };
+        Assert.ThrowsExactly<InvalidOperationException>(() => factory.PreviewPlan(retained));
+        var retainedPreview = factory.PreviewRetainedPlan(retained);
+        Assert.AreEqual(preview.DependencyPolicy, retainedPreview.DependencyPolicy);
+        Assert.AreEqual(preview.EffectiveSha256, retainedPreview.EffectiveSha256);
+        Assert.IsEmpty(retainedPreview.EffectiveNodes.Single(node => node.Id == "optional").Dependencies!);
     }
 
     [TestMethod]

@@ -148,6 +148,20 @@ public sealed class PipelineSummaryPageTests
                 await cut.Find(".ops-pipeline-node.step[title='linear']").ClickAsync().ConfigureAwait(false);
                 Assert.IsNotNull(cut.Find("#pipeline-step-toggle"));
                 authentication.Setup(service => service.GetAuthenticationStateAsync()).ReturnsAsync(owner);
+                var blocked = admitted with
+                {
+                    Steps = admitted.Steps.Select(step => step.Id == "preview" ? step with { Enabled = false } : step).ToArray()
+                };
+                var graphConflict = await graphUi.CreateRevisionAsync("blocked", "1", blocked, "blocked-create", null,
+                    CancellationToken.None).ConfigureAwait(false);
+                const string dependencyMessage = "Disabled node 'preview' is required by: storage.";
+                Assert.AreEqual(OperatorUiResultKind.Invalid, graphConflict.Kind);
+                Assert.AreEqual(dependencyMessage, graphConflict.Message);
+                var blockedProfile = basis.Profile with { ProcessingSteps = blocked.Steps };
+                var scheduleConflict = await ui.StageAsync(CameraAgentScheduleUiService.SerializeProfile(blockedProfile),
+                    basis.RevisionId, state.StateVersion, "blocked-stage", null, CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(OperatorUiResultKind.Invalid, scheduleConflict.Kind);
+                Assert.AreEqual(dependencyMessage, scheduleConflict.Message);
                 var sceneOptions = JsonSerializer.SerializeToElement(new { maximumResults = 1 });
                 var editable = admitted with
                 {
