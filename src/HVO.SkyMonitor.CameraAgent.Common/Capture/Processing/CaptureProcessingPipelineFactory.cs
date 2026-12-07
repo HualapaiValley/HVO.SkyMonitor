@@ -61,11 +61,14 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
         .ToArray();
 
     public CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config)
+        => PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
+
+    public CaptureProcessingPlanPreview PreviewConfiguredPlan(
+        CameraModuleConfig config, IReadOnlyList<CaptureProcessingStepConfig> basisSteps)
     {
         ArgumentNullException.ThrowIfNull(config);
-        if (_registrationsByCanonicalAlias.ContainsKey(ExposureMeasurementProducts.StepAlias))
-            ExposureMeasurementGraphPlan.EnsureMatchesProfile(config.Pipeline, config.CenteredExposure);
-        return PreviewPlan(config, CaptureProcessingGraphCompilation.Proposal);
+        EnsureRetiredStepsAreCarriedForward(config.Pipeline.Steps, basisSteps);
+        return PreviewPlan(config, CaptureProcessingGraphCompilation.ConfiguredBootstrap);
     }
 
     public CaptureProcessingPlanPreview PreviewRetainedPlan(CameraModuleConfig config)
@@ -74,6 +77,9 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
     private CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config, CaptureProcessingGraphCompilation compilation)
     {
         ArgumentNullException.ThrowIfNull(config);
+        if (compilation != CaptureProcessingGraphCompilation.RetainedCapture &&
+            _registrationsByCanonicalAlias.ContainsKey(ExposureMeasurementProducts.StepAlias))
+            ExposureMeasurementGraphPlan.EnsureMatchesProfile(config.Pipeline, config.CenteredExposure);
         var schemaVersion = config.Pipeline.SchemaVersion;
         var graph = CreateGraph(config, "cameraagent-capture-processing", schemaVersion, compilation);
         try
@@ -442,6 +448,24 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
     internal static bool HasRetiredPresentationKinds(CapturePipelineConfig pipeline)
         => pipeline.Steps.Any(static step => IsRetiredPresentationKind(step.Type));
 
+    internal static void EnsureRetiredStepsAreCarriedForward(
+        IReadOnlyList<CaptureProcessingStepConfig> steps, IReadOnlyList<CaptureProcessingStepConfig> basisSteps)
+    {
+        var remaining = basisSteps.Where(static step => IsRetiredPresentationKind(step.Type))
+            .GroupBy(RetiredStepIdentity)
+            .ToDictionary(static group => group.Key, static group => group.Count());
+        foreach (var step in steps.Where(static step => IsRetiredPresentationKind(step.Type)))
+        {
+            var key = RetiredStepIdentity(step);
+            if (remaining.GetValueOrDefault(key) == 0)
+                throw new ArgumentException($"Capture processing step type '{step.Type}' is retired and cannot be added to a schedule profile.", nameof(steps));
+            remaining[key]--;
+        }
+
+        static (string Id, string Type) RetiredStepIdentity(CaptureProcessingStepConfig step)
+            => (ConfiguredId(step).ToUpperInvariant(), step.Type.ToUpperInvariant());
+    }
+
     private static bool IsRetiredPresentationKind(string? type)
     {
         // Match the removed aliases and legacy CLR spellings only at the load boundary.
@@ -522,10 +546,10 @@ internal sealed class CaptureProcessingPipelineFactory : ICaptureProcessingPipel
                 _ => false
             };
         }
-
-        static string ConfiguredId(CaptureProcessingStepConfig step)
-            => string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim();
     }
+
+    private static string ConfiguredId(CaptureProcessingStepConfig step)
+        => string.IsNullOrWhiteSpace(step.Id) ? step.Type : step.Id.Trim();
 
     private void ValidateExplicitConfiguration(IReadOnlyList<CaptureProcessingStepConfig> configuredSteps)
     {

@@ -26,6 +26,10 @@ public interface ICaptureProcessingPipelineFactory
 
     CaptureProcessingPlanPreview PreviewPlan(CameraModuleConfig config);
 
+    /// <summary>Previews a schedule draft with retired-node omission for steps carried forward from its basis.</summary>
+    CaptureProcessingPlanPreview PreviewConfiguredPlan(CameraModuleConfig config, IReadOnlyList<CaptureProcessingStepConfig> basisSteps)
+        => PreviewPlan(config);
+
     /// <summary>Compiles a saved graph revision preview under retained-capture compatibility without relaxing proposal validation.</summary>
     CaptureProcessingPlanPreview PreviewRetainedPlan(CameraModuleConfig config) => PreviewPlan(config);
 }

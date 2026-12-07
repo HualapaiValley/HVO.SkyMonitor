@@ -345,11 +345,7 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         try
         {
             var current = Snapshot ?? throw new InvalidOperationException("Capture schedule runtime is not initialized.");
-            void ValidateNewProfile()
-            {
-                ValidateSubmittedProfile(profile);
-                ValidateConfiguration(profile.ApplyTo(current.Configuration));
-            }
+            void ValidateNewProfile() => ValidateConfiguration(profile.ApplyTo(current.Configuration));
             var result = basisRevisionId is null
                 ? await _store.StageWithCurrentAsync(
                     profile,
@@ -457,6 +453,15 @@ public sealed class CaptureScheduleRuntimeCoordinator(
     }
 
     public CaptureSchedulePreview Preview(LocalCaptureProfileDefinition profile, int dayCount)
+        => PreviewCore(profile, dayCount, basis: null);
+
+    public CaptureSchedulePreview Preview(LocalCaptureProfileDefinition profile, int dayCount, LocalCaptureProfileDefinition basis)
+    {
+        ArgumentNullException.ThrowIfNull(basis);
+        return PreviewCore(profile, dayCount, basis);
+    }
+
+    private CaptureSchedulePreview PreviewCore(LocalCaptureProfileDefinition profile, int dayCount, LocalCaptureProfileDefinition? basis)
     {
         ArgumentNullException.ThrowIfNull(profile);
         if (dayCount is < 1 or > 31)
@@ -465,6 +470,8 @@ public sealed class CaptureScheduleRuntimeCoordinator(
         }
         var current = Snapshot ?? throw new InvalidOperationException("Capture schedule runtime is not initialized.");
         ValidateSubmittedProfile(profile);
+        CaptureProcessingPipelineFactory.EnsureRetiredStepsAreCarriedForward(
+            profile.ProcessingSteps, (basis ?? current.Revision.Profile).ProcessingSteps);
         var candidate = profile.ApplyTo(current.Configuration);
         ValidateConfiguration(candidate);
         var now = _timeProvider.GetUtcNow().ToUniversalTime();
