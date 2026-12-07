@@ -249,6 +249,7 @@ public sealed partial class LifecycleContractTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     public async Task FirstResume_AcceptsBeta1ReplacementResultWithoutRewritingItOrResettingTheOwner()
     {
@@ -347,6 +348,7 @@ public sealed partial class LifecycleContractTests
     /// resume beside another container's CIFS volume without showing its mount options, which hold credentials.
     /// </summary>
     [TestMethod]
+    [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow(true)]
     [DataRow(false)]

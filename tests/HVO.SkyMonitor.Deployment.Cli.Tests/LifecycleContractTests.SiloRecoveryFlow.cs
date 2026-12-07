@@ -11,11 +11,21 @@ namespace HVO.SkyMonitor.Deployment.Cli.Tests;
 public sealed partial class LifecycleContractTests
 {
     [TestMethod]
+    [DoNotParallelize]
     [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
     [DataRow("owner-password-change-required", false)]
     [DataRow("owner-ready", false)]
     [DataRow("owner-ready", true)]
-    public async Task SiloReplacementRetriesTheFenceAndResumesAfterTheRestoredCutoff(string liveOwnerState, bool beta1Result)
+    [DataRow("owner-password-change-required", true)]
+    public Task SiloReplacementRetriesTheFenceAndResumesAfterTheRestoredCutoff(string liveOwnerState, bool beta1Result)
+        => VerifySiloReplacementAsync(liveOwnerState, beta1Result);
+
+    [TestMethod]
+    [OSCondition(OperatingSystems.Linux, IgnoreMessage = LinuxOnly.Reason)]
+    public Task SiloActivationRejectsUnsupportedArchivedOwnerStateBeforeMutation()
+        => VerifySiloReplacementAsync("owner-ready", beta1Result: false, unsupportedArchivedOwnerState: true);
+
+    private static async Task VerifySiloReplacementAsync(string liveOwnerState, bool beta1Result, bool unsupportedArchivedOwnerState = false)
     {
         using var original = await SiloFixtureAsync(InstanceLifecycleCondition.Installed);
         using var harness = new SiloHarness(original.Paths, original.InstanceId, architecture: original.Manifest.DockerDaemon.Architecture).Defaults();
@@ -54,13 +64,19 @@ public sealed partial class LifecycleContractTests
             {
                 ownerVerifications++;
                 Assert.AreEqual(result.OwnerEmail, expectation.OwnerEmail);
-                Assert.AreEqual(beta1Result ? "owner-ready" : result.OwnerBootstrapState, expectation.OwnerBootstrapState);
+                Assert.AreEqual(result.OwnerBootstrapState, expectation.OwnerBootstrapState);
                 Assert.IsTrue(expectation.AllowCompletedPasswordReplacement);
             }
         };
         if (beta1Result)
             await WriteBeta1ReplacementResultAsync(fixture);
+        if (unsupportedArchivedOwnerState)
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result with { OwnerBootstrapState = "owner-unsupported" },
+                DeploymentJsonContext.Default.InstallationResult, token);
         var backup = await SealSiloFixtureAsync(fixture, vault, 50, token, rotated: true);
+        // Keep the unsupported state confined to the archive so retirement can verify the live installation.
+        if (unsupportedArchivedOwnerState)
+            await SafeFileSystem.WriteJsonAtomicAsync(fixture.Paths.ResultPath, result, DeploymentJsonContext.Default.InstallationResult, token);
         using (var raw = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = CameraAgentStateLayout.RawIngressDatabasePath(fixture.Paths.StateRoot),
@@ -117,6 +133,19 @@ public sealed partial class LifecycleContractTests
                 RetirementDirectory = retirement,
                 RetirementSha256 = (string?)retired["retirementSha256"]
             };
+            if (unsupportedArchivedOwnerState)
+            {
+                var before = FileSystemActivity.Snapshot(fixture.Root);
+                var dockerCalls = runner.Calls.Count;
+                var invalidOwnerState = await Assert.ThrowsExactlyAsync<InvalidOperationException>(ActivateAsync);
+                Assert.AreEqual("The retained installation result has an unsupported owner bootstrap state.", invalidOwnerState.Message);
+                Assert.AreEqual(dockerCalls, runner.Calls.Count);
+                Assert.AreEqual(0, openings);
+                Assert.AreEqual(0, fencesWritten);
+                FileSystemActivity.AssertUnchanged(before, FileSystemActivity.Snapshot(fixture.Root),
+                    "An unsupported archived owner state must leave the staged replacement untouched");
+                return;
+            }
             await Assert.ThrowsExactlyAsync<OperationCanceledException>(ActivateAsync);
             Assert.AreEqual(1, openings);
             Assert.AreEqual(1, fencesWritten);
